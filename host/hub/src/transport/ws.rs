@@ -838,14 +838,6 @@ pub async fn run(
                                     });
                                 }
                                 TYPE_ACK => {
-                                    if frame.error_code == 0x97 {
-                                        let total = router.record_quota_rejected_publish();
-                                        logging::warn(
-                                            LogFields::new("transport", "publish_quota_exceeded")
-                                                .with_error_code("transport_publish_quota_exceeded"),
-                                            &format!("the relay rejected a publish: quota exceeded total={total}"),
-                                        );
-                                    }
                                     if let Some(publish) = pending.remove(&frame.message_id) {
                                         pending_bytes = pending_bytes.saturating_sub(publish.body.len());
                                     }

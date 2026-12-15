@@ -49,7 +49,7 @@ impl HostRouter {
                 "request scope contains an invalid identifier",
             ));
         }
-        // The Broker's Message Expiry Interval is advisory to us: the Host
+        // The relay's frame deadline is advisory to us: the Host
         // enforces the actual application deadline independently so a packet
         // already in flight at the deadline is never dispatched. Revocation is
         // the exception: an expired notice must still release access.

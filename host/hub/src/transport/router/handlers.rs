@@ -90,7 +90,6 @@ impl HostRouter {
             revocations_pending: AtomicBool::new(false),
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
-            quota_rejected_publishes: AtomicU64::new(0),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
@@ -191,15 +190,15 @@ impl HostRouter {
     }
 
     /// Fence new channels until Access replays its authoritative revocations.
-    /// Called on every broker connect, before the request subscription can
-    /// deliver a handshake.
+    /// Called on every WebSocket connect, before requests can deliver a
+    /// handshake.
     pub(crate) fn note_transport_connected(&self) {
         self.revocation_gate.reset();
         self.set_revocations_pending(true);
     }
 
-    /// The WebSocket transport observed a CONNACK. Only this transition may mark
-    /// Cloud ready and record the ready timestamp.
+    /// The WebSocket transport completed its handshake. Only this transition
+    /// may mark Cloud ready and record the ready timestamp.
     pub fn note_cloud_ready(&self) {
         self.relay_link.store(LINK_READY, Ordering::SeqCst);
         if let Some(metrics) = self.hub_metrics() {
@@ -208,9 +207,9 @@ impl HostRouter {
         }
     }
 
-    /// The broker connection was lost after a successful CONNACK. A failure
-    /// before the first CONNACK stays `connecting`; there is nothing degraded
-    /// yet, and readiness must not flip either way from a failed attempt.
+    /// The WebSocket connection was lost after becoming ready. A failure before
+    /// the first ready stays `connecting`; there is nothing degraded yet, and
+    /// readiness must not flip either way from a failed attempt.
     pub(crate) fn note_cloud_lost(&self) {
         let previous = self.relay_link.load(Ordering::SeqCst);
         if previous != LINK_READY {
@@ -220,15 +219,6 @@ impl HostRouter {
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Degraded);
         }
-    }
-
-    /// Count one QoS 1 publish the broker rejected for quota (`0x97`). Returns
-    /// the new total. This is an expected cost-control outcome, so the link
-    /// stays ready and no credential is cleared.
-    pub(crate) fn record_quota_rejected_publish(&self) -> u64 {
-        self.quota_rejected_publishes
-            .fetch_add(1, Ordering::Relaxed)
-            + 1
     }
 
     /// The transport loop ended. Readiness reports `stopped` instead of a

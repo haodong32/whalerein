@@ -840,11 +840,8 @@ pub struct HostRouter {
     /// replay may open the gate. Notices that arrived earlier but are still
     /// applying keep it closed.
     revocation_gate: RevocationGate,
-    /// WebSocket link lifecycle. Only a CONNACK can move this to ready.
+    /// WebSocket link lifecycle. Only a live WS handshake can move this to ready.
     relay_link: AtomicU8,
-    /// QoS 1 publishes the broker rejected with PUBACK/PUBREC `0x97` (quota
-    /// exceeded). They are counted, never treated as a credential failure.
-    quota_rejected_publishes: AtomicU64,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
 }

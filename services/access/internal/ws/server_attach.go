@@ -75,8 +75,7 @@ func (s *Server) SetHostDeviceGrants(grants HostDeviceGrants) {
 	s.hostGrants = grants
 }
 
-// SetPresenceObserver installs the single connectivity-transition sink. The
-// broker's presence registry is fed from here instead of broker notifications.
+// SetPresenceObserver installs the single connectivity-transition sink.
 func (s *Server) SetPresenceObserver(observer func(Principal, Ref, bool)) {
 	if s == nil {
 		return
