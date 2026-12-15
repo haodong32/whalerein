@@ -466,6 +466,7 @@ enum RequestLaneReply {
     /// addressed request.
     Failure {
         terminal: bool,
+        status: Option<u16>,
         detail: &'static str,
     },
 }
@@ -975,9 +976,11 @@ impl DeviceWsClient {
             .await?;
         let receipt = match reply {
             RequestLaneReply::Receipt(receipt) => receipt,
-            RequestLaneReply::Failure { terminal, detail } => {
-                return Err(reply_failure(terminal, detail))
-            }
+            RequestLaneReply::Failure {
+                terminal,
+                status,
+                detail,
+            } => return Err(reply_failure(terminal, status, detail)),
             _ => {
                 return Err(AccessError::protocol(
                     "request lane returned the wrong reply kind for a submission",
@@ -1015,9 +1018,11 @@ impl DeviceWsClient {
             .await?;
         let state = match reply {
             RequestLaneReply::State(state) => state,
-            RequestLaneReply::Failure { terminal, detail } => {
-                return Err(reply_failure(terminal, detail))
-            }
+            RequestLaneReply::Failure {
+                terminal,
+                status,
+                detail,
+            } => return Err(reply_failure(terminal, status, detail)),
             _ => {
                 return Err(AccessError::protocol(
                     "request lane returned the wrong reply kind for a read",
@@ -1047,7 +1052,11 @@ impl DeviceWsClient {
             .await?;
         match reply {
             RequestLaneReply::HeartbeatAck => Ok(()),
-            RequestLaneReply::Failure { terminal, detail } => Err(reply_failure(terminal, detail)),
+            RequestLaneReply::Failure {
+                terminal,
+                status,
+                detail,
+            } => Err(reply_failure(terminal, status, detail)),
             _ => Err(AccessError::protocol(
                 "request lane returned the wrong reply kind for a heartbeat",
             )),
@@ -1639,6 +1648,7 @@ impl DeviceWsClient {
                         let reply =
                             status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
                                 terminal: true,
+                                status: u16::try_from(frame.error_code).ok(),
                                 detail: "Access reported a request receipt status",
                             });
                         self.requests
@@ -1675,6 +1685,7 @@ impl DeviceWsClient {
                         let reply =
                             status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
                                 terminal: true,
+                                status: u16::try_from(frame.error_code).ok(),
                                 detail: "Access reported a request state status",
                             });
                         self.requests
@@ -1847,9 +1858,17 @@ impl DeviceWsClient {
 
 /// Map an Access reply status to the client error taxonomy: retryable statuses
 /// stay transport errors, every other status is terminal for that request.
-fn reply_failure(terminal: bool, detail: &'static str) -> AccessError {
+fn reply_failure(terminal: bool, status: Option<u16>, detail: &'static str) -> AccessError {
     if terminal {
-        AccessError::protocol(detail)
+        let mut error = AccessError::protocol(detail);
+        error.status = status;
+        error.code = match status {
+            Some(403) => Some(whalerein_proto::ErrorCode::Forbidden),
+            Some(404) => Some(whalerein_proto::ErrorCode::NotFound),
+            Some(409) => Some(whalerein_proto::ErrorCode::Conflict),
+            _ => None,
+        };
+        error
     } else {
         AccessError::transport("the WebSocket request lane is temporarily unavailable")
     }
@@ -1860,6 +1879,7 @@ fn reply_failure(terminal: bool, detail: &'static str) -> AccessError {
 fn status_reply(error_code: u32) -> Option<RequestLaneReply> {
     (error_code != 0).then_some(RequestLaneReply::Failure {
         terminal: error_code != REPLY_RETRYABLE,
+        status: u16::try_from(error_code).ok(),
         detail: "Access reported a request lane status",
     })
 }
@@ -2176,8 +2196,8 @@ mod tests {
 
     #[test]
     fn reply_statuses_split_terminal_from_retryable() {
-        assert!(!reply_failure(true, "terminal").is_retryable_transport());
-        assert!(reply_failure(false, "retryable").is_retryable_transport());
+        assert!(!reply_failure(true, Some(403), "terminal").is_retryable_transport());
+        assert!(reply_failure(false, Some(503), "retryable").is_retryable_transport());
         assert!(status_reply(0).is_none());
         match status_reply(503) {
             Some(RequestLaneReply::Failure { terminal, .. }) => assert!(!terminal),
@@ -2517,6 +2537,7 @@ mod tests {
                 "req-1",
                 RequestLaneReply::Failure {
                     terminal: false,
+                    status: Some(503),
                     detail: "temporarily unavailable",
                 },
             );
@@ -2529,6 +2550,30 @@ mod tests {
             error.is_retryable_transport(),
             "a 503 receipt reply must stay retryable, got {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_request_ws_preserves_terminal_application_statuses() {
+        for (wire, expected) in [
+            (403u32, whalerein_proto::ErrorCode::Forbidden),
+            (404, whalerein_proto::ErrorCode::NotFound),
+            (409, whalerein_proto::ErrorCode::Conflict),
+        ] {
+            let (client, mut outbound) = request_client();
+            let requests = client.requests.clone();
+            let task = tokio::spawn(async move {
+                let _ = outbound.recv().await.expect("read frame");
+                let failure = status_reply(wire).expect("terminal lane status");
+                requests.dispatch(3, RequestLane::State, "req-1", failure);
+            });
+            let error = client
+                .read_request_ws("req-1")
+                .await
+                .expect_err("an application status must fail the read");
+            assert_eq!(error.status, Some(wire as u16), "wire status {wire}");
+            assert_eq!(error.code, Some(expected), "wire status {wire}");
+            let _ = task.await;
+        }
     }
 
     #[tokio::test]
