@@ -127,6 +127,20 @@ func (s *Server) PublishDeviceEvent(_ context.Context, hostID, deviceID string, 
 	return nil
 }
 
+// PublishValidatedDeviceEvent publishes an EventEnvelope whose protobuf
+// structure, device scope, and relay epoch were already verified by
+// EventRouter, avoiding a redundant second proto.Unmarshal and ciphertext copy.
+func (s *Server) PublishValidatedDeviceEvent(_ context.Context, hostID, deviceID string, payload []byte) error {
+	if s == nil {
+		return ErrUnavailable
+	}
+	if !ValidID(hostID) || !ValidID(deviceID) {
+		return ErrInvalidChannel
+	}
+	s.Publish(DeviceEventChannel(hostID, deviceID), payload, "", true, time.Time{})
+	return nil
+}
+
 // PublishDeviceNotice publishes one RequestStateNotice on the Device notice
 // channel.
 func (s *Server) PublishDeviceNotice(_ context.Context, hostID, deviceID string, notice *whalereinv1.RequestStateNotice) error {

@@ -396,6 +396,7 @@ CREATE INDEX IF NOT EXISTS attachment_fences_host_updated_idx ON attachment_fenc
 CREATE INDEX IF NOT EXISTS cloud_pairing_outcomes_auth_idx ON pairing_outcomes (device_id, auth_hash) WHERE (length(token_hash) = 33);
 CREATE INDEX IF NOT EXISTS cloud_pairing_outcomes_grant_idx ON pairing_outcomes (host_id, device_id, grant_generation) WHERE (length(token_hash) = 33);
 CREATE INDEX IF NOT EXISTS device_sessions_revoked ON device_sessions (revoked) WHERE revoked = 1;
+CREATE INDEX IF NOT EXISTS device_sessions_device_workspace ON device_sessions (device_id, workspace_id) WHERE revoked = 0;
 CREATE INDEX IF NOT EXISTS external_device_revocations_generation ON external_device_revocations (host_id, generation, device_id);
 CREATE INDEX IF NOT EXISTS external_enrollments_workspace ON external_enrollments (workspace_id, state);
 CREATE INDEX IF NOT EXISTS external_operations_host ON external_operations (host_id, operation_id);

@@ -13,11 +13,12 @@ import (
 // It is the whole routing table: Access publishes into it in-process, so there
 // is no broker topic tree and no external broker to keep in sync.
 type Registry struct {
-	mu       sync.RWMutex
-	conns    map[*Conn]struct{}
-	channels map[string]map[*Conn]struct{}
-	hosts    map[string]int
-	devices  map[string]int
+	mu           sync.RWMutex
+	conns        map[*Conn]struct{}
+	channels     map[string]map[*Conn]struct{}
+	connChannels map[*Conn]map[string]struct{}
+	hosts        map[string]int
+	devices      map[string]int
 	// subChanged is closed and replaced whenever a channel gains a subscriber,
 	// waking any publishAcknowledged caller without busy-polling.
 	subChanged chan struct{}
@@ -38,12 +39,24 @@ type Registry struct {
 
 func newRegistry() *Registry {
 	return &Registry{
-		conns:      map[*Conn]struct{}{},
-		channels:   map[string]map[*Conn]struct{}{},
-		hosts:      map[string]int{},
-		devices:    map[string]int{},
-		subChanged: make(chan struct{}),
+		conns:        map[*Conn]struct{}{},
+		channels:     map[string]map[*Conn]struct{}{},
+		connChannels: map[*Conn]map[string]struct{}{},
+		hosts:        map[string]int{},
+		devices:      map[string]int{},
+		subChanged:   make(chan struct{}),
 	}
+}
+
+func (r *Registry) addChannelLocked(conn *Conn, ch string) {
+	if r.channels[ch] == nil {
+		r.channels[ch] = map[*Conn]struct{}{}
+	}
+	r.channels[ch][conn] = struct{}{}
+	if r.connChannels[conn] == nil {
+		r.connChannels[conn] = map[string]struct{}{}
+	}
+	r.connChannels[conn][ch] = struct{}{}
 }
 
 func (r *Registry) notifySubscribersLocked() {
@@ -65,10 +78,7 @@ func (r *Registry) add(conn *Conn) {
 			// its fixed inbound channels so it can receive traffic immediately
 			// without an extra MQTT-style SUBSCRIBE/ACK round trip.
 			for _, ch := range hostFixedChannels(conn.principal.HostID) {
-				if r.channels[ch] == nil {
-					r.channels[ch] = map[*Conn]struct{}{}
-				}
-				r.channels[ch][conn] = struct{}{}
+				r.addChannelLocked(conn, ch)
 			}
 			r.notifySubscribersLocked()
 		}
@@ -79,10 +89,7 @@ func (r *Registry) add(conn *Conn) {
 			// auto-subscribes all of its fixed inbound channels immediately,
 			// avoiding 7 SUBSCRIBE frames and an extra confirmation RTT.
 			for _, ch := range deviceFixedChannels(conn.principal.HostID, conn.principal.DeviceID) {
-				if r.channels[ch] == nil {
-					r.channels[ch] = map[*Conn]struct{}{}
-				}
-				r.channels[ch][conn] = struct{}{}
+				r.addChannelLocked(conn, ch)
 			}
 			r.notifySubscribersLocked()
 		}
@@ -133,12 +140,15 @@ func (r *Registry) onlineLocked(principal Principal) bool {
 func (r *Registry) remove(conn *Conn) {
 	r.mu.Lock()
 	delete(r.conns, conn)
-	for channel, subscribers := range r.channels {
-		delete(subscribers, conn)
-		if len(subscribers) == 0 {
-			delete(r.channels, channel)
+	for channel := range r.connChannels[conn] {
+		if subscribers := r.channels[channel]; subscribers != nil {
+			delete(subscribers, conn)
+			if len(subscribers) == 0 {
+				delete(r.channels, channel)
+			}
 		}
 	}
+	delete(r.connChannels, conn)
 	switch conn.principal.Kind {
 	case KindHost:
 		if r.hosts[conn.principal.HostID] > 0 {
@@ -180,19 +190,10 @@ func (r *Registry) remove(conn *Conn) {
 func (r *Registry) subscribe(conn *Conn, channel string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	count := 0
-	for _, subscribers := range r.channels {
-		if _, ok := subscribers[conn]; ok {
-			count++
-		}
-	}
-	if count >= maxSubscriptions {
+	if len(r.connChannels[conn]) >= maxSubscriptions {
 		return false
 	}
-	if r.channels[channel] == nil {
-		r.channels[channel] = map[*Conn]struct{}{}
-	}
-	r.channels[channel][conn] = struct{}{}
+	r.addChannelLocked(conn, channel)
 	r.notifySubscribersLocked()
 	return true
 }
@@ -205,6 +206,9 @@ func (r *Registry) unsubscribe(conn *Conn, channel string) {
 		if len(subscribers) == 0 {
 			delete(r.channels, channel)
 		}
+	}
+	if owned := r.connChannels[conn]; owned != nil {
+		delete(owned, channel)
 	}
 }
 
@@ -385,6 +389,9 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 				continue
 			}
 			delete(subscribers, conn)
+			if owned := r.connChannels[conn]; owned != nil {
+				delete(owned, channel)
+			}
 			conn.invalidateAuth()
 			dropped++
 		}

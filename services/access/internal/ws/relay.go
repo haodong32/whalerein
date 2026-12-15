@@ -673,8 +673,20 @@ func (h *EventRouter) Handle(ctx context.Context, hostID string, payload []byte)
 		}
 		return nil
 	}
-	if err := h.publisher.PublishDeviceEvent(ctx, hostID, deviceID, payload); err != nil {
+	if err := validateRelayEpoch(envelope.GetRelayVersion()); err != nil {
 		return fmt.Errorf("events: publish: %w", err)
+	}
+	type validatedEventPublisher interface {
+		PublishValidatedDeviceEvent(ctx context.Context, hostID, deviceID string, payload []byte) error
+	}
+	var pubErr error
+	if fast, ok := h.publisher.(validatedEventPublisher); ok {
+		pubErr = fast.PublishValidatedDeviceEvent(ctx, hostID, deviceID, payload)
+	} else {
+		pubErr = h.publisher.PublishDeviceEvent(ctx, hostID, deviceID, payload)
+	}
+	if pubErr != nil {
+		return fmt.Errorf("events: publish: %w", pubErr)
 	}
 	return nil
 }
