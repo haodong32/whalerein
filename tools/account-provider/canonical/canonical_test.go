@@ -66,6 +66,7 @@ func TestInputBindsEveryField(t *testing.T) {
 		"issued at":           func(f *Fields) { f.IssuedAtUnixMS = 1001 },
 		"expires at":          func(f *Fields) { f.ExpiresAtUnixMS = 2001 },
 		"nonce":               func(f *Fields) { f.Nonce = []byte("fedcba9876543210") },
+		"session proof key":   func(f *Fields) { f.SessionProofPublicKey = []byte("proof-key") },
 		"enrollment revision": func(f *Fields) { f.EnrollmentRevision = "3" },
 	} {
 		t.Run(name, func(t *testing.T) {

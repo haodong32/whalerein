@@ -115,19 +115,20 @@ func (p *provider) publishKeys(w http.ResponseWriter, _ *http.Request) {
 
 // issuanceRequest is what a test asks the fixture to authorize.
 type issuanceRequest struct {
-	Purpose            string   `json:"purpose"`
-	AuthorizationID    string   `json:"authorizationId"`
-	WorkspaceID        string   `json:"workspaceId"`
-	HostID             string   `json:"hostId"`
-	HostPubkeys        []string `json:"hostPubkeys"`
-	DeviceID           string   `json:"deviceId"`
-	DevicePubkeys      []string `json:"devicePubkeys"`
-	OperationID        string   `json:"operationId"`
-	EnrollmentRevision string   `json:"enrollmentRevision"`
-	Precondition       string   `json:"precondition"`
-	ExpectedRevision   string   `json:"expectedRevision"`
-	IssuedAtUnixMS     *int64   `json:"issuedAtUnixMs"`
-	ExpiresAtUnixMS    *int64   `json:"expiresAtUnixMs"`
+	Purpose               string   `json:"purpose"`
+	AuthorizationID       string   `json:"authorizationId"`
+	WorkspaceID           string   `json:"workspaceId"`
+	HostID                string   `json:"hostId"`
+	HostPubkeys           []string `json:"hostPubkeys"`
+	DeviceID              string   `json:"deviceId"`
+	DevicePubkeys         []string `json:"devicePubkeys"`
+	OperationID           string   `json:"operationId"`
+	EnrollmentRevision    string   `json:"enrollmentRevision"`
+	Precondition          string   `json:"precondition"`
+	ExpectedRevision      string   `json:"expectedRevision"`
+	SessionProofPublicKey string   `json:"sessionProofPublicKey"`
+	IssuedAtUnixMS        *int64   `json:"issuedAtUnixMs"`
+	ExpiresAtUnixMS       *int64   `json:"expiresAtUnixMs"`
 	// IssuerOverride lets a negative case sign with the unknown issuer.
 	IssuerOverride string `json:"issuer"`
 }
@@ -184,6 +185,14 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 		ExpiresAtUnixMS:    expiresAt,
 		Nonce:              nonce,
 	}
+	if request.SessionProofPublicKey != "" {
+		proofKey, err := base64.RawURLEncoding.DecodeString(request.SessionProofPublicKey)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "malformed sessionProofPublicKey")
+			return
+		}
+		fields.SessionProofPublicKey = proofKey
+	}
 	key, err := p.keys.Active(time.UnixMilli(issuedAt))
 	if err != nil {
 		writeError(w, http.StatusConflict, "authorization_expired", err.Error())
@@ -194,26 +203,27 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"authorization": map[string]any{
-			"authVersion":        canonical.Version,
-			"authorizationId":    fields.AuthorizationID,
-			"issuer":             fields.Issuer,
-			"audience":           fields.Audience,
-			"purpose":            fields.Purpose,
-			"workspaceId":        fields.WorkspaceID,
-			"regionId":           fields.RegionID,
-			"operationId":        fields.OperationID,
-			"enrollmentRevision": fields.EnrollmentRevision,
-			"precondition":       fields.Precondition,
-			"expectedRevision":   fields.ExpectedRevision,
-			"hostId":             fields.HostID,
-			"hostPubkeys":        request.HostPubkeys,
-			"deviceId":           fields.DeviceID,
-			"devicePubkeys":      request.DevicePubkeys,
-			"issuedAtUnixMs":     fields.IssuedAtUnixMS,
-			"expiresAtUnixMs":    fields.ExpiresAtUnixMS,
-			"nonce":              base64.RawURLEncoding.EncodeToString(nonce),
-			"keyId":              key.ID,
-			"signature":          base64.RawURLEncoding.EncodeToString(signature),
+			"authVersion":           canonical.Version,
+			"authorizationId":       fields.AuthorizationID,
+			"issuer":                fields.Issuer,
+			"audience":              fields.Audience,
+			"purpose":               fields.Purpose,
+			"workspaceId":           fields.WorkspaceID,
+			"regionId":              fields.RegionID,
+			"operationId":           fields.OperationID,
+			"enrollmentRevision":    fields.EnrollmentRevision,
+			"precondition":          fields.Precondition,
+			"expectedRevision":      fields.ExpectedRevision,
+			"hostId":                fields.HostID,
+			"hostPubkeys":           request.HostPubkeys,
+			"deviceId":              fields.DeviceID,
+			"devicePubkeys":         request.DevicePubkeys,
+			"issuedAtUnixMs":        fields.IssuedAtUnixMS,
+			"expiresAtUnixMs":       fields.ExpiresAtUnixMS,
+			"nonce":                 base64.RawURLEncoding.EncodeToString(nonce),
+			"sessionProofPublicKey": base64.RawURLEncoding.EncodeToString(fields.SessionProofPublicKey),
+			"keyId":                 key.ID,
+			"signature":             base64.RawURLEncoding.EncodeToString(signature),
 		},
 		"canonicalInput": canonical.Input(fields),
 	})

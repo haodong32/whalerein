@@ -20,25 +20,26 @@ const Version = "whalerein/v1/ext-auth-v1"
 
 // Fields is one portable authorization.
 type Fields struct {
-	AuthVersion        string
-	AuthorizationID    string
-	Issuer             string
-	Audience           string
-	Purpose            string
-	WorkspaceID        string
-	RegionID           string
-	OperationID        string
-	EnrollmentRevision string
-	Precondition       string
-	ExpectedRevision   string
-	HostID             string
-	HostPubkeys        [][]byte
-	DeviceID           string
-	DevicePubkeys      [][]byte
-	IssuedAtUnixMS     int64
-	ExpiresAtUnixMS    int64
-	Nonce              []byte
-	KeyID              string
+	AuthVersion           string
+	AuthorizationID       string
+	Issuer                string
+	Audience              string
+	Purpose               string
+	WorkspaceID           string
+	RegionID              string
+	OperationID           string
+	EnrollmentRevision    string
+	Precondition          string
+	ExpectedRevision      string
+	HostID                string
+	HostPubkeys           [][]byte
+	DeviceID              string
+	DevicePubkeys         [][]byte
+	IssuedAtUnixMS        int64
+	ExpiresAtUnixMS       int64
+	Nonce                 []byte
+	SessionProofPublicKey []byte
+	KeyID                 string
 }
 
 // Input renders the canonical signing input. It is deterministic: the same
@@ -67,6 +68,7 @@ func Input(fields Fields) string {
 		"|" + formatInt(fields.IssuedAtUnixMS),
 		"|" + formatInt(fields.ExpiresAtUnixMS),
 		"|" + base64.RawURLEncoding.EncodeToString(fields.Nonce),
+		"|" + base64.RawURLEncoding.EncodeToString(fields.SessionProofPublicKey),
 		// The key id selects the verification key and its validity window; it is
 		// signed last so a relabelled authorization cannot reuse a signature.
 		"|" + fields.KeyID,
