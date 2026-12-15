@@ -42,6 +42,8 @@ pub(crate) struct ConversationStore {
     agent_name: Option<String>,
     capabilities: Option<SessionCapabilities>,
     running: bool,
+    /// A turn is active for a reason other than an unaccepted send.
+    active_turn: bool,
     interrupting: bool,
     selected_delivery: Option<AppDeliveryChoice>,
     timeline: Vec<TimelineItem>,
@@ -73,6 +75,7 @@ impl Default for ConversationStore {
             agent_name: None,
             capabilities: None,
             running: false,
+            active_turn: false,
             interrupting: false,
             selected_delivery: None,
             timeline: Vec::new(),
@@ -179,6 +182,7 @@ impl ConversationStore {
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
+        self.active_turn = false;
         self.interrupting = false;
         self.selected_delivery = None;
         self.timeline.clear();
@@ -206,6 +210,7 @@ impl ConversationStore {
         self.watch.live = false;
         self.watch.reconnecting = false;
         self.running = false;
+        self.active_turn = false;
         self.interrupting = false;
         if let Some(queue) = self.queue.as_mut() {
             queue.running = false;
@@ -267,6 +272,7 @@ impl ConversationStore {
         let changed = self.capabilities != capabilities || self.running != running;
         self.capabilities = capabilities;
         self.running = running;
+        self.active_turn = running;
         if changed {
             self.bump();
         }
@@ -299,6 +305,7 @@ impl ConversationStore {
             reconnecting: true,
         };
         self.running = false;
+        self.active_turn = false;
         self.interrupting = false;
         self.preview = LivePreview::default();
         self.bump();
@@ -320,6 +327,7 @@ impl ConversationStore {
             reconnecting: true,
         };
         self.running = false;
+        self.active_turn = false;
         self.interrupting = false;
         self.preview = LivePreview::default();
         self.bump();
@@ -438,6 +446,7 @@ impl ConversationStore {
                     || recovered_live
                     || cleared_preview;
                 self.running = effective_running;
+                self.active_turn = running;
                 if let Some(queue) = self.queue.as_mut() {
                     queue.running = effective_running;
                 }
@@ -469,6 +478,7 @@ impl ConversationStore {
                 let started_running = !*incomplete && !self.running;
                 if started_running {
                     self.running = true;
+                    self.active_turn = true;
                 }
                 let changed = apply_preview(&mut self.preview, update);
                 if first || started_running || recovered_live {
@@ -509,6 +519,7 @@ impl ConversationStore {
                     activity.state == crate::conversation::ToolState::Running && !self.running;
                 if started_running {
                     self.running = true;
+                    self.active_turn = true;
                 }
                 apply_preview(&mut self.preview, update);
                 if first || started_running || recovered_live {
@@ -587,6 +598,7 @@ impl ConversationStore {
                 {
                     return Vec::new();
                 }
+                self.active_turn = false;
                 let preview_changed = apply_preview(&mut self.preview, update);
                 let had_preview = !self.preview.is_empty();
                 self.preview = LivePreview::default();
@@ -698,8 +710,14 @@ impl ConversationStore {
                 send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
             });
             self.running = queue.running || has_in_flight_turn_send;
+            if queue.running {
+                self.active_turn = true;
+            } else if !self.running {
+                self.active_turn = false;
+            }
         } else if queue.running {
             self.running = true;
+            self.active_turn = true;
         }
         self.queue = Some(queue_view(queue));
         self.queue_status = LoadStatus::Ready;
@@ -885,6 +903,7 @@ impl ConversationStore {
         }
         if deferred {
             self.running = false;
+            self.active_turn = false;
             if let Some(queue) = self.queue.as_mut() {
                 queue.running = false;
             }
@@ -904,6 +923,7 @@ impl ConversationStore {
         ) && self.running
         {
             self.running = false;
+            self.active_turn = false;
             if let Some(queue) = self.queue.as_mut() {
                 queue.running = false;
             }
@@ -982,9 +1002,10 @@ impl ConversationStore {
         ) && delivery != Some(AppDeliveryChoice::Queue);
         if accepted_turn {
             self.running = !should_interrupt;
+            self.active_turn = !should_interrupt;
         } else if status == AppCommandStatus::Rejected
             && delivery != Some(AppDeliveryChoice::Queue)
-            && !self.newer_turn_settled()
+            && !self.active_turn
         {
             self.running = self.in_flight_sends.values().any(|send| {
                 send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
@@ -1090,7 +1111,6 @@ impl ConversationStore {
 
     pub(crate) fn fail_send(&mut self, client_id: &str, error: &AppError) {
         let terminal = !matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout);
-        let newer_turn_settled = self.newer_turn_settled();
         let in_flight = if terminal {
             self.in_flight_sends.remove(client_id)
         } else {
@@ -1112,7 +1132,7 @@ impl ConversationStore {
             }
         }
         if let Some(send) = in_flight {
-            if terminal && send.delivery != AppDeliveryChoice::Queue && !newer_turn_settled {
+            if terminal && send.delivery != AppDeliveryChoice::Queue && !self.active_turn {
                 self.running = self.in_flight_sends.values().any(|other| {
                     other.delivery != AppDeliveryChoice::Queue && !other.interrupt_after_send
                 });
@@ -1148,14 +1168,6 @@ impl ConversationStore {
 
     pub(crate) fn command_status(&self) -> AppCommandStatus {
         self.command.status
-    }
-
-    fn newer_turn_settled(&self) -> bool {
-        self.command.status == AppCommandStatus::Settled
-            && matches!(
-                self.command.delivery,
-                Some(AppDeliveryChoice::Send | AppDeliveryChoice::Steer)
-            )
     }
 
     // -- approvals and questions -------------------------------------------
@@ -1228,6 +1240,7 @@ impl ConversationStore {
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
+        self.active_turn = false;
         self.interrupting = false;
         self.selected_delivery = None;
         self.timeline.clear();
@@ -2133,6 +2146,19 @@ mod tests {
         assert!(
             !store.snapshot().running,
             "a queued newer send must not keep a failed running send active"
+        );
+    }
+
+    #[test]
+    fn a_queued_send_does_not_disable_the_settled_turn_guard() {
+        let (mut store, older) = settled_newer_turn();
+        let _queued = store.begin_send("third", 5, AppDeliveryChoice::Queue);
+        assert!(store.snapshot().running);
+
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        assert!(
+            store.snapshot().running,
+            "a queued send must not let an older failure clear the settled turn"
         );
     }
 
