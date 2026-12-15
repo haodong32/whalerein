@@ -1,8 +1,53 @@
 use serde_json::json;
-use whalerein_core::api::{AccountState, ClientService, Core, CoreResult, DeviceAccess};
+use whalerein_core::api::{
+    AccountState, ClientService, ClientStatus, Core, CoreResult, DeviceAccess,
+};
 
 use crate::cli::Command;
 use crate::output::{account_hosts_data, render_account_hosts, CliOutcome};
+
+fn render_account_status(status: &ClientStatus) -> String {
+    let label = match status.service {
+        ClientService::WhaleReinCloud => "WhaleRein Cloud",
+        ClientService::Standalone => "Standalone",
+    };
+    let account_state = match status.account_state {
+        AccountState::NotApplicable => "not applicable",
+        AccountState::SignedIn => "signed in",
+        AccountState::SignedOut if status.remote_signout_pending => {
+            "signed out (remote sign-out pending)"
+        }
+        AccountState::SignedOut => "signed out",
+    };
+    let device_access = match status.device_access {
+        DeviceAccess::Unpaired => "unpaired",
+        DeviceAccess::Ready => "ready",
+        DeviceAccess::RevocationPending => "revocation pending",
+        DeviceAccess::Revoked => "revoked",
+        DeviceAccess::Unavailable => "unavailable",
+        DeviceAccess::SignInRequired => "sign in to access Hosts",
+    };
+    let environment_suffix = status
+        .testing_environment
+        .map_or_else(String::new, |value| format!(" ({value}, testing)"));
+    let signout_notice = if status.remote_signout_pending
+        && matches!(status.account_state, AccountState::SignedIn)
+    {
+        "\nPrevious remote sign-out is pending."
+    } else {
+        ""
+    };
+    let config = crate::output::sanitize_field(&status.config.display().to_string());
+    let data_dir = crate::output::sanitize_field(&status.data_dir.display().to_string());
+    let default_host =
+        crate::output::sanitize_field(status.default_host.as_deref().unwrap_or("none"));
+    format!(
+        "Configuration: {}\nData directory: {}\nService: {label}{environment_suffix}\nAccount: {account_state}\nDevice access: {device_access}\nDefault Host: {}{signout_notice}",
+        config,
+        data_dir,
+        default_host,
+    )
+}
 
 pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome> {
     Ok(match command {
@@ -21,42 +66,7 @@ pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome
         }
         Command::AccountStatus => {
             let status = core.status().await?;
-            let label = match status.service {
-                ClientService::WhaleReinCloud => "WhaleRein Cloud",
-                ClientService::Standalone => "Standalone",
-            };
-            let account_state = match status.account_state {
-                AccountState::NotApplicable => "not applicable",
-                AccountState::SignedIn => "signed in",
-                AccountState::SignedOut if status.remote_signout_pending => {
-                    "signed out (remote sign-out pending)"
-                }
-                AccountState::SignedOut => "signed out",
-            };
-            let device_access = match status.device_access {
-                DeviceAccess::Unpaired => "unpaired",
-                DeviceAccess::Ready => "ready",
-                DeviceAccess::RevocationPending => "revocation pending",
-                DeviceAccess::Revoked => "revoked",
-                DeviceAccess::Unavailable => "unavailable",
-                DeviceAccess::SignInRequired => "sign in to access Hosts",
-            };
-            let environment_suffix = status
-                .testing_environment
-                .map_or_else(String::new, |value| format!(" ({value}, testing)"));
-            let signout_notice = if status.remote_signout_pending
-                && matches!(status.account_state, AccountState::SignedIn)
-            {
-                "\nPrevious remote sign-out is pending."
-            } else {
-                ""
-            };
-            let human = format!(
-                "Configuration: {}\nData directory: {}\nService: {label}{environment_suffix}\nAccount: {account_state}\nDevice access: {device_access}\nDefault Host: {}{signout_notice}",
-                status.config.display(),
-                status.data_dir.display(),
-                status.default_host.as_deref().unwrap_or("none"),
-            );
+            let human = render_account_status(&status);
             let data = json!(status);
             CliOutcome::success(command, data, human)
         }
@@ -133,4 +143,29 @@ pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome
         }
         _ => unreachable!("only account commands are dispatched here"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn account_status_sanitizes_paths_and_default_host() {
+        let status = ClientStatus {
+            config: PathBuf::from("fixture-\u{1b}[31mconfig"),
+            data_dir: PathBuf::from("fixture-\u{1b}[31mdata"),
+            service: ClientService::WhaleReinCloud,
+            testing_environment: None,
+            instance_id: None,
+            account_state: AccountState::SignedOut,
+            remote_signout_pending: false,
+            default_host: Some("host-\u{1b}[31mname".into()),
+            device_access: DeviceAccess::Unpaired,
+        };
+        let human = render_account_status(&status);
+        assert!(!human.contains('\u{1b}'), "{human}");
+        assert!(human.contains("Configuration: fixture-config"), "{human}");
+        assert!(human.contains("Default Host: host-name"), "{human}");
+    }
 }
