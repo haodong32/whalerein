@@ -66,6 +66,12 @@ function sessionSummary(row, state) {
 
 export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
+  const modelController = ctx.get?.('modelController') ?? ctx.modelController
+  const readModelCatalog = typeof modelController?.catalog === 'function'
+    ? () => modelController.catalog()
+    : typeof controller?.modelCatalog === 'function'
+      ? () => controller.modelCatalog()
+      : null
   const methods = {}
   const lifecycle = observeLifecycle(ctx)
   const waits = new WeakMap()
@@ -333,43 +339,45 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
     bind('session.unwatch', [], watches.unwatch)
   }
 
-  bind('model.list', ['modelCatalog'], async () => {
-    const catalog = await controller.modelCatalog()
-    const failures = (catalog.failures ?? []).map(failure => ({ id: failure.id, name: failure.name, code: 'unavailable' }))
-    return {
-      default_selection: normalizeSelection(catalog.default),
-      groups: catalog.groups,
-      failures,
-      effect_scope: MODEL_EFFECT,
-      complete: failures.length === 0,
-    }
-  })
+  if (readModelCatalog) {
+    bind('model.list', [], async () => {
+      const catalog = await readModelCatalog()
+      const failures = (catalog.failures ?? []).map(failure => ({ id: failure.id, name: failure.name, code: 'unavailable' }))
+      return {
+        default_selection: normalizeSelection(catalog.default),
+        groups: catalog.groups,
+        failures,
+        effect_scope: MODEL_EFFECT,
+        complete: failures.length === 0,
+      }
+    })
 
-  bind('model.read', ['projections', 'modelCatalog'], async (params, client) => {
-    const projection = await controller.projections({ sessionId: sessionIdOf(params) }, client.signal)
-    if (projection == null) throw rpcError(ERROR.NOT_FOUND, 'session not found')
-    const selection = projection.values?.modelSelection
-    if (projection.kind !== 'sequenced' || !selection ||
-        !Object.hasOwn(selection, 'next') || !Object.hasOwn(selection, 'lastUsed')) {
-      throw rpcError(ERROR.UNAVAILABLE, 'model projection unavailable')
-    }
-    const next = normalizeSelection(selection.next)
-    const lastUsed = normalizeSelection(selection.lastUsed)
-    if ((selection.next != null && next === null) || (selection.lastUsed != null && lastUsed === null)) {
-      throw rpcError(ERROR.UNAVAILABLE, 'model projection is invalid')
-    }
-    const equal = next !== null && lastUsed !== null &&
-      next.provider === lastUsed.provider && next.model === lastUsed.model && next.effort === lastUsed.effort
-    const catalog = await controller.modelCatalog()
-    return {
-      pending: equal ? null : next,
-      last_used: lastUsed,
-      default_selection: normalizeSelection(catalog.default),
-      default_is_fallback: next === null,
-      next,
-      pending_known: !equal,
-    }
-  })
+    bind('model.read', ['projections'], async (params, client) => {
+      const projection = await controller.projections({ sessionId: sessionIdOf(params) }, client.signal)
+      if (projection == null) throw rpcError(ERROR.NOT_FOUND, 'session not found')
+      const selection = projection.values?.modelSelection
+      if (projection.kind !== 'sequenced' || !selection ||
+          !Object.hasOwn(selection, 'next') || !Object.hasOwn(selection, 'lastUsed')) {
+        throw rpcError(ERROR.UNAVAILABLE, 'model projection unavailable')
+      }
+      const next = normalizeSelection(selection.next)
+      const lastUsed = normalizeSelection(selection.lastUsed)
+      if ((selection.next != null && next === null) || (selection.lastUsed != null && lastUsed === null)) {
+        throw rpcError(ERROR.UNAVAILABLE, 'model projection is invalid')
+      }
+      const equal = next !== null && lastUsed !== null &&
+        next.provider === lastUsed.provider && next.model === lastUsed.model && next.effort === lastUsed.effort
+      const catalog = await readModelCatalog()
+      return {
+        pending: equal ? null : next,
+        last_used: lastUsed,
+        default_selection: normalizeSelection(catalog.default),
+        default_is_fallback: next === null,
+        next,
+        pending_known: !equal,
+      }
+    })
+  }
 
   bind('model.select', ['selectModel'], async params => {
     const sessionId = sessionIdOf(params)
@@ -378,7 +386,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
     const reasoningEffort = params.effort === undefined ? undefined : requiredString(params.effort, 'effort')
     // A reported provider failure can be rejected before calling selectModel.
     // An unavailable catalog alone does not establish whether the choice works.
-    const catalog = await Promise.resolve().then(() => controller.modelCatalog?.()).catch(() => null)
+    const catalog = await Promise.resolve().then(() => readModelCatalog?.()).catch(() => null)
     if (catalog?.failures?.some(failure => failure.id === provider)) {
       throw rpcError(ERROR.INVALID_PARAMS, 'model provider is unavailable')
     }
