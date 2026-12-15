@@ -611,6 +611,10 @@ impl Core {
             && self.instance.as_ref().is_some_and(|i| i.cloud.is_some())
         {
             let _ = self.refresh_cloud_host_route(host_id).await;
+            let core = self.clone();
+            tokio::spawn(async move {
+                let _ = core.probe_and_report_node_quality(false).await;
+            });
         }
         let regional = self.cloud_transport().await?;
         self.host_connection_with(host_id, regional).await
