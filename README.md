@@ -160,8 +160,7 @@ Run `git config core.hooksPath tools/hooks` once to enable the `commit-msg` chec
 - TLS is mandatory for public HTTPS and WebSocket. The development plaintext WebSocket
   listener is loopback-only; disable it (`bind = 0`) in production.
 - Access terminates the WebSocket data plane in-process; there is no broker image.
-- Internal routes require a fixed internal token that must differ from
-  the admin token. All deployment secrets live in mode-0600 environment files.
+- All deployment secrets live in mode-0600 environment files.
 - Development certificates are generated into `.data/certs` (gitignored) and
   must never be used in production.
 - See [AGENTS.md](AGENTS.md) for repository-wide rules.
