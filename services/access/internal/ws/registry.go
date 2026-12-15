@@ -247,7 +247,11 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 		case <-waitCh:
 		}
 	}
-	acks := make([]<-chan struct{}, 0, len(subscribers))
+	type ackWait struct {
+		ack    <-chan struct{}
+		closed <-chan struct{}
+	}
+	acks := make([]ackWait, 0, len(subscribers))
 	for _, conn := range subscribers {
 		if conn.isClosed() {
 			continue
@@ -256,14 +260,16 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 		if !ok || ack == nil {
 			continue
 		}
-		acks = append(acks, ack)
+		acks = append(acks, ackWait{ack: ack, closed: conn.closed})
 	}
 	if len(subscribers) > 0 && len(acks) == 0 {
 		return false
 	}
-	for _, ack := range acks {
+	for _, wait := range acks {
 		select {
-		case <-ack:
+		case <-wait.ack:
+		case <-wait.closed:
+			return false
 		case <-ctx.Done():
 			return false
 		}
@@ -310,6 +316,14 @@ func (r *Registry) setInboundHandler(handler func(ServerMessage)) {
 // delivered directly to that Host's live connections without requiring the Host
 // to send per-device SUBSCRIBE frames.
 func (r *Registry) publishPresence(principal Principal, online bool) {
+	if !online {
+		r.mu.RLock()
+		stillOnline := r.onlineLocked(principal)
+		r.mu.RUnlock()
+		if stillOnline {
+			return
+		}
+	}
 	channels := presenceChannels(principal)
 	body := []byte{0}
 	if online {

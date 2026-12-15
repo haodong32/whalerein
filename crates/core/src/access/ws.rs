@@ -184,8 +184,16 @@ impl Frame {
         let kind = FrameType::from_wire(cursor.u8()?)
             .ok_or_else(|| AccessError::protocol("unknown frame type"))?;
         let flags = cursor.u16()?;
+        if flags & !FLAG_RELIABLE != 0 {
+            return Err(AccessError::protocol("unknown frame flags"));
+        }
         let message_id = cursor.u64()?;
         let seq = cursor.u64()?;
+        if seq != 0 {
+            return Err(AccessError::protocol(
+                "reserved frame sequence must be zero",
+            ));
+        }
         let deadline_unix_ms = cursor.u64()?;
         let error_code = cursor.u32()?;
         let channel = cursor.string16()?;
@@ -1218,6 +1226,8 @@ impl DeviceWsClient {
             self.settings.ping_interval,
         );
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let idle_timeout = self.settings.ping_interval.saturating_mul(3);
+        let mut last_activity = tokio::time::Instant::now();
         let mut reauth = self.settings.reauth_interval.map(|interval| {
             let mut timer =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -1250,6 +1260,7 @@ impl DeviceWsClient {
                     };
                     match message {
                         WsMessage::Binary(bytes) => {
+                            last_activity = tokio::time::Instant::now();
                             let frame = match Frame::decode(&bytes) {
                                 Ok(frame) => frame,
                                 Err(error) => {
@@ -1275,9 +1286,13 @@ impl DeviceWsClient {
                             }
                         }
                         WsMessage::Ping(payload) => {
+                            last_activity = tokio::time::Instant::now();
                             if write_message(&mut sink, WsMessage::Pong(payload), WRITE_TIMEOUT).await.is_err() {
                                 return disconnected_from(&AccessError::transport("WebSocket pong failed"));
                             }
+                        }
+                        WsMessage::Pong(_) => {
+                            last_activity = tokio::time::Instant::now();
                         }
                         WsMessage::Close(frame) => {
                             return close_outcome(frame);
@@ -1293,6 +1308,9 @@ impl DeviceWsClient {
                     }
                 }
                 _ = ping.tick() => {
+                    if last_activity.elapsed() >= idle_timeout {
+                        return disconnected_from(&AccessError::transport("WebSocket keepalive timed out"));
+                    }
                     if write_message(&mut sink, WsMessage::Ping(Vec::new().into()), WRITE_TIMEOUT).await.is_err() {
                         return disconnected_from(&AccessError::transport("WebSocket ping failed"));
                     }

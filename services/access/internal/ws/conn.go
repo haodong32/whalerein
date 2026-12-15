@@ -360,6 +360,7 @@ func (c *Conn) writeLoop() {
 func (c *Conn) writeFrame(frame Frame) bool {
 	raw, err := Encode(frame)
 	if err != nil {
+		c.closeWith(websocket.CloseMessageTooBig, "frame encode failed")
 		return false
 	}
 	c.writeMu.Lock()

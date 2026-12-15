@@ -739,7 +739,9 @@ func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
 	if delivered.Channel != DeviceEventChannel("h", "d") || string(delivered.Body) != "hello" {
 		t.Fatalf("delivered = %+v", delivered)
 	}
-	server.Registry().publishPresence(Principal{Kind: KindDevice, DeviceID: "d", HostID: "h"}, false)
+	// Closing the bound Device emits its offline transition directly to the Host.
+	_ = conn.Close()
+	waitConnections(t, server, 1)
 	for {
 		frame := readFrame(t, host, TypeDeliver)
 		if frame.Channel == DevicePresenceChannel("d") && len(frame.Body) == 1 && frame.Body[0] == 0 {
@@ -797,5 +799,32 @@ func TestOverlappingDeviceReconnectDoesNotEmitSpuriousOffline(t *testing.T) {
 		if frame.Channel == DevicePresenceChannel("d") && len(frame.Body) == 1 && frame.Body[0] == 0 {
 			break
 		}
+	}
+}
+
+func TestPublishAcknowledgedFailsFastWhenPeerCloses(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	host := dial(t, wsURL, "host:h:host-credential")
+	waitConnections(t, server, 1)
+
+	// Close the host shortly after publishAcknowledged starts waiting on ACK.
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_ = host.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if server.Registry().publishAcknowledged(ctx, HostRequestChannel("h"), []byte("payload"), "corr", time.Time{}, 0) {
+		t.Fatal("expected publishAcknowledged to fail when host closes before ACK")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("publishAcknowledged took %v instead of failing fast on disconnect", elapsed)
 	}
 }

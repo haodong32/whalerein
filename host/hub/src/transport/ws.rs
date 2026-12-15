@@ -38,6 +38,9 @@ const MAX_FRAME: usize = 1 << 20;
 const DEFAULT_PATH: &str = "/v1/ws";
 /// A stalled socket must not wedge the writer; the connection reconnects.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// RFC 6455 Ping cadence and idle timeout for half-open TCP detection.
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Outbound reliable publishes are retried this many times before the
 /// connection is recycled (Access re-publishes rows without a result).
 const MAX_PUBLISH_ATTEMPTS: u32 = 5;
@@ -514,6 +517,12 @@ pub async fn run(
         let mut ack_check = tokio::time::interval(publish_retry_interval());
         ack_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + PING_INTERVAL,
+            PING_INTERVAL,
+        );
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_activity = tokio::time::Instant::now();
         // Access auto-subscribes the Host's fixed channels (request, self-status,
         // presence) on WS handshake and directly routes bound device presence
         // transitions to this Host, so the Host never sends SUBSCRIBE frames.
@@ -637,6 +646,21 @@ pub async fn run(
                         }
                     }
                 }
+                _ = ping.tick() => {
+                    if last_activity.elapsed() >= IDLE_TIMEOUT {
+                        logging::warn(
+                            LogFields::new("transport", "keepalive_timeout")
+                                .with_error_code("transport_keepalive_timeout"),
+                            "WebSocket keepalive timed out; recycling the connection",
+                        );
+                        router.note_cloud_lost();
+                        break;
+                    }
+                    if writer_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        router.note_cloud_lost();
+                        break;
+                    }
+                }
                 _ = writer_failure.notified() => {
                     // The writer stopped (socket error or write timeout). Queued
                     // sends would fail, so recycle the connection instead of
@@ -648,6 +672,7 @@ pub async fn run(
                     let Some(Ok(message)) = message else { break };
                     match message {
                         Message::Binary(bytes) => {
+                            last_activity = tokio::time::Instant::now();
                             let Ok(frame) = Frame::decode(bytes.as_ref()) else {
                                 break;
                             };
@@ -765,7 +790,11 @@ pub async fn run(
                             break;
                         }
                         Message::Ping(payload) => {
+                            last_activity = tokio::time::Instant::now();
                             let _ = writer_tx.send(Message::Pong(payload)).await;
+                        }
+                        Message::Pong(_) => {
+                            last_activity = tokio::time::Instant::now();
                         }
                         _ => {}
                     }
@@ -955,9 +984,12 @@ async fn connect(
         .tls
         .as_ref()
         .map(|tls| Connector::Rustls(Arc::clone(tls)));
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
     match tokio::time::timeout(
         Duration::from_secs(15),
-        tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector),
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(ws_config), true, connector),
     )
     .await
     {
