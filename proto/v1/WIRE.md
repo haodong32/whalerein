@@ -289,11 +289,11 @@ whalerein/v1/pairing|{host_id}|{token_hash_hex}|{claim_id}
 ### Step 1: HELLO
 
 `POST /v1/pairing/claims` with `PairingClaimRequest{phase=HELLO, claim_id,
-device_id, noise_message=msg1, protocol_version}`. Access verifies the token,
+device_id, handshake_message=msg1, protocol_version}`. Access verifies the token,
 host binding, expiry and failure budget, requires the host to be online, and
 forwards a `HostRequest{kind=PAIRING_CLAIM, body=PairingClaim{HELLO,
-token_hash, noise_message}}` to the host. The host consumes msg1, returns
-`PairingClaimResult{noise_message=msg2, host_public_key,
+token_hash, handshake_message}}` to the host. The host consumes msg1, returns
+`PairingClaimResult{handshake_message=msg2, host_public_key,
 host_fingerprint}`. HELLO is relayed with legacy framing so an unknown peer can
 bootstrap; Access then requires the host to advertise pairing support before
 it will create a grant. Access persists the public reply and request digest in

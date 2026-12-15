@@ -84,7 +84,7 @@ impl HostRouter {
                         "too many pending handshakes",
                     );
                 }
-                if claim.noise_message.is_empty() {
+                if claim.handshake_message.is_empty() {
                     return self.reply(
                         &request,
                         OnlineStatus::Rejected,
@@ -97,7 +97,7 @@ impl HostRouter {
                     &claim.token_hash,
                     &claim.claim_id,
                 );
-                let incoming = match IncomingHello::parse(&prologue, &claim.noise_message) {
+                let incoming = match IncomingHello::parse(&prologue, &claim.handshake_message) {
                     Ok(incoming) => incoming,
                     Err(_) => {
                         return self.reply(
@@ -169,7 +169,7 @@ impl HostRouter {
                         },
                     );
                 let result = PairingClaimResult {
-                    noise_message: message,
+                    handshake_message: message,
                     host_public_key: self.identity.authorization_public_key().to_vec(),
                     host_pq_public_key: self.identity.pq_public_key().to_vec(),
                     host_fingerprint: self.fingerprint(),
@@ -186,7 +186,7 @@ impl HostRouter {
                 result_host
             }
             PairingPhase::Finish => {
-                if claim.noise_message.is_empty() {
+                if claim.handshake_message.is_empty() {
                     return self.reply(
                         &request,
                         OnlineStatus::Rejected,
@@ -218,7 +218,7 @@ impl HostRouter {
                         "pairing claim changed",
                     );
                 }
-                let (session, payload) = match pending.handshake.finish(&claim.noise_message) {
+                let (session, payload) = match pending.handshake.finish(&claim.handshake_message) {
                     Ok(finish) => finish,
                     Err(_) => {
                         return self.reply(
@@ -328,7 +328,7 @@ impl HostRouter {
                         device_id: claim.device_id.clone(),
                         public_key: remote.to_vec(),
                         auth_hash: finish.device_auth_hash,
-                        finish_hash: sha256_bytes(&claim.noise_message).to_vec(),
+                        finish_hash: sha256_bytes(&claim.handshake_message).to_vec(),
                         token_hash: pending.token_hash,
                         display_name,
                         platform,
@@ -379,7 +379,7 @@ impl HostRouter {
                         },
                     );
                 let result = PairingClaimResult {
-                    noise_message: Vec::new(),
+                    handshake_message: Vec::new(),
                     host_public_key: self.identity.authorization_public_key().to_vec(),
                     host_pq_public_key: self.identity.pq_public_key().to_vec(),
                     host_fingerprint: self.fingerprint(),
@@ -591,7 +591,7 @@ impl HostRouter {
             authorized: true,
             device_auth_hash: completed.device_auth_hash,
             grant_id: grant.grant_id,
-            noise_message: Vec::new(),
+            handshake_message: Vec::new(),
             status: whalerein_proto::PairingClaimStatus::Committed as i32,
         };
         let mut host = self.reply_empty(request, OnlineStatus::Succeeded);

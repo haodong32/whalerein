@@ -282,7 +282,7 @@ func defaultPairingAnswers(req *whalereinv1.HostRequest) (*whalereinv1.HostResul
 	var result whalereinv1.PairingClaimResult
 	switch claim.GetPhase() {
 	case whalereinv1.PairingPhase_PAIRING_PHASE_HELLO:
-		result = whalereinv1.PairingClaimResult{NoiseMessage: []byte("msg2"), HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ}
+		result = whalereinv1.PairingClaimResult{HandshakeMessage: []byte("msg2"), HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ}
 	case whalereinv1.PairingPhase_PAIRING_PHASE_FINISH:
 		result = whalereinv1.PairingClaimResult{DeviceId: claim.GetDeviceId(), DevicePublicKey: testDeviceEd, DevicePqPublicKey: testDevicePQ, HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ, DeviceAuthHash: claim.DeviceAuthHash, Status: statusApproved, GrantId: "grant_fixture"}
 	case whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE, whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT:
@@ -309,14 +309,14 @@ func (f *fixture) invite(t *testing.T) (*whalereinv1.PairingInvitation, string) 
 func helloRequest(token, claimID, deviceID string) *whalereinv1.PairingClaimRequest {
 	return &whalereinv1.PairingClaimRequest{
 		Token: token, ClaimId: claimID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
-		NoiseMessage: []byte("msg1"), DeviceId: deviceID, ProtocolVersion: 1,
+		HandshakeMessage: []byte("msg1"), DeviceId: deviceID, ProtocolVersion: 1,
 	}
 }
 
 func finishRequest(token, claimID, deviceID string) *whalereinv1.PairingClaimRequest {
 	return &whalereinv1.PairingClaimRequest{
 		Token: token, ClaimId: claimID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH,
-		NoiseMessage: []byte("msg3"), DeviceId: deviceID, ProtocolVersion: 1, Confirmed: true, DeviceToken: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)),
+		HandshakeMessage: []byte("msg3"), DeviceId: deviceID, ProtocolVersion: 1, Confirmed: true, DeviceToken: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)),
 	}
 }
 
@@ -488,7 +488,7 @@ func TestClaimRejectsInvalidExpiredUsedInvitationsAndUnconfirmedFinish(t *testin
 		"rejects claim without invitation token":               func(r *whalereinv1.PairingClaimRequest) { r.Token = "" },
 		"rejects claim without claim ID":                       func(r *whalereinv1.PairingClaimRequest) { r.ClaimId = "" },
 		"rejects claim without device ID":                      func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = "" },
-		"rejects pairing claim without Noise message":          func(r *whalereinv1.PairingClaimRequest) { r.NoiseMessage = nil },
+		"rejects pairing claim without Noise message":          func(r *whalereinv1.PairingClaimRequest) { r.HandshakeMessage = nil },
 		"rejects unspecified pairing phase":                    func(r *whalereinv1.PairingClaimRequest) { r.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_UNSPECIFIED },
 		"rejects client claim using host-only authorize phase": func(r *whalereinv1.PairingClaimRequest) { r.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE },
 		"rejects unsupported pairing protocol version":         func(r *whalereinv1.PairingClaimRequest) { r.ProtocolVersion = 2 },
@@ -543,7 +543,7 @@ func TestHelloClaimForwardsNoiseAndReturnsHostResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.GetPhase() != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO || !bytes.Equal(response.GetNoiseMessage(), []byte("msg2")) ||
+	if response.GetPhase() != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO || !bytes.Equal(response.GetHandshakeMessage(), []byte("msg2")) ||
 		response.GetHostFingerprint() != testHostFingerprint || response.GetHostId() != "h1" {
 		t.Fatalf("response = %+v", response)
 	}
@@ -1153,7 +1153,7 @@ func TestPairingReplayAndCommitRecoveryPreserveIdentity(t *testing.T) {
 		t.Fatal("finish replay changed outcome")
 	}
 	wrong := proto.Clone(finish).(*whalereinv1.PairingClaimRequest)
-	wrong.NoiseMessage = []byte("different-proof")
+	wrong.HandshakeMessage = []byte("different-proof")
 	if _, err := f.service.Claim(ctx, wrong); !errors.Is(err, ErrInvalidClaim) {
 		t.Fatal("different finish proof reused receipt")
 	}

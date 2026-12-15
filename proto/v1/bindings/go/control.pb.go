@@ -2628,7 +2628,7 @@ const file_control_proto_rawDesc = "" +
 	"\rNodeReportAck\x12-\n" +
 	"\x13received_at_unix_ms\x18\x01 \x01(\x03R\x10receivedAtUnixMs\x12-\n" +
 	"\x12placement_eligible\x18\x02 \x01(\bR\x11placementEligible\x12)\n" +
-	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\xd0\x06\n" +
+	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\xb9\x06\n" +
 	"\x0fHostRouteAttach\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x18\n" +
@@ -2654,7 +2654,7 @@ const file_control_proto_rawDesc = "" +
 	"\x12summary_at_unix_ms\x18\x13 \x01(\x03R\x0fsummaryAtUnixMs\x12<\n" +
 	"\x1bsummary_received_at_unix_ms\x18\x14 \x01(\x03R\x17summaryReceivedAtUnixMs\x12+\n" +
 	"\x12host_pq_public_key\x18\x15 \x01(\fR\x0fhostPqPublicKey\x12*\n" +
-	"\x11host_pq_signature\x18\x16 \x01(\fR\x0fhostPqSignatureJ\x04\b\f\x10\rR\x15host_noise_public_key\"\x9d\x02\n" +
+	"\x11host_pq_signature\x18\x16 \x01(\fR\x0fhostPqSignatureJ\x04\b\f\x10\r\"\x9d\x02\n" +
 	"\tHostRoute\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x17\n" +
@@ -2762,14 +2762,14 @@ const file_control_proto_rawDesc = "" +
 	"\x05nonce\x18\x12 \x01(\fR\x05nonce\x12\x15\n" +
 	"\x06key_id\x18\x13 \x01(\tR\x05keyId\x12\x1c\n" +
 	"\tsignature\x18\x14 \x01(\fR\tsignature\x127\n" +
-	"\x18session_proof_public_key\x18\x15 \x01(\fR\x15sessionProofPublicKey\"\xc8\x02\n" +
+	"\x18session_proof_public_key\x18\x15 \x01(\fR\x15sessionProofPublicKey\"\xb1\x02\n" +
 	"\x15HostEnrollmentRequest\x12I\n" +
 	"\rauthorization\x18\x01 \x01(\v2#.whalerein.v1.ExternalAuthorizationR\rauthorization\x12!\n" +
 	"\foperation_id\x18\x02 \x01(\tR\voperationId\x12\x17\n" +
 	"\ahost_id\x18\x03 \x01(\tR\x06hostId\x125\n" +
 	"\x17host_signing_public_key\x18\x04 \x01(\fR\x14hostSigningPublicKey\x12'\n" +
 	"\x0fproof_signature\x18\x06 \x01(\fR\x0eproofSignature\x12+\n" +
-	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06R\x15host_noise_public_key\"\xe5\x01\n" +
+	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06\"\xe5\x01\n" +
 	"\x0eHostCredential\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x15\n" +
 	"\x06ws_url\x18\x02 \x01(\tR\x05wsUrl\x12\x1a\n" +
@@ -2777,7 +2777,7 @@ const file_control_proto_rawDesc = "" +
 	"\bpassword\x18\x04 \x01(\tR\bpassword\x12\x17\n" +
 	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12 \n" +
 	"\vincarnation\x18\x06 \x01(\tR\vincarnation\x120\n" +
-	"\x14authority_public_key\x18\a \x01(\fR\x12authorityPublicKey\"\xed\x04\n" +
+	"\x14authority_public_key\x18\a \x01(\fR\x12authorityPublicKey\"\xd6\x04\n" +
 	"\x14HostEnrollmentStatus\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12/\n" +
@@ -2791,7 +2791,7 @@ const file_control_proto_rawDesc = "" +
 	" \x01(\tR\fremovalState\x120\n" +
 	"\x14removal_operation_id\x18\v \x01(\tR\x12removalOperationId\x12<\n" +
 	"\x1bremoval_enforced_at_unix_ms\x18\f \x01(\x03R\x17removalEnforcedAtUnixMs\x12+\n" +
-	"\x12host_pq_public_key\x18\r \x01(\fR\x0fhostPqPublicKeyJ\x04\b\a\x10\bR\x15host_noise_public_key\"\x92\x01\n" +
+	"\x12host_pq_public_key\x18\r \x01(\fR\x0fhostPqPublicKeyJ\x04\b\a\x10\b\"\x92\x01\n" +
 	"\x16HostEnrollmentResponse\x12:\n" +
 	"\x06status\x18\x01 \x01(\v2\".whalerein.v1.HostEnrollmentStatusR\x06status\x12<\n" +
 	"\n" +

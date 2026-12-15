@@ -1021,7 +1021,7 @@
                   "type": "PairingPhase",
                   "id": 3
                 },
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 4
                 },
@@ -1057,7 +1057,7 @@
                   "type": "PairingPhase",
                   "id": 3
                 },
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 4
                 },
@@ -1121,7 +1121,7 @@
                   "type": "PairingPhase",
                   "id": 3
                 },
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 4
                 },
@@ -1161,7 +1161,7 @@
             },
             "PairingClaimResult": {
               "fields": {
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 1
                 },
@@ -1342,9 +1342,6 @@
                   14,
                   14
                 ],
-                "authorization_public_key",
-                "route_signing_public_key",
-                "route_noise_public_key",
                 [
                   4,
                   4
@@ -4610,8 +4607,7 @@
                 [
                   12,
                   12
-                ],
-                "host_noise_public_key"
+                ]
               ]
             },
             "HostRoute": {
@@ -5072,8 +5068,7 @@
                 [
                   5,
                   5
-                ],
-                "host_noise_public_key"
+                ]
               ]
             },
             "HostCredential": {
@@ -5171,8 +5166,7 @@
                 [
                   7,
                   7
-                ],
-                "host_noise_public_key"
+                ]
               ]
             },
             "HostEnrollmentResponse": {

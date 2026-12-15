@@ -526,14 +526,14 @@ impl PairingInitiator {
             display_name: sanitize_display_name(display_name),
             os: sanitize_os(std::env::consts::OS),
         };
-        let (session, noise_message) =
+        let (session, handshake_message) =
             Initiator::start(&prologue, &hello.encode_to_vec(), &ephemeral_seed)?;
 
         let request = PairingClaimRequest {
             token: uri.token.clone(),
             claim_id: claim_id.clone(),
             phase: PairingPhase::Hello as i32,
-            noise_message,
+            handshake_message,
             device_id: device_id.clone(),
             protocol_version: PROTOCOL_VERSION,
             confirmed: false,
@@ -595,13 +595,13 @@ impl PairingInitiator {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
-        if response.noise_message.is_empty() {
+        if response.handshake_message.is_empty() {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
 
         let session = self.session.take().ok_or(PairingError::InvalidState)?;
-        let authenticated = match session.receive(&response.noise_message) {
+        let authenticated = match session.receive(&response.handshake_message) {
             Ok(authenticated) => authenticated,
             Err(error) => {
                 self.state = PairingState::Failed;
@@ -676,7 +676,7 @@ impl PairingInitiator {
             .authenticated
             .take()
             .ok_or(PairingError::InvalidState)?;
-        let (_, noise_message) = authenticated.finish(
+        let (_, handshake_message) = authenticated.finish(
             &finish.host_fingerprint,
             &self.identity,
             &finish.encode_to_vec(),
@@ -686,7 +686,7 @@ impl PairingInitiator {
             token: self.token.clone(),
             claim_id: self.claim_id.clone(),
             phase: PairingPhase::Finish as i32,
-            noise_message,
+            handshake_message,
             device_id: self.device_id.clone(),
             protocol_version: self.protocol_version,
             confirmed: true,
@@ -779,7 +779,7 @@ mod tests {
         }
 
         fn read_hello(&mut self, request: &PairingClaimRequest) -> PairingHello {
-            let payload = self.session.read(&request.noise_message).unwrap();
+            let payload = self.session.read(&request.handshake_message).unwrap();
             PairingHello::decode_payload(&payload).unwrap()
         }
 
@@ -797,13 +797,13 @@ mod tests {
                 capabilities: Some(default_capabilities()),
                 host_nonce: random_id(8),
             };
-            let noise_message = self.session.write(&reply.encode_to_vec()).unwrap();
+            let handshake_message = self.session.write(&reply.encode_to_vec()).unwrap();
             let real = fingerprint(self.identity.public_key());
             PairingClaimResponse {
                 claim_id: request.claim_id.clone(),
                 host_id: "host-1".into(),
                 phase: PairingPhase::Hello as i32,
-                noise_message,
+                handshake_message,
                 host_public_key: self.identity.public_key()[..32].to_vec(),
                 host_pq_public_key: self.identity.public_key()[32..].to_vec(),
                 host_fingerprint: if lie_about_fingerprint {
@@ -818,7 +818,7 @@ mod tests {
         }
 
         fn finish_response(&mut self, request: &PairingClaimRequest) -> PairingClaimResponse {
-            let payload = self.session.read(&request.noise_message).unwrap();
+            let payload = self.session.read(&request.handshake_message).unwrap();
             let finish = PairingFinish::decode_payload(&payload).unwrap();
             assert_eq!(finish.device_id, request.device_id);
             PairingClaimResponse {
@@ -1038,7 +1038,7 @@ mod tests {
         let (mut client, hello) =
             PairingInitiator::start(&uri, "device-1", &identity, default_capabilities()).unwrap();
         let mut host = TestHost::new(&uri, client.claim_id());
-        let payload = host.session.read(&hello.noise_message).unwrap();
+        let payload = host.session.read(&hello.handshake_message).unwrap();
         let _hello = PairingHello::decode_payload(&payload).unwrap();
         let reply = PairingHelloReply {
             host_id: "host-1".into(),
@@ -1047,12 +1047,12 @@ mod tests {
             capabilities: Some(default_capabilities()),
             host_nonce: "n".into(),
         };
-        let noise_message = host.session.write(&reply.encode_to_vec()).unwrap();
+        let handshake_message = host.session.write(&reply.encode_to_vec()).unwrap();
         let response = PairingClaimResponse {
             claim_id: hello.claim_id.clone(),
             host_id: "host-1".into(),
             phase: PairingPhase::Hello as i32,
-            noise_message,
+            handshake_message,
             protocol_version: 99,
             ..Default::default()
         };
@@ -1377,7 +1377,7 @@ mod tests {
             claim_id: client.claim_id().to_owned(),
             host_id: uri.host_id.clone(),
             phase: PairingPhase::Hello as i32,
-            noise_message: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            handshake_message: vec![0xDE, 0xAD, 0xBE, 0xEF],
             ..Default::default()
         };
         assert!(matches!(

@@ -1383,7 +1383,7 @@ impl FakeHost {
                     Ok(noise) => noise,
                     Err(_) => return error_response(500, ErrorCode::Internal, "noise failed"),
                 };
-                let payload = match noise.read(&claim.noise_message) {
+                let payload = match noise.read(&claim.handshake_message) {
                     Ok(payload) => payload,
                     Err(_) => return error_response(400, ErrorCode::InvalidArgument, "bad msg1"),
                 };
@@ -1409,7 +1409,7 @@ impl FakeHost {
                         claim_id: claim.claim_id,
                         host_id: self.host_id.clone(),
                         phase: PairingPhase::Hello as i32,
-                        noise_message: message,
+                        handshake_message: message,
                         host_public_key: self.identity.public_key()[..32].to_vec(),
                         host_pq_public_key: self.identity.public_key()[32..].to_vec(),
                         host_fingerprint: crate::security::fingerprint(self.identity.public_key()),
@@ -1425,7 +1425,7 @@ impl FakeHost {
                     Some(noise) => noise,
                     None => return error_response(409, ErrorCode::Conflict, "no hello"),
                 };
-                let payload = match noise.read(&claim.noise_message) {
+                let payload = match noise.read(&claim.handshake_message) {
                     Ok(payload) => payload,
                     Err(_) => return error_response(400, ErrorCode::InvalidArgument, "bad msg3"),
                 };

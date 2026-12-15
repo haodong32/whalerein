@@ -4537,8 +4537,8 @@
           "type_name": "whalerein.v1.PairingPhase"
         },
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -4626,8 +4626,8 @@
           "type_name": "whalerein.v1.PairingPhase"
         },
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -4687,8 +4687,8 @@
           "type_name": "whalerein.v1.PairingPhase"
         },
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -4776,8 +4776,8 @@
     "PairingClaimResult": {
       "fields": [
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 1,
           "repeated": false,
           "type": "TYPE_BYTES"

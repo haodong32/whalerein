@@ -175,3 +175,16 @@ Rationale: remove the retired authority acknowledgement surface
 
 - removed message AuthorityAcknowledgement
 
+## Breaking change accepted
+
+Rationale: Remove retired nodesync.proto and rename legacy noise_message to handshake_message before environment reset
+
+- tag 4 of PairingClaim was reused from noise_message to handshake_message
+- changed json_name of PairingClaim.noise_message: 'noiseMessage' -> 'handshakeMessage'
+- tag 4 of PairingClaimRequest was reused from noise_message to handshake_message
+- changed json_name of PairingClaimRequest.noise_message: 'noiseMessage' -> 'handshakeMessage'
+- tag 4 of PairingClaimResponse was reused from noise_message to handshake_message
+- changed json_name of PairingClaimResponse.noise_message: 'noiseMessage' -> 'handshakeMessage'
+- tag 1 of PairingClaimResult was reused from noise_message to handshake_message
+- changed json_name of PairingClaimResult.noise_message: 'noiseMessage' -> 'handshakeMessage'
+

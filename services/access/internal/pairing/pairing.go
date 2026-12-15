@@ -303,7 +303,7 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 	if request == nil {
 		return nil, ErrInvalidClaim
 	}
-	if (scope == nil && request.GetToken() == "") || len(request.Token) > 4096 || request.GetClaimId() == "" || len(request.ClaimId) > 128 || request.GetDeviceId() == "" || len(request.DeviceId) > 128 || len(request.NoiseMessage) > 64*1024 {
+	if (scope == nil && request.GetToken() == "") || len(request.Token) > 4096 || request.GetClaimId() == "" || len(request.ClaimId) > 128 || request.GetDeviceId() == "" || len(request.DeviceId) > 128 || len(request.HandshakeMessage) > 64*1024 {
 		return nil, ErrInvalidClaim
 	}
 	if request.GetProtocolVersion() != s.cfg.ProtocolVersion {
@@ -319,8 +319,8 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 	if phase != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO && phase != whalereinv1.PairingPhase_PAIRING_PHASE_FINISH {
 		return nil, fmt.Errorf("%w: phase is not accepted over HTTP", ErrInvalidClaim)
 	}
-	if len(request.GetNoiseMessage()) == 0 {
-		return nil, fmt.Errorf("%w: noise_message is required", ErrInvalidClaim)
+	if len(request.GetHandshakeMessage()) == 0 {
+		return nil, fmt.Errorf("%w: handshake_message is required", ErrInvalidClaim)
 	}
 	if phase == whalereinv1.PairingPhase_PAIRING_PHASE_FINISH && !request.GetConfirmed() {
 		return nil, fmt.Errorf("%w: fingerprint confirmation is required", ErrInvalidClaim)
@@ -517,7 +517,7 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 
 	if phase == whalereinv1.PairingPhase_PAIRING_PHASE_HELLO {
 		if opErr == nil {
-			proof := sha256.Sum256(request.NoiseMessage)
+			proof := sha256.Sum256(request.HandshakeMessage)
 			if !bytes.Equal(proof[:], op.HelloHash) {
 				return nil, ErrInvalidClaim
 			}

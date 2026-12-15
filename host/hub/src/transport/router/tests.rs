@@ -701,7 +701,7 @@ async fn exchange_standalone(
         claim_id: claim_id.into(),
         token_hash: token_hash.into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: device.id.clone(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -736,7 +736,7 @@ async fn exchange_standalone(
     let mut payload = vec![0u8; 12288];
     let len = device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let ready = PairingHelloReply::decode(&payload[..len]).unwrap();
     assert_eq!(ready.host_id, "host-1");
@@ -753,7 +753,7 @@ async fn exchange_standalone(
         .write_message(&finish.encode_to_vec(), &mut message)
         .unwrap();
     claim.phase = PairingPhase::Finish as i32;
-    claim.noise_message = message[..len].to_vec();
+    claim.handshake_message = message[..len].to_vec();
     claim.device_auth_hash = auth_hash.clone();
     let result = router
         .handle(request(
@@ -802,7 +802,7 @@ async fn pair_standalone(
     router.decide_pairing(claim_id, true).unwrap();
     let authorize = PairingClaim {
         phase: PairingPhase::Authorize as i32,
-        noise_message: Vec::new(),
+        handshake_message: Vec::new(),
         ..finish
     };
     let result = router
@@ -2170,7 +2170,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
         claim_id: "claim-1".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2198,7 +2198,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
     let mut payload = vec![0u8; 12288];
     let len = device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let ready = PairingHelloReply::decode(&payload[..len]).unwrap();
     assert_eq!(ready.host_id, "host-1");
@@ -2218,7 +2218,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
         claim_id: "claim-1".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2250,7 +2250,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
         claim_id: "claim-1".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Authorize as i32,
-        noise_message: Vec::new(),
+        handshake_message: Vec::new(),
         display_name: "Cloud Phone".into(),
         platform: "ios".into(),
         device_id: PHONE.into(),
@@ -2318,7 +2318,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         claim_id: String::new(),
         token_hash: "h".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: vec![1],
+        handshake_message: vec![1],
         device_id: PHONE.into(),
         device_public_key: vec![0; 32],
         expires_at_unix_ms: 0,
@@ -2344,7 +2344,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         claim_id: "c".into(),
         token_hash: "h".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: vec![1],
+        handshake_message: vec![1],
         device_id: PHONE.into(),
         device_public_key: vec![0; 32],
         expires_at_unix_ms: 1,
@@ -2370,7 +2370,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         claim_id: "missing".into(),
         token_hash: "h".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: vec![1],
+        handshake_message: vec![1],
         device_id: PHONE.into(),
         device_public_key: vec![0; 32],
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -2421,7 +2421,7 @@ async fn pairing_hello_rejects_bad_noise_and_foreign_identity() {
         claim_id: "claim-x".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: vec![7; 16],
+        handshake_message: vec![7; 16],
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2463,7 +2463,7 @@ async fn pairing_hello_rejects_bad_noise_and_foreign_identity() {
         claim_id: "claim-y".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2513,7 +2513,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
         claim_id: "claim-f".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2535,7 +2535,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let finish = PairingFinish {
         device_id: PHONE.into(),
@@ -2551,7 +2551,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
         claim_id: "claim-f".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2707,7 +2707,7 @@ async fn pairing_finish_must_name_the_pending_device() {
         claim_id: "claim-d".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2729,13 +2729,13 @@ async fn pairing_finish_must_name_the_pending_device() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let finish = PairingClaim {
         claim_id: "claim-d".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: vec![1, 2, 3],
+        handshake_message: vec![1, 2, 3],
         device_id: "other".into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -2808,7 +2808,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
         claim_id: "claim-k".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         // The claim names a key that the Noise transcript will not prove.
         device_public_key: vec![9u8; 32],
@@ -2831,7 +2831,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let fingerprint = reply.host_fingerprint.clone();
     let finish = PairingFinish {
@@ -2848,7 +2848,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
         claim_id: "claim-k".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: vec![9u8; 32],
         device_pq_public_key: vec![9u8; 1952],
@@ -3125,7 +3125,7 @@ async fn authorize_and_commit_require_a_staged_candidate() {
             claim_id: "missing".into(),
             token_hash: String::new(),
             phase: phase as i32,
-            noise_message: Vec::new(),
+            handshake_message: Vec::new(),
             device_id: PHONE.into(),
             device_public_key: vec![0; 32],
             expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3200,7 +3200,7 @@ async fn pairing_finish_binds_the_client_credential() {
         claim_id: "claim-c".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3221,7 +3221,7 @@ async fn pairing_finish_binds_the_client_credential() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let fingerprint = reply.host_fingerprint.clone();
     let finish = PairingFinish {
@@ -3238,7 +3238,7 @@ async fn pairing_finish_binds_the_client_credential() {
         claim_id: "claim-c".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3276,7 +3276,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         claim_id: "claim-j".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3318,7 +3318,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         claim_id: "claim-j".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3339,7 +3339,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let len = device
         .handshake
@@ -3347,7 +3347,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         .unwrap();
     let claim = PairingClaim {
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         ..claim
     };
     let result = router
@@ -3391,7 +3391,7 @@ async fn pairing_finish_must_name_the_host() {
         claim_id: "claim-h".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3412,7 +3412,7 @@ async fn pairing_finish_must_name_the_host() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let finish = PairingFinish {
         device_id: PHONE.into(),
@@ -3426,7 +3426,7 @@ async fn pairing_finish_must_name_the_host() {
         .unwrap();
     let claim = PairingClaim {
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         ..claim
     };
     let result = router

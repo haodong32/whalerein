@@ -77,7 +77,6 @@ message HostRouteAttach {
   bytes host_signature = 10;
   bytes host_signing_public_key = 11;
   reserved 12;
-  reserved "host_noise_public_key";
   // True only when the node observed an authenticated Host transport.
   bool node_observed = 13;
   string node_incarnation = 14;
@@ -270,7 +269,6 @@ message HostEnrollmentRequest {
   string host_id = 3;
   bytes host_signing_public_key = 4;
   reserved 5;
-  reserved "host_noise_public_key";
   bytes proof_signature = 6;
   bytes host_pq_public_key = 7;
 }
@@ -306,7 +304,6 @@ message HostEnrollmentStatus {
   string operation_id = 5;
   bytes host_signing_public_key = 6;
   reserved 7;
-  reserved "host_noise_public_key";
   // The credential issuance recorded beside the broker credential hash. A
   // legacy enrollment that never recorded one keeps both fields empty/zero.
   string current_credential_operation_id = 8;
