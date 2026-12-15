@@ -3033,24 +3033,17 @@ async fn forget_device_cancels_in_flight_attachment_downloads() {
         .expect("forget device");
 
     backend.download_release.notify_waiters();
-    controller
-        .dispatch(AppAction::AttachmentTransfer {
-            session: session.clone(),
-            attachment_ref: "att-1".into(),
-            timeout_ms: 500,
-        })
-        .await
-        .expect("wait cancelled transfer");
+    tokio::task::yield_now().await;
 
-    let transfer = all(&controller)
-        .attachments
-        .transfers
-        .into_iter()
-        .find(|t| t.session == session && t.attachment_ref == "att-1")
-        .expect("transfer present");
-    assert_eq!(
-        transfer.state,
-        crate::app_state::snapshot::TransferState::Cancelled
+    // Identity reset clears the cancelled transfer projection rather than
+    // leaving the previous identity's attachment metadata visible.
+    assert!(
+        all(&controller)
+            .attachments
+            .transfers
+            .iter()
+            .all(|transfer| transfer.session != session || transfer.attachment_ref != "att-1"),
+        "forget must clear the cancelled transfer projection"
     );
 }
 
