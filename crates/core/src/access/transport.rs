@@ -258,19 +258,11 @@ impl TransportBudget {
         })
     }
 
-    /// Largest complete request envelope this device sends inline. The local
-    /// packet limit is reduced by the planning reserve for the actual topic,
-    /// The frame envelope and body bytes that Access uses
-    /// when it forwards the request to the Host. The exact encoded packet
-    /// remains authoritative on the sending hop; Core never over-estimates it.
+    /// Largest complete request envelope this device sends inline over WebSocket.
+    /// `packet_overhead_bytes` reserves space for the WebSocket frame envelope
+    /// and channel routing metadata that Access uses when forwarding to the Host.
     pub fn inline_request_bytes(&self) -> u64 {
-        // The empty-payload PUBLISH framing is the fixed header plus the
-        // zero-length topic/properties prefixes; the planning reserve covers
-        // the actual topic, packet identifier and property bytes.
-        let framing = encoded_publish_bytes("", 0, 0).saturating_sub(1);
-        u64::from(self.packet_bytes)
-            .saturating_sub(u64::from(self.packet_overhead_bytes))
-            .saturating_sub(framing)
+        u64::from(self.packet_bytes).saturating_sub(u64::from(self.packet_overhead_bytes))
     }
 
     /// Validate a peer advertisement against the packaged profile vocabulary
@@ -607,29 +599,6 @@ pub async fn resolve_event_envelope(
     Ok(resolved)
 }
 
-/// Encoded length of one PUBLISH frame, counting the envelope header,
-/// topic name, packet identifier, properties and payload.
-pub fn encoded_publish_bytes(topic: &str, properties_bytes: u64, payload_bytes: u64) -> u64 {
-    let remaining = 2u64
-        + topic.len() as u64
-        + 2
-        + varint_len(properties_bytes)
-        + properties_bytes
-        + payload_bytes;
-    1 + varint_len(remaining) + remaining
-}
-
-/// Number of bytes a protobuf variable-length integer occupies.
-pub fn varint_len(value: u64) -> u64 {
-    let mut value = value;
-    let mut bytes = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        bytes += 1;
-    }
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,29 +768,6 @@ mod tests {
         let _ = SessionUpdate::default();
         let _ = EventPayload::default();
         let _ = request_payload::Payload::Ping(Default::default());
-    }
-
-    #[test]
-    fn publish_arithmetic_counts_topic_identifier_and_properties() {
-        // remaining = 2 + topic + 2 + varint(properties) + properties + payload
-        assert_eq!(varint_len(0), 1);
-        assert_eq!(varint_len(127), 1);
-        assert_eq!(varint_len(128), 2);
-        assert_eq!(varint_len(16_383), 2);
-        assert_eq!(varint_len(16_384), 3);
-        assert_eq!(
-            encoded_publish_bytes("t", 0, 10),
-            1 + 1 + (2 + 1 + 2 + 1 + 10)
-        );
-        assert_eq!(
-            encoded_publish_bytes("topic", 5, 0),
-            1 + 1 + (2 + 5 + 2 + 1 + 5)
-        );
-        // A larger remaining length costs another varint byte.
-        let small = encoded_publish_bytes("t", 0, 100);
-        let large = encoded_publish_bytes("t", 0, 200);
-        // A larger remaining length adds one varint byte: 206 - 106 + 1.
-        assert_eq!(large - small, 101);
     }
 }
 
