@@ -64,7 +64,6 @@ The published ports are loopback-only:
 
 ```text
 Access HTTP      http://127.0.0.1:8080
-Access internal  127.0.0.1:8081
 Access WebSocket ws://127.0.0.1:8080/v1/ws
 ```
 

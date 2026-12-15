@@ -304,7 +304,7 @@ cp services/access/config.example.yaml services/access/config.yaml
 go run ./services/access/cmd/server -config services/access/config.yaml -check-config
 go run ./services/access/cmd/server -config services/access/config.yaml -migrate-only
 
-# Run public :8080 and internal :8081.
+# Run public :8080.
 go run ./services/access/cmd/server -config services/access/config.yaml
 ```
 

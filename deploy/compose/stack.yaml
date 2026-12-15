@@ -42,7 +42,6 @@ services:
       WHALEREIN_S3_SESSION_TOKEN: "${WHALEREIN_S3_SESSION_TOKEN:-}"
     ports:
       - "127.0.0.1:8080:8080"
-      - "127.0.0.1:8081:8081"
     volumes:
       - ../compose/access.yaml:/etc/whalerein/access.yaml:ro
       # One node-local durable volume. SQLite holds grants, pairing state,
