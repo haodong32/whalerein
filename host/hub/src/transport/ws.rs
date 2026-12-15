@@ -230,6 +230,7 @@ fn known_type(kind: u8) -> bool {
 pub struct WsConfig {
     pub host: String,
     pub port: u16,
+    pub path: String,
     pub username: String,
     pub password: String,
     pub tls: Option<Arc<ClientConfig>>,
@@ -241,10 +242,22 @@ impl WsConfig {
         Self {
             host: host.into(),
             port,
+            path: DEFAULT_PATH.to_string(),
             username: String::new(),
             password: String::new(),
             tls: None,
         }
+    }
+
+    /// Return the full WebSocket endpoint URL that `connect` dials.
+    pub fn endpoint_url(&self) -> String {
+        let scheme = if self.tls.is_some() { "wss" } else { "ws" };
+        let path = if self.path.is_empty() {
+            DEFAULT_PATH
+        } else {
+            self.path.as_str()
+        };
+        format!("{scheme}://{}:{}{path}", self.host, self.port)
     }
 }
 
@@ -253,6 +266,7 @@ impl std::fmt::Debug for WsConfig {
         f.debug_struct("WsConfig")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("path", &self.path)
             .field("tls", &self.tls.is_some())
             .finish_non_exhaustive()
     }
@@ -899,8 +913,7 @@ async fn connect(
         WsError,
     >,
 > {
-    let scheme = if config.tls.is_some() { "wss" } else { "ws" };
-    let url = format!("{scheme}://{}:{}{}", config.host, config.port, DEFAULT_PATH);
+    let url = config.endpoint_url();
     let mut request = match url.into_client_request() {
         Ok(request) => request,
         Err(_) => return Some(Err(WsError::Client("invalid relay URL".into()))),

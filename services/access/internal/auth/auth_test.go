@@ -1013,7 +1013,17 @@ func TestAuthenticateHostKeepsStandaloneHostProvisioning(t *testing.T) {
 	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); err == nil {
 		t.Fatal("a store failure must be surfaced")
 	}
+
+	fs.credentialErr = nil
+	service.revocations = staleRevocations{}
+	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("stale revocations host auth error = %v, want %v", err, ErrUnavailable)
+	}
 }
+
+type staleRevocations struct{}
+
+func (staleRevocations) Fresh(time.Time) bool { return false }
 
 func TestDisableHostScopeFencesAdmissionAndClosesTheHost(t *testing.T) {
 	service, fs, admission, presence, _, enforcer := newServiceWithFakes(t)

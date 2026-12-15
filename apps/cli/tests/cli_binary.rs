@@ -686,10 +686,7 @@ fn human_download_keeps_progress_on_stderr_and_success_on_stdout() {
     let destination = temp.path().join("downloads");
     let (_runtime, _fixture, config, _access) = attachment_fixture(&destination);
     let args = download_args(&destination);
-    let result = human_invocation(&config)
-        .args(&args)
-        .output()
-        .unwrap();
+    let result = human_invocation(&config).args(&args).output().unwrap();
     assert_eq!(result.status.code(), Some(0), "{result:?}");
     let stdout = String::from_utf8(result.stdout).unwrap();
     assert!(stdout.contains("Saved: "), "{stdout}");

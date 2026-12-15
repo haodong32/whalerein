@@ -67,26 +67,34 @@ pub(super) fn start(
     let Some(host_id) = resolve_host_id(host_override, installation_id) else {
         return TransportStart::idle();
     };
-    let (host, port, username, password, access, secure) = match cloud {
+    let (host, port, path, username, password, access, secure) = match cloud {
         Some(credential) => {
-            let (secure, rest) = if let Some(rest) = credential.ws_url.strip_prefix("wss://") {
-                (true, rest)
-            } else if let Some(rest) = credential.ws_url.strip_prefix("ws://") {
-                (false, rest)
-            } else {
-                return TransportStart::failed("Cloud WebSocket URL must be ws:// or wss://");
+            let parsed = match reqwest::Url::parse(&credential.ws_url) {
+                Ok(url) => url,
+                Err(error) if error.to_string().contains("invalid port") => {
+                    return TransportStart::failed("Cloud WebSocket port is invalid");
+                }
+                Err(_) => return TransportStart::failed("Cloud WebSocket URL is invalid"),
             };
-            let authority = rest.trim_end_matches('/');
-            let (host, port) = match authority.rsplit_once(':') {
-                Some((host, port)) => match port.parse::<u16>() {
-                    Ok(port) => (host.to_string(), port),
-                    Err(_) => return TransportStart::failed("Cloud WebSocket port is invalid"),
-                },
-                None => (authority.to_string(), if secure { 443 } else { 80 }),
+            let secure = match parsed.scheme() {
+                "wss" => true,
+                "ws" => false,
+                _ => return TransportStart::failed("Cloud WebSocket URL must be ws:// or wss://"),
+            };
+            let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+                return TransportStart::failed("Cloud WebSocket URL is missing a host");
+            };
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if secure { 443 } else { 80 });
+            let path = match parsed.path() {
+                "" | "/" => "/v1/ws".to_string(),
+                other => other.to_string(),
             };
             (
-                host,
+                host.to_string(),
                 port,
+                path,
                 credential.username.clone(),
                 credential.password.clone(),
                 Some(credential.access_origin.clone()),
@@ -104,6 +112,7 @@ pub(super) fn start(
             (
                 host.to_string(),
                 port,
+                "/v1/ws".to_string(),
                 std::env::var("WHALEREIN_HUB_WS_USER")
                     .unwrap_or_else(|_| format!("host:{host_id}")),
                 std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
@@ -161,6 +170,7 @@ pub(super) fn start(
     let config = WsConfig {
         host,
         port,
+        path,
         username,
         password,
         tls,
@@ -374,7 +384,18 @@ mod tests {
         let start = fixture.start(Some(&secure), None, "transport-test");
         let config = start.config.expect("secure relay");
         assert_eq!(config.port, 443);
+        assert_eq!(config.path, "/v1/ws");
         assert!(config.tls.is_some());
+
+        // Production Access credentials include the /v1/ws path with no port.
+        let mut with_path = credential();
+        with_path.ws_url = "wss://access.example.test/v1/ws".to_string();
+        let start = fixture.start(Some(&with_path), None, "transport-test");
+        let config = start.config.expect("secure relay with path");
+        assert_eq!(config.host, "access.example.test");
+        assert_eq!(config.port, 443);
+        assert_eq!(config.path, "/v1/ws");
+        assert_eq!(config.endpoint_url(), "wss://access.example.test:443/v1/ws");
     }
 
     #[test]

@@ -628,34 +628,46 @@ func TestFrameStringAndBodyValidation(t *testing.T) {
 	if transportCodeOf(errors.New("plain")) != "transport_error" {
 		t.Fatal("untyped error code mismatch")
 	}
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbResult, HostID: "h"}, []byte("bad")); !errors.Is(err, ErrShortFrame) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbResult, HostID: "h"}, []byte("bad"), ""); !errors.Is(err, ErrShortFrame) {
 		t.Fatalf("bad result body error = %v", err)
 	}
 	badResult, _ := proto.Marshal(&whalereinv1.HostResult{RelayVersion: RelayEpoch + 1})
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbResult, HostID: "h"}, badResult); !errors.Is(err, ErrRelayEpoch) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbResult, HostID: "h"}, badResult, ""); !errors.Is(err, ErrRelayEpoch) {
 		t.Fatalf("bad result epoch error = %v", err)
 	}
 	foreignResult, _ := proto.Marshal(&whalereinv1.HostResult{RelayVersion: RelayEpoch, HostId: "other"})
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbResult, HostID: "h"}, foreignResult); !errors.Is(err, ErrInvalidChannel) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbResult, HostID: "h"}, foreignResult, ""); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("foreign result error = %v", err)
 	}
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbEvent, HostID: "h"}, []byte("bad")); !errors.Is(err, ErrShortFrame) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelHost, Verb: VerbEvent, HostID: "h"}, []byte("bad"), ""); !errors.Is(err, ErrShortFrame) {
 		t.Fatalf("bad event body error = %v", err)
 	}
 	badDeviceEvent, _ := proto.Marshal(&whalereinv1.EventEnvelope{RelayVersion: RelayEpoch, DeviceId: "other"})
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbEvent, HostID: "h", DeviceID: "d"}, badDeviceEvent); !errors.Is(err, ErrInvalidChannel) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbEvent, HostID: "h", DeviceID: "d"}, badDeviceEvent, ""); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("foreign device event error = %v", err)
 	}
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbCommand, HostID: "h", DeviceID: "d"}, []byte("bad")); !errors.Is(err, ErrShortFrame) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbCommand, HostID: "h", DeviceID: "d"}, []byte("bad"), ""); !errors.Is(err, ErrShortFrame) {
 		t.Fatalf("bad command body error = %v", err)
 	}
 	foreignCommand, _ := proto.Marshal(&whalereinv1.HostRequest{RelayVersion: RelayEpoch, HostId: "other"})
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbCommand, HostID: "h", DeviceID: "d"}, foreignCommand); !errors.Is(err, ErrInvalidChannel) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbCommand, HostID: "h", DeviceID: "d"}, foreignCommand, ""); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("foreign command error = %v", err)
 	}
 	foreignDeviceCommand, _ := proto.Marshal(&whalereinv1.HostRequest{RelayVersion: RelayEpoch, DeviceId: "other"})
-	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbCommand, HostID: "h", DeviceID: "d"}, foreignDeviceCommand); !errors.Is(err, ErrInvalidChannel) {
+	if err := server.validatePublishedBody(ParsedChannel{Kind: ChannelDevice, Verb: VerbCommand, HostID: "h", DeviceID: "d"}, foreignDeviceCommand, ""); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("foreign device command error = %v", err)
+	}
+	for _, verb := range []string{VerbRead, VerbHeartbeat} {
+		channel := ParsedChannel{Kind: ChannelDevice, Verb: verb, HostID: "h", DeviceID: "d"}
+		if err := server.validatePublishedBody(channel, nil, "req-1"); err != nil {
+			t.Fatalf("%s empty body with correlation error = %v", verb, err)
+		}
+		if err := server.validatePublishedBody(channel, nil, ""); !errors.Is(err, ErrShortFrame) {
+			t.Fatalf("%s empty correlation error = %v", verb, err)
+		}
+		if err := server.validatePublishedBody(channel, []byte("unexpected"), "req-1"); !errors.Is(err, ErrShortFrame) {
+			t.Fatalf("%s non-empty body error = %v", verb, err)
+		}
 	}
 }
 

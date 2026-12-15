@@ -111,6 +111,7 @@ async fn host_publishes_ready_and_answers_over_websocket() {
     let config = WsConfig {
         host: "127.0.0.1".into(),
         port,
+        path: String::new(),
         username: "host:host-1".into(),
         password: "fixture".into(),
         tls: None,

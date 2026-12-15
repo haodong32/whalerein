@@ -170,8 +170,16 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "subprotocol "+Subprotocol+" is required", http.StatusBadRequest)
 		return
 	}
+	// Reserve the per-IP slot before authentication so unauthenticated handshake
+	// floods cannot bypass the IP cap.
+	remote := s.config.ClientIP(r)
+	if !s.acquireIP(remote) {
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
 	principal, permitExpiry, err := s.authenticate(r)
 	if err != nil {
+		s.releaseIP(remote)
 		status := http.StatusUnauthorized
 		switch {
 		case errors.Is(err, ErrForbidden):
@@ -183,6 +191,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Blocked(principal) {
+		s.releaseIP(remote)
 		http.Error(w, "blocked", http.StatusForbidden)
 		return
 	}
@@ -190,13 +199,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	// cannot exceed the cap; a shared ingress address therefore never turns the
 	// per-IP bound into a node-wide bound.
 	if !s.acquirePrincipal(principal) {
+		s.releaseIP(remote)
 		http.Error(w, "too many connections for this principal", http.StatusTooManyRequests)
-		return
-	}
-	remote := s.config.ClientIP(r)
-	if !s.acquireIP(remote) {
-		s.releasePrincipal(principal)
-		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
 	// Authentication is a bearer header, so a browser origin never grants

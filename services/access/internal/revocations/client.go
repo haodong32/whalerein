@@ -200,19 +200,16 @@ func (c *Client) Sync(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// A page that starts after the cursor's next sequence, or a compaction
-		// watermark at or above the cursor, proves an entry was permanently
+		// A compaction watermark past the cursor proves an entry was permanently
 		// deleted before this node applied it. Refuse the page: advancing the
 		// cursor or syncedAt here would report a fresh, complete fence while the
 		// removed Host or revoked Device stays admitted.
-		if since > 0 && (page.CompactedThrough > since ||
-			(len(page.Entries) > 0 && page.Entries[0].Seq > since+1)) {
-			firstSeq := int64(0)
-			if len(page.Entries) > 0 {
-				firstSeq = page.Entries[0].Seq
-			}
-			return fmt.Errorf("%w: cursor=%d compactedThrough=%d firstRetainedSeq=%d",
-				ErrRevocationGap, since, page.CompactedThrough, firstSeq)
+		//
+		// Do not infer gaps from seq continuity: PostgreSQL bigserial rollbacks
+		// and environment-filtered pages legitimately leave unused sequence IDs.
+		if since > 0 && page.CompactedThrough > since {
+			return fmt.Errorf("%w: cursor=%d compactedThrough=%d",
+				ErrRevocationGap, since, page.CompactedThrough)
 		}
 		rawEntries := page.Entries
 		next := page.Next
@@ -238,8 +235,7 @@ func (c *Client) Sync(ctx context.Context) error {
 					Target      json.RawMessage `json:"target"`
 				}
 				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-					c.logger.Warn("revocations: invalid host_removed payload", "target", entry.TargetID, "error", err.Error())
-					continue
+					return fmt.Errorf("revocations: invalid host_removed payload at seq %d: %w", entry.Seq, err)
 				}
 				if err := c.commandApplier.RemoveHostFromLog(ctx, entry.TargetID, payload.OperationID, payload.Target); err != nil {
 					return fmt.Errorf("revocations: remove host: %w", err)
@@ -258,8 +254,7 @@ func (c *Client) Sync(ctx context.Context) error {
 					DeviceID    string `json:"deviceId"`
 				}
 				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-					c.logger.Warn("revocations: invalid device_revoked payload", "target", entry.TargetID, "error", err.Error())
-					continue
+					return fmt.Errorf("revocations: invalid device_revoked payload at seq %d: %w", entry.Seq, err)
 				}
 				if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
 					return fmt.Errorf("revocations: revoke device: %w", err)

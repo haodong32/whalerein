@@ -32,10 +32,19 @@ const (
 	authCacheTTL = 5 * time.Second
 )
 
-// closeTimeout bounds the best-effort CLOSE exchange during teardown so a peer
-// that stopped reading cannot stall kick or disconnect cleanup for coder/websocket's
-// 5-second default close handshake.
-var closeTimeout = time.Second
+// closeTimeoutNanos bounds the best-effort CLOSE exchange during teardown so a
+// peer that stopped reading cannot stall kick or disconnect cleanup for
+// coder/websocket's 5-second default close handshake. Stored atomically so
+// tests can tune it without racing background close goroutines.
+var closeTimeoutNanos atomic.Int64
+
+func init() {
+	closeTimeoutNanos.Store(int64(time.Second))
+}
+
+func currentCloseTimeout() time.Duration {
+	return time.Duration(closeTimeoutNanos.Load())
+}
 
 // permitReauthGrace lets a peer refresh an expired permit in band before the
 // transport closes it, while non-REAUTH frames are refused immediately. It is a
@@ -301,7 +310,7 @@ func (c *Conn) handle(frame Frame) bool {
 		// Validate the relay epoch and body shape before acknowledging. An ACK
 		// with status 0 promises that Access accepted and routed the frame.
 		parsed, parseErr := ParseChannel(frame.Channel)
-		if parseErr != nil || c.server.validatePublishedBody(parsed, frame.Body) != nil {
+		if parseErr != nil || c.server.validatePublishedBody(parsed, frame.Body, frame.Correlation) != nil {
 			if frame.MessageID != 0 {
 				c.ack(frame, statusForbidden)
 			}
@@ -563,7 +572,7 @@ func (c *Conn) closeWith(code int, reason string) {
 				defer close(closeDone)
 				_ = c.socket.Close(websocket.StatusCode(code), reason)
 			}()
-			timer := time.NewTimer(closeTimeout)
+			timer := time.NewTimer(currentCloseTimeout())
 			select {
 			case <-closeDone:
 				timer.Stop()

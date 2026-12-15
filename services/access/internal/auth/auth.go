@@ -393,6 +393,9 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 	if hostID == "" || password == "" {
 		return ErrUnauthorized
 	}
+	if s.revocations != nil && !s.revocations.Fresh(s.now()) {
+		return ErrUnavailable
+	}
 	// A managed Host authenticates with the per-enrollment credential hash.
 	// A disabled or unknown enrollment never falls back to another secret.
 	credential, err := s.store.HostRelayCredential(ctx, hostID)

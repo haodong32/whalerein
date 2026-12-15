@@ -150,4 +150,33 @@ func TestDevicePublishesACommandAndReceivesAReceiptOverWebSocket(t *testing.T) {
 	if receipt.GetRequestId() != itReq || receipt.GetStatus() != whalereinv1.OnlineStatus_received {
 		t.Fatalf("receipt id = %q status = %v", receipt.GetRequestId(), receipt.GetStatus())
 	}
+
+	// Empty-body read and heartbeat frames carry the request id in correlation
+	// (with MessageID 0, matching Core) and must reach RequestLane instead of
+	// being rejected as malformed HostRequest payloads.
+	stateLane := "host/" + itHost + "/device/" + itDevice + "/state"
+	hbAckLane := "host/" + itHost + "/device/" + itDevice + "/heartbeat-ack"
+	write(ws.Frame{Type: ws.TypeSubscribe, MessageID: 3, Channel: stateLane})
+	read(ws.TypeAck)
+	write(ws.Frame{Type: ws.TypeSubscribe, MessageID: 4, Channel: hbAckLane})
+	read(ws.TypeAck)
+
+	write(ws.Frame{Type: ws.TypePublish, Channel: "host/" + itHost + "/device/" + itDevice + "/read", Correlation: itReq})
+	stateFrame := read(ws.TypeDeliver)
+	if stateFrame.Channel != stateLane || stateFrame.Correlation != itReq {
+		t.Fatalf("state delivered = %+v", stateFrame)
+	}
+	var state whalereinv1.RequestState
+	if err := proto.Unmarshal(stateFrame.Body, &state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	if state.GetRequestId() != itReq {
+		t.Fatalf("state request id = %q, want %q", state.GetRequestId(), itReq)
+	}
+
+	write(ws.Frame{Type: ws.TypePublish, Channel: "host/" + itHost + "/device/" + itDevice + "/heartbeat", Correlation: itReq})
+	hbFrame := read(ws.TypeDeliver)
+	if hbFrame.Channel != hbAckLane || hbFrame.Correlation != itReq {
+		t.Fatalf("heartbeat-ack delivered = %+v", hbFrame)
+	}
 }

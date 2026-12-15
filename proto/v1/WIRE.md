@@ -147,7 +147,6 @@ host/{host_id}/svc/self-status/request
 host/{host_id}/svc/self-status/reply
 host/{host_id}/device/{device_id}/event
 host/{host_id}/device/{device_id}/notice
-host/{host_id}/device/{device_id}/ready
 host/{host_id}/device/{device_id}/command
 host/{host_id}/device/{device_id}/read
 host/{host_id}/device/{device_id}/heartbeat
@@ -804,12 +803,23 @@ mode, Access admits an enrollment only after two independent checks:
 
    ```text
    whalerein/v1/ext-auth-v1
-   |{auth_version}|{authorization_id}|{issuer}|{audience}|{purpose}
-   |{workspace_id}|{region_id}|{operation_id}|{enrollment_revision}
-   |{precondition}|{expected_revision}
-   |{host_id}|{sha256(host_pubkeys, sorted, length-prefixed)}
-   |{device_id}|{sha256(device_pubkeys, sorted, length-prefixed)}
-   |{issued_at_unix_ms}|{expires_at_unix_ms}|{base64url(nonce)}
+   |{authorization_id}
+   |{issuer}
+   |{audience}
+   |{purpose}
+   |{workspace_id}
+   |{region_id}
+   |{operation_id}
+   |{enrollment_revision}
+   |{precondition}
+   |{expected_revision}
+   |{host_id}
+   |{sha256(host_pubkeys, sorted, length-prefixed)}
+   |{device_id}
+   |{sha256(device_pubkeys, sorted, length-prefixed)}
+   |{issued_at_unix_ms}
+   |{expires_at_unix_ms}
+   |{base64url(nonce)}
    |{base64url(session_proof_public_key)}
    |{key_id}
    ```
@@ -1541,10 +1551,10 @@ EventEnvelope    nonce + ciphertext      | nonce + payload_reference
 Every WebSocket message on `/v1/ws` (subprotocol `whalerein.v1`) is one
 serialized `whalerein.v1.WsFrame` in a binary message. The listener requires the
 subprotocol and the `Authorization: Bearer <permit>` header at the handshake.
-The contract is binary-only: a text message has no alternate encoding and its
-bytes are decoded as the same protobuf frame. One frame is at most
-`MaxFrameSize` (1 MiB) or the lower configured `ws.max_frame`, and an oversize
-binary message closes the connection with `1009`.
+The contract is binary-only: a text message is refused with close code `1003`
+(Unsupported Data). One frame is at most `MaxFrameSize` (1 MiB) or the lower
+configured `ws.max_frame`, and an oversize binary message closes the connection
+with `1009`.
 
 | `WsFrame` field | Meaning |
 |---|---|
@@ -1605,8 +1615,8 @@ range. A peer that reconnects after a transient code presents a fresh permit;
 | `4409` | Idle timeout: the peer stopped answering keepalive pings. | Reconnect; this is not a permit or revocation failure. |
 
 Standard WebSocket codes also apply: `1002` for an unknown frame type, unknown
-flag bit or client-sent DELIVER, `1009` for an oversize frame, and `1011` when
-the authority store is unavailable. A handshake without a valid permit is
+flag bit or client-sent DELIVER, `1003` for a non-binary (text) message, `1009`
+for an oversize frame, and `1011` when the authority store is unavailable. A handshake without a valid permit is
 refused with HTTP `401` before the upgrade, so no close code is sent.
 
 ### Per-hop frame fit

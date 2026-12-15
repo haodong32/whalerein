@@ -643,7 +643,7 @@ const PERMIT_RENEW_TTL_DIVISOR: u64 = 3;
 const PERMIT_RENEW_RETRY: Duration = Duration::from_secs(10);
 /// Upper bound for one asynchronous renewal attempt. A stuck SecretStore or
 /// Cloud call must not keep the connection without a fresh permit forever.
-const PERMIT_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
+const PERMIT_RENEW_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The boxed future returned by a [`PermitRefreshFn`].
 pub type PermitRefreshFuture =
@@ -1225,6 +1225,19 @@ impl DeviceWsClient {
         };
         let socket = match self.connect(request).await {
             Ok(socket) => socket,
+            Err(error)
+                if self.permit_refresh.is_some()
+                    && error.status == Some(401)
+                    && is_credential_rejection(&error) =>
+            {
+                return Outcome::Disconnected {
+                    reason: "permit_expired",
+                    reason_code: 401,
+                    bytes: 0,
+                    limit: 0,
+                    stable: false,
+                };
+            }
             Err(error) if is_terminal_handshake(&error) => return Outcome::Terminal(error),
             Err(error) => {
                 return disconnected_from(&error, false);
@@ -1708,7 +1721,7 @@ impl DeviceWsClient {
                     if !request_id.is_empty() {
                         let error = match frame.error_code {
                             1 => AccessError {
-                                code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                code: Some(whalerein_proto::ErrorCode::Forbidden),
                                 ..AccessError::protocol("Access refused the WebSocket publish")
                             },
                             _ => AccessError::protocol(format!(
@@ -1942,7 +1955,8 @@ fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError
     use tokio_tungstenite::tungstenite::Error;
     match error {
         Error::Http(response) => match response.status().as_u16() {
-            401 | 403 => AccessError {
+            status @ (401 | 403) => AccessError {
+                status: Some(status),
                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
                 ..AccessError::protocol("Access rejected the Device credential")
             },
@@ -3386,5 +3400,115 @@ mod tests {
             ..Frame::default()
         };
         assert!(oversized.encode().is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn handshake_401_refreshes_managed_permit_and_reconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // First handshake arrives with the expired permit: refuse with 401.
+            let (first, _) = listener.accept().await.expect("accept 1");
+            let mut rejected = false;
+            let _ = tokio_tungstenite::accept_hdr_async(
+                first,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok());
+                    if auth == Some("Bearer expired-permit") {
+                        rejected = true;
+                        let err = tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(401)
+                            .body(Some("permit expired".to_owned()))
+                            .unwrap();
+                        return Err(err);
+                    }
+                    Ok(resp)
+                },
+            )
+            .await;
+            assert!(rejected, "first handshake must use expired-permit");
+
+            // Second handshake arrives with the renewed permit: accept and echo subprotocol.
+            let (second, _) = listener.accept().await.expect("accept 2");
+            let stream = tokio_tungstenite::accept_hdr_async(
+                second,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    assert_eq!(
+                        req.headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer fresh-permit")
+                    );
+                    resp.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        WS_SUBPROTOCOL.parse().unwrap(),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .expect("accept 2 handshake");
+            let (_tx, mut rx) = stream.split();
+            let _ = rx.next().await;
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_refresh = Arc::clone(&calls);
+        let client = DeviceWsClient::with_diagnostics(
+            settings,
+            "host",
+            "device",
+            "expired-permit",
+            Arc::default(),
+        )
+        .with_permit_refresh(Arc::new(move || {
+            let calls = Arc::clone(&calls_for_refresh);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                PermitRefresh::Fresh {
+                    token: "fresh-permit".to_owned(),
+                    expires_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock")
+                        .as_millis() as u64
+                        + 300_000,
+                }
+            })
+        }));
+
+        let subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let subscribed_check = Arc::clone(&subscribed);
+        let result = client
+            .run(
+                || subscribed_check.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |event| {
+                    if matches!(event, WsConnectionEvent::Subscribed { .. }) {
+                        subscribed.store(true, Ordering::SeqCst);
+                    }
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "401 with managed refresh must recover: {result:?}"
+        );
+        assert!(subscribed.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.await.expect("server task");
     }
 }

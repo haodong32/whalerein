@@ -107,6 +107,7 @@ async fn exhausted_publish_recycles_the_connection() {
     let config = WsConfig {
         host: "127.0.0.1".into(),
         port,
+        path: String::new(),
         username: "host:host-1".into(),
         password: "fixture".into(),
         tls: None,

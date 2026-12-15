@@ -531,6 +531,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = WsConfig {
         host: ws_host,
         port: ws_port,
+        path: String::new(),
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
         tls: optional("WHALEREIN_HUB_WS_CA")

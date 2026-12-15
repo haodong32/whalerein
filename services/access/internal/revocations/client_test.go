@@ -321,8 +321,8 @@ func TestRunAndCommandErrors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"entries": []map[string]any{
-				{"seq": 1, "kind": "host_removed", "targetId": "h1", "payload": "not-json-object"},
-				{"seq": 2, "kind": "device_revoked", "targetId": "d1", "payload": "not-json-object"},
+				{"seq": 1, "kind": "host_removed", "targetId": "h1", "payload": map[string]any{"operationId": "op-1"}},
+				{"seq": 2, "kind": "device_revoked", "targetId": "d1", "payload": map[string]any{"workspaceId": "ws-1", "hostId": "h1", "deviceId": "d1"}},
 				{"seq": 3, "kind": "unknown_kind", "targetId": "u1"},
 			},
 			"next": 3,
@@ -421,15 +421,16 @@ func TestSyncRefusesAPageCompactedPastTheCursor(t *testing.T) {
 	}
 }
 
-// TestSyncRefusesAPageThatStartsAfterTheNextSequence covers the second half of
-// the gap rule when Central reports no watermark.
-func TestSyncRefusesAPageThatStartsAfterTheNextSequence(t *testing.T) {
+// TestSyncAcceptsALegalSequenceHoleWhenNotCompacted covers H3: PostgreSQL
+// bigserial rollbacks and environment filtering can leave unused sequence IDs
+// while compactedThrough <= since. A legal hole must not wedge the node.
+func TestSyncAcceptsALegalSequenceHoleWhenNotCompacted(t *testing.T) {
 	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	server := gapPageHandler(t, map[string]any{
 		"entries": []map[string]any{
 			{"seq": 15, "kind": "session_revoked", "targetId": "session-a", "minRevision": 1},
 		},
-		"next": 15,
+		"next": 15, "compactedThrough": 10,
 	})
 	fence := &fakeFence{seq: 10, syncedAt: now}
 	client, err := New(context.Background(), Config{
@@ -439,17 +440,51 @@ func TestSyncRefusesAPageThatStartsAfterTheNextSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Sync(context.Background()); !errors.Is(err, ErrRevocationGap) {
-		t.Fatalf("gapped page error = %v, want %v", err, ErrRevocationGap)
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("legal sequence hole error = %v, want nil", err)
 	}
 	fence.mu.Lock()
 	seq, advances := fence.seq, len(fence.advances)
 	fence.mu.Unlock()
-	if seq != 10 || advances != 0 {
-		t.Fatalf("gapped page advanced state: seq=%d advances=%d", seq, advances)
+	if seq != 15 || advances != 1 {
+		t.Fatalf("cursor did not advance across legal hole: seq=%d advances=%d", seq, advances)
 	}
-	if client.Fresh(now.Add(DefaultFreshWindow + time.Second)) {
-		t.Fatal("a refused sequence gap still reported a fresh fence")
+	if !client.Fresh(now.Add(time.Second)) {
+		t.Fatal("synced node after legal sequence hole should stay fresh")
+	}
+}
+
+// TestSyncRefusesMalformedCommandPayloads covers M3: malformed host_removed or
+// device_revoked payloads must fail the page instead of advancing past them.
+func TestSyncRefusesMalformedCommandPayloads(t *testing.T) {
+	for _, kind := range []string{"host_removed", "device_revoked"} {
+		t.Run(kind, func(t *testing.T) {
+			now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+			server := gapPageHandler(t, map[string]any{
+				"entries": []map[string]any{
+					{"seq": 1, "kind": kind, "targetId": "target", "payload": "not-an-object"},
+				},
+				"next": 1,
+			})
+			fence := &fakeFence{}
+			client, err := New(context.Background(), Config{
+				BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+				Now: func() time.Time { return now }, HTTP: server.Client(),
+			}, fence, &fakeApplier{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.SetCommandApplier(&fakeCommandApplier{}, nil)
+			if err := client.Sync(context.Background()); err == nil {
+				t.Fatalf("%s malformed payload succeeded, want error", kind)
+			}
+			fence.mu.Lock()
+			advances := len(fence.advances)
+			fence.mu.Unlock()
+			if advances != 0 {
+				t.Fatalf("%s malformed payload advanced cursor %d times", kind, advances)
+			}
+		})
 	}
 }
 

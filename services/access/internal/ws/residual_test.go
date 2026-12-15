@@ -38,9 +38,8 @@ func TestKickClosesANonReadingPeerAndReleasesSlots(t *testing.T) {
 	// A peer that never reads cannot complete the CLOSE handshake. Tune the
 	// teardown bound below the assertion window so a blocking close (which
 	// would wait closeTimeout before returning) fails this test.
-	previous := closeTimeout
-	closeTimeout = 150 * time.Millisecond
-	defer func() { closeTimeout = previous }()
+	previous := closeTimeoutNanos.Swap(int64(150 * time.Millisecond))
+	defer func() { closeTimeoutNanos.Store(previous) }()
 
 	fixture := newAuthFixture()
 	server := newTestServer(t, fixture)
@@ -56,8 +55,8 @@ func TestKickClosesANonReadingPeerAndReleasesSlots(t *testing.T) {
 	if kicked != 1 {
 		t.Fatalf("kicked %d connections, want 1", kicked)
 	}
-	if elapsed >= closeTimeout {
-		t.Fatalf("Kick blocked for %s with closeTimeout %s", elapsed, closeTimeout)
+	if elapsed >= currentCloseTimeout() {
+		t.Fatalf("Kick blocked for %s with closeTimeout %s", elapsed, currentCloseTimeout())
 	}
 	waitConnections(t, server, 0)
 	// Every principal slot must be free again.
