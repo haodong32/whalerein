@@ -47,6 +47,13 @@ pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// Upper bound for the TCP + TLS + WebSocket upgrade handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A connection must stay usable this long before it resets reconnect backoff.
+/// A peer that accepts and immediately closes (1012/4408/EOF) keeps escalating
+/// instead of being retried at the base delay forever.
+pub const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// A healthy post-handshake pong or reliable ACK may reset backoff earlier, but
+/// never inside this minimum window.
+pub const STABLE_HEALTHY_MIN: Duration = Duration::from_secs(5);
 /// Upper bound for one durable request-lane submission or authoritative read.
 const REQUEST_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for one socket write or queue handoff. A peer that stops
@@ -965,7 +972,6 @@ impl DeviceWsClient {
             if should_stop() {
                 return Ok(());
             }
-            let prev_generation = generation;
             let outcome = self
                 .serve_once(
                     &mut should_stop,
@@ -978,9 +984,10 @@ impl DeviceWsClient {
                     &mut generation,
                 )
                 .await;
-            if generation > prev_generation {
-                attempt = 0;
-            }
+            let stable = matches!(
+                &outcome,
+                Outcome::Disconnected { stable: true, .. }
+            );
             match outcome {
                 Outcome::Stopped => {
                     self.request_slot.clear();
@@ -1000,6 +1007,7 @@ impl DeviceWsClient {
                     reason_code,
                     bytes,
                     limit,
+                    stable: session_stable,
                 } => {
                     self.request_slot.clear();
                     self.requests.fail_all(&|| {
@@ -1036,7 +1044,13 @@ impl DeviceWsClient {
                         return Ok(());
                     };
                     tokio::time::sleep(delay).await;
-                    attempt = attempt.saturating_add(1);
+                    // Only a session that stayed usable resets the escalation.
+                    // An accept-then-close peer keeps backing off.
+                    if session_stable {
+                        attempt = 0;
+                    } else {
+                        attempt = attempt.saturating_add(1);
+                    }
                 }
             }
         }
@@ -1070,9 +1084,11 @@ impl DeviceWsClient {
             Ok(socket) => socket,
             Err(error) if is_credential_rejection(&error) => return Outcome::Terminal(error),
             Err(error) => {
-                return disconnected_from(&error);
+                return disconnected_from(&error, false);
             }
         };
+        let connected_at = tokio::time::Instant::now();
+        let mut saw_healthy = false;
         *generation = generation.saturating_add(1);
         on_state(WsConnectionEvent::Connected {
             generation: *generation,
@@ -1137,11 +1153,19 @@ impl DeviceWsClient {
             tokio::select! {
                 incoming = stream.next() => {
                     let Some(incoming) = incoming else {
-                        return disconnected_from(&AccessError::transport("WebSocket closed"));
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket closed"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
                     };
                     let message = match incoming {
                         Ok(message) => message,
-                        Err(error) => return disconnected_from(&ws_error(&error)),
+                        Err(error) => {
+                            return disconnected_from(
+                                &ws_error(&error),
+                                session_is_stable(connected_at, saw_healthy),
+                            )
+                        }
                     };
                     match message {
                         WsMessage::Binary(bytes) => {
@@ -1162,14 +1186,18 @@ impl DeviceWsClient {
                                                 .await
                                                 .is_err()
                                         {
-                                            return disconnected_from(&AccessError::transport(
-                                                "WebSocket ack failed",
-                                            ));
+                                            return disconnected_from(
+                                                &AccessError::transport("WebSocket ack failed"),
+                                                session_is_stable(connected_at, saw_healthy),
+                                            );
                                         }
                                     }
                                     continue;
                                 }
                             };
+                            if frame.kind == Some(FrameType::Ack) && frame.error_code == 0 {
+                                saw_healthy = true;
+                            }
                             match self.handle_frame(
                                 frame,
                                 *generation,
@@ -1185,20 +1213,32 @@ impl DeviceWsClient {
                                     return Outcome::Stopped;
                                 }
                                 FrameOutcome::Terminal(error) => return Outcome::Terminal(error),
-                                FrameOutcome::Disconnected(error) => return disconnected_from(&error),
+                                FrameOutcome::Disconnected(error) => {
+                                    return disconnected_from(
+                                        &error,
+                                        session_is_stable(connected_at, saw_healthy),
+                                    )
+                                }
                             }
                         }
                         WsMessage::Ping(payload) => {
                             last_activity = tokio::time::Instant::now();
                             if write_message(&mut sink, WsMessage::Pong(payload), WRITE_TIMEOUT).await.is_err() {
-                                return disconnected_from(&AccessError::transport("WebSocket pong failed"));
+                                return disconnected_from(
+                                    &AccessError::transport("WebSocket pong failed"),
+                                    session_is_stable(connected_at, saw_healthy),
+                                );
                             }
                         }
                         WsMessage::Pong(_) => {
                             last_activity = tokio::time::Instant::now();
+                            saw_healthy = true;
                         }
                         WsMessage::Close(frame) => {
-                            return close_outcome(frame);
+                            return close_outcome(
+                                frame,
+                                session_is_stable(connected_at, saw_healthy),
+                            );
                         }
                         _ => {}
                     }
@@ -1206,16 +1246,25 @@ impl DeviceWsClient {
                 outbound = out_rx.recv() => {
                     if let Some(frame) = outbound {
                         if self.send_frame(&mut sink, frame).await.is_err() {
-                            return disconnected_from(&AccessError::transport("WebSocket publish failed"));
+                            return disconnected_from(
+                                &AccessError::transport("WebSocket publish failed"),
+                                session_is_stable(connected_at, saw_healthy),
+                            );
                         }
                     }
                 }
                 _ = ping.tick() => {
                     if last_activity.elapsed() >= idle_timeout {
-                        return disconnected_from(&AccessError::transport("WebSocket keepalive timed out"));
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket keepalive timed out"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
                     }
                     if write_message(&mut sink, WsMessage::Ping(Vec::new().into()), WRITE_TIMEOUT).await.is_err() {
-                        return disconnected_from(&AccessError::transport("WebSocket ping failed"));
+                        return disconnected_from(
+                                &AccessError::transport("WebSocket ping failed"),
+                                session_is_stable(connected_at, saw_healthy),
+                            );
                     }
                 }
                 _ = reauth_due => {
@@ -1231,7 +1280,10 @@ impl DeviceWsClient {
                         ..Frame::default()
                     };
                     if self.send_frame(&mut sink, frame).await.is_err() {
-                        return disconnected_from(&AccessError::transport("WebSocket reauth failed"));
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket reauth failed"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
                     }
                 }
             }
@@ -1573,6 +1625,9 @@ enum Outcome {
         reason_code: i32,
         bytes: u64,
         limit: u64,
+        /// The session lived past the stability threshold, or proved healthy
+        /// after the minimum window, so the reconnect attempt may reset.
+        stable: bool,
     },
     Terminal(AccessError),
 }
@@ -1582,6 +1637,13 @@ enum FrameOutcome {
     Stop,
     Disconnected(AccessError),
     Terminal(AccessError),
+}
+
+/// A session earns a backoff reset only after staying connected, optionally
+/// accelerated by a healthy post-handshake pong or reliable ACK.
+fn session_is_stable(connected_at: tokio::time::Instant, healthy: bool) -> bool {
+    let elapsed = connected_at.elapsed();
+    elapsed >= STABLE_CONNECTION || (healthy && elapsed >= STABLE_HEALTHY_MIN)
 }
 
 /// One bare acknowledgement for a received delivery.
@@ -1637,7 +1699,7 @@ fn ws_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError {
     handshake_error(error)
 }
 
-fn close_outcome(frame: Option<CloseFrame>) -> Outcome {
+fn close_outcome(frame: Option<CloseFrame>, stable: bool) -> Outcome {
     match frame.map(|frame| frame.code) {
         Some(CloseCode::Library(4403)) => Outcome::Terminal(AccessError {
             reason: "session_revoked".to_owned(),
@@ -1649,29 +1711,33 @@ fn close_outcome(frame: Option<CloseFrame>) -> Outcome {
             reason_code: 0,
             bytes: 0,
             limit: 0,
+            stable,
         },
         Some(CloseCode::Library(4408)) => Outcome::Disconnected {
             reason: "slow_consumer",
             reason_code: 0,
             bytes: 0,
             limit: 0,
+            stable,
         },
         Some(_) => Outcome::Disconnected {
             reason: "server_disconnect",
             reason_code: 0,
             bytes: 0,
             limit: 0,
+            stable,
         },
         None => Outcome::Disconnected {
             reason: "transport_closed",
             reason_code: -1,
             bytes: 0,
             limit: 0,
+            stable,
         },
     }
 }
 
-fn disconnected_from(error: &AccessError) -> Outcome {
+fn disconnected_from(error: &AccessError, stable: bool) -> Outcome {
     let (reason, reason_code) = match error.kind {
         super::AccessErrorKind::Timeout | super::AccessErrorKind::WaitTimeout => ("timeout", -1),
         super::AccessErrorKind::Transport => ("io_error", -1),
@@ -1682,6 +1748,7 @@ fn disconnected_from(error: &AccessError) -> Outcome {
         reason_code,
         bytes: 0,
         limit: 0,
+        stable,
     }
 }
 
@@ -1827,23 +1894,57 @@ mod tests {
 
     #[test]
     fn close_codes_separate_terminal_revocation_from_retries() {
-        assert!(matches!(close_outcome(close(4403)), Outcome::Terminal(_)));
+        assert!(matches!(
+            close_outcome(close(4403), true),
+            Outcome::Terminal(_)
+        ));
         for code in [4401u16, 4402, 4408, 1006] {
-            match close_outcome(close(code)) {
-                Outcome::Disconnected { .. } => {}
-                _ => panic!("close {code} was terminal"),
+            match close_outcome(close(code), true) {
+                Outcome::Disconnected { stable: true, .. } => {}
+                _ => panic!("close {code} was terminal or unstable"),
             }
         }
-        let permit = close_outcome(close(4401));
+        let permit = close_outcome(close(4401), false);
         match permit {
-            Outcome::Disconnected { reason, .. } => assert_eq!(reason, "permit_expired"),
+            Outcome::Disconnected { reason, stable, .. } => {
+                assert_eq!(reason, "permit_expired");
+                assert!(!stable);
+            }
             _ => panic!("permit expiry must be retryable"),
         }
-        let slow = close_outcome(close(4408));
+        let slow = close_outcome(close(4408), true);
         match slow {
             Outcome::Disconnected { reason, .. } => assert_eq!(reason, "slow_consumer"),
             _ => panic!("slow consumer must be retryable"),
         }
+    }
+
+    #[test]
+    fn only_a_session_past_the_stability_threshold_resets_backoff() {
+        let now = tokio::time::Instant::now();
+        assert!(!session_is_stable(now, false));
+        assert!(!session_is_stable(now, true));
+        let just_connected = now.checked_sub(Duration::from_secs(2)).expect("instant");
+        assert!(
+            !session_is_stable(just_connected, true),
+            "a healthy signal inside the minimum window must not reset backoff"
+        );
+        let healthy = now
+            .checked_sub(STABLE_HEALTHY_MIN + Duration::from_secs(1))
+            .expect("instant");
+        assert!(session_is_stable(healthy, true));
+        assert!(!session_is_stable(healthy, false));
+        let settled = now
+            .checked_sub(STABLE_CONNECTION - Duration::from_secs(1))
+            .expect("instant");
+        assert!(
+            !session_is_stable(settled, false),
+            "an accept-then-close session must keep escalating"
+        );
+        let long_lived = now
+            .checked_sub(STABLE_CONNECTION + Duration::from_secs(1))
+            .expect("instant");
+        assert!(session_is_stable(long_lived, false));
     }
 
     #[tokio::test]
