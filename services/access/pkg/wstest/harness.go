@@ -61,10 +61,24 @@ type Options struct {
 	AuthorizedHosts   map[string][]string
 }
 
+// storePort is the narrow durable surface the harness reads. *store.Store
+// implements it; the seam exists so the test suite can force a store failure
+// without a second database implementation.
+type storePort interface {
+	AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error
+	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
+	ActiveDeviceSession(context.Context, string, time.Time) (store.DeviceSession, error)
+	DeviceSessionAllowsHost(context.Context, store.DeviceSession, string) (bool, error)
+	AdmissionGrantFor(context.Context, string, string) (store.AdmissionGrant, error)
+	HostRelayCredential(context.Context, string) (store.EnrollmentCredential, error)
+	EnsureHost(context.Context, string) (store.Host, error)
+	Close()
+}
+
 // Harness is one running Access endpoint backed by a real SQLite store and the
 // real WebSocket transport.
 type Harness struct {
-	store    *store.Store
+	store    storePort
 	external *external.Service
 	server   *ws.Server
 	listener net.Listener
