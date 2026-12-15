@@ -111,6 +111,7 @@ impl ChannelRegistry {
     /// Reusing a channel id replaces that channel only. Other channels for the
     /// same Device are reclaimed only while idle: a sibling with a live watch
     /// keeps its own connection, so a send and an observation can coexist.
+    #[cfg(test)]
     pub(crate) fn install(
         &self,
         channel_id: &str,
