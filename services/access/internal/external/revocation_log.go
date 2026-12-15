@@ -6,19 +6,40 @@ import (
 	"errors"
 )
 
+// revocationRemovalTarget matches Central's hosts.RemovalTarget JSON encoding
+// (snake_case) in revocation_log payloads.
+type revocationRemovalTarget struct {
+	WorkspaceID           string `json:"workspace_id"`
+	HostID                string `json:"host_id"`
+	EnrollmentOperationID string `json:"enrollment_operation_id"`
+	EnrollmentRevision    string `json:"enrollment_revision"`
+}
+
 // RemoveHostFromLog enforces a host_removed entry from Central's monotonic
 // revocation log. It is idempotent and replays safely across restarts.
+//
+// Because revocation_log is environment-scoped, every Access node in the
+// environment observes every host_removed entry. A node that does not hold
+// this Host (ErrNotFound) or whose local enrollment has already moved past
+// the targeted revision (ErrConflict) treats the entry as a no-op so the
+// revocation cursor never stalls.
 func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error {
 	if s == nil {
 		return errors.New("external: service is required")
 	}
 	var target *RemovalTarget
-	if len(targetJSON) > 0 {
-		var parsed RemovalTarget
+	if len(targetJSON) > 0 && string(targetJSON) != "null" {
+		var parsed revocationRemovalTarget
 		if err := json.Unmarshal(targetJSON, &parsed); err != nil {
 			return err
 		}
-		target = &parsed
+		if parsed.WorkspaceID != "" || parsed.EnrollmentOperationID != "" || parsed.EnrollmentRevision != "" {
+			target = &RemovalTarget{
+				WorkspaceID:           parsed.WorkspaceID,
+				EnrollmentOperationID: parsed.EnrollmentOperationID,
+				EnrollmentRevision:    parsed.EnrollmentRevision,
+			}
+		}
 	}
 	if hostID == "" {
 		return errors.New("external: host_removed entry requires host id")
@@ -30,11 +51,15 @@ func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID str
 		RemovalOperationID: operationID,
 		Target:             target,
 	})
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTargetMismatch) || errors.Is(err, ErrOperationConflict) {
+		return nil
+	}
 	return err
 }
 
 // RevokeDeviceFromLog enforces a device_revoked entry from Central's monotonic
-// revocation log.
+// revocation log. A node that does not serve this Host treats ErrNotFound as a
+// no-op so the environment-wide revocation cursor never stalls.
 func (s *Service) RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error {
 	if s == nil {
 		return errors.New("external: service is required")
@@ -42,5 +67,9 @@ func (s *Service) RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, 
 	if workspaceID == "" || hostID == "" || deviceID == "" {
 		return errors.New("external: device_revoked entry requires workspace, host and device ids")
 	}
-	return s.RevokeDeviceGrant(ctx, workspaceID, hostID, deviceID)
+	err := s.RevokeDeviceGrant(ctx, workspaceID, hostID, deviceID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
