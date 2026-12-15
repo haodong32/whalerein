@@ -3,6 +3,15 @@
 use super::*;
 
 impl AppController {
+    fn cloud_account_key(&self) -> Option<(String, String)> {
+        self.shared
+            .state
+            .lock()
+            .expect("app state")
+            .shell
+            .cloud_account_key()
+    }
+
     pub(super) async fn refresh_shell(&self) -> AppResult<()> {
         let token = self.shared.mutate_mut(|state| state.shell.begin_load());
         match self.shared.backend.load_shell().await {
@@ -472,6 +481,7 @@ impl AppController {
     }
 
     pub(super) async fn cloud_account_sessions(&self) -> AppResult<()> {
+        let expected = self.cloud_account_key();
         self.shared.update(|state| {
             state
                 .shell
@@ -480,7 +490,9 @@ impl AppController {
         match self.shared.backend.cloud_account_sessions().await {
             Ok(sessions) => {
                 self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| cloud.sessions(sessions));
+                    if cloud_account_read_applies(&expected, state.shell.cloud_account_key()) {
+                        state.shell.cloud_mutate(|cloud| cloud.sessions(sessions));
+                    }
                 });
                 Ok(())
             }
@@ -504,6 +516,7 @@ impl AppController {
                 return Err(AppError::new(ErrorCode::InvalidInput));
             }
         }
+        let expected = self.cloud_account_key();
         self.shared.update(|state| {
             state
                 .shell
@@ -517,9 +530,11 @@ impl AppController {
             Ok(state_name) => {
                 let session_id = session_id.map(str::to_owned);
                 self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| {
-                        cloud.revoked(&state_name, session_id.as_deref());
-                    });
+                    if cloud_account_read_applies(&expected, state.shell.cloud_account_key()) {
+                        state.shell.cloud_mutate(|cloud| {
+                            cloud.revoked(&state_name, session_id.as_deref());
+                        });
+                    }
                 });
                 Ok(())
             }
@@ -535,6 +550,7 @@ impl AppController {
     }
 
     pub(super) async fn cloud_directory(&self) -> AppResult<()> {
+        let expected = self.cloud_account_key();
         self.shared.update(|state| {
             state.shell.cloud_mutate(|cloud| {
                 cloud.begin(crate::app_state::stores::cloud::SCOPE_DIRECTORY)
@@ -543,7 +559,9 @@ impl AppController {
         match self.shared.backend.cloud_directory().await {
             Ok(hosts) => {
                 self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
+                    if cloud_account_read_applies(&expected, state.shell.cloud_account_key()) {
+                        state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
+                    }
                 });
                 Ok(())
             }
@@ -598,5 +616,18 @@ impl AppController {
         self.shared.update(|state| {
             state.shell.cloud_mutate(|cloud| cloud.fail(scope, error));
         });
+    }
+}
+
+/// A per-account read may still settle into the retained signed-out review
+/// state, but it must never cross into a different signed-in account.
+fn cloud_account_read_applies(
+    expected: &Option<(String, String)>,
+    current: Option<(String, String)>,
+) -> bool {
+    match (expected, current) {
+        (Some(expected), Some(current)) => *expected == current,
+        (_, None) => true,
+        (None, Some(_)) => false,
     }
 }

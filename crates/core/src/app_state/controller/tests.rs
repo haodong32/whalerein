@@ -1561,6 +1561,77 @@ async fn a_late_attachment_description_cannot_outlive_a_forgotten_identity() {
 }
 
 #[tokio::test]
+async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-old".into(),
+        display_name: "Old Host".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account a");
+    {
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-b".into();
+        account.workspace_id = "workspace-b".into();
+        *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    }
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account b").account_id,
+        "account-b"
+    );
+    assert!(
+        cloud.directory.is_empty(),
+        "a late directory read from account A must not populate account B"
+    );
+}
+
+#[tokio::test]
 async fn forgetting_a_device_stops_the_backend_host_monitor() {
     let backend = Arc::new(BarrierBackend::new());
     let controller = AppController::new(backend.clone());
@@ -2279,6 +2350,10 @@ struct BarrierBackend {
     describe_entered: Option<Arc<tokio::sync::Notify>>,
     describe_release: Option<Arc<tokio::sync::Notify>>,
     describe: Option<crate::app_state::backend::AttachmentDescriptor>,
+    cloud_dir_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_dir_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_directory: Option<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+    cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
     stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
     diagnostics_release: Option<Arc<tokio::sync::Notify>>,
@@ -2309,6 +2384,10 @@ impl BarrierBackend {
             describe_entered: None,
             describe_release: None,
             describe: None,
+            cloud_dir_entered: None,
+            cloud_dir_release: None,
+            cloud_directory: None,
+            cloud_account: std::sync::Mutex::new(None),
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
             diagnostics_release: None,
@@ -2410,6 +2489,33 @@ impl CoreBackend for BarrierBackend {
                 release.notified().await;
             }
             descriptor.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn cloud_auth_complete(
+        &self,
+        _callback_url: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudAccountProfile>,
+    > {
+        let account = self.cloud_account.lock().expect("cloud account").clone();
+        Box::pin(async move { account.ok_or(crate::api::CoreError::Unsupported) })
+    }
+    fn cloud_directory(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+    > {
+        let entered = self.cloud_dir_entered.clone();
+        let release = self.cloud_dir_release.clone();
+        let directory = self.cloud_directory.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            directory.ok_or(crate::api::CoreError::Unsupported)
         })
     }
     fn load_session_capabilities(

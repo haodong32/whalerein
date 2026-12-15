@@ -118,6 +118,17 @@ impl CloudStore {
         out
     }
 
+    /// Stable identity of the currently signed-in account, when one exists.
+    pub(crate) fn account_key(&self) -> Option<(String, String)> {
+        match &self.identity {
+            CloudIdentity::SignedIn(active) => Some((
+                active.account.account_id.clone(),
+                active.account.issuer.clone(),
+            )),
+            CloudIdentity::Ending(_) | CloudIdentity::SignedOut => None,
+        }
+    }
+
     /// Replace the whole projection, used only by deterministic seeding.
     pub(crate) fn replace(&mut self, snapshot: CloudSnapshot) {
         self.platform = snapshot.platform;

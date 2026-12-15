@@ -63,6 +63,10 @@ impl ShellStore {
         self.revision
     }
 
+    pub(crate) fn cloud_account_key(&self) -> Option<(String, String)> {
+        self.identity.cloud.account_key()
+    }
+
     fn bump(&mut self) {
         self.revision += 1;
     }
