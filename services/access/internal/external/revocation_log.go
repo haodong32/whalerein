@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -21,9 +22,11 @@ type revocationRemovalTarget struct {
 //
 // Because revocation_log is environment-scoped, every Access node in the
 // environment observes every host_removed entry. A node that does not hold
-// this Host (ErrNotFound) or whose local enrollment has already moved past
-// the targeted revision (ErrConflict) treats the entry as a no-op so the
-// revocation cursor never stalls.
+// this Host treats the entry as a no-op so the environment-wide cursor does not
+// stall on every other node's Hosts. An idempotent replay of the same removal is
+// handled by the store, which returns the frozen row; a target mismatch or an
+// operation conflict is a real divergence and must fail closed instead of
+// being reported as applied and never retried.
 func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error {
 	if s == nil {
 		return errors.New("external: service is required")
@@ -52,10 +55,13 @@ func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID str
 		RemovalOperationID: operationID,
 		Target:             target,
 	})
-	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTargetMismatch) || errors.Is(err, ErrOperationConflict) {
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("external: enforce host_removed entry: %w", err)
+	}
+	return nil
 }
 
 // RevokeDeviceFromLog enforces a device_revoked entry from Central's monotonic
