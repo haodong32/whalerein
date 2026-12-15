@@ -483,13 +483,20 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 	defer r.mu.Unlock()
 	// A connection that only warmed the publish-authorization cache is not a
 	// subscriber, but its cached allow must still die with the durable fence.
+	// The Host that owns the dropped scope also loses its cached decisions:
+	// otherwise a Host could publish on a revoked Device's data lane from its
+	// five-second cache, and every connection bound to that Host could reuse a
+	// cached decision about the dropped scope.
 	for conn := range r.conns {
-		if !match(conn.principal) {
+		scoped := hostID != "" && conn.principal.HostID == hostID
+		if !match(conn.principal) && !scoped {
 			continue
 		}
-		// Advancing the principal fence invalidates any in-flight cached allow;
-		// subscribe compares the fence under this same lock.
-		r.fences[principalKey(conn.principal)]++
+		if match(conn.principal) {
+			// Advancing the principal fence invalidates any in-flight cached
+			// allow; subscribe compares the fence under this same lock.
+			r.fences[principalKey(conn.principal)]++
+		}
 		conn.invalidateAuth()
 	}
 	dropped := 0

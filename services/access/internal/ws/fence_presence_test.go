@@ -129,3 +129,31 @@ func TestPrincipalCapDoesNotResetPerBoundHost(t *testing.T) {
 	_ = first.CloseNow()
 	_ = second.CloseNow()
 }
+
+// Revoking one Device grant must also drop the Host's cached publish allow for
+// that Device's data lane; otherwise the five-second cache would outlive the
+// durable fence.
+func TestDropHostScopeInvalidatesTheHostPublishCache(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
+	url := newTestURL(t, server)
+	host := dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 1)
+	event := eventBody(t, "h", "d", RelayEpoch)
+	writeFrame(t, host, Frame{Type: TypePublish, MessageID: 1, Channel: "host/h/device/d/event", Body: event})
+	if status := readAck(t, host, 1); status != statusOK {
+		t.Fatalf("initial host publish = %d", status)
+	}
+
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{}})
+	server.DropHostScope(func(principal Principal) bool {
+		return principal.Kind == KindDevice && principal.DeviceID == "d"
+	}, "h")
+
+	// The cached allow must be gone immediately, not after authCacheTTL.
+	writeFrame(t, host, Frame{Type: TypePublish, MessageID: 2, Channel: "host/h/device/d/event", Body: event})
+	if status := readAck(t, host, 2); status != statusForbidden {
+		t.Fatalf("host publish after grant revocation = %d, want forbidden", status)
+	}
+}
