@@ -18,10 +18,21 @@ impl AppController {
             let token = self.shared.mutate_mut(|state| state.shell.begin_load());
             match self.shared.backend.load_shell().await {
                 Ok(status) => {
+                    let status_account = status
+                        .cloud
+                        .account
+                        .as_ref()
+                        .map(|account| (account.account_id.clone(), account.issuer.clone()));
                     let mut retry = false;
                     self.shared.update(|state| {
                         if state.shell.load_accepts(token) {
-                            if state.shell.cloud_account_key() == expected {
+                            let current = state.shell.cloud_account_key();
+                            // A load that started under A can return a status
+                            // captured under B after an A -> B -> A switch.
+                            let status_matches = expected.is_none()
+                                || status_account.is_none()
+                                || status_account.as_ref() == expected.as_ref();
+                            if current == expected && status_matches {
                                 state.shell.apply_load(token, status);
                             } else {
                                 retry = true;
