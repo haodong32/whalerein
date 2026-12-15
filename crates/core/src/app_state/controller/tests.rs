@@ -1518,6 +1518,29 @@ async fn forgetting_a_device_clears_attachment_projections() {
 }
 
 #[tokio::test]
+async fn forgetting_a_device_stops_the_backend_host_monitor() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-old".into()],
+        })
+        .await
+        .expect("monitor");
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    assert_eq!(
+        backend
+            .stop_host_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "forgetting the device must stop the backend Host monitor"
+    );
+}
+
+#[tokio::test]
 async fn diagnostics_clear_drops_the_capture() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -2210,6 +2233,7 @@ struct BarrierBackend {
     sessions_entered: Option<Arc<tokio::sync::Notify>>,
     sessions_release: Option<Arc<tokio::sync::Notify>>,
     sessions: Option<crate::api::SessionList>,
+    stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
     diagnostics_release: Option<Arc<tokio::sync::Notify>>,
     diagnostics_capture: Option<crate::api::DiagnosticsSnapshot>,
@@ -2236,6 +2260,7 @@ impl BarrierBackend {
             sessions_entered: None,
             sessions_release: None,
             sessions: None,
+            stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
             diagnostics_release: None,
             diagnostics_capture: None,
@@ -2313,6 +2338,11 @@ impl CoreBackend for BarrierBackend {
                 Err(crate::api::CoreError::Unsupported)
             })
         })
+    }
+    fn stop_host_monitor(&self) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.stop_host_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
     fn load_session_capabilities(
         &self,

@@ -103,6 +103,7 @@ impl AppController {
 
     async fn finish_identity_reset(&self) -> AppResult<()> {
         self.shared.reset_identity_scope();
+        let _ = self.shared.backend.stop_host_monitor().await;
         self.cancel_wait();
         self.clear_last_session().await;
         self.shared.update(|state| {
