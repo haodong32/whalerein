@@ -455,7 +455,7 @@ impl QueryPublisher {
 }
 
 /// One reply on the durable request lane.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum RequestLaneReply {
     Receipt(RequestReceipt),
@@ -471,41 +471,48 @@ enum RequestLaneReply {
 }
 
 /// The lane a reply arrived on. It must match the kind of waiter it completes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RequestLane {
     Receipt,
     State,
     HeartbeatAck,
 }
 
-struct RequestWaiter {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RequestWaiterKey {
     generation: u64,
     request_id: String,
     lane: RequestLane,
-    sender: oneshot::Sender<Result<RequestLaneReply, AccessError>>,
 }
 
-/// Pending durable request-lane calls, keyed by an internal id and matched on
-/// connection generation, request id and reply lane. A reply from another
-/// generation or for another lane can never complete a waiter.
+/// Pending durable request-lane calls, matched on connection generation,
+/// request id and reply lane. Concurrent callers for one key share a single
+/// entry: the one reply completes all of them instead of rejecting a duplicate
+/// as a protocol error. A reply from another generation or lane can never
+/// complete a waiter.
 #[derive(Default)]
 struct RequestWaiters {
-    entries: Mutex<HashMap<u64, RequestWaiter>>,
+    entries: Mutex<
+        HashMap<RequestWaiterKey, Vec<(u64, oneshot::Sender<Result<RequestLaneReply, AccessError>>)>>,
+    >,
     next_id: AtomicU64,
 }
 
 struct RequestWaiterGuard<'a> {
     waiters: &'a RequestWaiters,
+    key: RequestWaiterKey,
     id: u64,
 }
 
 impl Drop for RequestWaiterGuard<'_> {
     fn drop(&mut self) {
-        self.waiters
-            .entries
-            .lock()
-            .expect("request waiters")
-            .remove(&self.id);
+        let mut entries = self.waiters.entries.lock().expect("request waiters");
+        if let Some(waiters) = entries.get_mut(&self.key) {
+            waiters.retain(|(id, _)| *id != self.id);
+            if waiters.is_empty() {
+                entries.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -524,30 +531,28 @@ impl RequestWaiters {
     > {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
-        let mut entries = self.entries.lock().expect("request waiters");
-        if entries.values().any(|waiter| {
-            waiter.generation == generation
-                && waiter.lane == lane
-                && waiter.request_id == request_id
-        }) {
-            return Err(AccessError::protocol(
-                "duplicate request-lane waiter for the same generation and request",
-            ));
-        }
-        entries.insert(
-            id,
-            RequestWaiter {
-                generation,
-                request_id: request_id.to_owned(),
-                lane,
-                sender,
+        let key = RequestWaiterKey {
+            generation,
+            request_id: request_id.to_owned(),
+            lane,
+        };
+        self.entries
+            .lock()
+            .expect("request waiters")
+            .entry(key.clone())
+            .or_default()
+            .push((id, sender));
+        Ok((
+            RequestWaiterGuard {
+                waiters: self,
+                key,
+                id,
             },
-        );
-        drop(entries);
-        Ok((RequestWaiterGuard { waiters: self, id }, receiver))
+            receiver,
+        ))
     }
 
-    /// Complete the exact waiter for this generation, request id and lane.
+    /// Complete every waiter sharing this generation, request id and lane.
     fn dispatch(
         &self,
         generation: u64,
@@ -555,33 +560,43 @@ impl RequestWaiters {
         request_id: &str,
         reply: RequestLaneReply,
     ) {
-        let waiter = {
-            let mut entries = self.entries.lock().expect("request waiters");
-            let found = entries.iter().find_map(|(id, waiter)| {
-                (waiter.generation == generation
-                    && waiter.lane == lane
-                    && waiter.request_id == request_id)
-                    .then_some(*id)
-            });
-            found.and_then(|id| entries.remove(&id))
+        let waiters = {
+            let key = RequestWaiterKey {
+                generation,
+                request_id: request_id.to_owned(),
+                lane,
+            };
+            self.entries
+                .lock()
+                .expect("request waiters")
+                .remove(&key)
         };
-        if let Some(waiter) = waiter {
-            let _ = waiter.sender.send(Ok(reply));
+        if let Some(waiters) = waiters {
+            for (_, sender) in waiters {
+                let _ = sender.send(Ok(reply.clone()));
+            }
         }
     }
 
-    /// Fail any pending waiter for this generation and request id immediately
+    /// Fail every pending waiter for this generation and request id immediately
     /// (for example when Access rejects a publish with a non-zero TYPE_ACK).
+    /// The failed request spans all of its lanes.
     fn fail_request(&self, generation: u64, request_id: &str, error: AccessError) {
-        let waiter = {
+        let failed = {
             let mut entries = self.entries.lock().expect("request waiters");
-            let found = entries.iter().find_map(|(id, waiter)| {
-                (waiter.generation == generation && waiter.request_id == request_id).then_some(*id)
+            let mut failed = Vec::new();
+            entries.retain(|key, waiters| {
+                if key.generation == generation && key.request_id == request_id {
+                    failed.append(waiters);
+                    false
+                } else {
+                    true
+                }
             });
-            found.and_then(|id| entries.remove(&id))
+            failed
         };
-        if let Some(waiter) = waiter {
-            let _ = waiter.sender.send(Err(error));
+        for (_, sender) in failed {
+            let _ = sender.send(Err(error.clone()));
         }
     }
 
@@ -589,8 +604,10 @@ impl RequestWaiters {
     /// durable store makes a repeated submission idempotent.
     fn fail_all(&self, failure: &impl Fn() -> AccessError) {
         let entries = std::mem::take(&mut *self.entries.lock().expect("request waiters"));
-        for (_, waiter) in entries {
-            let _ = waiter.sender.send(Err(failure()));
+        for (_, waiters) in entries {
+            for (_, sender) in waiters {
+                let _ = sender.send(Err(failure()));
+            }
         }
     }
 }
@@ -2456,19 +2473,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn duplicate_waiters_for_the_same_lane_are_rejected() {
+    #[tokio::test]
+    async fn concurrent_waiters_for_the_same_lane_share_one_reply() {
         let waiters = RequestWaiters::default();
-        let first = waiters.register(3, "req-1", RequestLane::Receipt);
-        assert!(first.is_ok());
-        let duplicate = waiters.register(3, "req-1", RequestLane::Receipt);
-        match duplicate {
-            Err(error) => assert_eq!(error.kind, super::super::AccessErrorKind::Protocol),
-            Ok(_) => panic!("a duplicate (generation, request, lane) must be rejected"),
-        }
+        let (_first, mut first) = waiters
+            .register(3, "req-1", RequestLane::Receipt)
+            .expect("register");
+        let (_second, mut second) = waiters
+            .register(3, "req-1", RequestLane::Receipt)
+            .expect("register");
         // A different lane or generation is a distinct call and stays legal.
-        assert!(waiters.register(3, "req-1", RequestLane::State).is_ok());
-        assert!(waiters.register(4, "req-1", RequestLane::Receipt).is_ok());
+        let (_state, mut state) = waiters
+            .register(3, "req-1", RequestLane::State)
+            .expect("register");
+        waiters.dispatch(
+            3,
+            RequestLane::Receipt,
+            "req-1",
+            RequestLaneReply::Receipt(RequestReceipt {
+                request_id: "req-1".to_owned(),
+                ..RequestReceipt::default()
+            }),
+        );
+        for receiver in [&mut first, &mut second] {
+            match receiver.try_recv() {
+                Ok(Ok(RequestLaneReply::Receipt(receipt))) => {
+                    assert_eq!(receipt.request_id, "req-1")
+                }
+                other => panic!("shared waiter did not receive the reply: {other:?}"),
+            }
+        }
+        assert!(
+            state.try_recv().is_err(),
+            "a receipt must not complete the state waiter"
+        );
     }
 
     #[tokio::test]
