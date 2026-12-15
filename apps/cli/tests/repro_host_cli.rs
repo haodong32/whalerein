@@ -21,6 +21,10 @@ fn selected(dir: &Path, service: &str) -> PathBuf {
 fn invocation(config: &Path) -> Command {
     let mut command = binary();
     command.arg("--config").arg(config).arg("--json");
+    #[cfg(unix)]
+    if let Some(dir) = config.parent() {
+        command.arg("--secrets-dir").arg(dir.join("test-secrets"));
+    }
     command
 }
 

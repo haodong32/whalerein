@@ -35,14 +35,14 @@ RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=
 # Test-only DSH tools are pinned independently of application packages.
 FROM node AS native-tools
 WORKDIR /opt/native
-COPY tests/integration/native/package.json tests/integration/native/package-lock.json ./
+COPY --chmod=0644 tests/integration/native/package.json tests/integration/native/package-lock.json ./
 RUN --mount=type=cache,id=whalerein-native-npm,target=/root/.npm,sharing=locked \
     npm ci --ignore-scripts --no-audit --no-fund
 
 # Pre-populate Go module cache so offline vector/service test containers can run `go test`.
 FROM go AS go-dependencies
 WORKDIR /src
-COPY go.mod go.sum ./
+COPY --chmod=0644 go.mod go.sum ./
 RUN --mount=type=cache,id=whalerein-integration-gomod,target=/cache/gomod,sharing=locked \
     GOMODCACHE=/cache/gomod go mod download && \
     mkdir -p /opt/whalerein-go/pkg && \
