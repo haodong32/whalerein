@@ -56,6 +56,26 @@ func BenchmarkWorkspaceSessionAuthMigratedHost(b *testing.B) {
 		}
 	})
 
+	b.Run("DeviceSessionAllowsHost_PointCheck", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			ok, err := data.DeviceSessionAllowsHost(ctx, perm, "host-000")
+			if err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+
+	b.Run("ListEnrollments_100Hosts", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			list, err := data.ListEnrollments(ctx)
+			if err != nil || len(list) != 100 {
+				b.Fatalf("len=%d err=%v", len(list), err)
+			}
+		}
+	})
+
 	b.Run("AdmissionGrantFor_MigratedFallback", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {

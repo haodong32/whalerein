@@ -32,6 +32,7 @@ import (
 const (
 	DefaultHeartbeatInterval = 15 * time.Second
 	maxHeartbeatInterval     = 5 * time.Minute
+	minTriggerInterval       = time.Second
 	DefaultTimeout           = 10 * time.Second
 	maxResponseBytes         = 4 << 20
 )
@@ -215,11 +216,13 @@ func (c *Client) Register(ctx context.Context) error {
 	return err
 }
 
-// Run sends periodic heartbeats until ctx is cancelled.
+// Run sends periodic heartbeats until ctx is cancelled, coalescing bursts of
+// Trigger() notifications to at most one heartbeat per minTriggerInterval.
 func (c *Client) Run(ctx context.Context) {
 	interval := c.cfg.Interval
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	var lastSent time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -231,8 +234,20 @@ func (c *Client) Run(ctx context.Context) {
 				default:
 				}
 			}
+			if !lastSent.IsZero() && !c.draining.Load() {
+				if wait := minTriggerInterval - time.Since(lastSent); wait > 0 {
+					debounce := time.NewTimer(wait)
+					select {
+					case <-ctx.Done():
+						debounce.Stop()
+						return
+					case <-debounce.C:
+					}
+				}
+			}
 		case <-timer.C:
 		}
+		lastSent = time.Now()
 		resp, err := c.Heartbeat(ctx)
 		if err != nil {
 			if ctx.Err() == nil {

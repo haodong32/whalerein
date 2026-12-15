@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -358,36 +359,77 @@ func (s *Store) Enrollment(ctx context.Context, hostID string) (ExternalEnrollme
 }
 
 // ListEnrollments returns every external Host enrollment with its current
-// removal lifecycle attached.
+// removal lifecycle attached using two bulk queries instead of 2N+1 per-host
+// queries.
 func (s *Store) ListEnrollments(ctx context.Context) ([]ExternalEnrollment, error) {
-	rows, err := s.poolQuery(ctx, `SELECT host_id FROM external_enrollments ORDER BY host_id`)
+	rows, err := s.poolQuery(ctx, `SELECT `+enrollmentColumns+` FROM external_enrollments ORDER BY host_id`)
 	if err != nil {
 		return nil, fmt.Errorf("list enrollments: %w", err)
 	}
-	var hostIDs []string
+	enrollments := make([]ExternalEnrollment, 0)
 	for rows.Next() {
-		var hostID string
-		if err := rows.Scan(&hostID); err != nil {
+		var enrollment ExternalEnrollment
+		if err := scanEnrollment(rows, &enrollment); err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("scan enrollment host id: %w", err)
+			return nil, fmt.Errorf("scan enrollment: %w", err)
 		}
-		hostIDs = append(hostIDs, hostID)
+		enrollments = append(enrollments, enrollment)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, fmt.Errorf("list enrollments: %w", err)
 	}
 	rows.Close()
-	enrollments := make([]ExternalEnrollment, 0, len(hostIDs))
-	for _, hostID := range hostIDs {
-		enrollment, err := s.Enrollment(ctx, hostID)
-		if errors.Is(err, ErrNotFound) {
+	if len(enrollments) == 0 {
+		return enrollments, nil
+	}
+
+	remRows, err := s.poolQuery(ctx, `
+		SELECT removal_operation_id, host_id, workspace_id, enrollment_operation_id,
+		       enrollment_revision, disabled_at, enforced_at, revocations
+		FROM external_removals
+		ORDER BY host_id, disabled_at DESC, created_at DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list latest removals: %w", err)
+	}
+	latestByHost := make(map[string]*removalRow)
+	for remRows.Next() {
+		var r removalRow
+		var revocations []byte
+		if err := remRows.Scan(
+			&r.RemovalOperationID, &r.HostID, &r.WorkspaceID,
+			&r.EnrollmentOperationID, &r.EnrollmentRevision,
+			&r.DisabledAt, &r.EnforcedAt, &revocations,
+		); err != nil {
+			remRows.Close()
+			return nil, fmt.Errorf("scan removal: %w", err)
+		}
+		if _, exists := latestByHost[r.HostID]; exists {
 			continue
 		}
-		if err != nil {
-			return nil, err
+		r.Generation = revisionGeneration(r.EnrollmentRevision)
+		r.Revocations = map[string]uint64{}
+		if len(revocations) > 0 {
+			if err := json.Unmarshal(revocations, &r.Revocations); err != nil {
+				remRows.Close()
+				return nil, fmt.Errorf("decode removal revocations: %w", err)
+			}
 		}
-		enrollments = append(enrollments, enrollment)
+		remCopy := r
+		latestByHost[r.HostID] = &remCopy
+	}
+	if err := remRows.Err(); err != nil {
+		remRows.Close()
+		return nil, fmt.Errorf("list latest removals: %w", err)
+	}
+	remRows.Close()
+
+	for i := range enrollments {
+		removal := latestByHost[enrollments[i].HostID]
+		if removal != nil && removal.Generation != enrollments[i].Generation {
+			removal = nil
+		}
+		applyRemoval(&enrollments[i], removal)
 	}
 	return enrollments, nil
 }

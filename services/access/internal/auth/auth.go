@@ -321,14 +321,14 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 // decisions read only local admission state.
 func (s *Service) AuthorizeHost(ctx context.Context, identity Identity, hostID string) error {
 	if identity.SessionID != "" {
-		_, hosts, err := s.sessionHosts(ctx, identity)
+		allowed, err := s.sessionAllowsHost(ctx, identity, hostID)
 		if err != nil {
 			if errors.Is(err, ErrUnauthorized) {
 				return &AuthorityDenial{Reason: ReasonSessionRevoked, StatusCode: 403}
 			}
 			return &AuthorityDenial{Reason: ReasonAuthorityUnavailable, StatusCode: 503, Cause: err}
 		}
-		if !hosts[hostID] {
+		if !allowed {
 			// The session is live but this Host is no longer in its authorized
 			// set: either the grant or the enrollment went away. Explain which
 			// so a watch can end with a terminal reason instead of retrying.

@@ -36,3 +36,21 @@ func (s *Service) sessionHosts(ctx context.Context, identity Identity) (store.De
 	hosts, err := s.sessions.DeviceSessionHosts(ctx, permission)
 	return permission, hosts, err
 }
+
+func (s *Service) sessionAllowsHost(ctx context.Context, identity Identity, hostID string) (bool, error) {
+	permission, err := s.activeSession(ctx, identity)
+	if err != nil {
+		return false, err
+	}
+	type hostPointChecker interface {
+		DeviceSessionAllowsHost(context.Context, store.DeviceSession, string) (bool, error)
+	}
+	if checker, ok := s.sessions.(hostPointChecker); ok {
+		return checker.DeviceSessionAllowsHost(ctx, permission, hostID)
+	}
+	hosts, err := s.sessions.DeviceSessionHosts(ctx, permission)
+	if err != nil {
+		return false, err
+	}
+	return hosts[hostID], nil
+}

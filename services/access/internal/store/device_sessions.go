@@ -113,6 +113,16 @@ func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession
 	return hosts, rows.Err()
 }
 
+// DeviceSessionAllowsHost performs a single-row existence check for one Host
+// under the managed session's workspace scope, avoiding a full-workspace scan
+// and map allocation on the AuthorizeHost hot path.
+func (s *Store) DeviceSessionAllowsHost(ctx context.Context, permission DeviceSession, hostID string) (bool, error) {
+	var allowed bool
+	err := s.poolQueryRow(ctx, `SELECT EXISTS(SELECT 1`+deviceSessionHostScope+` AND e.host_id=?4)`,
+		permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID, hostID).Scan(&allowed)
+	return allowed, err
+}
+
 // DeviceSessionPairingStatus reports only a pairing bound to the current
 // Device, workspace and requested Host. A missing outcome is distinct from a
 // durable terminal fence, even when a renewal or response is in flight.
