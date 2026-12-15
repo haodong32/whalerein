@@ -50,8 +50,8 @@ func TestEveryConnectionIsReportedToTheObserver(t *testing.T) {
 		t.Fatalf("observed %d connections, want 2", len(refs))
 	}
 
-	first.Close()
-	second.Close()
+	_ = first.CloseNow()
+	_ = second.CloseNow()
 	deadline = time.Now().Add(2 * time.Second)
 	for {
 		mu.Lock()

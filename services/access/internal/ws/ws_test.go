@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
@@ -133,7 +133,7 @@ func TestRequestLaneDirectionAndPublisherIdentity(t *testing.T) {
 	defer server.SetInboundHandler(nil)
 
 	device := dial(t, url, "device-token")
-	defer device.Close()
+	defer device.CloseNow()
 
 	// Reply lanes are server-origin only: a device that publishes one is
 	// refused and nothing fans out.
@@ -169,7 +169,7 @@ func TestRequestLaneDirectionAndPublisherIdentity(t *testing.T) {
 	}
 
 	host := dial(t, url, "host:h:host-credential")
-	defer host.Close()
+	defer host.CloseNow()
 	for index, channel := range []string{
 		"host/h/device/d/command", "host/h/device/d/read", "host/h/device/d/heartbeat",
 	} {
@@ -206,18 +206,15 @@ func TestHandshakeRejectsMissingOrForeignCredentials(t *testing.T) {
 	defer httpServer.Close()
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 
-	header := http.Header{"Sec-WebSocket-Protocol": []string{Subprotocol}}
-	if _, _, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+	if _, _, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{Subprotocols: []string{Subprotocol}}); err == nil {
 		t.Fatal("connection without credentials was accepted")
 	}
-	header.Set("Authorization", "Bearer unknown")
-	if _, _, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+	header := http.Header{"Authorization": []string{"Bearer unknown"}}
+	if _, _, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{Subprotocols: []string{Subprotocol}, HTTPHeader: header}); err == nil {
 		t.Fatal("unknown permit was accepted")
 	}
 	// A permit presented in the URL query must not authenticate.
-	bad := header.Clone()
-	bad.Del("Authorization")
-	if _, _, err := websocket.DefaultDialer.Dial(url+"?access_token=device-token", bad); err == nil {
+	if _, _, err := websocket.Dial(context.Background(), url+"?access_token=device-token", &websocket.DialOptions{Subprotocols: []string{Subprotocol}}); err == nil {
 		t.Fatal("query credential was accepted")
 	}
 }
@@ -287,8 +284,7 @@ func TestRevocationKickClosesWithApplicationCode(t *testing.T) {
 		t.Fatalf("kicked = %d", kicked)
 	}
 	err := readUntilClosed(t, device)
-	var closeErr *websocket.CloseError
-	if !errors.As(err, &closeErr) || closeErr.Code != CloseRevoked {
+	if int(websocket.CloseStatus(err)) != CloseRevoked {
 		t.Fatalf("kick close = %v", err)
 	}
 	waitConnections(t, server, 0)
@@ -310,8 +306,7 @@ func TestReauthRequiresTheSameSession(t *testing.T) {
 	}
 	writeFrame(t, device, Frame{Type: TypeReauth, Body: []byte("other-session-token")})
 	err := readUntilClosed(t, device)
-	var closeErr *websocket.CloseError
-	if !errors.As(err, &closeErr) || closeErr.Code != CloseReauthFailed {
+	if int(websocket.CloseStatus(err)) != CloseReauthFailed {
 		t.Fatalf("reauth close = %v", err)
 	}
 }
@@ -372,14 +367,14 @@ func newTestServer(t *testing.T, fixture *authFixture) *Server {
 func dial(t *testing.T, url, token string) *websocket.Conn {
 	t.Helper()
 	header := http.Header{
-		"Sec-WebSocket-Protocol": []string{Subprotocol},
-		"Authorization":          []string{"Bearer " + token},
+		"Authorization": []string{"Bearer " + token},
 	}
-	if strings.HasPrefix(token, "host:") {
-		// Host tokens are opaque to the dialer; rebuild the header-only form.
-		header.Set("Authorization", "Bearer "+token)
-	}
-	socket, response, err := websocket.DefaultDialer.Dial(url, header)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	socket, response, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   header,
+	})
 	if err != nil {
 		status := 0
 		if response != nil {
@@ -387,7 +382,7 @@ func dial(t *testing.T, url, token string) *websocket.Conn {
 		}
 		t.Fatalf("dial: %v (status %d)", err, status)
 	}
-	t.Cleanup(func() { _ = socket.Close() })
+	t.Cleanup(func() { _ = socket.CloseNow() })
 	return socket
 }
 
@@ -397,7 +392,9 @@ func writeFrame(t *testing.T, socket *websocket.Conn, frame Frame) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := socket.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := socket.Write(ctx, websocket.MessageBinary, raw); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -405,9 +402,10 @@ func writeFrame(t *testing.T, socket *websocket.Conn, frame Frame) {
 // readUntilClosed drains frames until the socket reports the close.
 func readUntilClosed(t *testing.T, socket *websocket.Conn) error {
 	t.Helper()
-	_ = socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	for {
-		if _, _, err := socket.ReadMessage(); err != nil {
+		if _, _, err := socket.Read(ctx); err != nil {
 			return err
 		}
 	}
@@ -415,10 +413,11 @@ func readUntilClosed(t *testing.T, socket *websocket.Conn) error {
 
 func readFrame(t *testing.T, socket *websocket.Conn, want uint8) Frame {
 	t.Helper()
-	_ = socket.SetReadDeadline(time.Now().Add(5 * time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	seen := []uint8{}
 	for {
-		_, raw, err := socket.ReadMessage()
+		_, raw, err := socket.Read(ctx)
 		if err != nil {
 			t.Fatalf("read frame type %d: %v (seen %v)", want, err, seen)
 		}
@@ -514,7 +513,7 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 	}
 
 	// Close the connection and drain: the final counters arrive exactly once.
-	_ = device.Close()
+	_ = device.CloseNow()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if hosts, devices := server.Counts(); hosts == 0 && devices == 0 {
@@ -575,8 +574,7 @@ func TestPublicMountRoutesTheUpgradePath(t *testing.T) {
 		t.Fatalf("upgrade without subprotocol = %d, want 400", response.StatusCode)
 	}
 
-	header := http.Header{"Sec-WebSocket-Protocol": []string{Subprotocol}}
-	_, rejected, err := websocket.DefaultDialer.Dial(url, header)
+	_, rejected, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{Subprotocols: []string{Subprotocol}})
 	if err == nil {
 		t.Fatal("upgrade without a credential was accepted")
 	}
@@ -711,10 +709,12 @@ func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 	// Unauthorized host_id is rejected at handshake with 403.
 	header := http.Header{
-		"Sec-WebSocket-Protocol": []string{Subprotocol},
-		"Authorization":          []string{"Bearer device-token"},
+		"Authorization": []string{"Bearer device-token"},
 	}
-	_, resp, err := websocket.DefaultDialer.Dial(wsURL+"?host_id=other", header)
+	_, resp, err := websocket.Dial(context.Background(), wsURL+"?host_id=other", &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   header,
+	})
 	if err == nil {
 		t.Fatal("expected unauthorized host_id handshake failure")
 	}
@@ -733,7 +733,7 @@ func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
 		t.Fatalf("delivered = %+v", delivered)
 	}
 	// Closing the bound Device emits its offline transition directly to the Host.
-	_ = conn.Close()
+	_ = conn.CloseNow()
 	waitConnections(t, server, 1)
 	for {
 		frame := readFrame(t, host, TypeDeliver)
@@ -768,7 +768,7 @@ func TestOverlappingDeviceReconnectDoesNotEmitSpuriousOffline(t *testing.T) {
 	waitConnections(t, server, 3)
 
 	// Closing the superseded connection must NOT publish offline (0) while second is live.
-	_ = first.Close()
+	_ = first.CloseNow()
 	waitConnections(t, server, 2)
 
 	// Publish a probe message to the host; if a spurious offline frame had been
@@ -785,7 +785,7 @@ func TestOverlappingDeviceReconnectDoesNotEmitSpuriousOffline(t *testing.T) {
 	}
 
 	// Closing the last live connection MUST publish offline (0).
-	_ = second.Close()
+	_ = second.CloseNow()
 	waitConnections(t, server, 1)
 	for {
 		frame := readFrame(t, host, TypeDeliver)
@@ -808,7 +808,7 @@ func TestPublishAcknowledgedFailsFastWhenPeerCloses(t *testing.T) {
 	// Close the host shortly after publishAcknowledged starts waiting on ACK.
 	go func() {
 		time.Sleep(30 * time.Millisecond)
-		_ = host.Close()
+		_ = host.CloseNow()
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

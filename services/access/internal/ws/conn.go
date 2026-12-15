@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 const (
@@ -62,17 +62,15 @@ type Conn struct {
 	bytesOut  atomic.Uint64
 	usageOnce atomic.Bool
 
-	send    chan Frame
-	closed  chan struct{}
-	close   sync.Once
-	writeMu sync.Mutex
+	send   chan Frame
+	closed chan struct{}
+	close  sync.Once
 
 	pendingMu  sync.Mutex
 	ackWaiters map[uint64]chan struct{}
 	pending    map[uint64]*pendingMessage
 
-	lastPong atomic.Int64
-	remote   string
+	remote string
 
 	permitExpiry atomic.Int64
 
@@ -93,7 +91,6 @@ func newConn(server *Server, principal Principal, socket *websocket.Conn, remote
 		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan struct{}{},
 		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
-	conn.lastPong.Store(time.Now().UnixNano())
 	if !expiry.IsZero() {
 		conn.permitExpiry.Store(expiry.UnixMilli())
 	}
@@ -156,29 +153,22 @@ func (c *Conn) run() {
 		c.server.registry.publishPresence(c.principal, true)
 	}
 	c.socket.SetReadLimit(int64(c.server.config.MaxFrame))
-	c.socket.SetPongHandler(func(string) error {
-		c.lastPong.Store(time.Now().UnixNano())
-		return nil
-	})
-	c.socket.SetPingHandler(func(appData string) error {
-		c.lastPong.Store(time.Now().UnixNano())
-		return c.socket.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(writeTimeout))
-	})
 	go c.writeLoop()
+	go c.pingLoop()
 	c.readLoop()
-	c.closeWith(websocket.CloseNormalClosure, "closed")
+	c.closeWith(int(websocket.StatusNormalClosure), "closed")
 	c.cancel()
 	if c.server.registry.remove(c) {
 		c.server.registry.publishPresence(c.principal, false)
 	}
 	c.server.releaseIP(c.remote)
 	c.server.releasePrincipal(c.principal)
-	_ = c.socket.Close()
+	_ = c.socket.CloseNow()
 }
 
 func (c *Conn) readLoop() {
 	for {
-		_, raw, err := c.socket.ReadMessage()
+		_, raw, err := c.socket.Read(c.ctx)
 		if err != nil {
 			return
 		}
@@ -192,7 +182,7 @@ func (c *Conn) readLoop() {
 			c.server.logger.Debug("ws frame rejected",
 				"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
 				"error", err.Error(), "length", len(raw), "head", hex.EncodeToString(head))
-			c.closeWith(websocket.CloseProtocolError, "invalid frame")
+			c.closeWith(int(websocket.StatusProtocolError), "invalid frame")
 			return
 		}
 		if !c.handle(frame) {
@@ -216,7 +206,7 @@ func (c *Conn) handle(frame Frame) bool {
 			"channel", frame.Channel)
 		if err := c.authorized(frame.Channel, DirectionSubscribe); err != nil {
 			if errors.Is(err, ErrUnavailable) {
-				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
+				c.closeWith(int(websocket.StatusInternalError), "authority is unavailable")
 				return false
 			}
 			c.ack(frame, statusForbidden)
@@ -240,7 +230,7 @@ func (c *Conn) handle(frame Frame) bool {
 		}
 		if err := c.authorized(frame.Channel, DirectionPublish); err != nil {
 			if errors.Is(err, ErrUnavailable) {
-				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
+				c.closeWith(int(websocket.StatusInternalError), "authority is unavailable")
 				return false
 			}
 			// A publish to a foreign channel is a policy violation, not a
@@ -285,12 +275,11 @@ func (c *Conn) handle(frame Frame) bool {
 		}
 		c.permitExpiry.Store(refreshed.ExpiresAt.UnixMilli())
 		c.invalidateAuth()
-		c.lastPong.Store(time.Now().UnixNano())
 	case TypeDeliver:
-		c.closeWith(websocket.CloseProtocolError, "deliver is server-to-client only")
+		c.closeWith(int(websocket.StatusProtocolError), "deliver is server-to-client only")
 		return false
 	default:
-		c.closeWith(websocket.CloseProtocolError, "unsupported frame")
+		c.closeWith(int(websocket.StatusProtocolError), "unsupported frame")
 		return false
 	}
 	return true
@@ -319,8 +308,6 @@ func (c *Conn) sendAck(frame Frame) {
 }
 
 func (c *Conn) writeLoop() {
-	ping := time.NewTicker(c.server.config.PingInterval)
-	defer ping.Stop()
 	expiry := time.NewTicker(time.Second)
 	defer expiry.Stop()
 	for {
@@ -342,13 +329,30 @@ func (c *Conn) writeLoop() {
 				return
 			}
 			c.pruneExpiredPending(now)
+		}
+	}
+}
+
+func (c *Conn) pingLoop() {
+	ping := time.NewTicker(c.server.config.PingInterval)
+	defer ping.Stop()
+	for {
+		select {
+		case <-c.closed:
+			return
 		case <-ping.C:
-			if time.Since(time.Unix(0, c.lastPong.Load())) > c.server.config.IdleTimeout {
-				c.closeWith(CloseIdleTimeout, "idle timeout")
-				return
-			}
-			if err := c.socket.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
-				c.fail()
+			pingCtx, cancel := context.WithTimeout(c.ctx, c.server.config.IdleTimeout)
+			err := c.socket.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				if c.isClosed() {
+					return
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					c.closeWith(CloseIdleTimeout, "idle timeout")
+				} else {
+					c.fail()
+				}
 				return
 			}
 		}
@@ -358,21 +362,17 @@ func (c *Conn) writeLoop() {
 func (c *Conn) writeFrame(frame Frame) bool {
 	raw, err := Encode(frame)
 	if err != nil {
-		c.closeWith(websocket.CloseMessageTooBig, "frame encode failed")
+		c.closeWith(int(websocket.StatusMessageTooBig), "frame encode failed")
 		return false
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_ = c.socket.SetWriteDeadline(time.Now().Add(writeTimeout))
-	err = c.socket.WriteMessage(websocket.BinaryMessage, raw)
-	if err == nil {
-		c.bytesOut.Add(uint64(len(raw)))
-	}
+	writeCtx, cancel := context.WithTimeout(c.ctx, writeTimeout)
+	err = c.socket.Write(writeCtx, websocket.MessageBinary, raw)
+	cancel()
 	if err != nil {
-		// Tear down without taking writeMu again: this goroutine holds it.
 		c.fail()
 		return false
 	}
+	c.bytesOut.Add(uint64(len(raw)))
 	return true
 }
 
@@ -480,27 +480,17 @@ func (c *Conn) closeWith(code int, reason string) {
 			"kind", c.principal.Kind, "device", pseudonym(c.principal.DeviceID),
 			"host", pseudonym(c.principal.HostID), "code", code, "reason", reason)
 		close(c.closed)
+		_ = c.socket.Close(websocket.StatusCode(code), reason)
 		c.cancel()
-		_ = c.socket.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(code, reason), time.Now().Add(closeTimeout))
-		// Force the blocking ReadMessage to return so run() always removes the
-		// registry entry and releases the IP and principal slots. A peer that
-		// keeps TCP open without reading or writing must not pin a slot.
-		_ = c.socket.SetReadDeadline(time.Now())
-		_ = c.socket.Close()
 	})
 }
 
-// fail tears down after a write error without re-entering writeMu.
+// fail tears down after a write error without waiting for a close handshake.
 func (c *Conn) fail() {
 	c.close.Do(func() {
 		close(c.closed)
+		_ = c.socket.CloseNow()
 		c.cancel()
-		_ = c.socket.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, "write failed"),
-			time.Now().Add(closeTimeout))
-		_ = c.socket.SetReadDeadline(time.Now())
-		_ = c.socket.Close()
 	})
 }
 

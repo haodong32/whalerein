@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 // Config bounds the WebSocket transport.
@@ -58,7 +58,6 @@ type Server struct {
 	hosts         HostAuthenticator
 	registry      *Registry
 	logger        *slog.Logger
-	upgrader      websocket.Upgrader
 	messageID     atomic.Uint64
 	connID        atomic.Uint64
 	// epoch names this server process. Connection ids restart at boot, so the
@@ -153,15 +152,6 @@ func newServer(config Config, devices DeviceAuthenticator, hosts HostAuthenticat
 		relay:      newRelayState(logger),
 		now:        func() time.Time { return time.Now().UTC() },
 	}
-	server.upgrader = websocket.Upgrader{
-		ReadBufferSize:  4096,
-		WriteBufferSize: 4096,
-		Subprotocols:    []string{Subprotocol},
-		// Authentication is a bearer header, so a browser origin never grants
-		// authority and a permissive origin check is safe. Do not reuse this
-		// transport with cookie authentication without an origin allow-list.
-		CheckOrigin: func(*http.Request) bool { return true },
-	}
 	return server, nil
 }
 
@@ -209,16 +199,18 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
-	socket, err := s.upgrader.Upgrade(w, r, nil)
+	// Authentication is a bearer header, so a browser origin never grants
+	// authority and a permissive origin check is safe. Do not reuse this
+	// transport with cookie authentication without an origin allow-list.
+	socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:       []string{Subprotocol},
+		InsecureSkipVerify: true,
+	})
 	if err != nil {
 		s.releaseIP(remote)
 		s.releasePrincipal(principal)
 		return
 	}
-	// The handler may run on an http.Server with read/write timeouts. Those
-	// deadlines would otherwise kill a long-lived transport connection, so the
-	// upgraded socket owns its own keepalive and idle timers.
-	_ = socket.UnderlyingConn().SetDeadline(time.Time{})
 	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch, permitExpiry)
 	s.logger.Info("ws connection accepted",
 		"kind", principal.Kind, "session", pseudonym(principal.SessionID),

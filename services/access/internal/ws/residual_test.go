@@ -1,21 +1,23 @@
 package ws
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 // readAck returns the ACK status for one request message id.
 func readAck(t *testing.T, socket *websocket.Conn, messageID uint64) uint32 {
 	t.Helper()
-	_ = socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	for {
-		_, raw, err := socket.ReadMessage()
+		_, raw, err := socket.Read(ctx)
 		if err != nil {
 			t.Fatalf("read ack: %v", err)
 		}
@@ -51,7 +53,7 @@ func TestKickClosesANonReadingPeerAndReleasesSlots(t *testing.T) {
 			t.Fatalf("principal slot %d was not released", index)
 		}
 	}
-	_ = socket.Close()
+	_ = socket.CloseNow()
 }
 
 // TestClientIPResolverDrivesThePerIPCap proves the admission cap uses the
@@ -72,11 +74,13 @@ func TestClientIPResolverDrivesThePerIPCap(t *testing.T) {
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 	connect := func(forwarded string) (*websocket.Conn, int) {
 		header := http.Header{
-			"Sec-WebSocket-Protocol": []string{Subprotocol},
-			"Authorization":          []string{"Bearer device-token"},
-			"X-Forwarded-For":        []string{forwarded},
+			"Authorization":   []string{"Bearer device-token"},
+			"X-Forwarded-For": []string{forwarded},
 		}
-		socket, response, err := websocket.DefaultDialer.Dial(url, header)
+		socket, response, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{
+			Subprotocols: []string{Subprotocol},
+			HTTPHeader:   header,
+		})
 		status := 0
 		if response != nil {
 			status = response.StatusCode
@@ -90,7 +94,7 @@ func TestClientIPResolverDrivesThePerIPCap(t *testing.T) {
 	if first == nil || status != http.StatusSwitchingProtocols {
 		t.Fatalf("first client = %v status %d", first, status)
 	}
-	defer func() { _ = first.Close() }()
+	defer func() { _ = first.CloseNow() }()
 	if second, status := connect("198.51.100.1"); second != nil || status != http.StatusTooManyRequests {
 		t.Fatalf("repeated address status = %d, want 429", status)
 	}
@@ -98,7 +102,7 @@ func TestClientIPResolverDrivesThePerIPCap(t *testing.T) {
 	if other == nil || status != http.StatusSwitchingProtocols {
 		t.Fatalf("distinct address status = %d, want upgrade", status)
 	}
-	defer func() { _ = other.Close() }()
+	defer func() { _ = other.CloseNow() }()
 }
 
 // TestRevocationInvalidatesAConnectionThatOnlyWarmedTheCache proves a cached
@@ -151,9 +155,10 @@ func TestPermitExpiryIsEnforcedWithoutClientFrames(t *testing.T) {
 	time.Sleep(150 * time.Millisecond) // expired, still inside the REAUTH grace
 	writeFrame(t, refreshing, Frame{Type: TypeReauth, MessageID: 7, Body: []byte("refreshed")})
 	writeFrame(t, refreshing, Frame{Type: TypeSubscribe, MessageID: 8, Channel: "host/h/device/d/event"})
-	_ = refreshing.SetReadDeadline(time.Now().Add(2 * time.Second))
+	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	for {
-		_, raw, err := refreshing.ReadMessage()
+		_, raw, err := refreshing.Read(readCtx)
 		if err != nil {
 			t.Fatalf("connection closed after a valid REAUTH: %v", err)
 		}
@@ -179,9 +184,9 @@ func TestIdleTimeoutUsesItsOwnCloseCode(t *testing.T) {
 	}
 	url := newTestURL(t, server)
 	socket := dial(t, url, "device-token")
-	// Suppress gorilla/websocket's automatic RFC 6455 Pong reply so the server
-	// observes an unanswered keepalive.
-	socket.SetPingHandler(func(string) error { return nil })
+	// Stay completely silent (do not call Read, so coder/websocket does not
+	// answer server Pings) until after PingInterval + IdleTimeout.
+	time.Sleep(450 * time.Millisecond)
 	if code := closeCode(t, socket); code != CloseIdleTimeout {
 		t.Fatalf("idle close code = %d, want %d", code, CloseIdleTimeout)
 	}

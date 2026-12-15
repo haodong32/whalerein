@@ -11,6 +11,7 @@
 package acceptance
 
 import (
+	"context"
 	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
@@ -26,7 +27,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
@@ -122,10 +123,7 @@ type wsClient struct {
 func (c *wsClient) close() {
 	c.once.Do(func() {
 		if c.conn != nil {
-			c.writeMu.Lock()
-			_ = c.conn.WriteMessage(websocket.BinaryMessage, encodeFrame(wireFrame{Type: frameClose}))
-			_ = c.conn.Close()
-			c.writeMu.Unlock()
+			_ = c.conn.Close(websocket.StatusNormalClosure, "closed")
 		}
 	})
 }
@@ -139,11 +137,12 @@ func (c *wsClient) connect(t *testing.T, endpoint, id, username, password string
 	}
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
-	dialer := websocket.Dialer{
-		Subprotocols:     []string{wsSubprotocol},
-		HandshakeTimeout: 5 * time.Second,
-	}
-	conn, response, err := dialer.Dial(url, header)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, response, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		Subprotocols: []string{wsSubprotocol},
+		HTTPHeader:   header,
+	})
 	if err != nil {
 		status := 0
 		if response != nil {
@@ -162,7 +161,7 @@ func (c *wsClient) connect(t *testing.T, endpoint, id, username, password string
 func (c *wsClient) readLoop() {
 	defer close(c.closed)
 	for {
-		_, raw, err := c.conn.ReadMessage()
+		_, raw, err := c.conn.Read(context.Background())
 		if err != nil {
 			return
 		}
@@ -188,19 +187,15 @@ func (c *wsClient) readLoop() {
 			default:
 			}
 			_ = c.writeFrame(wireFrame{Type: frameAck, MessageID: frame.MessageID})
-		case framePing:
-			_ = c.writeFrame(wireFrame{Type: framePong, MessageID: frame.MessageID})
 		}
 	}
 }
 
 func (c *wsClient) writeFrame(frame wireFrame) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	if c.conn == nil {
 		return fmt.Errorf("connection closed")
 	}
-	return c.conn.WriteMessage(websocket.BinaryMessage, encodeFrame(frame))
+	return c.conn.Write(context.Background(), websocket.MessageBinary, encodeFrame(frame))
 }
 
 func (c *wsClient) request(t *testing.T, frame wireFrame) error {

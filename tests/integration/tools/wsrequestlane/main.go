@@ -5,15 +5,17 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -116,11 +118,12 @@ type lane struct {
 }
 
 func dial(wsURL, token string) (*websocket.Conn, error) {
-	header := map[string][]string{
-		"Authorization":          {"Bearer " + token},
-		"Sec-WebSocket-Protocol": {wsSubprotocol},
-	}
-	conn, response, err := websocket.DefaultDialer.Dial(wsURL, header)
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	conn, response, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{wsSubprotocol},
+		HTTPHeader:   http.Header{"Authorization": {"Bearer " + token}},
+	})
 	if err != nil {
 		if response != nil {
 			return nil, fmt.Errorf("handshake failed: HTTP %d", response.StatusCode)
@@ -138,10 +141,12 @@ func newLane(wsURL, token, device string) (*lane, error) {
 	return &lane{conn: conn, wsURL: wsURL, device: device}, nil
 }
 
-func (l *lane) close() { _ = l.conn.Close() }
+func (l *lane) close() { _ = l.conn.CloseNow() }
 
 func (l *lane) write(frame wireFrame) error {
-	return l.conn.WriteMessage(websocket.BinaryMessage, encodeFrame(frame))
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	return l.conn.Write(ctx, websocket.MessageBinary, encodeFrame(frame))
 }
 
 func (l *lane) subscribe(channels ...string) error {
@@ -162,32 +167,25 @@ func (l *lane) subscribe(channels ...string) error {
 	for _, id := range ids {
 		pending[id] = true
 	}
-	deadline := time.Now().Add(callTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
 	for len(pending) > 0 {
-		if time.Now().After(deadline) {
-			return errors.New("subscribe acknowledgement timeout")
-		}
-		_ = l.conn.SetReadDeadline(time.Now().Add(callTimeout))
-		_, raw, err := l.conn.ReadMessage()
+		_, raw, err := l.conn.Read(ctx)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return errors.New("subscribe acknowledgement timeout")
+			}
 			return err
 		}
 		frame, err := decodeFrame(raw)
 		if err != nil {
 			return err
 		}
-		switch frame.Type {
-		case frameAck:
-			if pending[frame.MessageID] {
-				delete(pending, frame.MessageID)
-				if frame.ErrorCode != 0 {
-					return fmt.Errorf("subscribe refused with code %d", frame.ErrorCode)
-				}
+		if frame.Type == frameAck && pending[frame.MessageID] {
+			delete(pending, frame.MessageID)
+			if frame.ErrorCode != 0 {
+				return fmt.Errorf("subscribe refused with code %d", frame.ErrorCode)
 			}
-		case framePing:
-			_ = l.write(wireFrame{Type: framePong, MessageID: frame.MessageID})
-		case frameClose:
-			return fmt.Errorf("server closed the lane with code %d", frame.ErrorCode)
 		}
 	}
 	return nil
@@ -195,30 +193,25 @@ func (l *lane) subscribe(channels ...string) error {
 
 // await waits for the reply whose correlation equals want on the given lane.
 func (l *lane) await(channel, correlation string) (wireFrame, error) {
-	deadline := time.Now().Add(callTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
 	for {
-		if time.Now().After(deadline) {
-			return wireFrame{}, errors.New("reply timeout")
-		}
-		_ = l.conn.SetReadDeadline(time.Now().Add(callTimeout))
-		_, raw, err := l.conn.ReadMessage()
+		_, raw, err := l.conn.Read(ctx)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return wireFrame{}, errors.New("reply timeout")
+			}
 			return wireFrame{}, err
 		}
 		frame, err := decodeFrame(raw)
 		if err != nil {
 			return wireFrame{}, err
 		}
-		switch frame.Type {
-		case frameDeliver:
+		if frame.Type == frameDeliver {
 			_ = l.write(wireFrame{Type: frameAck, MessageID: frame.MessageID, Channel: frame.Channel, Correlation: frame.Correlation})
 			if frame.Channel == channel && frame.Correlation == correlation {
 				return frame, nil
 			}
-		case framePing:
-			_ = l.write(wireFrame{Type: framePong, MessageID: frame.MessageID})
-		case frameClose:
-			return wireFrame{}, fmt.Errorf("server closed the lane with code %d", frame.ErrorCode)
 		}
 	}
 }

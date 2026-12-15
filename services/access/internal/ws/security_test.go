@@ -1,14 +1,14 @@
 package ws
 
 import (
-	"errors"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 func newTestURL(t *testing.T, server *Server) string {
@@ -21,11 +21,11 @@ func newTestURL(t *testing.T, server *Server) string {
 func closeCode(t *testing.T, socket *websocket.Conn) int {
 	t.Helper()
 	err := readUntilClosed(t, socket)
-	var closeErr *websocket.CloseError
-	if !errors.As(err, &closeErr) {
+	code := websocket.CloseStatus(err)
+	if code == -1 {
 		t.Fatalf("close error = %v", err)
 	}
-	return closeErr.Code
+	return int(code)
 }
 
 // TestPresenceIsServerPublishOnly proves a client cannot forge liveness for
@@ -48,9 +48,10 @@ func TestPresenceIsServerPublishOnly(t *testing.T) {
 		t.Fatalf("presence publish ack = %+v", ack)
 	}
 
-	_ = observer.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	obsCtx, obsCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer obsCancel()
 	for {
-		_, raw, err := observer.ReadMessage()
+		_, raw, err := observer.Read(obsCtx)
 		if err != nil {
 			break
 		}
@@ -92,7 +93,7 @@ func TestTransientAuthorityFailureIsRetryable(t *testing.T) {
 	socket := dial(t, url, "device-token")
 	waitConnections(t, server, 1)
 	writeFrame(t, socket, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
-	if code := closeCode(t, socket); code != websocket.CloseInternalServerErr {
+	if code := closeCode(t, socket); code != int(websocket.StatusInternalError) {
 		t.Fatalf("close code = %d", code)
 	}
 }
@@ -112,16 +113,15 @@ func TestPerPrincipalCapIsIndependentOfTheSourceAddress(t *testing.T) {
 	first := dial(t, url, "device-token")
 	second := dial(t, url, "device-token")
 	waitConnections(t, server, 2)
-	header := http.Header{
-		"Sec-WebSocket-Protocol": []string{Subprotocol},
-		"Authorization":          []string{"Bearer device-token"},
-	}
-	_, response, err := websocket.DefaultDialer.Dial(url, header)
+	_, response, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer device-token"}},
+	})
 	if err == nil || response == nil || response.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("third connection = %v, status %v", err, response)
 	}
-	_ = first.Close()
-	_ = second.Close()
+	_ = first.CloseNow()
+	_ = second.CloseNow()
 }
 
 // TestGrantRevocationDropsTheHostScope proves a revoked grant stops deliveries
@@ -142,9 +142,10 @@ func TestGrantRevocationDropsTheHostScope(t *testing.T) {
 	}
 	server.Publish("host/h/device/d/event", []byte("after-revocation"), "", true, time.Now().Add(time.Minute))
 
-	_ = socket.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	readCtx, readCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer readCancel()
 	for {
-		_, raw, err := socket.ReadMessage()
+		_, raw, err := socket.Read(readCtx)
 		if err != nil {
 			return
 		}

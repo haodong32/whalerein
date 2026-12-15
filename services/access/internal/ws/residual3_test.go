@@ -1,22 +1,22 @@
 package ws
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 // dialRaw opens a handshake without failing the test, so a refused admission
 // can be asserted instead of dying in the helper.
 func dialRaw(url string) (*websocket.Conn, *http.Response, error) {
-	header := http.Header{
-		"Sec-WebSocket-Protocol": []string{Subprotocol},
-		"Authorization":          []string{"Bearer device-token"},
-	}
-	return websocket.DefaultDialer.Dial(url, header)
+	return websocket.Dial(context.Background(), url, &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer device-token"}},
+	})
 }
 
 // TestUnresolvableAddressSharesOneFailClosedBucket proves a client address the
@@ -43,7 +43,7 @@ func TestUnresolvableAddressSharesOneFailClosedBucket(t *testing.T) {
 		}
 		t.Fatalf("second unresolved address status = %d, error = %v", status, err)
 	}
-	_ = first.Close()
+	_ = first.CloseNow()
 	waitConnections(t, server, 0)
 }
 
@@ -85,10 +85,10 @@ func TestConcurrentCleanupReleasesEverySlotOnce(t *testing.T) {
 				server.Registry().Kick(CloseRevoked, "revoked",
 					func(p Principal) bool { return p.SessionID == "s" })
 			case 1:
-				_ = socket.Close()
+				_ = socket.CloseNow()
 			default:
-				_ = socket.WriteMessage(websocket.BinaryMessage, []byte{0xff})
-				_ = socket.Close()
+				_ = socket.Write(context.Background(), websocket.MessageBinary, []byte{0xff})
+				_ = socket.CloseNow()
 			}
 		}(index, socket)
 	}

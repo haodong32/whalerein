@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -367,16 +367,21 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	hs := httptest.NewServer(srv.Handler())
 	defer hs.Close()
 	wsURL := "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/ws"
-	dialer := websocket.Dialer{Subprotocols: []string{Subprotocol}}
-	devConn, _, err := dialer.Dial(wsURL, http.Header{"Authorization": {"Bearer dev-token"}})
+	devConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   http.Header{"Authorization": {"Bearer dev-token"}},
+	})
 	if err != nil {
 		t.Fatalf("dial device: %v", err)
 	}
-	hostConn, _, err := dialer.Dial(wsURL, http.Header{"Authorization": {"Bearer host:h1:cred"}})
+	hostConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{Subprotocol},
+		HTTPHeader:   http.Header{"Authorization": {"Bearer host:h1:cred"}},
+	})
 	if err != nil {
 		t.Fatalf("dial host: %v", err)
 	}
-	defer hostConn.Close()
+	defer hostConn.CloseNow()
 
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -405,7 +410,7 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	}
 
 	// Closing device triggers handleDeviceOffline -> query.CancelConnection.
-	_ = devConn.Close()
+	_ = devConn.CloseNow()
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		q.mu.Lock()

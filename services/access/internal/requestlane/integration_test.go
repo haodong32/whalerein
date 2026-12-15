@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/requestlane"
@@ -83,15 +83,14 @@ func TestDevicePublishesACommandAndReceivesAReceiptOverWebSocket(t *testing.T) {
 	defer httpServer.Close()
 
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
-	header := http.Header{
-		"Sec-WebSocket-Protocol": []string{ws.Subprotocol},
-		"Authorization":          []string{"Bearer device-token"},
-	}
-	client, _, err := websocket.DefaultDialer.Dial(url, header)
+	client, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		Subprotocols: []string{ws.Subprotocol},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer device-token"}},
+	})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer client.Close()
+	defer client.CloseNow()
 
 	write := func(frame ws.Frame) {
 		t.Helper()
@@ -99,15 +98,16 @@ func TestDevicePublishesACommandAndReceivesAReceiptOverWebSocket(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode: %v", err)
 		}
-		if err := client.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+		if err := client.Write(ctx, websocket.MessageBinary, raw); err != nil {
 			t.Fatalf("write: %v", err)
 		}
 	}
 	read := func(want uint8) ws.Frame {
 		t.Helper()
-		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer readCancel()
 		for {
-			_, raw, err := client.ReadMessage()
+			_, raw, err := client.Read(readCtx)
 			if err != nil {
 				t.Fatalf("read: %v", err)
 			}

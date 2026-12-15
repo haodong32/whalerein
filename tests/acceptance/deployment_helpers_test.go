@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	_ "modernc.org/sqlite"
 )
@@ -275,16 +275,17 @@ func tryDeviceHandshake(endpoint, device, token string) error {
 	url := "ws://" + endpoint + "/v1/ws"
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
-	dialer := websocket.Dialer{
-		Subprotocols:     []string{wsSubprotocol},
-		HandshakeTimeout: 5 * time.Second,
-	}
-	conn, response, err := dialer.Dial(url, header)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, response, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		Subprotocols: []string{wsSubprotocol},
+		HTTPHeader:   header,
+	})
 	if err != nil {
 		if response != nil {
 			return fmt.Errorf("handshake status %d", response.StatusCode)
 		}
 		return err
 	}
-	return conn.Close()
+	return conn.CloseNow()
 }
