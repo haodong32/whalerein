@@ -2619,6 +2619,136 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn a_rejected_permit_reconnects_with_the_renewed_permit() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first accept");
+            let mut first = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("first handshake");
+            // The idle permit expires and Access rejects it with 4401.
+            first
+                .close(Some(CloseFrame {
+                    code: CloseCode::Library(4401),
+                    reason: "permit expired".into(),
+                }))
+                .await
+                .expect("close");
+            drop(first);
+
+            let (stream, _) = listener.accept().await.expect("second accept");
+            let mut auth_tx = Some(auth_tx);
+            let _second = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &Request, mut response: Response| {
+                    if let Some(auth_tx) = auth_tx.take() {
+                        let header = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let _ = auth_tx.send(header);
+                    }
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("second handshake");
+            // Keep the renewed connection open until the client stops.
+            std::future::pending::<()>().await;
+        });
+
+        let now = crate::util::now_unix_ms() as u64 / 1_000;
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_for_refresh = calls.clone();
+        let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+        settings.ping_interval = Duration::from_millis(100);
+        let client = DeviceWsClient::with_diagnostics(
+            settings,
+            "host",
+            "device",
+            "permit-1",
+            Arc::default(),
+        )
+        .with_permit_expiry(now + 120)
+        .with_permit_refresh(Arc::new(move || {
+            let calls = calls_for_refresh.clone();
+            Box::pin(async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: now + 240,
+                    }
+                } else {
+                    // The shared policy has no newer permit yet; the client
+                    // must keep retrying instead of failing closed.
+                    PermitRefresh::Pending
+                }
+            })
+        }));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_run = stop.clone();
+        let runner = tokio::spawn(async move {
+            client
+                .run(
+                    || stop_for_run.load(Ordering::SeqCst),
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| (),
+                    None,
+                )
+                .await
+        });
+
+        let authorization = tokio::time::timeout(Duration::from_secs(5), auth_rx)
+            .await
+            .expect("the rejected connection must reconnect")
+            .expect("authorization header");
+        assert_eq!(
+            authorization, "Bearer permit-2",
+            "the reconnect must present the renewed permit"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("client stops")
+            .expect("runner task");
+        assert!(
+            outcome.is_ok(),
+            "one rejection with a fresh permit followed by success is not terminal"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
     async fn an_idle_connection_renews_and_reauthenticates_without_reconnecting() {
         use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
