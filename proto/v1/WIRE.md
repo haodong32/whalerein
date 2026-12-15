@@ -165,7 +165,7 @@ never by a second connection or a second publish path:
 
 | Class | Channels | Delivery | Semantics |
 |---|---|---|---|
-| envelope | Every frame defines one `reliable` flag bit; other flag bits and a non-zero reserved sequence field are protocol errors. | - | - |
+| envelope | Every `WsFrame` protobuf defines one `reliable` flag bit; other flag bits are protocol errors. | - | - |
 | control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/ready` | reliable | Ordered, acknowledged and durable intent. Every control message is submitted in order, carries a unique `message_id`, is retried until acknowledged and is deduplicated by the receiver for ten minutes. |
 | query | `.../device/{device_id}/query`, `.../device/{device_id}/reply`, and the existing `.../request` / `.../result` channels while a query is admitted | reliable | Deadline-bound request/reply (`correlation` + `deadline_unix_ms` frame fields) for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
 | live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |

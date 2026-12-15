@@ -19,8 +19,6 @@ COMMAND_REQUEST_KIND = 3
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_SUBPROTOCOL = "whalerein.v1"
 
-HEADER_BYTES = 32  # version, type, flags, message id, seq, deadline, error code
-
 
 def _varint(data, index):
     value = 0

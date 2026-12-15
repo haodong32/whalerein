@@ -47,9 +47,9 @@ payload message. Channels mirror the former topics: `host/{h}/request`,
 `presence/device/{d}`.
 
 `presence/{h}` is server-published only: a client publish is refused and a
-presence body is exactly one byte (0 offline, 1 online). The envelope defines a
-single `reliable` flag bit; any other flag bit and a non-zero reserved sequence
-field are protocol errors, not ignorable extensions. Deliveries on channels
+presence body is exactly one byte (0 offline, 1 online). The `whalerein.v1.WsFrame`
+protobuf envelope defines a single `reliable` flag bit; any other flag bit is a
+protocol error, not an ignorable extension. Deliveries on channels
 ending in `/live` are best effort. Every other delivery
 carries a `message_id` and must be acknowledged within the connection's
 pending-ACK budget; over a single ordered TCP/WebSocket stream there is no
