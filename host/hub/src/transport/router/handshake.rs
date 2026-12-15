@@ -132,6 +132,7 @@ impl HostRouter {
                     device_key: key.unwrap_or([0; HYBRID_PUBLIC_KEY_LEN]),
                     handshake,
                     expires_at_unix_ms: now + 15_000,
+                    offline_epoch: self.channel_registry.offline_epoch(&frame.device_id),
                 },
             );
             response
@@ -286,12 +287,13 @@ impl HostRouter {
                 "device revoked",
             );
         }
-        if let Err(error) = self.channel_registry.install(
+        if let Err(error) = self.channel_registry.install_fenced(
             &request.channel_id,
             &request.device_id,
             grant_id,
             channel,
             now,
+            pending.offline_epoch,
         ) {
             let (code, detail) = channel_error(error);
             self.record_diagnostic("channel_install_failed", ErrorLayer::Router, detail.clone());
@@ -436,6 +438,9 @@ impl HostRouter {
                     device_key: peer_key,
                     handshake,
                     expires_at_unix_ms: now + 60_000,
+                    offline_epoch: self
+                        .channel_registry
+                        .offline_epoch(request.device_id.as_str()),
                 },
             );
         let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);

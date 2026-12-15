@@ -281,6 +281,61 @@ async fn a_retransmitted_hello_restarts_the_pending_handshake() {
     );
 }
 
+#[tokio::test]
+async fn offline_presence_fences_a_pending_device_handshake() {
+    let (_hub, router, mut device) = fixture().await;
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let opening = router
+        .handle(request(
+            "offline-open",
+            RequestKind::Handshake,
+            &device,
+            hello,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        opening.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{opening:?}"
+    );
+
+    router.release_device(&device.id);
+
+    device.finish(&opening.result_body);
+    let finish = {
+        let mut message = vec![0u8; 12288];
+        let len = device.handshake.write_message(&[], &mut message).unwrap();
+        message.truncate(len);
+        message
+    };
+    device.complete();
+    let done = router
+        .handle(request(
+            "offline-finish",
+            RequestKind::Handshake,
+            &device,
+            finish,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        whalerein_proto::OnlineStatus::Rejected as i32,
+        "{done:?}"
+    );
+    assert_eq!(
+        done.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+    assert_eq!(router.channel_registry.connected_client_count(), 0);
+
+    // A fresh handshake after the Device reconnects is still accepted.
+    establish(&router, &mut device).await;
+    assert_eq!(router.channel_registry.connected_client_count(), 1);
+}
+
 fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostRequest {
     HostRequest {
         request_id: id.into(),

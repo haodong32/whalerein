@@ -39,6 +39,7 @@ pub(crate) enum RegistryError {
     DeviceMismatch,
     MissingGrant,
     ChannelConflict,
+    StalePresence,
 }
 
 struct Channel {
@@ -85,6 +86,7 @@ struct State {
     /// install consumes the count so the surviving watch reports how many
     /// baselines it replaced.
     prepared_replacements: HashMap<(String, String), u64>,
+    offline_epochs: HashMap<String, u64>,
 }
 
 /// The only owner of channel and watch state.
@@ -117,7 +119,46 @@ impl ChannelRegistry {
         secure: Arc<SecureChannel>,
         now: i64,
     ) -> Result<(), RegistryError> {
+        self.install_inner(channel_id, device, grant_id, secure, now, None)
+    }
+
+    /// Install only if the Device has not gone offline since the handshake
+    /// opened. Presence and installation share the registry lock, so an offline
+    /// transition cannot slide between the check and the insert.
+    pub(crate) fn install_fenced(
+        &self,
+        channel_id: &str,
+        device: &str,
+        grant_id: String,
+        secure: Arc<SecureChannel>,
+        now: i64,
+        offline_epoch: u64,
+    ) -> Result<(), RegistryError> {
+        self.install_inner(
+            channel_id,
+            device,
+            grant_id,
+            secure,
+            now,
+            Some(offline_epoch),
+        )
+    }
+
+    fn install_inner(
+        &self,
+        channel_id: &str,
+        device: &str,
+        grant_id: String,
+        secure: Arc<SecureChannel>,
+        now: i64,
+        expected_offline_epoch: Option<u64>,
+    ) -> Result<(), RegistryError> {
         let mut state = self.lock();
+        if expected_offline_epoch.is_some_and(|expected| {
+            state.offline_epochs.get(device).copied().unwrap_or(0) != expected
+        }) {
+            return Err(RegistryError::StalePresence);
+        }
         if state
             .channels
             .get(channel_id)
@@ -159,6 +200,10 @@ impl ChannelRegistry {
         drop(state);
         cancel_watches(cancelled);
         Ok(())
+    }
+
+    pub(crate) fn offline_epoch(&self, device: &str) -> u64 {
+        self.lock().offline_epochs.get(device).copied().unwrap_or(0)
     }
 
     pub(crate) fn contains(&self, channel_id: &str) -> bool {
@@ -551,6 +596,10 @@ impl ChannelRegistry {
     /// Drop every channel and watch for revoked devices.
     pub(crate) fn revoke_devices(&self, devices: &[String]) {
         let mut state = self.lock();
+        for device in devices {
+            let epoch = state.offline_epochs.entry(device.clone()).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
+        }
         let revoked_channels: Vec<String> = state
             .channels
             .iter()

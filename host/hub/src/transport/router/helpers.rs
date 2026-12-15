@@ -1237,6 +1237,10 @@ pub(crate) fn channel_error(error: RegistryError) -> (ErrorCode, String) {
         RegistryError::DeviceMismatch => (ErrorCode::Forbidden, "channel device mismatch".into()),
         RegistryError::MissingGrant => (ErrorCode::Unauthorized, "channel has no grant".into()),
         RegistryError::ChannelConflict => (ErrorCode::Conflict, "channel already installed".into()),
+        RegistryError::StalePresence => (
+            ErrorCode::Forbidden,
+            "device went offline during handshake".into(),
+        ),
     }
 }
 
