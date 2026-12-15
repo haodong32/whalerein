@@ -478,6 +478,10 @@ enum RequestLane {
     HeartbeatAck,
 }
 
+type RequestLaneResult = Result<RequestLaneReply, AccessError>;
+type RequestWaiterSender = oneshot::Sender<RequestLaneResult>;
+type RequestWaiterEntry = (u64, RequestWaiterSender);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RequestWaiterKey {
     generation: u64,
@@ -492,12 +496,7 @@ struct RequestWaiterKey {
 /// complete a waiter.
 #[derive(Default)]
 struct RequestWaiters {
-    entries: Mutex<
-        HashMap<
-            RequestWaiterKey,
-            Vec<(u64, oneshot::Sender<Result<RequestLaneReply, AccessError>>)>,
-        >,
-    >,
+    entries: Mutex<HashMap<RequestWaiterKey, Vec<RequestWaiterEntry>>>,
     next_id: AtomicU64,
 }
 
@@ -525,13 +524,7 @@ impl RequestWaiters {
         generation: u64,
         request_id: &str,
         lane: RequestLane,
-    ) -> Result<
-        (
-            RequestWaiterGuard<'_>,
-            oneshot::Receiver<Result<RequestLaneReply, AccessError>>,
-        ),
-        AccessError,
-    > {
+    ) -> Result<(RequestWaiterGuard<'_>, oneshot::Receiver<RequestLaneResult>), AccessError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
         let key = RequestWaiterKey {
