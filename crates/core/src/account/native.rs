@@ -38,6 +38,12 @@ const NODE_PROBES_PER_CANDIDATE: usize = 2;
 
 static LAST_NODE_PROBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Reset the process-local node-quality probe cooldown (e.g. on logout or
+/// account/environment switch so the new account reports RTT promptly).
+pub(crate) fn reset_node_probe_cooldown() {
+    LAST_NODE_PROBE_MS.store(0, std::sync::atomic::Ordering::Release);
+}
+
 /// Public description of a placement-eligible Access node for latency probing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

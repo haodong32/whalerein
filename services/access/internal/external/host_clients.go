@@ -157,9 +157,25 @@ func (s *Service) RegisterSessionProof(ctx context.Context, sessionID, credentia
 	if proofExpiry := time.UnixMilli(expires); proofExpiry.Before(cached.expiresAt) {
 		cached.expiresAt = proofExpiry
 	}
+	const maxSessionProofs = 16384
 	s.proofMu.Lock()
 	if s.sessionProofs == nil {
 		s.sessionProofs = make(map[sessionProofScope]cachedSessionProof)
+	}
+	if _, exists := s.sessionProofs[key]; !exists && len(s.sessionProofs) >= maxSessionProofs {
+		now := s.now()
+		for scope, entry := range s.sessionProofs {
+			if !now.Before(entry.expiresAt) {
+				delete(s.sessionProofs, scope)
+			}
+		}
+		if len(s.sessionProofs) >= maxSessionProofs {
+			// Evict one arbitrary entry to enforce the hard memory cap.
+			for scope := range s.sessionProofs {
+				delete(s.sessionProofs, scope)
+				break
+			}
+		}
 	}
 	s.sessionProofs[key] = cached
 	s.proofMu.Unlock()

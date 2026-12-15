@@ -16,6 +16,7 @@ impl Core {
         match self.account_client(false).await {
             Ok(client) => {
                 let complete = client.logout().await?;
+                crate::account::native::reset_node_probe_cooldown();
                 self.runtime
                     .disconnect_cloud_session_if(expected.as_deref());
                 Ok(complete)
@@ -112,8 +113,9 @@ impl Core {
         latest.ws_url = target_ws;
         self.config_store().save(&latest)?;
         *self.config.write().expect("config lock") = Some(latest);
+        // Disconnect only the migrated Host so sibling active Hosts in the
+        // same Cloud session keep running uninterrupted.
         self.connections.disconnect(host_id);
-        self.runtime.disconnect_cloud_session();
         Ok(true)
     }
 
