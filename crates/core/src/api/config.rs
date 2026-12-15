@@ -146,6 +146,7 @@ impl PersistedConfig {
             .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
         if !matches!(url.scheme(), "https" | "http")
             || url.host_str().is_none()
+            || url.port() == Some(0)
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -369,6 +370,13 @@ mod tests {
             value.validate(),
             Err(CoreError::ProtocolIncompatible)
         ));
+    }
+
+    #[test]
+    fn rejects_access_url_with_zero_port() {
+        let mut value = config(Path::new("."));
+        value.access_url = "https://access.test:0".into();
+        assert!(value.validate().is_err());
     }
 
     #[test]
