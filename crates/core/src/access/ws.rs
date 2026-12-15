@@ -1960,6 +1960,13 @@ fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError
                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
                 ..AccessError::protocol("Access rejected the Device credential")
             },
+            status @ (404 | 405 | 426) => AccessError {
+                status: Some(status),
+                code: Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+                ..AccessError::protocol(
+                    "Access does not serve this WebSocket endpoint; upgrade Access",
+                )
+            },
             status => AccessError {
                 status: Some(status),
                 ..AccessError::transport("WebSocket handshake refused")
@@ -2966,6 +2973,36 @@ mod tests {
         assert!(
             verify_subprotocol(&response(None)).is_err(),
             "an Access node that does not negotiate whalerein.v1 is incompatible"
+        );
+    }
+
+    #[test]
+    fn legacy_or_missing_websocket_endpoints_are_terminal() {
+        let http_error = |status: u16| {
+            let response: tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>> =
+                tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(status)
+                    .body(None)
+                    .expect("response");
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(response))
+        };
+        for status in [404u16, 405, 426] {
+            let error = handshake_error(&http_error(status));
+            assert_eq!(error.status, Some(status));
+            assert_eq!(
+                error.code,
+                Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+                "HTTP {status} must name the incompatible Access deployment"
+            );
+            assert!(
+                is_terminal_handshake(&error),
+                "HTTP {status} must not reconnect forever"
+            );
+        }
+        let transient = handshake_error(&http_error(503));
+        assert!(
+            !is_terminal_handshake(&transient),
+            "a temporary Access outage stays retryable"
         );
     }
 
