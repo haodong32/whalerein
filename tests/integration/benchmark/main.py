@@ -280,7 +280,7 @@ class Fixture:
         config = self.scenario.config.read_text()
         config = config.replace(
             'listen: "127.0.0.1:18080"',
-            f'listen: "{network.REFERENCE_ADDRESS}:18080"',
+            'listen: "0.0.0.0:18080"',
             1,
         )
         config = config.replace(
@@ -324,12 +324,6 @@ class Fixture:
             reading=lambda: int(source_control(self.scenario.runtime, "bench_clock_ns")),
             outlet=None,
         )
-        self.stage = "network_probe"
-        self.run.network_probe = network.probe()
-        if not model.link_probe_matches(self.run.network_probe, NETWORK):
-            raise RuntimeError(
-                "TCP RTT probes did not match the selected network link and profile"
-            )
         self.stage = "access"
         self.scenario.start_access_process()
         try:
@@ -342,6 +336,12 @@ class Fixture:
                     if http("/readyz"):
                         self.stage = "access_listener_identity"
             raise
+        self.stage = "network_probe"
+        self.run.network_probe = network.probe()
+        if not model.link_probe_matches(self.run.network_probe, NETWORK):
+            raise RuntimeError(
+                "TCP RTT probes did not match the selected network link and profile"
+            )
         self.register(
             "access",
             self.scenario.access.child.pid,
