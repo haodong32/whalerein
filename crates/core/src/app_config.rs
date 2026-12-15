@@ -88,6 +88,10 @@ struct AppDocument {
     version: u32,
     app: AppSettingsDoc,
     instances: BTreeMap<String, InstanceRecord>,
+    /// Unknown document keys are preserved across a rewrite instead of being
+    /// silently deleted by the typed round trip.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +101,9 @@ struct AppSettingsDoc {
     reasoning_visible: bool,
     #[serde(default = "default_running_delivery_value")]
     default_running_delivery: String,
+    /// Forward-compatible `[app]` residue.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +119,9 @@ struct InstanceRecord {
     cloud_ca_certificate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport: Option<TransportSettings>,
+    /// Forward-compatible per-instance residue.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +394,7 @@ fn default_document() -> AppDocument {
             standalone_ca_certificate: None,
             cloud_ca_certificate: None,
             transport: None,
+            extra: BTreeMap::new(),
         },
     );
     instances.insert(
@@ -396,6 +407,7 @@ fn default_document() -> AppDocument {
             standalone_ca_certificate: None,
             cloud_ca_certificate: None,
             transport: None,
+            extra: BTreeMap::new(),
         },
     );
     AppDocument {
@@ -404,8 +416,10 @@ fn default_document() -> AppDocument {
             active_instance: ACTIVE_CLOUD_ID.to_owned(),
             reasoning_visible: false,
             default_running_delivery: default_running_delivery_value(),
+            extra: BTreeMap::new(),
         },
         instances,
+        extra: BTreeMap::new(),
     }
 }
 
@@ -572,6 +586,8 @@ fn candidate_record(loaded: &LoadedDocument, input: &InstanceInput) -> AppResult
             ClientService::Standalone => None,
         },
         transport: existing.and_then(|record| record.transport.clone()),
+        // Unknown keys on a re-saved instance survive the rewrite.
+        extra: existing.map(|record| record.extra.clone()).unwrap_or_default(),
     })
 }
 
@@ -902,6 +918,30 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
             .unwrap();
         assert!(cloud.contains("profile = \"compact\""));
         assert!(before.contains("profile = \"compact\""));
+    }
+
+    #[test]
+    fn unknown_document_and_transport_keys_do_not_block_a_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let path = Path::new(&document_path);
+        let mut text = fs::read_to_string(path).unwrap();
+        text = text.replace("version = 1", "version = 1\nfuture_root = \"keep\"");
+        text = text.replace(
+            "data_dir = \"instances/cloud-production/data\"",
+            "data_dir = \"instances/cloud-production/data\"\nfuture_instance = 7\n[instances.cloud-production.transport]\nprofile = \"compact\"\nfuture_transport = true",
+        );
+        fs::write(path, &text).unwrap();
+
+        // A hand-edited key must never make the whole document unreadable, and
+        // top-level/per-instance residue survives the rewrite.
+        save(root.path(), standalone_input(None)).unwrap();
+        let after = fs::read_to_string(path).unwrap();
+        assert!(after.contains("future_root = \"keep\""));
+        assert!(after.contains("future_instance = 7"));
+        assert!(after.contains("profile = \"compact\""));
+        assert!(read(&document(root.path())).is_ok());
     }
 
     #[test]
