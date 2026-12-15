@@ -702,6 +702,75 @@ async fn account_regional_permission_does_not_return_another_origins_cache_durin
 }
 
 #[tokio::test]
+async fn regional_session_replaces_a_fresh_permit_for_another_access_origin() {
+    let server = MockServer::start(Arc::new(|request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        match request.path.as_str() {
+            "/api/v1/client/session/permission/challenge" => MockResponse::json(
+                200,
+                &json!({
+                    "challengeId":"fixture-challenge",
+                    "nonce":URL_SAFE_NO_PAD.encode([7u8; 32]),
+                    "expiresAt":unix_now() + 60,
+                }),
+            ),
+            "/api/v1/client/session/permission" => {
+                let origin = body["accessOrigin"]
+                    .as_str()
+                    .unwrap_or("https://a.fixture.test");
+                let (region, revision, permit) = if origin == "https://b.fixture.test" {
+                    ("region-b", 3, "permit-b")
+                } else {
+                    ("region-a", 5, "permit-a")
+                };
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "region":region,
+                        "revision":revision,
+                        "accessOrigin":origin,
+                        "expiresAt":unix_now() + 300,
+                        "permit":permit,
+                    }),
+                )
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "fixture-device".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let active = seed_session(&client, "fixture-session");
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let first = client
+        .regional_session_for_origin(&identity, Some("https://a.fixture.test"))
+        .await
+        .unwrap();
+    assert_eq!(first.permit(), Some("permit-a"));
+
+    let second = client
+        .regional_session_for_origin(&identity, Some("https://b.fixture.test"))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.permit(),
+        Some("permit-b"),
+        "a fresh permit for another Access origin must not answer the B request"
+    );
+}
+
+#[tokio::test]
 async fn terminal_revocation_responses_remove_pending_signouts() {
     let server = MockServer::start(Arc::new(|request| {
         let status = match request.path.as_str() {

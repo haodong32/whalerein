@@ -658,12 +658,15 @@ impl AccountClient {
             return Err(CoreError::ProtocolIncompatible);
         }
         permission.renew_after = renewal::compute_renew_after(now, permission.expires_at);
+        // A permit for another origin is not a newer version of this request;
+        // replace it regardless of its revision.
         if regional.permission.as_ref().is_none_or(|installed| {
-            if installed.revision != 0 || permission.revision != 0 {
-                installed.revision <= permission.revision
-            } else {
-                installed.expires_at <= permission.expires_at
-            }
+            !installed.matches_origin(target_origin)
+                || if installed.revision != 0 || permission.revision != 0 {
+                    installed.revision <= permission.revision
+                } else {
+                    installed.expires_at <= permission.expires_at
+                }
         }) {
             regional.permission = Some(permission);
         }
