@@ -217,6 +217,22 @@ impl Runtime {
             (Some(router), Some(config), Some(receiver)) => {
                 let weak = Arc::downgrade(self);
                 let rejected = Arc::clone(&rejected);
+                if let Some(cloud_cred) = cloud.cloned() {
+                    let monitor_weak = Arc::downgrade(self);
+                    let monitor_router = Arc::clone(&router);
+                    let monitor_shutdown = receiver.clone();
+                    let monitor_install_id = installation_id.to_string();
+                    tokio::spawn(async move {
+                        run_idle_route_monitor(
+                            monitor_weak,
+                            monitor_router,
+                            cloud_cred,
+                            monitor_install_id,
+                            monitor_shutdown,
+                        )
+                        .await;
+                    });
+                }
                 Some(tokio::spawn(async move {
                     let result = ws::run(router.clone(), config, receiver).await;
                     router.note_transport_stopped();
@@ -568,6 +584,111 @@ impl HealthProbe for RuntimeProbe {
             .upgrade()
             .map(|runtime| runtime.snapshot())
             .unwrap_or_default()
+    }
+}
+
+/// Periodically checks with Central while this Cloud-connected Hub has zero
+/// connected clients, migrating smoothly to a better Access node if Central
+/// recommends a switch. Exits immediately when `shutdown` becomes `true`.
+async fn run_idle_route_monitor(
+    weak: std::sync::Weak<Runtime>,
+    router: Arc<HostRouter>,
+    credential: RelayCredential,
+    installation_id: String,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+    let mut cached_candidates: Vec<whalerein_hub::cloud::CandidateNode> = Vec::new();
+    let mut first = true;
+    loop {
+        let wait = if first {
+            first = false;
+            INITIAL_DELAY
+        } else {
+            CHECK_INTERVAL
+        };
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(wait) => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        if router.connected_client_count() > 0 {
+            continue;
+        }
+        let Some(runtime) = weak.upgrade() else {
+            return;
+        };
+        if runtime.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let allow_loopback = credential.issuer.starts_with("http://");
+        let Ok(client) = whalerein_hub::cloud::CloudEnrollment::new(
+            whalerein_hub::cloud::CloudEnrollmentConfig {
+                api_origin: credential.issuer.clone(),
+                host_id: installation_id.clone(),
+                display_name: String::new(),
+                service: credential.service.clone(),
+                environment: credential.environment.clone(),
+                allow_loopback,
+                ca_pem: None,
+            },
+            (*runtime.identity()).clone(),
+        ) else {
+            return;
+        };
+        let candidates = if cached_candidates.is_empty() {
+            match client.fetch_candidates_with_proof().await {
+                Ok(list) => list,
+                Err(_) => continue,
+            }
+        } else {
+            cached_candidates.clone()
+        };
+        if candidates.is_empty() {
+            continue;
+        }
+        let probes = client.probe_candidates(&candidates).await;
+        if probes.is_empty() || *shutdown.borrow() || router.connected_client_count() > 0 {
+            continue;
+        }
+        match client
+            .check_route(
+                &credential.access_origin,
+                &credential.workspace_id,
+                0,
+                0,
+                &probes,
+            )
+            .await
+        {
+            Ok(whalerein_hub::cloud::RouteCheckDecision::Stay { candidates, .. }) => {
+                if !candidates.is_empty() {
+                    cached_candidates = candidates;
+                }
+            }
+            Ok(whalerein_hub::cloud::RouteCheckDecision::Switch {
+                credential: next, ..
+            }) => {
+                // Re-check idle condition right before switching so an active
+                // client that just connected is never interrupted.
+                if *shutdown.borrow() || router.connected_client_count() > 0 {
+                    continue;
+                }
+                let _ = runtime
+                    .reconfigure(&installation_id, Some(&next), None)
+                    .await;
+                return;
+            }
+            Err(_) => {}
+        }
     }
 }
 

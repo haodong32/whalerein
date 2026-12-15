@@ -1,0 +1,109 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestWorkspaceSessionAuthorizesMigratedHostWithoutLocalGrants(t *testing.T) {
+	ctx := context.Background()
+	data, err := Open(ctx, t.TempDir()+"/access.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.MigrateSQLite(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, host := range []struct {
+		id, workspace, state string
+	}{
+		{"host-ready", "ws-1", "enrollment_ready"},
+		{"host-pending", "ws-1", "enrollment_pending"},
+		{"host-other-ws", "ws-2", "enrollment_ready"},
+	} {
+		if _, err := data.EnsureHost(ctx, host.id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := data.db.Exec(ctx, `
+			INSERT INTO external_enrollments
+				(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
+				 host_pq_public_key, relay_credential_hash, operation_id, state)
+			VALUES (?1, ?2, '1', 1, X'', X'', X'', ?1, ?3)`,
+			host.id, host.workspace, host.state); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	digest := sha256.Sum256([]byte("permit-token"))
+	perm := DeviceSession{
+		ID:                "sess-1",
+		WorkspaceID:       "ws-1",
+		RegionID:          "ap-east-1",
+		DeviceID:          "dev-1",
+		KeyFingerprint:    "fp-1",
+		AuthorityRevision: "rev-1",
+		CredentialHash:    digest[:],
+		Revision:          1,
+		ExpiresAt:         now.Add(time.Hour),
+	}
+	if err := data.AdmitDeviceSession(ctx, perm, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// DeviceSessionHosts authorizes only the ready host in the same workspace,
+	// with zero rows in grants or pairing_outcomes.
+	hosts, err := data.DeviceSessionHosts(ctx, perm)
+	if err != nil {
+		t.Fatalf("DeviceSessionHosts: %v", err)
+	}
+	if !hosts["host-ready"] || hosts["host-pending"] || hosts["host-other-ws"] {
+		t.Fatalf("unexpected hosts: %+v", hosts)
+	}
+
+	// AdmissionGrantFor falls back to the active workspace session.
+	grant, err := data.AdmissionGrantFor(ctx, "host-ready", "dev-1")
+	if err != nil || !grant.Active || grant.EnrollmentGeneration != 1 {
+		t.Fatalf("AdmissionGrantFor(host-ready) = %+v, err=%v", grant, err)
+	}
+	if _, err := data.AdmissionGrantFor(ctx, "host-other-ws", "dev-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for other workspace, got %v", err)
+	}
+
+	// ListAuthorizedHostIDs includes the migrated workspace host.
+	ids, err := data.ListAuthorizedHostIDs(ctx, "dev-1")
+	if err != nil || len(ids) != 1 || ids[0] != "host-ready" {
+		t.Fatalf("ListAuthorizedHostIDs = %v, err=%v", ids, err)
+	}
+
+	// Explicit external device revocation fences the migrated host immediately.
+	if _, err := data.db.Exec(ctx, `
+		INSERT INTO external_device_revocations (host_id, device_id, revoked_at, generation)
+		VALUES ('host-ready', 'dev-1', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err = data.DeviceSessionHosts(ctx, perm)
+	if err != nil {
+		t.Fatalf("DeviceSessionHosts after revocation: %v", err)
+	}
+	if hosts["host-ready"] {
+		t.Fatalf("revoked device must not be authorized: %+v", hosts)
+	}
+	if _, err := data.AdmissionGrantFor(ctx, "host-ready", "dev-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after revocation, got %v", err)
+	}
+
+	// EvictEnrollments deletes migrated-away rows cleanly.
+	evicted, err := data.EvictEnrollments(ctx, []string{"host-ready", "host-missing"})
+	if err != nil || evicted != 1 {
+		t.Fatalf("EvictEnrollments = %d, err=%v", evicted, err)
+	}
+	if _, err := data.Enrollment(ctx, "host-ready"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected evicted host to be removed, got %v", err)
+	}
+}

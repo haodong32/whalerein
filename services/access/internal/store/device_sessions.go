@@ -82,21 +82,22 @@ func scanDeviceSession(row interface{ Scan(...any) error }) (DeviceSession, erro
 }
 
 // deviceSessionHostScope is shared by policy projection and Host paging.
-const deviceSessionHostScope = ` FROM grant_authority g
-		JOIN hosts h ON h.host_id=g.host_id
-		JOIN external_enrollments e ON e.host_id=g.host_id
-		JOIN devices d ON d.device_id=g.device_id
-		WHERE g.device_id=?1 AND d.public_key_fingerprint=?2 AND g.active
-		AND e.workspace_id=?3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
-		AND EXISTS (SELECT 1 FROM pairing_outcomes p
-			WHERE p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
-			AND p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified
-			AND octet_length(p.token_hash)=33)`
+// In Cloud/External mode, a Central-signed Device Session authorizes any ready
+// Host enrolled in the same workspace unless explicitly revoked or key-mismatched.
+const deviceSessionHostScope = ` FROM external_enrollments e
+		JOIN hosts h ON h.host_id=e.host_id
+		WHERE e.workspace_id=?3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
+			WHERE r.host_id=e.host_id AND r.device_id=?1 AND r.generation=e.generation)
+		AND NOT EXISTS (SELECT 1 FROM grant_authority g
+			WHERE g.host_id=e.host_id AND g.device_id=?1 AND NOT g.active)
+		AND NOT EXISTS (SELECT 1 FROM devices d
+			WHERE d.device_id=?1 AND d.public_key_fingerprint<>'' AND d.public_key_fingerprint<>?2)`
 
-// DeviceSessionHosts restricts the Device's grants to the permit's workspace
+// DeviceSessionHosts restricts the Device's access to the permit's workspace
 // and the enrolled key. A Device ID alone never establishes session authority.
 func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession) (map[string]bool, error) {
-	rows, err := s.poolQuery(ctx, `SELECT g.host_id`+deviceSessionHostScope, permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID)
+	rows, err := s.poolQuery(ctx, `SELECT e.host_id`+deviceSessionHostScope, permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -184,10 +185,14 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 	if kind != int(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE) {
 		var granted bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM grant_authority g JOIN external_enrollments e ON e.host_id=g.host_id
+			SELECT 1 FROM external_enrollments e
 			JOIN device_sessions s ON s.workspace_id=e.workspace_id
-			WHERE s.session_id=?1 AND g.device_id=?2 AND g.host_id=?3 AND g.active
-			AND e.state='enrollment_ready' AND e.disabled_at IS NULL)`, *sessionID, deviceID, hostID).Scan(&granted)
+			WHERE s.session_id=?1 AND e.host_id=?3
+			AND e.state='enrollment_ready' AND e.disabled_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
+				WHERE r.host_id=e.host_id AND r.device_id=?2 AND r.generation=e.generation)
+			AND NOT EXISTS (SELECT 1 FROM grant_authority g
+				WHERE g.host_id=e.host_id AND g.device_id=?2 AND NOT g.active))`, *sessionID, deviceID, hostID).Scan(&granted)
 		if err != nil {
 			return err
 		}

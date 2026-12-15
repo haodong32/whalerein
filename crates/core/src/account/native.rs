@@ -32,6 +32,29 @@ const ANDROID_STAGING_REDIRECT_URI: &str =
 /// App Link callback registered on the production console origin.
 const ANDROID_PRODUCTION_REDIRECT_URI: &str = "https://app.whalerein.com/client/android/callback";
 
+const NODE_PROBE_COOLDOWN_MS: u64 = 30 * 60 * 1000;
+const NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const NODE_PROBES_PER_CANDIDATE: usize = 2;
+
+static LAST_NODE_PROBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Public description of a placement-eligible Access node for latency probing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateNode {
+    pub node_id: String,
+    pub region_id: String,
+    pub https_url: String,
+}
+
+/// One Client->Access RTT measurement reported to Central.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeProbe {
+    pub node_id: String,
+    pub rtt_ms: u32,
+}
+
 /// The App Link callback registered for one official Cloud environment.
 ///
 /// Cloud validates the exact redirect it is asked to use, so the client cannot
@@ -726,6 +749,139 @@ impl AccountClient {
             return Err(CoreError::Unauthorized);
         }
         Ok(listing.hosts)
+    }
+
+    /// Fetch the region-stratified candidate Access node list for Client->Access
+    /// latency probing.
+    pub(crate) async fn fetch_candidate_nodes(&self) -> CoreResult<Vec<CandidateNode>> {
+        #[derive(Deserialize)]
+        struct CandidateResponse {
+            candidates: Vec<CandidateNode>,
+        }
+        let url = self
+            .api
+            .join("api/v1/hub/candidates")
+            .map_err(|_| CoreError::ProtocolIncompatible)?;
+        let credential = self.access().await?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(&credential)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(request_error)?;
+        let payload: CandidateResponse =
+            decode_success(self.check_active(response, &credential).await?).await?;
+        Ok(payload.candidates)
+    }
+
+    /// Concurrently measure HTTP `/healthz` RTT (min of 2 probes, 1.5s timeout
+    /// per probe) to each candidate Access node.
+    pub(crate) async fn probe_candidate_nodes(&self, candidates: &[CandidateNode]) -> Vec<NodeProbe> {
+        let mut set = tokio::task::JoinSet::new();
+        for cand in candidates {
+            let Ok(base) = Url::parse(cand.https_url.trim_end_matches('/')) else {
+                continue;
+            };
+            if !matches!(base.scheme(), "https" | "http") {
+                continue;
+            }
+            let Ok(url) = base.join("healthz") else {
+                continue;
+            };
+            let node_id = cand.node_id.clone();
+            let http = self.http.clone();
+            set.spawn(async move {
+                let mut best_ms: Option<u32> = None;
+                for _ in 0..NODE_PROBES_PER_CANDIDATE {
+                    let started = Instant::now();
+                    let ok = matches!(
+                        http.get(url.clone()).timeout(NODE_PROBE_TIMEOUT).send().await,
+                        Ok(resp) if resp.status().is_success()
+                    );
+                    if ok {
+                        let elapsed = started.elapsed().as_millis().clamp(1, 60_000) as u32;
+                        best_ms = Some(best_ms.map_or(elapsed, |prev| prev.min(elapsed)));
+                    }
+                }
+                best_ms.map(|rtt_ms| NodeProbe { node_id, rtt_ms })
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(probe)) = joined {
+                results.push(probe);
+            }
+        }
+        results.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        results
+    }
+
+    /// Report Client->Access RTT measurements to Central so idle Hub migration
+    /// optimizes end-to-end Hub+Client latency.
+    pub(crate) async fn report_node_probes(
+        &self,
+        device_id: &str,
+        probes: &[NodeProbe],
+    ) -> CoreResult<()> {
+        if device_id.is_empty() || probes.is_empty() {
+            return Ok(());
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProbePayload<'a> {
+            device_id: &'a str,
+            probes: &'a [NodeProbe],
+        }
+        let url = self
+            .api
+            .join("api/v1/devices/node-probes")
+            .map_err(|_| CoreError::ProtocolIncompatible)?;
+        let credential = self.access().await?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&credential)
+            .json(&ProbePayload { device_id, probes })
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(request_error)?;
+        let response = self.check_active(response, &credential).await?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(CoreError::Unavailable("node probe report failed".into()))
+        }
+    }
+
+    /// Fetch candidates, probe them concurrently, and report RTTs to Central
+    /// with a 30-minute process-local cooldown.
+    pub(crate) async fn probe_and_report_node_quality(
+        &self,
+        device_id: &str,
+        force: bool,
+    ) -> CoreResult<usize> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_NODE_PROBE_MS.load(std::sync::atomic::Ordering::Acquire);
+        if !force && prev > 0 && now_ms.saturating_sub(prev) < NODE_PROBE_COOLDOWN_MS {
+            return Ok(0);
+        }
+        let candidates = self.fetch_candidate_nodes().await?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let probes = self.probe_candidate_nodes(&candidates).await;
+        if probes.is_empty() {
+            return Ok(0);
+        }
+        self.report_node_probes(device_id, &probes).await?;
+        LAST_NODE_PROBE_MS.store(now_ms, std::sync::atomic::Ordering::Release);
+        Ok(probes.len())
     }
 
     pub(crate) async fn post_scoped<T: DeserializeOwned>(

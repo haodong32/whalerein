@@ -392,6 +392,37 @@ func (s *Store) ListEnrollments(ctx context.Context) ([]ExternalEnrollment, erro
 	return enrollments, nil
 }
 
+// EvictEnrollments deletes local external_enrollments rows for Hosts that
+// Central has confirmed are now routed to another Access node.
+func (s *Store) EvictEnrollments(ctx context.Context, hostIDs []string) (int64, error) {
+	if len(hostIDs) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin evict enrollments: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var total int64
+	for _, hostID := range hostIDs {
+		if hostID == "" {
+			continue
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM external_enrollments WHERE host_id = ?1`, hostID)
+		if err != nil {
+			return 0, fmt.Errorf("evict enrollment %s: %w", hostID, err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM external_operations WHERE host_id = ?1`, hostID); err != nil {
+			return 0, fmt.Errorf("evict operations %s: %w", hostID, err)
+		}
+		total += tag.RowsAffected()
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit evict enrollments: %w", err)
+	}
+	return total, nil
+}
+
 func higherRevision(candidate, current string) bool {
 	candidateValue, candidateErr := strconv.ParseUint(candidate, 10, 64)
 	currentValue, currentErr := strconv.ParseUint(current, 10, 64)

@@ -196,8 +196,18 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			Store:       db,
 			Presence:    wsServer,
 			Blocks:      blockHandler,
-			OnSuccess:   func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
-			Logger:      logger,
+			OnEvictHosts: func(evictCtx context.Context, hostIDs []string) error {
+				if _, err := db.EvictEnrollments(evictCtx, hostIDs); err != nil {
+					return err
+				}
+				for _, hostID := range hostIDs {
+					wsServer.KickHost(hostID)
+					wsServer.DropHostScope(func(p ws.Principal) bool { return p.Kind == ws.KindDevice }, hostID)
+				}
+				return nil
+			},
+			OnSuccess: func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
+			Logger:    logger,
 		})
 		if err != nil {
 			return fmt.Errorf("control client: %w", err)

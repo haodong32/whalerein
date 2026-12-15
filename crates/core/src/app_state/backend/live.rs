@@ -810,13 +810,20 @@ impl CoreBackend for LiveCoreBackend {
     fn cloud_directory(&self) -> BoxFuture<'_, CoreResult<Vec<CloudDirectoryHostEntry>>> {
         Box::pin(async move {
             let hosts = self.core.account_hosts().await?;
+            let core = Arc::clone(&self.core);
+            tokio::spawn(async move {
+                let _ = core.probe_and_report_node_quality(false).await;
+            });
             Ok(hosts.into_iter().map(cloud_directory_host).collect())
         })
     }
 
     fn connect_cloud(&self, host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {
         let host_id = host_id.to_owned();
-        Box::pin(async move { self.core.connect_cloud(&host_id).await.map(cloud_connect) })
+        Box::pin(async move {
+            let _ = self.core.refresh_cloud_host_route(&host_id).await;
+            self.core.connect_cloud(&host_id).await.map(cloud_connect)
+        })
     }
 
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {

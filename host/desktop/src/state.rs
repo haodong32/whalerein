@@ -413,8 +413,14 @@ impl AppState {
                     &selection.installation_id,
                     (*runtime.identity()).clone(),
                 )?;
+                let probes = match host.fetch_candidates_with_bearer(account.bearer()).await {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        host.probe_candidates(&candidates).await
+                    }
+                    _ => Vec::new(),
+                };
                 let credential = match host
-                    .enroll_with_bearer(account.bearer(), account.workspace())
+                    .enroll_with_bearer_and_probes(account.bearer(), account.workspace(), &probes)
                     .await
                 {
                     Ok(credential) => credential,

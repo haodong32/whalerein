@@ -84,6 +84,57 @@ impl Core {
             .await
     }
 
+    /// Refresh the active Cloud Host's Access route (`access_url` and `ws_url`)
+    /// from Central. Returns `Ok(true)` if the Host migrated to a different
+    /// Access node and the local config was updated so the next reconnect uses
+    /// the new node.
+    pub async fn refresh_cloud_host_route(&self, host_id: &str) -> CoreResult<bool> {
+        let hosts = self.account_hosts().await?;
+        let Some(route) = hosts
+            .into_iter()
+            .find(|host| host.host_id == host_id)
+            .and_then(|host| host.route)
+            .filter(|route| route.usable())
+        else {
+            return Ok(false);
+        };
+        let Some(mut latest) = self.config_store().load()? else {
+            return Ok(false);
+        };
+        let target_ws = (!route.ws_url.is_empty()).then(|| route.ws_url.clone());
+        let same_https = latest.access_url.trim_end_matches('/')
+            == route.https_url.trim_end_matches('/');
+        let same_ws = latest.ws_url == target_ws;
+        if same_https && same_ws {
+            return Ok(false);
+        }
+        latest.access_url = route.https_url;
+        latest.ws_url = target_ws;
+        self.config_store().save(&latest)?;
+        *self.config.write().expect("config lock") = Some(latest);
+        self.runtime.disconnect_cloud_session();
+        Ok(true)
+    }
+
+    /// Best-effort background Client->Access latency probe and report to
+    /// Central (enforces a 30-minute cooldown unless `force` is true).
+    pub async fn probe_and_report_node_quality(&self, force: bool) -> CoreResult<usize> {
+        let Some(device_id) = (if self.options.data_dir.is_dir() {
+            crate::security::device::existing_device_id(
+                &self.options.secrets,
+                &self.options.data_dir,
+            )?
+        } else {
+            None
+        }) else {
+            return Ok(0);
+        };
+        self.account_client(false)
+            .await?
+            .probe_and_report_node_quality(&device_id, force)
+            .await
+    }
+
     /// Begin the native iOS authorization-code flow. Core owns the attempt,
     /// PKCE material, Cloud state and local credential material.
     pub async fn cloud_auth_start(&self) -> CoreResult<crate::api::CloudAuthAttempt> {

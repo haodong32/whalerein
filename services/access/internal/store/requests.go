@@ -337,10 +337,19 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		             AND (?5 = '' OR s.authority_revision = ?5)))),
 		       (r.grant_generation IS NOT NULL AND r.revocation_generation IS NOT NULL
 		           AND r.device_revocation_generation IS NOT NULL AND r.result_limit_bytes IS NOT NULL),
-		       COALESCE(g.active, false),
-		       COALESCE(r.grant_generation = g.grant_generation
+		       (COALESCE(g.active, false) OR (g.host_id IS NULL AND COALESCE(r.device_session_id, '') <> '' AND EXISTS (
+		           SELECT 1 FROM external_enrollments e
+		           JOIN device_sessions s ON s.workspace_id = e.workspace_id
+		           WHERE e.host_id = r.host_id AND s.session_id = r.device_session_id AND s.device_id = r.device_id
+		             AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+		             AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+		             AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
+		                 WHERE rv.host_id = e.host_id AND rv.device_id = r.device_id AND rv.generation = e.generation)))),
+		       (COALESCE(r.grant_generation = g.grant_generation
 		           AND r.revocation_generation = g.revocation_generation
-		           AND r.device_revocation_generation = d.revocation_generation, false),
+		           AND r.device_revocation_generation = d.revocation_generation, false)
+		           OR (g.host_id IS NULL AND COALESCE(r.device_session_id, '') <> ''
+		               AND r.grant_generation = 1 AND r.revocation_generation = 0 AND r.device_revocation_generation = 0)),
 		       COALESCE(r.bodies_cleared, false),
 		       COALESCE(r.result_limit_bytes IS NOT NULL
 		           AND octet_length(r.result_body) <= r.result_limit_bytes, false),

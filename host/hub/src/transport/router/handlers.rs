@@ -470,6 +470,11 @@ impl HostRouter {
         .with_connected_clients(self.channel_registry.connected_client_count())
     }
 
+    /// Returns the number of currently online client devices attached to this Host.
+    pub fn connected_client_count(&self) -> usize {
+        self.channel_registry.connected_client_count()
+    }
+
     pub(crate) fn runtime_snapshot_response(
         &self,
         device: &DeviceId,

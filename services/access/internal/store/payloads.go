@@ -842,7 +842,7 @@ func (s *Store) StalePayloadScopes(ctx context.Context, limit int) ([]PayloadObj
 		SELECT `+payloadColumns+` FROM temporary_ciphertext_objects o
 		WHERE o.state IN ('reserved', 'ready')
 		  AND (o.grant_generation IS NULL
-		       OR NOT EXISTS (
+		       OR (NOT EXISTS (
 		           SELECT 1 FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
 		           WHERE g.host_id = o.host_id AND g.device_id = o.device_id AND g.active
 		             AND g.grant_generation = o.grant_generation
@@ -850,6 +850,16 @@ func (s *Store) StalePayloadScopes(ctx context.Context, limit int) ([]PayloadObj
 		             AND d.revocation_generation = o.device_revocation_generation
 		             AND (o.enrollment_generation IS NULL
 		                  OR g.enrollment_generation = o.enrollment_generation))
+		           AND NOT (o.app_session_id <> '' AND o.grant_generation = 1 AND o.revocation_generation = 0 AND o.device_revocation_generation = 0
+		               AND EXISTS (
+		                   SELECT 1 FROM external_enrollments e
+		                   JOIN device_sessions s ON s.workspace_id = e.workspace_id
+		                   WHERE e.host_id = o.host_id AND s.session_id = o.app_session_id AND s.device_id = o.device_id
+		                     AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+		                     AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+		                     AND (o.enrollment_generation IS NULL OR e.generation = o.enrollment_generation)
+		                     AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
+		                         WHERE rv.host_id = e.host_id AND rv.device_id = o.device_id AND rv.generation = e.generation))))
 		       OR (o.app_session_id <> '' AND NOT EXISTS (
 		           SELECT 1 FROM device_sessions s
 		           WHERE s.session_id = o.app_session_id AND NOT s.revoked

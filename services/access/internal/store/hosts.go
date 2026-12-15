@@ -207,13 +207,30 @@ func scanHost(row interface{ Scan(...any) error }) (Host, error) {
 	return host, nil
 }
 
-// ListAuthorizedHosts returns every host with a live grant for the device.
+// ListAuthorizedHosts returns every host with a live grant or active Cloud
+// workspace session for the device.
 func (s *Store) ListAuthorizedHosts(ctx context.Context, deviceID string) ([]Host, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT h.host_id, h.fingerprint, h.protocol_version, h.created_at, h.updated_at
 		FROM hosts h
-		JOIN grant_authority g ON g.host_id = h.host_id
-		WHERE g.device_id = ?1 AND g.active
+		WHERE EXISTS (
+			SELECT 1 FROM grant_authority g
+			WHERE g.host_id = h.host_id AND g.device_id = ?1 AND g.active
+		) OR EXISTS (
+			SELECT 1 FROM external_enrollments e
+			JOIN device_sessions s ON s.workspace_id = e.workspace_id
+			WHERE e.host_id = h.host_id AND s.device_id = ?1
+			  AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+			  AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+			  AND NOT EXISTS (
+				  SELECT 1 FROM external_device_revocations r
+				  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND r.generation = e.generation
+			  )
+			  AND NOT EXISTS (
+				  SELECT 1 FROM grant_authority g
+				  WHERE g.host_id = e.host_id AND g.device_id = s.device_id AND NOT g.active
+			  )
+		)
 		ORDER BY h.host_id`, deviceID)
 	if err != nil {
 		return nil, fmt.Errorf("list authorized hosts: %w", err)
@@ -250,7 +267,7 @@ func (s *Store) ListAuthorizedHostsPage(ctx context.Context, deviceID string, li
 // ListDeviceSessionHostsPage applies the managed session scope before paging.
 func (s *Store) ListDeviceSessionHostsPage(ctx context.Context, permission DeviceSession, limit, offset int) ([]Host, error) {
 	return s.listHostsPage(ctx, limit, offset, hostPageFields+deviceSessionHostScope+`
-		ORDER BY g.host_id LIMIT ?4 OFFSET ?5`,
+		ORDER BY e.host_id LIMIT ?4 OFFSET ?5`,
 		permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID, limit, offset)
 }
 
@@ -841,7 +858,10 @@ type AdmissionGrant struct {
 }
 
 // AdmissionGrantFor reads one grant revision, including revoked rows so a
-// stale cache entry cannot be mistaken for current authority.
+// stale cache entry cannot be mistaken for current authority. In Cloud mode,
+// when no local grant row exists (e.g. after a Host migrates to this node),
+// an active workspace-matched Device Session authorizes the Host unless
+// explicitly revoked.
 func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (AdmissionGrant, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
@@ -849,10 +869,25 @@ func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) 
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
 		WHERE g.host_id = ?1 AND g.device_id = ?2`, hostID, deviceID)
 	grant, err := scanAdmissionGrant(row)
-	if err != nil {
+	if err == nil {
+		return grant, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
 		return AdmissionGrant{}, err
 	}
-	return grant, nil
+	wsRow := s.db.QueryRow(ctx, `
+		SELECT e.host_id, s.device_id, 1, 1, 0, 0, e.generation
+		FROM external_enrollments e
+		JOIN device_sessions s ON s.workspace_id = e.workspace_id
+		WHERE e.host_id = ?1 AND s.device_id = ?2
+		  AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+		  AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+		  AND NOT EXISTS (
+			  SELECT 1 FROM external_device_revocations r
+			  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND r.generation = e.generation
+		  )
+		LIMIT 1`, hostID, deviceID)
+	return scanAdmissionGrant(wsRow)
 }
 
 // ListAdmissionGrants reads every grant revision for startup and periodic

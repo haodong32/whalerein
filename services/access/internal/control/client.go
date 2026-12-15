@@ -98,6 +98,7 @@ type HeartbeatResponse struct {
 	RejectionReason       string               `json:"rejectionReason,omitempty"`
 	ReportIntervalMs      int64                `json:"reportIntervalMs,omitempty"`
 	ActiveWorkspaceBlocks []blocks.BlockUpdate `json:"activeWorkspaceBlocks,omitempty"`
+	EvictHostIDs          []string             `json:"evictHostIds,omitempty"`
 }
 
 // SnapshotStore reads the local enrollment and grant state reported in each
@@ -116,25 +117,26 @@ type PresenceReader interface {
 
 // Config configures the stateless control client.
 type Config struct {
-	BaseURL     string
-	Token       string
-	NodeID      string
-	Incarnation string
-	RegionID    string
-	HTTPSURL    string
-	WSURL       string
-	Version     string
-	Capacity    uint32
-	Interval    time.Duration
-	Timeout     time.Duration
-	HTTP        *http.Client
-	Now         func() time.Time
-	Health      func(context.Context) Health
-	Store       SnapshotStore
-	Presence    PresenceReader
-	Blocks      *blocks.BlockHandler
-	OnSuccess   func(time.Time)
-	Logger      *slog.Logger
+	BaseURL      string
+	Token        string
+	NodeID       string
+	Incarnation  string
+	RegionID     string
+	HTTPSURL     string
+	WSURL        string
+	Version      string
+	Capacity     uint32
+	Interval     time.Duration
+	Timeout      time.Duration
+	HTTP         *http.Client
+	Now          func() time.Time
+	Health       func(context.Context) Health
+	Store        SnapshotStore
+	Presence     PresenceReader
+	Blocks       *blocks.BlockHandler
+	OnEvictHosts func(context.Context, []string) error
+	OnSuccess    func(time.Time)
+	Logger       *slog.Logger
 }
 
 // Client talks to Central's stateless node control endpoints and implements
@@ -273,6 +275,11 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	if c.cfg.Blocks != nil && len(resp.ActiveWorkspaceBlocks) > 0 {
 		if err := c.cfg.Blocks.ApplyBatch(ctx, resp.ActiveWorkspaceBlocks); err != nil {
 			c.logger.Warn("control heartbeat block apply failed", "error", err.Error())
+		}
+	}
+	if c.cfg.OnEvictHosts != nil && len(resp.EvictHostIDs) > 0 {
+		if err := c.cfg.OnEvictHosts(ctx, resp.EvictHostIDs); err != nil {
+			c.logger.Warn("control heartbeat host eviction failed", "error", err.Error())
 		}
 	}
 	if c.cfg.OnSuccess != nil {
