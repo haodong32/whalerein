@@ -1006,3 +1006,65 @@ fn tool_state_labels_and_derivation_cover_every_path() {
     abandoned.state = ToolState::Abandoned;
     assert_eq!(abandoned.derived_state(), ToolState::Abandoned);
 }
+
+#[test]
+fn client_enum_labels_round_trip_and_default_to_unspecified() {
+    macro_rules! check {
+        ($ty:ty, $unknown:expr, [$($value:expr => $label:expr),+ $(,)?]) => {{
+            assert_eq!(<$ty>::default(), <$ty>::try_from(0).expect("unspecified value"));
+            $(
+                let value = <$ty>::try_from($value).expect("known wire value");
+                assert_eq!(value.as_str_name(), $label);
+                assert_eq!(<$ty>::from_str_name($label), Some(value));
+            )+
+            assert_eq!(<$ty>::from_str_name("whalerein/not-a-label"), None);
+            let unknown = <$ty>::try_from(999);
+            if $unknown {
+                assert_eq!(unknown.expect("fallback value"), <$ty>::default());
+            } else {
+                assert!(unknown.is_err());
+            }
+        }};
+    }
+
+    check!(MessageRole, false, [
+        0 => "MESSAGE_ROLE_UNSPECIFIED", 1 => "USER", 2 => "ASSISTANT",
+        3 => "TOOL", 4 => "NOTICE", 5 => "CONTEXT", 6 => "UNKNOWN",
+    ]);
+    check!(RunPhase, false, [
+        0 => "RUN_PHASE_UNSPECIFIED", 1 => "IDLE", 2 => "RUNNING",
+        3 => "STOPPING", 4 => "SOURCE_UNAVAILABLE",
+    ]);
+    check!(AttemptOutcome, true, [
+        0 => "ATTEMPT_OUTCOME_UNSPECIFIED", 1 => "COMMITTED", 2 => "ABANDONED",
+        3 => "INTERRUPTED", 4 => "ATTEMPT_FAILED",
+    ]);
+    check!(ApprovalState, false, [
+        0 => "APPROVAL_STATE_UNSPECIFIED", 1 => "APPROVAL_STATE_PENDING",
+        2 => "APPROVAL_STATE_APPROVED", 3 => "APPROVAL_STATE_REJECTED",
+        4 => "APPROVAL_STATE_EXPIRED", 5 => "APPROVAL_STATE_UNAVAILABLE",
+    ]);
+    check!(ApprovalDecision, false, [
+        0 => "APPROVAL_DECISION_UNSPECIFIED", 1 => "APPROVAL_DECISION_APPROVE",
+        2 => "APPROVAL_DECISION_REJECT",
+    ]);
+    check!(BlockKind, false, [
+        0 => "BLOCK_KIND_UNSPECIFIED", 1 => "TEXT", 2 => "REASONING",
+    ]);
+    check!(ToolStage, true, [
+        0 => "TOOL_STAGE_UNSPECIFIED", 1 => "PREPARATION", 2 => "EXECUTION",
+        3 => "PROGRESS", 4 => "SETTLEMENT",
+    ]);
+    check!(ToolOutcome, true, [
+        0 => "TOOL_OUTCOME_UNSPECIFIED", 1 => "SUCCEEDED", 2 => "FAILED",
+        3 => "INTERRUPTED", 4 => "UNKNOWN",
+    ]);
+    check!(NoticeCategory, false, [
+        0 => "NOTICE_CATEGORY_UNSPECIFIED", 1 => "RETRY", 2 => "MAX_OUTPUT",
+        3 => "COMPACTION", 4 => "COMMAND", 5 => "CONTEXT", 6 => "OMISSION",
+    ]);
+    check!(NoticeState, true, [
+        0 => "NOTICE_STATE_UNSPECIFIED", 1 => "SCHEDULED", 2 => "STARTED",
+        3 => "CANCELLED", 4 => "COMPLETED", 5 => "FAILED", 6 => "REACHED",
+    ]);
+}
