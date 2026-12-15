@@ -311,6 +311,10 @@ func TestStateRejectsARequestReadAfterHostAuthorityIsLost(t *testing.T) {
 	}{
 		{name: "revoked host", err: errors.New("revoked"), want: ReplyForbidden},
 		{name: "authority unavailable", err: auth.ErrUnavailable, want: ReplyUnavailable},
+		{name: "authority store unavailable", err: &auth.AuthorityDenial{
+			StatusCode: 503,
+			Cause:      errors.New("db down"),
+		}, want: ReplyUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			authn := &fakeAuth{err: tc.err}
@@ -432,6 +436,10 @@ func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
 		{name: "transient renew", host: testHost, renewErr: errors.New("db down"), want: ReplyUnavailable},
 		{name: "authority unavailable", host: testHost, authErr: auth.ErrUnavailable, want: ReplyUnavailable},
 		{name: "authority denied", host: testHost, authErr: auth.ErrForbidden, want: ReplyForbidden},
+		{name: "authority store unavailable", host: testHost, authErr: &auth.AuthorityDenial{
+			StatusCode: 503,
+			Cause:      errors.New("db down"),
+		}, want: ReplyUnavailable},
 	} {
 		t.Run("heartbeat/"+tc.name, func(t *testing.T) {
 			reqs := &fakeRequests{host: tc.host, hostErr: tc.hostErr, renewErr: tc.renewErr}

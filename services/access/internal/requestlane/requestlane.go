@@ -266,6 +266,13 @@ func requestErrorCode(err error) uint32 {
 }
 
 func authorizationErrorCode(err error) uint32 {
+	var denial *auth.AuthorityDenial
+	if errors.As(err, &denial) {
+		if denial.StatusCode == 503 {
+			return ReplyUnavailable
+		}
+		return ReplyForbidden
+	}
 	if errors.Is(err, auth.ErrUnavailable) {
 		return ReplyUnavailable
 	}
