@@ -2429,6 +2429,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_publish_ack_maps_wire_code_one_to_forbidden() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+
+        let (client, _outbound) = request_client();
+        let (guard, mut waiter) = client
+            .requests
+            .register(3, "req-ack-wire", RequestLane::Receipt)
+            .expect("register waiter");
+        let ack = Frame {
+            kind: Some(FrameType::Ack),
+            error_code: 1,
+            correlation: b"req-ack-wire".to_vec(),
+            ..Frame::default()
+        };
+        let outcome = client
+            .handle_frame(
+                ack,
+                3,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(matches!(outcome, FrameOutcome::Continue));
+        match waiter.try_recv() {
+            Ok(Err(error)) => assert_eq!(
+                error.code,
+                Some(whalerein_proto::ErrorCode::Forbidden),
+                "Access ACK code 1 is forbidden"
+            ),
+            other => panic!("expected a forbidden ACK failure, got {other:?}"),
+        }
+        drop(guard);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn read_and_heartbeat_round_trips_use_their_own_lanes() {
         let (client, mut outbound) = request_client();
         let requests = client.requests.clone();
