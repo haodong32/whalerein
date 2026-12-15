@@ -329,7 +329,7 @@ impl AppState {
     ) -> Result<(), String> {
         let address = address.trim();
         if !address.is_empty() {
-            service::split_relay(address)?;
+            crate::runtime::validate_relay(address)?;
         }
         let _guard = self.service_ops.lock().await;
         let mut selection = self.selection()?;
@@ -1710,6 +1710,14 @@ mod harness_tests {
         assert_eq!(
             state.service_settings().standalone_relay.as_deref(),
             Some("relay.example:8443")
+        );
+        state
+            .set_standalone_relay(app.handle(), "wss://relay.example/v1/ws")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.service_settings().standalone_relay.as_deref(),
+            Some("wss://relay.example/v1/ws")
         );
         state.set_standalone_relay(app.handle(), "").await.unwrap();
         assert_eq!(state.service_settings().standalone_relay, None);

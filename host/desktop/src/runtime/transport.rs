@@ -179,7 +179,7 @@ pub(super) fn start(
 
 /// Parse one `ws://` or `wss://` endpoint. A missing path uses the canonical
 /// `/v1/ws`; a missing port uses the scheme default.
-fn parse_websocket_endpoint(
+pub(super) fn parse_websocket_endpoint(
     value: &str,
     label: &str,
 ) -> Result<(String, u16, String, bool), String> {

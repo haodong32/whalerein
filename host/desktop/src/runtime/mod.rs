@@ -759,6 +759,15 @@ async fn run_idle_route_monitor_with<I>(
     }
 }
 
+pub(crate) fn validate_relay(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.contains("://") {
+        transport::parse_websocket_endpoint(value, "Standalone").map(|_| ())
+    } else {
+        crate::service::split_relay(value).map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
