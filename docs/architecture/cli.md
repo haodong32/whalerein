@@ -39,7 +39,10 @@ the service directory metadata.
 
 `host status` opens this client's Host connection, waits a bounded time, and
 reports its authoritative connection `state`, terminal `code`, and
-`since_unix_ms`.
+`since_unix_ms`. `host connect --json` reports `data.ws_ready`: `true` after the
+WebSocket Host channels are ready, or `false` with `data.paired = true` when a
+paired Host connection timed out. The retired transport's `mqtt_ready` key was
+renamed without an alias in the hard cutover, so scripts must read `ws_ready`.
 
 `host show --host HOST` reads the Host's live Agent catalog and connected-client
 count. JSON under `host.show` includes `host_id`, `connected_clients`, and
