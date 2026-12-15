@@ -126,6 +126,10 @@ func (f *fixture) data(t *testing.T) *store.Store {
 	return data
 }
 
+func (f *fixture) authn() authenticator {
+	return authenticator{harness: f.harness}
+}
+
 func (f *fixture) admit(t *testing.T, token string) {
 	t.Helper()
 	if err := f.harness.AdmitPermit(token); err != nil {
@@ -201,25 +205,25 @@ func TestDeviceTokenAdmission(t *testing.T) {
 	if err := f.harness.AdmitPermit("not-a-permit"); err == nil {
 		t.Fatal("an invalid permit was admitted")
 	}
-	if _, err := f.harness.AuthenticateDeviceToken(ctx, ""); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, ""); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("empty token = %v", err)
 	}
-	if _, err := f.harness.AuthenticateDeviceToken(ctx, "not-a-permit"); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, "not-a-permit"); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("invalid token = %v", err)
 	}
-	identity, err := f.harness.AuthenticateDeviceToken(ctx, token)
+	identity, err := f.authn().AuthenticateDeviceToken(ctx, token)
 	if err != nil || identity.DeviceID != "device-1" || identity.SessionID != "session-1" ||
 		!identity.ExpiresAt.After(time.Now()) {
 		t.Fatalf("identity = %+v, err = %v", identity, err)
 	}
 	// A repeated presentation reads the cached admission instead of writing.
-	if _, err := f.harness.AuthenticateDeviceToken(ctx, token); err != nil {
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, token); err != nil {
 		t.Fatalf("repeat token: %v", err)
 	}
 	if err := f.harness.EndSession("session-1"); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if _, err := f.harness.AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("ended session token = %v", err)
 	}
 	if err := f.harness.EndSession(""); err == nil {
@@ -242,7 +246,7 @@ func TestRevokedSessionFencesRenewal(t *testing.T) {
 	if err := f.harness.AdmitPermit(token); err == nil {
 		t.Fatal("a revoked session admitted a renewal")
 	}
-	if _, err := f.harness.AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("fenced renewal = %v", err)
 	}
 }
@@ -253,13 +257,13 @@ func TestStoreFailureSurfacesUnavailable(t *testing.T) {
 	token := f.permit(t, permitSpec{})
 	f.admit(t, token)
 	f.harness.store.Close()
-	if _, err := f.harness.AuthenticateDeviceToken(ctx, f.permit(t, permitSpec{session: "session-2"})); !errors.Is(err, ws.ErrUnavailable) {
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, f.permit(t, permitSpec{session: "session-2"})); !errors.Is(err, ws.ErrUnavailable) {
 		t.Fatalf("closed store token = %v", err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, ws.DeviceIdentity{DeviceID: "device-1", SessionID: "session-1"}, "host-1"); !errors.Is(err, ws.ErrUnavailable) {
+	if err := f.authn().AuthorizeHost(ctx, ws.DeviceIdentity{DeviceID: "device-1", SessionID: "session-1"}, "host-1"); !errors.Is(err, ws.ErrUnavailable) {
 		t.Fatalf("closed store authorize = %v", err)
 	}
-	if _, err := f.harness.AuthenticateHost(ctx, "host-1", "credential"); !errors.Is(err, ws.ErrUnavailable) {
+	if _, err := f.authn().AuthenticateHost(ctx, "host-1", "credential"); !errors.Is(err, ws.ErrUnavailable) {
 		t.Fatalf("closed store host auth = %v", err)
 	}
 }
@@ -269,25 +273,25 @@ func TestAuthorizeHostHonorsGrants(t *testing.T) {
 	f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
 	f.admit(t, f.permit(t, permitSpec{}))
 	live := ws.DeviceIdentity{DeviceID: "device-1", SessionID: "session-1"}
-	if err := f.harness.AuthorizeHost(ctx, live, "host-1"); err != nil {
+	if err := f.authn().AuthorizeHost(ctx, live, "host-1"); err != nil {
 		t.Fatalf("authorized host = %v", err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, live, "host-2"); !errors.Is(err, ws.ErrForbidden) {
+	if err := f.authn().AuthorizeHost(ctx, live, "host-2"); !errors.Is(err, ws.ErrForbidden) {
 		t.Fatalf("ungranted host = %v", err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, live, ""); !errors.Is(err, ws.ErrForbidden) {
+	if err := f.authn().AuthorizeHost(ctx, live, ""); !errors.Is(err, ws.ErrForbidden) {
 		t.Fatalf("empty host = %v", err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, ws.DeviceIdentity{DeviceID: "device-1", SessionID: "missing"}, "host-1"); !errors.Is(err, ws.ErrForbidden) {
+	if err := f.authn().AuthorizeHost(ctx, ws.DeviceIdentity{DeviceID: "device-1", SessionID: "missing"}, "host-1"); !errors.Is(err, ws.ErrForbidden) {
 		t.Fatalf("missing session = %v", err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, ws.DeviceIdentity{DeviceID: "device-2", SessionID: "session-1"}, "host-1"); !errors.Is(err, ws.ErrForbidden) {
+	if err := f.authn().AuthorizeHost(ctx, ws.DeviceIdentity{DeviceID: "device-2", SessionID: "session-1"}, "host-1"); !errors.Is(err, ws.ErrForbidden) {
 		t.Fatalf("device mismatch = %v", err)
 	}
 	if err := f.harness.EndSession("session-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, live, "host-1"); !errors.Is(err, ws.ErrForbidden) {
+	if err := f.authn().AuthorizeHost(ctx, live, "host-1"); !errors.Is(err, ws.ErrForbidden) {
 		t.Fatalf("ended session = %v", err)
 	}
 }
@@ -301,13 +305,13 @@ func TestAuthorizeHostFallsBackToDurableGrant(t *testing.T) {
 	}
 	f.admit(t, f.permit(t, permitSpec{}))
 	live := ws.DeviceIdentity{DeviceID: "device-1", SessionID: "session-1"}
-	if err := f.harness.AuthorizeHost(ctx, live, "host-1"); err != nil {
+	if err := f.authn().AuthorizeHost(ctx, live, "host-1"); err != nil {
 		t.Fatalf("durable grant = %v", err)
 	}
-	if err := f.harness.AuthorizeHost(ctx, live, "host-missing"); !errors.Is(err, ws.ErrForbidden) {
+	if err := f.authn().AuthorizeHost(ctx, live, "host-missing"); !errors.Is(err, ws.ErrForbidden) {
 		t.Fatalf("missing durable host = %v", err)
 	}
-	host, err := f.harness.AuthenticateHost(ctx, "host-1", credential)
+	host, err := f.authn().AuthenticateHost(ctx, "host-1", credential)
 	if err != nil || host.HostID != "host-1" {
 		t.Fatalf("host auth = %+v, %v", host, err)
 	}
@@ -316,23 +320,23 @@ func TestAuthorizeHostFallsBackToDurableGrant(t *testing.T) {
 func TestAuthenticateHostRefusesUnknownAndWrongCredential(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, nil)
-	if _, err := f.harness.AuthenticateHost(ctx, "", "credential"); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateHost(ctx, "", "credential"); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("empty host = %v", err)
 	}
-	if _, err := f.harness.AuthenticateHost(ctx, "host-unknown", "credential"); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateHost(ctx, "host-unknown", "credential"); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("unknown host = %v", err)
 	}
 	credential, err := seedEnrollment(ctx, f.data(t), "workspace-1", "host-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.harness.AuthenticateHost(ctx, "host-1", "wrong"); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateHost(ctx, "host-1", "wrong"); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("wrong credential = %v", err)
 	}
 	if _, err := f.data(t).DisableEnrollmentWithTarget(ctx, "host-1", "removal-1", nil, time.Now().UTC()); err != nil {
 		t.Fatalf("disable enrollment: %v", err)
 	}
-	if _, err := f.harness.AuthenticateHost(ctx, "host-1", credential); !errors.Is(err, ws.ErrUnauthorized) {
+	if _, err := f.authn().AuthenticateHost(ctx, "host-1", credential); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("disabled host = %v", err)
 	}
 }
@@ -458,7 +462,7 @@ func TestStoreFailuresMapToTransportErrors(t *testing.T) {
 			f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
 			token := f.permit(t, permitSpec{})
 			f.harness.store = &faultyStore{Store: f.data(t), credentialErr: sentinel}
-			if _, err := f.harness.AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
+			if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
 				t.Fatalf("credential %s = %v", name, err)
 			}
 		})
@@ -468,7 +472,7 @@ func TestStoreFailuresMapToTransportErrors(t *testing.T) {
 		f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
 		token := f.permit(t, permitSpec{})
 		f.harness.store = &faultyStore{Store: f.data(t), credentialErr: errors.New("store down")}
-		if _, err := f.harness.AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnavailable) {
+		if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnavailable) {
 			t.Fatalf("credential read = %v", err)
 		}
 	})
@@ -477,7 +481,7 @@ func TestStoreFailuresMapToTransportErrors(t *testing.T) {
 		f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
 		token := f.permit(t, permitSpec{})
 		f.harness.store = &faultyStore{Store: f.data(t), admitErr: errors.New("store down")}
-		if _, err := f.harness.AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnavailable) {
+		if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnavailable) {
 			t.Fatalf("admission = %v", err)
 		}
 	})
@@ -487,7 +491,7 @@ func TestStoreFailuresMapToTransportErrors(t *testing.T) {
 		f.admit(t, f.permit(t, permitSpec{}))
 		live := ws.DeviceIdentity{DeviceID: "device-1", SessionID: "session-1"}
 		f.harness.store = &faultyStore{Store: f.data(t), allowsHostErr: errors.New("store down")}
-		if err := f.harness.AuthorizeHost(ctx, live, "host-1"); !errors.Is(err, ws.ErrUnavailable) {
+		if err := f.authn().AuthorizeHost(ctx, live, "host-1"); !errors.Is(err, ws.ErrUnavailable) {
 			t.Fatalf("host read = %v", err)
 		}
 	})
@@ -505,7 +509,7 @@ func TestStoreFailuresMapToTransportErrors(t *testing.T) {
 			faulty.Store = f.data(t)
 			faulty.allowHost = true
 			f.harness.store = faulty
-			err := f.harness.AuthorizeHost(ctx, live, "host-1")
+			err := f.authn().AuthorizeHost(ctx, live, "host-1")
 			switch name {
 			case "grant active":
 				if err != nil {
@@ -530,7 +534,7 @@ func TestStoreFailuresMapToTransportErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.harness.store = &faultyStore{Store: f.data(t), ensureHostErr: errors.New("store down")}
-		if _, err := f.harness.AuthenticateHost(ctx, "host-1", credential); !errors.Is(err, ws.ErrUnavailable) {
+		if _, err := f.authn().AuthenticateHost(ctx, "host-1", credential); !errors.Is(err, ws.ErrUnavailable) {
 			t.Fatalf("host provisioning = %v", err)
 		}
 	})

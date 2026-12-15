@@ -194,7 +194,7 @@ func New(opts Options) (*Harness, error) {
 	}
 	h.external = service
 
-	server.SetAuthenticators(h, h)
+	server.SetAuthenticators(authenticator{harness: h}, authenticator{harness: h})
 	if err := server.BindHandlers(ctx, ws.Handlers{}); err != nil {
 		_ = listener.Close()
 		data.Close()
@@ -272,10 +272,15 @@ func (h *Harness) Close() {
 	})
 }
 
+// authenticator adapts the harness to the transport's identity interfaces. It
+// is unexported so Harness keeps the small test-facing API.
+type authenticator struct{ harness *Harness }
+
 // AuthenticateDeviceToken implements ws.DeviceAuthenticator with the same
 // steps as cmd/server: verify the signed permit, cache the verified claims once
 // and refuse a session the local fence already ended.
-func (h *Harness) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
+func (a authenticator) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
+	h := a.harness
 	if strings.TrimSpace(token) == "" {
 		return ws.DeviceIdentity{}, ws.ErrUnauthorized
 	}
@@ -314,7 +319,8 @@ func (h *Harness) AuthenticateDeviceToken(ctx context.Context, token string) (ws
 // session for the principal, then either the explicit Options.AuthorizedHosts
 // grant or, when that map is nil, the durable managed-session grant path the
 // production auth service uses.
-func (h *Harness) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, hostID string) error {
+func (a authenticator) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, hostID string) error {
+	h := a.harness
 	if hostID == "" || identity.DeviceID == "" {
 		return ws.ErrForbidden
 	}
@@ -360,7 +366,8 @@ func (h *Harness) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity,
 // AuthenticateHost implements ws.HostAuthenticator with the same per-enrollment
 // credential check as cmd/server. A Host without a durable enrollment is
 // refused; the harness never falls back to a shared provisioning token.
-func (h *Harness) AuthenticateHost(ctx context.Context, hostID, credential string) (ws.HostIdentity, error) {
+func (a authenticator) AuthenticateHost(ctx context.Context, hostID, credential string) (ws.HostIdentity, error) {
+	h := a.harness
 	if hostID == "" || credential == "" {
 		return ws.HostIdentity{}, ws.ErrUnauthorized
 	}
