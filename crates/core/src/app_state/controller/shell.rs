@@ -543,6 +543,7 @@ impl AppController {
     }
 
     pub(super) async fn cloud_sign_out(&self) -> AppResult<()> {
+        let expected = self.cloud_account_key();
         self.shared.update(|state| {
             state
                 .shell
@@ -550,21 +551,41 @@ impl AppController {
         });
         match self.shared.backend.cloud_sign_out().await {
             Ok(confirmed) => {
+                let mut applied = false;
                 self.shared.update(|state| {
-                    state.shell.clear_connections();
-                    state
-                        .shell
-                        .cloud_mutate(|cloud| cloud.signed_out(!confirmed));
+                    state.shell.cloud_mutate(|cloud| {
+                        if expected.as_ref() == cloud.account_key().as_ref() {
+                            cloud.signed_out(!confirmed);
+                            applied = true;
+                        }
+                    });
+                    if applied {
+                        state.shell.clear_connections();
+                    }
                 });
+                if !applied {
+                    return Ok(());
+                }
                 self.clear_last_session().await;
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
-                    crate::app_state::stores::cloud::SCOPE_SIGNOUT,
-                    error.clone(),
-                );
+                let mut applied = false;
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| {
+                        if expected.as_ref() == cloud.account_key().as_ref() {
+                            cloud.fail(
+                                crate::app_state::stores::cloud::SCOPE_SIGNOUT,
+                                error.clone(),
+                            );
+                            applied = true;
+                        }
+                    });
+                });
+                if !applied {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
