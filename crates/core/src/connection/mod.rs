@@ -879,26 +879,34 @@ impl HostConnection {
             )
             .await;
         request_lane.clear();
-        Self::while_active(&owner, |owner| {
-            match result {
-                Ok(()) => {
-                    owner.interrupt_subscribers(|| {
-                        CoreError::Unavailable("the host connection closed".into())
-                    });
-                    owner.set_state(ConnectionState::Offline);
-                }
-                Err(error) => {
-                    let error = CoreError::from(error);
-                    let code = error.code();
-                    owner.interrupt_subscribers(|| terminal_error(Some(code)));
-                    let _ = owner
-                        .runtime
-                        .set_state(&owner.host_id, ConnectionState::Offline);
-                    owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+        // This epilogue must always run. A route hook can set `stop` while the
+        // transport is unwinding; clearing `running` must not be skipped or the
+        // registry keeps handing out a dead handle forever.
+        if let Some(owner) = owner.upgrade() {
+            let _task = owner.task.lock().expect("connection task");
+            if !owner.stop.load(Ordering::SeqCst) {
+                match result {
+                    Ok(()) => {
+                        owner.interrupt_subscribers(|| {
+                            CoreError::Unavailable("the host connection closed".into())
+                        });
+                        owner.set_state(ConnectionState::Offline);
+                    }
+                    Err(error) => {
+                        let error = CoreError::from(error);
+                        let code = error.code();
+                        owner.interrupt_subscribers(|| terminal_error(Some(code)));
+                        let _ = owner
+                            .runtime
+                            .set_state(&owner.host_id, ConnectionState::Offline);
+                        owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+                    }
                 }
             }
+            // Even when an explicit stop already published Disconnected, this
+            // unconditional clear is what makes the handle non-running.
             owner.running.store(false, Ordering::SeqCst);
-        });
+        }
     }
 }
 
