@@ -29,7 +29,7 @@ func seedWorkspaceGrant(t *testing.T, db *Store, hostID, deviceID, workspace str
 		t.Fatal(err)
 	}
 	if _, err := db.db.Exec(ctx, `INSERT INTO external_enrollments
-		(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_noise_public_key,
+		(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_pq_public_key,
 		 broker_credential_hash, operation_id, state)
 		VALUES (?1, ?2, '1', X'', X'', X'', ?1, 'enrollment_ready')`, hostID, workspace); err != nil {
 		t.Fatal(err)

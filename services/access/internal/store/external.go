@@ -179,7 +179,7 @@ func (s *Store) EnrollHost(
 	err = scanEnrollment(tx.QueryRow(ctx, `
 		INSERT INTO external_enrollments
 			(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
-			 host_noise_public_key, broker_credential_hash, operation_id, state,
+			 host_pq_public_key, broker_credential_hash, operation_id, state,
 			 current_credential_operation_id, credential_generation)
 		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'enrollment_pending', ?8, 1)
 		ON CONFLICT (host_id) DO NOTHING
@@ -223,7 +223,7 @@ func (s *Store) EnrollHost(
 			SET enrollment_revision = ?2,
 			    generation = ?3,
 			    host_signing_public_key = ?4,
-			    host_noise_public_key = ?5,
+			    host_pq_public_key = ?5,
 			    broker_credential_hash = ?6,
 			    operation_id = ?7,
 			    state = 'enrollment_pending',
@@ -410,7 +410,7 @@ func revisionGeneration(revision string) int64 {
 }
 
 const enrollmentColumns = `host_id, workspace_id, enrollment_revision, host_signing_public_key,
-	       host_noise_public_key, operation_id, state, disabled_at,
+	       host_pq_public_key, operation_id, state, disabled_at,
 	       current_credential_operation_id, credential_generation`
 
 type rowScanner interface {
