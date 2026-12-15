@@ -124,13 +124,13 @@ impl AppController {
             state.conversation.generation()
         });
         let key = session.key();
-        let (title, agent_name, seen_at) = {
+        let (title, agent_name, seen_at, running) = {
             let state = self.shared.state.lock().expect("app state");
-            let row =
-                state.session_list.snapshot().rows.into_iter().find(|row| {
-                    row.host_id == session.host_id && row.session_id == session.session_id
-                });
+            let row = state
+                .session_list
+                .row(&session.host_id, &session.session_id);
             let seen_at = row.as_ref().map_or(0, |row| row.updated_at_unix_ms);
+            let running = row.as_ref().is_some_and(|row| row.running);
             let title = row
                 .as_ref()
                 .map(|row| row.title.clone())
@@ -147,7 +147,7 @@ impl AppController {
                     })
                 })
                 .map(|agent| agent.name);
-            (title, agent_name, seen_at)
+            (title, agent_name, seen_at, running)
         };
         if seen_at > 0 {
             self.shared.update(|state| {
@@ -180,7 +180,10 @@ impl AppController {
             if !state.conversation.is_current(generation, session) {
                 return false;
             }
-            state.conversation.apply_capabilities(capabilities, false);
+            // The session list already knows whether this session is running.
+            // Keep that guard until the live State event arrives so a running
+            // session never briefly offers start-if-idle.
+            state.conversation.apply_capabilities(capabilities, running);
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));

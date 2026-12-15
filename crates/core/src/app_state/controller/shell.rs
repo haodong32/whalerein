@@ -356,8 +356,16 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
+                let exchange_uncertain = matches!(
+                    error.code,
+                    ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::HostOffline
+                );
                 self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| cloud.attempt_cleared());
+                    state.shell.cloud_mutate(|cloud| {
+                        if !exchange_uncertain {
+                            cloud.attempt_cleared();
+                        }
+                    });
                 });
                 self.apply_cloud_failure(
                     crate::app_state::stores::cloud::SCOPE_AUTH,
@@ -414,9 +422,10 @@ impl AppController {
                         | ErrorCode::AuthorizationExpired
                 ) {
                     // A revoked or expired session has no retained account; the
-                    // shell must show the sign-in state plus the failure.
+                    // shell must show the sign-in state plus the failure. There
+                    // is no local sign-out left to confirm remotely.
                     self.shared.update(|state| {
-                        state.shell.cloud_mutate(|cloud| cloud.signed_out(true));
+                        state.shell.cloud_mutate(|cloud| cloud.signed_out(false));
                     });
                 }
                 self.apply_cloud_failure(

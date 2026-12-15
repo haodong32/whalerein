@@ -289,6 +289,67 @@ async fn opening_a_conversation_streams_history_and_state() {
 }
 
 #[tokio::test]
+async fn opening_a_known_running_session_does_not_offer_start_if_idle() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-running"),
+        })
+        .await
+        .expect("open");
+
+    // The source list already says this session is running. Until the live
+    // observation delivers its first State update, the composer must not
+    // advertise start-if-idle as an available delivery.
+    let snapshot = conversation(&controller);
+    assert!(snapshot.running);
+    assert!(
+        !snapshot
+            .delivery
+            .choices
+            .contains(&AppDeliveryChoice::Send),
+        "start-if-idle must not be offered for a known running session"
+    );
+    assert!(snapshot.composer.can_interrupt);
+}
+
+#[tokio::test]
+async fn opening_a_filtered_out_session_still_uses_its_inventory_row() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::SearchSessions {
+            query: "no matching session".to_owned(),
+        })
+        .await
+        .expect("filter");
+    assert!(all(&controller).session_list.rows.is_empty());
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-running"),
+        })
+        .await
+        .expect("open");
+
+    // Search and archive filters change the visible switcher rows, not the
+    // Host-scoped inventory. Opening by identity must still find the title and
+    // run state that the hidden row already holds.
+    let snapshot = conversation(&controller);
+    assert!(snapshot.running);
+    assert_eq!(
+        shell(&controller).last_session.expect("last session").title,
+        "Migrate the transcript"
+    );
+}
+
+#[tokio::test]
 async fn sending_reconciles_the_optimistic_bubble() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -1565,11 +1626,55 @@ async fn a_revoked_cloud_refresh_clears_the_local_account() {
     assert_eq!(error.code, ErrorCode::Unauthorized);
     let cloud = shell(&controller).cloud;
     assert!(cloud.account.is_none());
-    assert!(cloud.logout_pending);
+    assert!(
+        !cloud.logout_pending,
+        "a revoked or expired session has nothing left to sign out remotely"
+    );
     assert_eq!(
         cloud.error_scope,
         crate::app_state::stores::cloud::SCOPE_ACCOUNT
     );
+}
+
+#[tokio::test]
+async fn a_lost_cloud_completion_keeps_the_pending_attempt_for_recovery() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            cloud_auth_complete_timeout: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::CloudAuthStart {
+            environment: "production".to_owned(),
+        })
+        .await
+        .expect("auth start");
+    let error = controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect_err("lost response");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_AUTH
+    );
+    assert!(
+        cloud.auth_attempt.is_some(),
+        "Core kept the pending exchange after an uncertain response; the shell must expose its recovery path"
+    );
+
+    controller
+        .dispatch(AppAction::CloudAuthRecover)
+        .await
+        .expect("recover");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.auth_attempt.is_none());
+    assert!(cloud.account.is_some());
 }
 
 #[tokio::test]

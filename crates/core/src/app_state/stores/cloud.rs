@@ -268,12 +268,8 @@ impl CloudStore {
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.sessions = sessions,
             CloudIdentity::Ending(ending) => ending.sessions = sessions,
-            CloudIdentity::SignedOut if !sessions.is_empty() => {
-                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
-                    sessions,
-                    ..CloudEnding::default()
-                }));
-            }
+            // A confirmed sign-out has no account to read from. Ignore a
+            // response that was already in flight when the account ended.
             CloudIdentity::SignedOut => {}
         }
     }
@@ -335,12 +331,8 @@ impl CloudStore {
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.directory = hosts,
             CloudIdentity::Ending(ending) => ending.directory = hosts,
-            CloudIdentity::SignedOut if !hosts.is_empty() => {
-                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
-                    directory: hosts,
-                    ..CloudEnding::default()
-                }));
-            }
+            // A confirmed sign-out has no account to read from. Ignore a
+            // response that was already in flight when the account ended.
             CloudIdentity::SignedOut => {}
         }
     }
@@ -471,6 +463,38 @@ mod tests {
         assert!(snapshot.current_session_id.is_none());
         assert!(snapshot.last_connect.is_none());
         assert!(snapshot.last_revocation_state.is_none());
+    }
+
+    #[test]
+    fn a_late_account_read_does_not_resurrect_signed_out_data() {
+        let mut store = CloudStore::default();
+        store.signed_out(false);
+
+        // Sign-out is confirmed, but an account read that was already in
+        // flight may still return. It must not recreate a signed-out review
+        // state that shows the previous account's sessions or computers.
+        store.sessions(vec![session("one")]);
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.account.is_none());
+        assert!(!snapshot.logout_pending);
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
     }
 
     #[test]

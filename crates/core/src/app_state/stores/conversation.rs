@@ -576,6 +576,17 @@ impl ConversationStore {
                 deltas
             }
             ViewUpdate::AttemptEnded { attempt, outcome } => {
+                // Previews travel on the best-effort lane while end events use
+                // the reliable lane. A delayed end for an older attempt must
+                // not clear the preview or running state of a newer one.
+                if self
+                    .preview
+                    .attempt_id
+                    .as_deref()
+                    .is_some_and(|current| current != attempt.attempt_id)
+                {
+                    return Vec::new();
+                }
                 let preview_changed = apply_preview(&mut self.preview, update);
                 let had_preview = !self.preview.is_empty();
                 self.preview = LivePreview::default();
@@ -977,15 +988,21 @@ impl ConversationStore {
                 send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
             });
         }
-        self.command = AppCommandView {
-            status,
-            command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
-            request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
-            message_id: handle.message_id.clone(),
-            delivery,
-            error: None,
-            reply_error: None,
-        };
+        // A settled command is already the newest send's outcome. A receipt
+        // that arrives later belongs to an older concurrent send (a newer send
+        // would have reset the banner to Submitted in begin_send), so it must
+        // not regress the banner even when it is only an acceptance.
+        if self.command.status != AppCommandStatus::Settled {
+            self.command = AppCommandView {
+                status,
+                command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+                request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+                message_id: handle.message_id.clone(),
+                delivery,
+                error: None,
+                reply_error: None,
+            };
+        }
         self.bump();
         accepted_turn && should_interrupt
     }
@@ -1982,6 +1999,49 @@ mod tests {
     }
 
     #[test]
+    fn a_late_acceptance_does_not_overwrite_a_settled_command() {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert_eq!(store.command_status(), AppCommandStatus::Settled);
+
+        // An older concurrent send can report HostAccepted after the newer
+        // one has already settled. That receipt belongs to the older bubble
+        // and must not replace the settled command banner.
+        store.apply_send_receipt(
+            &older,
+            &CommandHandle {
+                request_id: "req-old".into(),
+                command_id: "cmd-old".into(),
+                status: OnlineStatus::HostAccepted,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert_eq!(snapshot.command.command_id.as_deref(), Some("cmd-new"));
+        assert_eq!(snapshot.command.message_id.as_deref(), Some("m-new"));
+    }
+
+    #[test]
     fn an_earlier_send_failure_still_marks_its_bubble_failed_after_a_newer_send_settles() {
         let mut store = opened();
         let first = store.begin_send("first", 3, AppDeliveryChoice::Queue);
@@ -2293,6 +2353,45 @@ mod tests {
         let deltas = store.apply_event(&conversation(ViewUpdate::Reset));
         assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
         assert!(store.snapshot().preview.is_empty());
+    }
+
+    #[test]
+    fn stale_attempt_end_does_not_clear_a_newer_preview() {
+        let mut store = opened();
+        let old = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "attempt-old".into(),
+        };
+        let current = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "attempt-new".into(),
+        };
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: current,
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "new output".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        assert!(store.snapshot().running);
+
+        // Previews are best-effort while control updates are reliable, so an
+        // end for an older attempt can arrive after a newer attempt starts.
+        let deltas = store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: old,
+            outcome: crate::conversation::AttemptOutcome::Interrupted,
+        }));
+
+        assert!(
+            deltas.is_empty(),
+            "a stale attempt end must not be projected to the shell"
+        );
+        let snapshot = store.snapshot();
+        assert!(snapshot.running);
+        assert_eq!(snapshot.preview.attempt_id.as_deref(), Some("attempt-new"));
+        assert_eq!(snapshot.preview.blocks.len(), 1);
+        assert!(!snapshot.preview.incomplete);
     }
 
     #[test]

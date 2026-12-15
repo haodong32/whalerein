@@ -70,6 +70,8 @@ pub struct ScenarioBehavior {
     pub cloud_failure: bool,
     /// Report a revoked account session from the Cloud refresh.
     pub cloud_unauthorized: bool,
+    /// Lose the native callback-exchange response without a definitive result.
+    pub cloud_auth_complete_timeout: bool,
     /// Fail the Standalone pairing attempt before any prompt is published.
     pub pairing_fails: bool,
     /// Never publish a pairing prompt, exercising the prompt window.
@@ -430,6 +432,9 @@ impl CoreBackend for ScenarioBackend {
         &self,
         _callback_url: &str,
     ) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
+        if self.behavior.cloud_auth_complete_timeout {
+            return Box::pin(async { Err(CoreError::Timeout) });
+        }
         if self.behavior.cloud_failure {
             return Box::pin(async { Err(CoreError::HostOffline) });
         }
