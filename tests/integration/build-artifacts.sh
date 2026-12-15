@@ -45,13 +45,9 @@ for artifact in "$@"; do
         identity-host)
             cargo_build --example identity_transport -p whalerein-hub --features test-support
             publish /cache/target/debug/examples/identity_transport target/debug/examples/identity_transport ;;
-        broker-tests|server-tests)
+        server-tests)
             mkdir -p /products/.verification/bin
-            if [[ "$artifact" == broker-tests ]]; then
-                go_tests broker services/access/internal/broker
-            else
-                go_tests server services/access/cmd/server
-            fi ;;
+            go_tests server services/access/cmd/server ;;
         *) printf 'Unknown build artifact: %s\n' "$artifact" >&2; exit 2 ;;
     esac
 done

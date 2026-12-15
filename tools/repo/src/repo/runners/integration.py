@@ -466,7 +466,6 @@ def _expected_paths(artifacts):
         "ws-driver": ["target/debug/examples/ws_transport_driver"],
         "delivery-driver": ["target/debug/examples/delivery_driver"],
         "wait-driver": ["target/debug/examples/wait_concurrency_driver"],
-        "broker-tests": [".verification/bin/broker-tests"],
         "server-tests": [".verification/bin/server-tests"],
         "dsh-host": ["target/debug/examples/relay_host"],
         "identity-host": ["target/debug/examples/identity_transport"],

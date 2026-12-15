@@ -34,7 +34,6 @@ var (
 	ErrInvalidKind   = errors.New("query: unsupported request kind")
 	ErrInvalidBody   = errors.New("query: invalid body representation")
 	ErrCorrelation   = errors.New("query: missing or mismatched correlation data")
-	ErrResponseTopic = errors.New("query: missing or foreign response topic")
 	ErrMessageExpiry = errors.New("query: missing or invalid message expiry")
 	ErrExpired       = errors.New("query: request deadline has passed")
 	ErrStaleConn     = errors.New("query: connection reference is not current")

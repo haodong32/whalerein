@@ -641,7 +641,7 @@ func (m *Metrics) TransportRejected(code string, bytes, limit int64) {
 	}
 	switch code {
 	case "packet_limit", "envelope_header", "envelope_budget", "reference_limit",
-		"relay_topic", "staging", "queue", "budget_missing", "budget_invalid",
+		"staging", "queue", "budget_missing", "budget_invalid",
 		"relay_epoch", "frame_header":
 	default:
 		code = "frame_header"

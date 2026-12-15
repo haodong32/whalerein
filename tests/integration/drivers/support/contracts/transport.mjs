@@ -27,19 +27,6 @@ export const RELAY_VERSION = 6
 
 export const DEFAULT_ENVELOPE_BYTES = TRANSPORT_PROFILES[DEFAULT_TRANSPORT_PROFILE].envelopeBytes
 
-// A Broker-issued connection identity is `<broker-epoch>:<connection-instance>`.
-// The broker epoch is one random 16-hex-character process identity; the
-// connection instance is opaque to Host and is compared only for exact equality.
-const BROKER_CONNECTION_REF = /^[0-9a-f]{16}:\S{1,128}$/
-
-/** Validate one Broker-issued connection reference. */
-export function validateBrokerConnectionRef(value) {
-  if (typeof value !== 'string' || !BROKER_CONNECTION_REF.test(value)) {
-    throw new AdapterError('invalid_argument', 'broker connection reference invalid')
-  }
-  return value
-}
-
 /**
  * Remaining WebSocket Message Expiry Interval in whole seconds.
  *

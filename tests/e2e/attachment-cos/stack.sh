@@ -165,20 +165,12 @@ render_access_config() {
         "$CFG_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" "$CFG_MAX_OBJECT" \
         "$CFG_UPLOAD_TIMEOUT" "$CFG_FORCE_PATH_STYLE" <<'PYEOF'
 import pathlib
-import re
 import sys
 
 (source, destination, work, access_port, internal_port, ws_port, prefix,
  endpoint, backend, retention, cleanup, presign, max_object, upload_timeout,
  force_path_style) = sys.argv[1:]
 text = pathlib.Path(source).read_text()
-
-def drop_section(text, name):
-    # Indented lines only: DOTALL would let `.*` swallow the rest of the file.
-    return re.sub(r"(?m)^" + name + r":\n(?:[ \t]+[^\n]*\n|\n)*", "", text, count=1)
-
-text = drop_section(text, "broker")
-text = drop_section(text, "line")
 text = text.replace('listen: "127.0.0.1:8080"', f'listen: "127.0.0.1:{access_port}"', 1)
 text = text.replace('public_url: "https://access.example.com"', f'public_url: "http://127.0.0.1:{access_port}"', 1)
 text = text.replace(
@@ -459,8 +451,8 @@ start_host() {
     HOST_FINGERPRINT=$(sed -n 's/^FINGERPRINT=//p' "$log" | head -1)
     ATTACHED_INSTANCE=$(sed -n 's/^ATTACHED_INSTANCE=//p' "$log" | head -1)
     [ -n "$ATTACHED_INSTANCE" ] || die "Host did not attach a DSH instance"
-    wait_until 60 "broker-confirmed Host presence in Access" access_observed_host_ready ||
-        die "Access did not observe a ready Host in the broker"
+    wait_until 60 "WS-confirmed Host presence in Access" access_observed_host_ready ||
+        die "Access did not observe a ready Host over WebSocket"
     for index in 0 1 2 3 4; do
         [ -s "$RUN_DIR/invitation-$index.txt" ] || die "Host invitation file is missing"
     done

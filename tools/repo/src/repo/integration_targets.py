@@ -28,7 +28,7 @@ LEAVES = {
             "relay_transport",
             "transport",
         ),
-        (*CLI, "ws-driver", "broker-tests", "server-tests", "identity-host", "dsh-host"),
+        (*CLI, "ws-driver", "server-tests", "identity-host", "dsh-host"),
     ),
     "chain": Leaf(
         (

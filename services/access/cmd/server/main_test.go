@@ -44,15 +44,15 @@ type configValues struct {
 	publicPort   int
 	internalPort int
 	databaseURL  string
-	brokerURL    string
+	wsURL        string
 	logLevel     string
 	cleanup      string
 }
 
 func writeConfig(t *testing.T, values configValues) string {
 	t.Helper()
-	if values.brokerURL == "" {
-		values.brokerURL = "ws://127.0.0.1:1/v1/ws"
+	if values.wsURL == "" {
+		values.wsURL = "ws://127.0.0.1:1/v1/ws"
 	}
 	if values.logLevel == "" {
 		values.logLevel = "error"
@@ -103,7 +103,7 @@ protocol:
   version: 1
 log:
   level: "%s"
-`, values.publicPort, values.databaseURL, values.brokerURL, values.cleanup, values.logLevel)
+`, values.publicPort, values.databaseURL, values.wsURL, values.cleanup, values.logLevel)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
