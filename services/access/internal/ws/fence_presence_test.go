@@ -157,3 +157,68 @@ func TestDropHostScopeInvalidatesTheHostPublishCache(t *testing.T) {
 		t.Fatalf("host publish after grant revocation = %d, want forbidden", status)
 	}
 }
+
+// A Device grant revocation must fence the Host's own in-flight durable
+// checks, not only clear its cache. Otherwise a check that started before the
+// revocation can commit an allow after the grant is gone.
+func TestDropHostScopeFencesAnInFlightHostAuthorization(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	grants := &blockingHostGrants{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	server.SetHostDeviceGrants(grants)
+	url := newTestURL(t, server)
+	_ = dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 1)
+	conn := onlyHostConn(t, server)
+
+	result := make(chan error, 1)
+	go func() {
+		result <- conn.authorized("host/h/device/d/event", DirectionPublish)
+	}()
+	select {
+	case <-grants.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("host authorization did not reach the durable grant check")
+	}
+	server.Registry().DropHostScope(func(principal Principal) bool {
+		return principal.Kind == KindDevice && principal.DeviceID == "d"
+	}, "h")
+	close(grants.release)
+
+	if err := <-result; err == nil {
+		t.Fatal("a Host authorization that raced a Device revocation committed")
+	}
+}
+
+type blockingHostGrants struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *blockingHostGrants) HostHasDeviceGrant(ctx context.Context, _, _ string) error {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-g.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func onlyHostConn(t *testing.T, server *Server) *Conn {
+	t.Helper()
+	server.registry.mu.RLock()
+	defer server.registry.mu.RUnlock()
+	for conn := range server.registry.conns {
+		if conn.principal.Kind == KindHost {
+			return conn
+		}
+	}
+	t.Fatal("no host connection")
+	return nil
+}

@@ -492,9 +492,11 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 		if !match(conn.principal) && !scoped {
 			continue
 		}
-		if match(conn.principal) {
+		if match(conn.principal) || (scoped && conn.principal.Kind == KindHost) {
 			// Advancing the principal fence invalidates any in-flight cached
-			// allow; subscribe compares the fence under this same lock.
+			// allow; subscribe compares the fence under this same lock. The Host
+			// that owns the dropped scope must be fenced too, because its
+			// durable grant check can outlive the cache invalidation.
 			r.fences[principalKey(conn.principal)]++
 		}
 		conn.invalidateAuth()
