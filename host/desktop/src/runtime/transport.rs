@@ -69,30 +69,13 @@ pub(super) fn start(
     };
     let (host, port, path, username, password, access, secure) = match cloud {
         Some(credential) => {
-            let parsed = match reqwest::Url::parse(&credential.ws_url) {
-                Ok(url) => url,
-                Err(error) if error.to_string().contains("invalid port") => {
-                    return TransportStart::failed("Cloud WebSocket port is invalid");
-                }
-                Err(_) => return TransportStart::failed("Cloud WebSocket URL is invalid"),
-            };
-            let secure = match parsed.scheme() {
-                "wss" => true,
-                "ws" => false,
-                _ => return TransportStart::failed("Cloud WebSocket URL must be ws:// or wss://"),
-            };
-            let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
-                return TransportStart::failed("Cloud WebSocket URL is missing a host");
-            };
-            let port = parsed
-                .port_or_known_default()
-                .unwrap_or(if secure { 443 } else { 80 });
-            let path = match parsed.path() {
-                "" | "/" => "/v1/ws".to_string(),
-                other => other.to_string(),
-            };
+            let (host, port, path, secure) =
+                match parse_websocket_endpoint(&credential.ws_url, "Cloud") {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return TransportStart::failed(error),
+                };
             (
-                host.to_string(),
+                host,
                 port,
                 path,
                 credential.username.clone(),
@@ -105,19 +88,28 @@ pub(super) fn start(
             let Some(relay) = standalone_relay else {
                 return TransportStart::idle();
             };
-            let (host, port) = match crate::service::split_relay(relay) {
-                Ok(endpoint) => endpoint,
-                Err(error) => return TransportStart::failed(error),
+            let relay = relay.trim();
+            let (host, port, path, secure) = if relay.contains("://") {
+                match parse_websocket_endpoint(relay, "Standalone") {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return TransportStart::failed(error),
+                }
+            } else {
+                let (host, port) = match crate::service::split_relay(relay) {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return TransportStart::failed(error),
+                };
+                (host.to_string(), port, "/v1/ws".to_string(), false)
             };
             (
-                host.to_string(),
+                host,
                 port,
-                "/v1/ws".to_string(),
+                path,
                 std::env::var("WHALEREIN_HUB_WS_USER")
                     .unwrap_or_else(|_| format!("host:{host_id}")),
                 std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
                 std::env::var("WHALEREIN_HUB_ACCESS").ok(),
-                false,
+                secure,
             )
         }
     };
@@ -183,6 +175,37 @@ pub(super) fn start(
         config: Some(config),
         error: None,
     }
+}
+
+/// Parse one `ws://` or `wss://` endpoint. A missing path uses the canonical
+/// `/v1/ws`; a missing port uses the scheme default.
+fn parse_websocket_endpoint(
+    value: &str,
+    label: &str,
+) -> Result<(String, u16, String, bool), String> {
+    let parsed = match reqwest::Url::parse(value) {
+        Ok(url) => url,
+        Err(error) if error.to_string().contains("invalid port") => {
+            return Err(format!("{label} WebSocket port is invalid"));
+        }
+        Err(_) => return Err(format!("{label} WebSocket URL is invalid")),
+    };
+    let secure = match parsed.scheme() {
+        "wss" => true,
+        "ws" => false,
+        _ => return Err(format!("{label} WebSocket URL must be ws:// or wss://")),
+    };
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return Err(format!("{label} WebSocket URL is missing a host"));
+    };
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if secure { 443 } else { 80 });
+    let path = match parsed.path() {
+        "" | "/" => "/v1/ws".to_string(),
+        other => other.to_string(),
+    };
+    Ok((host.to_string(), port, path, secure))
 }
 
 /// Resolve the WebSocket Host id: an explicit environment override wins, otherwise
@@ -347,6 +370,25 @@ mod tests {
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 8443);
         assert!(config.tls.is_none());
+    }
+
+    #[test]
+    fn standalone_transport_accepts_a_full_websocket_url() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let start = fixture.start(
+            None,
+            Some("wss://access.example.test/v1/ws"),
+            "transport-test",
+        );
+        let config = start.config.expect("configured standalone relay");
+        assert_eq!(config.host, "access.example.test");
+        assert_eq!(config.port, 443);
+        assert_eq!(config.path, "/v1/ws");
+        assert!(
+            config.tls.is_some(),
+            "wss must enable TLS with the platform roots"
+        );
     }
 
     #[test]
