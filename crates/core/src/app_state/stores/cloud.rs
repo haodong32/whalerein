@@ -83,6 +83,7 @@ pub(crate) struct CloudStore {
     loading: bool,
     error: Option<AppError>,
     error_scope: String,
+    auth_generation: u64,
 }
 
 impl CloudStore {
@@ -209,6 +210,29 @@ impl CloudStore {
         self.error_scope.clear();
     }
 
+    /// Start an auth read or transition and return the fence for its result.
+    /// A newer auth action, cancellation, identity reset or account transition
+    /// invalidates earlier in-flight results.
+    pub(crate) fn begin_auth(&mut self, scope: &str) -> u64 {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.begin(scope);
+        self.auth_generation
+    }
+
+    pub(crate) fn auth_result_applies(&self, generation: u64) -> bool {
+        self.auth_generation == generation
+    }
+
+    pub(crate) fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    /// Preserve a monotonic auth fence across an identity reset, invalidating
+    /// operations that started before the reset.
+    pub(crate) fn advance_auth_generation_from(&mut self, previous: u64) {
+        self.auth_generation = previous.wrapping_add(1);
+    }
+
     pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
         self.loading = false;
         self.error = Some(error);
@@ -221,6 +245,7 @@ impl CloudStore {
         environment: &str,
         attempt: CloudAuthAttemptInfo,
     ) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.platform = platform.to_owned();
         self.environment = environment.to_owned();
@@ -235,6 +260,7 @@ impl CloudStore {
     }
 
     pub(crate) fn account(&mut self, account: CloudAccountProfile) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
         self.error_scope.clear();
@@ -259,6 +285,7 @@ impl CloudStore {
     }
 
     pub(crate) fn signed_out(&mut self, pending: bool) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
         self.error_scope.clear();
@@ -287,6 +314,7 @@ impl CloudStore {
 
     /// Apply one scoped revocation. `session_id` of `None` applies account-wide.
     pub(crate) fn revoked(&mut self, state: &str, session_id: Option<&str>) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
         self.error_scope.clear();

@@ -1665,6 +1665,46 @@ async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
 }
 
 #[tokio::test]
+async fn a_late_cloud_auth_completion_does_not_sign_in_after_cancel() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_auth_entered = Some(Arc::clone(&entered));
+    backend.cloud_auth_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    let complete = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::CloudAuthComplete {
+                    callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudAuthCancel)
+        .await
+        .expect("cancel sign-in");
+    release.notify_one();
+    complete
+        .await
+        .expect("completion task")
+        .expect("completion result");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_none(),
+        "a late auth completion must not sign the user in after cancel"
+    );
+    assert!(cloud.auth_attempt.is_none());
+}
+
+#[tokio::test]
 async fn a_late_cloud_connect_does_not_cross_into_a_new_account() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -2456,6 +2496,8 @@ struct BarrierBackend {
     cloud_connect_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_connect_release: Option<Arc<tokio::sync::Notify>>,
     cloud_connect: Option<crate::app_state::snapshot::CloudConnectOutcome>,
+    cloud_auth_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
     cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
     stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
@@ -2495,6 +2537,8 @@ impl BarrierBackend {
             cloud_connect_entered: None,
             cloud_connect_release: None,
             cloud_connect: None,
+            cloud_auth_entered: None,
+            cloud_auth_release: None,
             cloud_account: std::sync::Mutex::new(None),
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
@@ -2604,8 +2648,16 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::snapshot::CloudAccountProfile>,
     > {
+        let entered = self.cloud_auth_entered.clone();
+        let release = self.cloud_auth_release.clone();
         let account = self.cloud_account.lock().expect("cloud account").clone();
-        Box::pin(async move { account.ok_or(crate::api::CoreError::Unsupported) })
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            account.ok_or(crate::api::CoreError::Unsupported)
+        })
     }
     fn refresh_cloud_account(
         &self,

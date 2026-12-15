@@ -377,10 +377,13 @@ impl ShellStore {
     /// Reset identity-scoped view after forget/revoke succeeded.
     pub(crate) fn reset_identity(&mut self) {
         self.load.invalidate();
-        self.identity = ShellIdentity {
+        let auth_generation = self.identity.cloud.auth_generation();
+        let mut identity = ShellIdentity {
             auth: AuthState::SignedOut,
             ..ShellIdentity::default()
         };
+        identity.cloud.advance_auth_generation_from(auth_generation);
+        self.identity = identity;
         self.bump();
     }
 }

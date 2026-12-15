@@ -282,16 +282,44 @@ impl AppController {
         Ok(())
     }
 
+    fn begin_cloud_auth(&self) -> u64 {
+        self.shared.mutate_mut(|state| {
+            let mut generation = 0;
+            state.shell.cloud_mutate(|cloud| {
+                generation = cloud.begin_auth(crate::app_state::stores::cloud::SCOPE_AUTH);
+            });
+            generation
+        })
+    }
+
+    fn fail_cloud_auth(
+        &self,
+        generation: u64,
+        scope: &str,
+        error: AppError,
+        clear_attempt: bool,
+    ) -> bool {
+        let mut applied = false;
+        self.shared.update(|state| {
+            state.shell.cloud_mutate(|cloud| {
+                if cloud.auth_result_applies(generation) {
+                    if clear_attempt {
+                        cloud.attempt_cleared();
+                    }
+                    cloud.fail(scope, error);
+                    applied = true;
+                }
+            });
+        });
+        applied
+    }
+
     pub(super) async fn cloud_auth_start(&self, android: bool, environment: &str) -> AppResult<()> {
         if environment.len() > 64 || environment.chars().any(char::is_control) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let platform = if android { "android" } else { "ios" };
-        self.shared.update(|state| {
-            state
-                .shell
-                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
-        });
+        let generation = self.begin_cloud_auth();
         let result = if android {
             self.shared
                 .backend
@@ -303,47 +331,67 @@ impl AppController {
         match result {
             Ok(attempt) => {
                 let environment = environment.to_owned();
+                let mut applied = false;
                 self.shared.update(|state| {
                     state.shell.cloud_mutate(|cloud| {
-                        cloud.attempt(platform, &environment, attempt);
+                        if cloud.auth_result_applies(generation) {
+                            cloud.attempt(platform, &environment, attempt);
+                            applied = true;
+                        }
                     });
                 });
+                if !applied {
+                    return Ok(());
+                }
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
+                if !self.fail_cloud_auth(
+                    generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                );
+                    false,
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
     }
 
     pub(super) async fn cloud_auth_recover(&self) -> AppResult<()> {
-        self.shared.update(|state| {
-            state
-                .shell
-                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
-        });
+        let generation = self.begin_cloud_auth();
         match self.shared.backend.cloud_auth_recover().await {
             Ok(account) => {
+                let mut applied = false;
                 self.shared.update(|state| {
-                    state.shell.clear_connections();
                     state.shell.cloud_mutate(|cloud| {
-                        cloud.attempt_cleared();
-                        cloud.account(account);
+                        if cloud.auth_result_applies(generation) {
+                            cloud.attempt_cleared();
+                            cloud.account(account);
+                            applied = true;
+                        }
                     });
+                    if applied {
+                        state.shell.clear_connections();
+                    }
                 });
+                if !applied {
+                    return Ok(());
+                }
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
+                if !self.fail_cloud_auth(
+                    generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                );
+                    false,
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
@@ -353,20 +401,25 @@ impl AppController {
         if callback_url.is_empty() || callback_url.len() > 8192 {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        self.shared.update(|state| {
-            state
-                .shell
-                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
-        });
+        let generation = self.begin_cloud_auth();
         match self.shared.backend.cloud_auth_complete(callback_url).await {
             Ok(account) => {
+                let mut applied = false;
                 self.shared.update(|state| {
-                    state.shell.clear_connections();
                     state.shell.cloud_mutate(|cloud| {
-                        cloud.attempt_cleared();
-                        cloud.account(account);
+                        if cloud.auth_result_applies(generation) {
+                            cloud.attempt_cleared();
+                            cloud.account(account);
+                            applied = true;
+                        }
                     });
+                    if applied {
+                        state.shell.clear_connections();
+                    }
                 });
+                if !applied {
+                    return Ok(());
+                }
                 Ok(())
             }
             Err(error) => {
@@ -375,41 +428,47 @@ impl AppController {
                     error.code,
                     ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::HostOffline
                 );
-                self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| {
-                        if !exchange_uncertain {
-                            cloud.attempt_cleared();
-                        }
-                    });
-                });
-                self.apply_cloud_failure(
+                if !self.fail_cloud_auth(
+                    generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                );
+                    !exchange_uncertain,
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
     }
 
     pub(super) async fn cloud_auth_cancel(&self) -> AppResult<()> {
-        self.shared.update(|state| {
-            state
-                .shell
-                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
-        });
+        let generation = self.begin_cloud_auth();
         match self.shared.backend.cloud_auth_cancel().await {
             Ok(()) => {
+                let mut applied = false;
                 self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| cloud.attempt_cleared());
+                    state.shell.cloud_mutate(|cloud| {
+                        if cloud.auth_result_applies(generation) {
+                            cloud.attempt_cleared();
+                            applied = true;
+                        }
+                    });
                 });
+                if !applied {
+                    return Ok(());
+                }
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
+                if !self.fail_cloud_auth(
+                    generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                );
+                    false,
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
