@@ -223,12 +223,10 @@ func (s *Service) Renew(ctx context.Context, message ws.ServerMessage) {
 		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, ReplyForbidden)
 		return
 	}
-	if publisher.SessionID != "" {
-		identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
-		if err := s.deps.Auth.AuthorizeHost(ctx, identity, hostID); err != nil {
-			s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, authorizationErrorCode(err))
-			return
-		}
+	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
+	if err := s.deps.Auth.AuthorizeHost(ctx, identity, hostID); err != nil {
+		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, authorizationErrorCode(err))
+		return
 	}
 	if err := s.deps.Requests.RenewLease(ctx, publisher.DeviceID, publisher.SessionID, requestID); err != nil {
 		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, requestErrorCode(err))

@@ -362,6 +362,29 @@ func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
 	}
 }
 
+func TestRenewRequiresAuthorityWithoutADeviceSession(t *testing.T) {
+	authn := &fakeAuth{err: errors.New("revoked")}
+	reqs := &fakeRequests{host: testHost}
+	pub := &fakePublisher{}
+	service := newService(t, authn, reqs, nil, pub)
+
+	service.Renew(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceHeartbeatChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+		Correlation: testReq,
+	})
+
+	if reqs.renewed != 0 {
+		t.Fatalf("unauthorized heartbeat renewed the lease %d times", reqs.renewed)
+	}
+	if len(pub.acks) != 0 {
+		t.Fatalf("unauthorized heartbeat was acknowledged: %+v", pub.acks)
+	}
+	if len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
+		t.Fatalf("heartbeat status = %+v, want forbidden", pub.ackStatuses)
+	}
+}
+
 func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
 	cases := []struct {
 		name       string
