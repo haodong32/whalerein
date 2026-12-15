@@ -2,7 +2,7 @@
 
 Standalone self-hosting uses one open-source Access program and one local
 SQLite database. Access serves the HTTPS API and the authenticated WebSocket
-data plane itself; no external broker is deployed. Each Access node is
+data plane itself. Each Access node is
 independently deployable. This directory contains the single-node Compose stack
 only.
 Core, Access and the DSH plugin do not read Compose settings.
@@ -19,7 +19,7 @@ Client (whalerein CLI)
   │ HTTPS + WebSocket (wss://<node>/v1/ws)
   ▼
 WhaleRein Access ── local SQLite
-  │ in-process routing, no external broker
+  │ in-process WebSocket routing
   ▼
 DSH host (whalerein-dsh plugin + DSH)
 ```
@@ -46,8 +46,7 @@ node-local and are never synchronized to an account service.
 Access is the only data-plane process. It authenticates every WebSocket
 connection with a signed device permit or a Host credential, derives channel
 authorization from the durable grants, and meters and enforces connections
-in-process. There is no broker process, control path, policy projection or
-presence snapshot to reconcile, and no broker credential to configure.
+in-process, with no separate policy projection or presence reconciliation process.
 
 ```bash
 cp deploy/.env.example deploy/.env   # edit the placeholders first; .env is untracked

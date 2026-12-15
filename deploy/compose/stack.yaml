@@ -1,8 +1,8 @@
 # One-command WhaleRein server stack:
 #   docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 #
-# Services: one independent Access node. Access serves the HTTPS API and the
-# authenticated WebSocket data plane itself; there is no external broker.
+# Services: one independent Access node serving the HTTPS API and the
+# authenticated WebSocket data plane in-process.
 # Published ports are loopback-only.
 #
 # Object transport is fixed per deployment by WHALEREIN_STORAGE_BACKEND:
