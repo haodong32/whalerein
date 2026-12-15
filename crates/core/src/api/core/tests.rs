@@ -1431,3 +1431,40 @@ async fn warm_ws_queries_reuse_cached_channel_without_reentering_handshake() {
         "warm queries must not re-enter ensure_channel handshake path"
     );
 }
+
+#[test]
+fn the_node_probe_gate_is_single_flight_and_per_instance() {
+    let first = NodeProbeState::new();
+    let second = NodeProbeState::new();
+
+    let held = first
+        .begin(false)
+        .expect("the first probe acquires the gate");
+    assert!(
+        first.begin(false).is_none(),
+        "a concurrent probe for the same profile must not start"
+    );
+    assert!(
+        first.begin(true).is_none(),
+        "a forced probe still shares the single-flight gate"
+    );
+    // A different profile has its own window.
+    assert!(second.begin(false).is_some());
+
+    held.mark_reported();
+    drop(held);
+    assert!(
+        first.begin(false).is_none(),
+        "a completed probe inside the cooldown must not run again"
+    );
+    assert!(
+        first.begin(true).is_some(),
+        "an explicit force bypasses the cooldown but not single-flight"
+    );
+
+    first.reset();
+    assert!(
+        first.begin(false).is_some(),
+        "logout resets the cooldown for the next account"
+    );
+}

@@ -7,6 +7,7 @@ fn input(runtime: Arc<Runtime>) -> ConnectionInput {
         settings: WsSettings::parse("ws://127.0.0.1:8443").unwrap(),
         token: "test".into(),
         permit_refresh: None,
+        permit_expires_at: None,
         route_refresh: None,
         cloud_session: None,
         runtime,
@@ -235,4 +236,41 @@ async fn observation_queue_reports_pressure_without_blocking_the_live_lane() {
         })
         .collect();
     assert_eq!(rejections, ["queue_full", "byte_budget"]);
+}
+
+#[tokio::test]
+async fn a_route_hook_stop_still_clears_the_running_handle() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    // Accept and immediately close: the transport disconnects without ever
+    // subscribing, which is the reconnect window that schedules a route hook.
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            drop(stream);
+        }
+    });
+    let connections = HostConnections::new();
+    let mut input = input(Arc::new(Runtime::new()));
+    input.settings = WsSettings::parse(&format!("ws://{addr}")).expect("settings");
+    input.route_refresh = Some(Arc::new(|| Box::pin(async { true })));
+    let connection = connections.connect(input);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connection.is_running() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the route hook left a zombie running handle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        connections.running("host").is_none(),
+        "the registry must not keep returning a stopped connection"
+    );
+    server.abort();
 }

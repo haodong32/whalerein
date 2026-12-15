@@ -86,9 +86,13 @@ pub(crate) struct ConnectionInput {
     pub device_id: String,
     pub settings: WsSettings,
     pub token: String,
-    /// Supplies a fresh permit for in-band reauthentication. Present for
-    /// managed Cloud sessions; absent for standalone device tokens.
-    pub permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Asynchronous permit source for proactive renewal and in-band
+    /// reauthentication. Present for managed Cloud sessions; absent for
+    /// standalone device tokens.
+    pub permit_refresh: Option<crate::access::ws::PermitRefreshFn>,
+    /// Server-issued expiry (Unix seconds) of the initial permit. Enables the
+    /// proactive renewal schedule.
+    pub permit_expires_at: Option<u64>,
     /// Best-effort async route check invoked on disconnect for Cloud sessions.
     /// Returns `true` if the Host migrated to a new Access node and this stale
     /// connection should stop so the caller reconnects to the updated route.
@@ -792,6 +796,9 @@ impl HostConnection {
         if let Some(refresh) = input.permit_refresh {
             client = client.with_permit_refresh(refresh);
         }
+        if let Some(expires_at) = input.permit_expires_at {
+            client = client.with_permit_expiry(expires_at);
+        }
         let route_refresh = input.route_refresh;
         let last_route_check_ms = Arc::new(AtomicU64::new(0));
         let owner_for_refresh = owner.clone();
@@ -872,26 +879,34 @@ impl HostConnection {
             )
             .await;
         request_lane.clear();
-        Self::while_active(&owner, |owner| {
-            match result {
-                Ok(()) => {
-                    owner.interrupt_subscribers(|| {
-                        CoreError::Unavailable("the host connection closed".into())
-                    });
-                    owner.set_state(ConnectionState::Offline);
-                }
-                Err(error) => {
-                    let error = CoreError::from(error);
-                    let code = error.code();
-                    owner.interrupt_subscribers(|| terminal_error(Some(code)));
-                    let _ = owner
-                        .runtime
-                        .set_state(&owner.host_id, ConnectionState::Offline);
-                    owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+        // This epilogue must always run. A route hook can set `stop` while the
+        // transport is unwinding; clearing `running` must not be skipped or the
+        // registry keeps handing out a dead handle forever.
+        if let Some(owner) = owner.upgrade() {
+            let _task = owner.task.lock().expect("connection task");
+            if !owner.stop.load(Ordering::SeqCst) {
+                match result {
+                    Ok(()) => {
+                        owner.interrupt_subscribers(|| {
+                            CoreError::Unavailable("the host connection closed".into())
+                        });
+                        owner.set_state(ConnectionState::Offline);
+                    }
+                    Err(error) => {
+                        let error = CoreError::from(error);
+                        let code = error.code();
+                        owner.interrupt_subscribers(|| terminal_error(Some(code)));
+                        let _ = owner
+                            .runtime
+                            .set_state(&owner.host_id, ConnectionState::Offline);
+                        owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+                    }
                 }
             }
+            // Even when an explicit stop already published Disconnected, this
+            // unconditional clear is what makes the handle non-running.
             owner.running.store(false, Ordering::SeqCst);
-        });
+        }
     }
 }
 
@@ -936,6 +951,7 @@ pub(crate) fn test_connection(
             settings,
             token: token.to_owned(),
             permit_refresh: None,
+            permit_expires_at: None,
             route_refresh: None,
             cloud_session: None,
             runtime: Arc::new(Runtime::new()),

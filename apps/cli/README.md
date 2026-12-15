@@ -101,7 +101,10 @@ Session IDs belong to the selected Host.
 - `host connect` reports success after WebSocket admission and an authenticated Host
   channel are ready. If the connection times out after pairing, the CLI keeps
   the pairing and reports the retry command. An already-paired Standalone
-  Host can also be reconnected by ID without another invitation.
+  Host can also be reconnected by ID without another invitation. JSON reports
+  this as `data.ws_ready` (`true`, or `false` together with `paired: true`).
+  The retired transport's `mqtt_ready` key was renamed in the hard cutover and
+  is not emitted, so JSON consumers must read `ws_ready`.
 - `session show <id>` remains a finite metadata summary. `session fork <id>`,
   `session watch <id>`, `session wait <id>` and `session interrupt <id>` operate
   on one Session. Watch uses a bounded recent history window while attaching

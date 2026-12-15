@@ -73,13 +73,9 @@ impl CommandHeartbeat {
     fn start(
         _access: Arc<AccessClient>,
         lane: Option<RequestLaneClient>,
-        require_lane: bool,
         request_id: String,
     ) -> Self {
         let task = tokio::spawn(async move {
-            if lane.is_none() && require_lane {
-                return;
-            }
             loop {
                 let result = match &lane {
                     Some(lane) => lane.heartbeat(&request_id).await,
@@ -661,7 +657,6 @@ impl CommandService {
         let _heartbeat = CommandHeartbeat::start(
             self.access.clone(),
             self.request_lane_for(&request.host_id),
-            false,
             request_id.clone(),
         );
         let receipt_status =
@@ -802,7 +797,6 @@ impl CommandService {
         let _heartbeat = CommandHeartbeat::start(
             self.access.clone(),
             self.request_lane_for(host_id),
-            false,
             request_id.to_owned(),
         );
         // Attach before resuming the wait so an already-published terminal
@@ -1294,7 +1288,7 @@ impl CommandService {
         // Reconcile once on attach, before waiting on notifications. An
         // identity mismatch is a security failure, never another request.
         // A transient transport error falls through into the wait/recovery loop.
-        match self.read_authoritative(request).await {
+        match self.read_authoritative(request, deadline).await {
             Ok(state) => {
                 self.access.validate_request_state(request, &state)?;
                 if state_is_proven(&state, allow_host_accepted) {
@@ -1374,7 +1368,7 @@ impl CommandService {
             if !read_now {
                 continue;
             }
-            match self.read_authoritative(request).await {
+            match self.read_authoritative(request, deadline).await {
                 Ok(next) => {
                     self.access.validate_request_state(request, &next)?;
                     if state_is_proven(&next, allow_host_accepted) {
@@ -1387,8 +1381,11 @@ impl CommandService {
         }
 
         // Spend exactly one final authoritative lookup before reporting an
-        // unconfirmed wait, even while WebSocket stayed connected.
-        match self.read_authoritative(request).await {
+        // unconfirmed wait, even while WebSocket stayed connected. Lane
+        // acquisition may wait for the next subscribed generation, bounded by
+        // the reserved final-lookup window.
+        let final_deadline = Instant::now() + final_reserve.max(Duration::from_millis(250));
+        match self.read_authoritative(request, final_deadline).await {
             Ok(next) => {
                 self.access.validate_request_state(request, &next)?;
                 if state_is_proven(&next, allow_host_accepted) {
@@ -1409,35 +1406,135 @@ impl CommandService {
         self.connection_for(host_id)
             .ok()
             .and_then(|c| c.request_lane())
+            .filter(RequestLaneClient::is_ready)
     }
 
-    /// Whether a shared Host connection is currently running. A running
-    /// connection must serve the durable lane; if its lane slot is empty the
-    /// submit fails closed instead of silently using the HTTP client. When the
-    /// Host is offline (no running connection) the HTTP journal path remains
-    /// the durable submission path until S6 removes it.
+    /// The durable request lane is not ready. Production has one transport:
+    /// submit and reads wait for the next subscribed generation of the shared
+    /// connection within the remaining request budget.
     #[allow(dead_code)]
     fn lane_unavailable() -> AccessError {
         AccessError::transport("the host request lane is not ready")
     }
 
-    async fn submit_on_lane(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
-        match self.request_lane_for(&request.host_id) {
-            Some(lane) => lane.submit(request).await,
-            #[cfg(any(test, feature = "test-support"))]
-            None => self.access.submit_request(&request.host_id, request).await,
-            #[cfg(not(any(test, feature = "test-support")))]
-            None => Err(Self::lane_unavailable()),
+    /// The absolute deadline for one command-lane operation: the request's own
+    /// lifetime, capped by the transport request timeout.
+    fn lane_deadline(&self, request: &HostRequest) -> Instant {
+        let remaining = request
+            .expires_at_unix_ms
+            .saturating_sub(now_unix_ms())
+            .max(0) as u64;
+        Instant::now()
+            + self
+                .access
+                .request_timeout()
+                .min(Duration::from_millis(remaining))
+    }
+
+    /// Resolve the live request lane, waiting for the next subscribed
+    /// generation of the shared connection when it is reconnecting. Waiting is
+    /// bounded by `deadline`; a Host with no connection entry at all still
+    /// fails fast.
+    async fn request_lane_within(
+        &self,
+        host_id: &str,
+        deadline: Instant,
+    ) -> Result<RequestLaneClient, AccessError> {
+        if let Some(lane) = self.request_lane_for(host_id) {
+            return Ok(lane);
+        }
+        let Some(connections) = self.connections.as_ref() else {
+            return Err(Self::lane_unavailable());
+        };
+        // A never-opened or deliberately stopped Host is not a reconnect
+        // window: fail fast instead of burning the request budget.
+        let Some(snapshot) = connections.snapshot(host_id) else {
+            return Err(Self::lane_unavailable());
+        };
+        if !matches!(
+            snapshot.state,
+            crate::runtime::ConnectionState::Connecting
+                | crate::runtime::ConnectionState::Connected
+                | crate::runtime::ConnectionState::Reconnecting
+        ) {
+            return Err(Self::lane_unavailable());
+        }
+        let mut changes = connections.subscribe();
+        loop {
+            if let Some(lane) = self.request_lane_for(host_id) {
+                return Ok(lane);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AccessError::wait_timeout(
+                    "the host request lane did not reconnect in time",
+                ));
+            }
+            match tokio::time::timeout(remaining, changes.recv()).await {
+                Ok(Ok(snapshot)) if snapshot.host_id == host_id => {
+                    if matches!(
+                        snapshot.state,
+                        crate::runtime::ConnectionState::Offline
+                            | crate::runtime::ConnectionState::Disconnected
+                            | crate::runtime::ConnectionState::Revoked
+                    ) {
+                        return Err(Self::lane_unavailable());
+                    }
+                }
+                // Another Host's transition or a lagged receiver: re-check the
+                // lane and keep waiting within the same deadline.
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) => return Err(Self::lane_unavailable()),
+                Err(_) => {
+                    return Err(AccessError::wait_timeout(
+                        "the host request lane did not reconnect in time",
+                    ))
+                }
+            }
         }
     }
 
-    async fn read_authoritative(&self, request: &HostRequest) -> Result<RequestState, AccessError> {
-        match self.request_lane_for(&request.host_id) {
-            Some(lane) => lane.read(&request.request_id).await,
-            #[cfg(any(test, feature = "test-support"))]
-            None => self.access.read_request_authoritative(request).await,
-            #[cfg(not(any(test, feature = "test-support")))]
-            None => Err(Self::lane_unavailable()),
+    async fn submit_on_lane(
+        &self,
+        request: &HostRequest,
+        deadline: Instant,
+    ) -> Result<RequestReceipt, AccessError> {
+        match self.request_lane_within(&request.host_id, deadline).await {
+            Ok(lane) => lane.submit(request).await,
+            Err(error) if self.connections.is_none() => {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    let _ = error;
+                    self.access.submit_request(&request.host_id, request).await
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn read_authoritative(
+        &self,
+        request: &HostRequest,
+        deadline: Instant,
+    ) -> Result<RequestState, AccessError> {
+        match self.request_lane_within(&request.host_id, deadline).await {
+            Ok(lane) => lane.read(&request.request_id).await,
+            Err(error) if self.connections.is_none() => {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    let _ = error;
+                    self.access.read_request_authoritative(request).await
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1460,10 +1557,11 @@ impl CommandService {
     }
 
     async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, SubmitFailure> {
+        let deadline = self.lane_deadline(request);
         let mut last_error = None;
         let mut definitely_unsent = true;
-        for attempt in 0..MAX_SUBMIT_ATTEMPTS {
-            match self.submit_on_lane(request).await {
+        for _ in 0..MAX_SUBMIT_ATTEMPTS {
+            match self.submit_on_lane(request, deadline).await {
                 Ok(receipt) => {
                     if !receipt_matches_request(&receipt, request) {
                         return Err(SubmitFailure {
@@ -1476,9 +1574,9 @@ impl CommandService {
                 Err(error) if error.is_retryable_transport() => {
                     definitely_unsent &= error.definitely_not_sent();
                     last_error = Some(error);
-                    if attempt + 1 < MAX_SUBMIT_ATTEMPTS {
-                        tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
-                    }
+                    // The next attempt waits for the next subscribed generation
+                    // inside the same request deadline; there is no fixed
+                    // fail-fast sleep window.
                 }
                 // 409 came from the retired HTTP lane; the WS request lane reports
                 // idempotent resubmission through the receipt instead. Kept for

@@ -32,17 +32,11 @@ const ANDROID_STAGING_REDIRECT_URI: &str =
 /// App Link callback registered on the production console origin.
 const ANDROID_PRODUCTION_REDIRECT_URI: &str = "https://app.whalerein.com/client/android/callback";
 
-const NODE_PROBE_COOLDOWN_MS: u64 = 30 * 60 * 1000;
 const NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const NODE_PROBES_PER_CANDIDATE: usize = 2;
-
-static LAST_NODE_PROBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Reset the process-local node-quality probe cooldown (e.g. on logout or
-/// account/environment switch so the new account reports RTT promptly).
-pub(crate) fn reset_node_probe_cooldown() {
-    LAST_NODE_PROBE_MS.store(0, std::sync::atomic::Ordering::Release);
-}
+/// Bound the probe fan-out of one round. A compromised or stale directory must
+/// not turn one foreground refresh into an unbounded probe storm.
+const MAX_NODE_PROBE_CANDIDATES: usize = 8;
 
 /// Public description of a placement-eligible Access node for latency probing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -816,7 +810,7 @@ impl AccountClient {
     ) -> Vec<NodeProbe> {
         const TOTAL_BUDGET: Duration = Duration::from_secs(2);
         let mut set = tokio::task::JoinSet::new();
-        for cand in candidates {
+        for cand in candidates.iter().take(MAX_NODE_PROBE_CANDIDATES) {
             let Ok(base) = Url::parse(cand.https_url.trim_end_matches('/')) else {
                 continue;
             };
@@ -900,21 +894,9 @@ impl AccountClient {
         }
     }
 
-    /// Fetch candidates, probe them concurrently, and report RTTs to Central
-    /// with a 30-minute process-local cooldown.
-    pub(crate) async fn probe_and_report_node_quality(
-        &self,
-        device_id: &str,
-        force: bool,
-    ) -> CoreResult<usize> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let prev = LAST_NODE_PROBE_MS.load(std::sync::atomic::Ordering::Acquire);
-        if !force && prev > 0 && now_ms.saturating_sub(prev) < NODE_PROBE_COOLDOWN_MS {
-            return Ok(0);
-        }
+    /// Fetch candidates, probe them concurrently, and report RTTs to Central.
+    /// The caller owns the cooldown and single-flight gate.
+    pub(crate) async fn probe_and_report_node_quality(&self, device_id: &str) -> CoreResult<usize> {
         let candidates = self.fetch_candidate_nodes().await?;
         if candidates.is_empty() {
             return Ok(0);
@@ -924,7 +906,6 @@ impl AccountClient {
             return Ok(0);
         }
         self.report_node_probes(device_id, &probes).await?;
-        LAST_NODE_PROBE_MS.store(now_ms, std::sync::atomic::Ordering::Release);
         Ok(probes.len())
     }
 

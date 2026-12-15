@@ -2,6 +2,31 @@
 
 use super::{Core, CoreError, CoreResult};
 
+/// Patch only the route fields of one persisted config. Returns true when the
+/// Access endpoint moved. A generation older than the persisted fence is
+/// ignored; an equal generation may refresh identical endpoints without a
+/// reconnect. Callers hold the config lock and persist the patched value.
+fn apply_route(
+    latest: &mut crate::api::config::PersistedConfig,
+    route: &crate::route::HostRoute,
+) -> bool {
+    if route.route_generation < latest.route_generation {
+        return false;
+    }
+    let target_ws = (!route.ws_url.is_empty()).then(|| route.ws_url.clone());
+    let same_https =
+        latest.access_url.trim_end_matches('/') == route.https_url.trim_end_matches('/');
+    let same_ws = latest.ws_url == target_ws;
+    if same_https && same_ws {
+        latest.route_generation = latest.route_generation.max(route.route_generation);
+        return false;
+    }
+    latest.access_url = route.https_url.clone();
+    latest.ws_url = target_ws;
+    latest.route_generation = route.route_generation;
+    true
+}
+
 impl Core {
     pub async fn login(
         &self,
@@ -16,7 +41,7 @@ impl Core {
         match self.account_client(false).await {
             Ok(client) => {
                 let complete = client.logout().await?;
-                crate::account::native::reset_node_probe_cooldown();
+                self.node_probe.reset();
                 self.runtime
                     .disconnect_cloud_session_if(expected.as_deref());
                 Ok(complete)
@@ -99,20 +124,24 @@ impl Core {
         else {
             return Ok(false);
         };
-        let Some(mut latest) = self.config_store().load()? else {
+        // Load, compare and patch under one lock so a concurrent field update is
+        // never replaced by a stale whole-config copy, and a route generation
+        // that is older than the persisted fence can never regress it.
+        let mut guard = self.config.write().expect("config lock");
+        let Some(mut latest) = guard.clone().or(self.config_store().load()?) else {
             return Ok(false);
         };
-        let target_ws = (!route.ws_url.is_empty()).then(|| route.ws_url.clone());
-        let same_https =
-            latest.access_url.trim_end_matches('/') == route.https_url.trim_end_matches('/');
-        let same_ws = latest.ws_url == target_ws;
-        if same_https && same_ws {
+        let previous_generation = latest.route_generation;
+        let changed = apply_route(&mut latest, &route);
+        if !changed && latest.route_generation == previous_generation {
             return Ok(false);
         }
-        latest.access_url = route.https_url;
-        latest.ws_url = target_ws;
         self.config_store().save(&latest)?;
-        *self.config.write().expect("config lock") = Some(latest);
+        *guard = Some(latest);
+        drop(guard);
+        if !changed {
+            return Ok(false);
+        }
         // Disconnect only the migrated Host so sibling active Hosts in the
         // same Cloud session keep running uninterrupted.
         self.connections.disconnect(host_id);
@@ -120,8 +149,12 @@ impl Core {
     }
 
     /// Best-effort background Client->Access latency probe and report to
-    /// Central (enforces a 30-minute cooldown unless `force` is true).
+    /// Central. The per-profile gate enforces a 30-minute cooldown and lets one
+    /// probe round run at a time unless `force` is true.
     pub async fn probe_and_report_node_quality(&self, force: bool) -> CoreResult<usize> {
+        let Some(guard) = self.node_probe.begin(force) else {
+            return Ok(0);
+        };
         let Some(device_id) = (if self.options.data_dir.is_dir() {
             crate::security::device::existing_device_id(
                 &self.options.secrets,
@@ -132,10 +165,15 @@ impl Core {
         }) else {
             return Ok(0);
         };
-        self.account_client(false)
+        let probes = self
+            .account_client(false)
             .await?
-            .probe_and_report_node_quality(&device_id, force)
-            .await
+            .probe_and_report_node_quality(&device_id)
+            .await?;
+        if probes > 0 {
+            guard.mark_reported();
+        }
+        Ok(probes)
     }
 
     /// Begin the native iOS authorization-code flow. Core owns the attempt,
@@ -208,5 +246,84 @@ impl Core {
             create,
             account_http,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::HostRoute;
+
+    fn route(generation: u64, https_url: &str, ws_url: &str) -> HostRoute {
+        HostRoute {
+            node_id: format!("node-{generation}"),
+            route_generation: generation,
+            state: "open".into(),
+            directory: "fresh".into(),
+            https_url: https_url.into(),
+            ws_url: ws_url.into(),
+            ..HostRoute::default()
+        }
+    }
+
+    fn config() -> crate::api::config::PersistedConfig {
+        crate::api::config::PersistedConfig::new(
+            "https://a/".into(),
+            None,
+            "h-1".into(),
+            "d-1".into(),
+        )
+    }
+
+    #[test]
+    fn an_older_route_generation_never_regresses_the_persisted_route() {
+        let mut latest = config();
+        latest.route_generation = 9;
+        latest.access_url = "https://new/".into();
+        latest.ws_url = Some("wss://new/v1/ws".into());
+        let host_id = latest.host_id.clone();
+        let device_id = latest.device_id.clone();
+        assert!(!apply_route(
+            &mut latest,
+            &route(8, "https://old/", "wss://old/v1/ws")
+        ));
+        assert_eq!(latest.access_url, "https://new/");
+        assert_eq!(latest.ws_url.as_deref(), Some("wss://new/v1/ws"));
+        assert_eq!(latest.route_generation, 9);
+        // Non-route fields are untouched.
+        assert_eq!(latest.host_id, host_id);
+        assert_eq!(latest.device_id, device_id);
+    }
+
+    #[test]
+    fn a_newer_route_generation_patches_only_route_fields() {
+        let mut latest = config();
+        latest.host_grant_id = Some("grant-1".into());
+        assert!(apply_route(
+            &mut latest,
+            &route(10, "https://b/", "wss://b/v1/ws")
+        ));
+        assert_eq!(latest.access_url, "https://b/");
+        assert_eq!(latest.ws_url.as_deref(), Some("wss://b/v1/ws"));
+        assert_eq!(latest.route_generation, 10);
+        assert_eq!(latest.host_grant_id.as_deref(), Some("grant-1"));
+        assert_eq!(latest.host_id, "h-1");
+        assert_eq!(latest.device_id, "d-1");
+        // The same generation with the same endpoints is not another migration.
+        assert!(!apply_route(
+            &mut latest,
+            &route(10, "https://b/", "wss://b/v1/ws")
+        ));
+    }
+
+    #[test]
+    fn a_newer_generation_with_identical_endpoints_still_advances_the_fence() {
+        let mut latest = config();
+        latest.route_generation = 3;
+        assert!(!apply_route(&mut latest, &route(4, "https://a/", "")));
+        assert_eq!(
+            latest.route_generation, 4,
+            "an older generation must not win a later refresh"
+        );
     }
 }

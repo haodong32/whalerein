@@ -64,7 +64,6 @@ impl TransportProfile {
 /// Optional local overrides applied to one packaged profile. Every relation is
 /// validated again, so an override cannot bypass the encoded limits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransportOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packet_bytes: Option<u32>,
@@ -82,7 +81,6 @@ pub struct TransportOverrides {
 
 /// Additive `[transport]` section of the client TOML.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransportSettings {
     #[serde(default)]
     pub profile: TransportProfile,

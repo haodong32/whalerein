@@ -47,6 +47,13 @@ pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// Upper bound for the TCP + TLS + WebSocket upgrade handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A connection must stay usable this long before it resets reconnect backoff.
+/// A peer that accepts and immediately closes (1012/4408/EOF) keeps escalating
+/// instead of being retried at the base delay forever.
+pub const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// A healthy post-handshake pong or reliable ACK may reset backoff earlier, but
+/// never inside this minimum window.
+pub const STABLE_HEALTHY_MIN: Duration = Duration::from_secs(5);
 /// Upper bound for one durable request-lane submission or authoritative read.
 const REQUEST_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for one socket write or queue handoff. A peer that stops
@@ -124,7 +131,7 @@ impl Frame {
             r#type: kind,
             flags: u32::from(self.flags),
             message_id: self.message_id,
-            deadline_unix_ms: self.deadline_unix_ms as i64,
+            deadline_unix_ms: i64::try_from(self.deadline_unix_ms).unwrap_or(i64::MAX),
             error_code: self.error_code,
             channel: self.channel.clone(),
             correlation: self.correlation.clone(),
@@ -153,7 +160,9 @@ impl Frame {
             kind: Some(kind),
             flags: wire.flags as u16,
             message_id: wire.message_id,
-            deadline_unix_ms: wire.deadline_unix_ms as u64,
+            // A negative wire deadline is invalid; 0 means "no deadline" and
+            // must never turn into a near-infinite u64 through a cast.
+            deadline_unix_ms: u64::try_from(wire.deadline_unix_ms).unwrap_or(0),
             error_code: wire.error_code,
             channel: wire.channel,
             correlation: wire.correlation,
@@ -337,6 +346,14 @@ impl RequestLaneClient {
         Self { client }
     }
 
+    /// True while this connection holds a live request-lane handle. The lane is
+    /// cleared for the whole reconnect window, so callers can wait for the next
+    /// subscribed generation instead of issuing a call that is guaranteed to
+    /// fail.
+    pub fn is_ready(&self) -> bool {
+        self.client.request_slot.get().is_some()
+    }
+
     pub async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
         self.client.submit_request_ws(request).await
     }
@@ -438,7 +455,7 @@ impl QueryPublisher {
 }
 
 /// One reply on the durable request lane.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum RequestLaneReply {
     Receipt(RequestReceipt),
@@ -454,41 +471,50 @@ enum RequestLaneReply {
 }
 
 /// The lane a reply arrived on. It must match the kind of waiter it completes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RequestLane {
     Receipt,
     State,
     HeartbeatAck,
 }
 
-struct RequestWaiter {
+type RequestLaneResult = Result<RequestLaneReply, AccessError>;
+type RequestWaiterSender = oneshot::Sender<RequestLaneResult>;
+type RequestWaiterEntry = (u64, RequestWaiterSender);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RequestWaiterKey {
     generation: u64,
     request_id: String,
     lane: RequestLane,
-    sender: oneshot::Sender<Result<RequestLaneReply, AccessError>>,
 }
 
-/// Pending durable request-lane calls, keyed by an internal id and matched on
-/// connection generation, request id and reply lane. A reply from another
-/// generation or for another lane can never complete a waiter.
+/// Pending durable request-lane calls, matched on connection generation,
+/// request id and reply lane. Concurrent callers for one key share a single
+/// entry: the one reply completes all of them instead of rejecting a duplicate
+/// as a protocol error. A reply from another generation or lane can never
+/// complete a waiter.
 #[derive(Default)]
 struct RequestWaiters {
-    entries: Mutex<HashMap<u64, RequestWaiter>>,
+    entries: Mutex<HashMap<RequestWaiterKey, Vec<RequestWaiterEntry>>>,
     next_id: AtomicU64,
 }
 
 struct RequestWaiterGuard<'a> {
     waiters: &'a RequestWaiters,
+    key: RequestWaiterKey,
     id: u64,
 }
 
 impl Drop for RequestWaiterGuard<'_> {
     fn drop(&mut self) {
-        self.waiters
-            .entries
-            .lock()
-            .expect("request waiters")
-            .remove(&self.id);
+        let mut entries = self.waiters.entries.lock().expect("request waiters");
+        if let Some(waiters) = entries.get_mut(&self.key) {
+            waiters.retain(|(id, _)| *id != self.id);
+            if waiters.is_empty() {
+                entries.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -498,39 +524,31 @@ impl RequestWaiters {
         generation: u64,
         request_id: &str,
         lane: RequestLane,
-    ) -> Result<
-        (
-            RequestWaiterGuard<'_>,
-            oneshot::Receiver<Result<RequestLaneReply, AccessError>>,
-        ),
-        AccessError,
-    > {
+    ) -> Result<(RequestWaiterGuard<'_>, oneshot::Receiver<RequestLaneResult>), AccessError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
-        let mut entries = self.entries.lock().expect("request waiters");
-        if entries.values().any(|waiter| {
-            waiter.generation == generation
-                && waiter.lane == lane
-                && waiter.request_id == request_id
-        }) {
-            return Err(AccessError::protocol(
-                "duplicate request-lane waiter for the same generation and request",
-            ));
-        }
-        entries.insert(
-            id,
-            RequestWaiter {
-                generation,
-                request_id: request_id.to_owned(),
-                lane,
-                sender,
+        let key = RequestWaiterKey {
+            generation,
+            request_id: request_id.to_owned(),
+            lane,
+        };
+        self.entries
+            .lock()
+            .expect("request waiters")
+            .entry(key.clone())
+            .or_default()
+            .push((id, sender));
+        Ok((
+            RequestWaiterGuard {
+                waiters: self,
+                key,
+                id,
             },
-        );
-        drop(entries);
-        Ok((RequestWaiterGuard { waiters: self, id }, receiver))
+            receiver,
+        ))
     }
 
-    /// Complete the exact waiter for this generation, request id and lane.
+    /// Complete every waiter sharing this generation, request id and lane.
     fn dispatch(
         &self,
         generation: u64,
@@ -538,33 +556,40 @@ impl RequestWaiters {
         request_id: &str,
         reply: RequestLaneReply,
     ) {
-        let waiter = {
-            let mut entries = self.entries.lock().expect("request waiters");
-            let found = entries.iter().find_map(|(id, waiter)| {
-                (waiter.generation == generation
-                    && waiter.lane == lane
-                    && waiter.request_id == request_id)
-                    .then_some(*id)
-            });
-            found.and_then(|id| entries.remove(&id))
+        let waiters = {
+            let key = RequestWaiterKey {
+                generation,
+                request_id: request_id.to_owned(),
+                lane,
+            };
+            self.entries.lock().expect("request waiters").remove(&key)
         };
-        if let Some(waiter) = waiter {
-            let _ = waiter.sender.send(Ok(reply));
+        if let Some(waiters) = waiters {
+            for (_, sender) in waiters {
+                let _ = sender.send(Ok(reply.clone()));
+            }
         }
     }
 
-    /// Fail any pending waiter for this generation and request id immediately
+    /// Fail every pending waiter for this generation and request id immediately
     /// (for example when Access rejects a publish with a non-zero TYPE_ACK).
+    /// The failed request spans all of its lanes.
     fn fail_request(&self, generation: u64, request_id: &str, error: AccessError) {
-        let waiter = {
+        let failed = {
             let mut entries = self.entries.lock().expect("request waiters");
-            let found = entries.iter().find_map(|(id, waiter)| {
-                (waiter.generation == generation && waiter.request_id == request_id).then_some(*id)
+            let mut failed = Vec::new();
+            entries.retain(|key, waiters| {
+                if key.generation == generation && key.request_id == request_id {
+                    failed.append(waiters);
+                    false
+                } else {
+                    true
+                }
             });
-            found.and_then(|id| entries.remove(&id))
+            failed
         };
-        if let Some(waiter) = waiter {
-            let _ = waiter.sender.send(Err(error));
+        for (_, sender) in failed {
+            let _ = sender.send(Err(error.clone()));
         }
     }
 
@@ -572,8 +597,10 @@ impl RequestWaiters {
     /// durable store makes a repeated submission idempotent.
     fn fail_all(&self, failure: &impl Fn() -> AccessError) {
         let entries = std::mem::take(&mut *self.entries.lock().expect("request waiters"));
-        for (_, waiter) in entries {
-            let _ = waiter.sender.send(Err(failure()));
+        for (_, waiters) in entries {
+            for (_, sender) in waiters {
+                let _ = sender.send(Err(failure()));
+            }
         }
     }
 }
@@ -608,6 +635,44 @@ impl RequestSlot {
 
 /// Consecutive 4401/4402 disconnects tolerated before the client fails closed.
 const MAX_PERMIT_REJECTIONS: u32 = 3;
+/// The WebSocket layer starts a renewal when one third of the permit TTL is
+/// left. The shared account policy may still consider the permit fresh at that
+/// instant (its lead is capped), so the WS layer retries on this cadence until
+/// a newly minted permit is observed.
+const PERMIT_RENEW_TTL_DIVISOR: u64 = 3;
+const PERMIT_RENEW_RETRY: Duration = Duration::from_secs(10);
+/// Upper bound for one asynchronous renewal attempt. A stuck SecretStore or
+/// Cloud call must not keep the connection without a fresh permit forever.
+const PERMIT_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The boxed future returned by a [`PermitRefreshFn`].
+pub type PermitRefreshFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = PermitRefresh> + Send>>;
+/// Asynchronous permit source. It runs outside the WebSocket select loop so a
+/// blocking Keychain/Keystore read or a Cloud renewal round trip never stalls
+/// reads, pings or ACKs.
+pub type PermitRefreshFn = Arc<dyn Fn() -> PermitRefreshFuture + Send + Sync>;
+
+/// Outcome of one asynchronous permit lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermitRefresh {
+    /// The account store returned a permit and its server-issued expiry. The
+    /// value may equal the one already presented while the shared renewal
+    /// policy still considers it fresh.
+    Fresh { token: String, expires_at: u64 },
+    /// No permit is available yet (renewal in flight or a transient failure).
+    /// The connection stays recoverable and retries with backoff.
+    Pending,
+    /// The Cloud session can no longer mint a permit. Fail closed.
+    Rejected,
+}
+
+/// Seconds until the WebSocket renewal attempt: one third of the permit TTL.
+fn permit_renew_delay(expires_at: u64, now: u64) -> Duration {
+    let ttl = expires_at.saturating_sub(now);
+    let lead = (ttl / PERMIT_RENEW_TTL_DIVISOR).max(1);
+    Duration::from_secs(expires_at.saturating_sub(lead).saturating_sub(now).max(1))
+}
 
 /// Decide what to do after a permit rejection. Returns the new consecutive
 /// rejection count when a reconnect may proceed with a fresh permit, or `None`
@@ -638,7 +703,16 @@ pub struct DeviceWsClient {
     /// credentials and presence.
     connection_id: String,
     session_id: Option<String>,
-    permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    permit_refresh: Option<PermitRefreshFn>,
+    /// Server-issued expiry (Unix seconds) of the presented permit, updated by
+    /// every renewal. `None` for a standalone device token.
+    permit_expires_at: std::sync::Mutex<Option<u64>>,
+    /// True once a renewal replaced the permit. A repeated rejection with such
+    /// a permit is a contract failure, not "no fresh permit yet".
+    permit_renewed: std::sync::atomic::AtomicBool,
+    /// One TLS configuration per client. The CA bundle and platform roots are
+    /// immutable, so rebuilding them on every reconnect only wastes work.
+    tls: tokio::sync::OnceCell<Arc<rustls::ClientConfig>>,
     requests: Arc<RequestWaiters>,
     request_slot: Arc<RequestSlot>,
 }
@@ -670,6 +744,9 @@ impl DeviceWsClient {
             token: std::sync::Mutex::new(token.into()),
             session_id: None,
             permit_refresh: None,
+            permit_expires_at: std::sync::Mutex::new(None),
+            permit_renewed: std::sync::atomic::AtomicBool::new(false),
+            tls: tokio::sync::OnceCell::new(),
             diagnostics,
             requests: Arc::new(RequestWaiters::default()),
             request_slot: Arc::new(RequestSlot::default()),
@@ -682,13 +759,16 @@ impl DeviceWsClient {
         self
     }
 
-    /// Supply a fresh permit for in-band reauthentication. The transport also
-    /// presents it before the current permit expires.
-    pub fn with_permit_refresh(
-        mut self,
-        refresh: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    ) -> Self {
+    /// Supply an asynchronous permit source for proactive renewal and in-band
+    /// reauthentication. The callback runs off the read loop.
+    pub fn with_permit_refresh(mut self, refresh: PermitRefreshFn) -> Self {
         self.permit_refresh = Some(refresh);
+        self
+    }
+
+    /// Record the server-issued expiry of the permit handed to the connection.
+    pub fn with_permit_expiry(self, expires_at: u64) -> Self {
+        self.set_permit_expiry(expires_at);
         self
     }
 
@@ -697,27 +777,68 @@ impl DeviceWsClient {
         self.token.lock().expect("ws permit store").clone()
     }
 
-    /// Replace the presented permit after a refresh.
-    fn replace_token(&self, token: String) {
-        *self.token.lock().expect("ws permit store") = token;
+    fn permit_expiry(&self) -> Option<u64> {
+        *self.permit_expires_at.lock().expect("ws permit expiry")
     }
 
-    /// Ask the supplied callback for a fresh permit before reconnecting after
-    /// a 4401/4402 close. The presented permit is only replaced when the
-    /// callback returns a different, non-empty value, so a stalled renewal
-    /// cannot silently loop with the same credential.
-    fn refresh_permit(&self) -> bool {
-        let Some(refresh) = &self.permit_refresh else {
-            return false;
-        };
-        let Some(token) = refresh().filter(|token| !token.is_empty()) else {
-            return false;
-        };
-        if token == self.current_token() {
-            return false;
+    fn set_permit_expiry(&self, expires_at: u64) {
+        if expires_at > 0 {
+            *self.permit_expires_at.lock().expect("ws permit expiry") = Some(expires_at);
         }
-        self.replace_token(token);
-        true
+    }
+
+    /// Replace the presented permit after a refresh. A replacement marks the
+    /// permit as renewed so a later rejection is not mistaken for "no fresh
+    /// permit yet".
+    fn replace_token(&self, token: String) {
+        *self.token.lock().expect("ws permit store") = token;
+        self.permit_renewed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn permit_was_renewed(&self) -> bool {
+        self.permit_renewed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn note_connection_stable(&self) {
+        self.permit_renewed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Ask the asynchronous source for the stored permit. Returns `Fresh` with
+    /// a newly presented value, `Pending` when the stored permit equals the one
+    /// already presented (the shared policy has not minted yet), or `Rejected`
+    /// when the Cloud session can no longer mint a permit.
+    async fn refresh_permit(&self) -> PermitRefresh {
+        let Some(refresh) = &self.permit_refresh else {
+            return PermitRefresh::Pending;
+        };
+        let outcome = tokio::time::timeout(PERMIT_RENEW_TIMEOUT, refresh()).await;
+        match outcome {
+            Ok(PermitRefresh::Fresh { token, expires_at }) if !token.is_empty() => {
+                self.set_permit_expiry(expires_at);
+                if token == self.current_token() {
+                    PermitRefresh::Pending
+                } else {
+                    self.replace_token(token.clone());
+                    PermitRefresh::Fresh { token, expires_at }
+                }
+            }
+            Ok(PermitRefresh::Rejected) => PermitRefresh::Rejected,
+            Ok(_) | Err(_) => PermitRefresh::Pending,
+        }
+    }
+
+    /// Present the current permit in-band. Called on the periodic REAUTH cadence
+    /// and immediately when a renewal publishes a new value.
+    async fn send_reauth(&self, sink: &mut Sink, token: &str) -> Result<(), AccessError> {
+        let frame = Frame {
+            kind: Some(FrameType::Reauth),
+            body: token.as_bytes().to_vec(),
+            ..Frame::default()
+        };
+        self.send_frame(sink, frame).await
     }
 
     pub fn event_channel(&self) -> String {
@@ -965,7 +1086,6 @@ impl DeviceWsClient {
             if should_stop() {
                 return Ok(());
             }
-            let prev_generation = generation;
             let outcome = self
                 .serve_once(
                     &mut should_stop,
@@ -978,9 +1098,6 @@ impl DeviceWsClient {
                     &mut generation,
                 )
                 .await;
-            if generation > prev_generation {
-                attempt = 0;
-            }
             match outcome {
                 Outcome::Stopped => {
                     self.request_slot.clear();
@@ -1000,6 +1117,7 @@ impl DeviceWsClient {
                     reason_code,
                     bytes,
                     limit,
+                    stable: session_stable,
                 } => {
                     self.request_slot.clear();
                     self.requests.fail_all(&|| {
@@ -1007,16 +1125,47 @@ impl DeviceWsClient {
                     });
                     on_state(WsConnectionEvent::Disconnected);
                     if reason == "permit_expired" {
-                        let refreshed = self.refresh_permit();
-                        let Some(next) = next_permit_rejection(permit_rejections, refreshed) else {
+                        // A standalone device token has no renewal source: its
+                        // rejection is terminal. A managed permit may simply
+                        // not have been renewed yet.
+                        if self.permit_refresh.is_none() {
                             return Err(AccessError {
                                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
-                                ..AccessError::protocol(
-                                    "Access repeatedly rejected the Device permit",
-                                )
+                                ..AccessError::protocol("Access rejected the Device credential")
                             });
+                        }
+                        // "No fresh permit yet" stays retryable with backoff.
+                        // A newly minted permit that Access rejects, or a Cloud
+                        // session that can no longer mint one, fails closed.
+                        let permit = self.refresh_permit().await;
+                        let rejection = match permit {
+                            PermitRefresh::Fresh { .. } => true,
+                            PermitRefresh::Rejected => {
+                                return Err(AccessError {
+                                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                    ..AccessError::protocol(
+                                        "the Cloud session can no longer mint a permit",
+                                    )
+                                })
+                            }
+                            // The stored permit still equals the presented one.
+                            // It counts as a repeated rejection only when the
+                            // presented permit is itself the product of a
+                            // renewal; otherwise the shared policy simply has
+                            // not minted a replacement yet.
+                            PermitRefresh::Pending => self.permit_was_renewed(),
                         };
-                        permit_rejections = next;
+                        if rejection {
+                            let Some(next) = next_permit_rejection(permit_rejections, true) else {
+                                return Err(AccessError {
+                                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                    ..AccessError::protocol(
+                                        "Access repeatedly rejected the Device permit",
+                                    )
+                                });
+                            };
+                            permit_rejections = next;
+                        }
                     } else {
                         permit_rejections = 0;
                     }
@@ -1036,7 +1185,15 @@ impl DeviceWsClient {
                         return Ok(());
                     };
                     tokio::time::sleep(delay).await;
-                    attempt = attempt.saturating_add(1);
+                    // Only a session that stayed usable resets the escalation.
+                    // An accept-then-close peer keeps backing off.
+                    if session_stable {
+                        attempt = 0;
+                        permit_rejections = 0;
+                        self.note_connection_stable();
+                    } else {
+                        attempt = attempt.saturating_add(1);
+                    }
                 }
             }
         }
@@ -1068,11 +1225,13 @@ impl DeviceWsClient {
         };
         let socket = match self.connect(request).await {
             Ok(socket) => socket,
-            Err(error) if is_credential_rejection(&error) => return Outcome::Terminal(error),
+            Err(error) if is_terminal_handshake(&error) => return Outcome::Terminal(error),
             Err(error) => {
-                return disconnected_from(&error);
+                return disconnected_from(&error, false);
             }
         };
+        let connected_at = tokio::time::Instant::now();
+        let mut saw_healthy = false;
         *generation = generation.saturating_add(1);
         on_state(WsConnectionEvent::Connected {
             generation: *generation,
@@ -1106,12 +1265,28 @@ impl DeviceWsClient {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let idle_timeout = self.settings.ping_interval.saturating_mul(3);
         let mut last_activity = tokio::time::Instant::now();
-        let mut reauth = self.settings.reauth_interval.map(|interval| {
+        let now_secs = crate::util::now_unix_ms() as u64 / 1_000;
+        let permit_expiry = self.permit_expiry();
+        // Send REAUTH no later than half the permit TTL while an async renewal
+        // starts with one third left. The callback is never polled from here.
+        let reauth_cadence = match (self.settings.reauth_interval, permit_expiry) {
+            (Some(configured), Some(expires)) => {
+                let half_ttl = (expires.saturating_sub(now_secs) / 2).max(1);
+                Some(configured.min(Duration::from_secs(half_ttl)))
+            }
+            (configured, _) => configured,
+        };
+        let mut reauth = reauth_cadence.map(|interval| {
             let mut timer =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             timer
         });
+        let mut renew_at = permit_expiry
+            .filter(|_| self.permit_refresh.is_some())
+            .map(|expires| tokio::time::Instant::now() + permit_renew_delay(expires, now_secs));
+        let (permit_updates_tx, mut permit_updates_rx) = mpsc::channel::<PermitRefresh>(2);
+        let mut renewal_in_flight = false;
         loop {
             if should_stop() {
                 let _ = write_message(
@@ -1134,24 +1309,60 @@ impl DeviceWsClient {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let renewal_due = async {
+                match renew_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 incoming = stream.next() => {
                     let Some(incoming) = incoming else {
-                        return disconnected_from(&AccessError::transport("WebSocket closed"));
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket closed"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
                     };
                     let message = match incoming {
                         Ok(message) => message,
-                        Err(error) => return disconnected_from(&ws_error(&error)),
+                        Err(error) => {
+                            return disconnected_from(
+                                &ws_error(&error),
+                                session_is_stable(connected_at, saw_healthy),
+                            )
+                        }
                     };
                     match message {
                         WsMessage::Binary(bytes) => {
                             last_activity = tokio::time::Instant::now();
                             let frame = match Frame::decode(&bytes) {
                                 Ok(frame) => frame,
-                                Err(error) => {
-                                    return Outcome::Terminal(error);
+                                Err(_) => {
+                                    // A frame type or flag this build does not
+                                    // know is forward-compatible, not a contract
+                                    // failure: ACK a reliable frame so Access
+                                    // releases it, then drop only this frame.
+                                    if let Some((message_id, reliable)) =
+                                        ack_target_for_undecodable(&bytes)
+                                    {
+                                        if reliable
+                                            && self
+                                                .send_frame(&mut sink, ack_for(message_id))
+                                                .await
+                                                .is_err()
+                                        {
+                                            return disconnected_from(
+                                                &AccessError::transport("WebSocket ack failed"),
+                                                session_is_stable(connected_at, saw_healthy),
+                                            );
+                                        }
+                                    }
+                                    continue;
                                 }
                             };
+                            if frame.kind == Some(FrameType::Ack) && frame.error_code == 0 {
+                                saw_healthy = true;
+                            }
                             match self.handle_frame(
                                 frame,
                                 *generation,
@@ -1167,20 +1378,32 @@ impl DeviceWsClient {
                                     return Outcome::Stopped;
                                 }
                                 FrameOutcome::Terminal(error) => return Outcome::Terminal(error),
-                                FrameOutcome::Disconnected(error) => return disconnected_from(&error),
+                                FrameOutcome::Disconnected(error) => {
+                                    return disconnected_from(
+                                        &error,
+                                        session_is_stable(connected_at, saw_healthy),
+                                    )
+                                }
                             }
                         }
                         WsMessage::Ping(payload) => {
                             last_activity = tokio::time::Instant::now();
                             if write_message(&mut sink, WsMessage::Pong(payload), WRITE_TIMEOUT).await.is_err() {
-                                return disconnected_from(&AccessError::transport("WebSocket pong failed"));
+                                return disconnected_from(
+                                    &AccessError::transport("WebSocket pong failed"),
+                                    session_is_stable(connected_at, saw_healthy),
+                                );
                             }
                         }
                         WsMessage::Pong(_) => {
                             last_activity = tokio::time::Instant::now();
+                            saw_healthy = true;
                         }
                         WsMessage::Close(frame) => {
-                            return close_outcome(frame);
+                            return close_outcome(
+                                frame,
+                                session_is_stable(connected_at, saw_healthy),
+                            );
                         }
                         _ => {}
                     }
@@ -1188,32 +1411,103 @@ impl DeviceWsClient {
                 outbound = out_rx.recv() => {
                     if let Some(frame) = outbound {
                         if self.send_frame(&mut sink, frame).await.is_err() {
-                            return disconnected_from(&AccessError::transport("WebSocket publish failed"));
+                            return disconnected_from(
+                                &AccessError::transport("WebSocket publish failed"),
+                                session_is_stable(connected_at, saw_healthy),
+                            );
                         }
                     }
                 }
                 _ = ping.tick() => {
                     if last_activity.elapsed() >= idle_timeout {
-                        return disconnected_from(&AccessError::transport("WebSocket keepalive timed out"));
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket keepalive timed out"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
                     }
                     if write_message(&mut sink, WsMessage::Ping(Vec::new().into()), WRITE_TIMEOUT).await.is_err() {
-                        return disconnected_from(&AccessError::transport("WebSocket ping failed"));
+                        return disconnected_from(
+                                &AccessError::transport("WebSocket ping failed"),
+                                session_is_stable(connected_at, saw_healthy),
+                            );
+                    }
+                }
+                _ = renewal_due, if renew_at.is_some() && !renewal_in_flight => {
+                    let Some(refresh) = self.permit_refresh.clone() else {
+                        renew_at = None;
+                        continue;
+                    };
+                    // The renewal path performs SecretStore and Cloud I/O in a
+                    // separate task, never on this read loop.
+                    renewal_in_flight = true;
+                    renew_at = Some(tokio::time::Instant::now() + PERMIT_RENEW_RETRY);
+                    let updates = permit_updates_tx.clone();
+                    tokio::spawn(async move {
+                        let outcome =
+                            match tokio::time::timeout(PERMIT_RENEW_TIMEOUT, refresh()).await {
+                                Ok(outcome) => outcome,
+                                Err(_) => PermitRefresh::Pending,
+                            };
+                        let _ = updates.send(outcome).await;
+                    });
+                }
+                update = permit_updates_rx.recv(), if renewal_in_flight => {
+                    renewal_in_flight = false;
+                    match update {
+                        Some(PermitRefresh::Fresh { token, expires_at }) => {
+                            self.set_permit_expiry(expires_at);
+                            let changed = !token.is_empty() && token != self.current_token();
+                            if changed {
+                                self.replace_token(token.clone());
+                                if self.send_reauth(&mut sink, &token).await.is_err() {
+                                    return disconnected_from(
+                                        &AccessError::transport("WebSocket reauth failed"),
+                                        session_is_stable(connected_at, saw_healthy),
+                                    );
+                                }
+                            }
+                            // An unchanged permit means the shared policy has
+                            // not minted yet: keep the bounded retry cadence.
+                            // A new permit arms the next TTL/3 schedule.
+                            renew_at = Some(
+                                tokio::time::Instant::now()
+                                    + if changed {
+                                        let now = crate::util::now_unix_ms() as u64 / 1_000;
+                                        permit_renew_delay(expires_at, now)
+                                    } else {
+                                        PERMIT_RENEW_RETRY
+                                    },
+                            );
+                        }
+                        Some(PermitRefresh::Rejected) => {
+                            return Outcome::Terminal(AccessError {
+                                code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                ..AccessError::protocol(
+                                    "the Cloud session can no longer mint a permit",
+                                )
+                            })
+                        }
+                        Some(PermitRefresh::Pending) | None => {
+                            // The shared policy has not minted yet; keep the
+                            // bounded retry cadence while the connection lives.
+                            renew_at =
+                                Some(tokio::time::Instant::now() + PERMIT_RENEW_RETRY);
+                        }
                     }
                 }
                 _ = reauth_due => {
-                    let Some(refresh) = &self.permit_refresh else { continue };
-                    let Some(token) = refresh().filter(|token| !token.is_empty()) else { continue };
-                    if token == self.current_token() {
+                    if self.permit_refresh.is_none() {
                         continue;
                     }
-                    self.replace_token(token.clone());
-                    let frame = Frame {
-                        kind: Some(FrameType::Reauth),
-                        body: token.into_bytes(),
-                        ..Frame::default()
-                    };
-                    if self.send_frame(&mut sink, frame).await.is_err() {
-                        return disconnected_from(&AccessError::transport("WebSocket reauth failed"));
+                    let token = self.current_token();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    if self.send_reauth(&mut sink, &token).await.is_err() {
+                        return disconnected_from(
+                            &AccessError::transport("WebSocket reauth failed"),
+                            session_is_stable(connected_at, saw_healthy),
+                        );
                     }
                 }
             }
@@ -1252,11 +1546,7 @@ impl DeviceWsClient {
                             }
                             on_event(&envelope)
                         }
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket event envelope",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     }
                 } else if frame.channel == self.live_channel() {
                     match EventEnvelope::decode(frame.body.as_slice()) {
@@ -1271,11 +1561,7 @@ impl DeviceWsClient {
                             }
                             on_live(&envelope)
                         }
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket live envelope",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     }
                 } else if frame.channel == self.notice_channel() {
                     match RequestStateNotice::decode(frame.body.as_slice()) {
@@ -1286,26 +1572,16 @@ impl DeviceWsClient {
                                 ));
                             }
                             if notice.request_id.is_empty() {
-                                return FrameOutcome::Terminal(AccessError::protocol(
-                                    "invalid WebSocket result notice",
-                                ));
+                                return self.drop_frame(&frame, sink).await;
                             }
                             on_notice(&notice)
                         }
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket result notice",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     }
                 } else if frame.channel == self.reply_channel() {
                     let result = match HostResult::decode(frame.body.as_slice()) {
                         Ok(result) => result,
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket query reply",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     };
                     if let Err(error) = transport::validate_host_result_representation(&result) {
                         return FrameOutcome::Terminal(error);
@@ -1316,9 +1592,7 @@ impl DeviceWsClient {
                     if frame.correlation.is_empty()
                         || frame.correlation != result.request_id.as_bytes()
                     {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket query reply correlation does not match its request",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     }
                     if frame.deadline_unix_ms != 0
                         && frame.deadline_unix_ms <= crate::util::now_unix_ms() as u64
@@ -1337,18 +1611,12 @@ impl DeviceWsClient {
                 } else if frame.channel == self.receipt_channel() {
                     let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
                         Ok(receipt) => receipt,
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket request receipt",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     };
                     if frame.correlation.is_empty()
                         || frame.correlation != receipt.request_id.as_bytes()
                     {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket request receipt correlation does not match its request",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     }
                     let request_id = receipt.request_id.clone();
                     self.requests.dispatch(
@@ -1362,14 +1630,10 @@ impl DeviceWsClient {
                     if frame.error_code != 0 {
                         let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
                         else {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "WebSocket request state status correlation is not a request id",
-                            ));
+                            return self.drop_frame(&frame, sink).await;
                         };
                         if request_id.is_empty() {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "empty WebSocket request state status correlation",
-                            ));
+                            return self.drop_frame(&frame, sink).await;
                         }
                         let reply =
                             status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
@@ -1382,18 +1646,12 @@ impl DeviceWsClient {
                     } else {
                         let state = match RequestState::decode(frame.body.as_slice()) {
                             Ok(state) => state,
-                            Err(_) => {
-                                return FrameOutcome::Terminal(AccessError::protocol(
-                                    "invalid WebSocket request state",
-                                ))
-                            }
+                            Err(_) => return self.drop_frame(&frame, sink).await,
                         };
                         if frame.correlation.is_empty()
                             || frame.correlation != state.request_id.as_bytes()
                         {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "WebSocket request state correlation does not match its request",
-                            ));
+                            return self.drop_frame(&frame, sink).await;
                         }
                         let request_id = state.request_id.clone();
                         self.requests.dispatch(
@@ -1406,14 +1664,10 @@ impl DeviceWsClient {
                     }
                 } else if frame.channel == self.heartbeat_ack_channel() {
                     let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice()) else {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket heartbeat acknowledgement correlation is not a request id",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     };
                     if request_id.is_empty() {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "empty WebSocket heartbeat acknowledgement correlation",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     }
                     let reply = match status_reply(frame.error_code) {
                         Some(failure) => failure,
@@ -1476,6 +1730,18 @@ impl DeviceWsClient {
         write_message(sink, WsMessage::Binary(encoded.into()), WRITE_TIMEOUT).await
     }
 
+    /// Drop one delivery frame without killing the session. A reliable frame is
+    /// acknowledged first so Access never waits out its pending-slot timeout for
+    /// a frame this client chose to ignore.
+    async fn drop_frame(&self, frame: &Frame, sink: &mut Sink) -> FrameOutcome {
+        if frame.flags & FLAG_RELIABLE != 0 {
+            if let Err(error) = self.send_frame(sink, ack_for(frame.message_id)).await {
+                return FrameOutcome::Disconnected(error);
+            }
+        }
+        FrameOutcome::Continue
+    }
+
     fn authenticated_request(
         &self,
         token: &str,
@@ -1515,16 +1781,24 @@ impl DeviceWsClient {
         // into a retryable error instead of an indefinitely pending future.
         let handshake = async {
             if self.settings.secure() {
-                let connector = Connector::Rustls(self.settings.client_config()?);
-                connect_async_tls_with_config(request, Some(config), true, Some(connector))
-                    .await
-                    .map(|(socket, _)| socket)
-                    .map_err(|error| handshake_error(&error))
+                let tls = self
+                    .tls
+                    .get_or_try_init(|| async { self.settings.client_config() })
+                    .await?
+                    .clone();
+                let connector = Connector::Rustls(tls);
+                let (socket, response) =
+                    connect_async_tls_with_config(request, Some(config), true, Some(connector))
+                        .await
+                        .map_err(|error| handshake_error(&error))?;
+                verify_subprotocol(&response)?;
+                Ok(socket)
             } else {
-                connect_async_with_config(request, Some(config), true)
+                let (socket, response) = connect_async_with_config(request, Some(config), true)
                     .await
-                    .map(|(socket, _)| socket)
-                    .map_err(|error| handshake_error(&error))
+                    .map_err(|error| handshake_error(&error))?;
+                verify_subprotocol(&response)?;
+                Ok(socket)
             }
         };
         match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
@@ -1583,6 +1857,9 @@ enum Outcome {
         reason_code: i32,
         bytes: u64,
         limit: u64,
+        /// The session lived past the stability threshold, or proved healthy
+        /// after the minimum window, so the reconnect attempt may reset.
+        stable: bool,
     },
     Terminal(AccessError),
 }
@@ -1592,6 +1869,31 @@ enum FrameOutcome {
     Stop,
     Disconnected(AccessError),
     Terminal(AccessError),
+}
+
+/// A session earns a backoff reset only after staying connected, optionally
+/// accelerated by a healthy post-handshake pong or reliable ACK.
+fn session_is_stable(connected_at: tokio::time::Instant, healthy: bool) -> bool {
+    let elapsed = connected_at.elapsed();
+    elapsed >= STABLE_CONNECTION || (healthy && elapsed >= STABLE_HEALTHY_MIN)
+}
+
+/// One bare acknowledgement for a received delivery.
+fn ack_for(message_id: u64) -> Frame {
+    Frame {
+        kind: Some(FrameType::Ack),
+        message_id,
+        ..Frame::default()
+    }
+}
+
+/// Best-effort acknowledgement facts for a frame whose type or flags this build
+/// does not accept. The canonical protobuf still decodes, so the reliable flag
+/// and message identity are trustworthy even when the frame type is unknown; a
+/// frame that does not decode at all carries no identity to acknowledge.
+fn ack_target_for_undecodable(bytes: &[u8]) -> Option<(u64, bool)> {
+    let wire = <whalerein_proto::WsFrame as prost::Message>::decode(bytes).ok()?;
+    Some((wire.message_id, wire.flags & u32::from(FLAG_RELIABLE) != 0))
 }
 
 fn event_representation_error(error: AccessError, detail: &'static str) -> AccessError {
@@ -1605,6 +1907,35 @@ fn event_representation_error(error: AccessError, detail: &'static str) -> Acces
 /// An HTTP 401/403 during the handshake rejects the Device credential.
 fn is_credential_rejection(error: &AccessError) -> bool {
     error.code == Some(whalerein_proto::ErrorCode::Unauthorized)
+}
+
+/// A handshake failure this client must not retry forever: the credential was
+/// rejected, or the peer did not negotiate the one protocol version this build
+/// speaks. Transport failures stay retryable.
+fn is_terminal_handshake(error: &AccessError) -> bool {
+    is_credential_rejection(error)
+        || error.code == Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
+}
+
+/// The server must echo the single accepted subprotocol. A missing or different
+/// value means this is not a `whalerein.v1` Access endpoint.
+fn verify_subprotocol<B>(
+    response: &tokio_tungstenite::tungstenite::http::Response<B>,
+) -> Result<(), AccessError> {
+    let echoed = response
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok());
+    if echoed == Some(WS_SUBPROTOCOL) {
+        Ok(())
+    } else {
+        Err(AccessError {
+            code: Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+            ..AccessError::protocol(
+                "Access did not negotiate the whalerein.v1 WebSocket subprotocol",
+            )
+        })
+    }
 }
 
 fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError {
@@ -1629,7 +1960,7 @@ fn ws_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError {
     handshake_error(error)
 }
 
-fn close_outcome(frame: Option<CloseFrame>) -> Outcome {
+fn close_outcome(frame: Option<CloseFrame>, stable: bool) -> Outcome {
     match frame.map(|frame| frame.code) {
         Some(CloseCode::Library(4403)) => Outcome::Terminal(AccessError {
             reason: "session_revoked".to_owned(),
@@ -1641,29 +1972,33 @@ fn close_outcome(frame: Option<CloseFrame>) -> Outcome {
             reason_code: 0,
             bytes: 0,
             limit: 0,
+            stable,
         },
         Some(CloseCode::Library(4408)) => Outcome::Disconnected {
             reason: "slow_consumer",
             reason_code: 0,
             bytes: 0,
             limit: 0,
+            stable,
         },
         Some(_) => Outcome::Disconnected {
             reason: "server_disconnect",
             reason_code: 0,
             bytes: 0,
             limit: 0,
+            stable,
         },
         None => Outcome::Disconnected {
             reason: "transport_closed",
             reason_code: -1,
             bytes: 0,
             limit: 0,
+            stable,
         },
     }
 }
 
-fn disconnected_from(error: &AccessError) -> Outcome {
+fn disconnected_from(error: &AccessError, stable: bool) -> Outcome {
     let (reason, reason_code) = match error.kind {
         super::AccessErrorKind::Timeout | super::AccessErrorKind::WaitTimeout => ("timeout", -1),
         super::AccessErrorKind::Transport => ("io_error", -1),
@@ -1674,6 +2009,7 @@ fn disconnected_from(error: &AccessError) -> Outcome {
         reason_code,
         bytes: 0,
         limit: 0,
+        stable,
     }
 }
 
@@ -1819,23 +2155,57 @@ mod tests {
 
     #[test]
     fn close_codes_separate_terminal_revocation_from_retries() {
-        assert!(matches!(close_outcome(close(4403)), Outcome::Terminal(_)));
+        assert!(matches!(
+            close_outcome(close(4403), true),
+            Outcome::Terminal(_)
+        ));
         for code in [4401u16, 4402, 4408, 1006] {
-            match close_outcome(close(code)) {
-                Outcome::Disconnected { .. } => {}
-                _ => panic!("close {code} was terminal"),
+            match close_outcome(close(code), true) {
+                Outcome::Disconnected { stable: true, .. } => {}
+                _ => panic!("close {code} was terminal or unstable"),
             }
         }
-        let permit = close_outcome(close(4401));
+        let permit = close_outcome(close(4401), false);
         match permit {
-            Outcome::Disconnected { reason, .. } => assert_eq!(reason, "permit_expired"),
+            Outcome::Disconnected { reason, stable, .. } => {
+                assert_eq!(reason, "permit_expired");
+                assert!(!stable);
+            }
             _ => panic!("permit expiry must be retryable"),
         }
-        let slow = close_outcome(close(4408));
+        let slow = close_outcome(close(4408), true);
         match slow {
             Outcome::Disconnected { reason, .. } => assert_eq!(reason, "slow_consumer"),
             _ => panic!("slow consumer must be retryable"),
         }
+    }
+
+    #[test]
+    fn only_a_session_past_the_stability_threshold_resets_backoff() {
+        let now = tokio::time::Instant::now();
+        assert!(!session_is_stable(now, false));
+        assert!(!session_is_stable(now, true));
+        let just_connected = now.checked_sub(Duration::from_secs(2)).expect("instant");
+        assert!(
+            !session_is_stable(just_connected, true),
+            "a healthy signal inside the minimum window must not reset backoff"
+        );
+        let healthy = now
+            .checked_sub(STABLE_HEALTHY_MIN + Duration::from_secs(1))
+            .expect("instant");
+        assert!(session_is_stable(healthy, true));
+        assert!(!session_is_stable(healthy, false));
+        let settled = now
+            .checked_sub(STABLE_CONNECTION - Duration::from_secs(1))
+            .expect("instant");
+        assert!(
+            !session_is_stable(settled, false),
+            "an accept-then-close session must keep escalating"
+        );
+        let long_lived = now
+            .checked_sub(STABLE_CONNECTION + Duration::from_secs(1))
+            .expect("instant");
+        assert!(session_is_stable(long_lived, false));
     }
 
     #[tokio::test]
@@ -2094,19 +2464,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn duplicate_waiters_for_the_same_lane_are_rejected() {
+    #[tokio::test]
+    async fn concurrent_waiters_for_the_same_lane_share_one_reply() {
         let waiters = RequestWaiters::default();
-        let first = waiters.register(3, "req-1", RequestLane::Receipt);
-        assert!(first.is_ok());
-        let duplicate = waiters.register(3, "req-1", RequestLane::Receipt);
-        match duplicate {
-            Err(error) => assert_eq!(error.kind, super::super::AccessErrorKind::Protocol),
-            Ok(_) => panic!("a duplicate (generation, request, lane) must be rejected"),
-        }
+        let (_first, mut first) = waiters
+            .register(3, "req-1", RequestLane::Receipt)
+            .expect("register");
+        let (_second, mut second) = waiters
+            .register(3, "req-1", RequestLane::Receipt)
+            .expect("register");
         // A different lane or generation is a distinct call and stays legal.
-        assert!(waiters.register(3, "req-1", RequestLane::State).is_ok());
-        assert!(waiters.register(4, "req-1", RequestLane::Receipt).is_ok());
+        let (_state, mut state) = waiters
+            .register(3, "req-1", RequestLane::State)
+            .expect("register");
+        waiters.dispatch(
+            3,
+            RequestLane::Receipt,
+            "req-1",
+            RequestLaneReply::Receipt(RequestReceipt {
+                request_id: "req-1".to_owned(),
+                ..RequestReceipt::default()
+            }),
+        );
+        for receiver in [&mut first, &mut second] {
+            match receiver.try_recv() {
+                Ok(Ok(RequestLaneReply::Receipt(receipt))) => {
+                    assert_eq!(receipt.request_id, "req-1")
+                }
+                other => panic!("shared waiter did not receive the reply: {other:?}"),
+            }
+        }
+        assert!(
+            state.try_recv().is_err(),
+            "a receipt must not complete the state waiter"
+        );
     }
 
     #[tokio::test]
@@ -2128,8 +2519,8 @@ mod tests {
         drop(guard);
     }
 
-    #[test]
-    fn permit_refresh_replaces_the_presented_token() {
+    #[tokio::test]
+    async fn permit_refresh_replaces_the_presented_token() {
         let client = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -2137,12 +2528,13 @@ mod tests {
             "stale",
             Arc::default(),
         );
-        assert!(!client.refresh_permit(), "no callback changed the token");
         assert_eq!(
-            client.current_token(),
-            "stale",
-            "no callback kept the token"
+            client.refresh_permit().await,
+            PermitRefresh::Pending,
+            "no callback leaves the permit pending"
         );
+        assert_eq!(client.current_token(), "stale");
+
         let refreshed = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -2150,16 +2542,40 @@ mod tests {
             "stale",
             Arc::default(),
         )
-        .with_permit_refresh(Arc::new(|| Some("fresh".to_owned())));
-        assert!(
-            refreshed.refresh_permit(),
-            "a fresh permit was not replaced"
+        .with_permit_refresh(Arc::new(|| {
+            Box::pin(async {
+                PermitRefresh::Fresh {
+                    token: "fresh".to_owned(),
+                    expires_at: 1_000,
+                }
+            })
+        }));
+        assert_eq!(
+            refreshed.refresh_permit().await,
+            PermitRefresh::Fresh {
+                token: "fresh".to_owned(),
+                expires_at: 1_000,
+            }
         );
         assert_eq!(refreshed.current_token(), "fresh");
-        assert!(
-            !refreshed.refresh_permit(),
-            "an unchanged permit must not be re-sent"
+        assert_eq!(refreshed.permit_expiry(), Some(1_000));
+        assert_eq!(
+            refreshed.refresh_permit().await,
+            PermitRefresh::Pending,
+            "an unchanged permit must not be presented again"
         );
+
+        let rejected = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "stale",
+            Arc::default(),
+        )
+        .with_permit_refresh(Arc::new(|| Box::pin(async { PermitRefresh::Rejected })));
+        assert_eq!(rejected.refresh_permit().await, PermitRefresh::Rejected);
+        assert_eq!(rejected.current_token(), "stale");
+
         let empty = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -2167,13 +2583,259 @@ mod tests {
             "stale",
             Arc::default(),
         )
-        .with_permit_refresh(Arc::new(|| Some(String::new())));
-        assert!(!empty.refresh_permit());
+        .with_permit_refresh(Arc::new(|| {
+            Box::pin(async {
+                PermitRefresh::Fresh {
+                    token: String::new(),
+                    expires_at: 1_000,
+                }
+            })
+        }));
+        assert_eq!(empty.refresh_permit().await, PermitRefresh::Pending);
         assert_eq!(
             empty.current_token(),
             "stale",
             "an empty permit replaced a live one"
         );
+    }
+
+    #[test]
+    fn renewal_starts_when_a_third_of_the_ttl_remains() {
+        assert_eq!(
+            permit_renew_delay(1_300, 1_000),
+            Duration::from_secs(200),
+            "a five-minute permit starts renewal with 100 s left"
+        );
+        assert_eq!(
+            permit_renew_delay(1_030, 1_000),
+            Duration::from_secs(20),
+            "a short permit keeps a proportional lead"
+        );
+        assert_eq!(
+            permit_renew_delay(1_000, 1_000),
+            Duration::from_secs(1),
+            "an already expiring permit retries without a zero-delay spin"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn a_rejected_permit_reconnects_with_the_renewed_permit() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first accept");
+            let mut first = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("first handshake");
+            // The idle permit expires and Access rejects it with 4401.
+            first
+                .close(Some(CloseFrame {
+                    code: CloseCode::Library(4401),
+                    reason: "permit expired".into(),
+                }))
+                .await
+                .expect("close");
+            drop(first);
+
+            let (stream, _) = listener.accept().await.expect("second accept");
+            let mut auth_tx = Some(auth_tx);
+            let _second = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &Request, mut response: Response| {
+                    if let Some(auth_tx) = auth_tx.take() {
+                        let header = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let _ = auth_tx.send(header);
+                    }
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("second handshake");
+            // Keep the renewed connection open until the client stops.
+            std::future::pending::<()>().await;
+        });
+
+        let now = crate::util::now_unix_ms() as u64 / 1_000;
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_for_refresh = calls.clone();
+        let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+        settings.ping_interval = Duration::from_millis(100);
+        let client = DeviceWsClient::with_diagnostics(
+            settings,
+            "host",
+            "device",
+            "permit-1",
+            Arc::default(),
+        )
+        .with_permit_expiry(now + 120)
+        .with_permit_refresh(Arc::new(move || {
+            let calls = calls_for_refresh.clone();
+            Box::pin(async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: now + 240,
+                    }
+                } else {
+                    // The shared policy has no newer permit yet; the client
+                    // must keep retrying instead of failing closed.
+                    PermitRefresh::Pending
+                }
+            })
+        }));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_run = stop.clone();
+        let runner = tokio::spawn(async move {
+            client
+                .run(
+                    || stop_for_run.load(Ordering::SeqCst),
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| (),
+                    None,
+                )
+                .await
+        });
+
+        let authorization = tokio::time::timeout(Duration::from_secs(5), auth_rx)
+            .await
+            .expect("the rejected connection must reconnect")
+            .expect("authorization header");
+        assert_eq!(
+            authorization, "Bearer permit-2",
+            "the reconnect must present the renewed permit"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("client stops")
+            .expect("runner task");
+        assert!(
+            outcome.is_ok(),
+            "one rejection with a fresh permit followed by success is not terminal"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn an_idle_connection_renews_and_reauthenticates_without_reconnecting() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let callback = |_request: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static(WS_SUBPROTOCOL),
+                );
+                Ok::<Response, ErrorResponse>(response)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+                .await
+                .expect("ws accept");
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        let frame = Frame::decode(&bytes).expect("decode client frame");
+                        if frame.kind == Some(FrameType::Reauth) && frame.body == b"permit-2" {
+                            return frame.body;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = ws.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return Vec::new(),
+                }
+            }
+        });
+
+        let now = crate::util::now_unix_ms() as u64 / 1_000;
+        let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+        settings.ping_interval = Duration::from_millis(100);
+        let client = Arc::new(
+            DeviceWsClient::with_diagnostics(
+                settings,
+                "host",
+                "device",
+                "permit-1",
+                Arc::default(),
+            )
+            .with_permit_expiry(now + 2)
+            .with_permit_refresh(Arc::new(move || {
+                Box::pin(async move {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: now + 120,
+                    }
+                })
+            })),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_run = stop.clone();
+        let runner = tokio::spawn(async move {
+            client
+                .run(
+                    || stop_for_run.load(Ordering::SeqCst),
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| (),
+                    None,
+                )
+                .await
+        });
+
+        let reauth = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the idle connection must renew its permit")
+            .expect("server");
+        assert_eq!(
+            reauth, b"permit-2",
+            "the renewed permit must be presented in-band"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("client stops")
+            .expect("runner task");
+        assert!(outcome.is_ok(), "an idle renewal must not end the session");
     }
 
     #[tokio::test]
@@ -2268,5 +2930,124 @@ mod tests {
 
         let acked = server.await.expect("server");
         assert_eq!(acked, vec![41, 42]);
+    }
+
+    #[test]
+    fn the_upgrade_must_echo_the_whalerein_subprotocol() {
+        let response = |protocol: Option<&'static str>| {
+            let mut builder = tokio_tungstenite::tungstenite::http::Response::builder().status(101);
+            if let Some(protocol) = protocol {
+                builder = builder.header("sec-websocket-protocol", protocol);
+            }
+            builder.body(()).expect("response")
+        };
+        assert!(verify_subprotocol(&response(Some(WS_SUBPROTOCOL))).is_ok());
+        let wrong = verify_subprotocol(&response(Some("chat")))
+            .expect_err("a foreign subprotocol must be refused");
+        assert_eq!(
+            wrong.code,
+            Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+            "a missing contract must fail closed, not reconnect forever"
+        );
+        assert!(
+            verify_subprotocol(&response(None)).is_err(),
+            "an Access node that does not negotiate whalerein.v1 is incompatible"
+        );
+    }
+
+    #[test]
+    fn a_negative_wire_deadline_decodes_as_no_deadline() {
+        let wire = whalerein_proto::WsFrame {
+            r#type: FrameType::Deliver as i32,
+            deadline_unix_ms: -1,
+            ..whalerein_proto::WsFrame::default()
+        };
+        let frame = Frame::decode(&wire.encode_to_vec()).expect("decode");
+        assert_eq!(
+            frame.deadline_unix_ms, 0,
+            "a negative deadline must not become a near-infinite u64"
+        );
+    }
+
+    #[test]
+    fn an_unknown_frame_type_keeps_the_identity_needed_to_acknowledge_it() {
+        let unknown_type = whalerein_proto::WsFrame {
+            r#type: 99,
+            flags: u32::from(FLAG_RELIABLE),
+            message_id: 7,
+            ..whalerein_proto::WsFrame::default()
+        };
+        let bytes = unknown_type.encode_to_vec();
+        assert!(Frame::decode(&bytes).is_err());
+        assert_eq!(ack_target_for_undecodable(&bytes), Some((7, true)));
+
+        // An unknown flag bit with no reliable bit needs no acknowledgement.
+        let unknown_flag = whalerein_proto::WsFrame {
+            r#type: FrameType::Deliver as i32,
+            flags: 0x2,
+            message_id: 8,
+            ..whalerein_proto::WsFrame::default()
+        };
+        let bytes = unknown_flag.encode_to_vec();
+        assert!(Frame::decode(&bytes).is_err());
+        assert_eq!(ack_target_for_undecodable(&bytes), Some((8, false)));
+
+        // A frame that is not a canonical WsFrame carries no identity.
+        assert_eq!(ack_target_for_undecodable(&[0xff, 0x00, 0xff]), None);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_reliable_delivery_is_acknowledged_and_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            let msg = ws.next().await.expect("ack msg").expect("ws ok");
+            let WsMessage::Binary(bytes) = msg else {
+                panic!("expected a binary acknowledgement")
+            };
+            Frame::decode(&bytes).expect("decode ack").message_id
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        );
+        let corrupt = Frame {
+            kind: Some(FrameType::Deliver),
+            flags: FLAG_RELIABLE,
+            message_id: 43,
+            channel: client.event_channel(),
+            body: b"not a protobuf envelope".to_vec(),
+            ..Frame::default()
+        };
+        let out = client
+            .handle_frame(
+                corrupt,
+                1,
+                &mut |_| panic!("a corrupt envelope must not reach the observer"),
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(
+            matches!(out, FrameOutcome::Continue),
+            "one corrupt frame must not terminate the session"
+        );
+        assert_eq!(server.await.expect("server"), 43);
     }
 }

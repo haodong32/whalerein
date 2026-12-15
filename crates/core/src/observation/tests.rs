@@ -1411,7 +1411,6 @@ async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane
 async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
     use crate::access::transport::RELAY_EPOCH_V6;
     use crate::access::ws::{DeviceWsClient, WsSettings};
-    use crate::access::AccessErrorKind;
 
     let reply = whalerein_proto::HostResult {
         request_id: "query-1".into(),
@@ -1480,8 +1479,9 @@ async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
                 1,
             )
             .await;
-            if refused.is_none() {
-                // A second delivery with the correct correlation and a live
+            if refused.is_some() {
+                // A malformed reliable frame is acknowledged and dropped. A
+                // second delivery with the correct correlation and a live
                 // deadline is the only one the caller may observe.
                 let valid = whalerein_proto::HostResult {
                     request_id: "query-1".into(),
@@ -1501,6 +1501,7 @@ async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
             }
             std::future::pending::<()>().await;
         });
+        let mut observed = Vec::new();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             client.run(
@@ -1509,8 +1510,7 @@ async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
                 |_| panic!("unexpected live event"),
                 |_| panic!("unexpected request notice"),
                 |reply| {
-                    assert!(refused.is_none(), "malformed reply reached the caller");
-                    assert_eq!(reply.result.request_id, "query-1");
+                    observed.push(reply.result.request_id.clone());
                     false
                 },
                 |_| {},
@@ -1520,13 +1520,12 @@ async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
         .await
         .expect("WebSocket test peer did not complete");
 
-        if let Some(message) = refused {
-            let error = result.expect_err("malformed frame must end the connection");
-            assert_eq!(error.kind, AccessErrorKind::Protocol);
-            assert_eq!(error.message, message);
-        } else {
-            result.expect("only the valid reply should reach the caller");
-        }
+        result.expect("one bad frame must not end the connection");
+        assert_eq!(
+            observed,
+            vec!["query-1".to_owned()],
+            "only the valid reply may reach the caller"
+        );
         peer.abort();
         let _ = deadline;
     }
