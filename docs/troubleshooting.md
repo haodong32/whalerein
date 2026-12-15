@@ -53,7 +53,7 @@ local facts and marks the runtime section unavailable. An explicit `--host` is
 authoritative: an unknown or unauthorized selector is `not_found`/`unauthorized`,
 and an authorized Host that cannot answer (including when Access is down) is
 `unavailable` with exit 5; neither case degrades to local capture or writes a
-file. `whalerein host list` checks authorization and broker-derived presence, and
+file. `whalerein host list` checks authorization and WebSocket-registry presence, and
 `host status` stays on the local connection snapshot. Export with
 `whalerein doctor --export <file>` after review/confirmation. Follow the
 [diagnostic privacy rules](security.md#diagnostics).
@@ -64,11 +64,11 @@ file. `whalerein host list` checks authorization and broker-derived presence, an
 |---|---|
 | Access unreachable | Verify advertised URL, listener and TLS/CA trust; probe `/healthz` and `/readyz`. |
 | Liveness passes, readiness fails | Inspect node-local SQLite storage and Access WebSocket connection/subscription. |
-| Host offline | Check Hub host ID, WebSocket credentials, subscription and HostReady; directory presence is Broker-derived and must recover from lifecycle events or a snapshot after Access restart. |
+| Host offline | Check Hub host ID, WebSocket credentials, subscription and HostReady; directory presence is derived from the Access WebSocket registry and recovers on reconnect after an Access restart. |
 | `protocol_version_incompatible` / upgrade prompt | The peer uses a retired relay epoch (3, 4 or 5) or a retired frame. Deploy the matching epoch-6 Access, plugin, Host, Core and client set; there is no mixed-epoch or fallback path. |
 | Retired HTTP handshake/query path fails | Post-pairing hybrid SIGMA-I and session queries now use the WebSocket query lane. Upgrade the client; do not retry the old HTTPS route. |
 | Query reply times out | Check that the Device is subscribed to its own `.../d/{device_id}/reply`, the fixed response topic and Correlation Data match, the connection reference is current, and the original deadline has not elapsed. Access restart drops transient waiters; retry a safe read within the caller deadline. |
-| Live previews stop while control continues | Previews are QoS 0 and may drop. Check the direct `.../d/{device_id}/live` subscription and the Device grant. A lost preview is repaired by the committed control message or an authoritative history read; it is not a control failure. |
+| Live previews stop while control continues | Previews are best-effort (`/live`) and may drop. Check the direct `.../d/{device_id}/live` subscription and the Device grant. A lost preview is repaired by the committed control message or an authoritative history read; it is not a control failure. |
 | Watch appears stale | The five-second `CheckVersions` read is read-only and repairs a lost final notification. Check Host readiness and source availability; reconnect creates a new connection generation and observation. |
 | Channel rejected | Core retries read-only queries on a fresh channel; verify token rejection before re-pairing. |
 | Device revoked | Confirm Access rejected the stored token, then pair again. |
@@ -79,7 +79,7 @@ file. `whalerein host list` checks authorization and broker-derived presence, an
 | Attachment download fails | Keep existing destination files. Re-read the attachment row with `session history <id>` and retry a fresh download; add `--force` only to replace a colliding file and `--name` when the suggested name is unsafe. |
 | Reasoning missing | Pass `--show-reasoning`; the default hides reasoning without changing authorization. |
 | Approval rejected | Refresh pending approval state, digest, version and expiry. |
-| Large snapshot fails | Check peer capability, broker ACLs, the direct live/query subscriptions and [transport/HTTP limits](../proto/v1/WIRE.md#transport-budgets-and-configuration). |
+| Large snapshot fails | Check peer capability, channel authorization, the direct live/query subscriptions and [transport/HTTP limits](../proto/v1/WIRE.md#transport-budgets-and-configuration). |
 | Duplicate device names | Identify the obsolete device ID before revoking it. |
 
 A disconnect alone proves neither revocation nor packet overflow. Preserve

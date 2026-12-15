@@ -22,10 +22,10 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/auth/` | Credentials, grants, ACL decisions, host signatures, revocation. |
 | `internal/pairing/` | Invitations, HELLO/FINISH, grant creation, host authorization. |
 | `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application for the durable command lane served over the WebSocket request channels. |
-| `internal/broker/` | In-process realtime routing, readiness, presence, disconnect and opaque event routing. |
+| `internal/ws/` | In-process WebSocket data plane, connection registry, channel authorization, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
-| `internal/admission/`, `internal/policy/` | Grant admission and the in-process connection policy shared by the WebSocket registry. |
-| `internal/external/`, `internal/route/`, `internal/sync/`, `internal/enforce/` | Managed enrollment, regional routing, the durable node sync channel, local App-session permit verification and revocation enforcement. |
+| `internal/admission/` | Grant admission and connection-admission gating shared by the WebSocket registry. |
+| `internal/external/`, `internal/route/`, `internal/control/`, `internal/enforce/` | Managed enrollment, regional routing, stateless control-plane heartbeat and eviction (`internal/control`), local App-session permit verification and revocation enforcement. |
 | `internal/revocations/` | The monotonic revocation cursor, local fence ordering and fail-closed freshness gate. |
 | `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
@@ -37,27 +37,32 @@ validation. See [the deployment and identity design](access-evolution.md).
 
 ```text
 httpapi -> auth, pairing, requests, payload
-pairing / requests -> store, broker
+pairing / requests -> store, ws
 payload -> store, quota directory
 store -> local SQLite
-broker -> in-process WebSocket registry
+ws -> in-process WebSocket registry
 ```
 
 Handlers use services for state and transport operations. `cmd/server` attaches
 the services to the WebSocket registry once at startup. The registry authorizes
 every channel from the verified principal and live grants.
 
-## Node sync channel
+## Control plane heartbeat
 
-In external mode, Access -> Cloud control traffic uses the durable node sync
-channel in `internal/sync`. Route attach/close/inventory are push events; the
-long-poll carries commands, health and hints. Authority is client-delivered and
-never travels on this channel. The hello registers the incarnation, so there is no separate
-register call. Cloud -> Access admin flows still use the existing HTTP adapter.
+In external mode, Access -> Cloud control traffic uses the stateless heartbeat
+client in `internal/control` (`POST /api/v1/nodes/heartbeat`), alongside the
+monotonic revocation cursor pull (`GET /api/v1/nodes/revocations`) and periodic
+per-workspace usage reports (`POST /api/v1/nodes/usage`). Authority is
+client-delivered (signed App-session permits and enrollment authorizations) and
+never pushed from Cloud.
 
-The hello advertises `draining` when the deployment sets `drain: true`
-(`WHALEREIN_ACCESS_DRAIN`); otherwise it advertises `ready`. Central stops new
-placement for a draining incarnation while established routes stay served.
+Each heartbeat reports node draining state (`WHALEREIN_ACCESS_DRAIN`), live load
+telemetry (`wsConnections`, `cpuPercent`, `memPercent`), enrolled Host IDs and
+active route summaries. Central responds with `evictHostIds` for Hosts that have
+migrated away or been removed, plus any active workspace quota blocks; Access
+cleans up evicted enrollments and disconnects their stale WebSocket connections.
+Central stops new placement for a draining node while established routes stay
+served.
 
 ## Client address
 
@@ -102,7 +107,8 @@ There is no silent fallback from system verification to custom roots.
 | `hosts` | Host identity, protocol metadata, pinned authorization public key. |
 | `external_enrollments` | Current generation, keys, transport credential hash, operation and disabled state. |
 | `external_removals` | Generation-scoped removal target, frozen revocations and enforcement receipt. |
-| `external_device_revocations` | Generation-scoped client revocation fences; never cleared by a re-add. |
+| `external_device_revocations` | Generation-scoped client revocation fences (and `generation = 0` foreign tombstones for unenrolled Hosts); never cleared by a re-add. |
+| `device_sessions` | Verified Cloud App-session permits bound to `(workspace, device, session)`; in external mode, workspace authorization checks `device_sessions` and revocation fences directly without per-Host `grants` rows. |
 | `devices` | Pinned device identity; credentials have a single authority in `device_credentials`. |
 | `device_credentials` | Independently issued transport-token hashes for a device. |
 | `pairing_operations` | Opaque HELLO reply, FINISH digest, token-free receipt and committed grant generation. |
@@ -169,8 +175,8 @@ and sends `workspace_block` commands when the booked total crosses a threshold.
 The report path reconciles cost and can block later; it does not replace the
 local immediate enforcement described below.
 
-Cloud decides workspace quota and sends `workspace_block` commands over the
-node sync channel. Access persists one row per `(workspace, meter)` with its
+Cloud decides workspace quota and delivers `workspace_block` state in the
+control-plane heartbeat response. Access persists one row per `(workspace, meter)` with its
 `blocked` flag, reason, absolute `until` and revision. Revisions are fenced per
 row, so an interleaved or delayed command for another workspace cannot hide a
 valid block. A `blocked=false` command lifts the block and keeps the row's
@@ -469,12 +475,12 @@ admission remains closed until the persisted COMMIT has an authenticated Host
 acknowledgement. Recovery presents the same FINISH and current authorization
 for the same scope. A conflicting operation does not replace an existing grant.
 
-Cloud reads one Device grant over the node-sync `device_status` query. A known
-workspace and Host with no grant returns a `missing` result. Pending activation
-and pending revocation report `pending`, and confirmed states report `ready` or
-`revoked`. The node-sync `device_revocation` command records a durable fence
-before enforcing denial and persists that fence when revocation races an
-authorization that has yet to produce a grant.
+Cloud device and session revocations travel through the monotonic
+`revocation_log` pulled by `GET /api/v1/nodes/revocations`. When a device
+revocation arrives for a Host that is not currently enrolled on this Access node
+(for example, before an idle migration arrives), Access persists a
+`generation = 0` foreign revocation tombstone in `external_device_revocations`
+so any subsequent enrollment of that Host still refuses the revoked Device.
 
 Global device revocation removes all device credential hashes and commits all
 affected grants, disconnects the device,
@@ -492,7 +498,7 @@ incarnations. Existing grants migrate as generation zero.
 
 A revocation freezes one enrollment, grant or device scope. Access keeps the
 durable pending/enforced state and retries the same scoped operation until the
-Broker confirms the matching fence. The Broker re-checks the receiving
+WebSocket registry confirms the matching fence. The registry re-checks the receiving
 connection, target and current policy at final delivery, including queued
 bytes, so a superseded enrollment or grant cannot publish, subscribe, receive
 queued data or fetch protected objects afterward. Access closes only
@@ -549,12 +555,13 @@ cannot itself fit fails explicitly with no send.
 
 Reliable channels (`/request`, `/result`, `/event`, `/query`, `/reply`, `/ack`,
 `/ready`, `/notice` and `svc/self-status/*`) carry a `message_id` and require an
-ACK. Access retries with bounded backoff until the ACK or the disconnect, and
-the receiver deduplicates repeated ids for ten minutes. Each connection has one
-ordered outbound queue and a byte-bounded pending-ACK budget, so a blocked flow
-cannot stall an unrelated small message and cannot grow without bound. A slow
-consumer is disconnected with `4408` rather than silently truncated. There are
-no application fragments, reassembly buffers or transfer receipts.
+ACK. Because WebSocket runs over one ordered TCP stream, Access does not run a
+same-connection retry loop or a 10-minute receiver dedupe cache: it delivers
+each frame once per connection, tracks in-flight ACKs under a byte-bounded
+pending-ACK budget, and disconnects a slow or unresponsive consumer with `4408`
+(or `4409` on keepalive timeout) rather than buffering without bound. Durable
+command retries live in the `internal/requests` outbox across reconnects. There
+are no application fragments, reassembly buffers or transfer receipts.
 
 `/live` channels are best-effort and carry no `message_id`. The Host publishes
 each preview directly on the granted Device's `.../live` lane; Access neither

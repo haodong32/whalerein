@@ -11,7 +11,7 @@ and [Hub architecture](architecture/hub.md)).
 | Core ↔ Host | Hybrid SIGMA-I authenticates both identities and derives application record keys. |
 | Public HTTPS/WebSocket | TLS 1.3 with the `X25519MLKEM768` group. |
 | Device ↔ Access | Transport token and live host grant. |
-| Host ↔ broker | Deployment provisioning credential (outbound-only, no inbound listener). |
+| Host ↔ Access | Per-enrollment transport credential (outbound-only, no inbound listener). |
 | Hub ↔ `@whalerein/dsh-app-server` | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (Windows: Owner-DACL Named Pipe); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
 | Hub ↔ Codex App Server | Same-user `0600` UDS or parent-child `stdio://` pipe. |
 | Local client presence (`OwnerSnapshot`) | Local Hub owner view only; remote snapshots, directory summaries and diagnostics expose counts only. |
@@ -36,7 +36,7 @@ its active output stays labeled. A profile switch refuses while another client
 can still send traffic. Older binaries ignore the profile registry, so managed
 selections are not rollback-compatible without stopping those clients.
 
-Access/broker see routing IDs, timing and sizes, not session plaintext or channel
+Access sees routing IDs, timing and sizes, not session plaintext or channel
 keys. Endpoint/OS compromise is outside this protection. Cached client payloads
 are encrypted; memory/file secret backends are test tools. Compose plaintext
 loopback listeners require separate production TLS configuration.
@@ -125,16 +125,17 @@ a connection admitted before that reconcile only misses a quota block until it
 is refreshed, and the admission write precedes the blocked re-check on REAUTH
 (so a blocked session can leave exactly one admission record before the close).
 
-The node revocation channel carries session revocations only (`session_revoked`).
-Device, host, grant and workspace revocations are enforced by Access-local
-management APIs, and a Cloud-side device revocation does not by itself close an
-existing Access connection unless the affected sessions are revoked. Access
-pulls a bounded overlap behind its durable cursor so a sequence assigned by a
-slow transaction cannot be skipped when a later sequence commits first; fence
-writes and kicks are idempotent, so replay is harmless. Freshness is seeded from
-the durable cursor at startup, which means a restart inside the freshness window
-admits new managed sessions until the first (immediate) poll completes. An
-unknown revocation kind is logged and skipped rather than wedging the cursor and
+The node revocation channel carries session, device, and host revocations
+(`session_revoked`, `device_revoked`, `host_revoked`). When a device revocation
+arrives for a Host that is not currently enrolled on the node, Access persists
+a `generation = 0` foreign revocation tombstone so any later enrollment of that
+Host still rejects the revoked Device. Access pulls a bounded overlap behind
+its durable cursor so a sequence assigned by a slow transaction cannot be
+skipped when a later sequence commits first; fence writes and kicks are
+idempotent, so replay is harmless. Freshness is seeded from the durable cursor
+at startup, which means a restart inside the freshness window admits new
+managed sessions until the first (immediate) poll completes. An unknown
+revocation kind is logged and skipped rather than wedging the cursor and
 expiring freshness fleet-wide.
 
 Object transport is fixed per deployment to `access-http` or `s3`, with no

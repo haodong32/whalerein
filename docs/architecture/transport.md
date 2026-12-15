@@ -14,7 +14,11 @@ credential from the `Authorization` header before the upgrade; credentials
 never travel in the URL or a log. A failed handshake is an HTTP 401 and the
 socket is never upgraded. The verified principal is bound to the connection and
 every subscribe and publish is authorized against live grants and enrollment
-state, so a client can never name a foreign channel.
+state, so a client can never name a foreign channel. A Device connecting to
+`wss://{node}/v1/ws?host_id=<id>` is auto-subscribed to its authorized channels
+for that Host at upgrade time (0-RTT), eliminating the initial `SUBSCRIBE` round
+trip. Keepalive uses native RFC 6455 WebSocket Ping/Pong control frames rather
+than application-layer ping frames.
 
 A connection may outlive one five-minute permit only by sending a `REAUTH`
 frame with a fresh permit for the same session. Access enforces the deadline on
@@ -47,9 +51,11 @@ presence body is exactly one byte (0 offline, 1 online). The envelope defines a
 single `reliable` flag bit; any other flag bit and a non-zero reserved sequence
 field are protocol errors, not ignorable extensions. Deliveries on channels
 ending in `/live` are best effort. Every other delivery
-carries a `message_id`, must be acknowledged, is retried with backoff until
-acknowledged, and is deduplicated by the receiver for ten minutes. A slow
-consumer is disconnected rather than buffering without bound.
+carries a `message_id` and must be acknowledged within the connection's
+pending-ACK budget; over a single ordered TCP/WebSocket stream there is no
+same-connection retry loop or 10-minute receiver dedupe cache. A slow or
+unresponsive consumer is disconnected (`4408` / `4409`) rather than buffering
+without bound.
 
 ## Presence, metering and revocation
 
