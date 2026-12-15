@@ -1953,6 +1953,88 @@ async fn a_late_cloud_directory_cannot_apply_an_intermediate_account_after_an_ab
 }
 
 #[tokio::test]
+async fn shell_driven_aba_switch_fences_a_pending_account_read() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let status = |account: Option<crate::app_state::snapshot::CloudAccountProfile>,
+                  signed_in: bool| {
+        crate::app_state::backend::ShellStatus {
+            signed_in,
+            service: "whalerein_cloud".into(),
+            cloud: crate::app_state::snapshot::CloudSnapshot {
+                account,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-b".into(),
+        display_name: "Host B".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        status(None, false),
+        status(Some(account_b), true),
+        status(None, false),
+        status(Some(account_a.clone()), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    for _ in 0..4 {
+        controller
+            .dispatch(AppAction::RefreshShell)
+            .await
+            .expect("refresh observed shell status");
+    }
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id
+    );
+    assert!(
+        cloud.directory.is_empty(),
+        "a read started before shell-driven account changes must not populate A"
+    );
+}
+
+#[tokio::test]
 async fn a_late_cloud_directory_error_does_not_outlive_sign_out() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -2895,6 +2977,9 @@ struct BarrierBackend {
     shell_release: Option<Arc<tokio::sync::Notify>>,
     shell_first: Option<crate::app_state::backend::ShellStatus>,
     shell_after: Option<crate::app_state::backend::ShellStatus>,
+    shell_sequence: Option<
+        std::sync::Mutex<std::collections::VecDeque<crate::app_state::backend::ShellStatus>>,
+    >,
     shell_calls: std::sync::atomic::AtomicUsize,
     sessions_entered: Option<Arc<tokio::sync::Notify>>,
     sessions_release: Option<Arc<tokio::sync::Notify>>,
@@ -2939,6 +3024,7 @@ impl BarrierBackend {
             shell_release: None,
             shell_first: None,
             shell_after: None,
+            shell_sequence: None,
             shell_calls: std::sync::atomic::AtomicUsize::new(0),
             sessions_entered: None,
             sessions_release: None,
@@ -2993,6 +3079,11 @@ impl CoreBackend for BarrierBackend {
                 if let (Some(entered), Some(release)) = (&self.shell_entered, &self.shell_release) {
                     entered.notify_one();
                     release.notified().await;
+                }
+            }
+            if let Some(sequence) = &self.shell_sequence {
+                if let Some(status) = sequence.lock().expect("shell sequence").pop_front() {
+                    return Ok(status);
                 }
             }
             let status = if call == 0 {

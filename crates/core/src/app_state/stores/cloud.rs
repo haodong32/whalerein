@@ -170,6 +170,17 @@ impl CloudStore {
     /// Merge the account fields read with the shell, keeping per-screen reads
     /// (sessions, directory, attempt) intact for the same account identity.
     pub(crate) fn apply_shell(&mut self, cloud: CloudSnapshot) {
+        let changes_account = match (&self.identity, cloud.account.as_ref()) {
+            (CloudIdentity::SignedIn(active), Some(account)) => !active.same_identity(account),
+            (CloudIdentity::SignedIn(_), None) => true,
+            (CloudIdentity::Ending(_), Some(_)) => true,
+            (CloudIdentity::Ending(_), None) => false,
+            (CloudIdentity::SignedOut, Some(_)) => true,
+            (CloudIdentity::SignedOut, None) => false,
+        };
+        if changes_account {
+            self.account_generation = self.account_generation.wrapping_add(1);
+        }
         match cloud.account {
             Some(account) => match &mut self.identity {
                 CloudIdentity::SignedIn(active) if active.same_identity(&account) => {
