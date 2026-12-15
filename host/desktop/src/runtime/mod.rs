@@ -772,6 +772,8 @@ mod tests {
 
     use super::*;
 
+    type SeenCloudRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
     struct TempState(PathBuf);
 
     impl TempState {
@@ -1573,7 +1575,7 @@ mod tests {
     /// ordinal, the exact path, and the body, and returns status plus JSON.
     async fn serve_cloud_http<F>(
         listener: tokio::net::TcpListener,
-        seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        seen: SeenCloudRequests,
         reply: F,
     ) where
         F: Fn(usize, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,

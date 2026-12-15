@@ -396,7 +396,7 @@ impl AppState {
         }
         if let Err(error) = revalidated {
             if error == auth::Error::Expired {
-                return self.expire(notify, &selection, &runtime, &client).await;
+                return self.expire(notify, &selection, &runtime, client).await;
             }
             if repair || force {
                 self.set_service_error(notify, Some(error.message().to_string()));
@@ -450,7 +450,7 @@ impl AppState {
                 {
                     Ok(credential) => credential,
                     Err(CloudError::Unauthorized) => {
-                        return self.expire(notify, &selection, &runtime, &client).await;
+                        return self.expire(notify, &selection, &runtime, client).await;
                     }
                     Err(error) => {
                         let error = enrollment_error_message(&error).to_string();

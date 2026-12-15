@@ -2533,9 +2533,7 @@ impl CoreBackend for BarrierBackend {
                 }
             }
             let status = if call == 0 {
-                self.shell_first
-                    .clone()
-                    .unwrap_or_else(crate::app_state::backend::ShellStatus::default)
+                self.shell_first.clone().unwrap_or_default()
             } else {
                 crate::app_state::backend::ShellStatus::default()
             };
