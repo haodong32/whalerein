@@ -380,10 +380,9 @@ public_url: "http://127.0.0.1:{self.ports['access']}"
 database_path: "{self.directory}/access.db"
 admin_token: "${{WHALEREIN_ADMIN_TOKEN}}"
 host_provisioning_token: "${{WHALEREIN_HOST_PROVISIONING_TOKEN}}"
-broker:
-  public_url: "ws://127.0.0.1:{self.ports['ws']}/v1/ws"
 ws:
   listen: "127.0.0.1:{self.ports['ws']}"
+  public_url: "ws://127.0.0.1:{self.ports['ws']}/v1/ws"
   max_frame: 1048576
   ping_interval: 20s
   idle_timeout: 60s

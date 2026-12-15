@@ -531,10 +531,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = WsConfig {
         host: broker_host,
         port: broker_port,
-        client_id: format!("whalerein-host-{host_id}"),
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
-        keep_alive: Duration::from_secs(30),
         tls: optional("WHALEREIN_HUB_WS_CA")
             .map(std::fs::read)
             .transpose()?

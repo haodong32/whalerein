@@ -39,11 +39,10 @@ admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 ws:
   listen: "127.0.0.1:18082"
+  public_url: "ws://127.0.0.1:18082/v1/ws"
   max_frame: 1048576
   ping_interval: 20s
   idle_timeout: 60s
-broker:
-  public_url: "ws://127.0.0.1:18082/v1/ws"
 presence:
   cache_ttl: 60s
 admission:
@@ -158,7 +157,7 @@ log:
             if not line.strip().startswith('public_url: "ws://')
         ]
         for index, line in enumerate(lines):
-            if line.strip() == "broker:":
+            if line.strip() == "ws:":
                 lines.insert(index + 1, f'  public_url: "{url}"')
                 break
         self.config.write_text("\n".join(lines) + "\n")
