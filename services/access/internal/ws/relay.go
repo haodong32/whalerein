@@ -296,7 +296,7 @@ func (s *Server) handleResult(hostID string, message ServerMessage) {
 		return
 	}
 	if result.GetRequestId() == "" {
-		s.handleHostReady(&result)
+		s.handleHostReady(&result, message.ConnectionID)
 		return
 	}
 	if query := s.inbound().Query; query != nil && query.Complete(s.baseContext(), hostID, message) {
@@ -318,7 +318,7 @@ func (s *Server) handleResult(hostID string, message ServerMessage) {
 	}
 }
 
-func (s *Server) handleHostReady(result *whalereinv1.HostResult) {
+func (s *Server) handleHostReady(result *whalereinv1.HostResult, source uint64) {
 	if result.GetStatus() != whalereinv1.OnlineStatus_succeeded || result.GetProtocolVersion() != config.MinSupportedProtocolVersion {
 		s.relay.metrics.RouteError()
 		return
@@ -345,6 +345,14 @@ func (s *Server) handleHostReady(result *whalereinv1.HostResult) {
 	if hostID == "" || (result.GetHostId() != "" && hostID != result.GetHostId()) {
 		s.relay.metrics.RouteError()
 		return
+	}
+	if source != 0 {
+		current, ok := s.registry.HostConnection(hostID)
+		if !ok || current.ID != source {
+			s.logger.Debug("ignored HostReady from a superseded connection",
+				"host", s.relay.masker.Host(hostID))
+			return
+		}
 	}
 	if err := s.verifyAndRememberReady(hostID, &ready); err != nil {
 		s.relay.metrics.RouteError()

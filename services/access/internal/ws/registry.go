@@ -271,7 +271,7 @@ func (r *Registry) publish(channel string, body []byte, correlation string, reli
 }
 
 func (r *Registry) publishWithCode(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
-	r.publishFromWithCode(Publisher{}, channel, body, correlation, reliable, deadline, errorCode)
+	r.publishFromWithCode(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode)
 }
 
 // publishAcknowledged publishes one reliable message and reports whether the
@@ -358,11 +358,11 @@ func newestHostSubset(subscribers []*Conn) []*Conn {
 
 // publishFrom is publish with the authenticated publisher of an inbound
 // client message. Server-origin publications pass a zero Publisher.
-func (r *Registry) publishFrom(publisher Publisher, channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
-	r.publishFromWithCode(publisher, channel, body, correlation, reliable, deadline, 0)
+func (r *Registry) publishFrom(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
+	r.publishFromWithCode(publisher, connectionID, channel, body, correlation, reliable, deadline, 0)
 }
 
-func (r *Registry) publishFromWithCode(publisher Publisher, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+func (r *Registry) publishFromWithCode(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
 	r.mu.RLock()
 	subscribers := make([]*Conn, 0, len(r.channels[channel]))
 	for conn := range r.channels[channel] {
@@ -377,7 +377,7 @@ func (r *Registry) publishFromWithCode(publisher Publisher, channel string, body
 	}
 	if inbound != nil && publisher.Kind != "" {
 		inbound(ServerMessage{
-			Channel: channel, Body: body, Correlation: correlation,
+			Channel: channel, Body: body, Correlation: correlation, ConnectionID: connectionID,
 			Deadline: deadline, Publisher: publisher, ErrorCode: errorCode,
 		})
 	}

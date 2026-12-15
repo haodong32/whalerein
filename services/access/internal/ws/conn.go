@@ -317,7 +317,7 @@ func (c *Conn) handle(frame Frame) bool {
 			return true
 		}
 		reliable := !isLiveChannel(frame.Channel)
-		c.server.registry.publishFrom(c.publisher(), frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
+		c.server.registry.publishFrom(c.publisher(), c.id, frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
 		if frame.MessageID != 0 {
 			c.sendAck(frame)
 		}

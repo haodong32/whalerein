@@ -23,6 +23,10 @@ type ServerMessage struct {
 	Correlation string
 	Deadline    time.Time
 	Publisher   Publisher
+	// ConnectionID identifies the admitted WebSocket connection that published
+	// this message. Zero means the message did not originate from a client
+	// connection.
+	ConnectionID uint64
 	// ErrorCode carries an application-level reply status for server-authored
 	// frames. Zero means success.
 	ErrorCode uint32
