@@ -747,3 +747,55 @@ func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlappingDeviceReconnectDoesNotEmitSpuriousOffline(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	host := dial(t, wsURL, "host:h:host-credential")
+	waitConnections(t, server, 1)
+
+	first := dial(t, wsURL+"?host_id=h", "device-token")
+	waitConnections(t, server, 2)
+	// Drain initial online transition (1).
+	for {
+		frame := readFrame(t, host, TypeDeliver)
+		if frame.Channel == DevicePresenceChannel("d") && len(frame.Body) == 1 && frame.Body[0] == 1 {
+			break
+		}
+	}
+
+	// Open a second overlapping connection for the same device before closing the first.
+	second := dial(t, wsURL+"?host_id=h", "device-token")
+	waitConnections(t, server, 3)
+
+	// Closing the superseded connection must NOT publish offline (0) while second is live.
+	_ = first.Close()
+	waitConnections(t, server, 2)
+
+	// Publish a probe message to the host; if a spurious offline frame had been
+	// queued ahead of it, we would observe it before the probe.
+	server.Registry().publish(HostRequestChannel("h"), []byte("probe"), "", true, time.Time{})
+	for {
+		frame := readFrame(t, host, TypeDeliver)
+		if frame.Channel == DevicePresenceChannel("d") && len(frame.Body) == 1 && frame.Body[0] == 0 {
+			t.Fatal("received spurious device offline while replacement connection is still live")
+		}
+		if frame.Channel == HostRequestChannel("h") && string(frame.Body) == "probe" {
+			break
+		}
+	}
+
+	// Closing the last live connection MUST publish offline (0).
+	_ = second.Close()
+	waitConnections(t, server, 1)
+	for {
+		frame := readFrame(t, host, TypeDeliver)
+		if frame.Channel == DevicePresenceChannel("d") && len(frame.Body) == 1 && frame.Body[0] == 0 {
+			break
+		}
+	}
+}

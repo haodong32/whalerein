@@ -66,7 +66,7 @@ func (r *Registry) notifySubscribersLocked() {
 	r.subChanged = make(chan struct{})
 }
 
-func (r *Registry) add(conn *Conn) {
+func (r *Registry) add(conn *Conn) bool {
 	r.mu.Lock()
 	wasOnline := r.onlineLocked(conn.principal)
 	r.conns[conn] = struct{}{}
@@ -104,6 +104,7 @@ func (r *Registry) add(conn *Conn) {
 	if observer != nil && becameOnline {
 		observer(conn.principal, conn.ref(), true)
 	}
+	return becameOnline
 }
 
 func hostFixedChannels(hostID string) []string {
@@ -137,7 +138,7 @@ func (r *Registry) onlineLocked(principal Principal) bool {
 	return false
 }
 
-func (r *Registry) remove(conn *Conn) {
+func (r *Registry) remove(conn *Conn) bool {
 	r.mu.Lock()
 	delete(r.conns, conn)
 	for channel := range r.connChannels[conn] {
@@ -183,6 +184,7 @@ func (r *Registry) remove(conn *Conn) {
 	if observer != nil && offline {
 		observer(conn.principal, ref, false)
 	}
+	return offline
 }
 
 // subscribe adds one connection to a channel. It reports false when the

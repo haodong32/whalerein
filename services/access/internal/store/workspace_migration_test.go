@@ -129,4 +129,7 @@ func TestWorkspaceSessionAuthorizesMigratedHostWithoutLocalGrants(t *testing.T) 
 	if _, err := data.AdmissionGrantFor(ctx, "host-future", "dev-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for tombstoned migrated host, got %v", err)
 	}
+	if _, err := data.StalePayloadScopes(ctx, 10); err != nil {
+		t.Fatalf("StalePayloadScopes failed on SQLite: %v", err)
+	}
 }

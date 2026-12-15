@@ -859,7 +859,7 @@ func (s *Store) StalePayloadScopes(ctx context.Context, limit int) ([]PayloadObj
 		                     AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
 		                     AND (o.enrollment_generation IS NULL OR e.generation = o.enrollment_generation)
 		                     AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
-		                         WHERE rv.host_id = e.host_id AND rv.device_id = o.device_id AND (rv.generation = 0 OR rv.generation = e.generation))))
+		                         WHERE rv.host_id = e.host_id AND rv.device_id = o.device_id AND (rv.generation = 0 OR rv.generation = e.generation)))))
 		       OR (o.app_session_id <> '' AND NOT EXISTS (
 		           SELECT 1 FROM device_sessions s
 		           WHERE s.session_id = o.app_session_id AND NOT s.revoked

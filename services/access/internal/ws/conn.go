@@ -152,8 +152,9 @@ func (c *Conn) publisher() Publisher {
 // run owns the connection until it closes. The caller has already completed
 // the handshake and registered the principal.
 func (c *Conn) run() {
-	c.server.registry.add(c)
-	c.server.registry.publishPresence(c.principal, true)
+	if c.server.registry.add(c) {
+		c.server.registry.publishPresence(c.principal, true)
+	}
 	c.socket.SetReadLimit(int64(c.server.config.MaxFrame))
 	c.socket.SetPongHandler(func(string) error {
 		c.lastPong.Store(time.Now().UnixNano())
@@ -167,8 +168,9 @@ func (c *Conn) run() {
 	c.readLoop()
 	c.closeWith(websocket.CloseNormalClosure, "closed")
 	c.cancel()
-	c.server.registry.remove(c)
-	c.server.registry.publishPresence(c.principal, false)
+	if c.server.registry.remove(c) {
+		c.server.registry.publishPresence(c.principal, false)
+	}
 	c.server.releaseIP(c.remote)
 	c.server.releasePrincipal(c.principal)
 	_ = c.socket.Close()
