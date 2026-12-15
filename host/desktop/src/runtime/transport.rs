@@ -190,6 +190,11 @@ pub(super) fn parse_websocket_endpoint(
         }
         Err(_) => return Err(format!("{label} WebSocket URL is invalid")),
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{label} WebSocket URL must not contain credentials"
+        ));
+    }
     let secure = match parsed.scheme() {
         "wss" => true,
         "ws" => false,
@@ -231,7 +236,7 @@ pub(super) fn transport_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_host_id, TransportStart};
+    use super::{parse_websocket_endpoint, resolve_host_id, TransportStart};
     use std::sync::Arc;
 
     use whalerein_hub::cloud::RelayCredential;
@@ -282,6 +287,25 @@ mod tests {
 
     /// Thirty-two zero bytes in standard base64.
     const VALID_AUTHORITY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn websocket_endpoint_rejects_embedded_credentials() {
+        for value in [
+            "ws://fixture-user:fixture-password@relay.example.test/v1/ws",
+            "wss://fixture-user@relay.example.test/v1/ws",
+        ] {
+            assert!(
+                parse_websocket_endpoint(value, "Cloud").is_err(),
+                "embedded credentials must be rejected: {value}"
+            );
+        }
+        let (host, port, path, secure) =
+            parse_websocket_endpoint("wss://relay.example.test/v1/ws", "Cloud").unwrap();
+        assert_eq!(
+            (host.as_str(), port, path.as_str(), secure),
+            ("relay.example.test", 443, "/v1/ws", true)
+        );
+    }
 
     fn credential() -> RelayCredential {
         RelayCredential {

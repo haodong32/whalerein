@@ -171,7 +171,12 @@ export function isRelayAddress(value: string): boolean {
   if (text.includes('://')) {
     try {
       const url = new URL(text);
-      return (url.protocol === 'ws:' || url.protocol === 'wss:') && url.hostname.length > 0;
+      return (
+        (url.protocol === 'ws:' || url.protocol === 'wss:') &&
+        url.hostname.length > 0 &&
+        url.username === '' &&
+        url.password === ''
+      );
     } catch {
       return false;
     }
