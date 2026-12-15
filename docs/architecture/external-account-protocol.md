@@ -40,23 +40,25 @@ acceptance claim.
 - **Host enrollment routes exist**: `POST /v1/enrollments/hosts` and
   `GET /v1/operations/{operation_id}` are wired and verify issuer, audience,
   purpose, region, key window, signature, expiry and Host proof of possession.
-  Admin enrollment status and Host removal use the node-sync
-  `enrollment_status` query and `host_removal` command. See
+  Route summaries, load telemetry and stale-host evictions travel over the
+  stateless heartbeat (`POST /api/v1/nodes/heartbeat`), while session/device/host
+  revocations pull from `GET /api/v1/nodes/revocations`. See
   `services/access/internal/external/` and
-  `services/access/internal/syncquery/`.
-- **Enrollment is operational** in `mode: external`: the broker accepts the
-  per-enrollment credential hash, `HostReady` advances the enrollment to ready
-  and records the operation outcome, and monitored readiness is what the console
-  projects. Managed authorizations now carry a monotonic `enrollmentRevision`
-  allocated by the account service before the decision commits.
+  `services/access/internal/control/`.
+- **Enrollment is operational** in `mode: external`: the WebSocket data plane
+  accepts the per-enrollment credential hash, `HostReady` advances the enrollment
+  to ready and records the operation outcome, and monitored readiness is what the
+  console projects. Managed authorizations now carry a monotonic
+  `enrollmentRevision` allocated by the account service before the decision
+  commits.
 - **Status reads have a Host-proof path**: `GET /v1/hosts/{host_id}/enrollment`
   accepts the frozen `whalerein/v1/host-proof-v1` proof and returns no
-  credential. Admin status reads moved to the node-sync `enrollment_status`
-  query.
+  credential.
 - **Credential replacement exists**: `POST
   /v1/enrollments/hosts/{host_id}/credential` replaces a lost credential once
   with a fresh `host_credential_recovery` authorization plus Host proof. Host
-  removal uses the node-sync `host_removal` command.
+  removal and migration cleanup are enforced via the monotonic revocation log
+  and heartbeat `evictHostIds`.
 - **Device account pairing, directory, device registration, management apply and
   regional enforcement are absent.** Only purpose constants and fixture
   issuance exist for `device_pairing`/`device_recovery`.
@@ -100,7 +102,7 @@ A regional service therefore exposes:
 | Enrollment | `POST /v1/enrollments/hosts` | portable authorization + enrollment proof |
 | Host status | `GET /v1/hosts/{host_id}/enrollment` | Host ownership proof |
 | Credential replacement | `POST /v1/enrollments/hosts/{host_id}/credential` | Host ownership proof + `host_credential_recovery` authorization |
-| Host removal | node-sync `host_removal` command | regional management identity (Cloud only) |
+| Host removal / eviction | `revocation_log` (`host_revoked`) + heartbeat `evictHostIds` | regional node bearer (Cloud only) |
 
 ### Direct Hub enrollment
 
@@ -126,7 +128,7 @@ The Hub checks that the authorization's workspace matches its authenticated
 app session before sending the authorization to Access. It exchanges the
 authorization and the Access enrollment proof at
 `POST /v1/enrollments/hosts`. The Cloud bearer stays on the account-service
-requests. Access delivers the broker credential only when the operation commits.
+requests. Access delivers the transport credential only when the operation commits.
 When a signed-in Hub has lost its credential and the same Host keys and
 workspace are already enrolled, the same account-service route returns a
 `host_credential_recovery` authorization for the current revision. The Hub
@@ -214,7 +216,7 @@ them:
 - A revoked enrollment cannot use existing grants, cannot create new pairings,
   and cannot be revived by an older approval or a new login.
 - Revocations are reported as pending until regional enforcement blocks affected
-  access through HTTP admission, broker ACL and forwarding checks.
+  access through HTTP admission, WebSocket channel authorization and forwarding checks.
 - Existing authorized traffic may continue only while regional authority
   remains valid; after it expires, protected forwarding and event delivery pause
   while safe teardown and revocation continue.

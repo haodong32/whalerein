@@ -301,7 +301,7 @@ def test_long_case_description_preserves_live_counts_and_elapsed(monkeypatch):
     try:
         display.event({"event": "phase", "description": "Integration", "total": 80})
         display.event({"event": "finish", "id": "previous", "status": "passed"})
-        description = "When the Node.js MQTT adapter publishes a large result, " * 8
+        description = "When the Node.js WebSocket adapter publishes a large result, " * 8
         display.event({"event": "start", "id": "current", "description": description})
         for width in (60, 80, 120):
             display.console.width = width

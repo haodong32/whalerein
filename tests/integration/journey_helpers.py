@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import threading
 import urllib.parse
+from pathlib import Path
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -70,9 +71,22 @@ def host_online(device, host):
     """Read one Host's presence, or None while the listing itself is unavailable."""
     try:
         rows = device.hosts()
-    except (AssertionError, RuntimeError, TimeoutError):
+    except (AssertionError, RuntimeError, TimeoutError) as error:
+        _dump(f"host-list exception: {type(error).__name__}: {error}")
         return None
+    if not rows:
+        _dump(f"host-list rows: {rows}")
     return next((row["online"] for row in rows if row["host_id"] == host), None)
+
+
+def _dump(text):
+    """Persist the last directory observation into the read-only case report."""
+    try:
+        reports = Path("/reports")
+        if reports.is_dir():
+            (reports / "journey-host-list.log").write_text(text + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def wait_online(device, host, online=True, timeout=30):
@@ -259,18 +273,3 @@ def continue_process(process):
 def restart_access(scenario):
     scenario.access.close()
     scenario.start_access()
-
-
-def stop_broker(scenario):
-    broker = getattr(scenario, "broker", None)
-    assert broker is not None, "the scenario fixture must expose its broker"
-    broker.close()
-    return broker
-
-
-def start_broker(scenario):
-    broker = getattr(scenario, "broker", None)
-    assert broker is not None, "the scenario fixture must expose its broker"
-    broker.ensure_started()
-    return broker
-

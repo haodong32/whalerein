@@ -1439,6 +1439,67 @@ async fn cloud_actions_project_attempt_account_sessions_and_directory() {
 }
 
 #[tokio::test]
+async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
+    let (controller, _backend) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    controller.shared.update(|state| {
+        state
+            .shell
+            .apply_connection(crate::api::ConnectionSnapshot {
+                host_id: "host-local".to_owned(),
+                state: crate::api::ConnectionState::Disconnected,
+                code: Some("unauthorized".to_owned()),
+                since_unix_ms: 1_700_000_000_000,
+            });
+    });
+    let host = shell(&controller)
+        .hosts
+        .into_iter()
+        .find(|row| row.host_id == "host-local")
+        .expect("host present");
+    assert_eq!(host.connection_code.as_deref(), Some("unauthorized"));
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    let host_after_sign_out = shell(&controller)
+        .hosts
+        .into_iter()
+        .find(|row| row.host_id == "host-local")
+        .expect("host present");
+    assert!(host_after_sign_out.connection_state.is_none());
+    assert!(host_after_sign_out.connection_code.is_none());
+
+    controller.shared.update(|state| {
+        state
+            .shell
+            .apply_connection(crate::api::ConnectionSnapshot {
+                host_id: "host-local".to_owned(),
+                state: crate::api::ConnectionState::Disconnected,
+                code: Some("unauthorized".to_owned()),
+                since_unix_ms: 1_700_000_000_000,
+            });
+    });
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("relogin");
+    let host_after_relogin = shell(&controller)
+        .hosts
+        .into_iter()
+        .find(|row| row.host_id == "host-local")
+        .expect("host present");
+    assert!(host_after_relogin.connection_state.is_none());
+    assert!(host_after_relogin.connection_code.is_none());
+}
+
+#[tokio::test]
 async fn cloud_failures_are_scoped_to_the_operation_that_failed() {
     let controller = scenario_controller_with_behavior(
         "conversation.idle-ready",

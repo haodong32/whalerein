@@ -68,15 +68,15 @@ fn json_u64(value: &serde_json::Value) -> Option<u64> {
 
 impl AccessClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        let roots = super::mqtt::native_tls_roots();
+        let roots = super::ws::native_tls_roots();
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
-                .use_preconfigured_tls(super::mqtt::hybrid_tls(roots.clone(), Vec::new()))
+                .use_preconfigured_tls(super::ws::hybrid_tls(roots.clone(), Vec::new()))
                 .build()
                 .expect("valid hybrid TLS client configuration"),
             provider_http: reqwest::Client::builder()
-                .use_preconfigured_tls(super::mqtt::provider_tls(roots))
+                .use_preconfigured_tls(super::ws::provider_tls(roots))
                 .build()
                 .expect("valid provider TLS client configuration"),
         }

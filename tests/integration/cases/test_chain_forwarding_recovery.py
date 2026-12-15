@@ -147,12 +147,18 @@ def test_ambiguous_publish_recovers_authenticated_outcome(rust_scenario, rust_pa
     try:
         configure_requests(
             scenario,
-            broker_url=proxy.url,
+            ws_url=proxy.url,
             forward_interval="100ms",
             retry_interval="200ms",
             max_attempts=3,
         )
         restart_access(scenario)
+        # The Host must dial through the fault proxy: its WebSocket URL comes
+        # from the fixture environment, not from Access's advertised pairing
+        # URL, so restarting the plugin is what actually puts the proxy on the
+        # command path.
+        scenario.plugin.close()
+        scenario.start_plugin(ws_url=proxy.url)
         wait_online(paired_device, scenario.host)
         before = len(native_user_messages(scenario, native))
         command = uuid.uuid4().hex
@@ -165,7 +171,7 @@ def test_ambiguous_publish_recovers_authenticated_outcome(rust_scenario, rust_pa
         assert code == 7 and values[-1]["error"]["code"] == "unknown"
         row = _command_row(scenario, command)
         request_id = row["request_id"]
-        # The proxy forwarded at least one command publish to the broker before
+        # The proxy forwarded at least one command publish to Access before
         # losing its acknowledgement, so the source effect really happened.
         # Later retries may fail before reaching the proxy depending on the
         # reconnect timing; the exhausted copy must stay unknown either way.

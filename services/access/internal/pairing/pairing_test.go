@@ -244,7 +244,7 @@ func newFixture(t *testing.T) *fixture {
 	service, err := New(Dependencies{
 		Store: fs, Policy: policy, Transport: transport, Presence: presence,
 		Config: Config{
-			PublicURL: "https://access.example.com/", MQTTURL: "mqtts://access.example.com:443",
+			PublicURL: "https://access.example.com/", WSURL: "wss://access.fixture.test/v1/ws",
 			InvitationTTL: 10 * time.Minute, ClaimTimeout: time.Second, ClaimTTL: time.Minute,
 			MaxFailures: 3, ProtocolVersion: 1,
 		},
@@ -282,7 +282,7 @@ func defaultPairingAnswers(req *whalereinv1.HostRequest) (*whalereinv1.HostResul
 	var result whalereinv1.PairingClaimResult
 	switch claim.GetPhase() {
 	case whalereinv1.PairingPhase_PAIRING_PHASE_HELLO:
-		result = whalereinv1.PairingClaimResult{NoiseMessage: []byte("msg2"), HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ}
+		result = whalereinv1.PairingClaimResult{HandshakeMessage: []byte("msg2"), HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ}
 	case whalereinv1.PairingPhase_PAIRING_PHASE_FINISH:
 		result = whalereinv1.PairingClaimResult{DeviceId: claim.GetDeviceId(), DevicePublicKey: testDeviceEd, DevicePqPublicKey: testDevicePQ, HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ, DeviceAuthHash: claim.DeviceAuthHash, Status: statusApproved, GrantId: "grant_fixture"}
 	case whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE, whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT:
@@ -309,14 +309,14 @@ func (f *fixture) invite(t *testing.T) (*whalereinv1.PairingInvitation, string) 
 func helloRequest(token, claimID, deviceID string) *whalereinv1.PairingClaimRequest {
 	return &whalereinv1.PairingClaimRequest{
 		Token: token, ClaimId: claimID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
-		NoiseMessage: []byte("msg1"), DeviceId: deviceID, ProtocolVersion: 1,
+		HandshakeMessage: []byte("msg1"), DeviceId: deviceID, ProtocolVersion: 1,
 	}
 }
 
 func finishRequest(token, claimID, deviceID string) *whalereinv1.PairingClaimRequest {
 	return &whalereinv1.PairingClaimRequest{
 		Token: token, ClaimId: claimID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH,
-		NoiseMessage: []byte("msg3"), DeviceId: deviceID, ProtocolVersion: 1, Confirmed: true, DeviceToken: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)),
+		HandshakeMessage: []byte("msg3"), DeviceId: deviceID, ProtocolVersion: 1, Confirmed: true, DeviceToken: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32)),
 	}
 }
 
@@ -368,7 +368,7 @@ func TestCreateInvitationStoresOnlyHashAndReturnsBoundToken(t *testing.T) {
 		t.Fatalf("uri = %s", uri)
 	}
 	query := uri.Query()
-	if query.Get("v") != "1" || query.Get("access") != "https://access.example.com" || query.Get("host") != "h1" || query.Get("token") != invitation.GetToken() || query.Get("mqtt") != "mqtts://access.example.com:443" {
+	if query.Get("v") != "1" || query.Get("access") != "https://access.example.com" || query.Get("host") != "h1" || query.Get("token") != invitation.GetToken() || query.Get("ws") != "wss://access.fixture.test/v1/ws" {
 		t.Fatalf("query = %v", query)
 	}
 	if query.Get("exp") != strconv.FormatInt(f.now.Add(10*time.Minute).Unix(), 10) {
@@ -488,7 +488,7 @@ func TestClaimRejectsInvalidExpiredUsedInvitationsAndUnconfirmedFinish(t *testin
 		"rejects claim without invitation token":               func(r *whalereinv1.PairingClaimRequest) { r.Token = "" },
 		"rejects claim without claim ID":                       func(r *whalereinv1.PairingClaimRequest) { r.ClaimId = "" },
 		"rejects claim without device ID":                      func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = "" },
-		"rejects pairing claim without Noise message":          func(r *whalereinv1.PairingClaimRequest) { r.NoiseMessage = nil },
+		"rejects pairing claim without Noise message":          func(r *whalereinv1.PairingClaimRequest) { r.HandshakeMessage = nil },
 		"rejects unspecified pairing phase":                    func(r *whalereinv1.PairingClaimRequest) { r.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_UNSPECIFIED },
 		"rejects client claim using host-only authorize phase": func(r *whalereinv1.PairingClaimRequest) { r.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE },
 		"rejects unsupported pairing protocol version":         func(r *whalereinv1.PairingClaimRequest) { r.ProtocolVersion = 2 },
@@ -543,7 +543,7 @@ func TestHelloClaimForwardsNoiseAndReturnsHostResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.GetPhase() != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO || !bytes.Equal(response.GetNoiseMessage(), []byte("msg2")) ||
+	if response.GetPhase() != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO || !bytes.Equal(response.GetHandshakeMessage(), []byte("msg2")) ||
 		response.GetHostFingerprint() != testHostFingerprint || response.GetHostId() != "h1" {
 		t.Fatalf("response = %+v", response)
 	}
@@ -586,7 +586,7 @@ func TestHelloRejectsOfflineHostAndInvalidInvitation(t *testing.T) {
 		t.Fatalf("an offline host consumed the failure budget: %d", f.store.failures[hashKey(hash[:])])
 	}
 	f.presence.online["h1"] = true
-	f.transport.err = errors.New("mqtt down")
+	f.transport.err = errors.New("ws down")
 	if _, err := f.service.Claim(ctx, helloRequest(token, "c2", "d1")); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("transport = %v", err)
 	}
@@ -1068,7 +1068,7 @@ func TestFinishReturnsOfflineAndTransportErrorsWithoutGrant(t *testing.T) {
 	ctx := context.Background()
 	for name, setup := range map[string]func(*fixture){
 		"rejects FINISH while host is offline":              func(f *fixture) { f.presence.online["h1"] = false },
-		"rejects FINISH when host transport is unavailable": func(f *fixture) { f.transport.err = errors.New("mqtt down") },
+		"rejects FINISH when host transport is unavailable": func(f *fixture) { f.transport.err = errors.New("ws down") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
@@ -1153,7 +1153,7 @@ func TestPairingReplayAndCommitRecoveryPreserveIdentity(t *testing.T) {
 		t.Fatal("finish replay changed outcome")
 	}
 	wrong := proto.Clone(finish).(*whalereinv1.PairingClaimRequest)
-	wrong.NoiseMessage = []byte("different-proof")
+	wrong.HandshakeMessage = []byte("different-proof")
 	if _, err := f.service.Claim(ctx, wrong); !errors.Is(err, ErrInvalidClaim) {
 		t.Fatal("different finish proof reused receipt")
 	}
@@ -1394,12 +1394,15 @@ func (f *fakeStore) PairingOperation(_ context.Context, id string) (store.Pairin
 	}
 	return op, nil
 }
-func (f *fakeStore) GetRequest(_ context.Context, id string) (store.Request, error) {
+func (f *fakeStore) PairingEvidence(_ context.Context, id string) (store.PairingEvidence, error) {
 	r, ok := f.notices[id]
 	if !ok {
-		return r, store.ErrNotFound
+		return store.PairingEvidence{}, store.ErrNotFound
 	}
-	return r, nil
+	return store.PairingEvidence{
+		RequestID: r.RequestID, HostID: r.HostID, DeviceID: r.DeviceID, Protocol: r.ProtocolVersion,
+		Notice: r.RequestBody, Result: r.ResultBody, Status: r.Status, ExpiresAt: r.ExpiresAt,
+	}, nil
 }
 
 func TestDurablePairingRecoversAfterServiceRestartWithoutPersistingCredential(t *testing.T) {
@@ -1688,7 +1691,7 @@ func TestPairingPolicyFailureRemainsPendingAfterDurableCommit(t *testing.T) {
 	if _, err := f.service.Claim(ctx, helloRequest(token, "policy-fail", "d1")); err != nil {
 		t.Fatal(err)
 	}
-	f.policy.err = errors.New("broker policy unavailable")
+	f.policy.err = errors.New("WebSocket policy unavailable")
 	reply, err := f.service.Claim(ctx, finishRequest(token, "policy-fail", "d1"))
 	if err != nil || reply.GetStatus() != statusApproved {
 		t.Fatalf("status = %v err = %v", reply.GetStatus(), err)

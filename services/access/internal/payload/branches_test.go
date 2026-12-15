@@ -133,17 +133,22 @@ func TestCleanupReportsMetadataAndTombstoneFailures(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	object := objectFixture(now)
 	object.State = store.PayloadExpired
+	retries := 0
 	db := &fakeStore{t: t,
 		expireFn: func(context.Context, time.Time, int) ([]store.PayloadObject, error) { return nil, nil },
 		claimFn: func(context.Context, time.Time, int, time.Duration) ([]store.PayloadObject, error) {
 			return []store.PayloadObject{object}, nil
 		},
 		deletedFn:   func(context.Context, string, time.Time) (bool, error) { return false, errors.New("delete") },
+		failureFn:   func(context.Context, string, time.Time, time.Duration) error { retries++; return nil },
 		tombstoneFn: func(context.Context, time.Time, int) (int64, error) { return 0, errors.New("tombstone") },
 	}
 	service := newTestService(t, db, testConfig(t.TempDir()), now)
 	if _, err := service.Cleanup(context.Background()); err == nil {
 		t.Fatal("cleanup hid metadata failures")
+	}
+	if retries != 1 {
+		t.Fatalf("metadata failure scheduled %d retries, want 1", retries)
 	}
 }
 

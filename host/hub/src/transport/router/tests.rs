@@ -230,6 +230,57 @@ impl Device {
     }
 }
 
+// Access redelivers a request until its reply is acknowledged, so the Host can
+// observe the same HELLO twice. The duplicate must restart the pending
+// handshake instead of being decoded as a malformed FINISH.
+#[tokio::test]
+async fn a_retransmitted_hello_restarts_the_pending_handshake() {
+    let (_hub, router, mut device) = fixture().await;
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let first = router
+        .handle(request(
+            "r1",
+            RequestKind::Handshake,
+            &device,
+            hello.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{first:?}"
+    );
+    let replay = router
+        .handle(request("r2", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{replay:?}"
+    );
+    // The restarted handshake completes against the replay reply.
+    device.finish(&replay.result_body);
+    let finish = {
+        let mut message = vec![0u8; 12288];
+        let len = device.handshake.write_message(&[], &mut message).unwrap();
+        message.truncate(len);
+        message
+    };
+    device.complete();
+    let done = router
+        .handle(request("r3", RequestKind::Handshake, &device, finish))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{done:?}"
+    );
+}
+
 fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostRequest {
     HostRequest {
         request_id: id.into(),
@@ -328,40 +379,6 @@ fn aad(device: &Device, id: &str, expires: i64) -> Vec<u8> {
         command_id: "",
         expires_at_unix_ms: expires,
     })
-}
-
-#[tokio::test]
-async fn an_expired_client_lease_fences_an_encrypted_answer_before_dispatch() {
-    let (_hub, router, mut device) = fixture().await;
-    establish(&router, &mut device).await;
-    let expires = crate::util::now_unix_ms() + 30_000;
-    let id = "expired-answer-request";
-    let command = "expired-answer-command";
-    let aad = request_aad(&RequestAad {
-        request_id: id,
-        host_id: "host-1",
-        device_id: &device.id,
-        kind: RequestKind::Command,
-        command_id: command,
-        expires_at_unix_ms: expires,
-    });
-    let payload = RequestPayload {
-        payload: Some(request_payload::Payload::AnswerQuestion(
-            whalerein_proto::AnswerQuestion::default(),
-        )),
-    };
-    let frame = device.seal(&aad, &payload).encode_to_vec();
-    let mut request = request(id, RequestKind::Command, &device, frame);
-    request.command_id = command.into();
-    request.payload_digest = super::sha256_bytes(&request.body).to_vec();
-    request.expires_at_unix_ms = expires;
-    let (_sender, expired) = tokio::sync::watch::channel(true);
-    let reply = router
-        .handle_with_client_lease(request, Some(expired))
-        .await
-        .unwrap();
-    assert_eq!(reply.status, whalerein_proto::OnlineStatus::Unknown as i32);
-    assert_eq!(reply.error_code, ErrorCode::Unavailable as i32);
 }
 
 #[tokio::test]
@@ -684,7 +701,7 @@ async fn exchange_standalone(
         claim_id: claim_id.into(),
         token_hash: token_hash.into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: device.id.clone(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -719,7 +736,7 @@ async fn exchange_standalone(
     let mut payload = vec![0u8; 12288];
     let len = device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let ready = PairingHelloReply::decode(&payload[..len]).unwrap();
     assert_eq!(ready.host_id, "host-1");
@@ -736,7 +753,7 @@ async fn exchange_standalone(
         .write_message(&finish.encode_to_vec(), &mut message)
         .unwrap();
     claim.phase = PairingPhase::Finish as i32;
-    claim.noise_message = message[..len].to_vec();
+    claim.handshake_message = message[..len].to_vec();
     claim.device_auth_hash = auth_hash.clone();
     let result = router
         .handle(request(
@@ -785,7 +802,7 @@ async fn pair_standalone(
     router.decide_pairing(claim_id, true).unwrap();
     let authorize = PairingClaim {
         phase: PairingPhase::Authorize as i32,
-        noise_message: Vec::new(),
+        handshake_message: Vec::new(),
         ..finish
     };
     let result = router
@@ -2118,50 +2135,6 @@ async fn a_confirmed_create_recovers_its_lifecycle_receipt() {
 }
 
 #[tokio::test]
-async fn pairing_reply_fixture_holds_only_successful_commit_results() {
-    let (_hub, router, _device) = fixture().await;
-    let reply = HostResult {
-        request_id: "pair-commit-fixture".into(),
-        status: whalerein_proto::OnlineStatus::Succeeded as i32,
-        ..Default::default()
-    };
-    router.fixture_set_pair_commit_reply_hold(true);
-    let unrelated = HostResult {
-        request_id: "other".into(),
-        ..reply.clone()
-    };
-    router.fixture_hold_pair_commit_reply(&unrelated).await;
-    let failure = HostResult {
-        status: whalerein_proto::OnlineStatus::Rejected as i32,
-        ..reply.clone()
-    };
-    router.fixture_hold_pair_commit_reply(&failure).await;
-    assert_eq!(router.fixture_held_pair_commit_replies(), 0);
-
-    let waiting = router.fixture_hold_pair_commit_reply(&reply);
-    tokio::pin!(waiting);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
-            .await
-            .is_err()
-    );
-    assert_eq!(router.fixture_held_pair_commit_replies(), 1);
-    router.fixture_set_pair_commit_reply_hold(false);
-    tokio::time::timeout(Duration::from_secs(1), waiting)
-        .await
-        .unwrap();
-    router.fixture_hold_pair_commit_reply(&reply).await;
-    assert_eq!(router.fixture_held_pair_commit_replies(), 1);
-
-    router.fixture_set_pair_commit_reply_drop(true);
-    assert!(!router.fixture_suppress_reply(&unrelated));
-    assert!(router.fixture_suppress_reply(&reply));
-    assert_eq!(router.fixture_dropped_pair_commit_replies(), 1);
-    router.fixture_set_pair_commit_reply_drop(false);
-    assert!(!router.fixture_suppress_reply(&reply));
-}
-
-#[tokio::test]
 async fn a_managed_pairing_claim_creates_the_host_grant() {
     use whalerein_proto::{
         PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,
@@ -2197,7 +2170,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
         claim_id: "claim-1".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2225,7 +2198,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
     let mut payload = vec![0u8; 12288];
     let len = device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let ready = PairingHelloReply::decode(&payload[..len]).unwrap();
     assert_eq!(ready.host_id, "host-1");
@@ -2245,7 +2218,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
         claim_id: "claim-1".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2277,7 +2250,7 @@ async fn a_managed_pairing_claim_creates_the_host_grant() {
         claim_id: "claim-1".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Authorize as i32,
-        noise_message: Vec::new(),
+        handshake_message: Vec::new(),
         display_name: "Cloud Phone".into(),
         platform: "ios".into(),
         device_id: PHONE.into(),
@@ -2345,7 +2318,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         claim_id: String::new(),
         token_hash: "h".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: vec![1],
+        handshake_message: vec![1],
         device_id: PHONE.into(),
         device_public_key: vec![0; 32],
         expires_at_unix_ms: 0,
@@ -2371,7 +2344,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         claim_id: "c".into(),
         token_hash: "h".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: vec![1],
+        handshake_message: vec![1],
         device_id: PHONE.into(),
         device_public_key: vec![0; 32],
         expires_at_unix_ms: 1,
@@ -2397,7 +2370,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         claim_id: "missing".into(),
         token_hash: "h".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: vec![1],
+        handshake_message: vec![1],
         device_id: PHONE.into(),
         device_public_key: vec![0; 32],
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -2448,7 +2421,7 @@ async fn pairing_hello_rejects_bad_noise_and_foreign_identity() {
         claim_id: "claim-x".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: vec![7; 16],
+        handshake_message: vec![7; 16],
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2490,7 +2463,7 @@ async fn pairing_hello_rejects_bad_noise_and_foreign_identity() {
         claim_id: "claim-y".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2540,7 +2513,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
         claim_id: "claim-f".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2562,7 +2535,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let finish = PairingFinish {
         device_id: PHONE.into(),
@@ -2578,7 +2551,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
         claim_id: "claim-f".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2734,7 +2707,7 @@ async fn pairing_finish_must_name_the_pending_device() {
         claim_id: "claim-d".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: device.public[..32].to_vec(),
         device_pq_public_key: device.public[32..].to_vec(),
@@ -2756,13 +2729,13 @@ async fn pairing_finish_must_name_the_pending_device() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let finish = PairingClaim {
         claim_id: "claim-d".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: vec![1, 2, 3],
+        handshake_message: vec![1, 2, 3],
         device_id: "other".into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -2835,7 +2808,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
         claim_id: "claim-k".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         // The claim names a key that the Noise transcript will not prove.
         device_public_key: vec![9u8; 32],
@@ -2858,7 +2831,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let fingerprint = reply.host_fingerprint.clone();
     let finish = PairingFinish {
@@ -2875,7 +2848,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
         claim_id: "claim-k".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: vec![9u8; 32],
         device_pq_public_key: vec![9u8; 1952],
@@ -3152,7 +3125,7 @@ async fn authorize_and_commit_require_a_staged_candidate() {
             claim_id: "missing".into(),
             token_hash: String::new(),
             phase: phase as i32,
-            noise_message: Vec::new(),
+            handshake_message: Vec::new(),
             device_id: PHONE.into(),
             device_public_key: vec![0; 32],
             expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3227,7 +3200,7 @@ async fn pairing_finish_binds_the_client_credential() {
         claim_id: "claim-c".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3248,7 +3221,7 @@ async fn pairing_finish_binds_the_client_credential() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let fingerprint = reply.host_fingerprint.clone();
     let finish = PairingFinish {
@@ -3265,7 +3238,7 @@ async fn pairing_finish_binds_the_client_credential() {
         claim_id: "claim-c".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3303,7 +3276,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         claim_id: "claim-j".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3345,7 +3318,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         claim_id: "claim-j".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3366,7 +3339,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let len = device
         .handshake
@@ -3374,7 +3347,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         .unwrap();
     let claim = PairingClaim {
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         ..claim
     };
     let result = router
@@ -3418,7 +3391,7 @@ async fn pairing_finish_must_name_the_host() {
         claim_id: "claim-h".into(),
         token_hash: "abcd".into(),
         phase: PairingPhase::Hello as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         device_id: PHONE.into(),
         device_public_key: Vec::new(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
@@ -3439,7 +3412,7 @@ async fn pairing_finish_must_name_the_host() {
     let mut payload = vec![0u8; 12288];
     device
         .handshake
-        .read_message(&reply.noise_message, &mut payload)
+        .read_message(&reply.handshake_message, &mut payload)
         .unwrap();
     let finish = PairingFinish {
         device_id: PHONE.into(),
@@ -3453,7 +3426,7 @@ async fn pairing_finish_must_name_the_host() {
         .unwrap();
     let claim = PairingClaim {
         phase: PairingPhase::Finish as i32,
-        noise_message: message[..len].to_vec(),
+        handshake_message: message[..len].to_vec(),
         ..claim
     };
     let result = router
@@ -5828,10 +5801,10 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     assert_eq!(
         metrics.cloud_last_ready_unix_ms(),
         None,
-        "installing a route is not a broker connection"
+        "installing a route is not a WebSocket connection"
     );
     assert_eq!(metrics.cloud_state(), CloudState::Connecting);
-    // The MQTT transport calls this only after a CONNACK.
+    // The WebSocket transport calls this only after the handshake completes.
     router.note_cloud_ready();
     assert!(metrics.cloud_last_ready_unix_ms().is_some());
     assert_eq!(metrics.cloud_state(), CloudState::Ready);
@@ -5839,7 +5812,7 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     router.reset_connection();
     router.reset_connection();
     assert_eq!(metrics.cloud_reconnects(), 2);
-    // The real broker connection is followed by Access's authoritative final
+    // The real WebSocket connection is followed by Access's authoritative final
     // replay; settle it before the test opens a new channel.
     replay_final_revocation(&router, &device).await;
 
@@ -5964,32 +5937,6 @@ async fn owner_presence_groups_devices_and_disconnect_is_local_and_scoped() {
 }
 
 #[tokio::test]
-async fn broker_disconnect_removes_pending_handshakes_and_only_its_client_channel() {
-    let (_hub, router, mut device) = fixture().await;
-    let connection = "0123456789abcdef:fixture-observer";
-    device.begin(router.host_id());
-    let hello = device.hello(router.host_id(), ROUTING_VERSION);
-    let mut first = request("fixture-hello", RequestKind::Handshake, &device, hello);
-    first.connection_ref = connection.into();
-    let result = router.handle(first).await.unwrap();
-    assert_eq!(
-        result.status,
-        whalerein_proto::OnlineStatus::Succeeded as i32
-    );
-    assert_eq!(router.pending.lock().unwrap().len(), 1);
-    router.close_device_connection(PHONE, "");
-    assert_eq!(router.pending.lock().unwrap().len(), 1);
-    router.close_device_connection(PHONE, connection);
-    assert!(router.pending.lock().unwrap().is_empty());
-
-    device.channel_id = "later-channel".into();
-    establish(&router, &mut device).await;
-    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
-    router.close_device_connection(PHONE, connection);
-    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
-}
-
-#[tokio::test]
 async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
     use crate::runtime::CloudState;
 
@@ -6011,12 +5958,12 @@ async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
     assert_eq!(
         snapshot.cloud.state,
         CloudState::Connecting,
-        "a route without a CONNACK is not ready"
+        "a route without a live WebSocket handshake is not ready"
     );
     assert_eq!(snapshot.cloud.reconnects, 0);
     assert_eq!(
         snapshot.cloud.last_ready_unix_ms, None,
-        "no CONNACK must not fabricate a ready timestamp"
+        "no live handshake must not fabricate a ready timestamp"
     );
     assert!(snapshot.recent_errors.is_empty());
     assert!(snapshot.channels.is_empty());
@@ -6454,7 +6401,7 @@ fn signed_authority(
     use ed25519_dalek::Signer as _;
     let now = crate::util::now_unix_ms();
     let mut authority = whalerein_proto::ScopedAuthority {
-        auth_version: "whalerein/v1/scoped-authority-v1".into(),
+        auth_version: "whalerein/v1/scoped-authority-v2".into(),
         authority_id: "authority-1".into(),
         issuer: route.issuer.clone(),
         audience: route.audience.clone(),
@@ -6463,10 +6410,6 @@ fn signed_authority(
         host_id: "host-1".into(),
         device_id: PHONE.into(),
         session_id: session.into(),
-        grant_generation: 2,
-        host_grant_generation: 1,
-        serving_node_id: route.node_id.clone(),
-        route_generation: route.generation,
         session_proof_public_key: vec![3u8; 32],
         policy_revision: "r1".into(),
         issued_at_unix_ms: now,
@@ -7186,31 +7129,7 @@ async fn close_device_connection_and_reset_connection_cancel_active_waits() {
     let session = only_session(&router, &mut device).await;
     let device_id = DeviceId::parse(PHONE).unwrap();
 
-    // 1. close_device_connection must cancel active waits for that (device, connection_ref) immediately.
-    let wait = whalerein_proto::WaitSession {
-        session_id: session.clone(),
-        wait_id: "wait-close-conn".into(),
-        timeout_ms: 10_000,
-    };
-    let request = HostRequest {
-        channel_id: device.channel_id.clone(),
-        device_id: device.id.clone(),
-        connection_ref: "conn-1".into(),
-        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
-        ..Default::default()
-    };
-    let close_task = async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        router.close_device_connection(&device.id, "conn-1");
-    };
-    let (result, ()) = tokio::time::timeout(Duration::from_millis(500), async {
-        tokio::join!(router.wait_session(&request, &device_id, wait), close_task)
-    })
-    .await
-    .expect("close_device_connection must cancel active wait immediately");
-    assert!(result.is_err());
-
-    // 2. reset_connection (fence_connection) must cancel all active waits immediately.
+    // reset_connection (fence_connection) must cancel all active waits immediately.
     let wait2 = whalerein_proto::WaitSession {
         session_id: session,
         wait_id: "wait-reset-conn".into(),

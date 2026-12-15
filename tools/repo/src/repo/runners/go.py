@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import tempfile
 from collections import Counter
@@ -233,6 +234,23 @@ def steps(project, action):
             result.append(
                 Step(f"{project.id}: vet", ("go", "vet", *go_test_paths(project)), project.path)
             )
+            if (project.path / "tests/acceptance").is_dir():
+                result.append(
+                    Step(
+                        f"{project.id}: acceptance-compile",
+                        (
+                            "go",
+                            "test",
+                            "-tags",
+                            "acceptance",
+                            "-c",
+                            "./tests/acceptance",
+                            "-o",
+                            os.devnull,
+                        ),
+                        project.path,
+                    )
+                )
         return result
     result = [Step(f"{project.id}: build", ("go", "build", *go_test_paths(project)), project.path)]
     if project.binary:

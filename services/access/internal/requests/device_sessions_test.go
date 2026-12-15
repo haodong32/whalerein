@@ -3,7 +3,6 @@ package requests
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -50,17 +49,15 @@ func TestManagedRequestFencePreservesOutcomeAndCancellation(t *testing.T) {
 	}
 	f.store.claimRows = []store.Request{row}
 	sessions.ended = true
-	if err := f.service.ForwardDue(ctx); err != nil || len(f.broker.published) != 0 {
-		t.Fatalf("ended session reached the broker count=%d err=%v", len(f.broker.published), err)
+	if err := f.service.ForwardDue(ctx); err != nil || len(f.relay.published) != 0 {
+		t.Fatalf("ended session reached the relay count=%d err=%v", len(f.relay.published), err)
 	}
 	if recovered, err := f.service.Get(ctx, input.DeviceID, row.RequestID); err != nil ||
 		recovered.Status != whalereinv1.OnlineStatus_unknown || recovered.CommandID != "command" {
 		t.Fatalf("uncertain execution not preserved: %+v %v", recovered, err)
 	}
-	f.service.publishCancellation(ctx, row, f.now)
-	if len(f.broker.presence) != 1 || !strings.Contains(f.broker.presence[0], `"reason":"cloud_session_ended"`) ||
-		!strings.Contains(f.broker.presence[0], `"request_id":"req-1"`) {
-		t.Fatalf("exact managed cancellation not published: %v", f.broker.presence)
+	if len(f.relay.presence) != 0 {
+		t.Fatalf("expiry must not publish a cancel notice: %v", f.relay.presence)
 	}
 	row.Status = whalereinv1.OnlineStatus_succeeded
 	f.store.rows[row.RequestID] = row

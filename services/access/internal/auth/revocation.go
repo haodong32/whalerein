@@ -17,7 +17,7 @@ import (
 
 // RevokeDevice revokes every live grant of one device. The transaction commits
 // grants.revoked_at first (ACLs are database-derived), then Access fences the
-// frozen grant scopes through the Broker and tells each online host. A delayed
+// frozen grant scopes through the WebSocket layer and tells each online host. A delayed
 // retry uses the same frozen generations and never closes a newer authorized
 // connection of the same stable device.
 func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
@@ -67,7 +67,7 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		scopedHosts[grant.HostID] = true
 	}
 	// A pairing can commit between the freeze read and the durable revoke.
-	// Include exactly those late grants so the Broker fence covers every row
+	// Include exactly those late grants so the WebSocket fence covers every row
 	// this operation revoked, while a superseded enrollment stays untouched.
 	for _, hostID := range hostIDs {
 		if scopedHosts[hostID] {

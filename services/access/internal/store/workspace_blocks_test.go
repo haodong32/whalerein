@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "blocks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MigrateSQLite(ctx); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
 func TestWorkspaceBlockApplyLifecycleIsDurableAndMonotonic(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "blocks.db")
@@ -108,7 +123,7 @@ func TestWorkspaceBlockApplyLifecycleIsDurableAndMonotonic(t *testing.T) {
 }
 
 func TestWorkspaceBlockApplyRejectsMalformedRows(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	ctx := context.Background()
 	for _, block := range []WorkspaceBlock{
 		{Meter: "relay", Revision: 1},
@@ -123,12 +138,12 @@ func TestWorkspaceBlockApplyRejectsMalformedRows(t *testing.T) {
 }
 
 func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	if _, err := db.db.Exec(ctx, `INSERT INTO external_enrollments
-		(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_noise_public_key,
-		 broker_credential_hash, operation_id, state)
+		(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_pq_public_key,
+		 relay_credential_hash, operation_id, state)
 		VALUES ('h1','ws-1','1',x'01',x'02',x'03','op-1','enrollment_ready')`); err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +156,7 @@ func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
 		{"h1", "d3", now.UnixMilli()},
 	} {
 		if _, err := db.db.Exec(ctx, `INSERT INTO grants (host_id, device_id, revoked_at)
-			VALUES ($1,$2,$3)`, grant.host, grant.device, grant.revoked); err != nil {
+			VALUES (?1,?2,?3)`, grant.host, grant.device, grant.revoked); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -169,7 +184,7 @@ func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
 		}
 		if _, err := db.db.Exec(ctx, `INSERT INTO device_sessions
 			(session_id, workspace_id, device_id, revision, expires_at, revoked)
-			VALUES ($1,$2,'d1',1,$3,$4)`, session.id, workspace, session.expires, session.revoked); err != nil {
+			VALUES (?1,?2,'d1',1,?3,?4)`, session.id, workspace, session.expires, session.revoked); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,7 +218,7 @@ func TestWorkspaceBlockReadsFailClosedWithoutStorage(t *testing.T) {
 }
 
 func TestWorkspaceBlockRevisionsFencePerWorkspaceAndMeter(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	until := now.Add(time.Hour)
@@ -247,7 +262,7 @@ func TestWorkspaceBlockRevisionsFencePerWorkspaceAndMeter(t *testing.T) {
 }
 
 func TestWorkspaceBlockMethodsReportClosedStorage(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	db.Close()
 	ctx := context.Background()
 	now := time.Now().UTC()

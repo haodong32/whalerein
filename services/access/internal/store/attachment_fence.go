@@ -36,7 +36,7 @@ func (s *Store) AttachmentFenceGeneration(ctx context.Context, hostID, scope str
 	}
 	var generation int64
 	err := s.poolQueryRow(ctx,
-		`SELECT generation FROM attachment_fences WHERE host_id = $1 AND scope = $2`,
+		`SELECT generation FROM attachment_fences WHERE host_id = ?1 AND scope = ?2`,
 		hostID, scope).Scan(&generation)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -67,7 +67,7 @@ func (s *Store) BumpAttachmentFence(ctx context.Context, hostID, scope string, a
 	var generation int64
 	err := s.poolQueryRow(ctx, `
 		INSERT INTO attachment_fences (host_id, scope, generation, updated_at)
-		VALUES ($1, $2, 1, $3)
+		VALUES (?1, ?2, 1, ?3)
 		ON CONFLICT (host_id, scope) DO UPDATE
 			SET generation = attachment_fences.generation + 1,
 			    updated_at = excluded.updated_at
@@ -103,17 +103,17 @@ func (s *Store) TrimAttachmentFences(ctx context.Context, hostID string, maxPerH
 	}
 	cmd, err := s.poolExec(ctx, `
 		DELETE FROM attachment_fences
-		WHERE host_id = $1 AND scope NOT IN (
+		WHERE host_id = ?1 AND scope NOT IN (
 			SELECT scope FROM attachment_fences
-			WHERE host_id = $1
+			WHERE host_id = ?1
 			ORDER BY updated_at DESC, scope ASC
-			LIMIT $2)
+			LIMIT ?2)
 		  AND NOT EXISTS (
 			SELECT 1 FROM temporary_ciphertext_objects o
 			WHERE o.host_id = attachment_fences.host_id
 			  AND o.attachment_scope = attachment_fences.scope
 			  AND o.state IN ('reserved', 'ready')
-			  AND o.expires_at > $3)`, hostID, maxPerHost, time.Now().UTC())
+			  AND o.expires_at > ?3)`, hostID, maxPerHost, time.Now().UTC())
 	if err != nil {
 		return 0, fmt.Errorf("trim attachment fences: %w", err)
 	}
@@ -135,9 +135,9 @@ func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before time.T
 		DELETE FROM attachment_fences
 		WHERE (host_id, scope) IN (
 			SELECT host_id, scope FROM attachment_fences
-			WHERE updated_at <= $1
+			WHERE updated_at <= ?1
 			ORDER BY updated_at, host_id, scope
-			LIMIT $2)`, before.UTC(), CleanupBatchSize)
+			LIMIT ?2)`, before.UTC(), CleanupBatchSize)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired attachment fences: %w", err)
 	}

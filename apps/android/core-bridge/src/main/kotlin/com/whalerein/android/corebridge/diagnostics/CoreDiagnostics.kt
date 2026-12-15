@@ -37,7 +37,7 @@ fun newDiagnosticContext(receiver: CoreDiagnosticReceiver): DiagnosticContext =
  */
 fun coreDiagnosticStage(event: String): String = when {
     event.startsWith("configuration_") -> "configuration"
-    event.startsWith("http_") || event.startsWith("mqtt_") -> "transport"
+    event.startsWith("http_") || event.startsWith("ws_") -> "transport"
     event.startsWith("access_request_") ||
         event in setOf("request_receipt_mismatch", "request_state_mismatch") -> "command"
     event == "secure_channel_established" -> "observation"

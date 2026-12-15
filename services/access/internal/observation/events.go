@@ -62,7 +62,7 @@ const (
 	RelayVerify  RelayStage = "verify"
 )
 
-// NoticeStage is one broker connection/subscription boundary.
+// NoticeStage is one WebSocket connection/subscription boundary.
 type NoticeStage string
 
 const (
@@ -73,7 +73,7 @@ const (
 
 // ConnectionRole distinguishes the Host connection from a Device/App-session
 // client connection. Both connection notices and transport facts name the same
-// broker-issued side.
+// Access-issued side.
 type ConnectionRole string
 
 const (
@@ -81,17 +81,17 @@ const (
 	RoleClient ConnectionRole = "client"
 )
 
-// TransportDirection is the one broker-path leg a forwarding fact covers.
+// TransportDirection is the one relay-path leg a forwarding fact covers.
 type TransportDirection string
 
 const (
-	// DirectionHostToBroker is the Host's PUBLISH leg into the broker. Access
-	// does not currently stamp it: it only observes the broker's subscriber
+	// DirectionHostToAccess is the Host's PUBLISH leg into the WebSocket layer. Access
+	// does not currently stamp it: it only observes Access's subscriber
 	// callback, which has no accepted/dropped publish outcome to testify to.
-	DirectionHostToBroker TransportDirection = "host_to_broker"
-	// DirectionBrokerToClient is Access's republish leg toward the admitted
+	DirectionHostToAccess TransportDirection = "host_to_access"
+	// DirectionAccessToClient is Access's republish leg toward the admitted
 	// client connection.
-	DirectionBrokerToClient TransportDirection = "broker_to_client"
+	DirectionAccessToClient TransportDirection = "access_to_client"
 )
 
 // TransportOutcome is the bounded forwarding disposition. It is separate from
@@ -150,7 +150,7 @@ type RelayEvent struct {
 	Outcome  Outcome
 }
 
-// NoticeEvent carries one access_notice record for a broker connection
+// NoticeEvent carries one access_notice record for a WebSocket connection
 // generation.
 type NoticeEvent struct {
 	Connection string
@@ -160,12 +160,12 @@ type NoticeEvent struct {
 	Outcome    Outcome
 }
 
-// TransportEvent carries one access_transport record for a broker forwarding
+// TransportEvent carries one access_transport record for a relay forwarding
 // boundary. Connection is a raw connection reference that the sink tokenizes;
-// no payload, topic, message id or peer address is part of the event.
+// no payload, channel, message id or peer address is part of the event.
 //
 // The contract deliberately gives this event no stream, sequence or watch
-// identity. A transport record therefore attests MQTT transit for one
+// identity. A transport record therefore attests WebSocket transit for one
 // connection generation only; it cannot be joined to a specific stream, and a
 // consumer must report that per-stream ambiguity instead of deriving a stream
 // duration from it.
@@ -260,7 +260,7 @@ func (s *Sink) Notice(event NoticeEvent) {
 	s.emit("access_notice", data)
 }
 
-// Transport records one broker forwarding fact. Only the declared bounded
+// Transport records one relay forwarding fact. Only the declared bounded
 // fields are exported; the connection reference is tokenized in its own
 // domain.
 func (s *Sink) Transport(event TransportEvent) {

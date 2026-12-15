@@ -15,7 +15,7 @@ import (
 
 type nodeTelemetry struct {
 	Version                string
-	MQTTConnections        uint32
+	WSConnections          uint32
 	CPUPercent, MemPercent float64
 }
 
@@ -38,7 +38,7 @@ func metricsAddress(value string) (string, error) {
 }
 
 // machineLoad samples Linux host counters on successive node reports. A
-// platform without procfs can still report MQTT and Host load.
+// platform without procfs can still report transport and Host load.
 type machineLoad struct {
 	fs       procfs.FS
 	enabled  bool
@@ -103,7 +103,7 @@ func nodeSnapshot(readiness *diagnostics.Readiness, counts func() (hosts, connec
 		hosts, connections := counts()
 		cpu, memory := load.sample()
 		return healthy, uint32(hosts), nodeTelemetry{
-			Version: version, MQTTConnections: uint32(connections), CPUPercent: cpu, MemPercent: memory,
+			Version: version, WSConnections: uint32(connections), CPUPercent: cpu, MemPercent: memory,
 		}
 	}
 }

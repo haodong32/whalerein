@@ -129,7 +129,6 @@ class Xcode:
                     {
                         "run_id": "stale" if self.fault == "stale" else "instance",
                         "artifacts": {
-                            "broker": "sha256:fixture-image",
                             "access": hashlib.sha256(b"test access").hexdigest(),
                         },
                     }

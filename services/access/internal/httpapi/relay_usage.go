@@ -1,6 +1,6 @@
 package httpapi
 
-// HTTPS relay metering. Relay usage is the sum of MQTT and Access HTTPS body
+// HTTPS relay metering. Relay usage is the sum of WebSocket and Access HTTPS body
 // bytes, so every authenticated data exchange adds the request and response
 // bytes it actually transferred to the workspace's relay window. The counter
 // runs after the handler returns, never changes the response and never fails
@@ -39,7 +39,6 @@ import (
 // dependency disables metering and leaves every response unchanged.
 type RelayUsageMeter interface {
 	WorkspaceForDevice(ctx context.Context, hostID, deviceID string) (string, error)
-	WorkspaceForHost(ctx context.Context, hostID string) (string, error)
 	RecordRelayBytes(ctx context.Context, workspace string, in, out uint64)
 }
 
@@ -89,7 +88,6 @@ type requestUsage struct {
 
 	mu     sync.Mutex
 	device auth.Identity
-	hostID string
 }
 
 func withRequestUsage(ctx context.Context, usage *requestUsage) context.Context {
@@ -112,32 +110,16 @@ func recordDeviceIdentity(ctx context.Context, identity auth.Identity) {
 	}
 }
 
-// recordHostIdentity stores a Host principal authenticated by a Host-signed
-// data route. No such public route exists in this build (Host enrollment,
-// authority and fence routes are control plane), so the Device path is the
-// only production attribution; the seam stays complete for the Host branch.
-func recordHostIdentity(ctx context.Context, hostID string) {
-	if usage := requestUsageFrom(ctx); usage != nil {
-		usage.setHost(hostID)
-	}
-}
-
 func (u *requestUsage) setDevice(identity auth.Identity) {
 	u.mu.Lock()
 	u.device = identity
 	u.mu.Unlock()
 }
 
-func (u *requestUsage) setHost(hostID string) {
-	u.mu.Lock()
-	u.hostID = hostID
-	u.mu.Unlock()
-}
-
-func (u *requestUsage) principal() (auth.Identity, string) {
+func (u *requestUsage) deviceIdentity() auth.Identity {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.device, u.hostID
+	return u.device
 }
 
 func (u *requestUsage) counts() (uint64, uint64) { return u.in.Load(), u.out.Load() }
@@ -190,19 +172,13 @@ func (s *Server) publishRelayUsage(r *http.Request, usage *requestUsage) {
 }
 
 func (s *Server) relayUsageWorkspace(ctx context.Context, usage *requestUsage, meta *requestMeta) (string, error) {
-	identity, hostID := usage.principal()
-	if hostID != "" {
-		return s.deps.Meter.WorkspaceForHost(ctx, hostID)
-	}
+	identity := usage.deviceIdentity()
 	if identity.DeviceID == "" {
 		return "", nil
 	}
 	// Prefer the Host named by the route so a Device with grants to several
 	// workspaces is charged to the one it just talked to.
-	if routeHostID := meta.params["host_id"]; routeHostID != "" {
-		hostID = routeHostID
-	}
-	return s.deps.Meter.WorkspaceForDevice(ctx, hostID, identity.DeviceID)
+	return s.deps.Meter.WorkspaceForDevice(ctx, meta.params["host_id"], identity.DeviceID)
 }
 
 // usageRequestBody counts request bytes as the handler reads them, so a

@@ -379,7 +379,7 @@ if [ "$E2E_DRY_RUN" = 1 ]; then
     prepare_work_dir
     require_min_free_disk "$E2E_MIN_FREE_BYTES"
     write_tokens
-    read -r ACCESS_PORT INTERNAL_PORT MQTT_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
+    read -r ACCESS_PORT INTERNAL_PORT WS_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
     export WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}
     render_access_config "$E2E_STORAGE_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" \
         "$CFG_MAX_OBJECT" "$CFG_UPLOAD_TIMEOUT" "$E2E_S3_FORCE_PATH_STYLE"
@@ -402,7 +402,7 @@ fi
 # ---------------------------------------------------------------------------
 # Tool and version checks.
 # ---------------------------------------------------------------------------
-for tool in git python3 curl mosquitto dsh node make cc file sed grep awk mktemp perl; do
+for tool in git python3 curl dsh node file sed grep awk mktemp perl; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
 done
 command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1 ||
@@ -423,7 +423,7 @@ fi
 NODE_VERSION=$(node --version)
 [ "$(node -p "process.versions.node.split('.')[0]")" -ge 26 ] ||
     die "Node.js 26 or newer is required by DSH App Server"
-e2e_log "TOOLS mosquitto=$(command -v mosquitto) dsh=$DSH_VERSION node=${NODE_VERSION:-unknown} go=$(go version 2>/dev/null | awk '{print $3}')"
+e2e_log "TOOLS dsh=$DSH_VERSION node=${NODE_VERSION:-unknown} go=$(go version 2>/dev/null | awk '{print $3}')"
 
 # ---------------------------------------------------------------------------
 # Run setup.
@@ -436,14 +436,13 @@ write_tokens
 
 # Ports are checked free immediately before use; each server start retries on a
 # lost bind race with a freshly checked port.
-read -r ACCESS_PORT INTERNAL_PORT MQTT_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
-assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT" "$MQTT_PORT" "$DSH_PORT" "$HOST_METRICS_PORT"
+read -r ACCESS_PORT INTERNAL_PORT WS_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
+assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT" "$WS_PORT" "$DSH_PORT" "$HOST_METRICS_PORT"
 export WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}
-e2e_log "PORTS access=$ACCESS_PORT internal=$INTERNAL_PORT mqtt=$MQTT_PORT dsh=$DSH_PORT host_metrics=$WHALEREIN_HUB_METRICS_ADDR"
+e2e_log "PORTS access=$ACCESS_PORT internal=$INTERNAL_PORT ws=$WS_PORT dsh=$DSH_PORT host_metrics=$WHALEREIN_HUB_METRICS_ADDR"
 
 # Refuse to reuse a COS prefix with existing objects or multipart uploads.
 if [ "$E2E_STORAGE_BACKEND" = s3 ]; then
-    build_broker_plugin
     build_binaries
     PREEXISTING=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) ||
         die "could not inspect the COS prefix"
@@ -459,7 +458,6 @@ if int(match.group(1)) != 0 or int(match.group(2)) != 0:
 PY
     COS_OWNED=1
 else
-    build_broker_plugin
     build_binaries
 fi
 
@@ -529,8 +527,8 @@ trap 'exit 143' TERM
 # ---------------------------------------------------------------------------
 # Start the stack and pair three independent devices.
 # ---------------------------------------------------------------------------
-start_mosquitto
 start_access_checked
+wait_ws_listener
 if [ "$E2E_SCENARIOS" = agent-identity ]; then
     prepare_dsh_model_fixture
 fi

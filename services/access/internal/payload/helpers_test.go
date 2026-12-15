@@ -33,6 +33,7 @@ type fakeStore struct {
 	deletedFn   func(context.Context, string, time.Time) (bool, error)
 	tombstoneFn func(context.Context, time.Time, int) (int64, error)
 	staleFn     func(context.Context, time.Time, int) ([]store.PayloadObject, error)
+	pruneFn     func(context.Context, time.Time, int) (int64, error)
 	readyPageFn func(context.Context, string, int) ([]store.PayloadObject, error)
 	statsFn     func(context.Context, time.Time) (store.PayloadStats, error)
 
@@ -87,16 +88,16 @@ func (f *fakeStore) CancelPayload(ctx context.Context, scope store.PayloadReadSc
 	return f.cancelFn(ctx, scope, now)
 }
 
-func (f *fakeStore) ExpirePayloads(ctx context.Context, ownerID string, now time.Time, limit int) ([]store.PayloadObject, error) {
-	f.expireOwner = ownerID
+func (f *fakeStore) ExpirePayloads(ctx context.Context, scope store.PayloadCleanupScope, now time.Time, limit int) ([]store.PayloadObject, error) {
+	f.expireOwner = scope.OwnerID
 	if f.expireFn == nil {
 		f.t.Fatal("unexpected ExpirePayloads")
 	}
 	return f.expireFn(ctx, now, limit)
 }
 
-func (f *fakeStore) ClaimPayloadCleanup(ctx context.Context, ownerID string, now time.Time, limit int, lease time.Duration) ([]store.PayloadObject, error) {
-	f.claimOwner = ownerID
+func (f *fakeStore) ClaimPayloadCleanup(ctx context.Context, scope store.PayloadCleanupScope, now time.Time, limit int, lease time.Duration) ([]store.PayloadObject, error) {
+	f.claimOwner = scope.OwnerID
 	if f.claimFn == nil {
 		f.t.Fatal("unexpected ClaimPayloadCleanup")
 	}
@@ -117,20 +118,27 @@ func (f *fakeStore) MarkPayloadDeleted(ctx context.Context, id string, now time.
 	return f.deletedFn(ctx, id, now)
 }
 
-func (f *fakeStore) DeletePayloadTombstones(ctx context.Context, ownerID string, before time.Time, limit int) (int64, error) {
-	f.tombstoneOwner = ownerID
+func (f *fakeStore) DeletePayloadTombstones(ctx context.Context, scope store.PayloadCleanupScope, before time.Time, limit int) (int64, error) {
+	f.tombstoneOwner = scope.OwnerID
 	if f.tombstoneFn == nil {
 		f.t.Fatal("unexpected DeletePayloadTombstones")
 	}
 	return f.tombstoneFn(ctx, before, limit)
 }
 
-func (f *fakeStore) StaleReservedPayloads(ctx context.Context, ownerID string, before time.Time, limit int) ([]store.PayloadObject, error) {
-	f.staleOwner = ownerID
+func (f *fakeStore) StaleReservedPayloads(ctx context.Context, scope store.PayloadCleanupScope, before time.Time, limit int) ([]store.PayloadObject, error) {
+	f.staleOwner = scope.OwnerID
 	if f.staleFn == nil {
 		f.t.Fatal("unexpected StaleReservedPayloads")
 	}
 	return f.staleFn(ctx, before, limit)
+}
+
+func (f *fakeStore) PruneStalePayloadReaderLeases(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if f.pruneFn != nil {
+		return f.pruneFn(ctx, before, limit)
+	}
+	return 0, nil
 }
 
 func (f *fakeStore) ReadyPayloadPage(ctx context.Context, ownerID, after string, limit int) ([]store.PayloadObject, error) {

@@ -7,10 +7,10 @@ import (
 )
 
 type profileSource struct {
-	Schema                 string `json:"schema"`
-	DefaultProfile         string `json:"defaultProfile"`
-	BrokerPacketLimitBytes uint64 `json:"brokerPacketLimitBytes"`
-	Profiles               map[string]struct {
+	Schema          string `json:"schema"`
+	DefaultProfile  string `json:"defaultProfile"`
+	FrameLimitBytes uint64 `json:"frameLimitBytes"`
+	Profiles        map[string]struct {
 		WireName            string `json:"wireName"`
 		PacketBytes         uint32 `json:"packetBytes"`
 		PacketOverheadBytes uint32 `json:"packetOverheadBytes"`
@@ -36,8 +36,8 @@ func TestGeneratedTransportProfilesMatchSource(t *testing.T) {
 	if source.DefaultProfile != DefaultTransportProfile {
 		t.Fatalf("default %q != %q", source.DefaultProfile, DefaultTransportProfile)
 	}
-	if source.BrokerPacketLimitBytes != BrokerPacketLimitBytes {
-		t.Fatalf("broker limit %d != %d", source.BrokerPacketLimitBytes, BrokerPacketLimitBytes)
+	if source.FrameLimitBytes != FrameLimitBytes {
+		t.Fatalf("frame limit %d != %d", source.FrameLimitBytes, FrameLimitBytes)
 	}
 	if len(source.Profiles) != len(TransportProfileNames()) {
 		t.Fatalf("profile count %d != %d", len(source.Profiles), len(TransportProfileNames()))

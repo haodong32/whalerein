@@ -30,7 +30,6 @@ class RustScenario(AccessEnvironment):
         self.model = model
         self.host_key = secrets.token_hex(32)
         self.metrics_address = None
-        self.mqtt_port = 1883
         self.hub_directory = directory / "hub"
         self.hub_database = self.hub_directory / "host" / "hub-state.sqlite"
         self.owner_directory = directory / "owner"
@@ -50,12 +49,39 @@ class RustScenario(AccessEnvironment):
 
     def close(self):
         try:
+            self.access.output.flush()
+            self.access.output.seek(0)
+            reports = Path("/reports")
+            if reports.is_dir():
+                (reports / f"access-{self.schema}.log").write_text(
+                    self.access.output.read(), encoding="utf-8"
+                )
+                try:
+                    self.plugin.output.flush()
+                    self.plugin.output.seek(0)
+                    (reports / f"host-{self.schema}.log").write_text(
+                        self.plugin.output.read(), encoding="utf-8"
+                    )
+                except (OSError, ValueError, AttributeError):
+                    pass
+                try:
+                    import shutil
+                    source = self.env["WHALEREIN_DATABASE_PATH"]
+                    shutil.copyfile(source, reports / f"access-{self.schema}.db")
+                    for suffix in ("-wal", "-shm"):
+                        if Path(source + suffix).is_file():
+                            shutil.copyfile(source + suffix, reports / f"access-{self.schema}.db{suffix}")
+                except (OSError, KeyError, ValueError):
+                    pass
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
             super().close()
         finally:
             self._source.close()
 
-    def start_plugin(self, *, broker_url=None, extra_env=None):
-        endpoint = urlsplit(broker_url or getattr(self, "tls_url", f"mqtt://127.0.0.1:{self.mqtt_port}"))
+    def start_plugin(self, *, ws_url=None, extra_env=None):
+        endpoint = urlsplit(ws_url or self.ws_url)
         owner = self.owner_directory
         # A restarted Host must never pick up a file left by a stopped owner.
         for name in ("owner-command.json", "owner-reply.json", "owner-reply.tmp", "invitation-0.txt"):
@@ -67,8 +93,9 @@ class RustScenario(AccessEnvironment):
             "WHALEREIN_HUB_DISPLAY_NAME": "WhaleRein integration Host",
             "WHALEREIN_HUB_OS": platform.system(),
             "WHALEREIN_HUB_HOST_KEY_HEX": self.host_key,
-            "WHALEREIN_HUB_MQTT": f"{endpoint.hostname}:{endpoint.port}",
-            "WHALEREIN_HUB_MQTT_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
+            "WHALEREIN_HUB_WS_URL": ws_url or self.ws_url,
+            "WHALEREIN_HUB_WS_USER": f"host:{self.host}",
+            "WHALEREIN_HUB_WS_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
             "WHALEREIN_HUB_ACCESS": "http://127.0.0.1:18080",
             "WHALEREIN_DSH_HOME": str(self.directory / "source" / "dsh-home"),
             "WHALEREIN_DSH_BUNDLE": str(ROOT / "host/plugins/dsh-app-server"),
@@ -81,8 +108,8 @@ class RustScenario(AccessEnvironment):
         if policy.get("chunk") is not None:
             environment["WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES"] = str(policy["chunk"])
             environment["WHALEREIN_FIXTURE_ATTACHMENT_PULL_COUNTS"] = str(self.directory / "native-attachment-pulls")
-        if endpoint.scheme == "mqtts":
-            environment["WHALEREIN_HUB_MQTT_CA_FILE"] = str(self.tls_ca)
+        if endpoint.scheme == "wss":
+            environment["WHALEREIN_HUB_WS_CA"] = str(self.ws_ca)
         if self.metrics_address:
             environment["WHALEREIN_HUB_METRICS_ADDR"] = self.metrics_address
         self.plugin = Process(
@@ -109,8 +136,29 @@ class RustScenario(AccessEnvironment):
         return self.owner("invite")
 
     def pair(self, namespace="client", *, invitation=None):
-        device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
-        return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
+        device = Device(self.directory, namespace, ca_certificate=getattr(self, "ws_ca", None))
+        try:
+            return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
+        except Exception as error:
+            # Surface the Access log for this case: a paired-device timeout is
+            # otherwise indistinguishable from a fixture race.
+            tail = ""
+            try:
+                self.access.output.flush()
+                self.access.output.seek(0)
+                tail = "\n".join(self.access.output.read().splitlines()[-12:])
+            except (OSError, ValueError):
+                pass
+            try:
+                reports = Path("/reports")
+                if reports.is_dir():
+                    (reports / ("pair-failure-" + uuid4().hex + ".txt")).write_text(
+                        f"error: {error}\n\nACCESS LOG TAIL:\n{tail}\n",
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
+            raise AssertionError(f"{error}\nACCESS LOG TAIL:\n{tail}") from error
 
     def pair_device(self, device, invitation):
         if self.owner("snapshot")["pairing_requests"]:

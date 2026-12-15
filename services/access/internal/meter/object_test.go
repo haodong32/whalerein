@@ -29,14 +29,14 @@ func TestRecordObjectDownloadAddsToTheObjectMinuteWindow(t *testing.T) {
 		t.Fatalf("batches = %d", len(reporter.batches))
 	}
 	var objectOut uint64
-	for _, sample := range reporter.batches[0].GetSamples() {
-		if sample.GetMeter() != ObjectMeter {
+	for _, sample := range reporter.batches[0] {
+		if sample.Meter != ObjectMeter {
 			continue
 		}
-		if sample.GetBytesIn() != 0 {
-			t.Fatalf("object bytes_in = %d", sample.GetBytesIn())
+		if sample.BytesIn != 0 {
+			t.Fatalf("object bytes_in = %d", sample.BytesIn)
 		}
-		objectOut += sample.GetBytesOut()
+		objectOut += sample.BytesOut
 	}
 	if objectOut != 130 {
 		t.Fatalf("object reported = %d, want 130", objectOut)

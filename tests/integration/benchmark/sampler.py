@@ -1,6 +1,6 @@
 """Environment evidence sampling.
 
-Samples the *existing* established MQTT sockets at a low fixed frequency,
+Samples the *existing* established WebSocket sockets at a low fixed frequency,
 together with qdisc deltas, Node runtime/event-loop delay, available Access
 runtime counters, and effective CPU/memory use. TCP connect probes remain
 startup controls only and never stand in for continuous RTT or bandwidth.
@@ -26,7 +26,7 @@ try:  # POSIX-only accounting; Windows hosts report it as unsupported.
 except ImportError:  # pragma: no cover - exercised on Windows only.
     resource = None
 
-MQTT_PORT = 1883
+WS_PORT = 18080
 
 
 # ---------------------------------------------------------------------------
@@ -79,8 +79,8 @@ def parse_ss(text):
     return sockets
 
 
-def mqtt_sockets(sockets, *, port=MQTT_PORT):
-    """Keep established sockets that belong to the benchmark MQTT port."""
+def ws_sockets(sockets, *, port=WS_PORT):
+    """Keep established sockets that belong to the benchmark WebSocket port."""
     result = []
     for socket in sockets:
         if socket.get("state") != "ESTAB":
@@ -92,7 +92,7 @@ def mqtt_sockets(sockets, *, port=MQTT_PORT):
 
 
 def socket_role(socket, *, host_address, client_address):
-    """Classify a socket by the endpoint address that owns the broker peer."""
+    """Classify a socket by the endpoint address that owns the relay peer."""
     for address, role in ((host_address, "host"), (client_address, "client")):
         if not address:
             continue
@@ -383,7 +383,7 @@ class EnvironmentSampler:
         if self.socket_probe is None:
             return []
         try:
-            sockets = mqtt_sockets(parse_ss(self.socket_probe()))
+            sockets = ws_sockets(parse_ss(self.socket_probe()))
         except Exception:  # noqa: BLE001
             return []
         samples = []

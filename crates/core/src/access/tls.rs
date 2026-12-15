@@ -10,7 +10,7 @@
 //!   nothing else. This is the usual `--cacert` semantics used by curl, Git,
 //!   Go and requests: a custom bundle *replaces* the default roots.
 //!
-//! Both modes produce one `rustls::ClientConfig`; HTTPS and MQTT therefore
+//! Both modes produce one `rustls::ClientConfig`; HTTPS and WebSocket therefore
 //! share the same trust decision and cannot drift apart.
 
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use super::AccessError;
 
 /// Build the TLS client configuration for one trust mode.
 ///
-/// `alpn` is empty for HTTPS (HTTP/1.1) and carries the MQTT protocol for the
+/// `alpn` is empty for HTTPS (HTTP/1.1) and the WebSocket transport uses the
 /// device connection.
 pub(crate) fn client_config(
     ca_pem: Option<&[u8]>,
@@ -169,8 +169,8 @@ mod tests {
 
     #[test]
     fn custom_mode_uses_only_the_supplied_bundle() {
-        let config = client_config(Some(TEST_CA), None, &["mqtt".to_owned()]).unwrap();
-        assert_eq!(config.alpn_protocols, vec![b"mqtt".to_vec()]);
+        let config = client_config(Some(TEST_CA), None, &[]).unwrap();
+        assert!(config.alpn_protocols.is_empty());
         assert_eq!(certificate(TEST_CA).len(), 1);
     }
 

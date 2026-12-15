@@ -183,12 +183,12 @@ impl Core {
         }
     }
 
-    pub(super) fn mqtt_override(&self) -> Option<String> {
+    pub(super) fn ws_override(&self) -> Option<String> {
         #[cfg(test)]
         {
             self.instance
                 .is_none()
-                .then(crate::api::config::mqtt_url_from_env)
+                .then(crate::api::config::ws_url_from_env)
                 .flatten()
         }
         #[cfg(not(test))]
@@ -221,11 +221,13 @@ impl Core {
             connections: Arc::new(crate::connection::HostConnections::new()),
             attachments: Arc::new(crate::attachments::Downloads::new()),
             source_catalogs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            authority_deliveries: Arc::new(Mutex::new(std::collections::HashMap::new())),
             instance,
             platform_roots: platform_roots.map(Arc::new),
             http_pool: Arc::new(Mutex::new(None)),
             regional_renewal_lock: Arc::new(tokio::sync::Mutex::new(())),
             regional_renewal_in_flight: Arc::new(AtomicBool::new(false)),
+            node_probe: Arc::new(super::NodeProbeState::new()),
             #[cfg(all(test, unix))]
             fail_waiting_marker: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -516,14 +518,14 @@ impl Core {
         }
     }
 
-    pub(crate) fn mqtt_settings(&self, config: &PersistedConfig) -> CoreResult<MqttSettings> {
-        let override_url = self.mqtt_override().or_else(|| config.mqtt_url.clone());
+    pub(crate) fn ws_settings(&self, config: &PersistedConfig) -> CoreResult<WsSettings> {
+        let override_url = self.ws_override().or_else(|| config.ws_url.clone());
         let settings = match override_url {
-            Some(url) => MqttSettings::parse(&url)?,
+            Some(url) => WsSettings::parse(&url)?,
             None => {
                 let access = Url::parse(&config.access_url)
                     .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
-                MqttSettings::from_access_url(&access)?
+                WsSettings::from_access_url(&access)?
             }
         };
         Ok(settings

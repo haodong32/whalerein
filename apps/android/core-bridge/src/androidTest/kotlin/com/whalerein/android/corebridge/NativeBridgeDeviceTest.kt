@@ -194,7 +194,7 @@ class NativeBridgeDeviceTest {
         assertTrue(
             TlsPolicy.validateStandaloneTarget("https://user@access.example") is TlsPolicy.Result.Rejected,
         )
-        // A real Cloud local HTTPS/MQTT journey and a deliberately wrong CA or
+        // A real Cloud local HTTPS/WebSocket journey and a deliberately wrong CA or
         // hostname need the local Cloud stack and remain a separate case.
         assertTrue(CoreProvenance.androidRedirectUri.startsWith("https://"))
         assertNotNull(context.filesDir)

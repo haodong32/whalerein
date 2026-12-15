@@ -1,0 +1,357 @@
+// Package revocations consumes Central's monotonic revocation log.
+//
+// One authenticated read is the only Cloud-to-Access revoke channel. The node
+// persists a cursor, commits the local fence before it closes the matching
+// connections, and refuses new managed sessions when it cannot prove the
+// cursor is fresh. There is no outbox, digest or acknowledgement.
+package revocations
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
+)
+
+// revocationOverlap re-reads a bounded window behind the durable cursor so a
+// lower sequence that commits after a higher one cannot be skipped.
+const revocationOverlap int64 = 100
+
+// Revocation kinds applied by this node.
+const (
+	sessionRevokedKind = "session_revoked"
+	hostRemovedKind    = "host_removed"
+	deviceRevokedKind  = "device_revoked"
+)
+
+const (
+	// DefaultInterval is the pull cadence. It is shorter than the freshness
+	// window so a transient failure never immediately fences every login.
+	DefaultInterval = 5 * time.Second
+	// DefaultFreshWindow is how long a proven cursor stays usable. A node that
+	// cannot refresh it within this window fails closed.
+	DefaultFreshWindow = 60 * time.Second
+	// DefaultTimeout bounds one page request.
+	DefaultTimeout = 10 * time.Second
+	// pageSize is the bounded page requested from Central.
+	pageSize = 256
+	// maxBody bounds one page response.
+	maxBody = 1 << 20
+)
+
+// ErrUnavailable reports an incompletely configured client.
+var ErrUnavailable = errors.New("revocations: client is not configured")
+
+// ErrRevocationGap reports that Central compacted the revocation log past this
+// node's durable cursor, so at least one permanent revocation was deleted
+// before the node observed it. The page is refused without advancing the cursor
+// or the freshness timestamp; the node fails closed until it is rebuilt or
+// re-enrolled and can no longer admit the removed Host or revoked Device.
+var ErrRevocationGap = errors.New("revocations: log was compacted past the local cursor")
+
+// Fence is the durable local state the client owns.
+type Fence interface {
+	RevocationCursor(ctx context.Context) (int64, time.Time, error)
+	FenceRevocations(ctx context.Context, entries []store.RevocationEntry) error
+	AdvanceRevocationCursor(ctx context.Context, seq int64, at time.Time) error
+}
+
+// Applier closes the live connections of one fenced session. It runs only after
+// the fence commit, so a racing admission is already refused.
+type Applier interface {
+	EndRevokedSession(ctx context.Context, sessionID string, revision int64) error
+}
+
+// CommandApplier optionally enforces durable Host removals and Device grant
+// revocations carried on the same monotonic revocation log.
+type CommandApplier interface {
+	RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error
+	RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error
+}
+
+// Config wires the client.
+type Config struct {
+	BaseURL     string
+	Token       string
+	NodeID      string
+	Interval    time.Duration
+	FreshWindow time.Duration
+	Timeout     time.Duration
+	Now         func() time.Time
+	HTTP        *http.Client
+}
+
+// Client polls the revocation log and tracks cursor freshness.
+type Client struct {
+	cfg            Config
+	fence          Fence
+	applier        Applier
+	commandApplier CommandApplier
+	onApplied      func()
+	logger         *slog.Logger
+	http           *http.Client
+
+	syncedAt atomic.Int64
+}
+
+// SetCommandApplier installs the optional Host-removal and Device-revocation
+// applier and an optional callback triggered when any entry is enforced.
+func (c *Client) SetCommandApplier(applier CommandApplier, onApplied func()) {
+	if c == nil {
+		return
+	}
+	c.commandApplier = applier
+	c.onApplied = onApplied
+}
+
+// New validates the client and seeds freshness from the durable cursor.
+func New(ctx context.Context, cfg Config, fence Fence, applier Applier, logger *slog.Logger) (*Client, error) {
+	if strings.TrimSpace(cfg.BaseURL) == "" || cfg.Token == "" || cfg.NodeID == "" {
+		return nil, ErrUnavailable
+	}
+	if fence == nil {
+		return nil, fmt.Errorf("%w: fence is required", ErrUnavailable)
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = DefaultInterval
+	}
+	if cfg.FreshWindow <= 0 {
+		cfg.FreshWindow = DefaultFreshWindow
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = DefaultTimeout
+	}
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: cfg.Timeout}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	client := &Client{cfg: cfg, fence: fence, applier: applier, logger: logger, http: cfg.HTTP}
+	if _, syncedAt, err := fence.RevocationCursor(ctx); err == nil && syncedAt.UnixMilli() > 0 {
+		client.syncedAt.Store(syncedAt.UnixMilli())
+	}
+	return client, nil
+}
+
+// Fresh reports whether this node proved its cursor current recently enough to
+// admit a new managed session.
+func (c *Client) Fresh(now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	syncedAt := c.syncedAt.Load()
+	if syncedAt <= 0 {
+		return false
+	}
+	return now.Sub(time.UnixMilli(syncedAt)) <= c.cfg.FreshWindow
+}
+
+// Run polls until the context ends. The first poll runs immediately so a
+// restarted node does not refuse logins longer than one request.
+func (c *Client) Run(ctx context.Context) {
+	ticker := time.NewTicker(c.cfg.Interval)
+	defer ticker.Stop()
+	for {
+		if err := c.Sync(ctx); err != nil && ctx.Err() == nil {
+			c.logger.Warn("revocation sync failed", "error", err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// Sync drains bounded pages from Central. The fence commits before any
+// connection is closed, and the cursor advances only after every close
+// succeeds.
+func (c *Client) Sync(ctx context.Context) error {
+	since, _, err := c.fence.RevocationCursor(ctx)
+	if err != nil {
+		return err
+	}
+	// Cloud assigns the sequence at INSERT time, so a slow transaction can
+	// commit a lower sequence after a later one was already observed. Re-read a
+	// bounded overlap and rely on the idempotent fence so such an entry is not
+	// skipped permanently.
+	readFrom := since - revocationOverlap
+	if readFrom < 0 {
+		readFrom = 0
+	}
+	const maxPagesPerSync = 16
+	appliedNew := false
+	for attempt := 0; attempt < maxPagesPerSync; attempt++ {
+		page, err := c.fetch(ctx, readFrom)
+		if err != nil {
+			return err
+		}
+		// A compaction watermark past the cursor proves an entry was permanently
+		// deleted before this node applied it. Refuse the page: advancing the
+		// cursor or syncedAt here would report a fresh, complete fence while the
+		// removed Host or revoked Device stays admitted.
+		//
+		// Do not infer gaps from seq continuity: PostgreSQL bigserial rollbacks
+		// and environment-filtered pages legitimately leave unused sequence IDs.
+		if since > 0 && page.CompactedThrough > since {
+			return fmt.Errorf("%w: cursor=%d compactedThrough=%d",
+				ErrRevocationGap, since, page.CompactedThrough)
+		}
+		rawEntries := page.Entries
+		next := page.Next
+		var sessionEntries []store.RevocationEntry
+		for _, entry := range rawEntries {
+			switch entry.Kind {
+			case sessionRevokedKind:
+				sessionEntries = append(sessionEntries, store.RevocationEntry{
+					Seq: entry.Seq, Kind: entry.Kind, TargetID: entry.TargetID, MinRevision: entry.MinRevision,
+				})
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			case hostRemovedKind:
+				if c.commandApplier == nil {
+					// Without an applier the removal can never be enforced. Refuse
+					// the page instead of advancing the cursor past it.
+					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
+						ErrUnavailable, entry.Kind, entry.Seq)
+				}
+				var payload struct {
+					OperationID string          `json:"operationId"`
+					Target      json.RawMessage `json:"target"`
+				}
+				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+					return fmt.Errorf("revocations: invalid host_removed payload at seq %d: %w", entry.Seq, err)
+				}
+				if err := c.commandApplier.RemoveHostFromLog(ctx, entry.TargetID, payload.OperationID, payload.Target); err != nil {
+					return fmt.Errorf("revocations: remove host: %w", err)
+				}
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			case deviceRevokedKind:
+				if c.commandApplier == nil {
+					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
+						ErrUnavailable, entry.Kind, entry.Seq)
+				}
+				var payload struct {
+					WorkspaceID string `json:"workspaceId"`
+					HostID      string `json:"hostId"`
+					DeviceID    string `json:"deviceId"`
+				}
+				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+					return fmt.Errorf("revocations: invalid device_revoked payload at seq %d: %w", entry.Seq, err)
+				}
+				if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
+					return fmt.Errorf("revocations: revoke device: %w", err)
+				}
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			default:
+				c.logger.Warn("revocations: unknown kind skipped", "kind", entry.Kind, "target", entry.TargetID)
+			}
+		}
+		if len(sessionEntries) > 0 {
+			if err := c.fence.FenceRevocations(ctx, sessionEntries); err != nil {
+				return fmt.Errorf("revocations: commit fence: %w", err)
+			}
+			for _, entry := range sessionEntries {
+				if c.applier == nil {
+					continue
+				}
+				if err := c.applier.EndRevokedSession(ctx, entry.TargetID, entry.MinRevision); err != nil {
+					return fmt.Errorf("revocations: close session: %w", err)
+				}
+			}
+		}
+		if next > since {
+			since = next
+		}
+		now := c.cfg.Now()
+		if err := c.fence.AdvanceRevocationCursor(ctx, since, now); err != nil {
+			return fmt.Errorf("revocations: advance cursor: %w", err)
+		}
+		c.syncedAt.Store(now.UnixMilli())
+		if len(rawEntries) < pageSize || next <= readFrom {
+			break
+		}
+		readFrom = next
+	}
+	if appliedNew && c.onApplied != nil {
+		c.onApplied()
+	}
+	return nil
+}
+
+type logEntry struct {
+	Seq         int64           `json:"seq"`
+	Kind        string          `json:"kind"`
+	TargetID    string          `json:"targetId"`
+	MinRevision int64           `json:"minRevision"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+// revocationPage is one decoded Central page. CompactedThrough is additive:
+// an older Central omits it and the decoder leaves it zero, which keeps first
+// syncs and test fixtures tolerant without weakening the gap rule above.
+type revocationPage struct {
+	Entries          []logEntry `json:"entries"`
+	Next             int64      `json:"next"`
+	CompactedThrough int64      `json:"compactedThrough"`
+}
+
+func (c *Client) fetch(ctx context.Context, since int64) (revocationPage, error) {
+	endpoint, err := url.Parse(strings.TrimRight(c.cfg.BaseURL, "/") + "/api/v1/nodes/revocations")
+	if err != nil {
+		return revocationPage{}, err
+	}
+	query := endpoint.Query()
+	query.Set("nodeId", c.cfg.NodeID)
+	query.Set("since", strconv.FormatInt(since, 10))
+	query.Set("limit", strconv.Itoa(pageSize))
+	endpoint.RawQuery = query.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return revocationPage{}, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	request.Header.Set("Accept", "application/json")
+	response, err := c.http.Do(request)
+	if err != nil {
+		return revocationPage{}, fmt.Errorf("revocations: request: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return revocationPage{}, fmt.Errorf("revocations: endpoint returned %d", response.StatusCode)
+	}
+	var page revocationPage
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	if err != nil {
+		return revocationPage{}, err
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return revocationPage{}, fmt.Errorf("revocations: decode page: %w", err)
+	}
+	if page.CompactedThrough < 0 {
+		return revocationPage{}, errors.New("revocations: invalid compaction watermark")
+	}
+	if page.Next < since {
+		return revocationPage{}, errors.New("revocations: cursor moved backwards")
+	}
+	return page, nil
+}

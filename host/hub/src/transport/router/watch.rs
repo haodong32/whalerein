@@ -32,7 +32,7 @@ impl FixtureFrameDrop {
 
 #[cfg(feature = "test-support")]
 #[derive(Default)]
-pub(super) struct FixtureWatchDrops {
+pub(crate) struct FixtureWatchDrops {
     pub(super) history: FixtureFrameDrop,
     pub(super) delta: FixtureFrameDrop,
 }

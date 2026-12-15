@@ -1,6 +1,6 @@
 //! Private session observation owner.
 //!
-//! One observation owns the profile OS watch lease, the single device MQTT
+//! One observation owns the profile OS watch lease, the single device WebSocket
 //! subscription and the conversation baseline. Conversation and Questions are
 //! reconciled independently, so a failed or unsupported history facet never
 //! blocks question readiness. The public handle only delivers typed
@@ -107,7 +107,7 @@ fn watch_fatal(error: &CoreError) -> bool {
 
 /// One active observation per client instance, including across processes.
 ///
-/// Two CLI processes share one MQTT client id, so the later connection would
+/// Two CLI processes share one device connection id, so the later connection would
 /// silently replace the earlier subscription. An instance-scoped OS lock makes
 /// the conflict deterministic: the second observation fails with `conflict`
 /// while unrelated commands such as `send` keep working. The lock is released
@@ -825,7 +825,7 @@ async fn run_connection(
     cancellation: &Cancellation,
     questions: Option<&watch::Sender<Option<QuestionSignal>>>,
 ) -> CoreResult<End> {
-    // Ordering: open and prepare the one authorized MQTT connection first, then
+    // Ordering: open and prepare the one authorized WebSocket connection first, then
     // negotiate Noise on its query lane, then attach the observation's control
     // and preview receivers before WatchSession can produce events.
     let regional = core.cloud_transport().await?;
@@ -1101,7 +1101,7 @@ async fn run_connection(
         }
         std::future::pending().await
     };
-    // A denied grant can make the Broker drop MQTT requests without a
+    // A denied grant can make Access drop WebSocket requests without a
     // reply. The Access answer must end the observation even in that case.
     let result = tokio::select! {
         biased;
@@ -1316,7 +1316,7 @@ async fn conversation_loop(
             }
             received = live_rx.recv(), if live_open => {
                 let Some(queued_event) = received else {
-                    // The live sender ended with the same MQTT task that owns
+                    // The live sender ended with the same WebSocket task that owns
                     // control; control completion determines the loop's end.
                     live_open = false;
                     continue;
@@ -1374,13 +1374,13 @@ async fn conversation_loop(
                 }
             }
             _ = interval.tick() => {
-                // A replacement broker session cannot carry this observation:
+                // A replacement WebSocket session cannot carry this observation:
                 // its generation, subscriptions and stream are gone.
                 if connection.generation() != connection_generation {
                     pump.finish().await;
                     return Ok(End::Reconnect);
                 }
-                // The read-only version check uses the authenticated MQTT
+                // The read-only version check uses the authenticated WebSocket
                 // connection. The managed authority signal races this loop.
                 let failure = error.lock().expect("watch error mutex").take();
                 if let Some(failure) = failure {

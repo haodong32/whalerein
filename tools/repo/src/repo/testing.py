@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -164,10 +165,10 @@ def run(root, projects, runner, request, output=None):
                 scope.setdefault("errors", [])
                 if scope.get("exit_code") not in (None, 0, 5):
                     scope["errors"].append("Native test command exited " + str(scope["exit_code"]))
+                if scope.get("exit_code") == 3 and not scope["tests"]:
+                    blocked_flag.set()
                 if scope.get("exit_code") == 130:
                     stop_event.set()
-                if scope.get("exit_code") == 127:
-                    blocked_flag.set()
                 for case in scope["tests"]:
                     case["id"] = project.id + "::" + case["id"]
                     case["kind"] = "unit"
@@ -237,7 +238,11 @@ def run(root, projects, runner, request, output=None):
         lanes.setdefault(project.kind, []).append(project)
 
     try:
-        if len(lanes) <= 1 or request.list_only:
+        # Unit lanes run sequentially by default: threaded spawns intermittently
+        # fail to exec tools that exist on this platform. Opt in to the old
+        # per-language thread pool with WHALEREIN_PARALLEL_UNIT_LANES=1.
+        parallel_lanes = os.environ.get("WHALEREIN_PARALLEL_UNIT_LANES") == "1"
+        if len(lanes) <= 1 or request.list_only or not parallel_lanes:
             for project in projects:
                 scopes.append(run_project(project))
         else:

@@ -220,16 +220,16 @@ func TestScopedGrantRetryLeavesANewerGenerationUntouched(t *testing.T) {
 	}
 }
 
-func TestDeviceRevocationPendingWhenBrokerIsUnavailableThenRetries(t *testing.T) {
+func TestDeviceRevocationPendingWhenRelayIsUnavailableThenRetries(t *testing.T) {
 	service, fs, _, presence, _, enforcer := newServiceWithFakes(t)
 	ctx := context.Background()
 	fs.devices["d1"] = store.Device{DeviceID: "d1"}
 	fs.grants[grantKey("h1", "d1")] = true
 	connection := store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "epoch-a", ID: 3}, ClientID: "whalerein-device-d1"}
 	presence.connections = map[string][]store.ScopeConnection{"d1": {connection}}
-	enforcer.err = errors.New("broker unavailable")
+	enforcer.err = errors.New("relay unavailable")
 	if err := service.RevokeDevice(ctx, "d1"); err == nil {
-		t.Fatal("a Broker failure was hidden")
+		t.Fatal("a Relay failure was hidden")
 	}
 	if fs.grants[grantKey("h1", "d1")] {
 		t.Fatal("the durable revocation was rolled back")

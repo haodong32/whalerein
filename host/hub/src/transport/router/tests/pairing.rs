@@ -61,7 +61,7 @@ async fn standalone_approval_resumes_the_same_grant_after_host_restart() {
         whalerein_proto::ErrorCode::InvalidArgument as i32
     );
     assert!(hub.transport_peer(&id).unwrap().is_none());
-    claim.noise_message.clear();
+    claim.handshake_message.clear();
     claim.grant_generation = 1;
     claim.phase = PairingPhase::Commit as i32;
     for _ in 0..2 {

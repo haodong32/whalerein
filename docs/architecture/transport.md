@@ -1,0 +1,72 @@
+# WebSocket transport
+
+Access terminates the client data plane itself over WebSocket, with channel
+routing and presence handled in-process.
+
+## Listener and handshake
+
+One listener serves `wss://{node}/v1/ws` with the `whalerein.v1` subprotocol. The
+handler is mounted on Access's public HTTPS handler, so a node needs exactly one
+public port; a dedicated `ws.listen` is optional and exists for tests and local
+development.
+Access verifies the signed App-session permit or the per-enrollment Host
+credential from the `Authorization` header before the upgrade; credentials
+never travel in the URL or a log. A failed handshake is an HTTP 401 and the
+socket is never upgraded. The verified principal is bound to the connection and
+every subscribe and publish is authorized against live grants and enrollment
+state, so a client can never name a foreign channel. A Device connecting to
+`wss://{node}/v1/ws?host_id=<id>` is auto-subscribed to its authorized channels
+for that Host at upgrade time (0-RTT), eliminating the initial `SUBSCRIBE` round
+trip. Keepalive uses native RFC 6455 WebSocket Ping/Pong control frames rather
+than application-layer ping frames.
+
+A connection may outlive one five-minute permit only by sending a `REAUTH`
+frame with a fresh permit for the same session. Access enforces the deadline on
+a timer and refuses every non-`REAUTH` frame once the permit expires; a
+`REAUTH` that arrives inside the short reauthentication grace can still extend
+the deadline. Otherwise Access closes with 4401 and a failed or foreign reauth
+with 4402. Revocation closes with 4403 only after the durable local fence
+commits. An unanswered keepalive closes with 4409 (retryable idle timeout) and
+a slow consumer with 4408. A request the principal is not allowed to make is
+refused with an ACK `forbidden` without closing the socket (or closed with 4400
+when the connection cannot continue); a transient authority-store failure closes
+with 1011 and is retryable. 4403 is reserved for a durable revocation.
+
+Admission is bounded twice: `ws.max_connections_per_ip` counts the
+trusted-proxy-resolved client address (never the raw peer behind an ingress)
+and `ws.max_connections_per_principal` counts sockets per Host or device
+session. Slots are reserved before the upgrade and released by the connection's
+single cleanup path, including for a peer that stops reading.
+
+## Frames and channels
+
+Frames are length-framed binary protobuf envelopes carrying a type, channel,
+optional correlation id, monotonic `message_id`, deadline and the existing
+payload message. Canonical channels are `host/{h}/request`,
+`/result`, `/event`, `/live`, `host/{h}/device/{d}/...`, `presence/{h}` and
+`presence/device/{d}`.
+
+`presence/{h}` is server-published only: a client publish is refused and a
+presence body is exactly one byte (0 offline, 1 online). The `whalerein.v1.WsFrame`
+protobuf envelope defines a single `reliable` flag bit; any other flag bit is a
+protocol error, not an ignorable extension. Deliveries on channels
+ending in `/live` are best effort. Every other delivery
+carries a `message_id` and must be acknowledged within the connection's
+pending-ACK budget; over a single ordered TCP/WebSocket stream there is no
+same-connection retry loop or 10-minute receiver dedupe cache. A slow or
+unresponsive consumer is disconnected (`4408` / `4409`) rather than buffering
+without bound.
+
+## Presence, metering and revocation
+
+The connection registry is the single presence source: the first connection of
+a principal marks it online and the last disconnect marks it offline. Presence
+is server-published only: a client publish to a `presence/...` channel is
+refused with a `forbidden` ACK and never fans out. Presence bodies are one
+content-free byte (0 offline, 1 online); any other body is
+outside the contract and is ignored without parsing, so a peer can never drive
+Host state by publishing to a presence channel. Metering
+reads per-direction byte counters from the same connections. Revocation pulls a
+monotonic log, commits the local fence, kicks matching connections and only
+then records the receipt; a node whose cursor is not provably fresh refuses new
+managed sessions.

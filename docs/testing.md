@@ -5,7 +5,7 @@
 | Scope | Covers | Environment |
 |---|---|---|
 | Unit | Module behavior, validation, state transitions and errors. | Native toolchains and isolated fixtures. |
-| Integration | Protocol compatibility, PostgreSQL, broker transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
+| Integration | Protocol compatibility, SQLite storage, WebSocket transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
 | Release | Target DSH versions/configurations, platform SecretStore, production TLS and deployment. | Actual target environments. |
 
 Pinned Linux integration covers the repository's test profiles. Release
@@ -16,7 +16,7 @@ provenance details.
 ## Test layer placement
 
 Default to unit tests. Add an integration test only when a behavior cannot be
-proven without a real cross-process boundary, PostgreSQL, Mosquitto, or the real
+proven without a real cross-process boundary, PostgreSQL, the WebSocket data plane, or the real
 DSH/browser runtime, and place it in the lightest leaf that can falsify the
 risk:
 
@@ -24,8 +24,8 @@ risk:
 |---|---|---|
 | Unit (default) | Validation, exit/error codes, HTTP contracts (`httptest`), quotas/expiry (fake clock), local SQLite cache recovery, state transitions, redaction, codec budgets. | Valid primary evidence for acceptance criteria; do not duplicate in integration. |
 | `protocol-vectors` | Cross-language Protobuf/SIGMA-I wire vectors and schema compatibility. | Offline; no services. |
-| `storage` / `transport` | Real PostgreSQL transactions/migrations; real Mosquitto broker, TLS and broker-plugin enforcement. | Single infrastructure boundary. |
-| `chain` | Multi-process CLI ↔ Access ↔ Broker ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
+| `storage` / `transport` | Real PostgreSQL transactions/migrations; the real WebSocket data plane, TLS, handshake and in-process channel enforcement. | Single infrastructure boundary. |
+| `chain` | Multi-process CLI ↔ Access ↔ WebSocket ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
 | `native-dsh` | Real DSH adapter contracts, real DSH streaming/approval/recovery, Playwright browser UI, bundle provenance. | Highest cost; do not duplicate generic protocol, pairing, revocation or state-machine matrices here. |
 
 - Test cross-cutting middleware (auth/revocation, deduplication, redaction) once
@@ -51,7 +51,7 @@ Choose integration targets by changed behavior, not directory count:
 
 - Protobuf schema, serialization or cross-language bindings: `./repo check proto` and `./repo test protocol`.
 - Storage transactions, persistence or migrations: `./repo test storage`.
-- MQTT/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
+- WebSocket/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
 - CLI/Access/Host request flow, approval, deduplication or recovery: `./repo test chain --only TEXT` during iteration, then `./repo test chain`.
 - Real DSH adapter, session or browser interactions: `./repo test native-dsh`.
 - Complete Linux integration (`./repo test integration`): reserve for release validation or cross-group risks that narrower targets cannot prove.
@@ -64,9 +64,13 @@ Operational rules:
 - Prefer known case names or source searches over `--list` (which can compile
   Rust or build an integration image).
 - Bare `./repo test` runs all registered unit projects (including JDK-only
-  `android-state`) and never selects device suites. Shard large integration
-  groups locally with `--parallel 4`; keep small groups (`protocol`, `transport`)
-  serial.
+  `android-state`) and never selects device suites. Unit lanes run sequentially
+  by default; set `WHALEREIN_PARALLEL_UNIT_LANES=1` to restore the per-language
+  thread pool (faster, but threaded spawns intermittently fail to exec a tool
+  that exists). Shard large integration groups locally with `--parallel 4`; keep
+  small groups (`protocol`, `transport`) serial.
+- OS-keychain cases run only with `WHALEREIN_KEYCHAIN_TESTS=1` in an unlocked
+  login session; without it they report why they did not run.
 - See [test selection](../tools/repo/README.md#test-selection) and the
   [link performance benchmark](../tools/repo/README.md#link-performance-benchmark)
   for full CLI options.
@@ -94,6 +98,11 @@ builds still run there, while only the listed platforms run tests and coverage.
   `ubuntu-26.04`, `macos-26` (including temporary-keychain SecretStore tests)
   and `windows-2025` (file-lock/sharing, reparse points, Windows pipes/process
   trees).
+- **macOS keychain tests**: the Hub keychain tests run only when
+  `WHALEREIN_KEYCHAIN_TESTS=1` is set. They skip (with a message) otherwise, so a
+  locked or headless login keychain cannot stall or silently pass them; CI and
+  any local run that should exercise the real keychain must set the variable in
+  an unlocked session.
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing
   SDK/device exits with prerequisite status `3`. See
@@ -107,17 +116,17 @@ builds still run there, while only the listed platforms run tests and coverage.
 ## Deployment acceptance
 
 `tests/acceptance` is an opt-in Go suite (`-tags acceptance`) driving the
-Compose stack ([deploy/README.md](../deploy/README.md)) over real MQTT and HTTP.
+Compose stack ([deploy/README.md](../deploy/README.md)) over the real WebSocket data plane and HTTP.
 Run it serially; never open the node SQLite file while Access is running
 (`withStoppedDatabase` stops Access first for host-side reads/seeds).
 
 Required environment variables (missing restart/stop commands fail instead of
 skipping): `WHALEREIN_ACCEPTANCE=1`, `WHALEREIN_ACCEPTANCE_RESTART_ACCESS`,
-`WHALEREIN_ACCEPTANCE_RESTART_BROKER`, `WHALEREIN_ACCEPTANCE_STOP_ACCESS`,
+`WHALEREIN_ACCEPTANCE_STOP_ACCESS`,
 `WHALEREIN_ACCEPTANCE_START_ACCESS`, `WHALEREIN_ACCEPTANCE_DATA_DIR`,
 `WHALEREIN_ACCEPTANCE_UID`, `WHALEREIN_ACCEPTANCE_GID`. Optional overrides
-(`_DATABASE`, `_ACCESS_CONTAINER`, `_ACCESS_IMAGE`, `_MOSQUITTO_IMAGE`,
-`_ACCESS_BINARY`, `_MQTT`, `_ACCESS`, tokens) default to the local Compose
+(`_DATABASE`, `_ACCESS_CONTAINER`, `_ACCESS_IMAGE`, `_ACCESS_IMAGE`,
+`_ACCESS_BINARY`, `_WS`, `_ACCESS`, tokens) default to the local Compose
 stack.
 
 ```bash
@@ -128,7 +137,6 @@ docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml up
 
 WHALEREIN_ACCEPTANCE=1 \
 WHALEREIN_ACCEPTANCE_RESTART_ACCESS='docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart access' \
-WHALEREIN_ACCEPTANCE_RESTART_BROKER='docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart mosquitto' \
 WHALEREIN_ACCEPTANCE_STOP_ACCESS='docker stop --time 20 whalerein-access' \
 WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   go test -tags acceptance ./tests/acceptance -v
@@ -136,8 +144,9 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 
 - `TestCLIDoctorDegradedEnvironment` needs no Compose stack (uses
   `WHALEREIN_ACCEPTANCE_CLI` or builds with Cargo).
-- Native Mosquitto 2.1.4 broker probe:
-  `MOSQUITTO_INCLUDE=$(brew --prefix)/include go test -tags mosquitto ./deploy/mosquitto/test -run TestNativeBrokerCapabilities -v`.
+- WebSocket data-plane probe: start Access and assert `GET /v1/ws` is refused
+  with HTTP 401 before the upgrade, then connect with a signed permit and
+  exchange one acknowledged frame.
 
 ## CI test tiers
 
@@ -168,3 +177,48 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   cancellation stops further scheduling while retaining observed results.
 - Follow [case description rules](../tests/integration/README.md#case-descriptions)
   for integration cases and native drivers.
+
+## Known verification gaps
+
+- Managed-session authority renewal is covered by unit tests of the delivery
+  state machine (`crates/core/src/api/core/authority_tests.rs`) and by review of
+  the `ensure_channel_inner` ordering, but there is no end-to-end test that
+  issues a second command after the 60s scoped-authority lifetime and asserts
+  the fresh relay happens before the Host request. The Core test harness has no
+  combined Cloud-account + Access-relay + Host-channel fixture yet.
+- The container WebSocket suites run: `./repo test transport` passes 7/7 and
+  `./repo test chain` passes 17/17 (CLI/Access/WebSocket/Host journeys,
+  approvals, revocation, offline retry, ambiguous publish recovery, wait
+  deadline, multi-node and attachments). The investigation fixed the real
+  cutover gaps these suites exposed: Core's best-effort flag, the Host device
+  lanes and event routing, Access query reply-channel/connection stamping,
+  ACK-aware request publish, per-connection presence binding, Host handshake
+  idempotency, Host dispatch detaching from a lost connection, relay durable
+  result binding and second-rounding tolerance, degraded `host list`, and the
+  wait timeout observation across a reconnect. One ordering-dependent flake was
+  observed once in a full `chain` run (the ambiguous-publish case failed at 9s,
+  passes standalone and in the next full run); treat a single failure as
+  requiring a re-run before attributing it to a product regression.
+- The `protocol` group fails locally with `linux-platform-build-failed`. Root
+  cause reproduced outside the runner: the `node-dependencies` stage segfaults
+  in `pnpm install` (exit 139) when the buildkit cache mount
+  `id=whalerein-integration-pnpm` is reused after an interrupted build; building
+  that one stage with `--no-cache-filter node-dependencies` repairs it and the
+  vectors image then builds. A fresh CI cache is unaffected, so protocol vectors
+  stay CI-covered; locally, clear that cache stage before re-running. `storage`
+  is not a standalone test target in this repository.
+- The attachment object E2E now runs locally with the local files backend:
+  `./tests/e2e/attachment-cos/run.sh --backend files` passes all ten scenarios
+  (baseline, image, restart, host_metrics, devices, limits, enospc, retention;
+  presign and multipart skip because they need S3/COS). Its investigation fixed
+  the config-example rewriting, the WebSocket probe subprotocol and a real
+  device-presence gap: Access now lets a granted Host follow
+  `presence/device/{id}` and the Host releases that device's channels on the
+  offline transition, so the directory count decrements promptly.
+- Acceptance, S3/COS and benchmark suites are not run on developer machines
+  without their credentials or services; they are compile/hygiene checked
+  locally and run in the container CI tier.
+- The iOS simulator build, `./repo test ios-unit` (158/158) and
+  `./repo test ios-ui` (4/4) now pass locally with Xcode 27.2 and an iPhone 17
+  Pro simulator; the Android symbol audit is explicitly out of scope for this
+  pass.

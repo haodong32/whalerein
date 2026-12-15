@@ -343,6 +343,14 @@ impl ShellStore {
         self.bump();
     }
 
+    /// Clear cached per-Host connection snapshots across account session boundaries.
+    pub(crate) fn clear_connections(&mut self) {
+        if !self.identity.connections.is_empty() {
+            self.identity.connections.clear();
+            self.bump();
+        }
+    }
+
     /// Reset identity-scoped view after forget/revoke succeeded.
     pub(crate) fn reset_identity(&mut self) {
         self.identity = ShellIdentity {

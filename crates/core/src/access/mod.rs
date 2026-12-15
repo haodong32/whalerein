@@ -1,21 +1,24 @@
-//! Internal Access transports: HTTPS and MQTT 5.
+//! Internal Access transports: HTTPS and WebSocket.
 
 pub mod http;
-pub mod mqtt;
 pub(crate) mod tls;
 pub(crate) mod transport;
+pub mod ws;
 
 pub use http::{
     AccessClient, AccessError, AccessErrorKind, HostDirectoryPreview, RelayObjectStreamError,
 };
-pub use mqtt::{
-    backoff_delay, DeliveryClass, DeviceMqttClient, MqttConnectionEvent, MqttSettings,
-    PublisherSlot, QueryReply,
+pub use ws::{
+    backoff_delay, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, RequestLaneClient,
+    RequestLaneSlot, WsConnectionEvent, WsSettings,
 };
 
 #[cfg(test)]
-pub use mqtt::BACKOFF_CAP;
+pub use ws::BACKOFF_CAP;
 #[cfg(any(test, feature = "test-support"))]
-pub use mqtt::{
-    device_event_topic, device_live_topic, device_notice_topic, device_reply_topic, TARGET_PROPERTY,
+#[allow(unused_imports)]
+pub use ws::{
+    device_command_channel, device_event_channel, device_heartbeat_ack_channel,
+    device_heartbeat_channel, device_live_channel, device_notice_channel, device_read_channel,
+    device_receipt_channel, device_reply_channel, device_state_channel,
 };

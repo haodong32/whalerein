@@ -35,7 +35,10 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  mqtt_url: "mqtts://access.fixture.test:8883"
+  require_device_session: true
+  session_environment: local
+  session_authority_revision: revision-1
+  ws_url: "wss://access.fixture.test/v1/ws"
   verification_keys:
     - id: "issuer-1"
       public_key: "` + publicKey + `"

@@ -23,10 +23,10 @@ func TestCloudPairingSeparatesInvitationTokensAndRequiresAnExactReplay(t *testin
 		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
 	}
 	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
-		NoiseMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
+		HandshakeMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
 	finish := proto.Clone(hello).(*whalereinv1.PairingClaimRequest)
 	finish.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
-	finish.NoiseMessage = []byte("final-proof")
+	finish.HandshakeMessage = []byte("final-proof")
 	finish.Confirmed = true
 	finish.DeviceToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
 	f.transport.awaitFn = func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
@@ -128,10 +128,10 @@ func TestCloudPairingWhileHostOfflineCreatesNoUsableGrant(t *testing.T) {
 		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
 	}
 	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
-		NoiseMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
+		HandshakeMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
 	finish := proto.Clone(hello).(*whalereinv1.PairingClaimRequest)
 	finish.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
-	finish.NoiseMessage = []byte("final-proof")
+	finish.HandshakeMessage = []byte("final-proof")
 	finish.Confirmed = true
 	finish.DeviceToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
 
@@ -182,10 +182,10 @@ func TestCommittedFinishRetriesWithALegacyHostGrantID(t *testing.T) {
 		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
 	}
 	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
-		NoiseMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
+		HandshakeMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
 	finish := proto.Clone(hello).(*whalereinv1.PairingClaimRequest)
 	finish.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
-	finish.NoiseMessage = []byte("final-proof")
+	finish.HandshakeMessage = []byte("final-proof")
 	finish.Confirmed = true
 	finish.DeviceToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
 	f.transport.awaitFn = func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {

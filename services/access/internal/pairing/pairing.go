@@ -64,7 +64,7 @@ type Store interface {
 	PairingFenced(ctx context.Context, claimID, hostID, deviceID string) (bool, error)
 	PairingOutcome(ctx context.Context, claimID, deviceID string) (store.PairingOutcome, error)
 	ConfirmPairingHost(ctx context.Context, claimID, hostID, deviceID, requestID, grantID string, at time.Time) (bool, error)
-	GetRequest(ctx context.Context, requestID string) (store.Request, error)
+	PairingEvidence(ctx context.Context, requestID string) (store.PairingEvidence, error)
 	GetHost(ctx context.Context, hostID string) (store.Host, error)
 	HostDirectory(ctx context.Context, hostID string, tokenHash []byte, now time.Time) (store.HostDirectory, error)
 	CreatePairingToken(ctx context.Context, tokenHash []byte, hostID string, expiresAt time.Time, at time.Time) error
@@ -80,7 +80,7 @@ type Transport interface {
 	PublishAndAwait(ctx context.Context, hostID string, req *whalereinv1.HostRequest, timeout time.Duration) (*whalereinv1.HostResult, error)
 }
 
-// Presence is broker-derived host connectivity.
+// Presence is WebSocket-derived host connectivity.
 type Presence interface {
 	IsHostOnline(ctx context.Context, hostID string) bool
 }
@@ -88,7 +88,7 @@ type Presence interface {
 // Config holds invitation and claim tunables.
 type Config struct {
 	PublicURL       string
-	MQTTURL         string
+	WSURL           string
 	InvitationTTL   time.Duration
 	ClaimTimeout    time.Duration
 	ClaimTTL        time.Duration
@@ -96,7 +96,7 @@ type Config struct {
 	ProtocolVersion uint32
 }
 
-// PolicySink applies a confirmed pairing to Access admission and broker policy.
+// PolicySink applies a confirmed pairing to Access admission and WebSocket policy.
 type PolicySink interface {
 	ApplyPairing(ctx context.Context, hostID, deviceID string) error
 }
@@ -214,7 +214,7 @@ func New(deps Dependencies) (*Service, error) {
 }
 
 // advertisedURL removes URL userinfo from a client-visible endpoint. Config
-// validation rejects credentials in public_url and broker.public_url, but this
+// validation rejects credentials in public_url and relay.public_url, but this
 // package accepts a caller-built Config, so strip defensively before the value
 // is copied into a pairing URI that devices and operators can read.
 func advertisedURL(raw string) string {
@@ -259,8 +259,8 @@ func (s *Service) CreateInvitation(ctx context.Context, hostID string) (*whalere
 	}
 	uri := fmt.Sprintf("whalerein://pair?v=1&access=%s",
 		url.QueryEscape(strings.TrimRight(advertisedURL(s.cfg.PublicURL), "/")))
-	if s.cfg.MQTTURL != "" {
-		uri += "&mqtt=" + url.QueryEscape(advertisedURL(s.cfg.MQTTURL))
+	if s.cfg.WSURL != "" {
+		uri += "&ws=" + url.QueryEscape(advertisedURL(s.cfg.WSURL))
 	}
 	uri += "&host=" + url.QueryEscape(hostID) + "&token=" + url.QueryEscape(token)
 	// `exp` is the cross-component invitation expiry contract: Unix seconds,
@@ -303,7 +303,7 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 	if request == nil {
 		return nil, ErrInvalidClaim
 	}
-	if (scope == nil && request.GetToken() == "") || len(request.Token) > 4096 || request.GetClaimId() == "" || len(request.ClaimId) > 128 || request.GetDeviceId() == "" || len(request.DeviceId) > 128 || len(request.NoiseMessage) > 64*1024 {
+	if (scope == nil && request.GetToken() == "") || len(request.Token) > 4096 || request.GetClaimId() == "" || len(request.ClaimId) > 128 || request.GetDeviceId() == "" || len(request.DeviceId) > 128 || len(request.HandshakeMessage) > 64*1024 {
 		return nil, ErrInvalidClaim
 	}
 	if request.GetProtocolVersion() != s.cfg.ProtocolVersion {
@@ -319,8 +319,8 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 	if phase != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO && phase != whalereinv1.PairingPhase_PAIRING_PHASE_FINISH {
 		return nil, fmt.Errorf("%w: phase is not accepted over HTTP", ErrInvalidClaim)
 	}
-	if len(request.GetNoiseMessage()) == 0 {
-		return nil, fmt.Errorf("%w: noise_message is required", ErrInvalidClaim)
+	if len(request.GetHandshakeMessage()) == 0 {
+		return nil, fmt.Errorf("%w: handshake_message is required", ErrInvalidClaim)
 	}
 	if phase == whalereinv1.PairingPhase_PAIRING_PHASE_FINISH && !request.GetConfirmed() {
 		return nil, fmt.Errorf("%w: fingerprint confirmation is required", ErrInvalidClaim)
@@ -464,18 +464,18 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 			if proto.Unmarshal(op.FinishResponse, &response) != nil {
 				return nil, ErrInternal
 			}
-			notice, err := s.store.GetRequest(ctx, op.CommitRequestID)
+			evidence, err := s.store.PairingEvidence(ctx, op.CommitRequestID)
 			if err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					return nil, ErrPairingCommittedUnconfirmed
 				}
 				return nil, ErrInternal
 			}
-			if len(notice.RequestBody) == 0 || !now.Before(notice.ExpiresAt) {
+			if len(evidence.Notice) == 0 || !now.Before(evidence.ExpiresAt) {
 				return nil, ErrPairingCommittedUnconfirmed
 			}
 			var storedCommit whalereinv1.PairingClaimResult
-			ready := notice.Status == whalereinv1.OnlineStatus_succeeded && proto.Unmarshal(notice.ResultBody, &storedCommit) == nil && storedCommit.Authorized && storedCommit.DeviceId == request.DeviceId
+			ready := evidence.Status == whalereinv1.OnlineStatus_succeeded && proto.Unmarshal(evidence.Result, &storedCommit) == nil && storedCommit.Authorized && storedCommit.DeviceId == request.DeviceId
 			if ready {
 				grantID := storedCommit.GetGrantId()
 				if !validHostGrantID(grantID) {
@@ -487,8 +487,8 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 				response.GrantId = grantID
 			}
 			done := &completedClaim{ready: ready, cloud: scope != nil, managed: scope != nil && scope.SessionID != "", response: &response, commit: &whalereinv1.HostRequest{
-				RequestId: notice.RequestID, HostId: notice.HostID, DeviceId: notice.DeviceID, Kind: notice.Kind,
-				ProtocolVersion: notice.ProtocolVersion, Body: notice.RequestBody, ExpiresAtUnixMs: notice.ExpiresAt.UnixMilli()}}
+				RequestId: evidence.RequestID, HostId: evidence.HostID, DeviceId: evidence.DeviceID, Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE,
+				ProtocolVersion: evidence.Protocol, Body: evidence.Notice, ExpiresAtUnixMs: evidence.ExpiresAt.UnixMilli()}}
 			response.DeviceToken = request.DeviceToken
 			completed, err := s.completeClaim(ctx, done)
 			if response.Status == statusApproved && errors.Is(err, ErrHostUnavailable) {
@@ -517,7 +517,7 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 
 	if phase == whalereinv1.PairingPhase_PAIRING_PHASE_HELLO {
 		if opErr == nil {
-			proof := sha256.Sum256(request.NoiseMessage)
+			proof := sha256.Sum256(request.HandshakeMessage)
 			if !bytes.Equal(proof[:], op.HelloHash) {
 				return nil, ErrInvalidClaim
 			}

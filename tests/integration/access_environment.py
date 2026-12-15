@@ -4,7 +4,7 @@ import time
 import uuid
 from pathlib import Path
 
-from environment import BROKER_PASSWORD, INTERNAL_TOKEN, ROOT, Process, RelayDirectory, http, owns_listener, wait
+from environment import ACCESS_WS_PORT, ACCESS_WS_URL, ROOT, Process, RelayDirectory, http, owns_listener, wait
 
 DATABASE_BY_SCHEMA = {}
 
@@ -18,54 +18,55 @@ class AccessEnvironment:
         DATABASE_BY_SCHEMA.setdefault(schema, str(Path(directory) / "access.db"))
         self.processes = []
         self.admin = uuid.uuid4().hex
-        # Case-unique namespace: no broker session, subscription or topic can
-        # collide with another case even when a warm broker is shared.
+        # Case-unique namespace: no WebSocket session or channel can
+        # collide with another case even when a warm relay is shared.
         self.host = "host-" + uuid.uuid4().hex[:16]
-        self.access_client_id = "access-" + uuid.uuid4().hex[:16]
+        self.ws_url = ACCESS_WS_URL
         # Test-only Host attachment policy overrides, injected before start.
         self.attachment_policy = None
         self.env = {
             "WHALEREIN_DATABASE_PATH": str(Path(directory) / "access.db"),
             "WHALEREIN_ADMIN_TOKEN": self.admin,
             "WHALEREIN_HOST_PROVISIONING_TOKEN": uuid.uuid4().hex,
-            "WHALEREIN_BROKER_PASSWORD": BROKER_PASSWORD,
-            "WHALEREIN_INTERNAL_TOKEN": INTERNAL_TOKEN,
         }
         self.config = directory / "access.yaml"
         self.config.write_text("""listen: "127.0.0.1:18080"
-internal_listen: "127.0.0.1:18081"
 public_url: "http://127.0.0.1:18080"
 database_path: "${WHALEREIN_DATABASE_PATH}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
-broker:
-  url: "mqtt://127.0.0.1:1883"
-  public_url: "mqtt://127.0.0.1:1883"
-  client_id: "__ACCESS_CLIENT_ID__"
-  username: access
-  password: "${WHALEREIN_BROKER_PASSWORD}"
-line:
-  policy_ttl: 10s
-  reconcile_interval: 30s
-  heartbeat_interval: 5s
-  operation_timeout: 5s
-presence:
-  cache_ttl: 60s
+ws:
+  listen: "127.0.0.1:18082"
+  public_url: "ws://127.0.0.1:18082/v1/ws"
+  max_frame: 1048576
+  ping_interval: 20s
+  idle_timeout: 60s
 admission:
   max_entries: 10000
   ttl: 5m
   load_timeout: 250ms
   max_background_loads: 64
-internal:
-  callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
 storage:
   backend: "access-http"
   enabled: false
 log:
-  level: error
-""".replace("__ACCESS_CLIENT_ID__", self.access_client_id))
+  level: debug
+""")
 
-    def query(self, statement):
+    def close(self):
+        try:
+            self.access.output.flush()
+            self.access.output.seek(0)
+            reports = Path("/reports")
+            if reports.is_dir():
+                (reports / f"access-{self.schema}.log").write_text(
+                    self.access.output.read(), encoding="utf-8"
+                )
+        except (AttributeError, OSError, ValueError):
+            pass
+        super().close()
+
+    def query(self, statement, parameters=()):
         """Run one read statement against the node-local SQLite file."""
         import sqlite3
 
@@ -73,7 +74,7 @@ log:
             f"file:{self.env['WHALEREIN_DATABASE_PATH']}?mode=ro", uri=True, timeout=30
         )
         try:
-            return connection.execute(statement).fetchall()
+            return connection.execute(statement, parameters).fetchall()
         finally:
             connection.close()
 
@@ -142,36 +143,46 @@ log:
         self.config.write_text(text)
         self.relay_directory = RelayDirectory()
 
-    def configure_tls(self, ca_file, broker_url="mqtts://127.0.0.1:8883"):
-        """Point Access and future connections at the case TLS listener.
-
-        Idempotent: cases re-run it with a different trust bundle after a
-        certificate rotation, so an existing ca_file/server_name pair is
-        replaced rather than duplicated (duplicate YAML keys fail validation).
-        """
-        ca_file = str(ca_file)
+    def set_public_ws_url(self, url):
+        """Advertise a case-owned WebSocket endpoint to enrolling Hosts."""
         lines = [
             line
             for line in self.config.read_text().splitlines()
-            if not line.strip().startswith(("ca_file:", "server_name:"))
+            if not line.strip().startswith('public_url: "ws://')
+        ]
+        for index, line in enumerate(lines):
+            if line.strip() == "ws:":
+                lines.insert(index + 1, f'  public_url: "{url}"')
+                break
+        self.config.write_text("\n".join(lines) + "\n")
+
+    def configure_tls(self, cert_file, key_file, ca_file=None):
+        """Serve the WebSocket listener over TLS for this case.
+
+        Idempotent: a certificate rotation replaces the previous pair instead of
+        duplicating YAML keys.
+        """
+        lines = [
+            line
+            for line in self.config.read_text().splitlines()
+            if not line.strip().startswith(("tls_cert:", "tls_key:"))
         ]
         updated = "\n".join(lines) + "\n"
-        updated = updated.replace('url: "mqtt://127.0.0.1:1883"', f'url: "{broker_url}"', 1)
         updated = updated.replace(
-            'public_url: "mqtt://127.0.0.1:1883"', f'public_url: "{broker_url}"', 1
-        )
-        updated = updated.replace(
-            "broker:\n", f'broker:\n  ca_file: "{ca_file}"\n  server_name: "localhost"\n', 1
+            'ws:\n  listen: "127.0.0.1:18082"',
+            f'ws:\n  listen: "127.0.0.1:18082"\n  tls_cert: "{cert_file}"\n  tls_key: "{key_file}"',
+            1,
         )
         self.config.write_text(updated)
-        self.tls_ca = ca_file
-        self.tls_url = broker_url
+        self.ws_url = f"wss://127.0.0.1:{ACCESS_WS_PORT}/v1/ws"
+        # The peer trusts the case CA, not the leaf certificate.
+        self.ws_ca = ca_file or cert_file
 
     def start_access_process(self):
         """Start Access without waiting for readiness.
 
         The internal auth listener is up in well under a second, while the
-        broker starts later. Starting Access first means the Host's first
+        relay starts later. Starting Access first means the Host's first
         deferred CONNECT callback already finds a live endpoint instead of
         failing admission and retrying.
         """
@@ -230,49 +241,6 @@ log:
                     )
 
         return credential()
-
-    def replay_command(self, device, changed=False, token_override=None, route_host_override=None, include_conflict_code=False):
-        import base64
-        import hashlib
-
-        row = self.query(
-            """SELECT request_id,host_id,device_id,command_id,kind,protocol_version,
-               channel_id,relay_version,hex(request_body),hex(payload_digest)
-               FROM requests WHERE command_id <> '' ORDER BY created_at DESC LIMIT 1"""
-        )[0]
-        payload = {
-            "requestId": row[0], "hostId": row[1], "deviceId": row[2],
-            "commandId": row[3], "kind": row[4], "protocolVersion": row[5],
-            "channelId": row[6], "relayVersion": row[7],
-            "body": base64.b64encode(bytes.fromhex(row[8])).decode(),
-            "payloadDigest": base64.b64encode(bytes.fromhex(row[9])).decode(),
-        }
-        payload["requestId"] = uuid.uuid4().hex
-        payload["expiresAtUnixMs"] = str(int((time.time() + 60) * 1000))
-        if changed:
-            body = base64.b64decode(payload["body"]) + b"changed"
-            payload["body"] = base64.b64encode(body).decode()
-            payload["payloadDigest"] = base64.b64encode(
-                hashlib.sha256(body).digest()
-            ).decode()
-        from contextlib import nullcontext
-
-        credential = (
-            nullcontext(token_override) if token_override is not None else self.fixture_bearer(device)
-        )
-        with credential as token:
-            try:
-                return http(
-                    "/v1/hosts/" + (route_host_override or self.host) + "/requests",
-                    payload,
-                    token,
-                    return_status=True,
-                    include_conflict_code=include_conflict_code,
-                )
-            except RuntimeError as error:
-                if "HTTP 409" in str(error):
-                    return 409, {}
-                raise
 
     def close(self):
         errors = []

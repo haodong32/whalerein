@@ -903,6 +903,36 @@
         "name": "WAIT_TIMEOUT",
         "number": 3
       }
+    ],
+    "WsFrameType": [
+      {
+        "name": "WS_FRAME_TYPE_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "WS_FRAME_TYPE_SUBSCRIBE",
+        "number": 1
+      },
+      {
+        "name": "WS_FRAME_TYPE_UNSUBSCRIBE",
+        "number": 2
+      },
+      {
+        "name": "WS_FRAME_TYPE_PUBLISH",
+        "number": 3
+      },
+      {
+        "name": "WS_FRAME_TYPE_DELIVER",
+        "number": 4
+      },
+      {
+        "name": "WS_FRAME_TYPE_ACK",
+        "number": 5
+      },
+      {
+        "name": "WS_FRAME_TYPE_REAUTH",
+        "number": 8
+      }
     ]
   },
   "file": "proto/v1/whalerein.proto",
@@ -1306,160 +1336,6 @@
     },
     "AttemptStarted": {
       "fields": []
-    },
-    "AuthorityAcknowledgement": {
-      "fields": [
-        {
-          "json_name": "nodeId",
-          "name": "node_id",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "incarnation",
-          "name": "incarnation",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "authorityIds",
-          "name": "authority_ids",
-          "number": 3,
-          "repeated": true,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "appliedPolicyRevision",
-          "name": "applied_policy_revision",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "appliedAtUnixMs",
-          "name": "applied_at_unix_ms",
-          "number": 5,
-          "repeated": false,
-          "type": "TYPE_INT64"
-        }
-      ]
-    },
-    "AuthorityRenewalRequest": {
-      "fields": [
-        {
-          "json_name": "hostId",
-          "name": "host_id",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "deviceId",
-          "name": "device_id",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "sessionId",
-          "name": "session_id",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "grantGeneration",
-          "name": "grant_generation",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "routeGeneration",
-          "name": "route_generation",
-          "number": 5,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "nodeId",
-          "name": "node_id",
-          "number": 6,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "incarnation",
-          "name": "incarnation",
-          "number": 7,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "currentAuthorityIds",
-          "name": "current_authority_ids",
-          "number": 8,
-          "repeated": true,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "environment",
-          "name": "environment",
-          "number": 9,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "sessionProofPublicKey",
-          "name": "session_proof_public_key",
-          "number": 10,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
-          "json_name": "hostGrantGeneration",
-          "name": "host_grant_generation",
-          "number": 11,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        }
-      ]
-    },
-    "AuthorityRenewalResponse": {
-      "fields": [
-        {
-          "json_name": "authority",
-          "name": "authority",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.ScopedAuthority"
-        },
-        {
-          "json_name": "maximumExpiresAtUnixMs",
-          "name": "maximum_expires_at_unix_ms",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_INT64"
-        },
-        {
-          "json_name": "errorCode",
-          "name": "error_code",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_ENUM",
-          "type_name": "whalerein.v1.ErrorCode"
-        },
-        {
-          "json_name": "reason",
-          "name": "reason",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        }
-      ]
     },
     "CancelQuestion": {
       "fields": [
@@ -2565,8 +2441,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttUrl",
-          "name": "mqtt_url",
+          "json_name": "wsUrl",
+          "name": "ws_url",
           "number": 2,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -4292,8 +4168,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttUrl",
-          "name": "mqtt_url",
+          "json_name": "wsUrl",
+          "name": "ws_url",
           "number": 5,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -4432,8 +4308,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttConnectionsActive",
-          "name": "mqtt_connections_active",
+          "json_name": "wsConnectionsActive",
+          "name": "ws_connections_active",
           "number": 10,
           "repeated": false,
           "type": "TYPE_UINT32"
@@ -4691,8 +4567,8 @@
           "type_name": "whalerein.v1.PairingPhase"
         },
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -4780,8 +4656,8 @@
           "type_name": "whalerein.v1.PairingPhase"
         },
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -4841,8 +4717,8 @@
           "type_name": "whalerein.v1.PairingPhase"
         },
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -4930,8 +4806,8 @@
     "PairingClaimResult": {
       "fields": [
         {
-          "json_name": "noiseMessage",
-          "name": "noise_message",
+          "json_name": "handshakeMessage",
+          "name": "handshake_message",
           "number": 1,
           "repeated": false,
           "type": "TYPE_BYTES"
@@ -7231,8 +7107,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttUrl",
-          "name": "mqtt_url",
+          "json_name": "wsUrl",
+          "name": "ws_url",
           "number": 4,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -7335,34 +7211,6 @@
           "number": 9,
           "repeated": false,
           "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "grantGeneration",
-          "name": "grant_generation",
-          "number": 10,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "hostGrantGeneration",
-          "name": "host_grant_generation",
-          "number": 11,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "servingNodeId",
-          "name": "serving_node_id",
-          "number": 12,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "routeGeneration",
-          "name": "route_generation",
-          "number": 13,
-          "repeated": false,
-          "type": "TYPE_UINT64"
         },
         {
           "json_name": "sessionProofPublicKey",
@@ -7879,6 +7727,13 @@
           "number": 15,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "needsConfirmation",
+          "name": "needs_confirmation",
+          "number": 16,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -8672,6 +8527,67 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ObservationInterests"
+        }
+      ]
+    },
+    "WsFrame": {
+      "fields": [
+        {
+          "json_name": "type",
+          "name": "type",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.WsFrameType"
+        },
+        {
+          "json_name": "flags",
+          "name": "flags",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "messageId",
+          "name": "message_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "deadlineUnixMs",
+          "name": "deadline_unix_ms",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "errorCode",
+          "name": "error_code",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "channel",
+          "name": "channel",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "correlation",
+          "name": "correlation",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "body",
+          "name": "body",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use whalerein_cloud_account::{renewal, AccountApi, AccountError};
 
 use crate::api::instance::{AccountScope, Instance};
 use crate::api::{CoreError, CoreResult, SecretStore};
@@ -29,6 +31,29 @@ const ANDROID_STAGING_REDIRECT_URI: &str =
     "https://app.staging.whalerein.com/client/android/callback";
 /// App Link callback registered on the production console origin.
 const ANDROID_PRODUCTION_REDIRECT_URI: &str = "https://app.whalerein.com/client/android/callback";
+
+const NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const NODE_PROBES_PER_CANDIDATE: usize = 2;
+/// Bound the probe fan-out of one round. A compromised or stale directory must
+/// not turn one foreground refresh into an unbounded probe storm.
+const MAX_NODE_PROBE_CANDIDATES: usize = 8;
+
+/// Public description of a placement-eligible Access node for latency probing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateNode {
+    pub node_id: String,
+    pub region_id: String,
+    pub https_url: String,
+}
+
+/// One Client->Access RTT measurement reported to Central.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeProbe {
+    pub node_id: String,
+    pub rtt_ms: u32,
+}
 
 /// The App Link callback registered for one official Cloud environment.
 ///
@@ -117,26 +142,9 @@ impl CloudAuthPlatform {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct SignedInAccount {
-    pub account: AccountIdentity,
-    pub workspace: AccountWorkspace,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AccountIdentity {
-    pub id: String,
-    pub email: String,
-    #[serde(default)]
-    pub issuer: String,
-    #[serde(default)]
-    pub subject: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AccountWorkspace {
-    pub id: String,
-}
+pub use whalerein_cloud_account::{
+    AccountIdentity, AccountSessionInfo, AccountSessionState, AccountWorkspace, SignedInAccount,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
@@ -170,33 +178,6 @@ pub struct AccountHost {
 
 fn default_stale_summary() -> bool {
     true
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountSessionInfo {
-    pub session_id: String,
-    pub instance_id: String,
-    pub expires_at: u64,
-    pub state: AccountSessionState,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountSessionState {
-    Active,
-    Pending,
-    Revoked,
-}
-
-impl AccountSessionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Pending => "pending",
-            Self::Revoked => "revoked",
-        }
-    }
 }
 
 pub struct AccountLoginPrompt {
@@ -266,28 +247,25 @@ pub(crate) struct RegionalSession {
     pub id: String,
     pub token: String,
     pub(crate) device_id: String,
-    #[zeroize(skip)]
     pub permission: Option<RegionalPermission>,
 }
 
-const MIN_RENEW_LEAD_SECS: u64 = 10;
-const MAX_RENEW_LEAD_SECS: u64 = 60;
-const HARD_RENEW_LEAD_SECS: u64 = 5;
-
-fn compute_renew_after(now: u64, expires_at: u64) -> u64 {
-    let ttl = expires_at.saturating_sub(now);
-    let lead = (ttl / 3).clamp(MIN_RENEW_LEAD_SECS, MAX_RENEW_LEAD_SECS);
-    expires_at.saturating_sub(lead)
-}
-
-#[derive(Clone, Serialize, Deserialize)]
+/// One short-lived Cloud permit. The cached permit string is a bearer
+/// credential, so the whole value is wiped on drop; only the public origin URL
+/// is skipped because the URL type has no zeroizing accessor.
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RegionalPermission {
     pub region: String,
     #[serde(default)]
     pub revision: u64,
+    #[zeroize(skip)]
     pub access_origin: Url,
     pub expires_at: u64,
+    /// The signed permit Cloud issued for this session. It is the bearer
+    /// credential Access verifies locally; there is no separate regional token
+    /// and no server-side install step.
+    pub permit: String,
     /// Local wall-clock timestamp when background renewal should start.
     /// Derived proportionally from the server-issued TTL so the client never
     /// hardcodes a fixed lead time larger than the server's `PermissionTTL`.
@@ -296,25 +274,15 @@ pub(crate) struct RegionalPermission {
 }
 
 impl RegionalPermission {
-    pub(crate) fn effective_renew_after(&self) -> u64 {
-        if self.renew_after > 0 {
-            self.renew_after
-        } else {
-            self.expires_at.saturating_sub(MIN_RENEW_LEAD_SECS)
-        }
-    }
-
     /// True while the cached permit does not yet need renewal.
     pub(crate) fn is_fresh(&self, now: u64, session_expires: u64) -> bool {
-        self.expires_at > now
-            && (now < self.effective_renew_after() || self.expires_at == session_expires)
+        renewal::is_fresh(self.expires_at, self.renew_after, now, session_expires)
     }
 
     /// True while the cached permit can safely serve foreground calls while a
     /// background renewal refreshes it.
     pub(crate) fn is_usable(&self, now: u64, session_expires: u64) -> bool {
-        self.expires_at > now.saturating_add(HARD_RENEW_LEAD_SECS)
-            || (self.expires_at > now && self.expires_at == session_expires)
+        renewal::is_usable(self.expires_at, now, session_expires)
     }
 }
 
@@ -434,6 +402,39 @@ impl AccountClient {
         })
     }
 
+    fn account_api(&self) -> CoreResult<AccountApi> {
+        AccountApi::new(self.http.clone(), self.api.clone())
+            .map_err(|_| CoreError::Config("account API origin is invalid".into()))
+    }
+
+    fn account_error(&self, error: AccountError) -> CoreError {
+        match error {
+            AccountError::Unauthorized => CoreError::AuthenticationRequired,
+            AccountError::Protocol => CoreError::ProtocolIncompatible,
+            AccountError::Timeout => CoreError::Timeout,
+            AccountError::Unavailable => unavailable(),
+            AccountError::InvalidInput(message) => CoreError::InvalidInput(message),
+        }
+    }
+
+    /// Drop a credential Central no longer accepts and remember the pending
+    /// remote sign-out so it can be retried.
+    async fn discard_active(&self, credential: &str) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        if let Some(mut session) = state
+            .active
+            .take_if(|active| active.credential == credential)
+        {
+            state.logouts.push(Logout {
+                id: std::mem::take(&mut session.id),
+                revocation: std::mem::take(&mut session.revocation),
+            });
+            self.save(&state)?;
+        }
+        Ok(())
+    }
+
     /// The official Cloud environment this client was opened for.
     fn cloud_environment(&self) -> &str {
         self.instance
@@ -551,6 +552,14 @@ impl AccountClient {
         &self,
         identity: &DeviceIdentity,
     ) -> CoreResult<RegionalSession> {
+        self.regional_session_for_origin(identity, None).await
+    }
+
+    pub(crate) async fn regional_session_for_origin(
+        &self,
+        identity: &DeviceIdentity,
+        target_origin: Option<&str>,
+    ) -> CoreResult<RegionalSession> {
         let (session, regional) = {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
@@ -575,11 +584,15 @@ impl AccountClient {
                 ));
             }
             let now = unix_now();
-            if regional
-                .permission
-                .as_ref()
-                .is_some_and(|permit| permit.is_fresh(now, active.expires))
-            {
+            let origin_matches = |permit: &RegionalPermission| {
+                target_origin.is_none_or(|want| {
+                    permit.access_origin.as_str().trim_end_matches('/')
+                        == want.trim_end_matches('/')
+                })
+            };
+            if regional.permission.as_ref().is_some_and(|permit| {
+                permit.is_fresh(now, active.expires) && origin_matches(permit)
+            }) {
                 return Ok(regional.clone());
             }
             let regional = regional.clone();
@@ -592,7 +605,12 @@ impl AccountClient {
 
         self.retry_remote_signout().await?;
         let renewed = self
-            .renew_region(identity, &regional.token, &session.credential)
+            .renew_region(
+                identity,
+                &regional.token,
+                &session.credential,
+                target_origin,
+            )
             .await;
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
@@ -624,6 +642,8 @@ impl AccountClient {
         let now = unix_now();
         if permission.expires_at <= now
             || permission.expires_at > expires
+            || permission.permit.is_empty()
+            || permission.permit.len() > 8192
             || permission.region.is_empty()
             || permission.access_origin.scheme() != "https"
             || !permission.access_origin.username().is_empty()
@@ -634,7 +654,10 @@ impl AccountClient {
         {
             return Err(CoreError::ProtocolIncompatible);
         }
-        permission.renew_after = compute_renew_after(now, permission.expires_at);
+        permission.renew_after = renewal::compute_renew_after(now, permission.expires_at);
+        // Access admits the signed permit exactly like the previous regional
+        // token: as the HTTP bearer and the WebSocket credential.
+        regional.token = permission.permit.clone();
         if regional.permission.as_ref().is_none_or(|installed| {
             if installed.revision != 0 || permission.revision != 0 {
                 installed.revision <= permission.revision
@@ -654,6 +677,7 @@ impl AccountClient {
         identity: &DeviceIdentity,
         regional_token: &str,
         credential: &str,
+        target_origin: Option<&str>,
     ) -> CoreResult<RegionalPermission> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -700,11 +724,15 @@ impl AccountClient {
         );
         let proof =
             URL_SAFE_NO_PAD.encode(identity.key.signing().sign(signed.as_bytes()).as_bytes());
+        let mut body = serde_json::json!({ "challengeId": challenge.challenge_id, "proof": proof });
+        if let Some(origin) = target_origin.filter(|s| !s.is_empty()) {
+            body["accessOrigin"] = serde_json::json!(origin);
+        }
         let response = self
             .http
             .post(self.endpoint("session/permission")?)
             .bearer_auth(credential)
-            .json(&serde_json::json!({ "challengeId": challenge.challenge_id, "proof": proof }))
+            .json(&body)
             .send()
             .await
             .map_err(request_error)?;
@@ -748,6 +776,139 @@ impl AccountClient {
         Ok(listing.hosts)
     }
 
+    /// Fetch the region-stratified candidate Access node list for Client->Access
+    /// latency probing.
+    pub(crate) async fn fetch_candidate_nodes(&self) -> CoreResult<Vec<CandidateNode>> {
+        #[derive(Deserialize)]
+        struct CandidateResponse {
+            candidates: Vec<CandidateNode>,
+        }
+        let url = self
+            .api
+            .join("api/v1/hub/candidates")
+            .map_err(|_| CoreError::ProtocolIncompatible)?;
+        let credential = self.access().await?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(&credential)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(request_error)?;
+        let payload: CandidateResponse =
+            decode_success(self.check_active(response, &credential).await?).await?;
+        Ok(payload.candidates)
+    }
+
+    /// Concurrently measure HTTP `/healthz` RTT (min of up to 2 probes, 1.5s
+    /// per-probe timeout, 2s total budget) to each candidate Access node.
+    /// Fast-fails a candidate on its first error so unreachable nodes never stall.
+    pub(crate) async fn probe_candidate_nodes(
+        &self,
+        candidates: &[CandidateNode],
+    ) -> Vec<NodeProbe> {
+        const TOTAL_BUDGET: Duration = Duration::from_secs(2);
+        let mut set = tokio::task::JoinSet::new();
+        for cand in candidates.iter().take(MAX_NODE_PROBE_CANDIDATES) {
+            let Ok(base) = Url::parse(cand.https_url.trim_end_matches('/')) else {
+                continue;
+            };
+            if !matches!(base.scheme(), "https" | "http") {
+                continue;
+            }
+            let Ok(url) = base.join("healthz") else {
+                continue;
+            };
+            let node_id = cand.node_id.clone();
+            let http = self.http.clone();
+            set.spawn(async move {
+                let mut best_ms: Option<u32> = None;
+                for _ in 0..NODE_PROBES_PER_CANDIDATE {
+                    let started = Instant::now();
+                    let ok = matches!(
+                        http.get(url.clone()).timeout(NODE_PROBE_TIMEOUT).send().await,
+                        Ok(resp) if resp.status().is_success()
+                    );
+                    if ok {
+                        let elapsed = started.elapsed().as_millis().clamp(1, 60_000) as u32;
+                        best_ms = Some(best_ms.map_or(elapsed, |prev| prev.min(elapsed)));
+                    } else {
+                        break;
+                    }
+                }
+                best_ms.map(|rtt_ms| NodeProbe { node_id, rtt_ms })
+            });
+        }
+        let deadline = Instant::now() + TOTAL_BUDGET;
+        let mut results = Vec::new();
+        loop {
+            match timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok(Some(probe)))) => results.push(probe),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            }
+        }
+        results.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        results
+    }
+
+    /// Report Client->Access RTT measurements to Central so idle Hub migration
+    /// optimizes end-to-end Hub+Client latency.
+    pub(crate) async fn report_node_probes(
+        &self,
+        device_id: &str,
+        probes: &[NodeProbe],
+    ) -> CoreResult<()> {
+        if device_id.is_empty() || probes.is_empty() {
+            return Ok(());
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProbePayload<'a> {
+            device_id: &'a str,
+            probes: &'a [NodeProbe],
+        }
+        let url = self
+            .api
+            .join("api/v1/devices/node-probes")
+            .map_err(|_| CoreError::ProtocolIncompatible)?;
+        let credential = self.access().await?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&credential)
+            .json(&ProbePayload { device_id, probes })
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(request_error)?;
+        let response = self.check_active(response, &credential).await?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(CoreError::Unavailable("node probe report failed".into()))
+        }
+    }
+
+    /// Fetch candidates, probe them concurrently, and report RTTs to Central.
+    /// The caller owns the cooldown and single-flight gate.
+    pub(crate) async fn probe_and_report_node_quality(&self, device_id: &str) -> CoreResult<usize> {
+        let candidates = self.fetch_candidate_nodes().await?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let probes = self.probe_candidate_nodes(&candidates).await;
+        if probes.is_empty() {
+            return Ok(0);
+        }
+        self.report_node_probes(device_id, &probes).await?;
+        Ok(probes.len())
+    }
+
     pub(crate) async fn post_scoped<T: DeserializeOwned>(
         &self,
         segments: &[&str],
@@ -781,6 +942,34 @@ impl AccountClient {
             .await
             .map_err(request_error)?;
         decode_scoped(self.check_active(response, &credential).await?).await
+    }
+
+    /// Fetch the Central-signed scoped authority for one managed Host.
+    ///
+    /// Cloud derives the workspace, Device and App session from the presented
+    /// credential and signs the authority for that exact scope; the returned
+    /// bytes are the serialized `ScopedAuthority` the Host verifies.
+    pub(crate) async fn authority_for_host(
+        &self,
+        host_id: &str,
+        device_id: &str,
+    ) -> CoreResult<Vec<u8>> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request<'a> {
+            device_id: &'a str,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            authority: String,
+        }
+        let reply: Reply = self
+            .post_scoped(&["hosts", host_id, "authority"], &Request { device_id })
+            .await?;
+        URL_SAFE_NO_PAD
+            .decode(reply.authority)
+            .map_err(|_| CoreError::ProtocolIncompatible)
     }
 
     pub async fn login(
@@ -942,9 +1131,21 @@ impl AccountClient {
         if session.proof_key.is_empty() {
             return Err(CoreError::AuthenticationRequired);
         }
-        let active: ActiveSession = self
-            .get("api/v1/client/me", Some(&session.credential))
-            .await?;
+        let credential = session.credential.clone();
+        let active: whalerein_cloud_account::AccountSession =
+            match self.account_api()?.me(&credential).await {
+                Ok(active) => active,
+                Err(AccountError::Unauthorized) => {
+                    self.discard_active(&credential).await?;
+                    return Err(CoreError::AuthenticationRequired);
+                }
+                Err(error) => return Err(self.account_error(error)),
+            };
+        let active = ActiveSession {
+            session_id: active.session_id,
+            expires_at: active.expires_at,
+            account: active.account,
+        };
         self.validate_active(&active)?;
         if session.id != active.session_id {
             return Err(CoreError::ProtocolIncompatible);
@@ -964,15 +1165,15 @@ impl AccountClient {
     }
 
     pub(crate) async fn sessions(&self) -> CoreResult<Vec<AccountSessionInfo>> {
-        #[derive(Deserialize)]
-        struct Listing {
-            sessions: Vec<AccountSessionInfo>,
-        }
         let credential = self.access().await?;
-        let listing: Listing = self
-            .get("api/v1/client/sessions", Some(&credential))
-            .await?;
-        Ok(listing.sessions)
+        match self.account_api()?.sessions(&credential).await {
+            Ok(sessions) => Ok(sessions),
+            Err(AccountError::Unauthorized) => {
+                self.discard_active(&credential).await?;
+                Err(CoreError::AuthenticationRequired)
+            }
+            Err(error) => Err(self.account_error(error)),
+        }
     }
 
     pub(crate) async fn revoke_session(&self, session_id: &str) -> CoreResult<AccountSessionState> {
@@ -991,15 +1192,19 @@ impl AccountClient {
                 AccountSessionState::Pending
             });
         }
-        let response = self
-            .http
-            .post(self.endpoint(&format!("sessions/{session_id}/revoke"))?)
-            .bearer_auth(self.access().await?)
-            .send()
+        let credential = self.access().await?;
+        match self
+            .account_api()?
+            .revoke_session(&credential, session_id)
             .await
-            .map_err(request_error)?;
-        let result: RevocationStatus = decode_scoped(response).await?;
-        Ok(result.state)
+        {
+            Ok(state) => Ok(state),
+            Err(AccountError::Unauthorized) => {
+                self.discard_active(&credential).await?;
+                Err(CoreError::AuthenticationRequired)
+            }
+            Err(error) => Err(self.account_error(error)),
+        }
     }
 
     /// Revoke one client installation and every Host grant it owns.
@@ -1183,10 +1388,8 @@ impl AccountClient {
     }
 
     fn validate_active(&self, active: &ActiveSession) -> CoreResult<()> {
-        if active.expires_at <= unix_now() || !valid_session_id(&active.session_id) {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        Ok(())
+        whalerein_cloud_account::validate_session(&active.session_id, active.expires_at, unix_now())
+            .map_err(|_| CoreError::ProtocolIncompatible)
     }
 
     async fn access(&self) -> CoreResult<String> {
@@ -1246,32 +1449,10 @@ impl AccountClient {
             .join(&format!("api/v1/client/{relative}"))
             .map_err(|_| CoreError::ProtocolIncompatible)
     }
-
-    async fn get<T: DeserializeOwned>(&self, path: &str, token: Option<&str>) -> CoreResult<T> {
-        let url = self
-            .api
-            .join(path)
-            .map_err(|_| CoreError::ProtocolIncompatible)?;
-        let request = self.http.request(Method::GET, url);
-        let request = match token {
-            Some(token) => request.bearer_auth(token),
-            None => request,
-        };
-        let response = request.send().await.map_err(request_error)?;
-        let response = match token {
-            Some(credential) => self.check_active(response, credential).await?,
-            None => response,
-        };
-        decode_success(response).await
-    }
 }
 
 fn valid_session_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    whalerein_cloud_account::valid_session_id(value)
 }
 
 fn new_token() -> String {
@@ -1364,7 +1545,12 @@ fn load_state(secrets: &Arc<dyn SecretStore>) -> CoreResult<AccountState> {
         .map(Option::unwrap_or_default)
 }
 
-impl SignedInAccount {
+/// Core-owned view of the account scope a session is bound to.
+pub(crate) trait AccountScopeExt {
+    fn scope(&self) -> AccountScope;
+}
+
+impl AccountScopeExt for SignedInAccount {
     fn scope(&self) -> AccountScope {
         AccountScope {
             issuer: self.account.issuer.clone(),

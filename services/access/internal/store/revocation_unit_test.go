@@ -107,15 +107,3 @@ func TestMarkRemovalEnforcedAtRecordsAppliedConnection(t *testing.T) {
 		t.Fatalf("missing removal error = %v", err)
 	}
 }
-
-func TestParseConnectionRefRoundTrip(t *testing.T) {
-	reference, ok := ParseConnectionRef("epoch-a:17")
-	if !ok || reference.String() != "epoch-a:17" || !reference.Valid() {
-		t.Fatalf("reference = %+v ok=%v", reference, ok)
-	}
-	for _, value := range []string{"", "epoch-a", ":1", "epoch-a:0", "epoch-a:x", "ep och:1"} {
-		if _, ok := ParseConnectionRef(value); ok {
-			t.Fatalf("accepted invalid reference %q", value)
-		}
-	}
-}

@@ -28,7 +28,6 @@ SELECT (page_count * page_size) AS table_and_index_bytes,
        count(*) FILTER (WHERE command_id <> '') AS command_rows,
        count(*) FILTER (WHERE command_id = '') AS bodyless_query_rows,
        count(*) FILTER (WHERE request_body <> x'' OR result_body <> x'') AS rows_with_bodies,
-       count(*) FILTER (WHERE cancel_pending) AS pending_cancellations,
        count(*) FILTER (WHERE client_lease_state = 'expired') AS expired_client_leases
 FROM requests;
 ```

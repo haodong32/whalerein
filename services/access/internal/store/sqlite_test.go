@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"errors"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"path/filepath"
@@ -373,19 +372,12 @@ func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].RequestID != "live" {
 		t.Fatalf("expired request remains eligible for forwarding: %v, count %d", err, len(due))
 	}
-	pending, err := data.PendingCancelRequests(ctx, 4)
-	if err != nil || len(pending) != 1 || pending[0].RequestID != "elapsed" || !pending[0].CancelPending {
-		t.Fatalf("pending exact cancellation: %v, count %d", err, len(pending))
-	}
-	if err := data.MarkCancelPublished(ctx, "elapsed"); err != nil {
-		t.Fatalf("record cancellation: %v", err)
-	}
 	stored, err := data.GetRequest(ctx, "elapsed")
-	if err != nil || stored.ClientLeaseState != store.ClientLeaseExpired || stored.CancelPending || stored.CancelPublishedAt == nil {
-		t.Fatalf("expiry or cancellation was not retained: %v", err)
+	if err != nil || stored.ClientLeaseState != store.ClientLeaseExpired {
+		t.Fatalf("expiry was not retained: %v", err)
 	}
 	sibling, err := data.GetRequest(ctx, "live")
-	if err != nil || sibling.ClientLeaseState != store.ClientLeaseLive || sibling.CancelPending || sibling.CancelPublishedAt != nil {
+	if err != nil || sibling.ClientLeaseState != store.ClientLeaseLive {
 		t.Fatalf("live sibling lease changed: %v", err)
 	}
 }
@@ -416,44 +408,19 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
 		t.Fatalf("admit commit: %v %v", accepted, err)
 	}
-	pending, err := data.GetRequest(ctx, notice.RequestId)
-	if err != nil || !bytes.Equal(pending.RequestBody, notice.Body) ||
-		len(pending.BodyReference) != 0 || len(pending.ResultReference) != 0 ||
-		len(pending.ResultBody) != 0 || len(pending.PayloadDigest) != 0 {
-		t.Fatalf("pairing COMMIT must be stored inline: %v", err)
-	}
-	raw, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	// Recreate the old SQLite default and the resulting false transport rejection.
-	if _, err := raw.ExecContext(ctx, `UPDATE requests
-		SET status='rejected',error_code=18,body_reference=char(92,120),result_reference=char(92,120)
-		WHERE request_id=?`, notice.RequestId); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.ExecContext(ctx, "DELETE FROM schema_migrations WHERE name='013_pairing_commit_inline.sql'"); err != nil {
-		t.Fatal(err)
-	}
-	if err := data.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	pending, err = data.GetRequest(ctx, notice.RequestId)
-	if err != nil || pending.Status != whalereinv1.OnlineStatus_received ||
-		pending.ForwardState != store.ForwardPending || len(pending.BodyReference) != 0 ||
-		len(pending.ResultReference) != 0 || !bytes.Equal(pending.RequestBody, notice.Body) {
-		t.Fatalf("legacy inline COMMIT was not recovered: %v", err)
+	pending, err := data.PairingEvidence(ctx, notice.RequestId)
+	if err != nil || !bytes.Equal(pending.Notice, notice.Body) || len(pending.Result) != 0 {
+		t.Fatalf("pairing COMMIT must be stored as evidence: %v", err)
 	}
 	body, err := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: device, GrantId: grant})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The transient waiter has finished. Apply the MQTT receipt on the
+	// The transient waiter has finished. Apply the WebSocket receipt on the
 	// durable request path while the authenticated COMMIT is still live.
-	if applied, err := data.ApplyHostResult(ctx, store.HostResultUpdate{
-		RequestID: notice.RequestId, HostID: host, DeviceID: device,
-		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, At: now.Add(time.Second),
+	if applied, err := data.ApplyPairingEvidenceResult(ctx, store.PairingEvidenceResult{
+		RequestID: notice.RequestId, Status: whalereinv1.OnlineStatus_succeeded,
+		Result: body, At: now.Add(time.Second),
 	}); err != nil || !applied {
 		t.Fatalf("apply late acknowledgement: %v %v", applied, err)
 	}
@@ -466,5 +433,140 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	outcome, err := data.PairingOutcome(ctx, claim, device)
 	if err != nil || !outcome.Active || !outcome.HostConfirmed || outcome.GrantID != grant {
 		t.Fatalf("late confirmation was not retained: %v", err)
+	}
+}
+
+// A pairing COMMIT is durable evidence in its own table and never a generic
+// request row: command rows and pairing evidence must stay separable so the
+// command lane can evolve without carrying pairing state.
+func TestSQLitePairingCommitWritesEvidenceNotARequestRow(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "access.db")
+	data, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const host, device, claim = "host", "device", "claim"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	if _, err := data.GetRequest(ctx, notice.RequestId); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("pairing evidence must not create a requests row: %v", err)
+	}
+	evidence, err := data.PairingEvidence(ctx, notice.RequestId)
+	if err != nil || !bytes.Equal(evidence.Notice, notice.Body) || evidence.HostID != host || evidence.DeviceID != device {
+		t.Fatalf("pairing evidence = %+v, %v", evidence, err)
+	}
+	if evidence.Status != whalereinv1.OnlineStatus_received {
+		t.Fatalf("evidence status = %v", evidence.Status)
+	}
+	// A managed pairing claim must publish through the evidence fence, not the
+	// command fence: the request row intentionally does not exist.
+	published := 0
+	if err := data.PublishDuringPairingEvidence(ctx, notice.RequestId, func() error {
+		published++
+		return nil
+	}); err != nil || published != 1 {
+		t.Fatalf("evidence publish = %d, %v", published, err)
+	}
+	if err := data.PublishDuringDeviceSession(ctx, notice.RequestId, func() error {
+		t.Fatal("command fence must not run for pairing evidence")
+		return nil
+	}); err == nil {
+		t.Fatal("command fence must not find a pairing request row")
+	}
+}
+
+// The pairing-evidence outbox must be claimable: RETURNING cannot use the
+// UPDATE alias, so a prefixed column list silently broke every claim.
+func TestSQLitePairingEvidenceClaimLeasesDueRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "access.db")
+	data, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const host, device, claim = "host", "device", "claim"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	lease := 5 * time.Second
+	claimed, err := data.ClaimDuePairingEvidence(ctx, now, 10, lease)
+	if err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].RequestID != notice.RequestId {
+		t.Fatalf("first claim = %+v", claimed)
+	}
+	again, err := data.ClaimDuePairingEvidence(ctx, now, 10, lease)
+	if err != nil {
+		t.Fatalf("lease claim: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("lease must suppress re-claim, got %+v", again)
+	}
+	later := now.Add(lease + time.Second)
+	reclaimed, err := data.ClaimDuePairingEvidence(ctx, later, 10, lease)
+	if err != nil {
+		t.Fatalf("re-claim: %v", err)
+	}
+	if len(reclaimed) != 1 {
+		t.Fatalf("re-claim after lease = %+v", reclaimed)
+	}
+	expired := operation.ExpiresAt.Add(time.Second)
+	after, err := data.ClaimDuePairingEvidence(ctx, expired, 10, lease)
+	if err != nil {
+		t.Fatalf("expired claim: %v", err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("expired evidence must not be claimed: %+v", after)
+	}
+}
+
+func TestSQLiteUsageIncarnationScopesTheReportSequence(t *testing.T) {
+	ctx := context.Background()
+	data, err := store.Open(ctx, filepath.Join(t.TempDir(), "access.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first, err := data.UsageReportIncarnation(ctx)
+	if err != nil || len(first) < 8 {
+		t.Fatalf("incarnation = %q, %v", first, err)
+	}
+	again, err := data.UsageReportIncarnation(ctx)
+	if err != nil || again != first {
+		t.Fatalf("incarnation must persist: %q vs %q (%v)", again, first, err)
+	}
+	if err := data.AdvanceUsageReportSequence(ctx, 7); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := data.RotateUsageReportIncarnation(ctx)
+	if err != nil || rotated == first {
+		t.Fatalf("rotation = %q (%v)", rotated, err)
+	}
+	if sequence, err := data.UsageReportSequence(ctx); err != nil || sequence != 0 {
+		t.Fatalf("sequence after rotation = %d, %v", sequence, err)
 	}
 }

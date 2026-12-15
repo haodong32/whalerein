@@ -1,0 +1,528 @@
+use super::*;
+
+impl HostRouter {
+    pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
+        self.sync_channel_authority();
+        self.ensure_maintenance();
+        if validate_id(IdKind::Request, &request.request_id).is_err() {
+            return None;
+        }
+        let kind = RequestKind::try_from(request.kind).ok()?;
+        if kind == RequestKind::AccessReady {
+            return None;
+        }
+        if request.protocol_version != APPLICATION_PROTOCOL {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::ProtocolVersionIncompatible,
+                "application protocol mismatch",
+            ));
+        }
+        if request.relay_version != relay_version() {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::ProtocolVersionIncompatible,
+                "relay epoch is not 6",
+            ));
+        }
+        if request.host_id != self.host_id {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "host mismatch",
+            ));
+        }
+        let valid_scope = validate_id(IdKind::Host, &request.host_id).is_ok()
+            && (request.device_id.is_empty()
+                || validate_id(IdKind::Device, &request.device_id).is_ok())
+            && (request.channel_id.is_empty()
+                || validate_id(IdKind::Channel, &request.channel_id).is_ok())
+            && validate_id(IdKind::Command, &request.command_id).is_ok();
+        if !valid_scope {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "request scope contains an invalid identifier",
+            ));
+        }
+        // The relay's frame deadline is advisory to us: the Host
+        // enforces the actual application deadline independently so a packet
+        // already in flight at the deadline is never dispatched. Revocation is
+        // the exception: an expired notice must still release access.
+        if kind != RequestKind::Revocation
+            && request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms())
+        {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Expired,
+                "request expired",
+            ));
+        }
+        let command_id = request.command_id.clone();
+        let result = match kind {
+            RequestKind::Handshake => Some(self.handshake(request).await),
+            RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
+            RequestKind::HostClients => Some(self.host_clients(&request)),
+            RequestKind::Revocation => Some(self.revocation(request)),
+            RequestKind::PairingClaim => Some(self.pairing(request).await),
+            RequestKind::PairingAuthorize => Some(self.pairing(request).await),
+            RequestKind::Authority => Some(self.authority(request)),
+            RequestKind::SessionProof => Some(self.session_proof(request)),
+            RequestKind::SelfStatus => Some(self.self_status(&request)),
+            RequestKind::AccessReady => None,
+            RequestKind::Unspecified => Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "unsupported request kind",
+            )),
+        };
+        self.apply_fixture_command_reply_drop(&command_id, kind, result)
+    }
+
+    /// Stage one Cloud-issued scoped authority for a managed Device session.
+    /// The Host independently verifies the issuer signature and binds it to
+    /// this Host before acknowledging it; Access must never treat a rejected
+    /// permit as delivered.
+    pub(crate) fn authority(&self, request: HostRequest) -> HostResult {
+        use whalerein_proto::ScopedAuthority;
+        let authority = match ScopedAuthority::decode(request.body.as_slice()) {
+            Ok(authority) => authority,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "authority payload invalid",
+                )
+            }
+        };
+        let route = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(route) = route else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unavailable,
+                "cloud route is unavailable",
+            );
+        };
+        // A staged permit may only be used by the exact Host, Device, App
+        // session, workspace, service and serving route this process owns.
+        // The signature proves Central issued it; this check proves it was
+        // issued *for here*.
+        let now = crate::util::now_unix_ms();
+        if !authority_scope_matches(
+            &self.host_id,
+            &authority,
+            &route,
+            &request.device_id,
+            &authority.session_id,
+        ) || authority.expires_at_unix_ms <= now
+            || authority.issued_at_unix_ms <= 0
+            || authority.issued_at_unix_ms > now + 5_000
+            || now.saturating_sub(authority.issued_at_unix_ms) > 300_000
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "authority scope invalid",
+            );
+        }
+        let Some(key) = *self
+            .authority_public_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unavailable,
+                "authority verification key is unavailable",
+            );
+        };
+        let canonical = authority_canonical(&authority);
+        let Ok(signature) = <[u8; 64]>::try_from(authority.signature.as_slice()) else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "authority signature invalid",
+            );
+        };
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key) else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unavailable,
+                "authority verification key invalid",
+            );
+        };
+        if key
+            .verify_strict(
+                canonical.as_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .is_err()
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "authority signature rejected",
+            );
+        }
+        {
+            let mut staged = self
+                .session_authorities
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if staged
+                .get(&authority.session_id)
+                .is_some_and(|current| current.issued_at_unix_ms >= authority.issued_at_unix_ms)
+            {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "authority superseded",
+                );
+            }
+            staged.insert(authority.session_id.clone(), authority);
+        }
+        self.reply_empty(&request, OnlineStatus::Succeeded)
+    }
+
+    pub(crate) fn session_proof(&self, request: HostRequest) -> HostResult {
+        // The proof is only useful to a Host that consumes the managed session;
+        // acknowledge a valid envelope so Access can stop retrying it. It never
+        // grants a channel by itself.
+        if whalerein_proto::SessionProof::decode(request.body.as_slice()).is_err() {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "session proof payload invalid",
+            );
+        }
+        self.reply_empty(&request, OnlineStatus::Succeeded)
+    }
+
+    pub(crate) async fn encrypted(&self, request: HostRequest) -> HostResult {
+        if request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms()) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Expired,
+                "request expired",
+            );
+        }
+        let mut body = request.body.clone();
+        if body.is_empty() {
+            let Some(reference) = request.body_reference.as_ref() else {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "request has no body",
+                );
+            };
+            let Some(access) = self.access() else {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unavailable,
+                    "referenced bodies are not configured",
+                );
+            };
+            body = match access
+                .fetch_relay_object(&reference.object_id, &self.identity)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Unavailable,
+                        "referenced body is unavailable",
+                    )
+                }
+            };
+            if !reference.sha256.is_empty() {
+                use sha2::Digest as _;
+                let mut hasher = sha2::Sha256::new();
+                hasher.update(&body);
+                if hasher.finalize().as_slice() != reference.sha256.as_slice() {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "referenced body digest mismatch",
+                    );
+                }
+            }
+            if reference.ciphertext_bytes != 0 && reference.ciphertext_bytes as usize != body.len()
+            {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "referenced body length mismatch",
+                );
+            }
+        }
+        let device = match DeviceId::parse(request.device_id.clone()) {
+            Ok(device) => device,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "device id invalid",
+                );
+            }
+        };
+        if self.device_revoked(&device, request.grant_generation) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "device revoked",
+            );
+        }
+        // A managed App session that expects a proof is authorized only by an
+        // installed, unexpired Cloud-signed authority for this exact Host,
+        // Device, session, route and workspace. This runs before decrypting
+        // the frame or touching any Hub state.
+        if request.proof_expected {
+            let denied = |detail: &str| {
+                self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    detail,
+                )
+            };
+            let session_id = request.device_session_id.trim();
+            if session_id.is_empty() {
+                return denied("session authority required");
+            }
+            let authority = self
+                .session_authorities
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(session_id)
+                .cloned();
+            let Some(authority) = authority else {
+                return denied("session authority required");
+            };
+            if request_is_expired(authority.expires_at_unix_ms, crate::util::now_unix_ms()) {
+                return denied("session authority expired");
+            }
+            let route = self
+                .cloud_route
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let Some(route) = route else {
+                return denied("session authority is not bound to a route");
+            };
+            if !authority_scope_matches(
+                &self.host_id,
+                &authority,
+                &route,
+                &request.device_id,
+                session_id,
+            ) {
+                return denied("session authority scope mismatch");
+            }
+        }
+        let channel = match self.channel_registry.open_channel(
+            &request.channel_id,
+            &request.device_id,
+            crate::util::now_unix_ms(),
+        ) {
+            Ok(channel) => channel,
+            Err(error) => {
+                let (code, detail) = channel_error(error);
+                return self.reply(&request, OnlineStatus::Rejected, code, &detail);
+            }
+        };
+        let frame = match EncryptedFrame::decode(body.as_slice()) {
+            Ok(frame) => frame,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "body is not an EncryptedFrame",
+                )
+            }
+        };
+        let kind = RequestKind::try_from(request.kind).unwrap_or(RequestKind::Query);
+        let aad = request_aad(&RequestAad {
+            request_id: &request.request_id,
+            host_id: &request.host_id,
+            device_id: &request.device_id,
+            kind,
+            command_id: &request.command_id,
+            expires_at_unix_ms: request.expires_at_unix_ms,
+        });
+        let plaintext = match channel.open_request(&frame, &aad) {
+            Ok(plaintext) => plaintext,
+            Err(CryptoError::RotationRequired | CryptoError::NonceExhausted) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::ChannelReplaced,
+                    "channel rotation required",
+                );
+            }
+            Err(CryptoError::Replay | CryptoError::Stale) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "duplicate or stale frame",
+                )
+            }
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "frame authentication failed",
+                )
+            }
+        };
+        let payload = match RequestPayload::decode(plaintext.as_slice()) {
+            Ok(payload) => payload,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "body is not a RequestPayload",
+                )
+            }
+        };
+        self.persist_device_activity(&request.device_id, crate::util::now_unix_ms());
+        // The answered dispatch runs under the request's own deadline. A
+        // stale client request no longer exists: the admitted journal fences a
+        // replay and the adapter releases its native claim on cancellation.
+        let response = self.dispatch(&request, &device, payload).await;
+        let response = match response {
+            Ok(response) => response,
+            Err((code, detail)) => {
+                let mut result =
+                    self.reply(&request, OnlineStatus::Failed, code, "operation failed");
+                result.error_message = detail;
+                return result;
+            }
+        };
+        let sealed = match channel.seal_response(&aad, &response.encode_to_vec()) {
+            Ok(frame) => frame,
+            Err(CryptoError::RotationRequired | CryptoError::NonceExhausted) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Failed,
+                    ErrorCode::ChannelReplaced,
+                    "channel rotation required",
+                );
+            }
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Failed,
+                    ErrorCode::Internal,
+                    "response seal failed",
+                )
+            }
+        };
+        // An admitted or uncertain execution is not a confirmed success. The
+        // sealed payload already carries `unavailable`; the outer status must
+        // also say `unknown` so Access records the unconfirmed outcome instead
+        // of persisting it as succeeded.
+        let uncertain =
+            response.error_code == ErrorCode::Unavailable as i32 && response.payload.is_none();
+        let mut result = self.reply_empty(
+            &request,
+            if uncertain {
+                OnlineStatus::Unknown
+            } else {
+                OnlineStatus::Succeeded
+            },
+        );
+        if uncertain {
+            result.error_code = response.error_code;
+        }
+        let sealed_bytes = sealed.encode_to_vec();
+        if sealed_bytes.len() > result_inline_limit() {
+            if let Some(access) = self.access() {
+                let session = String::new();
+                let object_expires_at = result_object_expires_at(
+                    request.expires_at_unix_ms,
+                    crate::util::now_unix_ms(),
+                );
+                match access
+                    .upload_result_object(
+                        &sealed_bytes,
+                        &self.host_id,
+                        &request.device_id,
+                        &session,
+                        &request.channel_id,
+                        &request.request_id,
+                        object_expires_at,
+                        request.enrollment_generation,
+                        &request.connection_ref,
+                        &self.identity,
+                    )
+                    .await
+                {
+                    Ok(reference) => {
+                        result.result_reference = Some(reference);
+                        return result;
+                    }
+                    Err(AccessError::Rejected { status: 413 }) => {
+                        return self.reply(
+                            &request,
+                            OnlineStatus::Failed,
+                            ErrorCode::PayloadTooLarge,
+                            "result exceeds the Access object limit",
+                        );
+                    }
+                    Err(error) => {
+                        let reason = match error {
+                            AccessError::Rejected { status } => format!("rejected:{status}"),
+                            AccessError::Transport(_) => "transport".to_string(),
+                            AccessError::InvalidBody => "invalid_body".to_string(),
+                        };
+                        crate::observe::logging::warn(
+                            crate::observe::logging::LogFields::new(
+                                "transport",
+                                "result_object_upload_failed",
+                            )
+                            .with_error_code(&reason),
+                            &format!(
+                                "relay result object upload failed ({reason}, bytes={}); falling back to inline",
+                                sealed_bytes.len()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        result.result_body = sealed_bytes;
+        result
+    }
+}

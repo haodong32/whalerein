@@ -59,7 +59,7 @@ func TestAccessDrainKeepsWorkersAndCallbacksForAnActiveRequest(t *testing.T) {
 		t.Cleanup(func() { _ = listener.Close() })
 		return listener
 	}
-	public, callback := newListener(), newListener()
+	public := newListener()
 	readiness := diagnostics.NewReadiness()
 	publicMux := http.NewServeMux()
 	publicMux.Handle("GET /readyz", readiness.ReadyHandler())
@@ -75,7 +75,6 @@ func TestAccessDrainKeepsWorkersAndCallbacksForAnActiveRequest(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	})
-	callbacks := &http.Server{Handler: diagnostics.HealthHandler()}
 	metrics, metricsListener, err := openMetricsListener("127.0.0.1:0", diagnostics.NewMetrics().Handler())
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +90,7 @@ func TestAccessDrainKeepsWorkersAndCallbacksForAnActiveRequest(t *testing.T) {
 	}
 	stopped := make(chan error, 1)
 	go func() {
-		stopped <- runServices(ctx, &http.Server{Handler: publicMux}, callbacks, public, callback,
+		stopped <- runServices(ctx, &http.Server{Handler: publicMux}, public,
 			worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.Default(),
 			serviceLifecycle{readiness: readiness, readyDelay: time.Second, shutdownTimeout: 2 * time.Second,
 				metrics: metrics, metricsListener: metricsListener})
@@ -133,13 +132,8 @@ func TestAccessDrainKeepsWorkersAndCallbacksForAnActiveRequest(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	response, err := client.Get("http://" + callback.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusOK || len(workerStopped) != 0 {
-		t.Fatalf("Access closed worker resources before finishing request: %d", response.StatusCode)
+	if len(workerStopped) != 0 {
+		t.Fatalf("Access closed worker resources before finishing request")
 	}
 	scrape, err := client.Get("http://" + metricsListener.Addr().String() + "/metrics")
 	if err != nil {
@@ -158,7 +152,7 @@ func TestAccessDrainKeepsWorkersAndCallbacksForAnActiveRequest(t *testing.T) {
 	}
 }
 
-func TestNodeSnapshotReportsSampledMachineAndBrokerLoad(t *testing.T) {
+func TestNodeSnapshotReportsSampledMachineAndRelayLoad(t *testing.T) {
 	directory := t.TempDir()
 	write := func(name, value string) {
 		t.Helper()
@@ -176,7 +170,7 @@ func TestNodeSnapshotReportsSampledMachineAndBrokerLoad(t *testing.T) {
 	readiness := diagnostics.NewReadiness()
 	snapshot := nodeSnapshot(readiness, func() (int, int) { return 4, 6 }, load, "release-a")
 	ready, hosts, telemetry := snapshot(t.Context())
-	if !ready || hosts != 4 || telemetry.Version != "release-a" || telemetry.MQTTConnections != 6 ||
+	if !ready || hosts != 4 || telemetry.Version != "release-a" || telemetry.WSConnections != 6 ||
 		telemetry.CPUPercent != 0 || telemetry.MemPercent != 25 {
 		t.Fatalf("first snapshot: ready=%v hosts=%d telemetry=%+v", ready, hosts, telemetry)
 	}

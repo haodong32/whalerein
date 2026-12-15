@@ -7,7 +7,7 @@ import (
 
 // ACC-5 regression: advertised URL credentials.
 //
-// public_url and broker.public_url are copied into client-visible pairing URIs,
+// public_url and relay.public_url are copied into client-visible pairing URIs,
 // so an embedded URL userinfo credential must be rejected at validation. The
 // process already strips userinfo before logging the same values, which shows
 // the project treats them as secrets.
@@ -23,9 +23,9 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 			"public_url must not embed credentials",
 		},
 		{
-			"broker.public_url with userinfo",
-			func(c *Config) { c.Broker.PublicURL = "mqtts://access:secret@mqtt.example.com:8883" },
-			"broker.public_url must not embed credentials",
+			"ws.public_url with userinfo",
+			func(c *Config) { c.WS.PublicURL = "wss://access:secret@ws.example.com:443" },
+			"ws.public_url must not embed credentials",
 		},
 	}
 	for _, tc := range cases {
@@ -42,7 +42,7 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 	// Positive control: the same endpoints without userinfo stay valid.
 	cfg := validConfig(t)
 	cfg.PublicURL = "https://access.example.com"
-	cfg.Broker.PublicURL = "mqtts://mqtt.example.com:8883"
+	cfg.WS.PublicURL = "wss://ws.example.com/v1/ws"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("credential-free advertised URLs rejected: %v", err)
 	}

@@ -560,7 +560,8 @@ impl Cache {
         Ok(())
     }
 
-    #[cfg(test)]
+    /// Last known Host directory. `online` is never cached: callers must not
+    /// present a cached row as connected.
     pub fn load_hosts(&self) -> Result<Vec<HostInfo>, CacheError> {
         let conn = self.conn.lock().expect("cache mutex");
         let mut statement = conn

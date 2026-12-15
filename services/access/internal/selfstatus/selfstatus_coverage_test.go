@@ -4,12 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
 	"testing"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 func TestNewRejectsMissingBoundedDependencies(t *testing.T) {
@@ -36,18 +35,6 @@ func TestNewRejectsMissingBoundedDependencies(t *testing.T) {
 	})
 	if err != nil || custom.MaxFrameSize() != 128 {
 		t.Fatalf("custom max frame = %d err=%v", custom.MaxFrameSize(), err)
-	}
-}
-
-func TestRemainingSecondsIsBounded(t *testing.T) {
-	if remainingSeconds(0) != nil || remainingSeconds(-time.Second) != nil {
-		t.Fatal("a non-positive timeout must not publish")
-	}
-	if got := remainingSeconds(1500 * time.Millisecond); got == nil || *got != 2 {
-		t.Fatalf("rounded expiry = %v", got)
-	}
-	if remainingSeconds(time.Duration(math.MaxInt64)) != nil {
-		t.Fatal("an expiry above the MQTT interval ceiling must be omitted")
 	}
 }
 
@@ -83,14 +70,14 @@ func TestCompleteRejectsNilMalformedAndForeignReplies(t *testing.T) {
 	}
 
 	value := challenge(10)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		for name, reply := range map[string]*whalereinv1.HostResult{
-			"empty body": {RequestId: request.GetRequestId(), HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch},
+			"empty body": {RequestId: request.GetRequestId(), HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch},
 			"invalid body": {RequestId: request.GetRequestId(), HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded,
-				ResultBody: []byte("not a SelfStatus"), RelayVersion: broker.RelayEpoch},
+				ResultBody: []byte("not a SelfStatus"), RelayVersion: ws.RelayEpoch},
 			"oversized body": {RequestId: request.GetRequestId(), HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded,
-				ResultBody: make([]byte, MaxFrameBytes+1), RelayVersion: broker.RelayEpoch},
+				ResultBody: make([]byte, MaxFrameBytes+1), RelayVersion: ws.RelayEpoch},
 		} {
 			if service.Complete(context.Background(), "h1", reply) {
 				t.Errorf("%s settled the exchange", name)
@@ -107,11 +94,11 @@ func TestCompleteMapsNonTerminalStatusToPending(t *testing.T) {
 	value := challenge(11)
 	publisher := &fakePublisher{}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		service.Complete(context.Background(), "h1", &whalereinv1.HostResult{
 			RequestId: request.GetRequestId(), HostId: "h1",
-			Status: whalereinv1.OnlineStatus_failed, RelayVersion: broker.RelayEpoch,
+			Status: whalereinv1.OnlineStatus_failed, RelayVersion: ws.RelayEpoch,
 		})
 	}
 	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostUnavailable) {
@@ -123,7 +110,7 @@ func TestSubmitCarriesTheBoundedTraceAndDropsAnOversizedOne(t *testing.T) {
 	value := challenge(12)
 	publisher := &fakePublisher{}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value))
 	}
@@ -138,7 +125,7 @@ func TestSubmitCarriesTheBoundedTraceAndDropsAnOversizedOne(t *testing.T) {
 
 	other := challenge(13)
 	otherService := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		otherService.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", other))
 	}
@@ -165,7 +152,7 @@ func TestSubmitTreatsARepeatedCorrelationIdAsPending(t *testing.T) {
 	value := challenge(15)
 	publisher := &fakePublisher{}
 	published := make(chan struct{}, 1)
-	publisher.onPublish = func(broker.Message) { published <- struct{}{} }
+	publisher.onPublish = func(ws.ServerMessage) { published <- struct{}{} }
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, func(cfg *Config) {
 		cfg.ExchangeTimeout = 2 * time.Second
 		cfg.MaxInflightPerHost = 4
@@ -201,7 +188,7 @@ func TestPruneExpiresChallengesAndPreservesUnexpiredReplayProtection(t *testing.
 		cfg.MaxInflightPerCaller = 2
 	})
 	complete := func(challengeValue []byte) {
-		publisher.onPublish = func(message broker.Message) {
+		publisher.onPublish = func(message ws.ServerMessage) {
 			request := decodeRequest(t, message)
 			service.Complete(context.Background(), "h1",
 				successResult(t, request.GetRequestId(), "g1", challengeValue))
@@ -230,7 +217,7 @@ func TestPruneExpiresChallengesAndPreservesUnexpiredReplayProtection(t *testing.
 func TestReleaseLockedKeepsSiblingWaitersCounted(t *testing.T) {
 	publisher := &fakePublisher{}
 	published := make(chan struct{}, 2)
-	publisher.onPublish = func(broker.Message) { published <- struct{}{} }
+	publisher.onPublish = func(ws.ServerMessage) { published <- struct{}{} }
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, func(cfg *Config) {
 		cfg.ExchangeTimeout = 2 * time.Second
 		cfg.MaxInflightPerHost = 2

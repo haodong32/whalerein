@@ -158,3 +158,18 @@ func TestStorageRedactionCarriesOnlyBoundedSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledStorageDoesNotRequireAWritableRoot(t *testing.T) {
+	root := t.TempDir()
+	blocked := filepath.Join(root, "file")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := validConfig(t)
+	cfg.Storage.Backend = StorageBackendAccessHTTP
+	cfg.Storage.Enabled = false
+	cfg.Storage.RootDir = blocked
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("disabled storage rejected an unwritable root: %v", err)
+	}
+}

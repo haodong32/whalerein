@@ -2,7 +2,7 @@
 
 Each case follows one user-visible journey through the real Linux product
 stack. Unit behavior is covered elsewhere; these cases only assert outcomes
-that appear when Access, the broker, the Host plugin, the CLI and PostgreSQL
+that appear when Access, the Host plugin, the CLI and PostgreSQL
 are combined. A failing case that exposes a product defect is kept as written
 and reported with its owner domain instead of being weakened.
 """
@@ -18,8 +18,6 @@ from native_queue_helpers import native_user_messages
 from journey_helpers import (
     invoke_approval,
     restart_access,
-    start_broker,
-    stop_broker,
     wait_online,
 )
 
@@ -42,10 +40,10 @@ def _event(value):
 
 
 @pytest.mark.description(
-    "When the network path to Access and the broker changes, the Host leaves presence, a live watcher rebuilds its channel and later live output arrives exactly once."
+    "When Access restarts, the Host leaves presence, a live watcher rebuilds its channel and later live output arrives exactly once."
 )
 def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_paired_device, rust_session_id):
-    """A broker/Access path change establishes a new watch and delivers subsequent native work once."""
+    """An Access restart establishes a new watch and delivers subsequent native work once."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     native = scenario.only_native_session()
     device.send_confirmed(session, "before path change", delivery="start-if-idle")
@@ -55,14 +53,11 @@ def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_pa
     try:
         watch.wait_for_baseline(session, host=scenario.host)
         previous, = scenario.owner("active_watch_heads")
-        stop_broker(scenario)
-        wait_online(device, scenario.host, online=False, timeout=30)
-        # Restart Access before bringing the broker back (matching conftest.py)
-        # so the Host and watcher never reconnect to the outgoing Access
-        # instance only to be torn down mid-handshake.
+        # Closing the Access process drops the in-process transport, which is
+        # exactly the path change this journey owns.
         scenario.access.close()
+        wait_online(device, scenario.host, online=False, timeout=30)
         scenario.start_access_process()
-        start_broker(scenario)
         scenario.wait_access_ready()
         wait_online(device, scenario.host, timeout=45)
         wait(lambda: any(row[0] != previous[0] for row in scenario.owner("active_watch_heads")), timeout=45)

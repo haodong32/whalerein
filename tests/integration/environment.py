@@ -18,11 +18,10 @@ from fixture_outcomes import FixtureOutcomeError
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Shared broker bootstrap credentials. The plugin authenticates the Access
-# identity locally against its password file; the internal token authenticates
-# the Access callback the plugin makes for external principals.
-BROKER_PASSWORD = uuid.uuid4().hex
-INTERNAL_TOKEN = uuid.uuid4().hex
+# Fixed loopback listeners of one Access fixture. The data plane is a WebSocket
+# listener beside the public HTTPS listener.
+ACCESS_WS_PORT = 18082
+ACCESS_WS_URL = f"ws://127.0.0.1:{ACCESS_WS_PORT}/v1/ws"
 
 
 def wait(predicate, timeout=60, process=None):
@@ -38,7 +37,16 @@ def wait(predicate, timeout=60, process=None):
         # 20 ms matches the product's delta coalescing window: readiness and
         # command completion are observed promptly without busy-waiting.
         time.sleep(0.02)
-    raise TimeoutError("Expected fixture condition was not observed")
+    tail = ""
+    if process is not None:
+        try:
+            process.output.flush()
+            process.output.seek(0)
+            lines = process.output.read().splitlines()[-8:]
+            tail = "\n" + "\n".join(lines)
+        except (OSError, ValueError):
+            tail = ""
+    raise TimeoutError("Expected fixture condition was not observed" + tail)
 
 
 def owns_listener(process, port, *, wildcard=False):
@@ -352,16 +360,55 @@ class Device:
                 check=False,
                 **streams,
             )
-        except subprocess.TimeoutExpired:
-            raise TimeoutError("CLI operation timed out") from None
+        except subprocess.TimeoutExpired as error:
+            tail = error.stderr or error.stdout or b""
+            if isinstance(tail, str):
+                tail = tail.encode()
+            text = tail[-4000:].decode("utf-8", "replace")
+            try:
+                reports = __import__("pathlib").Path("/reports")
+                if reports.is_dir():
+                    import uuid as _uuid
+                    (reports / ("cli-failure-" + _uuid.uuid4().hex + ".txt")).write_text(
+                        "argv: " + " ".join(self.args(*commands)) + "\n\n" + text,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
+            raise TimeoutError(
+                "CLI operation timed out: " + text[-800:]
+            ) from None
         values = [
             json.loads(line) for line in result.stdout.splitlines() if line.strip()
         ]
         assert values and all(v.get("schema") == "whalerein/client/v1" for v in values), (
             "Missing selected-client CLI envelope"
         )
+        if not success or result.returncode != 0:
+            try:
+                reports = Path("/reports")
+                if reports.is_dir():
+                    import uuid as _uuid
+                    (reports / ("cli-envelope-" + _uuid.uuid4().hex + ".txt")).write_text(
+                        "argv: " + " ".join(self.args(*commands)) + "\n\n"
+                        + result.stdout + "\nSTDERR:\n" + result.stderr,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
+            try:
+                reports = Path("/reports")
+                if reports.is_dir():
+                    import uuid as _uuid
+                    (reports / ("cli-envelope-" + _uuid.uuid4().hex + ".txt")).write_text(
+                        "argv: " + " ".join(self.args(*commands)) + "\n\n"
+                        + result.stdout + "\nSTDERR:\n" + result.stderr,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
             raise FixtureOutcomeError("cli", code)
         return result.returncode, values
 

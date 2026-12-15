@@ -131,37 +131,11 @@ func TestCheckConfigSucceedsWithoutConnectingToInfrastructure(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout.String(), "config ok:") {
 		t.Fatalf("code=%d output=%q error=%q", code, stdout.String(), stderr.String())
 	}
-	if strings.Contains(stdout.String(), "broker-password-value") || strings.Contains(stdout.String(), "admin-token-value") {
+	if strings.Contains(stdout.String(), "relay-password-value") || strings.Contains(stdout.String(), "admin-token-value") {
 		t.Fatal("config check exposed credentials")
 	}
 }
 
-func TestRunRejectsInvalidLineTimingBeforeConnectingToInfrastructure(t *testing.T) {
-	path := writeConfig(t, configValues{publicPort: 1, internalPort: 2, databaseURL: "postgres://localhost:1/fixture?sslmode=disable"})
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body = bytes.ReplaceAll(body, []byte("heartbeat_interval: 5s"), []byte("heartbeat_interval: 10s"))
-	if err := os.WriteFile(path, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	var stdout, stderr bytes.Buffer
-	if code := run(ctx, []string{"-config", path}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "heartbeat_interval") {
-		t.Fatal("invalid line timing was not rejected during configuration loading")
-	}
-}
-
-type blockingListener struct {
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (l *blockingListener) Accept() (net.Conn, error) { <-l.closed; return nil, net.ErrClosed }
-func (l *blockingListener) Close() error              { l.once.Do(func() { close(l.closed) }); return nil }
-func (l *blockingListener) Addr() net.Addr            { return &net.TCPAddr{} }
 func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) {
 	for _, failure := range []bool{false, true} {
 		t.Run(map[bool]string{false: "context cancelled", true: "public listener fails"}[failure], func(t *testing.T) {
@@ -171,7 +145,6 @@ func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) 
 			if failure {
 				public = failedListener{}
 			}
-			internal := &blockingListener{closed: make(chan struct{})}
 			started := make(chan struct{}, 4)
 			stopped := make(chan struct{}, 4)
 			cleanupStopped := make(chan struct{})
@@ -184,7 +157,7 @@ func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) 
 			cleanup := func(ctx context.Context) { <-ctx.Done(); close(cleanupStopped) }
 			result := make(chan error, 1)
 			go func() {
-				result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: time.Second})
+				result <- runServices(ctx, &http.Server{}, public, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 			}()
 			for i := 0; i < 4; i++ {
 				select {
@@ -253,26 +226,16 @@ func TestServerStartupFailsClosedAndReleasesOpenedStore(t *testing.T) {
 	}{
 		{"open failure", "open", "open store", 0, 0},
 		{"migration failure", "migration", "migrate store", 1, 1},
-		{"invalid broker configuration", "broker", "configure broker", 1, 1},
 		{"invalid public listener", "public-listen", "listen public", 1, 1},
-		{"invalid internal listener", "internal-listen", "listen internal", 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			closed, migrated := 0, 0
 			cfg := config.Default()
 			cfg.Storage.Backend = config.StorageBackendAccessHTTP
 			cfg.DatabasePath = "fixture"
-			cfg.Broker.URL = "tcp://127.0.0.1:1"
 			cfg.Listen = "127.0.0.1:0"
-			cfg.InternalListen = "127.0.0.1:0"
-			if tc.fail == "broker" {
-				cfg.Broker.URL = "://invalid"
-			}
 			if tc.fail == "public-listen" {
 				cfg.Listen = "not-an-address"
-			}
-			if tc.fail == "internal-listen" {
-				cfg.InternalListen = "not-an-address"
 			}
 			ops := startupStoreOps{
 				open: func(context.Context, string) (*store.Store, error) {
@@ -385,13 +348,12 @@ func TestRunServicesRecordsWorkerFailureAndContinuesUntilCancelled(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	public := &blockingListener{closed: make(chan struct{})}
-	internal := &blockingListener{closed: make(chan struct{})}
 	finished := make(chan struct{}, 3)
 	worker := func(context.Context) error { finished <- struct{}{}; return errors.New("synthetic worker failure") }
 	var logs safeBuffer
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), serviceLifecycle{shutdownTimeout: time.Second})
+		result <- runServices(ctx, &http.Server{}, public, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 	}()
 	for i := 0; i < 3; i++ {
 		select {
@@ -409,7 +371,7 @@ func TestRunServicesRecordsWorkerFailureAndContinuesUntilCancelled(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("service did not stop")
 	}
-	if !strings.Contains(logs.String(), "broker loop stopped") || !strings.Contains(logs.String(), "forward loop stopped") || !strings.Contains(logs.String(), "line loop stopped") {
+	if !strings.Contains(logs.String(), "relay loop stopped") || !strings.Contains(logs.String(), "forward loop stopped") || !strings.Contains(logs.String(), "transport loop stopped") {
 		t.Fatal("worker failures were not reported")
 	}
 }
@@ -422,14 +384,12 @@ func TestRunServicesReportsShutdownDeadlineWhenARequestStaysActive(t *testing.T)
 	entered, release := make(chan struct{}), make(chan struct{})
 	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(entered); <-release })
 	publicServer := &http.Server{Handler: handler}
-	internalServer := &http.Server{}
-	internal := &blockingListener{closed: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	worker := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, publicServer, internalServer, listener, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: 100 * time.Millisecond})
+		result <- runServices(ctx, publicServer, listener, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: 100 * time.Millisecond})
 	}()
 	clientDone := make(chan struct{})
 	go func() {
@@ -564,14 +524,9 @@ func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {
 	cfg.Storage.Backend = config.StorageBackendAccessHTTP
 	cfg.DatabasePath = "fixture"
 	cfg.PublicURL = "https://access.example.com"
-	cfg.Broker.URL = "tcp://127.0.0.1:1"
 	cfg.Listen = "127.0.0.1:0"
-	cfg.InternalListen = "127.0.0.1:0"
 	cfg.Requests.ForwardInterval = config.Duration(time.Hour)
 	cfg.Cleanup.Interval = config.Duration(time.Hour)
-	cfg.Line.HeartbeatInterval = config.Duration(time.Hour)
-	cfg.Line.ReconcileInterval = config.Duration(time.Hour)
-	cfg.Presence.CacheTTL = config.Duration(time.Second)
 
 	closed := 0
 	ops := startupStoreOps{
@@ -724,23 +679,6 @@ func TestCheckConfigRejectsAnUnsupportedProtocolVersionLoudly(t *testing.T) {
 	}
 }
 
-func TestCheckConfigRejectsAMissingBrokerCAFile(t *testing.T) {
-	path := writeConfig(t, configValues{publicPort: 1, internalPort: 2, databaseURL: "postgres://localhost:1/fixture?sslmode=disable", brokerURL: "tls://mqtt.internal:8883"})
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated := bytes.Replace(body, []byte("  password: \"broker-password-value\""), []byte("  password: \"broker-password-value\"\n  ca_file: \"/absent/ca.pem\""), 1)
-	if err := os.WriteFile(path, updated, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"-config", path, "-check-config"}, &stdout, &stderr)
-	if code != 2 || !strings.Contains(stderr.String(), "broker.ca_file") {
-		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
-	}
-}
-
 func TestRunCleanupRepeatsOnItsIntervalUntilCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	recorder := &cleanupRecorder{}
@@ -760,3 +698,25 @@ func TestRunCleanupRepeatsOnItsIntervalUntilCancelled(t *testing.T) {
 		t.Fatalf("expected more than the first pass, got %d calls", len(recorder.calls))
 	}
 }
+
+type blockingListener struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *blockingListener) Accept() (net.Conn, error) {
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *blockingListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *blockingListener) Addr() net.Addr { return fakeAddr("127.0.0.1:0") }
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "tcp" }
+func (a fakeAddr) String() string  { return string(a) }

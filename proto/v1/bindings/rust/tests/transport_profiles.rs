@@ -2,15 +2,15 @@
 
 use whalerein_proto::{
     default_transport_profile_values, transport_profile_values, validate_transport_profile,
-    validate_transport_profiles, BROKER_PACKET_LIMIT_BYTES, DEFAULT_TRANSPORT_PROFILE,
-    TRANSPORT_PROFILES, TRANSPORT_PROFILES_SCHEMA,
+    validate_transport_profiles, DEFAULT_TRANSPORT_PROFILE, FRAME_LIMIT_BYTES, TRANSPORT_PROFILES,
+    TRANSPORT_PROFILES_SCHEMA,
 };
 
 #[test]
 fn generated_profiles_cover_the_packaged_vocabulary() {
     assert_eq!(TRANSPORT_PROFILES_SCHEMA, "whalerein/transport-profiles/v1");
     assert_eq!(DEFAULT_TRANSPORT_PROFILE, "default");
-    assert_eq!(BROKER_PACKET_LIMIT_BYTES, 1024 * 1024);
+    assert_eq!(FRAME_LIMIT_BYTES, 1024 * 1024);
     assert_eq!(TRANSPORT_PROFILES.len(), 3);
     for name in ["default", "compact", "roomy"] {
         assert!(transport_profile_values(name).is_some(), "{name} missing");
@@ -56,9 +56,9 @@ fn invalid_relations_are_rejected() {
 }
 
 #[test]
-fn a_packet_budget_above_the_broker_limit_is_rejected() {
+fn a_packet_budget_above_the_frame_limit_is_rejected() {
     let mut invalid = *default_transport_profile_values();
-    invalid.packet_bytes = (BROKER_PACKET_LIMIT_BYTES as u32) + 1;
+    invalid.packet_bytes = (FRAME_LIMIT_BYTES as u32) + 1;
     invalid.packet_overhead_bytes = 0;
     invalid.envelope_bytes = u64::from(invalid.packet_bytes);
     assert!(validate_transport_profile(&invalid).is_err());

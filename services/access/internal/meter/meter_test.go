@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -46,28 +44,22 @@ func (f *fakeResolver) WorkspaceForDevice(_ context.Context, hostID, deviceID st
 type fakeReporter struct {
 	interval   time.Duration
 	enqueueErr error
-	batches    []*whalereinv1.UsageBatch
-	keys       []string
-	payloads   []*whalereinv1.NodeSyncPayload
+	batches    [][]UsageSample
 	attempts   int
 	onEnqueue  func()
 }
 
-func (f *fakeReporter) EnqueueEvent(_ context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error) {
+func (f *fakeReporter) ReportUsage(_ context.Context, samples []UsageSample) error {
 	f.attempts++
 	if f.enqueueErr != nil {
-		return "", f.enqueueErr
+		return f.enqueueErr
 	}
-	if kind != UsageEventKind {
-		return "", fmt.Errorf("unexpected event kind %q", kind)
-	}
-	f.batches = append(f.batches, payload.GetUsageBatch())
-	f.payloads = append(f.payloads, payload)
-	f.keys = append(f.keys, key)
+	copied := append([]UsageSample(nil), samples...)
+	f.batches = append(f.batches, copied)
 	if f.onEnqueue != nil {
 		f.onEnqueue()
 	}
-	return key, nil
+	return nil
 }
 
 func (f *fakeReporter) ReportInterval() time.Duration {
@@ -77,25 +69,16 @@ func (f *fakeReporter) ReportInterval() time.Duration {
 	return f.interval
 }
 
-func usageEvent(epoch string, flush uint64, samples ...Sample) []byte {
-	var builder strings.Builder
-	builder.WriteString("whalerein/1\nevent usage\n")
-	fmt.Fprintf(&builder, "epoch %s\nflush %d\n", epoch, flush)
-	for _, sample := range samples {
-		host := sample.HostID
-		if host == "" {
-			host = "-"
+// usageEvent adapts a fixture sample set to the direct in-process ingestion
+// path; the epoch and reference are filled exactly as the transport reports.
+func usageEvent(epoch string, _ uint64, samples ...Sample) []Sample {
+	for index := range samples {
+		samples[index].Epoch = epoch
+		if samples[index].Reference == "" {
+			samples[index].Reference = fmt.Sprintf("%s:%d", epoch, samples[index].ConnID)
 		}
-		device := sample.DeviceID
-		if device == "" {
-			device = "-"
-		}
-		fmt.Fprintf(&builder, "meter %s %s %s %d %s:%d %d %d %d\n",
-			sample.Kind, host, device, sample.ConnID, epoch, sample.ConnID,
-			sample.InBytes, sample.OutBytes, sample.ConnSeq)
 	}
-	fmt.Fprintf(&builder, "count %d\n", len(samples))
-	return []byte(builder.String())
+	return samples
 }
 
 func hostSample(host string, conn uint64, in, out, seq uint64) Sample {
@@ -161,15 +144,15 @@ func TestHandleAttributesHostAndDeviceAndChargesOnlyDeltas(t *testing.T) {
 	}
 }
 
-func TestInvalidAndNonUsageEventsAreCounted(t *testing.T) {
+func TestEmptyBatchesAreCountedAsIgnored(t *testing.T) {
 	m, metrics := testMeter(t, Config{}, &fakeResolver{}, &fakeReporter{})
-	m.handle(context.Background(), []byte("not an event"))
-	m.handle(context.Background(), []byte("whalerein/1\nevent disconnected\n"))
-	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("malformed")); value != 1 {
-		t.Fatalf("malformed = %v", value)
-	}
+	m.handle(context.Background(), nil)
 	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("ignored")); value != 1 {
 		t.Fatalf("ignored = %v", value)
+	}
+	m.handle(context.Background(), []Sample{hostSample("host-1", 1, 1, 1, 1)})
+	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("accepted")); value != 1 {
+		t.Fatalf("accepted = %v", value)
 	}
 }
 
@@ -316,7 +299,7 @@ func TestWindowsAreUTCAlignedMinutes(t *testing.T) {
 func TestIngestOverflowIsCounted(t *testing.T) {
 	m, metrics := testMeter(t, Config{}, &fakeResolver{}, &fakeReporter{})
 	for index := 0; index < defaultIngestBuffer+1; index++ {
-		m.Ingest([]byte("payload"))
+		m.Observe(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
 	}
 	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("overflow")); value != 1 {
 		t.Fatalf("overflow = %v", value)
@@ -339,8 +322,8 @@ func TestRunConsumesAndReportsThenStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- m.Run(ctx) }()
-	m.Ingest(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
-	m.Ingest(usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 10, 20, 2)))
+	m.Observe(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
+	m.Observe(usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 10, 20, 2)))
 	select {
 	case <-reported:
 	case <-time.After(3 * time.Second):
@@ -350,22 +333,8 @@ func TestRunConsumesAndReportsThenStops(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("Run returned %v", err)
 	}
-	if len(reporter.batches) == 0 || reporter.batches[0].Samples[0].BytesIn != 10 {
+	if len(reporter.batches) == 0 || reporter.batches[0][0].BytesIn != 10 {
 		t.Fatalf("batches = %+v", reporter.batches)
-	}
-}
-
-func TestNewBatchIDIsRandomHex(t *testing.T) {
-	first, err := newBatchID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := newBatchID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(first) != 32 || first == second || strings.ContainsAny(first, "ghijklmnopqrstuvwxyz") {
-		t.Fatalf("ids = %q %q", first, second)
 	}
 }
 
@@ -380,7 +349,7 @@ func TestFirstEmittedFlushChargesTheCountersSinceConnect(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
 	m.now = func() time.Time { return now }
 
-	// The broker's connection counters start at zero, and it omits a line
+	// The relay's connection counters start at zero, and it omits a line
 	// until the first flush with traffic. The first line it sends therefore
 	// carries the whole first interval; its sequence starts at 1.
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 1,
@@ -461,5 +430,31 @@ func TestAnUnresolvedReferenceWithNothingBufferedIsDropped(t *testing.T) {
 	m.expire(now.Add(defaultUnresolvedTTL + defaultRefIdleTimeout))
 	if len(m.refs) != 0 {
 		t.Fatalf("idle unresolved reference leaked: %+v", m.refs)
+	}
+}
+
+// TestResolvedBaselineEvictionIsBoundedAndOldestFirst proves the retained
+// baseline map is evicted down to MaxRefs without dropping the newest ones.
+func TestResolvedBaselineEvictionIsBoundedAndOldestFirst(t *testing.T) {
+	resolver := &fakeResolver{hosts: map[string]string{
+		"host-1": "workspace-1", "host-2": "workspace-2", "host-3": "workspace-3",
+	}}
+	m, _ := testMeter(t, Config{MaxRefs: 2}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	for index, host := range []string{"host-1", "host-2", "host-3"} {
+		now = now.Add(time.Second)
+		m.now = func() time.Time { return now }
+		m.handle(context.Background(), usageEvent("0123456789abcdef", uint64(index+1), hostSample(host, uint64(index+1), 100, 200, 1)))
+	}
+	if len(m.refs) != 3 {
+		t.Fatalf("refs before eviction = %d", len(m.refs))
+	}
+	m.expire(now)
+	if len(m.refs) != 2 {
+		t.Fatalf("refs after eviction = %d", len(m.refs))
+	}
+	if _, ok := m.refs["0123456789abcdef:1"]; ok {
+		t.Fatal("the oldest resolved baseline was not evicted")
 	}
 }

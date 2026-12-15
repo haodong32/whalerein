@@ -106,7 +106,7 @@ func TestCloudDeviceGrantRevocationIsHostScopedAndReleasesTheSlotAfterEnforcemen
 		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: "authority",
 		CredentialHash: bytes.Repeat([]byte{9}, 32), Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, permission); err != nil {
+	if err := s.AdmitDeviceSession(ctx, permission, now); err != nil {
 		t.Fatal(err)
 	}
 	scoped := store.WithDeviceSessionAuthority(ctx, "authority")

@@ -11,16 +11,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The topic is assumed authenticated by the broker. Conflicting supplied
+// The channel is assumed authenticated by Access. Conflicting supplied
 // authority fields must not write; legacy results may omit optional fields.
 func TestRejectedHostResultsCannotMutateAnotherAuthority(t *testing.T) {
 	cases := []struct {
-		name   string
-		topic  string
-		mutate func(*whalereinv1.HostResult)
+		name    string
+		channel string
+		mutate  func(*whalereinv1.HostResult)
 	}{
 		{"result-host", "h1", func(r *whalereinv1.HostResult) { r.HostId = "other-host" }},
-		{"topic-host", "other-host", func(*whalereinv1.HostResult) {}},
+		{"channel-host", "other-host", func(*whalereinv1.HostResult) {}},
 		{"device", "h1", func(r *whalereinv1.HostResult) { r.DeviceId = "other-device" }},
 		{"command", "h1", func(r *whalereinv1.HostResult) { r.CommandId = "other-command" }},
 		{"digest", "h1", func(r *whalereinv1.HostResult) { r.PayloadDigest = []byte{9} }},
@@ -35,7 +35,7 @@ func TestRejectedHostResultsCannotMutateAnotherAuthority(t *testing.T) {
 				ChannelId: "channel-1", PayloadDigest: []byte{1}, Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch}
 			forged := proto.Clone(valid).(*whalereinv1.HostResult)
 			tc.mutate(forged)
-			if err := f.service.HandleHostResult(context.Background(), tc.topic, forged); err == nil {
+			if err := f.service.HandleHostResult(context.Background(), tc.channel, forged); err == nil {
 				t.Fatal("conflicting result was accepted")
 			}
 			if len(f.store.applyCalls) != 0 {

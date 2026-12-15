@@ -24,7 +24,7 @@ func newTestProvider(t *testing.T) (*provider, http.Handler) {
 		cfg: config{
 			issuer:          "fixture://issuer/a",
 			serviceIdentity: "https://access.fixture.test",
-			mqttURL:         "mqtts://access.fixture.test:8883",
+			wsURL:           "wss://access.fixture.test/v1/ws",
 			region:          "fixture-a",
 		},
 		keys: keys,
@@ -60,8 +60,8 @@ func TestMetadataDescribesThePinnedService(t *testing.T) {
 	if len(body.VerificationKeys) == 0 {
 		t.Fatal("metadata must publish verification keys")
 	}
-	if body.Endpoints["mqtt"] != "mqtts://access.fixture.test:8883" {
-		t.Fatalf("metadata must advertise the MQTT endpoint: %+v", body.Endpoints)
+	if body.Endpoints["ws"] != "wss://access.fixture.test/v1/ws" {
+		t.Fatalf("metadata must advertise the WebSocket endpoint: %+v", body.Endpoints)
 	}
 	for _, required := range []string{"host_enrollment", "device_pairing", "operation_status"} {
 		found := false
@@ -140,6 +140,7 @@ func TestIssuedAuthorizationVerifiesWithThePublishedKey(t *testing.T) {
 		IssuedAtUnixMS:  body.Authorization.IssuedAtUnixMS,
 		ExpiresAtUnixMS: body.Authorization.ExpiresAtUnixMS,
 		Nonce:           mustDecode(t, body.Authorization.Nonce),
+		KeyID:           body.Authorization.KeyID,
 	})
 	if rebuilt != body.CanonicalInput {
 		t.Fatalf("rebuilt input differs:\n%s\n%s", rebuilt, body.CanonicalInput)

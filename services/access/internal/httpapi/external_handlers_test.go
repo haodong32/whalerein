@@ -30,6 +30,11 @@ type fakeExternal struct {
 	lastHost          string
 	lastProof         external.HostOwnershipProof
 	lastAuthorization *whalereinv1.ExternalAuthorization
+	relayErr          error
+	relayedCredential string
+	relayedAuthority  *whalereinv1.ScopedAuthority
+	proofErr          error
+	registeredProof   *whalereinv1.SessionProof
 }
 
 func (f *fakeExternal) EnrollHost(context.Context, *whalereinv1.HostEnrollmentRequest) (*whalereinv1.HostEnrollmentResponse, error) {
@@ -46,6 +51,18 @@ func (f *fakeExternal) OperationStatus(context.Context, string) (*whalereinv1.Op
 	return f.operation, f.operationErr
 }
 
+func (f *fakeExternal) RegisterSessionProof(_ context.Context, sessionID, credential string, proof *whalereinv1.SessionProof) error {
+	f.relayedCredential = credential
+	f.registeredProof = proof
+	return f.proofErr
+}
+
+func (f *fakeExternal) RelayAuthority(_ context.Context, credential string, authority *whalereinv1.ScopedAuthority) error {
+	f.relayedCredential = credential
+	f.relayedAuthority = authority
+	return f.relayErr
+}
+
 func (f *fakeExternal) RecoverCredential(_ context.Context, hostID string, authorization *whalereinv1.ExternalAuthorization, proof external.HostOwnershipProof) (*external.CredentialReplacement, error) {
 	f.lastHost = hostID
 	f.lastAuthorization = authorization
@@ -57,14 +74,12 @@ func (f *fakeExternal) RecoverCredential(_ context.Context, hostID string, autho
 func newExternalFixture(t *testing.T, fake ExternalService) *Server {
 	t.Helper()
 	server, err := New(Dependencies{
-		Auth:          &fakeAuth{adminToken: "admin-token"},
-		Pairing:       &fakePairing{},
-		Requests:      &fakeRequests{},
-		Readiness:     diagnostics.NewReadiness(),
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		InternalToken: "internal",
-		MaxBodyBytes:  1 << 20,
-		External:      fake,
+		Auth:         &fakeAuth{adminToken: "admin-token"},
+		Pairing:      &fakePairing{},
+		Readiness:    diagnostics.NewReadiness(),
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxBodyBytes: 1 << 20,
+		External:     fake,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +228,7 @@ func TestHostEnrollmentProofStatusRequiresAHostProof(t *testing.T) {
 func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	fake := &fakeExternal{replacement: &external.CredentialReplacement{
 		Credential: external.IssuedCredential{
-			HostID: "host-1", MQTTURL: "mqtts://broker.test:8883",
+			HostID: "host-1", WSURL: "wss://access.fixture.test/v1/ws",
 			Username: "host:host-1", Password: "new-secret",
 			NodeID: "node-1", Incarnation: "incarnation-1", AuthorityPublicKey: []byte{1, 2, 3},
 		},
@@ -246,7 +261,7 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	var response struct {
 		Credential struct {
 			HostID             string `json:"hostId"`
-			MQTTURL            string `json:"mqttUrl"`
+			WSURL              string `json:"wsUrl"`
 			Username           string `json:"username"`
 			Password           string `json:"password"`
 			NodeID             string `json:"nodeId"`

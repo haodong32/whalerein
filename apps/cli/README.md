@@ -84,7 +84,7 @@ Session IDs belong to the selected Host.
 ## Commands
 
 - `host list` reports directory presence and the latest signed Agent and
-  connected-client counts with a freshness marker. `host status` reports this device's own MQTT connection and access state: a
+  connected-client counts with a freshness marker. `host status` reports this device's own WebSocket connection and access state: a
   device-only network loss can make the local status reconnect while the Host
   remains online in the directory.
 - `status` inspects selected paths, service, sign-in and Device access.
@@ -98,10 +98,13 @@ Session IDs belong to the selected Host.
   Standalone profile rejects it instead of ignoring the named Host.
   `device forget` clears local pairing identity. Review prompts or supply
   `--yes` for non-interactive destructive commands.
-- `host connect` reports success after MQTT admission and an authenticated Host
+- `host connect` reports success after WebSocket admission and an authenticated Host
   channel are ready. If the connection times out after pairing, the CLI keeps
   the pairing and reports the retry command. An already-paired Standalone
-  Host can also be reconnected by ID without another invitation.
+  Host can also be reconnected by ID without another invitation. JSON reports
+  this as `data.ws_ready` (`true`, or `false` together with `paired: true`).
+  The retired transport's `mqtt_ready` key was renamed in the hard cutover and
+  is not emitted, so JSON consumers must read `ws_ready`.
 - `session show <id>` remains a finite metadata summary. `session fork <id>`,
   `session watch <id>`, `session wait <id>` and `session interrupt <id>` operate
   on one Session. Watch uses a bounded recent history window while attaching

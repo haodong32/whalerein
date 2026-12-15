@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # The exclusive Agent routing journey adds one DSH profile and one Codex
-# App Server fixture to the same native Access, MQTT and Rust Hub stack.
+# App Server fixture to the same native Access, WebSocket and Rust Hub stack.
 
 AGENT_IDENTITY_DSH_PID=""
 AGENT_IDENTITY_DUPLICATE_PID=""

@@ -89,6 +89,82 @@ async fn native_test_client(
 }
 
 #[tokio::test]
+async fn node_candidate_probes_are_bounded_and_report_only_successful_rtts() {
+    let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reported_for_server = Arc::clone(&reported);
+    let server = MockServer::start(Arc::new(move |request| {
+        let origin = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/hub/candidates") => MockResponse::json(
+                200,
+                &json!({
+                    "candidates": [
+                        {"nodeId": "node-b", "regionId": "region-1", "httpsUrl": origin},
+                        {"nodeId": "node-a", "regionId": "region-1", "httpsUrl": origin},
+                        {"nodeId": "bad-scheme", "regionId": "region-1", "httpsUrl": "ftp://example.test"},
+                        {"nodeId": "bad-url", "regionId": "region-1", "httpsUrl": "not a url"},
+                    ]
+                }),
+            ),
+            ("GET", "/healthz") => MockResponse::empty(200),
+            ("POST", "/api/v1/devices/node-probes") => {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                assert_eq!(body["deviceId"], "fixture-device");
+                reported_for_server
+                    .lock()
+                    .unwrap()
+                    .push(body["probes"].clone());
+                MockResponse::empty(204)
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            active: Some(seed_session(&client, "fixture-session")),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let candidates = client.fetch_candidate_nodes().await.unwrap();
+    assert_eq!(candidates.len(), 4);
+    let probes = client.probe_candidate_nodes(&candidates).await;
+    assert_eq!(
+        probes
+            .iter()
+            .map(|probe| probe.node_id.as_str())
+            .collect::<Vec<_>>(),
+        ["node-a", "node-b"],
+        "invalid candidates are skipped and results are ordered by node id"
+    );
+    assert!(probes.iter().all(|probe| probe.rtt_ms >= 1));
+
+    assert_eq!(
+        client
+            .probe_and_report_node_quality("fixture-device")
+            .await
+            .unwrap(),
+        2
+    );
+    {
+        let reported = reported.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].as_array().unwrap().len(), 2);
+    }
+    // An empty device or an empty probe set is a no-op, never a Cloud call.
+    assert!(client.report_node_probes("", &probes).await.is_ok());
+    assert!(client
+        .report_node_probes("fixture-device", &[])
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
 async fn account_device_flow_denial_expiry_and_cancellation_leave_no_active_session() {
     for outcome in ["denied", "expired", "cancelled"] {
         let cancel = outcome == "cancelled";
@@ -231,7 +307,7 @@ async fn account_device_flow_keeps_separate_credentials_and_retries_signout() {
                     "workspace": {"id": "ws"},
                     "hosts": [{"hostId":"host-a","displayName":"Computer","enrolled":true,"online":false,
                         "route":{"nodeId":"node-b","routeGeneration":9,"state":"open",
-                                 "directory":"fresh","httpsUrl":"https://b","mqttUrl":"mqtts://b"}}],
+                                 "directory":"fresh","httpsUrl":"https://b","wsUrl":"wss://b"}}],
                 }))
             }
             ("POST", "/api/v1/client/sessions/fixture-session/revoke") => {
@@ -373,6 +449,7 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
                         "region":"fixture-region",
                         "accessOrigin":"https://access.fixture.test",
                         "expiresAt":unix_now() + 45,
+                        "permit":"fixture-permit",
                     }),
                 )
             }
@@ -399,7 +476,8 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
     assert!(first.token == cached.token);
     assert_eq!(digests.lock().unwrap().len(), 1);
 
-    // Advance past renew_after and verify renewal reuses the same regional token.
+    // Advance past renew_after and verify renewal presents the signed permit
+    // as the Access credential.
     let mut state = load_state(&secrets).unwrap();
     let permit = state
         .active
@@ -416,13 +494,13 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
 
     let renewed = client.regional_session(&device).await.unwrap();
     assert_eq!(first.id, renewed.id);
-    assert!(first.token == renewed.token);
+    assert_eq!(renewed.token, "fixture-permit");
     {
         let seen = digests.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        assert!(seen
-            .iter()
-            .all(|digest| *digest == token_digest(&first.token)));
+        // The first challenge binds the pre-permit regional token; the renewal
+        // binds the permit the client is currently presenting to Access.
+        assert_eq!(seen[1], token_digest(&first.token));
     }
     assert!(!client.logout().await.unwrap());
     assert!(
@@ -441,7 +519,8 @@ fn regional_permission_renew_after_scales_with_server_ttl() {
         revision: 1,
         access_origin: Url::parse("https://access.fixture.test").unwrap(),
         expires_at: now + 60,
-        renew_after: compute_renew_after(now, now + 60),
+        permit: "fixture-permit".into(),
+        renew_after: renewal::compute_renew_after(now, now + 60),
     };
     assert_eq!(permit_60.renew_after, now + 40);
     assert!(permit_60.is_fresh(now, now + 3600));
@@ -452,9 +531,9 @@ fn regional_permission_renew_after_scales_with_server_ttl() {
     assert!(!permit_60.is_usable(now + 55, now + 3600));
 
     // 15m (900s) server TTL -> clamped to 60s lead -> fresh for 14m.
-    assert_eq!(compute_renew_after(now, now + 900), now + 840);
+    assert_eq!(renewal::compute_renew_after(now, now + 900), now + 840);
     // Short 20s TTL -> clamped to 10s lead -> fresh for 10s.
-    assert_eq!(compute_renew_after(now, now + 20), now + 10);
+    assert_eq!(renewal::compute_renew_after(now, now + 20), now + 10);
 }
 
 #[tokio::test]
@@ -478,6 +557,7 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
                 "accessOrigin": if kind == 2 { "http://access.fixture.test" } else { "https://standby.fixture.test" },
                 "expiresAt":unix_now()+45,
                 "revision":9,
+                "permit":"fixture-permit-2",
             })),
             _ => MockResponse::empty(404),
         }
@@ -499,6 +579,7 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
             revision: 10,
             access_origin: Url::parse("https://access.fixture.test").unwrap(),
             expires_at: unix_now() + 8,
+            permit: "fixture-permit".into(),
             renew_after: unix_now().saturating_sub(1),
         }),
     };
@@ -2041,4 +2122,14 @@ async fn logout_without_a_session_leaves_no_pending_local_state() {
     assert!(AccountClient::local_status(&instance, &secrets)
         .unwrap()
         .is_none());
+}
+
+/// The cached regional permit is a bearer credential for up to its full TTL, so
+/// it must be wiped with its session. Re-adding `#[zeroize(skip)]` on the
+/// permission field would break this bound at compile time.
+#[test]
+fn regional_permission_and_session_zeroize_on_drop() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<RegionalPermission>();
+    assert_zeroize_on_drop::<RegionalSession>();
 }

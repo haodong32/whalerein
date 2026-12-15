@@ -18,7 +18,7 @@ platform credential stores or a multi-instance deployment.
 ## Graceful shutdown
 
 Access handles `SIGTERM` by stopping its public and internal HTTP servers, then
-cancelling the broker, forwarder, line and cleanup workers. `runServices` gives
+cancelling the WebSocket, forwarder, control and cleanup workers. `runServices` gives
 those components a 10 s budget. A clean stop is an exit code of `0` and the
 `access stopped` log record.
 
@@ -44,7 +44,6 @@ configuration:
 | Service | `max-size` | `max-file` | Upper bound per container |
 |---|---|---|---|
 | `access` | 10 MiB | 3 | 30 MiB |
-| `mosquitto` | 10 MiB | 3 | 30 MiB |
 
 Verify the effective configuration after `up`:
 
@@ -105,7 +104,7 @@ control commands, not with message payloads. Each retained row is small
 
 A pending cancellation means Access has closed its forwarding/renewal authority
 but has not yet confirmed publication to the owning Host. It must not be reported
-as native claim release; it replays after broker or service recovery until
+as native claim release; it replays after transport or service recovery until
 published or until the bounded retention rule removes it.
 
 Choose an installation-specific retention/re-architecture decision before the
@@ -155,7 +154,15 @@ image directory ownership; a pre-existing volume or bind mount must be chowned
 to the unprivileged Access user before startup or `/readyz` fails the storage
 check. Startup reconciliation repairs stale
 reservations, orphan files and missing ready files in bounded batches; cleanup
-failures stay charged and retry with bounded backoff.
+failures stay charged and retry with bounded backoff. A reader lease left by a
+crashed process older than six hours is pruned and the derived reader count is
+repaired in the same transaction, so it cannot pin an expired object forever.
+Cleanup is bound to the storage destination (bucket/prefix) the rows were
+written for: after a destination change, rows from the previous destination are
+never expired or settled through the new configuration and need a one-off
+operator sweep. The claim lease carries no worker token, so exactly one cleanup
+worker per node is assumed; for `s3`, configure a bucket lifecycle rule as the
+backstop for objects orphaned by eventual-consistency failures.
 
 `/readyz` adds a `storage` check in `access-http` mode when storage is enabled.
 It proves the temp directory is writable and that free space is at least the
@@ -175,7 +182,7 @@ payload_expired_backlog_seconds
 ```
 
 When the reserve is reached in `access-http` mode, admission fails closed
-(`429 quota_exceeded` or `503 storage_pressure`); MQTT delivery is not paused by
+(`429 quota_exceeded` or `503 storage_pressure`); WebSocket delivery is not paused by
 a full payload volume. Disabling storage in `access-http` mode removes the
 `/readyz` storage check but also disables reference resolution, so keep it
 enabled whenever the envelope can exceed the packet budget. Access does not
@@ -227,9 +234,9 @@ curl --fail --silent --show-error http://127.0.0.1:8080/healthz
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`/readyz` requires the SQLite write probe, the subscribed MQTT session and
-broker policy reconciliation; when storage is enabled it also requires a
-writable payload directory with headroom. It does not prove that a historical
+`/readyz` requires the SQLite write probe and the subscribed WebSocket session;
+when storage is enabled it also requires a writable payload directory with
+headroom. It does not prove that a historical
 restore or a matching Host/client relay epoch was handled; use the deployment
 acceptance cases for those semantics. Read-only or full-disk write failures are
 covered by the store fault-injection tests.
@@ -266,3 +273,138 @@ starts fresh or restores only a trusted, current backup as described above.
 Validate static deployment inputs with `./repo check` and run the affected
 Access unit and integration cases; an adjacent-version database matrix is not
 part of this release.
+
+## Node database rebuild for the WebSocket cutover
+
+Access stores its state in one SQLite file built from the single squashed
+migration `services/access/internal/store/migrations_sqlite/001_schema.sql`.
+That migration was rewritten during the WebSocket cutover (WebSocket tables
+removed, native SQLite types everywhere), so its checksum changed: an existing
+node database fails `Migrate` with "migration checksum changed".
+
+Operators must stop the node, rebuild the SQLite file (delete it and let Access
+create the new schema), and let every paired Device re-authenticate. The
+Postgres side follows the same policy: `backend/internal/migrations/001_init.sql`
+is the only Cloud migration, and an existing Cloud database must be rebuilt
+rather than migrated in place (see the Cloud release notes).
+
+## Remaining work after this cut
+
+- The durable command lane is WebSocket-only: Core, the Go acceptance harness
+  and the Python integration harness all drive `command`/`read`/`heartbeat`
+  channels, and the HTTP submit/read/heartbeat routes are deleted. The
+  `requests` table stays until the relay-staging rework, which the pairing and
+  notice evidence also depend on.
+- The `requests` table itself stays because durable command state and relay
+  staging (`relay.Stager`, `relay.Reserve`) read it. Pairing commit evidence now
+  lives in its own `pairing_evidence` table (written in the same transaction as
+  the grant/outcome, with a dedicated outbox forwarder), so pairing no longer
+  writes into `requests`; deleting `requests` entirely still depends on
+  reworking the command-state/relay-staging durability (assessed NO-GO for now).
+- `#14` attachment relay convergence is bounded-done: one shared
+  `objectcleanup` lifecycle and one set of store methods with a backend/origin
+  predicate serve both the local-disk and S3 backends. The recovery paths,
+  finish/verify and stat/space checks remain backend-specific.
+- `#20` metering slimming: the architectural cleanup is done (see
+  `docs/architecture.md`, "Metering and enforcement boundary"). Access `meter`
+  now counts only and keeps a durable outbox; `blocks` owns enforcement; NIC IO
+  lives in `hostnic`. Cloud remains the single accounting authority for
+  `usage_monthly`, `node_usage_daily`, `node_nic_daily`, `limits_audit` and
+  `workspace_block`, so billing, audit and blocking are unchanged. Deleting
+  those Cloud-side rollups would change billing and enforcement semantics, so
+  that remainder stays a product decision, not dead-code removal.
+- Wave 3 client work is done: `#25` revoked-command identities live in one
+  anchored table with a one-time import; `#19` centralised the Cloud account
+  surface in `crates/cloud-account` — environment catalogue, HTTP calls,
+  `SecretStore` (memory/file/keyring including the Windows DPAPI branch) and the
+  permit renewal policy (`renewal.rs`). Core re-exports the store and delegates
+  renewal to the shared policy; the desktop persists its account through the same
+  store with the unchanged keychain service/key, so no session migration is
+  needed. Keychain integration tests (gated on `WHALEREIN_KEYCHAIN_TESTS=1`)
+  pass on a real login keychain. `#15` split the oversized hub router modules
+  without behaviour change.
+- `#27` Codex adapter slimming: done. The approval/question lifecycle state
+  machine now lives once in `host/hub/src/approval.rs` as a protocol-free
+  generic `Registry<K, V>` (pending map plus settling/resolved/retired/uncertain
+  terminals; atomic `settle`, `finish`, `retire`, `retire_all`, `snapshot`). The
+  Codex adapter keeps only request types, guard derivation/validation, native
+  JSON-RPC payloads and decision values, so `approval.rs` dropped to 857 lines.
+  The registry is in-memory by design: a Hub restart drops pending entries, and
+  a recycled native id stays a tombstone that can never settle its replacement.
+  Covered by six Hub unit tests, the existing Codex suites and the approval
+  chain cases.
+- `#13` pairing state-machine merge: the client state machine was already
+  unified; the bounded duplicate (FINISH validation + grant commit) now lives
+  in one shared `validate_finish_reply` used by both modes. Fully merging the
+  client machine with Access's server-side pairing, or the two persistence
+  models, is rejected (different security/recovery semantics).
+- Residual (accepted, low severity): a Host that is already subscribed to
+  `presence/device/{id}` keeps receiving that Device's one-byte online/offline
+  transitions if the grant is revoked mid-session; the subscription is
+  re-authorized on every (re)connect and a revoked grant is refused there, and
+  the data is only liveness, not content. Closing it needs an unsubscribe or a
+  per-delivery grant check, which is a protocol addition rather than a bounded
+  fix.
+- `#17`/`#18` UniFFI/DTO reduction: the "16,759 lines" are generated bindings,
+  not the 1,826-line hand-written FFI surface; the Swift bridge already holds
+  snapshots and applies deltas, while `Presentation/` is view logic. The
+  wholesale "delete Swift presentation models, consume snapshots directly"
+  rewrite is rejected (high churn, low gain, generated layer stays). With Xcode
+  27.2 available the full iOS simulator build succeeds and `ios-unit` passes
+  158/158; a symbol audit of every `#[uniffi::export]` function against the Swift
+  app found no unused hand-written export (the apparent misses are Rust unit-test
+  names and generated converter helpers). Android is explicitly out of scope for
+  this pass, so no export used only by Android can be removed. Nothing further
+  is actionable in `#17`/`#18`.
+- `#22` app-config simplification was reviewed and is deliberately **not
+  implemented**. The module is not a redundant three-file protocol: it keeps
+  one authoritative app document plus derived per-instance TOML files whose
+  paths are part of the FFI contract, and it materializes an instance before
+  committing `active_instance`, stages a new CA before promotion and preserves
+  `transport` and unknown keys verbatim through `toml_edit`. A single-file
+  `serde` rewrite would drop unknown keys, CA staging and the rollback
+  guarantees for a modest line saving. A future bounded cleanup could replace
+  only the derived instance file's hand-written TOML with typed `serde`
+  (roughly 10–20% of production lines) without touching the commit protocol;
+  that cleanup is not queued.
+- The retired request-cancel store surface (`cancel_pending`,
+  `cancel_published_at`, `cancel_attempts` and their store methods) has been
+  removed from the schema and store; lease expiry now only marks the local
+  claim expired, and the Host request deadline is the single cancel path.
+
+## WebSocket cutover delivery record
+
+- Data plane: Access serves `/v1/ws` on the public listener (signed
+  App-session permit in `Authorization`, `whalerein.v1` subprotocol); Core and
+  Host use matching WebSocket clients directly against Access.
+- Durable commands: the WS request lane (`command`/`read`/`heartbeat`, replies
+  on `receipt`/`state`/`heartbeat-ack`) is the only command lane; the HTTP
+  submit/read/heartbeat routes are deleted and production fails closed without
+  a live lane.
+- Authority: Cloud signs scope-only v2 authorities; Core relays them through
+  Access; the Host verifies the canonical signature, scope, expiry and replay
+  monotonicity before a session proof or command is accepted.
+- Storage: Access runs on native SQLite with one checksummed `001_schema.sql`;
+  pairing evidence lives in `pairing_evidence` (same-transaction commit plus a
+  dedicated outbox), and the `requests` table is the durable command/relay
+  record only.
+- Verification: `./repo check` exit 0 and the full `./repo test` suite reports
+  6976 passed / 0 failed / 11 skipped with no incomplete scope; the Cloud
+  worktree passes `go vet ./...`, `go test -count=1 ./...`, `check:static`,
+  `check:docs`, `check:compose` and the ops/repo unit suites at
+  `upstream/pin`.
+- Operators must rebuild both databases (squashed Cloud migration, squashed
+  node schema/checksum change) and sign in again afterwards.
+- Node usage reporting is scoped by a durable `incarnation` persisted beside the
+  sequence (`usage-<incarnation>-<seq>`); a rebuilt node rotates the incarnation
+  so Central never mistakes fresh reports for retained duplicates. Central
+  rejects a sequence rollback with `usage_seq_rollback`, reports accepted and
+  dropped sample counts, and surfaces an all-dropped batch instead of silently
+  clearing the node windows.
+- The WebSocket request lane answers `read`/`heartbeat` failures with frame
+  error codes: 404 not-found, 403 forbidden, 409 conflict/expired, 503
+  retryable; Core stops renewal only on terminal codes and retries 503.
+- The development/acceptance stack serves `/v1/ws` on the public listener
+  (`ws://127.0.0.1:8080/v1/ws`); there is no separate plaintext `ws.listen`.
+  CI runs `-check-config` against `config.example.yaml` and the dev compose
+  config so a schema drift fails before deployment.

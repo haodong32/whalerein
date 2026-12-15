@@ -25,7 +25,6 @@ var (
 	errMissingAuth          = errors.New("missing bearer token")
 	errDirectoryNotFound    = errors.New("host directory not found")
 	errDirectoryUnavailable = errors.New("host directory unavailable")
-	errInternalToken        = errors.New("invalid internal callback token")
 	errPanic                = errors.New("handler panic")
 	errSelfStatusDisabled   = errors.New("self-status relay is not configured")
 )
@@ -113,7 +112,7 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusNotFound, whalereinv1.ErrorCode_not_found, "not found", ""}
 	case errors.Is(err, errDirectoryUnavailable):
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "service unavailable", ""}
-	case errors.Is(err, errMissingAuth), errors.Is(err, auth.ErrUnauthorized), errors.Is(err, pairing.ErrUnauthorized), errors.Is(err, errInternalToken):
+	case errors.Is(err, errMissingAuth), errors.Is(err, auth.ErrUnauthorized), errors.Is(err, pairing.ErrUnauthorized):
 		return errorInfo{http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized, "unauthorized", ""}
 	case denial != nil:
 		code := whalereinv1.ErrorCode_forbidden
@@ -121,7 +120,9 @@ func classify(err error) errorInfo {
 			code = whalereinv1.ErrorCode_unavailable
 		}
 		return errorInfo{denial.StatusCode, code, "forbidden", denial.Reason}
-	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected):
+	case errors.Is(err, auth.ErrSignatureExpired), errors.Is(err, requests.ErrExpired):
+		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "request expired", ""}
+	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected), errors.Is(err, requests.ErrForbidden):
 		return errorInfo{http.StatusForbidden, whalereinv1.ErrorCode_forbidden, "forbidden", ""}
 	case errors.Is(err, errAuthorizationExpired):
 		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "authorization expired", ""}

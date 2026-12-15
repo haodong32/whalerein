@@ -28,7 +28,7 @@ func (s *Store) AuthorityScopes(ctx context.Context, now time.Time) ([]Authority
 		SELECT g.host_id, ds.device_id, ds.session_id, ds.workspace_id,
 		       g.grant_generation, ds.proof_public_key, ds.expires_at
 		FROM device_sessions ds JOIN grants g ON g.device_id=ds.device_id
-		WHERE NOT ds.revoked AND ds.expires_at>$1 AND g.revoked_at IS NULL
+		WHERE NOT ds.revoked AND ds.expires_at>?1 AND g.revoked_at IS NULL
 		  AND g.grant_generation>0 AND length(ds.proof_public_key)=32
 		ORDER BY g.host_id, ds.device_id, ds.session_id`, now)
 	if err != nil {

@@ -230,9 +230,9 @@ type PairingClaimRequest struct {
 	ClaimId string       `protobuf:"bytes,2,opt,name=claim_id,json=claimId,proto3" json:"claim_id,omitempty"`
 	Phase   PairingPhase `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
 	// Raw hybrid SIGMA-I message (message 1 for HELLO, message 3 for FINISH).
-	NoiseMessage    []byte `protobuf:"bytes,4,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
-	DeviceId        string `protobuf:"bytes,5,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	ProtocolVersion uint32 `protobuf:"varint,6,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	HandshakeMessage []byte `protobuf:"bytes,4,opt,name=handshake_message,json=handshakeMessage,proto3" json:"handshake_message,omitempty"`
+	DeviceId         string `protobuf:"bytes,5,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	ProtocolVersion  uint32 `protobuf:"varint,6,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
 	// The user confirmed the host fingerprint shown after HELLO.
 	Confirmed bool `protobuf:"varint,7,opt,name=confirmed,proto3" json:"confirmed,omitempty"`
 	// Client-generated random credential; its hash is authenticated inside SIGMA-I FINISH.
@@ -293,9 +293,9 @@ func (x *PairingClaimRequest) GetPhase() PairingPhase {
 	return PairingPhase_PAIRING_PHASE_UNSPECIFIED
 }
 
-func (x *PairingClaimRequest) GetNoiseMessage() []byte {
+func (x *PairingClaimRequest) GetHandshakeMessage() []byte {
 	if x != nil {
-		return x.NoiseMessage
+		return x.HandshakeMessage
 	}
 	return nil
 }
@@ -334,11 +334,11 @@ type PairingClaimResponse struct {
 	HostId  string                 `protobuf:"bytes,2,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	Phase   PairingPhase           `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
 	// Raw hybrid SIGMA-I message returned by the host for HELLO. Empty for FINISH.
-	NoiseMessage    []byte `protobuf:"bytes,4,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
-	HostPublicKey   []byte `protobuf:"bytes,5,opt,name=host_public_key,json=hostPublicKey,proto3" json:"host_public_key,omitempty"`
-	HostFingerprint string `protobuf:"bytes,6,opt,name=host_fingerprint,json=hostFingerprint,proto3" json:"host_fingerprint,omitempty"`
-	DeviceId        string `protobuf:"bytes,7,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	DevicePublicKey []byte `protobuf:"bytes,8,opt,name=device_public_key,json=devicePublicKey,proto3" json:"device_public_key,omitempty"`
+	HandshakeMessage []byte `protobuf:"bytes,4,opt,name=handshake_message,json=handshakeMessage,proto3" json:"handshake_message,omitempty"`
+	HostPublicKey    []byte `protobuf:"bytes,5,opt,name=host_public_key,json=hostPublicKey,proto3" json:"host_public_key,omitempty"`
+	HostFingerprint  string `protobuf:"bytes,6,opt,name=host_fingerprint,json=hostFingerprint,proto3" json:"host_fingerprint,omitempty"`
+	DeviceId         string `protobuf:"bytes,7,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	DevicePublicKey  []byte `protobuf:"bytes,8,opt,name=device_public_key,json=devicePublicKey,proto3" json:"device_public_key,omitempty"`
 	// Echo of the client-generated credential after confirmed Host activation.
 	DeviceToken     string `protobuf:"bytes,9,opt,name=device_token,json=deviceToken,proto3" json:"device_token,omitempty"`
 	ExpiresAtUnixMs int64  `protobuf:"varint,10,opt,name=expires_at_unix_ms,json=expiresAtUnixMs,proto3" json:"expires_at_unix_ms,omitempty"`
@@ -403,9 +403,9 @@ func (x *PairingClaimResponse) GetPhase() PairingPhase {
 	return PairingPhase_PAIRING_PHASE_UNSPECIFIED
 }
 
-func (x *PairingClaimResponse) GetNoiseMessage() []byte {
+func (x *PairingClaimResponse) GetHandshakeMessage() []byte {
 	if x != nil {
-		return x.NoiseMessage
+		return x.HandshakeMessage
 	}
 	return nil
 }
@@ -492,10 +492,10 @@ type PairingClaim struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	ClaimId string                 `protobuf:"bytes,1,opt,name=claim_id,json=claimId,proto3" json:"claim_id,omitempty"`
 	// Hex SHA-256 of the one-time token. Bound into the SIGMA-I prologue.
-	TokenHash    string       `protobuf:"bytes,2,opt,name=token_hash,json=tokenHash,proto3" json:"token_hash,omitempty"`
-	Phase        PairingPhase `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
-	NoiseMessage []byte       `protobuf:"bytes,4,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
-	DeviceId     string       `protobuf:"bytes,5,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	TokenHash        string       `protobuf:"bytes,2,opt,name=token_hash,json=tokenHash,proto3" json:"token_hash,omitempty"`
+	Phase            PairingPhase `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
+	HandshakeMessage []byte       `protobuf:"bytes,4,opt,name=handshake_message,json=handshakeMessage,proto3" json:"handshake_message,omitempty"`
+	DeviceId         string       `protobuf:"bytes,5,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
 	// On AUTHORIZE and COMMIT, identifies the staged device key. On Cloud HELLO
 	// and FINISH, names the authorized Device hybrid identity for peer verification.
 	DevicePublicKey []byte `protobuf:"bytes,6,opt,name=device_public_key,json=devicePublicKey,proto3" json:"device_public_key,omitempty"`
@@ -562,9 +562,9 @@ func (x *PairingClaim) GetPhase() PairingPhase {
 	return PairingPhase_PAIRING_PHASE_UNSPECIFIED
 }
 
-func (x *PairingClaim) GetNoiseMessage() []byte {
+func (x *PairingClaim) GetHandshakeMessage() []byte {
 	if x != nil {
-		return x.NoiseMessage
+		return x.HandshakeMessage
 	}
 	return nil
 }
@@ -627,14 +627,14 @@ func (x *PairingClaim) GetDevicePqPublicKey() []byte {
 
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
 type PairingClaimResult struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	NoiseMessage    []byte                 `protobuf:"bytes,1,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
-	HostPublicKey   []byte                 `protobuf:"bytes,2,opt,name=host_public_key,json=hostPublicKey,proto3" json:"host_public_key,omitempty"`
-	HostFingerprint string                 `protobuf:"bytes,3,opt,name=host_fingerprint,json=hostFingerprint,proto3" json:"host_fingerprint,omitempty"`
-	DeviceId        string                 `protobuf:"bytes,4,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	DevicePublicKey []byte                 `protobuf:"bytes,5,opt,name=device_public_key,json=devicePublicKey,proto3" json:"device_public_key,omitempty"`
-	Authorized      bool                   `protobuf:"varint,6,opt,name=authorized,proto3" json:"authorized,omitempty"`
-	DeviceAuthHash  []byte                 `protobuf:"bytes,7,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	HandshakeMessage []byte                 `protobuf:"bytes,1,opt,name=handshake_message,json=handshakeMessage,proto3" json:"handshake_message,omitempty"`
+	HostPublicKey    []byte                 `protobuf:"bytes,2,opt,name=host_public_key,json=hostPublicKey,proto3" json:"host_public_key,omitempty"`
+	HostFingerprint  string                 `protobuf:"bytes,3,opt,name=host_fingerprint,json=hostFingerprint,proto3" json:"host_fingerprint,omitempty"`
+	DeviceId         string                 `protobuf:"bytes,4,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	DevicePublicKey  []byte                 `protobuf:"bytes,5,opt,name=device_public_key,json=devicePublicKey,proto3" json:"device_public_key,omitempty"`
+	Authorized       bool                   `protobuf:"varint,6,opt,name=authorized,proto3" json:"authorized,omitempty"`
+	DeviceAuthHash   []byte                 `protobuf:"bytes,7,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
 	// The committed Host-owned grant for this candidate. Returned on the COMMIT
 	// acknowledgement so Access can pass it to the Device.
 	GrantId           string             `protobuf:"bytes,8,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
@@ -675,9 +675,9 @@ func (*PairingClaimResult) Descriptor() ([]byte, []int) {
 	return file_pairing_proto_rawDescGZIP(), []int{6}
 }
 
-func (x *PairingClaimResult) GetNoiseMessage() []byte {
+func (x *PairingClaimResult) GetHandshakeMessage() []byte {
 	if x != nil {
-		return x.NoiseMessage
+		return x.HandshakeMessage
 	}
 	return nil
 }
@@ -883,7 +883,7 @@ func (x *RevocationAck) GetDeviceIds() []string {
 	return nil
 }
 
-// Host -> Access readiness signal, carried as result_body on the result topic
+// Host -> Access readiness signal, carried as result_body on the result channel
 // with an empty request_id and status succeeded. Access answers with a
 // REQUEST_KIND_ACCESS_READY request whose body is Access's own
 // ReceiveAdvertisement, so the Host knows the Host -> Access hop budget.
@@ -891,7 +891,7 @@ type HostReady struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	HostId            string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	ConnectedAtUnixMs int64                  `protobuf:"varint,2,opt,name=connected_at_unix_ms,json=connectedAtUnixMs,proto3" json:"connected_at_unix_ms,omitempty"`
-	// Host receive limits for the authenticated broker connection generation.
+	// Host receive limits for the authenticated WebSocket connection generation.
 	Receive *ReceiveAdvertisement `protobuf:"bytes,5,opt,name=receive,proto3" json:"receive,omitempty"`
 	// Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
 	// mark an older or unknown epoch Host ready.
@@ -1873,21 +1873,21 @@ const file_pairing_proto_rawDesc = "" +
 	"\rHostDirectory\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12\x1b\n" +
-	"\tos_family\x18\x03 \x01(\tR\bosFamily\"\xa6\x02\n" +
+	"\tos_family\x18\x03 \x01(\tR\bosFamily\"\xae\x02\n" +
 	"\x13PairingClaimRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x19\n" +
 	"\bclaim_id\x18\x02 \x01(\tR\aclaimId\x120\n" +
-	"\x05phase\x18\x03 \x01(\x0e2\x1a.whalerein.v1.PairingPhaseR\x05phase\x12#\n" +
-	"\rnoise_message\x18\x04 \x01(\fR\fnoiseMessage\x12\x1b\n" +
+	"\x05phase\x18\x03 \x01(\x0e2\x1a.whalerein.v1.PairingPhaseR\x05phase\x12+\n" +
+	"\x11handshake_message\x18\x04 \x01(\fR\x10handshakeMessage\x12\x1b\n" +
 	"\tdevice_id\x18\x05 \x01(\tR\bdeviceId\x12)\n" +
 	"\x10protocol_version\x18\x06 \x01(\rR\x0fprotocolVersion\x12\x1c\n" +
 	"\tconfirmed\x18\a \x01(\bR\tconfirmed\x12!\n" +
-	"\fdevice_token\x18\b \x01(\tR\vdeviceToken\"\xeb\x04\n" +
+	"\fdevice_token\x18\b \x01(\tR\vdeviceToken\"\xf3\x04\n" +
 	"\x14PairingClaimResponse\x12\x19\n" +
 	"\bclaim_id\x18\x01 \x01(\tR\aclaimId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x120\n" +
-	"\x05phase\x18\x03 \x01(\x0e2\x1a.whalerein.v1.PairingPhaseR\x05phase\x12#\n" +
-	"\rnoise_message\x18\x04 \x01(\fR\fnoiseMessage\x12&\n" +
+	"\x05phase\x18\x03 \x01(\x0e2\x1a.whalerein.v1.PairingPhaseR\x05phase\x12+\n" +
+	"\x11handshake_message\x18\x04 \x01(\fR\x10handshakeMessage\x12&\n" +
 	"\x0fhost_public_key\x18\x05 \x01(\fR\rhostPublicKey\x12)\n" +
 	"\x10host_fingerprint\x18\x06 \x01(\tR\x0fhostFingerprint\x12\x1b\n" +
 	"\tdevice_id\x18\a \x01(\tR\bdeviceId\x12*\n" +
@@ -1899,13 +1899,13 @@ const file_pairing_proto_rawDesc = "" +
 	"\bgrant_id\x18\f \x01(\tR\agrantId\x128\n" +
 	"\x06status\x18\r \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\x12+\n" +
 	"\x12host_pq_public_key\x18\x0e \x01(\fR\x0fhostPqPublicKey\x12/\n" +
-	"\x14device_pq_public_key\x18\x0f \x01(\fR\x11devicePqPublicKey\"\xda\x03\n" +
+	"\x14device_pq_public_key\x18\x0f \x01(\fR\x11devicePqPublicKey\"\xe2\x03\n" +
 	"\fPairingClaim\x12\x19\n" +
 	"\bclaim_id\x18\x01 \x01(\tR\aclaimId\x12\x1d\n" +
 	"\n" +
 	"token_hash\x18\x02 \x01(\tR\ttokenHash\x120\n" +
-	"\x05phase\x18\x03 \x01(\x0e2\x1a.whalerein.v1.PairingPhaseR\x05phase\x12#\n" +
-	"\rnoise_message\x18\x04 \x01(\fR\fnoiseMessage\x12\x1b\n" +
+	"\x05phase\x18\x03 \x01(\x0e2\x1a.whalerein.v1.PairingPhaseR\x05phase\x12+\n" +
+	"\x11handshake_message\x18\x04 \x01(\fR\x10handshakeMessage\x12\x1b\n" +
 	"\tdevice_id\x18\x05 \x01(\tR\bdeviceId\x12*\n" +
 	"\x11device_public_key\x18\x06 \x01(\fR\x0fdevicePublicKey\x12+\n" +
 	"\x12expires_at_unix_ms\x18\a \x01(\x03R\x0fexpiresAtUnixMs\x12)\n" +
@@ -1914,9 +1914,9 @@ const file_pairing_proto_rawDesc = "" +
 	"\fdisplay_name\x18\n" +
 	" \x01(\tR\vdisplayName\x12\x1a\n" +
 	"\bplatform\x18\v \x01(\tR\bplatform\x12/\n" +
-	"\x14device_pq_public_key\x18\f \x01(\fR\x11devicePqPublicKey\"\xd2\x03\n" +
-	"\x12PairingClaimResult\x12#\n" +
-	"\rnoise_message\x18\x01 \x01(\fR\fnoiseMessage\x12&\n" +
+	"\x14device_pq_public_key\x18\f \x01(\fR\x11devicePqPublicKey\"\xda\x03\n" +
+	"\x12PairingClaimResult\x12+\n" +
+	"\x11handshake_message\x18\x01 \x01(\fR\x10handshakeMessage\x12&\n" +
 	"\x0fhost_public_key\x18\x02 \x01(\fR\rhostPublicKey\x12)\n" +
 	"\x10host_fingerprint\x18\x03 \x01(\tR\x0fhostFingerprint\x12\x1b\n" +
 	"\tdevice_id\x18\x04 \x01(\tR\bdeviceId\x12*\n" +
@@ -1943,7 +1943,7 @@ const file_pairing_proto_rawDesc = "" +
 	"\rRevocationAck\x12\x1b\n" +
 	"\treplay_id\x18\x01 \x01(\tR\breplayId\x12\x1d\n" +
 	"\n" +
-	"device_ids\x18\x02 \x03(\tR\tdeviceIds\"\xd9\a\n" +
+	"device_ids\x18\x02 \x03(\tR\tdeviceIds\"\x8d\a\n" +
 	"\tHostReady\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12/\n" +
 	"\x14connected_at_unix_ms\x18\x02 \x01(\x03R\x11connectedAtUnixMs\x12<\n" +
@@ -1966,7 +1966,7 @@ const file_pairing_proto_rawDesc = "" +
 	"\x12summary_at_unix_ms\x18\x15 \x01(\x03R\x0fsummaryAtUnixMs\x12=\n" +
 	"\x1bidentity_ed25519_public_key\x18\x16 \x01(\fR\x18identityEd25519PublicKey\x123\n" +
 	"\x16identity_pq_public_key\x18\x17 \x01(\fR\x13identityPqPublicKey\x12,\n" +
-	"\x12route_pq_signature\x18\x18 \x01(\fR\x10routePqSignatureJ\x04\b\x03\x10\x04J\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x04\x10\x05R\x18authorization_public_keyR\x18route_signing_public_keyR\x16route_noise_public_keyR\x11transport_version\"\xc7\x01\n" +
+	"\x12route_pq_signature\x18\x18 \x01(\fR\x10routePqSignatureJ\x04\b\x03\x10\x04J\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x04\x10\x05R\x11transport_version\"\xc7\x01\n" +
 	"\x13HostGrantRevocation\x12)\n" +
 	"\x11signed_at_unix_ms\x18\x01 \x01(\x03R\x0esignedAtUnixMs\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignature\x12\x19\n" +

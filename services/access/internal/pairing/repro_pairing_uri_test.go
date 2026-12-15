@@ -18,8 +18,8 @@ import (
 //
 // The pairing URI is a client-visible artifact: a device or operator copies it
 // into a client. Config validation rejects URL userinfo in public_url and
-// broker.public_url, and CreateInvitation strips it defensively, so the
-// advertised passwords never appear in the `access=` or `mqtt=` parameters.
+// relay.public_url, and CreateInvitation strips it defensively, so the
+// advertised passwords never appear in the `access=` or `ws=` parameters.
 // Logs already strip URL userinfo (Config.Redacted/sanitizeURL), so the
 // credential is treated as a secret everywhere.
 func TestReproPairingURIDoesNotLeakAdvertisedURLCredentials(t *testing.T) {
@@ -30,14 +30,14 @@ func TestReproPairingURIDoesNotLeakAdvertisedURLCredentials(t *testing.T) {
 	presence := &fakePresence{online: map[string]bool{"h1": true}}
 	const (
 		accessPassword = "access-admin-password"
-		brokerPassword = "broker-password"
+		wsPassword     = "relay-password"
 	)
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 	service, err := New(Dependencies{
 		Store: fs, Policy: &fakePolicy{}, Transport: transport, Presence: presence,
 		Config: Config{
 			PublicURL:     "https://operator:" + accessPassword + "@access.example.com",
-			MQTTURL:       "mqtts://access:" + brokerPassword + "@mqtt.example.com:8883",
+			WSURL:         "wss://" + wsPassword + "@access.fixture.test/v1/ws",
 			InvitationTTL: 10 * time.Minute, ClaimTimeout: time.Second, ClaimTTL: time.Minute,
 			MaxFailures: 3, ProtocolVersion: 1,
 		},
@@ -56,14 +56,14 @@ func TestReproPairingURIDoesNotLeakAdvertisedURLCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	uri := invitation.GetPairingUri()
-	if strings.Contains(uri, accessPassword) || strings.Contains(uri, brokerPassword) {
+	if strings.Contains(uri, accessPassword) || strings.Contains(uri, wsPassword) {
 		t.Fatalf("pairing URI exposes advertised URL credentials: %s", uri)
 	}
 	parsed, err := url.Parse(uri)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, parameter := range []string{"access", "mqtt"} {
+	for _, parameter := range []string{"access", "ws"} {
 		value := parsed.Query().Get(parameter)
 		if value == "" {
 			continue

@@ -2,9 +2,7 @@
 //! and diagnostics. CLI calls this type only.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-#[cfg(all(test, unix))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -25,7 +23,7 @@ use super::types::{
     RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
     SourceInstance,
 };
-use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
+use crate::access::{AccessClient, HostDirectoryPreview, WsSettings};
 use crate::api::{Cancellation, ConnectionSnapshot};
 use crate::cache::Cache;
 use crate::commands::CommandService;
@@ -128,6 +126,85 @@ fn wire_question_phase(phase: QuestionPhase) -> i32 {
     }
 }
 
+/// Per-profile node-quality probe gate.
+///
+/// The cooldown and the single-flight bit belong to one profile, not to the
+/// process: two accounts, environments or test instances must not consume each
+/// other's probe window. `begin` checks and marks both under one compare-and-set
+/// before any candidate is fetched or probed.
+pub(super) struct NodeProbeState {
+    last_ms: std::sync::atomic::AtomicU64,
+    in_flight: AtomicBool,
+}
+
+pub(super) const NODE_PROBE_COOLDOWN_MS: u64 = 30 * 60 * 1000;
+
+pub(super) struct NodeProbeGuard<'a> {
+    state: &'a NodeProbeState,
+}
+
+impl NodeProbeState {
+    pub(super) fn new() -> Self {
+        Self {
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            in_flight: AtomicBool::new(false),
+        }
+    }
+
+    /// Acquire the single-flight gate. `None` means a probe already finished
+    /// inside the cooldown window or another probe for this profile is running.
+    pub(super) fn begin(&self, force: bool) -> Option<NodeProbeGuard<'_>> {
+        if !force && self.in_cooldown() {
+            return None;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        // Re-check after winning the gate: a concurrent probe that finished
+        // between the first check and the CAS must not be repeated.
+        if !force && self.in_cooldown() {
+            self.in_flight.store(false, Ordering::Release);
+            return None;
+        }
+        Some(NodeProbeGuard { state: self })
+    }
+
+    /// Reset the cooldown on logout or account/environment switch so the new
+    /// account reports RTT promptly.
+    pub(super) fn reset(&self) {
+        self.last_ms.store(0, Ordering::Release);
+    }
+
+    fn in_cooldown(&self) -> bool {
+        let last = self.last_ms.load(Ordering::Acquire);
+        last > 0 && now_ms().saturating_sub(last) < NODE_PROBE_COOLDOWN_MS
+    }
+}
+
+impl NodeProbeGuard<'_> {
+    /// Record the cooldown instant only after a completed probe round.
+    pub(super) fn mark_reported(&self) {
+        self.state.last_ms.store(now_ms(), Ordering::Release);
+    }
+}
+
+impl Drop for NodeProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.state.in_flight.store(false, Ordering::Release);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Shared `reqwest::Client` instances built once per trust configuration so
 /// Account and Access requests reuse TCP/HTTP2 connections and TLS sessions.
 #[derive(Clone)]
@@ -160,6 +237,9 @@ pub struct Core {
     /// keyed by Host plus its advertised visibility generation; an older
     /// generation can never roll a newer cached view back.
     source_catalogs: Arc<Mutex<std::collections::HashMap<String, SourceCatalog>>>,
+    /// Renewal instants of Cloud-signed authorities already relayed to a Host,
+    /// keyed by App session and Host.
+    authority_deliveries: Arc<Mutex<std::collections::HashMap<String, (u64, i64)>>>,
     instance: Option<Arc<Instance>>,
     /// Platform anchors supplied as data by a client that must extract them
     /// from a store Rust cannot enumerate. System mode uses them instead of
@@ -168,11 +248,13 @@ pub struct Core {
     http_pool: Arc<Mutex<Option<HttpClientPool>>>,
     regional_renewal_lock: Arc<tokio::sync::Mutex<()>>,
     regional_renewal_in_flight: Arc<AtomicBool>,
+    /// Per-profile node-quality probe cooldown and single-flight gate.
+    node_probe: Arc<NodeProbeState>,
     #[cfg(all(test, unix))]
     fail_waiting_marker: Arc<AtomicBool>,
     /// Test-only compatibility mode for fixtures written against the retired
     /// HTTP query lane. Production always injects the shared connection owner;
-    /// focused epoch-6 tests call `use_mqtt_queries` to exercise the real lane.
+    /// focused epoch-6 tests call `use_ws_queries` to exercise the real lane.
     #[cfg(test)]
     legacy_http_queries: Arc<AtomicBool>,
     /// Test-only shortening of the advisory directory read bound.
@@ -180,6 +262,8 @@ pub struct Core {
     directory_timeout: Arc<Mutex<Option<Duration>>>,
 }
 
+#[cfg(test)]
+mod authority_tests;
 #[cfg(test)]
 mod cloud_session_tests;
 #[cfg(test)]

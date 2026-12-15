@@ -36,7 +36,7 @@ impl Core {
         let origin = access.base_url().as_str();
         if latest == *expected {
             latest.access_url = origin.into();
-            latest.mqtt_url = None;
+            latest.ws_url = None;
             self.config_store().save(&latest)?;
         } else if latest.device_id != expected.device_id || latest.access_url != origin {
             return Err(CoreError::Conflict(
@@ -370,7 +370,7 @@ impl Core {
         let finish = session.write_finish()?;
         let mut persisted = PersistedConfig::new(
             parsed.access_url.to_string(),
-            self.mqtt_override().or(parsed.mqtt_url.clone()),
+            self.ws_override().or(parsed.ws_url.clone()),
             parsed.host_id.clone(),
             device_id.clone(),
         );
@@ -529,7 +529,7 @@ impl Core {
 
     /// Open (or reuse) the Host connection and wait for its first usable state.
     ///
-    /// This is the app-level probe: it performs a real broker handshake and
+    /// This is the app-level probe: it performs a real WebSocket handshake and
     /// subscription, so a success means the Host is reachable now, not that it
     /// was reachable when the app started.
     pub async fn connect_host(&self, host_id: &str) -> CoreResult<ConnectionSnapshot> {
@@ -553,7 +553,7 @@ impl Core {
         }
     }
 
-    /// Wait for an already-paired Host to admit the Device over MQTT and
+    /// Wait for an already-paired Host to admit the Device over WebSocket and
     /// establish its authenticated Host channel. Timing out leaves the durable
     /// pairing available for another connection attempt.
     pub async fn await_paired_host_ready(
@@ -596,9 +596,9 @@ impl Core {
     }
 
     /// Open the connection without waiting for it, for a background monitor.
-    /// Test-only: exercise the production MQTT query lane.
+    /// Test-only: exercise the production WebSocket query lane.
     #[cfg(test)]
-    pub(crate) fn use_mqtt_queries(&self) {
+    pub(crate) fn use_ws_queries(&self) {
         self.legacy_http_queries
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
@@ -607,6 +607,15 @@ impl Core {
         &self,
         host_id: &str,
     ) -> CoreResult<Arc<crate::connection::HostConnection>> {
+        if self.connections.running(host_id).is_none()
+            && self.instance.as_ref().is_some_and(|i| i.cloud.is_some())
+        {
+            let _ = self.refresh_cloud_host_route(host_id).await;
+            let core = self.clone();
+            tokio::spawn(async move {
+                let _ = core.probe_and_report_node_quality(false).await;
+            });
+        }
         let regional = self.cloud_transport().await?;
         self.host_connection_with(host_id, regional).await
     }
@@ -623,12 +632,12 @@ impl Core {
         if let Some(existing) = self.connections.running(host_id) {
             return Ok(existing);
         }
-        let input = self.connection_input(host_id, regional).await?;
+        let input = self.connection_input(host_id, regional)?;
         Ok(self.connections.connect(input))
     }
 
     /// Everything a connection needs, gathered from the current authority.
-    async fn connection_input(
+    fn connection_input(
         &self,
         host_id: &str,
         regional: Option<crate::account::native::RegionalSession>,
@@ -639,11 +648,71 @@ impl Core {
             None => load_device_token(&self.options.secrets, &config.device_id)?
                 .ok_or(CoreError::NotPaired)?,
         };
+        // A managed connection renews its short-lived permit asynchronously
+        // while the socket stays up. `cloud_transport` awaits an in-flight
+        // renewal and re-reads the stored session; the connection invokes this
+        // callback from a background task, never from its read loop.
+        let permit_expires_at = regional
+            .as_ref()
+            .and_then(|session| session.permission.as_ref())
+            .map(|permit| permit.expires_at);
+        let permit_refresh = regional.is_some().then(|| {
+            let core = self.clone();
+            Arc::new(move || {
+                let core = core.clone();
+                Box::pin(async move {
+                    match core.cloud_transport().await {
+                        Ok(Some(session)) => match session.permission.as_ref() {
+                            Some(permit) if !session.token.is_empty() => {
+                                crate::access::ws::PermitRefresh::Fresh {
+                                    token: session.token.clone(),
+                                    expires_at: permit.expires_at,
+                                }
+                            }
+                            _ => crate::access::ws::PermitRefresh::Pending,
+                        },
+                        Ok(None) => crate::access::ws::PermitRefresh::Pending,
+                        Err(
+                            CoreError::AuthenticationRequired
+                            | CoreError::Unauthorized
+                            | CoreError::Revoked,
+                        ) => crate::access::ws::PermitRefresh::Rejected,
+                        Err(_) => crate::access::ws::PermitRefresh::Pending,
+                    }
+                }) as crate::access::ws::PermitRefreshFuture
+            }) as crate::access::ws::PermitRefreshFn
+        });
+        let route_refresh = regional.is_some().then(|| {
+            let core = self.clone();
+            let host = host_id.to_owned();
+            Arc::new(move || {
+                let core = core.clone();
+                let host = host.clone();
+                Box::pin(async move {
+                    let changed = core.refresh_cloud_host_route(&host).await.unwrap_or(false);
+                    if changed {
+                        tokio::spawn(async move {
+                            let _ = core.host_connection(&host).await;
+                        });
+                    }
+                    changed
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+            })
+                as Arc<
+                    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                        + Send
+                        + Sync,
+                >
+        });
         Ok(crate::connection::ConnectionInput {
             host_id: host_id.to_owned(),
             device_id: config.device_id.clone(),
-            settings: self.mqtt_settings(&config)?,
+            settings: self.ws_settings(&config)?,
             token,
+            permit_refresh,
+            permit_expires_at,
+            route_refresh,
             cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),
             diagnostics: self.diagnostics.clone(),

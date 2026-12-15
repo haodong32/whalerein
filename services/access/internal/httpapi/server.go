@@ -1,14 +1,12 @@
-// Package httpapi is the public and internal HTTP surface for WhaleRein Access.
+// Package httpapi is the public HTTP surface for WhaleRein Access.
 //
 // It routes requests, checks bearer credentials and encodes protobuf JSON.
-// The Access services own durable state, authorization and MQTT operations.
+// The Access services own durable state, authorization and WebSocket operations.
 package httpapi
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,15 +20,12 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
-	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 )
 
-// Header names fixed by the internal broker callback contract.
+// Header names fixed by the HTTP tracing contract.
 const (
-	TraceHeader    = "X-Whalerein-Trace-Id"
-	InternalHeader = "X-Whalerein-Internal-Token"
+	TraceHeader = "X-Whalerein-Trace-Id"
 )
 
 // traceIDPattern is the accepted client-supplied correlation alphabet. It
@@ -47,8 +42,6 @@ type AuthService interface {
 	RevokeDevice(ctx context.Context, deviceID string) error
 	AuthenticateHostRequest(ctx context.Context, proof auth.HostProof) error
 	RevokeHostGrantProof(ctx context.Context, proof auth.HostProof) error
-	AuthenticateBroker(ctx context.Context, clientID, username, password string) (auth.BrokerIdentity, error)
-	BrokerPolicy(ctx context.Context, identity auth.BrokerIdentity) (policy.Connection, error)
 }
 
 // PairingService is the pairing package boundary used by HTTP.
@@ -61,14 +54,6 @@ type PairingService interface {
 // only the exact unfinished invitation identified by the caller's token.
 type DirectoryService interface {
 	HostDirectory(ctx context.Context, hostID, invitation string) (*whalereinv1.HostDirectory, error)
-}
-
-// RequestService is the requests package boundary used by HTTP.
-type RequestService interface {
-	SubmitReceipt(ctx context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error)
-	ReleaseState(ctx context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (*whalereinv1.RequestState, error)
-	HostForRequest(ctx context.Context, deviceID, requestID string) (string, error)
-	RenewLease(ctx context.Context, deviceID, sessionID, requestID string) error
 }
 
 // SelfStatusService is the bounded bootstrap relay boundary. A nil service
@@ -84,7 +69,6 @@ type Dependencies struct {
 	SessionAuthorityRevision string
 	Auth                     AuthService
 	Pairing                  PairingService
-	Requests                 RequestService
 	// Directory serves the pre-pair Host display directory. A nil value keeps
 	// the route registered and answers unavailable.
 	Directory       DirectoryService
@@ -92,7 +76,6 @@ type Dependencies struct {
 	Metrics         *diagnostics.Metrics
 	Masker          *diagnostics.Masker
 	Logger          *slog.Logger
-	InternalToken   string
 	MaxBodyBytes    int64
 	ClientAddress   *clientaddr.Resolver
 	ClientReference *clientaddr.Referencer
@@ -124,18 +107,17 @@ type ExternalService interface {
 	RecoverCredential(ctx context.Context, hostID string, authorization *whalereinv1.ExternalAuthorization, proof external.HostOwnershipProof) (*external.CredentialReplacement, error)
 }
 
-// Server owns the public and internal HTTP handlers.
+// Server owns the public HTTP handler.
 type Server struct {
 	deps            Dependencies
 	public          http.Handler
-	internal        http.Handler
 	controlRequests chan struct{}
 }
 
 // New constructs the HTTP server.
 func New(deps Dependencies) (*Server, error) {
-	if deps.Auth == nil || deps.Pairing == nil || deps.Requests == nil {
-		return nil, errors.New("httpapi: auth, pairing and requests are required")
+	if deps.Auth == nil || deps.Pairing == nil {
+		return nil, errors.New("httpapi: auth and pairing are required")
 	}
 	if deps.Readiness == nil {
 		return nil, errors.New("httpapi: readiness is required")
@@ -165,17 +147,12 @@ func New(deps Dependencies) (*Server, error) {
 	s := &Server{deps: deps, controlRequests: make(chan struct{}, 32)}
 	notFound := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errRouteNotFound) }
 	methodError := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errMethod) }
-	s.public = s.instrument(newRouterWithFallbacks(s.publicRoutes(), notFound, methodError), false)
-	s.internal = s.instrument(newRouterWithFallbacks(s.internalRoutes(), notFound, methodError), true)
+	s.public = s.instrument(newRouterWithFallbacks(s.publicRoutes(), notFound, methodError))
 	return s, nil
 }
 
 // PublicHandler returns the handler bound to the configured public listener.
 func (s *Server) PublicHandler() http.Handler { return s.public }
-
-// InternalHandler returns the handler bound to the internal listener. Every
-// route requires the fixed internal callback header.
-func (s *Server) InternalHandler() http.Handler { return s.internal }
 
 func (s *Server) publicRoutes() []routeSpec {
 	routes := []routeSpec{
@@ -183,10 +160,7 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodPost, pattern: "/v1/pairing/claims", handler: s.limitControl(s.handleClaim)},
 		{method: http.MethodGet, pattern: "/v1/hosts", handler: s.handleHosts},
 		{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/directory", handler: s.handleHostDirectory},
-		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/requests", handler: s.handleSubmit},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/self-status", handler: s.handleSelfStatus},
-		{method: http.MethodGet, pattern: "/v1/requests/{request_id}", handler: s.handleGetRequest},
-		{method: http.MethodPost, pattern: "/v1/requests/{request_id}/heartbeat", handler: s.handleHeartbeat},
 		{method: http.MethodDelete, pattern: "/v1/devices/{device_id}", handler: s.handleDeleteDevice},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/devices/{device_id}/revocation", handler: s.limitControl(s.handleHostRevocation)},
 		{method: http.MethodPost, pattern: "/v1/relay/objects", handler: s.handleRelayReserve},
@@ -208,6 +182,7 @@ func (s *Server) publicRoutes() []routeSpec {
 	return append(routes,
 		routeSpec{method: http.MethodGet, pattern: "/v1/external/hosts/{host_id}/pairings/{operation_id}", handler: s.handleExternalPairingStatus},
 		routeSpec{method: http.MethodPost, pattern: "/v1/sessions/{session_id}/proof", handler: s.limitControl(s.handleSessionProof)},
+		routeSpec{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/authority", handler: s.limitControl(s.handleRelayAuthority)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts", handler: s.limitControl(s.handleEnrollHost)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/devices/pairing", handler: s.limitControl(s.handleCloudPairing)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/credential", handler: s.limitControl(s.handleCredentialReplacement)},
@@ -231,12 +206,6 @@ func (s *Server) limitControl(handler func(http.ResponseWriter, *http.Request, m
 	}
 }
 
-func (s *Server) internalRoutes() []routeSpec {
-	return []routeSpec{
-		{method: http.MethodPost, pattern: "/internal/broker/connect", handler: s.handleBrokerConnect},
-	}
-}
-
 func newRouterWithFallbacks(routes []routeSpec, notFound, methodError func(http.ResponseWriter, *http.Request)) *router {
 	r := newRouter(routes)
 	r.notFound = notFound
@@ -244,18 +213,7 @@ func newRouterWithFallbacks(routes []routeSpec, notFound, methodError func(http.
 	return r
 }
 
-func (s *Server) instrument(router *router, internal bool) http.Handler {
-	if internal {
-		base := router
-		guard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !s.internalTokenOK(r.Header.Get(InternalHeader)) {
-				s.writeError(w, r, errInternalToken)
-				return
-			}
-			base.ServeHTTP(w, r)
-		})
-		return s.observe(s.recordRelayUsage(guard))
-	}
+func (s *Server) instrument(router *router) http.Handler {
 	return s.observe(s.recordRelayUsage(router))
 }
 
@@ -323,15 +281,6 @@ func traceID(r *http.Request) string {
 // inject log structure or make two operations share a trace.
 func validTraceID(value string) bool {
 	return traceIDPattern.MatchString(value)
-}
-
-func (s *Server) internalTokenOK(value string) bool {
-	if value == "" || s.deps.InternalToken == "" {
-		return false
-	}
-	left := sha256.Sum256([]byte(value))
-	right := sha256.Sum256([]byte(s.deps.InternalToken))
-	return subtle.ConstantTimeCompare(left[:], right[:]) == 1
 }
 
 type requestMeta struct {

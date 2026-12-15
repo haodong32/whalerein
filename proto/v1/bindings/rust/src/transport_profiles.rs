@@ -13,8 +13,8 @@ pub const TRANSPORT_PROFILES_SCHEMA: &str = "whalerein/transport-profiles/v1";
 /// Packaged default profile name.
 pub const DEFAULT_TRANSPORT_PROFILE: &str = "default";
 
-/// Checked broker PUBLISH ceiling.
-pub const BROKER_PACKET_LIMIT_BYTES: u64 = 1048576;
+/// Checked WebSocket frame ceiling.
+pub const FRAME_LIMIT_BYTES: u64 = 1048576;
 
 /// One validated packaged transport profile. Byte counts are encoded bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,8 +109,8 @@ pub fn validate_transport_profile(
     if profile.packet_overhead_bytes >= profile.packet_bytes {
         return Err(error("packet overhead must be below the packet budget"));
     }
-    if u64::from(profile.packet_bytes) > BROKER_PACKET_LIMIT_BYTES {
-        return Err(error("packet budget exceeds the broker limit"));
+    if u64::from(profile.packet_bytes) > FRAME_LIMIT_BYTES {
+        return Err(error("packet budget exceeds the frame limit"));
     }
     if profile.envelope_bytes < u64::from(profile.packet_bytes) {
         return Err(error("envelope must cover one packet"));

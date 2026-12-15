@@ -244,7 +244,7 @@ impl AppState {
 
         let client = selection.client();
         // Erase local credentials even if the Account Service cannot be reached.
-        let local_broker =
+        let local_relay =
             service::remove_credential(&selection.data_dir, selection.config.environment);
         let local_account = client.clear().map_err(|error| error.message().to_string());
         let remote = match account {
@@ -263,7 +263,7 @@ impl AppState {
             None => true,
         };
         stopped?;
-        local_broker?;
+        local_relay?;
         local_account?;
         Ok(remote)
     }
@@ -350,7 +350,7 @@ impl AppState {
     }
 
     /// Revalidate the native App session and replace a missing or refused
-    /// broker credential without making the user repeat browser sign-in.
+    /// relay credential without making the user repeat browser sign-in.
     async fn sync_cloud(
         &self,
         notify: &(impl Fn() + Sync),
@@ -413,8 +413,14 @@ impl AppState {
                     &selection.installation_id,
                     (*runtime.identity()).clone(),
                 )?;
+                let probes = match host.fetch_candidates_with_bearer(account.bearer()).await {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        host.probe_candidates(&candidates).await
+                    }
+                    _ => Vec::new(),
+                };
                 let credential = match host
-                    .enroll_with_bearer(account.bearer(), account.workspace())
+                    .enroll_with_bearer_and_probes(account.bearer(), account.workspace(), &probes)
                     .await
                 {
                     Ok(credential) => credential,
@@ -457,7 +463,7 @@ impl AppState {
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
             .await;
-        let broker = service::remove_credential(&selection.data_dir, selection.config.environment);
+        let relay = service::remove_credential(&selection.data_dir, selection.config.environment);
         let account = client.clear().map_err(|error| error.message().to_string());
         {
             let mut service = self.service();
@@ -468,7 +474,7 @@ impl AppState {
         self.sign_in().view =
             SignInView::failure(SignInState::Expired, auth::Error::Expired.message());
         notify();
-        stopped.and(broker).and(account)
+        stopped.and(relay).and(account)
     }
 
     fn set_service_error(&self, notify: &(impl Fn() + Sync), error: Option<String>) {
@@ -978,7 +984,7 @@ mod tests {
 #[cfg(test)]
 mod harness_tests {
     use super::*;
-    use crate::test_support::{env_lock, standalone_app, MockApp};
+    use crate::test_support::{env_lock, keychain_lock, standalone_app, MockApp};
 
     #[test]
     fn runtime_accessors_explain_a_missing_service() {
@@ -1267,17 +1273,28 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_reports_an_unreadable_keychain_session() {
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
+            return;
+        }
+        let _keychain = keychain_lock();
         let _guard = env_lock();
         let app = MockApp::new();
         let dir = app.state_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("installation-id"), b"corrupt-installation\n").unwrap();
-        let entry = keyring::Entry::new(
-            "com.whalerein.hub",
-            "account:production:corrupt-installation",
+        std::fs::write(
+            dir.join("installation-id"),
+            format!("corrupt-installation-{}\n", std::process::id()).as_bytes(),
         )
         .unwrap();
-        entry.set_secret(b"not-json").unwrap();
+        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new("com.whalerein.hub");
+        let key = format!(
+            "account:production:corrupt-installation-{}",
+            std::process::id()
+        );
+        whalerein_cloud_account::secrets::SecretStore::save(&store, &key, b"not-json").unwrap();
 
         std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
         initialize(&app.handle()).expect("Hub initialization");
@@ -1287,19 +1304,33 @@ mod harness_tests {
         assert_eq!(state.sign_in_status().state, SignInState::Error);
         assert!(state.sign_in_status().error.is_some());
         assert!(state.service_settings().account_email.is_none());
-        entry.delete_credential().unwrap();
+        whalerein_cloud_account::secrets::SecretStore::delete(&store, &key).unwrap();
         tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_restores_a_keychain_account() {
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
+            return;
+        }
+        let _keychain = keychain_lock();
         let _guard = env_lock();
         let app = MockApp::new();
         let dir = app.state_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("installation-id"), b"keychain-installation\n").unwrap();
-        let client = AccountClient::new(CloudEnvironment::Production, "keychain-installation");
+        std::fs::write(
+            dir.join("installation-id"),
+            format!("keychain-installation-{}\n", std::process::id()).as_bytes(),
+        )
+        .unwrap();
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            &format!("keychain-installation-{}", std::process::id()),
+        );
         let _ = client.clear();
         client
             .save(&crate::auth::test_account("restored@example.test"))
@@ -1322,12 +1353,26 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_discards_an_expired_keychain_session() {
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
+            return;
+        }
+        let _keychain = keychain_lock();
         let _guard = env_lock();
         let app = MockApp::new();
         let dir = app.state_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("installation-id"), b"expired-installation\n").unwrap();
-        let client = AccountClient::new(CloudEnvironment::Production, "expired-installation");
+        std::fs::write(
+            dir.join("installation-id"),
+            format!("expired-installation-{}\n", std::process::id()).as_bytes(),
+        )
+        .unwrap();
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            &format!("expired-installation-{}", std::process::id()),
+        );
         let _ = client.clear();
         client
             .save(&crate::auth::expired_test_account("expired@example.test"))
@@ -1355,7 +1400,7 @@ mod harness_tests {
             &dir,
             &ServiceConfig {
                 mode: Mode::Standalone,
-                standalone_relay: Some("relay.example:1883".to_string()),
+                standalone_relay: Some("relay.example:8443".to_string()),
                 ..ServiceConfig::default()
             },
         )
@@ -1369,7 +1414,7 @@ mod harness_tests {
         assert_eq!(settings.mode, "standalone");
         assert_eq!(
             settings.standalone_relay.as_deref(),
-            Some("relay.example:1883")
+            Some("relay.example:8443")
         );
         tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
@@ -1543,7 +1588,7 @@ mod harness_tests {
         );
         assert_eq!(
             state
-                .set_standalone_relay(app.handle(), "relay.example:1883")
+                .set_standalone_relay(app.handle(), "relay.example:8443")
                 .await
                 .unwrap_err(),
             "Switch to Standalone before changing the relay."
@@ -1552,12 +1597,12 @@ mod harness_tests {
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
         state
-            .set_standalone_relay(app.handle(), " relay.example:1883 ")
+            .set_standalone_relay(app.handle(), " relay.example:8443 ")
             .await
             .unwrap();
         assert_eq!(
             state.service_settings().standalone_relay.as_deref(),
-            Some("relay.example:1883")
+            Some("relay.example:8443")
         );
         state.set_standalone_relay(app.handle(), "").await.unwrap();
         assert_eq!(state.service_settings().standalone_relay, None);

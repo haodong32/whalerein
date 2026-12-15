@@ -101,4 +101,11 @@ def steps(project, action):
                 project.root,
             )
         )
+        checks.append(
+            Step(
+                "repo: migration numbering",
+                ("uv", "run", "--project", str(project.path), "-m", "repo.migrations"),
+                project.root,
+            )
+        )
     return checks

@@ -9,9 +9,9 @@ and [Hub architecture](architecture/hub.md)).
 | Boundary/material | Protection / authority |
 |---|---|
 | Core ↔ Host | Hybrid SIGMA-I authenticates both identities and derives application record keys. |
-| Public HTTPS/MQTT | TLS 1.3 with the `X25519MLKEM768` group. |
+| Public HTTPS/WebSocket | TLS 1.3 with the `X25519MLKEM768` group. |
 | Device ↔ Access | Transport token and live host grant. |
-| Host ↔ broker | Deployment provisioning credential (outbound-only, no inbound listener). |
+| Host ↔ Access | Per-enrollment transport credential (outbound-only, no inbound listener). |
 | Hub ↔ `@whalerein/dsh-app-server` | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (Windows: Owner-DACL Named Pipe); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
 | Hub ↔ Codex App Server | Same-user `0600` UDS or parent-child `stdio://` pipe. |
 | Local client presence (`OwnerSnapshot`) | Local Hub owner view only; remote snapshots, directory summaries and diagnostics expose counts only. |
@@ -36,7 +36,7 @@ its active output stays labeled. A profile switch refuses while another client
 can still send traffic. Older binaries ignore the profile registry, so managed
 selections are not rollback-compatible without stopping those clients.
 
-Access/broker see routing IDs, timing and sizes, not session plaintext or channel
+Access sees routing IDs, timing and sizes, not session plaintext or channel
 keys. Endpoint/OS compromise is outside this protection. Cached client payloads
 are encrypted; memory/file secret backends are test tools. Compose plaintext
 loopback listeners require separate production TLS configuration.
@@ -45,7 +45,7 @@ loopback listeners require separate production TLS configuration.
 
 The client-environment file is non-secret. It contains environment names,
 public origins, native registration ids and CA references. Managed route fields
-(`access_url`, `mqtt_url`, broker/region keys) and credential-shaped fields are
+(`access_url`, `ws_url`, relay/region keys) and credential-shaped fields are
 rejected as `unknown_field` rather than stored. Secrets stay in Core
 `SecretStore` and in Host native credential records under their existing names;
 configuration never reads, copies, moves or rekeys them.
@@ -55,7 +55,7 @@ per-user mkcert root for built-in `local`, or an explicit public CA file. The
 configuration path never installs a CA, copies a CA private key, runs a shell
 helper, or changes a process-global TLS store. A missing or wrong CA fails with
 `invalid_tls` and does not change the selected environment. Existing Standalone
-`WHALEREIN_CA_FILE` and `WHALEREIN_MQTT_URL` transport overrides are separate
+`WHALEREIN_CA_FILE` and `WHALEREIN_WS_URL` transport overrides are separate
 and outside this contract.
 
 Legacy import is read-only until confirmation. Preview reports literal secrets
@@ -119,6 +119,24 @@ automatically. Applicable grant/device revocation fences every affected
 observation and execution regardless of a fresh heartbeat. Cancellation notices
 carry bounded host/device/request/command/digest/deadline metadata and no question
 or answer content.
+
+The quota block set is populated by the enforcer's first reconcile at startup;
+a connection admitted before that reconcile only misses a quota block until it
+is refreshed, and the admission write precedes the blocked re-check on REAUTH
+(so a blocked session can leave exactly one admission record before the close).
+
+The node revocation channel carries session, device, and host revocations
+(`session_revoked`, `device_revoked`, `host_revoked`). When a device revocation
+arrives for a Host that is not currently enrolled on the node, Access persists
+a `generation = 0` foreign revocation tombstone so any later enrollment of that
+Host still rejects the revoked Device. Access pulls a bounded overlap behind
+its durable cursor so a sequence assigned by a slow transaction cannot be
+skipped when a later sequence commits first; fence writes and kicks are
+idempotent, so replay is harmless. Freshness is seeded from the durable cursor
+at startup, which means a restart inside the freshness window admits new
+managed sessions until the first (immediate) poll completes. An unknown
+revocation kind is logged and skipped rather than wedging the cursor and
+expiring freshness fleet-wide.
 
 Object transport is fixed per deployment to `access-http` or `s3`, with no
 client selector and no runtime fallback. In `access-http` mode Access streams

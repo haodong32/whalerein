@@ -75,7 +75,7 @@ async fn watch_cut_uses_the_inline_reply_budget() {
     let budget = access.host.lock().unwrap().history_request_bytes[0];
     assert!(
         budget < 512 * 1024,
-        "watch fallback fits one MQTT packet: {budget}"
+        "watch fallback fits one WebSocket frame: {budget}"
     );
     assert!(budget >= 1024);
 }
@@ -103,7 +103,7 @@ async fn older_history_page_uses_the_inline_reply_budget() {
     for budget in budgets {
         assert!(
             budget < 512 * 1024,
-            "every online history page fits one MQTT packet: {budget}"
+            "every online history page fits one WebSocket frame: {budget}"
         );
         assert!(budget >= 1024);
     }
@@ -540,7 +540,7 @@ async fn first_visible_page_fits_the_inline_reply_budget_and_continuations_keep_
     assert_eq!(reads.len(), 1);
     assert!(
         reads[0] < 512 * 1024,
-        "first page is fitted to the MQTT reply budget: {}",
+        "first page is fitted to the WebSocket reply budget: {}",
         reads[0]
     );
     assert!(reads[0] >= 1024);

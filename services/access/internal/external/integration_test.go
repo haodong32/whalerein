@@ -29,8 +29,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
-	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
@@ -127,7 +125,7 @@ func newHarness(t *testing.T) harness {
 			NotAfter:  issuer.to,
 		}},
 	}
-	deps := externalDependencies(trust, data, "mqtts://access.fixture.test:8883")
+	deps := externalDependencies(trust, data, "wss://access.fixture.test:443")
 	deps.NodeID, deps.Incarnation = "node-a", "inc-1"
 	deps.AuthorityPublicKey = issuer.public
 	deps.HostEnforcer = acceptEnforcer{}
@@ -137,13 +135,11 @@ func newHarness(t *testing.T) harness {
 	}
 
 	api, err := httpapi.New(httpapi.Dependencies{
-		Auth:          &acceptAdmin{},
-		Pairing:       stubPairing{},
-		Requests:      stubRequests{},
-		Readiness:     diagnostics.NewReadiness(),
-		Logger:        slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		InternalToken: "internal",
-		External:      service,
+		Auth:      &acceptAdmin{},
+		Pairing:   stubPairing{},
+		Readiness: diagnostics.NewReadiness(),
+		Logger:    slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		External:  service,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -319,9 +315,9 @@ func (nopExternalDeviceGrantEnforcer) EnforceRevocationScope(context.Context, st
 	return store.EnforcementReceipt{}, errors.New("device grant enforcer is not configured")
 }
 
-func externalDependencies(trust external.Trust, data *store.Store, mqttURL string) external.Dependencies {
+func externalDependencies(trust external.Trust, data *store.Store, wsURL string) external.Dependencies {
 	return external.Dependencies{
-		Trust: trust, Store: data, MQTTURL: mqttURL,
+		Trust: trust, Store: data, WSURL: wsURL,
 		HostEnforcer:          acceptEnforcer{},
 		HostClientGrants:      nopExternalHostClients{},
 		HostClientProbe:       nopExternalHostClients{},
@@ -384,7 +380,7 @@ func encodedHostProof(t *testing.T, proof external.HostOwnershipProof) string {
 }
 
 // TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce proves that stock
-// Access enrolls a Host against the independent provider, delivers the broker
+// Access enrolls a Host against the independent provider, delivers the relay
 // credential only on the committing call, and resumes an identical retry
 // without a second credential.
 func TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce(t *testing.T) {
@@ -396,7 +392,7 @@ func TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce(t *testing.T) {
 		t.Fatalf("expected 200, got %d", status)
 	}
 	if response.GetCredential() == nil {
-		t.Fatal("the committing call must deliver the broker credential")
+		t.Fatal("the committing call must deliver the relay credential")
 	}
 	if !strings.HasPrefix(response.GetCredential().GetPassword(), "") ||
 		response.GetCredential().GetPassword() == "" {
@@ -568,16 +564,6 @@ func (acceptAdmin) ListHosts(context.Context, auth.Identity, int, int) ([]auth.H
 func (acceptAdmin) RevokeDevice(context.Context, string) error                    { return nil }
 func (acceptAdmin) AuthenticateHostRequest(context.Context, auth.HostProof) error { return nil }
 func (acceptAdmin) RevokeHostGrantProof(context.Context, auth.HostProof) error    { return nil }
-func (acceptAdmin) AuthenticateBroker(context.Context, string, string, string) (auth.BrokerIdentity, error) {
-	return auth.BrokerIdentity{}, errors.New("unused")
-}
-func (acceptAdmin) IdentityFromCredentials(string, string) (auth.BrokerIdentity, error) {
-	return auth.BrokerIdentity{}, errors.New("unused")
-}
-
-func (acceptAdmin) BrokerPolicy(context.Context, auth.BrokerIdentity) (policy.Connection, error) {
-	return policy.Connection{}, nil
-}
 
 type stubPairing struct{}
 
@@ -586,24 +572,6 @@ func (stubPairing) CreateInvitation(context.Context, string) (*whalereinv1.Pairi
 }
 func (stubPairing) Claim(context.Context, *whalereinv1.PairingClaimRequest) (*whalereinv1.PairingClaimResponse, error) {
 	return nil, errors.New("unused")
-}
-
-type stubRequests struct{}
-
-func (stubRequests) SubmitReceipt(context.Context, requests.SubmitInput) (*whalereinv1.RequestReceipt, error) {
-	return nil, errors.New("unused")
-}
-
-func (stubRequests) HostForRequest(context.Context, string, string) (string, error) {
-	return "", errors.New("unused")
-}
-
-func (stubRequests) ReleaseState(context.Context, string, string, string, int64) (*whalereinv1.RequestState, error) {
-	return nil, errors.New("unused")
-}
-
-func (stubRequests) RenewLease(context.Context, string, string, string) error {
-	return errors.New("unused")
 }
 
 // TestHostProofStatusReadsTheEnrollmentWithoutACredential proves that the
@@ -643,7 +611,7 @@ func TestHostProofStatusReadsTheEnrollmentWithoutACredential(t *testing.T) {
 		t.Fatalf("unexpected status %+v", decoded)
 	}
 	if strings.Contains(strings.ToLower(string(payload)), "password") ||
-		strings.Contains(strings.ToLower(string(payload)), "mqtturl") ||
+		strings.Contains(strings.ToLower(string(payload)), "wsurl") ||
 		strings.Contains(strings.ToLower(string(payload)), "username") {
 		t.Fatalf("a status read must not expose a credential: %s", payload)
 	}
@@ -692,7 +660,7 @@ func TestCredentialReplacementDeliversOneNewCredentialAndRejectsReplay(t *testin
 	var replaced struct {
 		Credential struct {
 			HostID   string `json:"hostId"`
-			MQTTURL  string `json:"mqttUrl"`
+			WSURL    string `json:"wsUrl"`
 			Username string `json:"username"`
 			Password string `json:"password"`
 		} `json:"credential"`

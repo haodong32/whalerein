@@ -124,12 +124,13 @@ type Store interface {
 	OpenPayloadRead(context.Context, store.PayloadReadScope, string, time.Time) (store.PayloadObject, error)
 	ReleasePayloadRead(context.Context, string, string) error
 	CancelPayload(context.Context, store.PayloadReadScope, time.Time) (store.PayloadObject, error)
-	ExpirePayloads(context.Context, string, time.Time, int) ([]store.PayloadObject, error)
-	ClaimPayloadCleanup(context.Context, string, time.Time, int, time.Duration) ([]store.PayloadObject, error)
+	ExpirePayloads(context.Context, store.PayloadCleanupScope, time.Time, int) ([]store.PayloadObject, error)
+	ClaimPayloadCleanup(context.Context, store.PayloadCleanupScope, time.Time, int, time.Duration) ([]store.PayloadObject, error)
 	MarkPayloadCleanupFailure(context.Context, string, time.Time, time.Duration) error
 	MarkPayloadDeleted(context.Context, string, time.Time) (bool, error)
-	DeletePayloadTombstones(context.Context, string, time.Time, int) (int64, error)
-	StaleReservedPayloads(context.Context, string, time.Time, int) ([]store.PayloadObject, error)
+	DeletePayloadTombstones(context.Context, store.PayloadCleanupScope, time.Time, int) (int64, error)
+	StaleReservedPayloads(context.Context, store.PayloadCleanupScope, time.Time, int) ([]store.PayloadObject, error)
+	PruneStalePayloadReaderLeases(context.Context, time.Time, int) (int64, error)
 	ReadyPayloadPage(context.Context, string, string, int) ([]store.PayloadObject, error)
 	PayloadStats(context.Context, string, time.Time) (store.PayloadStats, error)
 }

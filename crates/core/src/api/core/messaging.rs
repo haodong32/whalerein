@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthorityDelivery {
+    Fresh,
+    Stale,
+    GenerationChanged,
+}
+
 impl Core {
     pub(super) fn outbound_envelope_bytes(&self, host_id: &str) -> u64 {
         let local = self.transport_budget().envelope_bytes;
@@ -85,7 +92,7 @@ impl Core {
             .map(str::to_owned)
     }
 
-    /// A broker can refuse a connection while its Access policy source is
+    /// Access can refuse a connection while its Access policy source is
     /// unreachable. Resolve a refusal against the authority that owns the grant.
     pub(crate) async fn wait_host_transport(
         &self,
@@ -101,15 +108,15 @@ impl Core {
                     .await
                     .map_err(CoreError::from)?;
                 Err(CoreError::Unavailable(
-                    "broker has not admitted the authorized Device".into(),
+                    "Access has not admitted the authorized Device".into(),
                 ))
             }
             result => result,
         }
     }
 
-    /// A new managed App session may reach the broker before its first
-    /// signed Host authority arrives. Retry only an explicit broker refusal
+    /// A new managed App session may reach Access before its first
+    /// signed Host authority arrives. Retry only an explicit Access refusal
     /// while Access still confirms the exact Host grant.
     pub(crate) async fn ready_host_transport<T>(
         &self,
@@ -142,7 +149,7 @@ impl Core {
                     .await?;
                 let Some(delay) = delays.next() else {
                     return Err(CoreError::Unavailable(
-                        "waiting for the Hub to receive this Device's broker authorization".into(),
+                        "waiting for the Hub to receive this Device's Access authorization".into(),
                     ));
                 };
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -167,10 +174,113 @@ impl Core {
             _ = cancellation.cancelled() => Err(CoreError::Cancelled),
             result = tokio::time::timeout(Duration::from_secs(9), pending) => {
                 result.unwrap_or_else(|_| Err(CoreError::Unavailable(
-                    "waiting for the Hub to receive this Device's broker authorization".into(),
+                    "waiting for the Hub to receive this Device's Access authorization".into(),
                 )))
             }
         }
+    }
+
+    /// Decide whether a cached authority delivery is still usable.
+    ///
+    /// A Host restart clears its in-memory staging area and advances the
+    /// connection generation, so a delivery cached against the previous
+    /// generation must be relayed again. A cache entry recorded before any
+    /// connection existed (generation zero) stays valid for the first one.
+    pub(super) fn authority_delivery_state(
+        cached_generation: u64,
+        renew_after: i64,
+        generation: u64,
+        now: i64,
+    ) -> AuthorityDelivery {
+        if cached_generation != 0 && cached_generation != generation {
+            return AuthorityDelivery::GenerationChanged;
+        }
+        if now < renew_after {
+            AuthorityDelivery::Fresh
+        } else {
+            AuthorityDelivery::Stale
+        }
+    }
+
+    /// The instant at which a relayed authority must be refreshed: half of its
+    /// signed lifetime after issuance.
+    pub(super) fn authority_renewal_instant(
+        issued_at_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> i64 {
+        let lifetime = expires_at_unix_ms.saturating_sub(issued_at_unix_ms);
+        issued_at_unix_ms.saturating_add(lifetime / 2)
+    }
+
+    /// Fetch the Cloud-signed scoped authority for this Host, relay it through
+    /// Access and cache it until its renewal instant.
+    ///
+    /// Only managed Cloud sessions carry one; standalone device tokens keep
+    /// working without an authority because the Host does not gate them.
+    pub(super) async fn deliver_authority(&self, host_id: &str) -> CoreResult<()> {
+        let Some(session_id) = self.cloud_session_id()? else {
+            return Ok(());
+        };
+        let key = format!("{session_id}|{host_id}");
+        let now = crate::util::now_unix_ms();
+        let generation = self
+            .connections
+            .running(host_id)
+            .map_or(0, |connection| connection.generation());
+        {
+            let mut deliveries = self
+                .authority_deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_generation, renew_after)) = deliveries.get(&key).copied() {
+                match Self::authority_delivery_state(
+                    cached_generation,
+                    renew_after,
+                    generation,
+                    now,
+                ) {
+                    AuthorityDelivery::Fresh => return Ok(()),
+                    AuthorityDelivery::GenerationChanged => {
+                        // The Host restarts with a fresh in-memory staging area;
+                        // the cached relay is no longer staged, so re-deliver.
+                        deliveries.remove(&key);
+                    }
+                    AuthorityDelivery::Stale => {}
+                }
+            }
+        }
+        let config = self.require_config()?;
+        let account = self.account_client(false).await?;
+        let raw = account
+            .authority_for_host(host_id, &config.device_id)
+            .await?;
+        let authority =
+            <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
+                .map_err(|_| CoreError::ProtocolIncompatible)?;
+        if authority.expires_at_unix_ms <= now
+            || authority.session_id != session_id
+            || authority.host_id != host_id
+            || authority.device_id != config.device_id
+        {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        let access = self.access_client().await?;
+        access.relay_authority(host_id, &raw).await?;
+        self.diagnostics
+            .record_stage("core", "authority", "staged", "none");
+        let renew_after = Self::authority_renewal_instant(
+            authority.issued_at_unix_ms,
+            authority.expires_at_unix_ms,
+        );
+        let mut deliveries = self
+            .authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A new session never reuses another session's cached delivery.
+        let prefix = format!("{session_id}|");
+        deliveries.retain(|key, _| key.starts_with(&prefix));
+        deliveries.insert(key, (generation, renew_after));
+        Ok(())
     }
 
     pub(crate) async fn ensure_channel(
@@ -196,17 +306,33 @@ impl Core {
         force_new: bool,
         stale_channel_id: Option<&str>,
     ) -> CoreResult<crate::security::SecureChannel> {
-        if !force_new
-            && stale_channel_id.is_none()
-            && !self.runtime.is_revoked()
-            && self.connections.running(host_id).is_some()
-        {
-            if let Some(channel) = self
-                .runtime
-                .channel(host_id)
-                .filter(|channel| !channel.rotation_required())
-            {
-                return Ok(channel);
+        // A live channel outlives the scoped authority (24h vs 60s), so every
+        // command path refreshes the authority before reusing the channel. The
+        // per-(session,host) cache makes a fresh call a cheap mutex read.
+        #[cfg(test)]
+        let legacy_http = self
+            .legacy_http_queries
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let legacy_http = false;
+        if !legacy_http {
+            self.deliver_authority(host_id).await?;
+        }
+        if !force_new && stale_channel_id.is_none() && !self.runtime.is_revoked() {
+            // The cached channel is only reusable while the transport
+            // generation that negotiated it is still current; an Access
+            // restart replaces the connection and invalidates the channel even
+            // though the Runtime still holds it.
+            if let Some(connection) = self.connections.running(host_id) {
+                if connection.channel_generation() == connection.generation() {
+                    if let Some(channel) = self
+                        .runtime
+                        .channel(host_id)
+                        .filter(|channel| !channel.rotation_required())
+                    {
+                        return Ok(channel);
+                    }
+                }
             }
         }
         self.diagnostics
@@ -233,6 +359,10 @@ impl Core {
             )
             .await;
         }
+        // A managed session needs its Cloud-issued scoped authority staged on
+        // the Host before the session proof and before any command can route.
+        // Fail closed: a missing authority aborts channel establishment.
+        self.deliver_authority(host_id).await?;
         let handshake = async {
             let config = self.require_config()?;
             let identity = self.device_identity()?;
@@ -242,7 +372,7 @@ impl Core {
             // inside the authenticated Noise hello; the Host checks it against
             // its own active snapshot. A legacy profile sends nothing.
             let grant_id = config.host_grant_id_for(host_id).map(str::to_owned);
-            // Ordering: the authorized MQTT subscription and receive-budget
+            // Ordering: the authorized WebSocket subscription and receive-budget
             // readiness come first; pinned Noise then travels on the same
             // connection's query/reply lane.
             let (connection, ()) = self
@@ -256,7 +386,7 @@ impl Core {
                 .inspect_err(|error| {
                     self.diagnostics.record_stage(
                         error.source_layer(),
-                        "mqtt_subscription",
+                        "ws_subscription",
                         "unavailable",
                         error.code(),
                     );
@@ -300,6 +430,11 @@ impl Core {
             )),
             Ok(result) => result,
         };
+        if opened.is_ok() {
+            if let Some(connection) = self.connections.running(host_id) {
+                connection.note_channel_generation(connection.generation());
+            }
+        }
         self.diagnostics.record_stage(
             opened
                 .as_ref()
@@ -607,12 +742,21 @@ impl Core {
                 "command belongs to a different confirmed Host identity".into(),
             ));
         }
-        match self
-            .access_client()
-            .await?
-            .get_request(&pending.request_id)
-            .await
-        {
+        let _access = self.access_client().await?;
+        let lane = self
+            .connections
+            .running(&pending.host_id)
+            .and_then(|connection| connection.request_lane());
+        let read = match lane {
+            Some(lane) => lane.read(&pending.request_id).await,
+            #[cfg(any(test, feature = "test-support"))]
+            None => _access.get_request(&pending.request_id).await,
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => Err(crate::access::http::AccessError::transport(
+                "the host request lane is not ready",
+            )),
+        };
+        match read {
             Ok(state) => {
                 if state.request_id != pending.request_id
                     || state.host_id != pending.host_id
@@ -1411,59 +1555,56 @@ impl Core {
         expected_version: i64,
     ) -> CoreResult<CommandHandle> {
         self.ensure_authorized_host(host_id)?;
-        let routing_version = self.ensure_routing_version(host_id).await?;
-        if routing_version > 0 {
-            // Routed approvals are addressed by public instance and session
-            // ids. Re-read the live approval and verify the public v2 digest
-            // against the reviewed facts before any decision is dispatched.
-            // The legacy reviewed-facts digest is never accepted here.
-            let current = match self.get_approval(host_id, approval_id).await {
-                Ok(current) => current,
-                // A route may have been replaced since the card was read.
-                // Treat a missing live target as a refusal, before submitting
-                // a decision that could be mistaken for an uncertain command.
-                Err(error) if error.code() == "not_found" => {
-                    return Err(CoreError::Host {
-                        code: Some(whalerein_proto::ErrorCode::ApprovalUnavailable),
-                        message: "approval is unavailable on this Host".into(),
-                    });
-                }
-                Err(error) => return Err(error),
-            };
-            if current.instance_id.is_empty() {
-                return Err(CoreError::ProtocolIncompatible);
-            }
-            let catalog = self.list_sources(host_id).await?;
-            match catalog.instance(&current.instance_id) {
-                Some(instance) if instance.eligible() => {}
-                _ => {
-                    return Err(CoreError::InstanceUnavailable {
-                        instance_id: current.instance_id.clone(),
-                    })
-                }
-            }
-            if current.version != expected_version {
+        self.ensure_routing_version(host_id).await?;
+        // Approvals are addressed by public instance and session ids. Re-read
+        // the live approval and verify the public v2 digest against the
+        // reviewed facts before any decision is dispatched.
+        let current = match self.get_approval(host_id, approval_id).await {
+            Ok(current) => current,
+            // A route may have been replaced since the card was read.
+            // Treat a missing live target as a refusal, before submitting
+            // a decision that could be mistaken for an uncertain command.
+            Err(error) if error.code() == "not_found" => {
                 return Err(CoreError::Host {
-                    code: Some(whalerein_proto::ErrorCode::ApprovalVersionMismatch),
-                    message: "approval version changed; refresh before deciding".into(),
+                    code: Some(whalerein_proto::ErrorCode::ApprovalUnavailable),
+                    message: "approval is unavailable on this Host".into(),
                 });
             }
-            let public_digest = crate::security::approval_digest(
-                &current.approval_id,
-                &current.session_id,
-                &current.tool_name,
-                &current.call_id,
-                &current.reason,
-                &current.review_action,
-                &current.review_target,
-                &current.review_impact,
-                &current.review_availability,
-                current.version,
-                current.expires_at_unix_ms,
-            );
-            if current.digest != public_digest || expected_digest != public_digest {
-                return Err(CoreError::ApprovalDigestMismatch);
+            Err(error) => return Err(error),
+        };
+        if current.instance_id.is_empty() {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        let catalog = self.list_sources(host_id).await?;
+        match catalog.instance(&current.instance_id) {
+            Some(instance) if instance.eligible() => {}
+            _ => {
+                return Err(CoreError::InstanceUnavailable {
+                    instance_id: current.instance_id.clone(),
+                })
             }
+        }
+        if current.version != expected_version {
+            return Err(CoreError::Host {
+                code: Some(whalerein_proto::ErrorCode::ApprovalVersionMismatch),
+                message: "approval version changed; refresh before deciding".into(),
+            });
+        }
+        let public_digest = crate::security::approval_digest(
+            &current.approval_id,
+            &current.session_id,
+            &current.tool_name,
+            &current.call_id,
+            &current.reason,
+            &current.review_action,
+            &current.review_target,
+            &current.review_impact,
+            &current.review_availability,
+            current.version,
+            current.expires_at_unix_ms,
+        );
+        if current.digest != public_digest || expected_digest != public_digest {
+            return Err(CoreError::ApprovalDigestMismatch);
         }
         self.control(
             host_id,

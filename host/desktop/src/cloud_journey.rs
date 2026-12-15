@@ -40,7 +40,7 @@ async fn wait_ready(runtime: &Runtime) {
         }
     })
     .await
-    .expect("the real MQTT transport did not become ready");
+    .expect("the real WebSocket transport did not become ready");
 }
 
 #[tokio::test]
@@ -135,7 +135,7 @@ async fn hub_local_cloud_device_journey() {
         }
     })
     .await
-    .expect("the real broker did not reject the invalid fixture credential");
+    .expect("the real Access WebSocket server did not reject the invalid fixture credential");
     state.sync_cloud(&|| {}, false, false).await.unwrap();
     wait_ready(&runtime).await;
     let restored = service::read_credential(&data_dir, environment, &workspace)

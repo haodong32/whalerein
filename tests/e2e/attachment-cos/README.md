@@ -22,7 +22,7 @@ The harness is intentionally conservative about evidence:
 - Missing prerequisites produce `SKIP`; missing code contracts produce
   `BLOCKED`; neither is silently reported as `PASS`.
 - COS credentials are passed only to Access and the cleanup helper, never
-  exported to DSH, the Host, the CLI or Mosquitto.
+  exported to DSH, the Host or the CLI.
 
 The disposable Host harness opts into local approval for its own fixture
 claims. Invitations are written to private files that the CLI reads through
@@ -78,7 +78,7 @@ retried chunk and final digest.
 The harness uses the production Codex adapter with a local stdio App Server
 fixture for `Codex · Studio Mac`. A paired CLI reads one Host row with a fresh
 Agent count of three and checks the exact Agent names. It creates a session
-against each stable Agent ID through Access and MQTT, then verifies each
+against each stable Agent ID through Access over WebSocket, then verifies each
 Agent-specific session list contains the expected session and provenance.
 The Codex fixture records its creation call so the test checks dispatch at
 the App Server boundary too. The CI log records the three routing results.
@@ -127,7 +127,6 @@ PROVENANCE revision=<40-hex> branch=<branch> dirty=<0|1> started_at=<UTC>
 PROVENANCE binary=access sha256=<64-hex> path=...
 PROVENANCE binary=cli sha256=... path=...
 PROVENANCE binary=relay sha256=... path=...
-PROVENANCE binary=broker_plugin sha256=... path=...
 ```
 
 The same data is written to `$WORK_DIR/run/provenance.json`. A dirty tree is
@@ -166,8 +165,6 @@ asserted.
   race is restarted with a freshly checked port (bounded retries).
 - Each service runs in its own process group; cleanup signals the group, waits
   and escalates to SIGKILL, then proves no member is alive.
-- The Mosquitto plugin is compiled/copied into the run directory, so concurrent
-  runs never share one mutable `.so`.
 - The DSH App Server package is installed into a disposable `DSH_HOME` and
   listens in a short, private runtime directory shared with the Host fixture.
 - The fixture uses DSH Web's native upload API to seed attachment contents.
@@ -222,11 +219,9 @@ The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
 `protoc` 36.2 (via `tools/repo/protoc-linux.sh`, required by the Rust proto
 binding build) and the repository-pinned `dsh` 0.2.2-rc.1 from
 [`tests/integration/native/package-lock.json`](../../integration/native/package-lock.json)
-(public npm, no private registry). It builds Mosquitto 2.1.4 from source with
-`deploy/mosquitto/patches/loop-tick-schedule.patch` and its headers, because a
-stock distribution broker stalls deferred CONNECT admission past the harness's
-500 ms auth budget. The harness compiles the broker plugin into the run
-directory. No COS credentials, MinIO, browser or model API key are required.
+(public npm, no private registry). Access serves its own WebSocket transport, so
+the harness needs no relay install, plugin build or relay headers. No COS
+credentials, MinIO, browser or model API key are required.
 
 After building the binaries, the job runs exactly:
 
@@ -241,7 +236,6 @@ CLI_BIN="$PWD/target/debug/whalerein" \
 RELAY_BIN="$PWD/target/debug/examples/relay_host" \
 WHALEREIN_E2E_NO_BUILD=1 \
 WHALEREIN_E2E_TOTAL_TIMEOUT=1800 \
-MOSQUITTO_INCLUDE=/usr/local/include \
 tests/e2e/attachment-cos/run.sh --backend files --no-build --strict
 ```
 
@@ -252,8 +246,7 @@ metric snapshots, rendered config and logs as the
 runtime tokens and pairing material; keep it restricted to the repository's
 normal artifact access and short retention.
 
-The same command works locally after a normal build, provided `MOSQUITTO_INCLUDE`
-points at broker headers; omit it on macOS when Homebrew provides them. For a
+The same command works locally after a normal build. For a
 credentialed COS acceptance run (secrets injected by the CI secret store):
 
 ```bash
@@ -261,9 +254,9 @@ credentialed COS acceptance run (secrets injected by the CI secret store):
 WHALEREIN_REQUIRE_COS_TESTS=1 tests/e2e/attachment-cos/run.sh --backend cos --strict
 ```
 
-The local run needs `mosquitto`, `dsh`, `python3`, `curl` and a C compiler for
-the broker plugin. It does not need COS credentials, MinIO, a browser or a model
-API key.
+The local run needs `dsh`, `python3`, `curl` and the usual build toolchain for
+Access, the CLI and the Host relay. It does not need COS credentials, MinIO, a
+browser or a model API key.
 
 ### Linux caveat for the ENOSPC scenario
 
@@ -315,7 +308,7 @@ $WORK_DIR/run/provenance.json     revision, dirty state, binary SHAs, deadline, 
 $WORK_DIR/run/results.json        per-scenario PASS/SKIP/BLOCKED/DRILL/FAIL + reasons
 $WORK_DIR/run/metrics-access-*.prom
 $WORK_DIR/run/metrics-host-*.prom (when enabled)
-$WORK_DIR/logs/host-*.log, access-*.log, dsh.log, mosquitto.log
+$WORK_DIR/logs/host-*.log, access-*.log, dsh.log
 ```
 
 `host.log` and `dsh.log` can contain runtime tokens/pairing material; keep the
@@ -364,7 +357,7 @@ Linux CI evidence, and the ENOSPC scenario above used the macOS `hdiutil` path
   DSH upload HTTP route; see the manual UI drill.
 - AWS S3 and MinIO provider runs (E2). The same script accepts their endpoint
   and credentials; MinIO is documented in the drill page.
-- Production ingress, TLS, multi-node owner paths and broker HA.
+- Production ingress, TLS, multi-node owner paths and multi-node HA.
 - Destructive provider policy changes (bucket lifecycle, IAM).
 
 See [`docs/operations/attachment-drills.md`](../../../docs/operations/attachment-drills.md)

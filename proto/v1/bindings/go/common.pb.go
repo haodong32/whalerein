@@ -117,7 +117,7 @@ const (
 	RequestKind_REQUEST_KIND_SESSION_PROOF RequestKind = 10
 	// Bounded status-only exchange for a device that lost the last revocation
 	// receipt. Access admits it at the verified HTTPS bootstrap entry and relays
-	// it on a restricted service topic without ordinary broker admission. The
+	// it on a restricted service channel without ordinary Access admission. The
 	// Host answers only the exact (Host, device key, grant) tuple and exposes no
 	// session, grant-edit, enrollment or ticket operation.
 	RequestKind_REQUEST_KIND_SELF_STATUS RequestKind = 11

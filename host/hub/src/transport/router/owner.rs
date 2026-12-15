@@ -235,7 +235,7 @@ impl HostRouter {
         let proof = match phase {
             PairingPhase::Status | PairingPhase::Finish => {
                 pending.token_hash == claim.token_hash
-                    && pending.finish_hash == sha256_bytes(&claim.noise_message)
+                    && pending.finish_hash == sha256_bytes(&claim.handshake_message)
             }
             PairingPhase::Authorize => {
                 pending.token_hash == claim.token_hash

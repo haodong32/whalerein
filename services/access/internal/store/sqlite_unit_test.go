@@ -13,84 +13,6 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
-func TestTranslateSQLPostgresShapes(t *testing.T) {
-	translated, args, err := translateSQL(`SELECT $2::text, $1::bigint FROM requests
-		WHERE request_id=$1 FOR UPDATE SKIP LOCKED`, []any{"id", int64(7)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(strings.ToLower(translated), "for update") || strings.Contains(strings.ToLower(translated), "skip locked") {
-		t.Fatalf("row locks survived: %s", translated)
-	}
-	if strings.Contains(translated, "::") {
-		t.Fatalf("cast survived: %s", translated)
-	}
-	if len(args) != 3 || args[0] != int64(7) || args[1] != "id" || args[2] != "id" {
-		t.Fatalf("args = %#v", args)
-	}
-}
-
-func TestTranslateSQLExpandsAnyAndRewritesFunctions(t *testing.T) {
-	translated, args, err := translateSQL(`SELECT GREATEST(a,b), LEAST(a,b)
-		FROM device_credentials WHERE device_id = ANY($1)
-		AND expires_at > now() - interval '2 hours'`, []any{[]string{"a", "b"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(strings.ToUpper(translated), "GREATEST") || strings.Contains(strings.ToUpper(translated), "LEAST") {
-		t.Fatalf("greatest/least survived: %s", translated)
-	}
-	if !strings.Contains(translated, "device_id IN (?,?)\n") {
-		t.Fatalf("ANY list not rewritten exactly: %s", translated)
-	}
-	if _, _, err := translateSQL(`DELETE FROM device_credentials dc WHERE dc.device_id IN (?)`, []any{"a"}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(translated, "unixepoch()*1000") || !strings.Contains(translated, "7200000") {
-		t.Fatalf("time expressions not rewritten: %s", translated)
-	}
-	if len(args) != 2 || args[0] != "a" || args[1] != "b" {
-		t.Fatalf("args = %#v", args)
-	}
-}
-
-func TestTranslateSQLRewritesExtractEpoch(t *testing.T) {
-	translated, _, err := translateSQL(`SELECT EXTRACT(EPOCH FROM (clock_timestamp() - MIN(expires_at)))`, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(strings.ToUpper(translated), "EXTRACT") {
-		t.Fatalf("extract survived: %s", translated)
-	}
-	if !strings.Contains(translated, "/1000.0") {
-		t.Fatalf("epoch conversion missing: %s", translated)
-	}
-}
-
-func TestTranslateSQLSessionAuthorityAndAdvisoryLock(t *testing.T) {
-	translated, args, err := translateSQL(`SELECT set_config('whalerein.session_authority',$1,true)`, []any{"rev"})
-	if err != nil || !strings.Contains(translated, "INSERT OR REPLACE INTO app_settings") || args[0] != "rev" {
-		t.Fatalf("set_config = %q %#v %v", translated, args, err)
-	}
-	translated, args, err = translateSQL(`SELECT pg_advisory_xact_lock($1)`, []any{int64(1)})
-	if err != nil || translated != "SELECT 1" || len(args) != 0 {
-		t.Fatalf("advisory = %q %#v %v", translated, args, err)
-	}
-}
-
-func TestTranslateSQLNormalizesArguments(t *testing.T) {
-	translated, args, err := translateSQL(`SELECT $1,$2,$3`, []any{true, uint64(4), []byte{1}})
-	if err != nil || translated != "SELECT ?,?,?" {
-		t.Fatalf("translate = %q %v", translated, err)
-	}
-	if args[0] != int64(1) || args[1] != int64(4) {
-		t.Fatalf("args = %#v", args)
-	}
-	if _, _, err := translateSQL(`SELECT $2`, []any{"only"}); err == nil {
-		t.Fatal("missing placeholder argument was accepted")
-	}
-}
-
 func TestNormalizeSQLiteErrorsAreTyped(t *testing.T) {
 	cases := []struct {
 		message string
@@ -142,7 +64,7 @@ func TestSessionAuthorityDoesNotLeakAcrossTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(ctx, `SELECT set_config('whalerein.session_authority',$1,true)`, "revision-1"); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT OR REPLACE INTO app_settings(key,value) VALUES ('whalerein.session_authority',?1)`, "revision-1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -168,7 +90,7 @@ func TestSQLiteSeamQueriesRowsAndSnapshot(t *testing.T) {
 	if err := data.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := data.db.Query(ctx, `SELECT $1, $2, $3, $4`, int64(7), true, time.Now().UTC(), []byte{1, 2})
+	rows, err := data.db.Query(ctx, `SELECT ?1, ?2, ?3, ?4`, int64(7), true, time.Now().UTC(), []byte{1, 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,40 +243,6 @@ func TestAssignValueCoverage(t *testing.T) {
 	}
 }
 
-func TestTranslateSQLEdgeCases(t *testing.T) {
-	for unit, want := range map[string]string{"seconds": "1000", "minutes": "60000", "hours": "3600000", "days": "86400000"} {
-		translated, _, err := translateSQL(`SELECT now() - interval '1 `+unit+`'`, nil)
-		if err != nil || !strings.Contains(translated, want) {
-			t.Fatalf("%s = %q %v", unit, translated, err)
-		}
-	}
-	if _, _, err := translateSQL(`SELECT set_config('whalerein.session_authority')`, nil); err == nil {
-		t.Fatal("set_config without an argument accepted")
-	}
-	if _, _, err := translateSQL(`SELECT $0`, []any{1}); err == nil {
-		t.Fatal("zero placeholder accepted")
-	}
-}
-
-func TestNormalizeArgVariants(t *testing.T) {
-	now := time.Unix(1, 0)
-	if normalizeArg(now) != now.UnixMilli() || normalizeArg(&now) != now.UnixMilli() {
-		t.Fatal("time conversion")
-	}
-	if normalizeArg((*time.Time)(nil)) != nil {
-		t.Fatal("nil time pointer")
-	}
-	if normalizeArg(false) != int64(0) || normalizeArg(uint32(2)) != int64(2) || normalizeArg(float32(1.5)) != 1.5 {
-		t.Fatal("scalar conversion")
-	}
-	if values, ok := normalizeArg([]any{true, uint64(2)}).([]any); !ok || len(values) != 2 {
-		t.Fatal("any slice")
-	}
-	if values, ok := normalizeArg([]string{"a"}).([]any); !ok || len(values) != 1 {
-		t.Fatal("string slice")
-	}
-}
-
 func TestMigrateRefusesChangedChecksum(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir() + "/access.db"
@@ -369,8 +257,12 @@ func TestMigrateRefusesChangedChecksum(t *testing.T) {
 	if _, err := data.db.Exec(ctx, `UPDATE schema_migrations SET checksum=x'00' WHERE name='001_schema.sql'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := data.Migrate(ctx); err == nil || !strings.Contains(err.Error(), "checksum changed") {
+	err = data.Migrate(ctx)
+	if err == nil || !strings.Contains(err.Error(), "checksum changed") {
 		t.Fatalf("changed checksum accepted: %v", err)
+	}
+	if !strings.Contains(err.Error(), "must be rebuilt") || !strings.Contains(err.Error(), "docs/deploy.md") {
+		t.Fatalf("checksum error is not actionable: %v", err)
 	}
 }
 
@@ -392,7 +284,7 @@ func TestSQLiteTransactionSeamAndPing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := tx.Query(ctx, `SELECT $1`, int64(1))
+	rows, err := tx.Query(ctx, `SELECT ?1`, int64(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +300,7 @@ func TestSQLiteTransactionSeamAndPing(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT 'tx'`).Scan(&other); err != nil || other != "tx" {
 		t.Fatalf("transaction row = %q %v", other, err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO app_settings(key,value) VALUES ($1,$2)`, "k", "v"); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO app_settings(key,value) VALUES (?1,?2)`, "k", "v"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
@@ -462,9 +354,6 @@ func TestSnapshotRefusesExistingDestination(t *testing.T) {
 	if err := data.Snapshot(ctx, path); err == nil {
 		t.Fatal("snapshot overwrote a live database")
 	}
-	if translated, _, err := translateSQL(`SELECT 1 WHERE x = ANY($1)`, []any{"scalar"}); err != nil || !strings.Contains(translated, "ANY(?)") {
-		t.Fatalf("scalar ANY = %q %v", translated, err)
-	}
 	if _, err := Open(ctx, "/missing-parent/access.db"); err == nil {
 		t.Fatal("unwritable path opened")
 	}
@@ -480,15 +369,6 @@ func TestRevocationScopeHelpers(t *testing.T) {
 	}
 	if (ConnectionRef{Epoch: "bad/epoch", ID: 1}).Valid() || (ConnectionRef{}).Valid() {
 		t.Fatal("invalid connection ref accepted")
-	}
-	if parsed, ok := ParseConnectionRef("e:2"); !ok || parsed.ID != 2 {
-		t.Fatal("parse connection ref")
-	}
-	if _, ok := ParseConnectionRef("e:0"); ok {
-		t.Fatal("zero connection accepted")
-	}
-	if _, ok := ParseConnectionRef("bad/epoch:1"); ok {
-		t.Fatal("bad epoch accepted")
 	}
 	if (ScopeConnection{Ref: ref, ClientID: "client"}).Valid() != true || (ScopeConnection{Ref: ref}).Valid() {
 		t.Fatal("scope connection validity")
@@ -616,6 +496,9 @@ func TestSQLiteBusyWriterReturnsRetryableUnavailable(t *testing.T) {
 	if err := data.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := data.db.Exec(ctx, `PRAGMA busy_timeout = 100`); err != nil {
+		t.Fatal(err)
+	}
 	blocker, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(100)")
 	if err != nil {
 		t.Fatal(err)
@@ -655,12 +538,12 @@ func TestEarliestSessionExpiryIsAnAggregate(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for index, expiry := range []time.Time{now.Add(time.Hour), now.Add(2 * time.Hour)} {
-		if err := data.InstallDeviceSession(ctx, DeviceSession{
+		if err := data.AdmitDeviceSession(ctx, DeviceSession{
 			ID: "session-" + string(rune('a'+index)), WorkspaceID: "workspace", RegionID: "region",
 			DeviceID: "device", KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 			CredentialHash: bytes.Repeat([]byte{byte(index + 1)}, 32), Revision: int64(index + 1),
 			ExpiresAt: expiry,
-		}); err != nil {
+		}, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -752,12 +635,12 @@ func TestDeviceSessionPersistsTheSessionProofKey(t *testing.T) {
 	}
 	key := bytes.Repeat([]byte{7}, 32)
 	expires := time.Now().UTC().Add(time.Hour)
-	if err := data.InstallDeviceSession(ctx, DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{1}, 32), ProofPublicKey: key,
 		Revision: 1, ExpiresAt: expires,
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := data.ActiveDeviceSession(ctx, "session", time.Now().UTC())
@@ -783,12 +666,12 @@ func TestAuthorityScopesListLiveGrantedSessionsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := bytes.Repeat([]byte{9}, 32)
-	if err := data.InstallDeviceSession(ctx, DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{2}, 32), ProofPublicKey: key,
 		Revision: 1, ExpiresAt: time.Now().UTC().Add(time.Hour),
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	scopes, err := data.AuthorityScopes(ctx, time.Now().UTC())
@@ -824,12 +707,12 @@ func TestDeviceSessionHasProofTracksTheBoundKey(t *testing.T) {
 	if err := data.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := data.InstallDeviceSession(ctx, DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{1}, 32), ProofPublicKey: bytes.Repeat([]byte{2}, 32),
 		Revision: 1, ExpiresAt: time.Now().UTC().Add(time.Hour),
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	expected, err := data.DeviceSessionHasProof(ctx, "session")

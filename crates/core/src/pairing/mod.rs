@@ -22,8 +22,8 @@ pub const PAIRING_URI_VERSION: &str = "1";
 #[derive(Clone)]
 pub struct PairingUri {
     pub access_url: url::Url,
-    /// Optional `mqtt=` override from the invitation.
-    pub mqtt_url: Option<String>,
+    /// Optional `ws=` override from the invitation.
+    pub ws_url: Option<String>,
     pub host_id: String,
     pub token: String,
     pub token_hash_hex: String,
@@ -33,7 +33,7 @@ impl std::fmt::Debug for PairingUri {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingUri")
             .field("access_url", &self.access_url.as_str())
-            .field("mqtt_url", &self.mqtt_url)
+            .field("ws_url", &self.ws_url)
             .field("host_id", &self.host_id)
             .field("token", &"<redacted>")
             .finish()
@@ -142,14 +142,14 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
     let mut access: Option<String> = None;
     let mut host: Option<String> = None;
     let mut token: Option<String> = None;
-    let mut mqtt: Option<String> = None;
+    let mut ws: Option<String> = None;
     for (key, value) in url.query_pairs() {
         let slot = match key.as_ref() {
             "v" => &mut version,
             "access" => &mut access,
             "host" => &mut host,
             "token" => &mut token,
-            "mqtt" => &mut mqtt,
+            "ws" => &mut ws,
             _ => continue,
         };
         if slot.is_some() {
@@ -181,9 +181,17 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
         return Err(PairingError::InvalidUri);
     }
     access_url.set_fragment(None);
-    let mqtt_url = match mqtt {
+    let ws_url = match ws {
         Some(value) => {
-            crate::access::MqttSettings::parse(&value).map_err(|_| PairingError::InvalidUri)?;
+            let settings =
+                crate::access::WsSettings::parse(&value).map_err(|_| PairingError::InvalidUri)?;
+            // An invitation names a WebSocket endpoint, never an HTTP URL.
+            if value.starts_with("http://") || value.starts_with("https://") {
+                return Err(PairingError::InvalidUri);
+            }
+            if !matches!(settings.endpoint.scheme(), "ws" | "wss") {
+                return Err(PairingError::InvalidUri);
+            }
             Some(value)
         }
         None => None,
@@ -192,7 +200,7 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
 
     Ok(PairingUri {
         access_url,
-        mqtt_url,
+        ws_url,
         host_id,
         token,
         token_hash_hex,
@@ -323,6 +331,81 @@ impl std::fmt::Debug for PairingInitiator {
     }
 }
 
+/// Why a FINISH response cannot be accepted.
+///
+/// The standalone initiator and the Cloud flow must apply exactly the same
+/// checks; each caller keeps its own error mapping and persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinishRejection {
+    Claim,
+    Host,
+    Device,
+    Phase,
+    Protocol,
+    DeviceKey,
+    Token,
+    GrantId,
+}
+
+impl FinishRejection {
+    pub(crate) fn pairing_error(self) -> PairingError {
+        match self {
+            Self::Claim | Self::Host | Self::Device | Self::Phase | Self::Token => {
+                PairingError::ResponseMismatch
+            }
+            Self::Protocol => PairingError::ProtocolIncompatible,
+            Self::DeviceKey => PairingError::DeviceKeyMismatch,
+            Self::GrantId => PairingError::InvalidGrantId,
+        }
+    }
+}
+
+/// Validate a FINISH response against the retained expectation and return the
+/// committed Host grant identity.
+///
+/// Both pairing modes call this so the security checks (claim/host/device
+/// binding, protocol version, device key, device token, grant shape) cannot
+/// drift; they keep their own persistence and error surfaces.
+pub(crate) fn validate_finish_reply(
+    response: &PairingClaimResponse,
+    claim_id: &str,
+    host_id: &str,
+    device_id: &str,
+    device_public_key: &[u8],
+    device_token: &str,
+) -> Result<String, FinishRejection> {
+    if response.claim_id != claim_id {
+        return Err(FinishRejection::Claim);
+    }
+    if response.host_id != host_id {
+        return Err(FinishRejection::Host);
+    }
+    if response.device_id != device_id {
+        return Err(FinishRejection::Device);
+    }
+    if response.phase != PairingPhase::Finish as i32
+        && response.phase != PairingPhase::Status as i32
+    {
+        return Err(FinishRejection::Phase);
+    }
+    // WIRE treats 0/absent as an old peer that must upgrade, not as a
+    // compatible version. Accepting it would silently pair across a contract
+    // the peer never proved.
+    if response.protocol_version != PROTOCOL_VERSION {
+        return Err(FinishRejection::Protocol);
+    }
+    if !matches_device_key(response, device_public_key) {
+        return Err(FinishRejection::DeviceKey);
+    }
+    if response.device_token != device_token {
+        return Err(FinishRejection::Token);
+    }
+    if !is_valid_host_grant_id(&response.grant_id) {
+        return Err(FinishRejection::GrantId);
+    }
+    Ok(response.grant_id.clone())
+}
+
 pub(crate) fn matches_device_key(response: &PairingClaimResponse, expected: &[u8]) -> bool {
     expected.len() == whalerein_crypto::HYBRID_PUBLIC_KEY_LEN
         && response.device_public_key == expected[..32]
@@ -443,14 +526,14 @@ impl PairingInitiator {
             display_name: sanitize_display_name(display_name),
             os: sanitize_os(std::env::consts::OS),
         };
-        let (session, noise_message) =
+        let (session, handshake_message) =
             Initiator::start(&prologue, &hello.encode_to_vec(), &ephemeral_seed)?;
 
         let request = PairingClaimRequest {
             token: uri.token.clone(),
             claim_id: claim_id.clone(),
             phase: PairingPhase::Hello as i32,
-            noise_message,
+            handshake_message,
             device_id: device_id.clone(),
             protocol_version: PROTOCOL_VERSION,
             confirmed: false,
@@ -512,13 +595,13 @@ impl PairingInitiator {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
-        if response.noise_message.is_empty() {
+        if response.handshake_message.is_empty() {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
 
         let session = self.session.take().ok_or(PairingError::InvalidState)?;
-        let authenticated = match session.receive(&response.noise_message) {
+        let authenticated = match session.receive(&response.handshake_message) {
             Ok(authenticated) => authenticated,
             Err(error) => {
                 self.state = PairingState::Failed;
@@ -593,7 +676,7 @@ impl PairingInitiator {
             .authenticated
             .take()
             .ok_or(PairingError::InvalidState)?;
-        let (_, noise_message) = authenticated.finish(
+        let (_, handshake_message) = authenticated.finish(
             &finish.host_fingerprint,
             &self.identity,
             &finish.encode_to_vec(),
@@ -603,7 +686,7 @@ impl PairingInitiator {
             token: self.token.clone(),
             claim_id: self.claim_id.clone(),
             phase: PairingPhase::Finish as i32,
-            noise_message,
+            handshake_message,
             device_id: self.device_id.clone(),
             protocol_version: self.protocol_version,
             confirmed: true,
@@ -619,35 +702,15 @@ impl PairingInitiator {
         if self.state != PairingState::AwaitingFinish {
             return Err(PairingError::InvalidState);
         }
-        if response.claim_id != self.claim_id {
-            return Err(PairingError::ResponseMismatch);
-        }
-        if response.host_id != self.host_id {
-            return Err(PairingError::ResponseMismatch);
-        }
-        if response.device_id != self.device_id {
-            return Err(PairingError::ResponseMismatch);
-        }
-        if response.phase != PairingPhase::Finish as i32
-            && response.phase != PairingPhase::Status as i32
-        {
-            return Err(PairingError::ResponseMismatch);
-        }
-        // WIRE treats 0/absent as an old peer that must upgrade, not as a
-        // compatible version. Accepting it would silently pair across a
-        // contract the peer never proved.
-        if response.protocol_version != PROTOCOL_VERSION {
-            return Err(PairingError::ProtocolIncompatible);
-        }
-        if !matches_device_key(response, &self.public_key) {
-            return Err(PairingError::DeviceKeyMismatch);
-        }
-        if response.device_token != self.device_token {
-            return Err(PairingError::ResponseMismatch);
-        }
-        if !is_valid_host_grant_id(&response.grant_id) {
-            return Err(PairingError::InvalidGrantId);
-        }
+        let grant_id = validate_finish_reply(
+            response,
+            &self.claim_id,
+            &self.host_id,
+            &self.device_id,
+            &self.public_key,
+            &self.device_token,
+        )
+        .map_err(FinishRejection::pairing_error)?;
         let device_token = response.device_token.clone();
         self.state = PairingState::Complete;
         Ok(PairingCompletion {
@@ -655,7 +718,7 @@ impl PairingInitiator {
             device_id: self.device_id.clone(),
             host_fingerprint: self.fingerprint.clone().unwrap_or_default(),
             device_token,
-            grant_id: response.grant_id.clone(),
+            grant_id,
         })
     }
 
@@ -716,7 +779,7 @@ mod tests {
         }
 
         fn read_hello(&mut self, request: &PairingClaimRequest) -> PairingHello {
-            let payload = self.session.read(&request.noise_message).unwrap();
+            let payload = self.session.read(&request.handshake_message).unwrap();
             PairingHello::decode_payload(&payload).unwrap()
         }
 
@@ -734,13 +797,13 @@ mod tests {
                 capabilities: Some(default_capabilities()),
                 host_nonce: random_id(8),
             };
-            let noise_message = self.session.write(&reply.encode_to_vec()).unwrap();
+            let handshake_message = self.session.write(&reply.encode_to_vec()).unwrap();
             let real = fingerprint(self.identity.public_key());
             PairingClaimResponse {
                 claim_id: request.claim_id.clone(),
                 host_id: "host-1".into(),
                 phase: PairingPhase::Hello as i32,
-                noise_message,
+                handshake_message,
                 host_public_key: self.identity.public_key()[..32].to_vec(),
                 host_pq_public_key: self.identity.public_key()[32..].to_vec(),
                 host_fingerprint: if lie_about_fingerprint {
@@ -755,7 +818,7 @@ mod tests {
         }
 
         fn finish_response(&mut self, request: &PairingClaimRequest) -> PairingClaimResponse {
-            let payload = self.session.read(&request.noise_message).unwrap();
+            let payload = self.session.read(&request.handshake_message).unwrap();
             let finish = PairingFinish::decode_payload(&payload).unwrap();
             assert_eq!(finish.device_id, request.device_id);
             PairingClaimResponse {
@@ -790,15 +853,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_optional_mqtt_override() {
+    fn parses_optional_ws_override() {
         let encoded = urlencoding(ACCESS);
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&mqtt=mqtts%3A%2F%2Fbroker.test%3A8884"
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.test%2Fv1%2Fws"
         ))
         .unwrap();
-        assert_eq!(parsed.mqtt_url.as_deref(), Some("mqtts://broker.test:8884"));
+        assert_eq!(parsed.ws_url.as_deref(), Some("wss://access.test/v1/ws"));
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&mqtt=http%3A%2F%2Fbroker.test"
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=http%3A%2F%2Faccess.test"
         ));
         assert!(parsed.is_err());
     }
@@ -975,7 +1038,7 @@ mod tests {
         let (mut client, hello) =
             PairingInitiator::start(&uri, "device-1", &identity, default_capabilities()).unwrap();
         let mut host = TestHost::new(&uri, client.claim_id());
-        let payload = host.session.read(&hello.noise_message).unwrap();
+        let payload = host.session.read(&hello.handshake_message).unwrap();
         let _hello = PairingHello::decode_payload(&payload).unwrap();
         let reply = PairingHelloReply {
             host_id: "host-1".into(),
@@ -984,12 +1047,12 @@ mod tests {
             capabilities: Some(default_capabilities()),
             host_nonce: "n".into(),
         };
-        let noise_message = host.session.write(&reply.encode_to_vec()).unwrap();
+        let handshake_message = host.session.write(&reply.encode_to_vec()).unwrap();
         let response = PairingClaimResponse {
             claim_id: hello.claim_id.clone(),
             host_id: "host-1".into(),
             phase: PairingPhase::Hello as i32,
-            noise_message,
+            handshake_message,
             protocol_version: 99,
             ..Default::default()
         };
@@ -1091,6 +1154,68 @@ mod tests {
         let debug = format!("{completion:?}");
         assert!(!debug.contains("grant_01HZX"));
         assert!(debug.contains("<opaque>"));
+    }
+
+    #[test]
+    fn shared_finish_validation_rejects_every_binding_mismatch() {
+        let key = [7_u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN];
+        let base = PairingClaimResponse {
+            claim_id: "claim-1".into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            phase: PairingPhase::Finish as i32,
+            protocol_version: PROTOCOL_VERSION,
+            device_public_key: key[..32].to_vec(),
+            device_pq_public_key: key[32..].to_vec(),
+            device_token: "token-1".into(),
+            grant_id: "grant_1".into(),
+            ..Default::default()
+        };
+        let validate = |response: &PairingClaimResponse| {
+            validate_finish_reply(response, "claim-1", "host-1", "device-1", &key, "token-1")
+        };
+        assert_eq!(validate(&base).unwrap(), "grant_1");
+
+        let mut wrong = base.clone();
+        wrong.claim_id = "claim-2".into();
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::Claim);
+        let mut wrong = base.clone();
+        wrong.host_id = "host-2".into();
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::Host);
+        let mut wrong = base.clone();
+        wrong.device_id = "device-2".into();
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::Device);
+        let mut wrong = base.clone();
+        wrong.phase = PairingPhase::Hello as i32;
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::Phase);
+        let mut wrong = base.clone();
+        wrong.protocol_version = 0;
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::Protocol);
+        let mut wrong = base.clone();
+        wrong.device_public_key = vec![9_u8; 32];
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::DeviceKey);
+        let mut wrong = base.clone();
+        wrong.device_token = "token-2".into();
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::Token);
+        let mut wrong = base.clone();
+        wrong.grant_id = "not a grant".into();
+        assert_eq!(validate(&wrong).unwrap_err(), FinishRejection::GrantId);
+        assert_eq!(
+            FinishRejection::GrantId.pairing_error(),
+            PairingError::InvalidGrantId
+        );
+        assert_eq!(
+            FinishRejection::Protocol.pairing_error(),
+            PairingError::ProtocolIncompatible
+        );
+        assert_eq!(
+            FinishRejection::DeviceKey.pairing_error(),
+            PairingError::DeviceKeyMismatch
+        );
+        assert_eq!(
+            FinishRejection::Claim.pairing_error(),
+            PairingError::ResponseMismatch
+        );
     }
 
     #[test]
@@ -1252,7 +1377,7 @@ mod tests {
             claim_id: client.claim_id().to_owned(),
             host_id: uri.host_id.clone(),
             phase: PairingPhase::Hello as i32,
-            noise_message: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            handshake_message: vec![0xDE, 0xAD, 0xBE, 0xEF],
             ..Default::default()
         };
         assert!(matches!(

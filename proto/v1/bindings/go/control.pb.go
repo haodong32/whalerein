@@ -294,7 +294,7 @@ type NodeIdentity struct {
 	Incarnation string                 `protobuf:"bytes,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	RegionId    string                 `protobuf:"bytes,3,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
 	HttpsUrl    string                 `protobuf:"bytes,4,opt,name=https_url,json=httpsUrl,proto3" json:"https_url,omitempty"`
-	MqttUrl     string                 `protobuf:"bytes,5,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl       string                 `protobuf:"bytes,5,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	// Advertised capacity in whole Host slots. Zero means no new placements.
 	Capacity           uint32 `protobuf:"varint,6,opt,name=capacity,proto3" json:"capacity,omitempty"`
 	RegisteredAtUnixMs int64  `protobuf:"varint,7,opt,name=registered_at_unix_ms,json=registeredAtUnixMs,proto3" json:"registered_at_unix_ms,omitempty"`
@@ -360,9 +360,9 @@ func (x *NodeIdentity) GetHttpsUrl() string {
 	return ""
 }
 
-func (x *NodeIdentity) GetMqttUrl() string {
+func (x *NodeIdentity) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -396,7 +396,7 @@ type NodeReport struct {
 	AppliedPolicyRevisions []string `protobuf:"bytes,7,rep,name=applied_policy_revisions,json=appliedPolicyRevisions,proto3" json:"applied_policy_revisions,omitempty"`
 	ObservedAtUnixMs       int64    `protobuf:"varint,8,opt,name=observed_at_unix_ms,json=observedAtUnixMs,proto3" json:"observed_at_unix_ms,omitempty"`
 	Version                string   `protobuf:"bytes,9,opt,name=version,proto3" json:"version,omitempty"`
-	MqttConnectionsActive  uint32   `protobuf:"varint,10,opt,name=mqtt_connections_active,json=mqttConnectionsActive,proto3" json:"mqtt_connections_active,omitempty"`
+	WsConnectionsActive    uint32   `protobuf:"varint,10,opt,name=ws_connections_active,json=wsConnectionsActive,proto3" json:"ws_connections_active,omitempty"`
 	CpuPercent             float64  `protobuf:"fixed64,11,opt,name=cpu_percent,json=cpuPercent,proto3" json:"cpu_percent,omitempty"`
 	MemPercent             float64  `protobuf:"fixed64,12,opt,name=mem_percent,json=memPercent,proto3" json:"mem_percent,omitempty"`
 	unknownFields          protoimpl.UnknownFields
@@ -496,9 +496,9 @@ func (x *NodeReport) GetVersion() string {
 	return ""
 }
 
-func (x *NodeReport) GetMqttConnectionsActive() uint32 {
+func (x *NodeReport) GetWsConnectionsActive() uint32 {
 	if x != nil {
-		return x.MqttConnectionsActive
+		return x.WsConnectionsActive
 	}
 	return 0
 }
@@ -1352,7 +1352,7 @@ type RouteDiscovery struct {
 	HostId           string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	Route            *HostRoute             `protobuf:"bytes,2,opt,name=route,proto3" json:"route,omitempty"`
 	HttpsUrl         string                 `protobuf:"bytes,3,opt,name=https_url,json=httpsUrl,proto3" json:"https_url,omitempty"`
-	MqttUrl          string                 `protobuf:"bytes,4,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl            string                 `protobuf:"bytes,4,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	Fresh            bool                   `protobuf:"varint,5,opt,name=fresh,proto3" json:"fresh,omitempty"`
 	ObservedAtUnixMs int64                  `protobuf:"varint,6,opt,name=observed_at_unix_ms,json=observedAtUnixMs,proto3" json:"observed_at_unix_ms,omitempty"`
 	// Reasons are stable machine values, never content.
@@ -1412,9 +1412,9 @@ func (x *RouteDiscovery) GetHttpsUrl() string {
 	return ""
 }
 
-func (x *RouteDiscovery) GetMqttUrl() string {
+func (x *RouteDiscovery) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -1445,20 +1445,16 @@ func (x *RouteDiscovery) GetUnavailableReason() string {
 // command, a result read, an attachment read and a live observation, because
 // every protected path checks the same immutable scope and absolute deadline.
 type ScopedAuthority struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	AuthVersion         string                 `protobuf:"bytes,1,opt,name=auth_version,json=authVersion,proto3" json:"auth_version,omitempty"`
-	AuthorityId         string                 `protobuf:"bytes,2,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
-	Issuer              string                 `protobuf:"bytes,3,opt,name=issuer,proto3" json:"issuer,omitempty"`
-	Audience            string                 `protobuf:"bytes,4,opt,name=audience,proto3" json:"audience,omitempty"`
-	Environment         string                 `protobuf:"bytes,5,opt,name=environment,proto3" json:"environment,omitempty"`
-	WorkspaceId         string                 `protobuf:"bytes,6,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
-	HostId              string                 `protobuf:"bytes,7,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	DeviceId            string                 `protobuf:"bytes,8,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	SessionId           string                 `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	GrantGeneration     uint64                 `protobuf:"varint,10,opt,name=grant_generation,json=grantGeneration,proto3" json:"grant_generation,omitempty"`
-	HostGrantGeneration uint64                 `protobuf:"varint,11,opt,name=host_grant_generation,json=hostGrantGeneration,proto3" json:"host_grant_generation,omitempty"`
-	ServingNodeId       string                 `protobuf:"bytes,12,opt,name=serving_node_id,json=servingNodeId,proto3" json:"serving_node_id,omitempty"`
-	RouteGeneration     uint64                 `protobuf:"varint,13,opt,name=route_generation,json=routeGeneration,proto3" json:"route_generation,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	AuthVersion string                 `protobuf:"bytes,1,opt,name=auth_version,json=authVersion,proto3" json:"auth_version,omitempty"`
+	AuthorityId string                 `protobuf:"bytes,2,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
+	Issuer      string                 `protobuf:"bytes,3,opt,name=issuer,proto3" json:"issuer,omitempty"`
+	Audience    string                 `protobuf:"bytes,4,opt,name=audience,proto3" json:"audience,omitempty"`
+	Environment string                 `protobuf:"bytes,5,opt,name=environment,proto3" json:"environment,omitempty"`
+	WorkspaceId string                 `protobuf:"bytes,6,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	HostId      string                 `protobuf:"bytes,7,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
+	DeviceId    string                 `protobuf:"bytes,8,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	SessionId   string                 `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// App-session proof key bound at session creation. It is immutable for the
 	// session and never replaced by a renewal.
 	SessionProofPublicKey []byte `protobuf:"bytes,14,opt,name=session_proof_public_key,json=sessionProofPublicKey,proto3" json:"session_proof_public_key,omitempty"`
@@ -1564,34 +1560,6 @@ func (x *ScopedAuthority) GetSessionId() string {
 	return ""
 }
 
-func (x *ScopedAuthority) GetGrantGeneration() uint64 {
-	if x != nil {
-		return x.GrantGeneration
-	}
-	return 0
-}
-
-func (x *ScopedAuthority) GetHostGrantGeneration() uint64 {
-	if x != nil {
-		return x.HostGrantGeneration
-	}
-	return 0
-}
-
-func (x *ScopedAuthority) GetServingNodeId() string {
-	if x != nil {
-		return x.ServingNodeId
-	}
-	return ""
-}
-
-func (x *ScopedAuthority) GetRouteGeneration() uint64 {
-	if x != nil {
-		return x.RouteGeneration
-	}
-	return 0
-}
-
 func (x *ScopedAuthority) GetSessionProofPublicKey() []byte {
 	if x != nil {
 		return x.SessionProofPublicKey
@@ -1634,280 +1602,6 @@ func (x *ScopedAuthority) GetSignature() []byte {
 	return nil
 }
 
-// Access -> Central renewal request. Access batches this with its heartbeat.
-type AuthorityRenewalRequest struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	HostId              string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	DeviceId            string                 `protobuf:"bytes,2,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	SessionId           string                 `protobuf:"bytes,3,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	GrantGeneration     uint64                 `protobuf:"varint,4,opt,name=grant_generation,json=grantGeneration,proto3" json:"grant_generation,omitempty"`
-	RouteGeneration     uint64                 `protobuf:"varint,5,opt,name=route_generation,json=routeGeneration,proto3" json:"route_generation,omitempty"`
-	NodeId              string                 `protobuf:"bytes,6,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Incarnation         string                 `protobuf:"bytes,7,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	CurrentAuthorityIds []string               `protobuf:"bytes,8,rep,name=current_authority_ids,json=currentAuthorityIds,proto3" json:"current_authority_ids,omitempty"`
-	Environment         string                 `protobuf:"bytes,9,opt,name=environment,proto3" json:"environment,omitempty"`
-	// The App-session proof public key Access holds. Central refuses a
-	// replacement; the binding is immutable for the session.
-	SessionProofPublicKey []byte `protobuf:"bytes,10,opt,name=session_proof_public_key,json=sessionProofPublicKey,proto3" json:"session_proof_public_key,omitempty"`
-	HostGrantGeneration   uint64 `protobuf:"varint,11,opt,name=host_grant_generation,json=hostGrantGeneration,proto3" json:"host_grant_generation,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
-}
-
-func (x *AuthorityRenewalRequest) Reset() {
-	*x = AuthorityRenewalRequest{}
-	mi := &file_control_proto_msgTypes[13]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AuthorityRenewalRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AuthorityRenewalRequest) ProtoMessage() {}
-
-func (x *AuthorityRenewalRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[13]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AuthorityRenewalRequest.ProtoReflect.Descriptor instead.
-func (*AuthorityRenewalRequest) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{13}
-}
-
-func (x *AuthorityRenewalRequest) GetHostId() string {
-	if x != nil {
-		return x.HostId
-	}
-	return ""
-}
-
-func (x *AuthorityRenewalRequest) GetDeviceId() string {
-	if x != nil {
-		return x.DeviceId
-	}
-	return ""
-}
-
-func (x *AuthorityRenewalRequest) GetSessionId() string {
-	if x != nil {
-		return x.SessionId
-	}
-	return ""
-}
-
-func (x *AuthorityRenewalRequest) GetGrantGeneration() uint64 {
-	if x != nil {
-		return x.GrantGeneration
-	}
-	return 0
-}
-
-func (x *AuthorityRenewalRequest) GetRouteGeneration() uint64 {
-	if x != nil {
-		return x.RouteGeneration
-	}
-	return 0
-}
-
-func (x *AuthorityRenewalRequest) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *AuthorityRenewalRequest) GetIncarnation() string {
-	if x != nil {
-		return x.Incarnation
-	}
-	return ""
-}
-
-func (x *AuthorityRenewalRequest) GetCurrentAuthorityIds() []string {
-	if x != nil {
-		return x.CurrentAuthorityIds
-	}
-	return nil
-}
-
-func (x *AuthorityRenewalRequest) GetEnvironment() string {
-	if x != nil {
-		return x.Environment
-	}
-	return ""
-}
-
-func (x *AuthorityRenewalRequest) GetSessionProofPublicKey() []byte {
-	if x != nil {
-		return x.SessionProofPublicKey
-	}
-	return nil
-}
-
-func (x *AuthorityRenewalRequest) GetHostGrantGeneration() uint64 {
-	if x != nil {
-		return x.HostGrantGeneration
-	}
-	return 0
-}
-
-type AuthorityRenewalResponse struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	Authority *ScopedAuthority       `protobuf:"bytes,1,opt,name=authority,proto3" json:"authority,omitempty"`
-	// The greatest absolute deadline Central has ever committed for this exact
-	// scope. It never decreases across nodes, routes or restarts while the
-	// scope is outstanding.
-	MaximumExpiresAtUnixMs int64     `protobuf:"varint,2,opt,name=maximum_expires_at_unix_ms,json=maximumExpiresAtUnixMs,proto3" json:"maximum_expires_at_unix_ms,omitempty"`
-	ErrorCode              ErrorCode `protobuf:"varint,3,opt,name=error_code,json=errorCode,proto3,enum=whalerein.v1.ErrorCode" json:"error_code,omitempty"`
-	Reason                 string    `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
-}
-
-func (x *AuthorityRenewalResponse) Reset() {
-	*x = AuthorityRenewalResponse{}
-	mi := &file_control_proto_msgTypes[14]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AuthorityRenewalResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AuthorityRenewalResponse) ProtoMessage() {}
-
-func (x *AuthorityRenewalResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[14]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AuthorityRenewalResponse.ProtoReflect.Descriptor instead.
-func (*AuthorityRenewalResponse) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{14}
-}
-
-func (x *AuthorityRenewalResponse) GetAuthority() *ScopedAuthority {
-	if x != nil {
-		return x.Authority
-	}
-	return nil
-}
-
-func (x *AuthorityRenewalResponse) GetMaximumExpiresAtUnixMs() int64 {
-	if x != nil {
-		return x.MaximumExpiresAtUnixMs
-	}
-	return 0
-}
-
-func (x *AuthorityRenewalResponse) GetErrorCode() ErrorCode {
-	if x != nil {
-		return x.ErrorCode
-	}
-	return ErrorCode_error_code_unspecified
-}
-
-func (x *AuthorityRenewalResponse) GetReason() string {
-	if x != nil {
-		return x.Reason
-	}
-	return ""
-}
-
-type AuthorityAcknowledgement struct {
-	state                 protoimpl.MessageState `protogen:"open.v1"`
-	NodeId                string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Incarnation           string                 `protobuf:"bytes,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	AuthorityIds          []string               `protobuf:"bytes,3,rep,name=authority_ids,json=authorityIds,proto3" json:"authority_ids,omitempty"`
-	AppliedPolicyRevision string                 `protobuf:"bytes,4,opt,name=applied_policy_revision,json=appliedPolicyRevision,proto3" json:"applied_policy_revision,omitempty"`
-	AppliedAtUnixMs       int64                  `protobuf:"varint,5,opt,name=applied_at_unix_ms,json=appliedAtUnixMs,proto3" json:"applied_at_unix_ms,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
-}
-
-func (x *AuthorityAcknowledgement) Reset() {
-	*x = AuthorityAcknowledgement{}
-	mi := &file_control_proto_msgTypes[15]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AuthorityAcknowledgement) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AuthorityAcknowledgement) ProtoMessage() {}
-
-func (x *AuthorityAcknowledgement) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[15]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AuthorityAcknowledgement.ProtoReflect.Descriptor instead.
-func (*AuthorityAcknowledgement) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{15}
-}
-
-func (x *AuthorityAcknowledgement) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *AuthorityAcknowledgement) GetIncarnation() string {
-	if x != nil {
-		return x.Incarnation
-	}
-	return ""
-}
-
-func (x *AuthorityAcknowledgement) GetAuthorityIds() []string {
-	if x != nil {
-		return x.AuthorityIds
-	}
-	return nil
-}
-
-func (x *AuthorityAcknowledgement) GetAppliedPolicyRevision() string {
-	if x != nil {
-		return x.AppliedPolicyRevision
-	}
-	return ""
-}
-
-func (x *AuthorityAcknowledgement) GetAppliedAtUnixMs() int64 {
-	if x != nil {
-		return x.AppliedAtUnixMs
-	}
-	return 0
-}
-
 // Content-free enforcement report. Acknowledgements record delivery progress
 // only; `effective` is derived from the frozen maximum affected deadline, not
 // from an acknowledgement.
@@ -1925,7 +1619,7 @@ type RevocationStatus struct {
 
 func (x *RevocationStatus) Reset() {
 	*x = RevocationStatus{}
-	mi := &file_control_proto_msgTypes[16]
+	mi := &file_control_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1937,7 +1631,7 @@ func (x *RevocationStatus) String() string {
 func (*RevocationStatus) ProtoMessage() {}
 
 func (x *RevocationStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[16]
+	mi := &file_control_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1950,7 +1644,7 @@ func (x *RevocationStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationStatus.ProtoReflect.Descriptor instead.
 func (*RevocationStatus) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{16}
+	return file_control_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RevocationStatus) GetScopeType() string {
@@ -2028,7 +1722,7 @@ type ExternalAuthorization struct {
 
 func (x *ExternalAuthorization) Reset() {
 	*x = ExternalAuthorization{}
-	mi := &file_control_proto_msgTypes[17]
+	mi := &file_control_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2040,7 +1734,7 @@ func (x *ExternalAuthorization) String() string {
 func (*ExternalAuthorization) ProtoMessage() {}
 
 func (x *ExternalAuthorization) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[17]
+	mi := &file_control_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2053,7 +1747,7 @@ func (x *ExternalAuthorization) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExternalAuthorization.ProtoReflect.Descriptor instead.
 func (*ExternalAuthorization) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{17}
+	return file_control_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ExternalAuthorization) GetAuthVersion() string {
@@ -2219,7 +1913,7 @@ type HostEnrollmentRequest struct {
 
 func (x *HostEnrollmentRequest) Reset() {
 	*x = HostEnrollmentRequest{}
-	mi := &file_control_proto_msgTypes[18]
+	mi := &file_control_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2231,7 +1925,7 @@ func (x *HostEnrollmentRequest) String() string {
 func (*HostEnrollmentRequest) ProtoMessage() {}
 
 func (x *HostEnrollmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[18]
+	mi := &file_control_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2244,7 +1938,7 @@ func (x *HostEnrollmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnrollmentRequest.ProtoReflect.Descriptor instead.
 func (*HostEnrollmentRequest) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{18}
+	return file_control_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *HostEnrollmentRequest) GetAuthorization() *ExternalAuthorization {
@@ -2289,11 +1983,11 @@ func (x *HostEnrollmentRequest) GetHostPqPublicKey() []byte {
 	return nil
 }
 
-// Broker credentials are issued once, on the call that commits the enrollment.
+// Relay credentials are issued once, on the call that commits the enrollment.
 type HostCredential struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	HostId   string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	MqttUrl  string                 `protobuf:"bytes,2,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl    string                 `protobuf:"bytes,2,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	Username string                 `protobuf:"bytes,3,opt,name=username,proto3" json:"username,omitempty"`
 	Password string                 `protobuf:"bytes,4,opt,name=password,proto3" json:"password,omitempty"`
 	// The serving node identity. The Host signs its route attachment with these
@@ -2309,7 +2003,7 @@ type HostCredential struct {
 
 func (x *HostCredential) Reset() {
 	*x = HostCredential{}
-	mi := &file_control_proto_msgTypes[19]
+	mi := &file_control_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2321,7 +2015,7 @@ func (x *HostCredential) String() string {
 func (*HostCredential) ProtoMessage() {}
 
 func (x *HostCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[19]
+	mi := &file_control_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2334,7 +2028,7 @@ func (x *HostCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostCredential.ProtoReflect.Descriptor instead.
 func (*HostCredential) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{19}
+	return file_control_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *HostCredential) GetHostId() string {
@@ -2344,9 +2038,9 @@ func (x *HostCredential) GetHostId() string {
 	return ""
 }
 
-func (x *HostCredential) GetMqttUrl() string {
+func (x *HostCredential) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -2394,7 +2088,7 @@ type HostEnrollmentStatus struct {
 	State                EnrollmentState        `protobuf:"varint,4,opt,name=state,proto3,enum=whalerein.v1.EnrollmentState" json:"state,omitempty"`
 	OperationId          string                 `protobuf:"bytes,5,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	HostSigningPublicKey []byte                 `protobuf:"bytes,6,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
-	// The credential issuance recorded beside the broker credential hash. A
+	// The credential issuance recorded beside the relay credential hash. A
 	// legacy enrollment that never recorded one keeps both fields empty/zero.
 	CurrentCredentialOperationId string `protobuf:"bytes,8,opt,name=current_credential_operation_id,json=currentCredentialOperationId,proto3" json:"current_credential_operation_id,omitempty"`
 	CredentialGeneration         uint64 `protobuf:"varint,9,opt,name=credential_generation,json=credentialGeneration,proto3" json:"credential_generation,omitempty"`
@@ -2410,7 +2104,7 @@ type HostEnrollmentStatus struct {
 
 func (x *HostEnrollmentStatus) Reset() {
 	*x = HostEnrollmentStatus{}
-	mi := &file_control_proto_msgTypes[20]
+	mi := &file_control_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2422,7 +2116,7 @@ func (x *HostEnrollmentStatus) String() string {
 func (*HostEnrollmentStatus) ProtoMessage() {}
 
 func (x *HostEnrollmentStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[20]
+	mi := &file_control_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2435,7 +2129,7 @@ func (x *HostEnrollmentStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnrollmentStatus.ProtoReflect.Descriptor instead.
 func (*HostEnrollmentStatus) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{20}
+	return file_control_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HostEnrollmentStatus) GetHostId() string {
@@ -2533,7 +2227,7 @@ type HostEnrollmentResponse struct {
 
 func (x *HostEnrollmentResponse) Reset() {
 	*x = HostEnrollmentResponse{}
-	mi := &file_control_proto_msgTypes[21]
+	mi := &file_control_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2545,7 +2239,7 @@ func (x *HostEnrollmentResponse) String() string {
 func (*HostEnrollmentResponse) ProtoMessage() {}
 
 func (x *HostEnrollmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[21]
+	mi := &file_control_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2558,7 +2252,7 @@ func (x *HostEnrollmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnrollmentResponse.ProtoReflect.Descriptor instead.
 func (*HostEnrollmentResponse) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{21}
+	return file_control_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *HostEnrollmentResponse) GetStatus() *HostEnrollmentStatus {
@@ -2602,7 +2296,7 @@ type OperationStatus struct {
 
 func (x *OperationStatus) Reset() {
 	*x = OperationStatus{}
-	mi := &file_control_proto_msgTypes[22]
+	mi := &file_control_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2614,7 +2308,7 @@ func (x *OperationStatus) String() string {
 func (*OperationStatus) ProtoMessage() {}
 
 func (x *OperationStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[22]
+	mi := &file_control_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2627,7 +2321,7 @@ func (x *OperationStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationStatus.ProtoReflect.Descriptor instead.
 func (*OperationStatus) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{22}
+	return file_control_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *OperationStatus) GetOperationId() string {
@@ -2749,7 +2443,7 @@ type HostClients struct {
 
 func (x *HostClients) Reset() {
 	*x = HostClients{}
-	mi := &file_control_proto_msgTypes[23]
+	mi := &file_control_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2761,7 +2455,7 @@ func (x *HostClients) String() string {
 func (*HostClients) ProtoMessage() {}
 
 func (x *HostClients) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[23]
+	mi := &file_control_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2774,7 +2468,7 @@ func (x *HostClients) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostClients.ProtoReflect.Descriptor instead.
 func (*HostClients) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{23}
+	return file_control_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HostClients) GetObservingDeviceIds() []string {
@@ -2816,7 +2510,7 @@ type SessionProof struct {
 
 func (x *SessionProof) Reset() {
 	*x = SessionProof{}
-	mi := &file_control_proto_msgTypes[24]
+	mi := &file_control_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2828,7 +2522,7 @@ func (x *SessionProof) String() string {
 func (*SessionProof) ProtoMessage() {}
 
 func (x *SessionProof) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[24]
+	mi := &file_control_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2841,7 +2535,7 @@ func (x *SessionProof) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionProof.ProtoReflect.Descriptor instead.
 func (*SessionProof) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{24}
+	return file_control_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SessionProof) GetSessionId() string {
@@ -2904,15 +2598,15 @@ var File_control_proto protoreflect.FileDescriptor
 
 const file_control_proto_rawDesc = "" +
 	"\n" +
-	"\rcontrol.proto\x12\fwhalerein.v1\x1a\fcommon.proto\"\xed\x01\n" +
+	"\rcontrol.proto\x12\fwhalerein.v1\x1a\fcommon.proto\"\xe9\x01\n" +
 	"\fNodeIdentity\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
 	"\vincarnation\x18\x02 \x01(\tR\vincarnation\x12\x1b\n" +
 	"\tregion_id\x18\x03 \x01(\tR\bregionId\x12\x1b\n" +
-	"\thttps_url\x18\x04 \x01(\tR\bhttpsUrl\x12\x19\n" +
-	"\bmqtt_url\x18\x05 \x01(\tR\amqttUrl\x12\x1a\n" +
+	"\thttps_url\x18\x04 \x01(\tR\bhttpsUrl\x12\x15\n" +
+	"\x06ws_url\x18\x05 \x01(\tR\x05wsUrl\x12\x1a\n" +
 	"\bcapacity\x18\x06 \x01(\rR\bcapacity\x121\n" +
-	"\x15registered_at_unix_ms\x18\a \x01(\x03R\x12registeredAtUnixMs\"\xb1\x03\n" +
+	"\x15registered_at_unix_ms\x18\a \x01(\x03R\x12registeredAtUnixMs\"\xad\x03\n" +
 	"\n" +
 	"NodeReport\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
@@ -2924,9 +2618,9 @@ const file_control_proto_rawDesc = "" +
 	"host_count\x18\x06 \x01(\rR\thostCount\x128\n" +
 	"\x18applied_policy_revisions\x18\a \x03(\tR\x16appliedPolicyRevisions\x12-\n" +
 	"\x13observed_at_unix_ms\x18\b \x01(\x03R\x10observedAtUnixMs\x12\x18\n" +
-	"\aversion\x18\t \x01(\tR\aversion\x126\n" +
-	"\x17mqtt_connections_active\x18\n" +
-	" \x01(\rR\x15mqttConnectionsActive\x12\x1f\n" +
+	"\aversion\x18\t \x01(\tR\aversion\x122\n" +
+	"\x15ws_connections_active\x18\n" +
+	" \x01(\rR\x13wsConnectionsActive\x12\x1f\n" +
 	"\vcpu_percent\x18\v \x01(\x01R\n" +
 	"cpuPercent\x12\x1f\n" +
 	"\vmem_percent\x18\f \x01(\x01R\n" +
@@ -2934,7 +2628,7 @@ const file_control_proto_rawDesc = "" +
 	"\rNodeReportAck\x12-\n" +
 	"\x13received_at_unix_ms\x18\x01 \x01(\x03R\x10receivedAtUnixMs\x12-\n" +
 	"\x12placement_eligible\x18\x02 \x01(\bR\x11placementEligible\x12)\n" +
-	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\xd0\x06\n" +
+	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\xb9\x06\n" +
 	"\x0fHostRouteAttach\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x18\n" +
@@ -2960,7 +2654,7 @@ const file_control_proto_rawDesc = "" +
 	"\x12summary_at_unix_ms\x18\x13 \x01(\x03R\x0fsummaryAtUnixMs\x12<\n" +
 	"\x1bsummary_received_at_unix_ms\x18\x14 \x01(\x03R\x17summaryReceivedAtUnixMs\x12+\n" +
 	"\x12host_pq_public_key\x18\x15 \x01(\fR\x0fhostPqPublicKey\x12*\n" +
-	"\x11host_pq_signature\x18\x16 \x01(\fR\x0fhostPqSignatureJ\x04\b\f\x10\rR\x15host_noise_public_key\"\x9d\x02\n" +
+	"\x11host_pq_signature\x18\x16 \x01(\fR\x0fhostPqSignatureJ\x04\b\f\x10\r\"\x9d\x02\n" +
 	"\tHostRoute\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x17\n" +
@@ -3011,15 +2705,15 @@ const file_control_proto_rawDesc = "" +
 	"\adrained\x18\x03 \x01(\bR\adrained\"r\n" +
 	"\x10NodeInventoryAck\x12/\n" +
 	"\x06routes\x18\x01 \x03(\v2\x17.whalerein.v1.HostRouteR\x06routes\x12-\n" +
-	"\x12inventory_sequence\x18\x02 \x01(\x04R\x11inventorySequence\"\x84\x02\n" +
+	"\x12inventory_sequence\x18\x02 \x01(\x04R\x11inventorySequence\"\x80\x02\n" +
 	"\x0eRouteDiscovery\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12-\n" +
 	"\x05route\x18\x02 \x01(\v2\x17.whalerein.v1.HostRouteR\x05route\x12\x1b\n" +
-	"\thttps_url\x18\x03 \x01(\tR\bhttpsUrl\x12\x19\n" +
-	"\bmqtt_url\x18\x04 \x01(\tR\amqttUrl\x12\x14\n" +
+	"\thttps_url\x18\x03 \x01(\tR\bhttpsUrl\x12\x15\n" +
+	"\x06ws_url\x18\x04 \x01(\tR\x05wsUrl\x12\x14\n" +
 	"\x05fresh\x18\x05 \x01(\bR\x05fresh\x12-\n" +
 	"\x13observed_at_unix_ms\x18\x06 \x01(\x03R\x10observedAtUnixMs\x12-\n" +
-	"\x12unavailable_reason\x18\a \x01(\tR\x11unavailableReason\"\xc6\x05\n" +
+	"\x12unavailable_reason\x18\a \x01(\tR\x11unavailableReason\"\xac\x04\n" +
 	"\x0fScopedAuthority\x12!\n" +
 	"\fauth_version\x18\x01 \x01(\tR\vauthVersion\x12!\n" +
 	"\fauthority_id\x18\x02 \x01(\tR\vauthorityId\x12\x16\n" +
@@ -3030,44 +2724,14 @@ const file_control_proto_rawDesc = "" +
 	"\ahost_id\x18\a \x01(\tR\x06hostId\x12\x1b\n" +
 	"\tdevice_id\x18\b \x01(\tR\bdeviceId\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\t \x01(\tR\tsessionId\x12)\n" +
-	"\x10grant_generation\x18\n" +
-	" \x01(\x04R\x0fgrantGeneration\x122\n" +
-	"\x15host_grant_generation\x18\v \x01(\x04R\x13hostGrantGeneration\x12&\n" +
-	"\x0fserving_node_id\x18\f \x01(\tR\rservingNodeId\x12)\n" +
-	"\x10route_generation\x18\r \x01(\x04R\x0frouteGeneration\x127\n" +
+	"session_id\x18\t \x01(\tR\tsessionId\x127\n" +
 	"\x18session_proof_public_key\x18\x0e \x01(\fR\x15sessionProofPublicKey\x12'\n" +
 	"\x0fpolicy_revision\x18\x0f \x01(\tR\x0epolicyRevision\x12)\n" +
 	"\x11issued_at_unix_ms\x18\x10 \x01(\x03R\x0eissuedAtUnixMs\x12+\n" +
 	"\x12expires_at_unix_ms\x18\x11 \x01(\x03R\x0fexpiresAtUnixMs\x12\x15\n" +
 	"\x06key_id\x18\x12 \x01(\tR\x05keyId\x12\x1c\n" +
-	"\tsignature\x18\x13 \x01(\fR\tsignature\"\xc2\x03\n" +
-	"\x17AuthorityRenewalRequest\x12\x17\n" +
-	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x1b\n" +
-	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x03 \x01(\tR\tsessionId\x12)\n" +
-	"\x10grant_generation\x18\x04 \x01(\x04R\x0fgrantGeneration\x12)\n" +
-	"\x10route_generation\x18\x05 \x01(\x04R\x0frouteGeneration\x12\x17\n" +
-	"\anode_id\x18\x06 \x01(\tR\x06nodeId\x12 \n" +
-	"\vincarnation\x18\a \x01(\tR\vincarnation\x122\n" +
-	"\x15current_authority_ids\x18\b \x03(\tR\x13currentAuthorityIds\x12 \n" +
-	"\venvironment\x18\t \x01(\tR\venvironment\x127\n" +
-	"\x18session_proof_public_key\x18\n" +
-	" \x01(\fR\x15sessionProofPublicKey\x122\n" +
-	"\x15host_grant_generation\x18\v \x01(\x04R\x13hostGrantGeneration\"\xe3\x01\n" +
-	"\x18AuthorityRenewalResponse\x12;\n" +
-	"\tauthority\x18\x01 \x01(\v2\x1d.whalerein.v1.ScopedAuthorityR\tauthority\x12:\n" +
-	"\x1amaximum_expires_at_unix_ms\x18\x02 \x01(\x03R\x16maximumExpiresAtUnixMs\x126\n" +
-	"\n" +
-	"error_code\x18\x03 \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\terrorCode\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xdf\x01\n" +
-	"\x18AuthorityAcknowledgement\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
-	"\vincarnation\x18\x02 \x01(\tR\vincarnation\x12#\n" +
-	"\rauthority_ids\x18\x03 \x03(\tR\fauthorityIds\x126\n" +
-	"\x17applied_policy_revision\x18\x04 \x01(\tR\x15appliedPolicyRevision\x12+\n" +
-	"\x12applied_at_unix_ms\x18\x05 \x01(\x03R\x0fappliedAtUnixMs\"\x86\x02\n" +
+	"\tsignature\x18\x13 \x01(\fR\tsignatureJ\x04\b\n" +
+	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0e\"\x86\x02\n" +
 	"\x10RevocationStatus\x12\x1d\n" +
 	"\n" +
 	"scope_type\x18\x01 \x01(\tR\tscopeType\x12\x19\n" +
@@ -3098,22 +2762,22 @@ const file_control_proto_rawDesc = "" +
 	"\x05nonce\x18\x12 \x01(\fR\x05nonce\x12\x15\n" +
 	"\x06key_id\x18\x13 \x01(\tR\x05keyId\x12\x1c\n" +
 	"\tsignature\x18\x14 \x01(\fR\tsignature\x127\n" +
-	"\x18session_proof_public_key\x18\x15 \x01(\fR\x15sessionProofPublicKey\"\xc8\x02\n" +
+	"\x18session_proof_public_key\x18\x15 \x01(\fR\x15sessionProofPublicKey\"\xb1\x02\n" +
 	"\x15HostEnrollmentRequest\x12I\n" +
 	"\rauthorization\x18\x01 \x01(\v2#.whalerein.v1.ExternalAuthorizationR\rauthorization\x12!\n" +
 	"\foperation_id\x18\x02 \x01(\tR\voperationId\x12\x17\n" +
 	"\ahost_id\x18\x03 \x01(\tR\x06hostId\x125\n" +
 	"\x17host_signing_public_key\x18\x04 \x01(\fR\x14hostSigningPublicKey\x12'\n" +
 	"\x0fproof_signature\x18\x06 \x01(\fR\x0eproofSignature\x12+\n" +
-	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06R\x15host_noise_public_key\"\xe9\x01\n" +
+	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06\"\xe5\x01\n" +
 	"\x0eHostCredential\x12\x17\n" +
-	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x19\n" +
-	"\bmqtt_url\x18\x02 \x01(\tR\amqttUrl\x12\x1a\n" +
+	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x15\n" +
+	"\x06ws_url\x18\x02 \x01(\tR\x05wsUrl\x12\x1a\n" +
 	"\busername\x18\x03 \x01(\tR\busername\x12\x1a\n" +
 	"\bpassword\x18\x04 \x01(\tR\bpassword\x12\x17\n" +
 	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12 \n" +
 	"\vincarnation\x18\x06 \x01(\tR\vincarnation\x120\n" +
-	"\x14authority_public_key\x18\a \x01(\fR\x12authorityPublicKey\"\xed\x04\n" +
+	"\x14authority_public_key\x18\a \x01(\fR\x12authorityPublicKey\"\xd6\x04\n" +
 	"\x14HostEnrollmentStatus\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12/\n" +
@@ -3127,7 +2791,7 @@ const file_control_proto_rawDesc = "" +
 	" \x01(\tR\fremovalState\x120\n" +
 	"\x14removal_operation_id\x18\v \x01(\tR\x12removalOperationId\x12<\n" +
 	"\x1bremoval_enforced_at_unix_ms\x18\f \x01(\x03R\x17removalEnforcedAtUnixMs\x12+\n" +
-	"\x12host_pq_public_key\x18\r \x01(\fR\x0fhostPqPublicKeyJ\x04\b\a\x10\bR\x15host_noise_public_key\"\x92\x01\n" +
+	"\x12host_pq_public_key\x18\r \x01(\fR\x0fhostPqPublicKeyJ\x04\b\a\x10\b\"\x92\x01\n" +
 	"\x16HostEnrollmentResponse\x12:\n" +
 	"\x06status\x18\x01 \x01(\v2\".whalerein.v1.HostEnrollmentStatusR\x06status\x12<\n" +
 	"\n" +
@@ -3210,66 +2874,61 @@ func file_control_proto_rawDescGZIP() []byte {
 }
 
 var file_control_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_control_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
+var file_control_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_control_proto_goTypes = []any{
-	(RouteState)(0),                  // 0: whalerein.v1.RouteState
-	(RouteOutcome)(0),                // 1: whalerein.v1.RouteOutcome
-	(RevocationState)(0),             // 2: whalerein.v1.RevocationState
-	(EnrollmentState)(0),             // 3: whalerein.v1.EnrollmentState
-	(OperationState)(0),              // 4: whalerein.v1.OperationState
-	(*NodeIdentity)(nil),             // 5: whalerein.v1.NodeIdentity
-	(*NodeReport)(nil),               // 6: whalerein.v1.NodeReport
-	(*NodeReportAck)(nil),            // 7: whalerein.v1.NodeReportAck
-	(*HostRouteAttach)(nil),          // 8: whalerein.v1.HostRouteAttach
-	(*HostRoute)(nil),                // 9: whalerein.v1.HostRoute
-	(*HostRouteAttachReceipt)(nil),   // 10: whalerein.v1.HostRouteAttachReceipt
-	(*HostRouteClose)(nil),           // 11: whalerein.v1.HostRouteClose
-	(*HostRouteCloseReceipt)(nil),    // 12: whalerein.v1.HostRouteCloseReceipt
-	(*NodeInventory)(nil),            // 13: whalerein.v1.NodeInventory
-	(*NodeDrain)(nil),                // 14: whalerein.v1.NodeDrain
-	(*NodeInventoryAck)(nil),         // 15: whalerein.v1.NodeInventoryAck
-	(*RouteDiscovery)(nil),           // 16: whalerein.v1.RouteDiscovery
-	(*ScopedAuthority)(nil),          // 17: whalerein.v1.ScopedAuthority
-	(*AuthorityRenewalRequest)(nil),  // 18: whalerein.v1.AuthorityRenewalRequest
-	(*AuthorityRenewalResponse)(nil), // 19: whalerein.v1.AuthorityRenewalResponse
-	(*AuthorityAcknowledgement)(nil), // 20: whalerein.v1.AuthorityAcknowledgement
-	(*RevocationStatus)(nil),         // 21: whalerein.v1.RevocationStatus
-	(*ExternalAuthorization)(nil),    // 22: whalerein.v1.ExternalAuthorization
-	(*HostEnrollmentRequest)(nil),    // 23: whalerein.v1.HostEnrollmentRequest
-	(*HostCredential)(nil),           // 24: whalerein.v1.HostCredential
-	(*HostEnrollmentStatus)(nil),     // 25: whalerein.v1.HostEnrollmentStatus
-	(*HostEnrollmentResponse)(nil),   // 26: whalerein.v1.HostEnrollmentResponse
-	(*OperationStatus)(nil),          // 27: whalerein.v1.OperationStatus
-	(*HostClients)(nil),              // 28: whalerein.v1.HostClients
-	(*SessionProof)(nil),             // 29: whalerein.v1.SessionProof
-	nil,                              // 30: whalerein.v1.HostClients.ConnectedEntry
-	(ErrorCode)(0),                   // 31: whalerein.v1.ErrorCode
+	(RouteState)(0),                // 0: whalerein.v1.RouteState
+	(RouteOutcome)(0),              // 1: whalerein.v1.RouteOutcome
+	(RevocationState)(0),           // 2: whalerein.v1.RevocationState
+	(EnrollmentState)(0),           // 3: whalerein.v1.EnrollmentState
+	(OperationState)(0),            // 4: whalerein.v1.OperationState
+	(*NodeIdentity)(nil),           // 5: whalerein.v1.NodeIdentity
+	(*NodeReport)(nil),             // 6: whalerein.v1.NodeReport
+	(*NodeReportAck)(nil),          // 7: whalerein.v1.NodeReportAck
+	(*HostRouteAttach)(nil),        // 8: whalerein.v1.HostRouteAttach
+	(*HostRoute)(nil),              // 9: whalerein.v1.HostRoute
+	(*HostRouteAttachReceipt)(nil), // 10: whalerein.v1.HostRouteAttachReceipt
+	(*HostRouteClose)(nil),         // 11: whalerein.v1.HostRouteClose
+	(*HostRouteCloseReceipt)(nil),  // 12: whalerein.v1.HostRouteCloseReceipt
+	(*NodeInventory)(nil),          // 13: whalerein.v1.NodeInventory
+	(*NodeDrain)(nil),              // 14: whalerein.v1.NodeDrain
+	(*NodeInventoryAck)(nil),       // 15: whalerein.v1.NodeInventoryAck
+	(*RouteDiscovery)(nil),         // 16: whalerein.v1.RouteDiscovery
+	(*ScopedAuthority)(nil),        // 17: whalerein.v1.ScopedAuthority
+	(*RevocationStatus)(nil),       // 18: whalerein.v1.RevocationStatus
+	(*ExternalAuthorization)(nil),  // 19: whalerein.v1.ExternalAuthorization
+	(*HostEnrollmentRequest)(nil),  // 20: whalerein.v1.HostEnrollmentRequest
+	(*HostCredential)(nil),         // 21: whalerein.v1.HostCredential
+	(*HostEnrollmentStatus)(nil),   // 22: whalerein.v1.HostEnrollmentStatus
+	(*HostEnrollmentResponse)(nil), // 23: whalerein.v1.HostEnrollmentResponse
+	(*OperationStatus)(nil),        // 24: whalerein.v1.OperationStatus
+	(*HostClients)(nil),            // 25: whalerein.v1.HostClients
+	(*SessionProof)(nil),           // 26: whalerein.v1.SessionProof
+	nil,                            // 27: whalerein.v1.HostClients.ConnectedEntry
+	(ErrorCode)(0),                 // 28: whalerein.v1.ErrorCode
 }
 var file_control_proto_depIdxs = []int32{
 	0,  // 0: whalerein.v1.HostRoute.state:type_name -> whalerein.v1.RouteState
 	1,  // 1: whalerein.v1.HostRouteAttachReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
 	9,  // 2: whalerein.v1.HostRouteAttachReceipt.route:type_name -> whalerein.v1.HostRoute
-	31, // 3: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	28, // 3: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
 	1,  // 4: whalerein.v1.HostRouteCloseReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
 	9,  // 5: whalerein.v1.HostRouteCloseReceipt.route:type_name -> whalerein.v1.HostRoute
-	31, // 6: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	28, // 6: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
 	9,  // 7: whalerein.v1.NodeInventory.routes:type_name -> whalerein.v1.HostRoute
 	9,  // 8: whalerein.v1.NodeInventoryAck.routes:type_name -> whalerein.v1.HostRoute
 	9,  // 9: whalerein.v1.RouteDiscovery.route:type_name -> whalerein.v1.HostRoute
-	17, // 10: whalerein.v1.AuthorityRenewalResponse.authority:type_name -> whalerein.v1.ScopedAuthority
-	31, // 11: whalerein.v1.AuthorityRenewalResponse.error_code:type_name -> whalerein.v1.ErrorCode
-	2,  // 12: whalerein.v1.RevocationStatus.state:type_name -> whalerein.v1.RevocationState
-	22, // 13: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
-	3,  // 14: whalerein.v1.HostEnrollmentStatus.state:type_name -> whalerein.v1.EnrollmentState
-	25, // 15: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
-	24, // 16: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
-	4,  // 17: whalerein.v1.OperationStatus.state:type_name -> whalerein.v1.OperationState
-	30, // 18: whalerein.v1.HostClients.connected:type_name -> whalerein.v1.HostClients.ConnectedEntry
-	19, // [19:19] is the sub-list for method output_type
-	19, // [19:19] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	2,  // 10: whalerein.v1.RevocationStatus.state:type_name -> whalerein.v1.RevocationState
+	19, // 11: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
+	3,  // 12: whalerein.v1.HostEnrollmentStatus.state:type_name -> whalerein.v1.EnrollmentState
+	22, // 13: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
+	21, // 14: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
+	4,  // 15: whalerein.v1.OperationStatus.state:type_name -> whalerein.v1.OperationState
+	27, // 16: whalerein.v1.HostClients.connected:type_name -> whalerein.v1.HostClients.ConnectedEntry
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_control_proto_init() }
@@ -3284,7 +2943,7 @@ func file_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_control_proto_rawDesc), len(file_control_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   26,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

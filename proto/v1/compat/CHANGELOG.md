@@ -145,3 +145,46 @@ Rationale: Bind managed route attachment and enrollment to the hybrid v1 Host ke
 - removed field HostEnrollmentStatus.host_noise_public_key (tag 7)
 - removed field HostRouteAttach.host_noise_public_key (tag 12)
 
+## Breaking change accepted
+
+Rationale: hard cut from MQTT to WebSocket: rename mqtt_url to ws_url and mqtt_connections_active to ws_connections_active with unchanged field numbers
+
+- tag 2 of HostCredential was reused from mqtt_url to ws_url
+- changed json_name of HostCredential.mqtt_url: 'mqttUrl' -> 'wsUrl'
+- tag 5 of NodeIdentity was reused from mqtt_url to ws_url
+- changed json_name of NodeIdentity.mqtt_url: 'mqttUrl' -> 'wsUrl'
+- tag 10 of NodeReport was reused from mqtt_connections_active to ws_connections_active
+- changed json_name of NodeReport.mqtt_connections_active: 'mqttConnectionsActive' -> 'wsConnectionsActive'
+- tag 4 of RouteDiscovery was reused from mqtt_url to ws_url
+- changed json_name of RouteDiscovery.mqtt_url: 'mqttUrl' -> 'wsUrl'
+
+## Breaking change accepted
+
+Rationale: hard cut to the client-delivered scoped authority v2
+
+- removed message AuthorityRenewalRequest
+- removed message AuthorityRenewalResponse
+- removed field ScopedAuthority.grant_generation (tag 10)
+- removed field ScopedAuthority.host_grant_generation (tag 11)
+- removed field ScopedAuthority.serving_node_id (tag 12)
+- removed field ScopedAuthority.route_generation (tag 13)
+
+## Breaking change accepted
+
+Rationale: remove the retired authority acknowledgement surface
+
+- removed message AuthorityAcknowledgement
+
+## Breaking change accepted
+
+Rationale: Remove retired nodesync.proto and rename legacy noise_message to handshake_message before environment reset
+
+- tag 4 of PairingClaim was reused from noise_message to handshake_message
+- changed json_name of PairingClaim.noise_message: 'noiseMessage' -> 'handshakeMessage'
+- tag 4 of PairingClaimRequest was reused from noise_message to handshake_message
+- changed json_name of PairingClaimRequest.noise_message: 'noiseMessage' -> 'handshakeMessage'
+- tag 4 of PairingClaimResponse was reused from noise_message to handshake_message
+- changed json_name of PairingClaimResponse.noise_message: 'noiseMessage' -> 'handshakeMessage'
+- tag 1 of PairingClaimResult was reused from noise_message to handshake_message
+- changed json_name of PairingClaimResult.noise_message: 'noiseMessage' -> 'handshakeMessage'
+

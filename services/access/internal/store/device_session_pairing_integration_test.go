@@ -81,7 +81,7 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: authority,
 		CredentialHash: digestA[:], Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, sessionA); err != nil {
+	if err := s.AdmitDeviceSession(ctx, sessionA, now); err != nil {
 		t.Fatal(err)
 	}
 	hash := append([]byte{store.CloudPairingHashTag}, bytes.Repeat([]byte{5}, 32)...)
@@ -104,7 +104,7 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 	// A renewal delivered after the revocation cannot reinstall the permit.
 	renewedA := sessionA
 	renewedA.Revision, renewedA.ExpiresAt = 2, now.Add(2*time.Minute)
-	if err := s.InstallDeviceSession(ctx, renewedA); !errors.Is(err, store.ErrPairingFenced) {
+	if err := s.AdmitDeviceSession(ctx, renewedA, now); !errors.Is(err, store.ErrPairingFenced) {
 		t.Fatalf("revocation between challenge and permit install was lost: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: authority,
 		CredentialHash: digestB[:], Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, sessionB); err != nil {
+	if err := s.AdmitDeviceSession(ctx, sessionB, now); err != nil {
 		t.Fatal(err)
 	}
 	hosts, err := s.DeviceSessionHosts(ctx, sessionB)
@@ -133,5 +133,51 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 	}
 	if err := s.PublishDuringDeviceSession(scoped, "session-b-watch", func() error { return nil }); err != nil {
 		t.Fatalf("new App session watch was denied: %v", err)
+	}
+}
+
+// A managed pairing claim publishes only while its App session is active: the
+// evidence fence must reject a revoked session instead of forwarding the
+// notice to the Host.
+func TestPairingEvidenceFenceRequiresAnActiveDeviceSession(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const workspace, host, device, revision, authority = "workspace", "host", "device", "1", "authority"
+	enrollCloudHost(t, s, workspace, host, revision, "enroll-fence", now)
+
+	digest := sha256.Sum256([]byte("fence session"))
+	session := store.DeviceSession{
+		ID: "session-fence", WorkspaceID: workspace, RegionID: "region", DeviceID: device,
+		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: authority,
+		CredentialHash: digest[:], Revision: 1, ExpiresAt: now.Add(time.Minute),
+	}
+	if err := s.AdmitDeviceSession(ctx, session, now); err != nil {
+		t.Fatal(err)
+	}
+	hash := append([]byte{store.CloudPairingHashTag}, bytes.Repeat([]byte{6}, 32)...)
+	if err := s.CreatePairingToken(ctx, hash, host, now.Add(time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+	op, notice := boundCloudOperation(t, s, hash, workspace, host, device, revision, "claim-fence", session.ID, authority, now)
+	scoped := store.WithDeviceSessionAuthority(ctx, authority)
+	if _, err := s.CommitPairing(scoped, hash, host, device, fixtureKeyPin(3), bytes.Repeat([]byte{9}, 32), now, notice, &op); err != nil {
+		t.Fatal(err)
+	}
+	published := 0
+	if err := s.PublishDuringPairingEvidence(scoped, notice.RequestId, func() error {
+		published++
+		return nil
+	}); err != nil || published != 1 {
+		t.Fatalf("active session publish = %d, %v", published, err)
+	}
+	if err := s.RevokeDeviceSession(ctx, session.ID, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishDuringPairingEvidence(scoped, notice.RequestId, func() error {
+		published++
+		return nil
+	}); !errors.Is(err, store.ErrDeviceSessionEnded) || published != 1 {
+		t.Fatalf("revoked session publish = %d, %v", published, err)
 	}
 }

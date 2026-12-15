@@ -725,7 +725,7 @@ async fn revocation_retains_only_opaque_unconfirmed_identity_and_clears_credenti
     let bytes = std::fs::read(
         dir.path()
             .join("unconfirmed-commands")
-            .join(format!("{}.json", identities[0])),
+            .join("identities.json"),
     )
     .unwrap();
     let text = String::from_utf8(bytes).unwrap();

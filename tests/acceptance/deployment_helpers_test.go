@@ -8,7 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,10 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eclipse/paho.golang/packets"
-	"github.com/eclipse/paho.golang/paho"
+	"github.com/coder/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"google.golang.org/protobuf/encoding/protojson"
 	_ "modernc.org/sqlite"
 )
 
@@ -165,17 +163,38 @@ func snapshotDatabase(t *testing.T, source *sql.DB, destination string) {
 	}
 }
 
+// deviceForToken finds the device identity paired with a device permit.
+func (s *stack) deviceForToken(token string) (string, bool) {
+	for index, candidate := range s.tokens {
+		if candidate == token && index < len(s.devices) {
+			return s.devices[index], true
+		}
+	}
+	return "", false
+}
+
+// deviceWS opens a device WebSocket for a permit and registers cleanup.
+func (s *stack) deviceWS(t *testing.T, token string) (*wsClient, string) {
+	t.Helper()
+	device, ok := s.deviceForToken(token)
+	if !ok {
+		t.Fatalf("no device is paired with the supplied permit")
+	}
+	client := &wsClient{}
+	client.connect(t, s.wsAddr, "whalerein-device-"+device, "device:"+device, token)
+	t.Cleanup(client.close)
+	return client, device
+}
+
+// requestState reads one durable request over the WebSocket request lane.
 func requestState(t *testing.T, s *stack, token, requestID string) (*whalereinv1.RequestState, int) {
 	t.Helper()
-	status, body := s.request(t, "GET", "/v1/requests/"+requestID, token)
-	if status != 200 {
-		return nil, status
+	client, device := s.deviceWS(t, token)
+	state, code := client.readRequestWS(t, s.hostID, device, requestID)
+	if state == nil {
+		t.Fatalf("request %s read timed out (code %d)", requestID, code)
 	}
-	state := &whalereinv1.RequestState{}
-	if err := protojson.Unmarshal(body, state); err != nil {
-		t.Fatalf("decode request state: %v (%s)", err, body)
-	}
-	return state, status
+	return state, http.StatusOK
 }
 
 func waitFor(t *testing.T, timeout time.Duration, description string, condition func() bool) {
@@ -249,34 +268,24 @@ func runCommandBestEffort(command string) {
 	_ = child.Run()
 }
 
-// tryDeviceConnect attempts an MQTT CONNECT without failing the test, so a
-// caller can assert that a revoked credential is rejected.
-func tryDeviceConnect(address, device, token string) error {
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	client := paho.NewClient(paho.ClientConfig{
-		ClientID: "whalerein-device-" + device,
-		Conn:     packets.NewThreadSafeConn(conn),
-	})
+// tryDeviceHandshake attempts one WebSocket handshake without failing the
+// test, so a caller can assert that a revoked credential is refused before the
+// upgrade.
+func tryDeviceHandshake(endpoint, device, token string) error {
+	url := "ws://" + endpoint + "/v1/ws"
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	connack, err := client.Connect(ctx, &paho.Connect{
-		ClientID:     "whalerein-device-" + device,
-		CleanStart:   true,
-		KeepAlive:    15,
-		UsernameFlag: true,
-		Username:     "device:" + device,
-		PasswordFlag: token != "",
-		Password:     []byte(token),
+	conn, response, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		Subprotocols: []string{wsSubprotocol},
+		HTTPHeader:   header,
 	})
 	if err != nil {
+		if response != nil {
+			return fmt.Errorf("handshake status %d", response.StatusCode)
+		}
 		return err
 	}
-	if connack.ReasonCode != 0 {
-		return fmt.Errorf("connack %d", connack.ReasonCode)
-	}
-	return nil
+	return conn.CloseNow()
 }

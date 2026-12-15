@@ -43,7 +43,7 @@ message PairingClaimRequest {
   string claim_id = 2;
   PairingPhase phase = 3;
   // Raw hybrid SIGMA-I message (message 1 for HELLO, message 3 for FINISH).
-  bytes noise_message = 4;
+  bytes handshake_message = 4;
   string device_id = 5;
   uint32 protocol_version = 6;
   // The user confirmed the host fingerprint shown after HELLO.
@@ -58,7 +58,7 @@ message PairingClaimResponse {
   string host_id = 2;
   PairingPhase phase = 3;
   // Raw hybrid SIGMA-I message returned by the host for HELLO. Empty for FINISH.
-  bytes noise_message = 4;
+  bytes handshake_message = 4;
   bytes host_public_key = 5;
   string host_fingerprint = 6;
   string device_id = 7;
@@ -80,7 +80,7 @@ message PairingClaim {
   // Hex SHA-256 of the one-time token. Bound into the SIGMA-I prologue.
   string token_hash = 2;
   PairingPhase phase = 3;
-  bytes noise_message = 4;
+  bytes handshake_message = 4;
   string device_id = 5;
   // On AUTHORIZE and COMMIT, identifies the staged device key. On Cloud HELLO
   // and FINISH, names the authorized Device hybrid identity for peer verification.
@@ -97,7 +97,7 @@ message PairingClaim {
 
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
 message PairingClaimResult {
-  bytes noise_message = 1;
+  bytes handshake_message = 1;
   bytes host_public_key = 2;
   string host_fingerprint = 3;
   string device_id = 4;
@@ -128,7 +128,7 @@ message RevocationAck {
   repeated string device_ids = 2;
 }
 
-// Host -> Access readiness signal, carried as result_body on the result topic
+// Host -> Access readiness signal, carried as result_body on the result channel
 // with an empty request_id and status succeeded. Access answers with a
 // REQUEST_KIND_ACCESS_READY request whose body is Access's own
 // ReceiveAdvertisement, so the Host knows the Host -> Access hop budget.
@@ -136,11 +136,10 @@ message HostReady {
   string host_id = 1;
   int64 connected_at_unix_ms = 2;
   reserved 3, 13, 14;
-  reserved "authorization_public_key", "route_signing_public_key", "route_noise_public_key";
   // Retired transport version; the relay epoch replaces it.
   reserved 4;
   reserved "transport_version";
-  // Host receive limits for the authenticated broker connection generation.
+  // Host receive limits for the authenticated WebSocket connection generation.
   ReceiveAdvertisement receive = 5;
   // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
   // mark an older or unknown epoch Host ready.

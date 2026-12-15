@@ -22,7 +22,7 @@ import (
 // TestCoordinatedCutoverPreservesRetainedState is the V06/AC-15 fixture. It
 // seeds retained identity, pin, grant, invitation, Source-independent request
 // state and a transient queue, takes a stopped-stack snapshot of the node-local
-// SQLite database, and starts the current Access build with a fresh broker
+// SQLite database, and starts the current Access build with a fresh relay
 // against that snapshot. It proves the new contract reopens retained state
 // without rekeying, re-pairing or native replay.
 //
@@ -77,10 +77,10 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 
 	runtime := startRestoredRuntimeFor(t, s, snapshotPath)
 
-	host := &mqttClient{}
-	host.connect(t, runtime.mqttAddr, "whalerein-host-"+hostID, "host:"+hostID, runtime.hostToken)
+	host := &wsClient{}
+	host.connect(t, runtime.wsAddr, "whalerein-host-"+hostID, "host:"+hostID, runtime.hostToken)
 	t.Cleanup(host.close)
-	if err := host.subscribe(t, "whalerein/v1/h/"+hostID+"/request"); err != nil {
+	if err := host.subscribe(t, hostChannel(hostID, "request")); err != nil {
 		t.Fatalf("cutover host subscribe: %v", err)
 	}
 
@@ -107,7 +107,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		if !found {
 			t.Fatalf("retained grant did not list host %s", hostID)
 		}
-		if err := tryDeviceConnect(runtime.mqttAddr, device, token); err != nil {
+		if err := tryDeviceHandshake(runtime.wsAddr, device, token); err != nil {
 			t.Fatalf("retained device credential was rejected after cutover: %v", err)
 		}
 	})
@@ -182,17 +182,16 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		}
 
 		var statusName, forwardState string
-		var attempts, cancelPending int
-		if err := restored.QueryRowContext(ctx, `SELECT status, forward_state, forward_attempts, cancel_pending FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&statusName, &forwardState, &attempts, &cancelPending); err != nil {
+		var attempts int
+		if err := restored.QueryRowContext(ctx, `SELECT status, forward_state, forward_attempts FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&statusName, &forwardState, &attempts); err != nil {
 			t.Fatalf("read migrated uncertain row: %v", err)
 		}
 		// The migration stops forwarding a retained row. That is not a new
-		// outcome: its proven host_accepted status, attempt history and absent
-		// cancellation metadata stay as recorded.
-		// The retained row keeps its recorded outcome; what matters is that it
-		// is not re-queued for forwarding (`pending`) by the new runtime.
-		if statusName != "host_accepted" || forwardState == "pending" || attempts != 1 || cancelPending != 0 {
-			t.Fatalf("retained uncertain row = %s/%s attempts=%d cancel_pending=%d, want host_accepted and not pending, attempts=1, no cancellation", statusName, forwardState, attempts, cancelPending)
+		// outcome: its proven host_accepted status and attempt history stay as
+		// recorded. The retained row keeps its recorded outcome; what matters
+		// is that it is not re-queued for forwarding (`pending`).
+		if statusName != "host_accepted" || forwardState == "pending" || attempts != 1 {
+			t.Fatalf("retained uncertain row = %s/%s attempts=%d, want host_accepted and not pending, attempts=1", statusName, forwardState, attempts)
 		}
 
 		// Terminal and already-published uncertain rows are retained outcomes,
@@ -214,7 +213,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	})
 
 	t.Run("terminal and uncertain command outcomes keep their identities", func(t *testing.T) {
-		state, status := requestStateFor(runtime, t, token, completedRequest)
+		state, status := requestStateFor(runtime, t, token, hostID, device, completedRequest)
 		if status != http.StatusOK {
 			t.Fatalf("retained terminal command read = %d", status)
 		}
@@ -228,7 +227,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 			t.Fatalf("retained terminal command id = %q, want %q", state.GetCommandId(), completedCommand)
 		}
 
-		uncertain, status := requestStateFor(runtime, t, token, uncertainRequest)
+		uncertain, status := requestStateFor(runtime, t, token, hostID, device, uncertainRequest)
 		if status != http.StatusOK {
 			t.Fatalf("retained uncertain command read = %d", status)
 		}
@@ -252,7 +251,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		}
 
 		// Positive control: the coordinated new artifact still forwards a fresh
-		// version-one command through the same retained identity and broker.
+		// version-one command through the same retained identity and relay.
 		freshRequest := uniqueID("cutover-fresh-request")
 		freshCommand := uniqueID("cutover-fresh-command")
 		body := []byte("cutover-fresh-body")

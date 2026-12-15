@@ -360,10 +360,10 @@ fn contract_surface_snapshot_matches_schema_wire_and_harness_contract() {
 
     let wire = read("proto/v1/WIRE.md");
     assert_eq!(wire_routes(&wire), string_list(&surface["httpRoutes"]));
-    assert_eq!(wire_topics(&wire), string_list(&surface["mqttTopics"]));
+    assert_eq!(wire_channels(&wire), string_list(&surface["channels"]));
     assert!(
-        wire.contains("/v1/requests/{request_id}/heartbeat"),
-        "WIRE.md must document the CLI heartbeat route"
+        wire.contains("device/{device}/heartbeat"),
+        "WIRE.md must document the WebSocket heartbeat channel"
     );
 
     let harness = read("docs/architecture/harness-contract.md");
@@ -408,8 +408,8 @@ fn wire_routes(wire: &str) -> Vec<String> {
         .collect()
 }
 
-fn wire_topics(wire: &str) -> Vec<String> {
-    let block = code_block(wire, "## Topics", "text");
+fn wire_channels(wire: &str) -> Vec<String> {
+    let block = code_block(wire, "## Channels", "text");
     block
         .lines()
         .map(str::trim)

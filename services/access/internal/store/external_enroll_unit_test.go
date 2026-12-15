@@ -194,7 +194,7 @@ func TestEnrollHostReportsExpiredAuthorizationOutcomes(t *testing.T) {
 		t.Helper()
 		base := tx.queryRowFn
 		tx.queryRowFn = func(ctx context.Context, sql string, args ...any) pgx.Row {
-			if strings.Contains(sql, "clock_timestamp()") {
+			if strings.Contains(sql, "(unixepoch()*1000)") {
 				return expired
 			}
 			return base(ctx, sql, args...)

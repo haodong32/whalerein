@@ -1,38 +1,35 @@
-// Package meter ingests broker usage events, attributes them to workspaces
-// and reports durable per-workspace/minute usage batches over the node sync
-// channel.
+// Package meter ingests WebSocket usage events, attributes them to workspaces
+// and reports durable per-workspace/minute usage batches to Central.
 //
 // The meter never decides quota. It counts only positive deltas of the
-// broker's cumulative per-connection counters, so a stale, duplicated or
+// transport's cumulative per-connection counters, so a stale, duplicated or
 // reset counter line cannot produce a negative or repeated charge.
+//
+// This package is accounting only. Quota enforcement (durable workspace
+// blocks, the blocked-principal set, client pushes and Device kicks) lives in
+// package blocks, and NIC counter IO in package hostnic; meter never imports
+// either of them.
 package meter
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
 	"time"
 
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
-// RelayMeter counts Access HTTPS and MQTT body bytes. ObjectMeter counts S3
+// RelayMeter counts Access HTTPS and WebSocket body bytes. ObjectMeter counts S3
 // object download bytes charged by object admission; it is not derived from
 // connection counters.
 const (
 	RelayMeter  = "relay"
 	ObjectMeter = "object"
 )
-
-// UsageEventKind is the node sync event kind carrying a UsageBatch.
-const UsageEventKind = "usage_batch"
 
 const (
 	defaultMaxUnresolvedRefs = 2048
@@ -68,9 +65,25 @@ type ObjectDownloadChargePruner interface {
 	PruneObjectDownloadCharges(ctx context.Context, now time.Time) (int64, error)
 }
 
-// Reporter is the node sync surface the meter reports through.
+// ErrUsageTerminal marks a batch Central consumed but booked no samples for.
+// Keeping its windows would retry an unbookable batch forever, so the meter
+// logs it as an alert and clears them.
+var ErrUsageTerminal = errors.New("meter: usage batch terminally rejected")
+
+// UsageSample is one aggregated per-workspace, per-meter minute window sent to
+// Central.
+type UsageSample struct {
+	WorkspaceID       string `json:"workspaceId"`
+	Meter             string `json:"meter"`
+	BytesIn           uint64 `json:"bytesIn"`
+	BytesOut          uint64 `json:"bytesOut"`
+	WindowStartUnixMs int64  `json:"windowStartUnixMs"`
+	WindowEndUnixMs   int64  `json:"windowEndUnixMs"`
+}
+
+// Reporter delivers aggregated usage windows to Central.
 type Reporter interface {
-	EnqueueEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error)
+	ReportUsage(ctx context.Context, samples []UsageSample) error
 	ReportInterval() time.Duration
 }
 
@@ -126,16 +139,13 @@ type Meter struct {
 	metrics    *diagnostics.Metrics
 	logger     *slog.Logger
 
-	now   func() time.Time
-	newID func() (string, error)
-
-	ingest chan []byte
+	now    func() time.Time
+	ingest chan []Sample
 
 	mu         sync.Mutex
 	refs       map[string]*refState
 	windows    map[windowKey]*window
 	unresolved int
-	sequence   uint64
 }
 
 type refState struct {
@@ -189,20 +199,20 @@ func New(cfg Config, resolver WorkspaceResolver, reporter Reporter, metrics *dia
 		metrics:    metrics,
 		logger:     logger,
 		now:        func() time.Time { return time.Now().UTC() },
-		newID:      newBatchID,
-		ingest:     make(chan []byte, defaultIngestBuffer),
+		ingest:     make(chan []Sample, defaultIngestBuffer),
 		refs:       map[string]*refState{},
 		windows:    map[windowKey]*window{},
 	}, nil
 }
 
-// Ingest copies one raw control event and hands it to the run loop. It never
-// blocks the broker read loop; a full queue drops the event with a metric.
-func (m *Meter) Ingest(payload []byte) {
-	if m == nil {
+// Observe hands one batch of cumulative connection samples to the run loop. It
+// never blocks the transport; a full queue drops the batch with a metric and
+// the next batch carries the cumulative counters again.
+func (m *Meter) Observe(samples []Sample) {
+	if m == nil || len(samples) == 0 {
 		return
 	}
-	copied := append([]byte(nil), payload...)
+	copied := append([]Sample(nil), samples...)
 	select {
 	case m.ingest <- copied:
 	default:
@@ -228,8 +238,8 @@ func (m *Meter) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case payload := <-m.ingest:
-			m.handle(ctx, payload)
+		case samples := <-m.ingest:
+			m.handle(ctx, samples)
 		case <-pruneTicker.C:
 			m.pruneObjectDownloadCharges(ctx, m.now())
 		case <-ticker.C:
@@ -285,22 +295,16 @@ func (m *Meter) pruneObjectDownloadCharges(ctx context.Context, now time.Time) {
 	}
 }
 
-func (m *Meter) handle(ctx context.Context, payload []byte) {
-	event, err := ParseEvent(payload)
-	if errors.Is(err, ErrNotUsage) {
+func (m *Meter) handle(ctx context.Context, samples []Sample) {
+	if len(samples) == 0 {
 		m.countIngest("ignored")
-		return
-	}
-	if err != nil {
-		m.countIngest("malformed")
-		m.logger.Debug("usage event rejected", "error", err.Error())
 		return
 	}
 	m.countIngest("accepted")
 	now := m.now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, sample := range event.Samples {
+	for _, sample := range samples {
 		m.applyLocked(ctx, sample, now)
 	}
 }
@@ -308,7 +312,7 @@ func (m *Meter) handle(ctx context.Context, payload []byte) {
 func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 	state := m.refs[sample.Reference]
 	if state == nil {
-		// The broker reports cumulative counters for one connection reference
+		// The relay reports cumulative counters for one connection reference
 		// and starts its per-reference sequence at 1. Its counters start at
 		// zero and it omits a line until the first flush carries traffic, so a
 		// first line at sequence 1 already contains the whole first interval.
@@ -558,21 +562,11 @@ func (m *Meter) report(ctx context.Context, now time.Time) {
 	}
 }
 
-func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapshotSample) bool {
-	batchID, err := m.newID()
-	if err != nil {
-		m.countBatch("failed")
-		m.logger.Warn("usage batch id generation failed", "error", err.Error())
-		return false
-	}
-	m.mu.Lock()
-	m.sequence++
-	sequence := m.sequence
-	m.mu.Unlock()
-	batch := &whalereinv1.UsageBatch{BatchId: batchID, Sequence: sequence}
+func (m *Meter) reportBatch(ctx context.Context, _ time.Time, samples []snapshotSample) bool {
+	batch := make([]UsageSample, 0, len(samples))
 	for _, sample := range samples {
-		batch.Samples = append(batch.Samples, &whalereinv1.UsageSample{
-			WorkspaceId:       sample.key.workspace,
+		batch = append(batch, UsageSample{
+			WorkspaceID:       sample.key.workspace,
 			Meter:             sample.key.meter,
 			BytesIn:           sample.in,
 			BytesOut:          sample.out,
@@ -580,16 +574,26 @@ func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapsh
 			WindowEndUnixMs:   sample.key.start.Add(time.Minute).UnixMilli(),
 		})
 	}
-	payload := &whalereinv1.NodeSyncPayload{
-		Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: batch},
-	}
-	if _, err := m.reporter.EnqueueEvent(ctx, UsageEventKind, payload, batchID); err != nil {
+	if err := m.reporter.ReportUsage(ctx, batch); err != nil {
+		if errors.Is(err, ErrUsageTerminal) {
+			m.countBatch("dropped")
+			m.logger.Error("usage batch booked no samples; windows discarded", "error", err.Error())
+			m.consumeWindows(samples)
+			return true
+		}
 		m.countBatch("failed")
-		m.logger.Warn("usage batch enqueue failed; windows kept for retry", "error", err.Error())
+		m.logger.Warn("usage batch report failed; windows kept for retry", "error", err.Error())
 		return false
 	}
 	m.countBatch("enqueued")
+	m.consumeWindows(samples)
+	return true
+}
+
+// consumeWindows subtracts an accepted batch from the pending windows.
+func (m *Meter) consumeWindows(samples []snapshotSample) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, sample := range samples {
 		current := m.windows[sample.key]
 		if current == nil {
@@ -609,8 +613,6 @@ func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapsh
 			delete(m.windows, sample.key)
 		}
 	}
-	m.mu.Unlock()
-	return true
 }
 
 func (m *Meter) countIngest(result string) {
@@ -623,12 +625,4 @@ func (m *Meter) countBatch(result string) {
 	if m.metrics != nil {
 		m.metrics.MeterBatches.WithLabelValues(result).Inc()
 	}
-}
-
-func newBatchID() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("meter: generate batch id: %w", err)
-	}
-	return hex.EncodeToString(raw[:]), nil
 }

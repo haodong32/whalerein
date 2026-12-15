@@ -13,7 +13,6 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/proto"
@@ -230,7 +229,7 @@ func (f *fakeStore) HostAuthorizationKey(_ context.Context, hostID string) ([]by
 	return append([]byte(nil), key...), nil
 }
 
-func (f *fakeStore) HostBrokerCredential(_ context.Context, hostID string) (store.EnrollmentCredential, error) {
+func (f *fakeStore) HostRelayCredential(_ context.Context, hostID string) (store.EnrollmentCredential, error) {
 	if f.credentialErr != nil {
 		return store.EnrollmentCredential{}, f.credentialErr
 	}
@@ -507,7 +506,6 @@ func newServiceWithFakes(t *testing.T) (*Service, *fakeStore, *fakeAdmission, *f
 		Presence: presence, Transport: transport,
 		Config: Config{
 			AdminToken: "admin-token", HostProvisioningToken: "host-token",
-			AccessUsername: "access", AccessPassword: "access-pass",
 			ProtocolVersion: 1, RevocationAckTimeout: time.Second,
 		},
 		Metrics: diagnostics.NewMetrics(),
@@ -541,12 +539,8 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 		Presence: &fakePresence{}, Transport: &fakeTransport{},
 	}
 	complete.Sessions = &managedAuthFixture{}
-	if _, err := New(complete); err == nil {
-		t.Fatal("managed sessions without publication delivery were accepted")
-	}
-	complete.AuthorityDelivery = authority.NewTracker()
 	if _, err := New(complete); err != nil {
-		t.Fatalf("managed sessions with publication delivery rejected: %v", err)
+		t.Fatalf("managed sessions rejected: %v", err)
 	}
 }
 
@@ -616,213 +610,29 @@ func TestDeviceAuthenticationReturnsOnlyGrantedHosts(t *testing.T) {
 	}
 }
 
-func TestIdentityFromCredentialsRejectsMalformedPrincipals(t *testing.T) {
-	service, _, _, _ := newService(t)
-	cases := []struct {
-		clientID string
-		username string
-		kind     PrincipalKind
-		hostID   string
-		deviceID string
-		wantErr  bool
-	}{
-		{"anything", "access", KindAccess, "", "", false},
-		{"", "access", "", "", "", true},
-		{"whalerein-host-h1", "host:h1", KindHost, "h1", "", false},
-		{"wrong", "host:h1", "", "", "", true},
-		{"whalerein-device-d1", "device:d1", KindDevice, "", "d1", false},
-		{"whalerein-device-d1-abc123", "device:d1", KindDevice, "", "d1", false},
-		{"whalerein-device-d1-", "device:d1", "", "", "", true},
-		{"whalerein-device-d1-ABC", "device:d1", "", "", "", true},
-		{"whalerein-device-d1-abcdefghijklmnopqrstuvwxyz0123456", "device:d1", "", "", "", true},
-		{"whalerein-device-d1", "device:d2", "", "", "", true},
-		{"x", "other", "", "", "", true},
-	}
-	for _, tc := range cases {
-		identity, err := service.IdentityFromCredentials(tc.clientID, tc.username)
-		if (err != nil) != tc.wantErr {
-			t.Fatalf("%q/%q err = %v", tc.clientID, tc.username, err)
-		}
-		if err == nil && (identity.Kind != tc.kind || identity.HostID != tc.hostID || identity.DeviceID != tc.deviceID) {
-			t.Fatalf("%q/%q identity = %+v", tc.clientID, tc.username, identity)
-		}
-	}
-}
-
-func TestAuthenticateBrokerAllowsProvisionedHostsAndGrantedDevices(t *testing.T) {
+func TestAuthenticateHostRejectsInvalidInputAndStoreErrors(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
-	if _, err := service.AuthenticateBroker(ctx, "access-client", "access", "access-pass"); err != nil {
-		t.Fatal(err)
+	if err := service.AuthenticateHost(ctx, "", "host-token"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("empty hostID = %v", err)
 	}
-	if _, err := service.AuthenticateBroker(ctx, "access-client", "access", "wrong"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("access wrong = %v", err)
-	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "host-token"); err != nil {
-		t.Fatal(err)
+	if err := service.AuthenticateHost(ctx, "h1", "host-token"); err != nil {
+		t.Fatalf("AuthenticateHost err = %v", err)
 	}
 	if _, ok := fs.hosts["h1"]; !ok {
 		t.Fatal("host not provisioned")
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "wrong"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "wrong"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("host wrong = %v", err)
 	}
 	fs.ensureErr = errors.New("db down")
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h2", "host:h2", "host-token"); err == nil {
+	if err := service.AuthenticateHost(ctx, "h2", "host-token"); err == nil {
 		t.Fatal("expected ensure host error")
 	}
 	fs.ensureErr = nil
-
-	fs.devices["d1"] = store.Device{DeviceID: "d1", AuthHash: HashToken("device-token")}
-	fs.grants[grantKey("h1", "d1")] = true
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d1", "device:d1", "device-token"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d1", "device:d1", "wrong"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("device wrong = %v", err)
-	}
-	fs.devices["d2"] = store.Device{DeviceID: "d2", AuthHash: HashToken("device-2")}
-	fs.grants[grantKey("h1", "d2")] = true
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d1", "device:d1", "device-2"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("device id mismatch = %v", err)
-	}
-	// Revoked device (no live grant) is rejected for MQTT.
-	fs.grants[grantKey("h1", "d2")] = false
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d2", "device:d2", "device-2"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("revoked device = %v", err)
-	}
-	fs.activeErr = errors.New("db down")
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d1", "device:d1", "device-token"); err == nil {
-		t.Fatal("expected store error")
-	}
-	fs.activeErr = nil
-	if _, err := service.AuthenticateBroker(ctx, "x", "other", "x"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("unknown = %v", err)
-	}
-	if !service.AuthenticateAccessCredentials("access", "access-pass") || service.AuthenticateAccessCredentials("access", "x") {
-		t.Fatal("access credentials check")
-	}
-}
-
-func TestBrokerCredentialsFailClosedWithoutConfigurationOrEnrollment(t *testing.T) {
-	service, _, _, _ := newService(t)
-	ctx := context.Background()
-	const probeID = "whalerein-probe-0123456789abcdef0123456789abcdef"
-	service.cfg.AccessPassword = ""
 	service.cfg.HostProvisioningToken = ""
-	for _, principal := range [][2]string{{"access", service.cfg.AccessUsername}, {probeID, "probe:host"}} {
-		if _, err := service.AuthenticateBroker(ctx, principal[0], principal[1], ""); !errors.Is(err, ErrUnauthorized) {
-			t.Fatalf("unconfigured broker credential result = %v", err)
-		}
-	}
-	service.cfg.RequireHostEnrollment = true
-	service.cfg.HostProvisioningToken = "fixture-provisioning"
-	if _, err := service.AuthenticateBroker(ctx, probeID, "probe:host", "fixture-provisioning"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("managed provisioning probe result = %v", err)
-	}
-}
-
-func TestProbeRequiresProvisioningCredentialWithoutRegisteringHostOrGrantingTopics(t *testing.T) {
-	service, fs, _, _ := newService(t)
-	ctx := context.Background()
-	clientID := "whalerein-probe-0123456789abcdef0123456789abcdef"
-	fs.ensureErr = errors.New("must not provision hosts")
-	identity, err := service.AuthenticateBroker(ctx, clientID, "probe:new-host", "host-token")
-	if err != nil || identity.Kind != KindProbe || identity.HostID != "new-host" {
-		t.Fatalf("probe identity = %+v, error = %v", identity, err)
-	}
-	if len(fs.hosts) != 0 {
-		t.Fatal("probe registered a host")
-	}
-	if _, err := service.AuthenticateBroker(ctx, clientID, "probe:new-host", "wrong"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("wrong probe credential = %v", err)
-	}
-	for _, action := range []string{ActionPublish, ActionSubscribe} {
-		for _, topic := range []string{"whalerein/v1/h/new-host/request", "whalerein/v1/h/new-host/result", "whalerein/v1/h/new-host/event", "$SYS/#", "#"} {
-			if allowed, err := projectedTopicPermission(ctx, service, identity, action, topic); err != nil || allowed {
-				t.Fatalf("probe allowed %s on %s", action, topic)
-			}
-		}
-	}
-	for _, pair := range [][2]string{
-		{"whalerein-host-new-host", "probe:new-host"},
-		{clientID, "host:new-host"},
-		{"whalerein-probe-short", "probe:new-host"},
-		{clientID, "probe:"}, {clientID, "probe:bad/#"},
-	} {
-		if _, err := service.IdentityFromCredentials(pair[0], pair[1]); err == nil {
-			t.Fatal("malformed probe identity accepted")
-		}
-	}
-}
-
-func TestAuthorizeACLAllowsOnlyPrincipalOwnedTopics(t *testing.T) {
-	service, fs, _, _ := newService(t)
-	ctx := context.Background()
-	fs.grants[grantKey("h1", "d1")] = true
-	host := BrokerIdentity{Kind: KindHost, HostID: "h1"}
-	device := BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}
-
-	cases := []struct {
-		name     string
-		identity BrokerIdentity
-		action   string
-		topic    string
-		allow    bool
-	}{
-		{"allows host subscription to its own requests", host, ActionSubscribe, "whalerein/v1/h/h1/request", true},
-		{"denies host subscription to another host requests", host, ActionSubscribe, "whalerein/v1/h/h2/request", false},
-		{"denies host wildcard subscriptions", host, ActionSubscribe, "whalerein/v1/h/+/request", false},
-		{"allows host subscription to its own presence", host, ActionSubscribe, "whalerein/v1/h/h1/presence", true},
-		{"denies host subscription to another host presence", host, ActionSubscribe, "whalerein/v1/h/h2/presence", false},
-		{"denies host wildcard presence subscription", host, ActionSubscribe, "whalerein/v1/h/+/presence", false},
-		{"denies host publication to presence", host, ActionPublish, "whalerein/v1/h/h1/presence", false},
-		{"allows host publication to its own results", host, ActionPublish, "whalerein/v1/h/h1/result", true},
-		{"allows host publication to its own events", host, ActionPublish, "whalerein/v1/h/h1/event", true},
-		{"denies host publication to the retired host live topic", host, ActionPublish, "whalerein/v1/h/h1/live", false},
-		{"allows host publication to a device live preview", host, ActionPublish, "whalerein/v1/h/h1/d/d1/live", true},
-		{"denies host publication to another host device live preview", host, ActionPublish, "whalerein/v1/h/h2/d/d1/live", false},
-		{"denies host subscription to live previews", host, ActionSubscribe, "whalerein/v1/h/h1/live", false},
-		{"denies host publication to request topics", host, ActionPublish, "whalerein/v1/h/h1/request", false},
-		{"denies host publication to device event topics", host, ActionPublish, "whalerein/v1/h/h1/d/d1/event", false},
-		{"allows device subscription to its granted event topic", device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event", true},
-		{"allows device subscription to its granted live topic", device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/live", true},
-		{"allows device subscription to its query replies", device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/reply", true},
-		{"allows device publication of its own query", device, ActionPublish, "whalerein/v1/h/h1/d/d1/query", true},
-		{"denies device publication of another device query", device, ActionPublish, "whalerein/v1/h/h1/d/d2/query", false},
-		{"denies device subscription to another device live topic", device, ActionSubscribe, "whalerein/v1/h/h1/d/d2/live", false},
-		{"denies device subscription to host live topic", device, ActionSubscribe, "whalerein/v1/h/h1/live", false},
-		{"denies device publication to live previews", device, ActionPublish, "whalerein/v1/h/h1/d/d1/live", false},
-		{"denies device subscription to another device events", device, ActionSubscribe, "whalerein/v1/h/h1/d/d2/event", false},
-		{"denies device subscription to host event topic", device, ActionSubscribe, "whalerein/v1/h/h1/event", false},
-		{"denies device wildcard subscriptions", device, ActionSubscribe, "whalerein/v1/h/h1/d/+/event", false},
-		{"denies device subscription to last wills", device, ActionSubscribe, "whalerein/v1/presence/device/+", false},
-		{"denies publication to the retired device will topic", device, ActionPublish, "whalerein/v1/presence/device/d1", false},
-		{"denies device publication to another device last will", device, ActionPublish, "whalerein/v1/presence/device/d2", false},
-		{"denies device publication to a will wildcard", device, ActionPublish, "whalerein/v1/presence/device/+", false},
-		{"denies device publication to request topic", device, ActionPublish, "whalerein/v1/h/h1/request", false},
-		{"denies unknown broker principal", BrokerIdentity{Kind: "other"}, ActionSubscribe, "whalerein/v1/h/h1/request", false},
-		{"denies unsupported ACL action", host, "admin", "whalerein/v1/h/h1/request", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			allowed, err := projectedTopicPermission(ctx, service, tc.identity, tc.action, tc.topic)
-			if err != nil {
-				t.Fatalf("err = %v", err)
-			}
-			if allowed != tc.allow {
-				t.Fatalf("allowed = %v, want %v", allowed, tc.allow)
-			}
-		})
-	}
-	fs.grants[grantKey("h1", "d1")] = false
-	if allowed, _ := projectedTopicPermission(ctx, service, device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event"); allowed {
-		t.Fatal("revoked grant allowed")
-	}
-	fs.grants[grantKey("h1", "d1")] = true
-	fs.listGrantErr = errors.New("db down")
-	if _, err := projectedTopicPermission(ctx, service, device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event"); err == nil {
-		t.Fatal("expected store error")
+	if err := service.AuthenticateHost(ctx, "h3", ""); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("unconfigured provisioning token = %v", err)
 	}
 }
 
@@ -1016,7 +826,7 @@ func TestReplayPendingRevocationsWaitsForAcknowledgement(t *testing.T) {
 		t.Fatal("expected mark error")
 	}
 	fs.markErr = nil
-	transport.awaitErr = errors.New("mqtt down")
+	transport.awaitErr = errors.New("ws down")
 	fs.pending = nil
 	transport.awaited = nil
 	if err := service.ReplayPendingRevocations(ctx, "h1"); err == nil {
@@ -1077,35 +887,6 @@ func TestRevocationAuditIncludesOriginEvenWhenHostOffline(t *testing.T) {
 	}
 }
 
-func TestDeviceCanOnlyPublishItsOwnReadyAdvertisement(t *testing.T) {
-	service, fs, _, _ := newService(t)
-	ctx := context.Background()
-	fs.grants[grantKey("h1", "d1")] = true
-	identity := BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}
-	for _, item := range []struct {
-		action  string
-		topic   string
-		allowed bool
-	}{
-		{ActionPublish, "whalerein/v1/h/h1/d/d1/ready", true},
-		{ActionSubscribe, "whalerein/v1/h/h1/d/d1/ready", false},
-		{ActionPublish, "whalerein/v1/h/h1/d/other/ready", false},
-		{ActionPublish, "whalerein/v1/h/h1/d/d1/event", false},
-		{ActionPublish, "whalerein/v1/h/h1/d/d1/notice", false},
-		// The retired device acknowledgement topic is denied.
-		{ActionPublish, "whalerein/v1/h/h1/d/d1/ack", false},
-	} {
-		allowed, err := projectedTopicPermission(ctx, service, identity, item.action, item.topic)
-		if err != nil || allowed != item.allowed {
-			t.Fatalf("invalid ready authorization for %s %s: allowed=%v err=%v", item.action, item.topic, allowed, err)
-		}
-	}
-	fs.listGrantErr = errors.New("offline")
-	if _, err := projectedTopicPermission(ctx, service, identity, ActionPublish, "whalerein/v1/h/h1/d/d1/ready"); err == nil {
-		t.Fatal("authorization lookup failure ignored")
-	}
-}
-
 type repairDuringRevoke struct {
 	*fakeStore
 	repair func()
@@ -1157,74 +938,70 @@ func TestReplayCarriesEachGrantGenerationAndUsesItForAcknowledgement(t *testing.
 	}
 }
 
-func TestAuthenticateBrokerUsesAnEnrollmentCredentialForManagedHosts(t *testing.T) {
+func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
 	fs.credentials["h1"] = store.EnrollmentCredential{
-		HostID:               "h1",
-		BrokerCredentialHash: HashToken("enrollment-secret"),
-		State:                "enrollment_pending",
+		HostID:              "h1",
+		RelayCredentialHash: HashToken("enrollment-secret"),
+		State:               "enrollment_pending",
 	}
 
-	identity, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "enrollment-secret")
-	if err != nil {
+	if err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); err != nil {
 		t.Fatalf("an enrolled Host credential was refused: %v", err)
-	}
-	if identity.Kind != KindHost || identity.HostID != "h1" {
-		t.Fatalf("unexpected identity %+v", identity)
 	}
 	if _, ok := fs.hosts["h1"]; !ok {
 		t.Fatal("the Host projection row was not ensured")
 	}
 	// The shared provisioning token is not accepted for a managed enrollment.
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("the shared token must not authenticate a managed Host: %v", err)
 	}
 	// A credential issued for another Host is cross-profile and must fail.
 	fs.credentials["h2"] = store.EnrollmentCredential{
-		HostID:               "h2",
-		BrokerCredentialHash: HashToken("h2-secret"),
-		State:                "enrollment_ready",
+		HostID:              "h2",
+		RelayCredentialHash: HashToken("h2-secret"),
+		State:               "enrollment_ready",
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "h2-secret"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "h2-secret"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a cross-profile credential was accepted: %v", err)
 	}
 	// A disabled enrollment is revoked even with the previously valid
 	// credential and even when the shared token is configured.
 	disabled := time.Now().UTC()
 	fs.credentials["h1"] = store.EnrollmentCredential{
-		HostID:               "h1",
-		BrokerCredentialHash: HashToken("enrollment-secret"),
-		State:                "enrollment_disabled",
-		DisabledAt:           &disabled,
+		HostID:              "h1",
+		RelayCredentialHash: HashToken("enrollment-secret"),
+		State:               "enrollment_disabled",
+		DisabledAt:          &disabled,
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "enrollment-secret"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a disabled enrollment was accepted: %v", err)
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-h1", "host:h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a disabled enrollment fell back to the shared token: %v", err)
 	}
 }
 
-func TestAuthenticateBrokerKeepsStandaloneHostProvisioning(t *testing.T) {
+func TestAuthenticateHostKeepsStandaloneHostProvisioning(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
 	// No external enrollment row exists for a Standalone Host. The shared
 	// provisioning token remains the only Standalone credential, so this path
 	// preserves existing deployments and the identity-transport fixture.
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-standalone", "host:standalone", "host-token"); err != nil {
+	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); err != nil {
 		t.Fatalf("standalone Host provisioning was refused: %v", err)
 	}
 	if _, ok := fs.hosts["standalone"]; !ok {
 		t.Fatal("the standalone Host projection row was not ensured")
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-standalone", "host:standalone", "wrong"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "standalone", "wrong"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a wrong standalone credential was accepted: %v", err)
 	}
 	// External account mode removes the shared-token fallback entirely, so an
 	// unenrolled Host principal is denied before the projection is created.
 	service.cfg.RequireHostEnrollment = true
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-unknown", "host:unknown", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "unknown", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("external mode accepted an unenrolled Host: %v", err)
 	}
 	if _, ok := fs.hosts["unknown"]; ok {
@@ -1233,10 +1010,20 @@ func TestAuthenticateBrokerKeepsStandaloneHostProvisioning(t *testing.T) {
 	service.cfg.RequireHostEnrollment = false
 
 	fs.credentialErr = errors.New("database unavailable")
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-standalone", "host:standalone", "host-token"); err == nil {
+	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); err == nil {
 		t.Fatal("a store failure must be surfaced")
 	}
+
+	fs.credentialErr = nil
+	service.revocations = staleRevocations{}
+	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("stale revocations host auth error = %v, want %v", err, ErrUnavailable)
+	}
 }
+
+type staleRevocations struct{}
+
+func (staleRevocations) Fresh(time.Time) bool { return false }
 
 func TestDisableHostScopeFencesAdmissionAndClosesTheHost(t *testing.T) {
 	service, fs, admission, presence, _, enforcer := newServiceWithFakes(t)

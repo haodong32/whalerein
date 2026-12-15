@@ -147,29 +147,31 @@ func (s *Service) resultIngestLimit(row store.Request) int64 {
 	return limit
 }
 
-// HandleHostResult validates a host result against the topic host and updates
+// HandleHostResult validates a host result against the channel host and updates
 // only the matching request row using the allowed conditional transitions.
 
-func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result *whalereinv1.HostResult) error {
+func (s *Service) HandleHostResult(ctx context.Context, channelHost string, result *whalereinv1.HostResult) error {
 	started := time.Now()
 	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
-	if result == nil || topicHost == "" || result.GetRequestId() == "" {
+	if result == nil || channelHost == "" || result.GetRequestId() == "" {
 		return ErrInvalidResult
 	}
 	if result.GetProtocolVersion() != s.cfg.ProtocolVersion {
 		return fmt.Errorf("%w: unsupported application protocol", ErrProtocolVersion)
 	}
-	if result.GetHostId() != "" && result.GetHostId() != topicHost {
-		return fmt.Errorf("%w: host id differs from topic", ErrResultMismatch)
+	if result.GetHostId() != "" && result.GetHostId() != channelHost {
+		return fmt.Errorf("%w: host id differs from channel", ErrResultMismatch)
 	}
 	row, err := s.store.GetRequest(ctx, result.GetRequestId())
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return ErrNotFound
+			// Pairing COMMIT evidence is stored separately from command rows;
+			// its Host acknowledgement lands in the evidence outbox.
+			return s.handlePairingEvidenceResult(ctx, channelHost, result)
 		}
 		return fmt.Errorf("get request for result: %w", err)
 	}
-	if row.HostID != topicHost {
+	if row.HostID != channelHost {
 		return fmt.Errorf("%w: request belongs to another host", ErrResultMismatch)
 	}
 	if result.GetDeviceId() != "" && result.GetDeviceId() != row.DeviceID {
@@ -227,7 +229,7 @@ func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result
 		}); err != nil {
 			s.metrics.ResultRejected()
 			s.logger.Warn("host result reference is not readable; keeping outcome",
-				"host", s.masker.Host(topicHost), "device", s.masker.Device(row.DeviceID),
+				"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
 				"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID)
 		}
 	}
@@ -238,14 +240,14 @@ func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result
 		// result with scoped recovery guidance.
 		s.metrics.ResultRejected()
 		s.logger.Warn("host result body refused; outcome retained",
-			"host", s.masker.Host(topicHost), "device", s.masker.Device(row.DeviceID),
+			"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
 			"request", s.masker.Request(row.RequestID), "kind", row.Kind,
 			"bytes", len(resultBody), "limit", limit, "trace_id", row.TraceID)
 		resultBody = nil
 	}
 	applied, err := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
 		RequestID:       row.RequestID,
-		HostID:          topicHost,
+		HostID:          channelHost,
 		DeviceID:        row.DeviceID,
 		Status:          result.GetStatus(),
 		ResultBody:      resultBody,
@@ -266,7 +268,7 @@ func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result
 		}
 		s.metrics.ObserveHostResult(result.GetStatus(), result.GetErrorCode())
 		s.logger.Info("host result stored",
-			"host", s.masker.Host(topicHost),
+			"host", s.masker.Host(channelHost),
 			"request", s.masker.Request(row.RequestID),
 			"status", store.StatusName(result.GetStatus()),
 			"trace_id", row.TraceID, "kind", row.Kind, "code", result.GetErrorCode().String(), "layer", "host", "duration_ms", s.now().Sub(row.CreatedAt).Milliseconds())
@@ -321,4 +323,60 @@ func commandTerminalOutcome(status whalereinv1.OnlineStatus) observation.Outcome
 // pair. A same-id command from another device never joins this operation.
 func commandScope(hostID, deviceID string) string {
 	return observation.Scope(hostID, deviceID)
+}
+
+// handlePairingEvidenceResult applies the Host acknowledgement for a pairing
+// COMMIT that is no longer a requests row. A late or duplicate acknowledgement
+// is not a state transition and is acknowledged without changing the row.
+func (s *Service) handlePairingEvidenceResult(ctx context.Context, channelHost string, result *whalereinv1.HostResult) error {
+	evidence, err := s.store.PairingEvidence(ctx, result.GetRequestId())
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("get pairing evidence: %w", err)
+	}
+	if evidence.HostID != channelHost {
+		return fmt.Errorf("%w: evidence belongs to another host", ErrResultMismatch)
+	}
+	if result.GetDeviceId() != "" && result.GetDeviceId() != evidence.DeviceID {
+		return fmt.Errorf("%w: device id differs", ErrResultMismatch)
+	}
+	if !store.ValidStatus(result.GetStatus()) || result.GetStatus() == whalereinv1.OnlineStatus_online_status_unspecified ||
+		result.GetStatus() == whalereinv1.OnlineStatus_received {
+		return fmt.Errorf("%w: status %s", ErrInvalidResult, whalereinv1.OnlineStatus_name[int32(result.GetStatus())])
+	}
+	// Only a terminal outcome may leave the evidence outbox's claimable state.
+	// Non-terminal statuses (host_accepted/host_offline/unknown) are transport
+	// observations and must not stop the retry loop.
+	switch result.GetStatus() {
+	case whalereinv1.OnlineStatus_succeeded, whalereinv1.OnlineStatus_rejected, whalereinv1.OnlineStatus_failed:
+	default:
+		return fmt.Errorf("%w: non-terminal pairing status %s", ErrInvalidResult, whalereinv1.OnlineStatus_name[int32(result.GetStatus())])
+	}
+	if result.GetRelayVersion() != RelayEpoch {
+		return fmt.Errorf("%w: unsupported relay epoch", ErrProtocolVersion)
+	}
+	if result.GetResultReference() != nil {
+		return fmt.Errorf("%w: pairing result cannot carry a reference", ErrInvalidResult)
+	}
+	body := append([]byte(nil), result.GetResultBody()...)
+	if limit := s.resultLimitBase(); int64(len(body)) > limit {
+		return fmt.Errorf("%w: pairing result exceeds %d bytes", ErrInvalidResult, limit)
+	}
+	applied, err := s.store.ApplyPairingEvidenceResult(ctx, store.PairingEvidenceResult{
+		RequestID:    evidence.RequestID,
+		Status:       result.GetStatus(),
+		ErrorCode:    result.GetErrorCode(),
+		ErrorMessage: result.GetErrorMessage(),
+		Result:       body,
+		At:           s.now(),
+	})
+	if err != nil {
+		return fmt.Errorf("apply pairing evidence result: %w", err)
+	}
+	if !applied {
+		s.logger.Info("pairing evidence result is late or duplicate", "request", s.masker.Request(evidence.RequestID), "trace_id", evidence.TraceID)
+	}
+	return nil
 }

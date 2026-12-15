@@ -443,7 +443,7 @@ func (s *Service) releaseReserveSignature(ctx context.Context, req ReserveReques
 }
 
 // reservationSession derives the stored login-session scope from the verified
-// Device identity or the original Broker connection of a Host result.
+// Device identity or the original WebSocket connection of a Host result.
 func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, grant store.AdmissionGrant) (string, error) {
 	if req.RequestID == "" {
 		if req.ConnectionRef != "" || req.EnrollmentGeneration != 0 {
@@ -469,15 +469,11 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 	if err := validUTF8Component("connection ref", req.ConnectionRef, 128); err != nil {
 		return "", err
 	}
-	if req.ConnectionRef == "" {
-		// Durable result objects belong to the command admitted by Access.
-		row, err := s.store.GetRequest(ctx, req.RequestID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return "", ErrForbidden
-			}
-			return "", err
-		}
+	// A durable command is the authority for its own result object, even when
+	// the Host also echoes the connection that carried the command: that
+	// connection may already be closed by the time the result is staged.
+	row, rowErr := s.store.GetRequest(ctx, req.RequestID)
+	if rowErr == nil {
 		if row.Kind != whalereinv1.RequestKind_REQUEST_KIND_COMMAND || row.HostID != req.HostID ||
 			row.DeviceID != req.DeviceID || row.ChannelID != req.ChannelID || row.Stamp == nil ||
 			row.Stamp.GrantGeneration != grant.GrantGeneration || row.Stamp.RevocationGeneration != grant.RevocationGeneration ||
@@ -486,6 +482,12 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 			return "", ErrForbidden
 		}
 		return row.DeviceSessionID, nil
+	}
+	if !errors.Is(rowErr, store.ErrNotFound) {
+		return "", rowErr
+	}
+	if req.ConnectionRef == "" {
+		return "", ErrForbidden
 	}
 	if !validConnectionRef(req.ConnectionRef) {
 		return "", fmt.Errorf("%w: connection ref is invalid", ErrInvalid)
@@ -504,7 +506,7 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 	return sessionID, nil
 }
 
-// validConnectionRef checks the Broker-issued <epoch>:<connection> shape.
+// validConnectionRef checks the Access-issued <epoch>:<connection> shape.
 func validConnectionRef(value string) bool {
 	epoch, instance, ok := strings.Cut(value, ":")
 	if !ok || epoch == "" || instance == "" {

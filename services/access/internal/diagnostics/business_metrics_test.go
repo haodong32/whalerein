@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestBusinessMetricsExposeBrokerGaugesAndBoundedHTTPLabels(t *testing.T) {
+func TestBusinessMetricsExposeRelayGaugesAndBoundedHTTPLabels(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.ObserveBusinessHTTP(http.MethodGet, "", http.StatusOK, time.Second)
 	metrics.RegisterBusinessMetrics("release-a", "canary", func() (int, int) { return 2, 7 })
@@ -19,7 +19,7 @@ func TestBusinessMetricsExposeBrokerGaugesAndBoundedHTTPLabels(t *testing.T) {
 	metrics.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	for _, want := range []string{
 		"whalerein_access_hosts_online 2",
-		"whalerein_access_mqtt_connections_active 7",
+		"whalerein_access_ws_connections_active 7",
 		`whalerein_access_info{ring="canary",version="release-a"} 1`,
 		`whalerein_access_http_requests_total{method="GET",route="/readyz",status="503"} 1`,
 		`whalerein_access_http_requests_total{method="OTHER",route="unmatched",status="404"} 1`,

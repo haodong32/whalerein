@@ -1,4 +1,4 @@
-//! Run the Host relay against a real broker for local end-to-end checks.
+//! Run the Host relay against a real Access WebSocket server for local end-to-end checks.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,8 +6,8 @@ use std::time::Duration;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::{
     AuthorityId, Hub, HubConfig, ServiceMode, StoreKind, SyntheticAdapter, SyntheticInstanceSpec,
 };
@@ -16,8 +16,8 @@ use whalerein_hub::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR").unwrap_or_else(|_| "/tmp/wr-relay".into());
     let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")?;
-    let broker = std::env::var("WHALEREIN_HUB_MQTT")?;
-    let (broker_host, broker_port) = broker.rsplit_once(':').expect("host:port");
+    let relay = std::env::var("WHALEREIN_HUB_WS_URL")?;
+    let (relay_host, relay_port) = relay.rsplit_once(':').expect("host:port");
     let hub = Hub::open(HubConfig::new(std::path::Path::new(&state).join("host")))?;
     if hub.authority().is_none() {
         hub.set_authority(
@@ -146,16 +146,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(HubMetrics::new());
     let _metrics_server = router.start_metrics_server(metrics).await?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let config = MqttConfig {
-        host: broker_host.to_string(),
-        port: broker_port.parse()?,
-        client_id: format!("whalerein-host-{host_id}"),
+    let config = WsConfig {
+        host: relay_host.to_string(),
+        port: relay_port.parse()?,
+        path: String::new(),
         username: format!("host:{host_id}"),
-        password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
-        keep_alive: Duration::from_secs(30),
+        password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
         tls: None,
     };
-    tokio::spawn(mqtt::run(router, config, receiver));
+    tokio::spawn(ws::run(router, config, receiver));
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     if let Ok(access) = std::env::var("WHALEREIN_HUB_ACCESS") {

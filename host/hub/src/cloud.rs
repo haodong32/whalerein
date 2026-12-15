@@ -11,6 +11,39 @@ use crate::util::now_unix_ms;
 const HOST_PROOF_HEADER: &str = "X-Whalerein-Host-Proof";
 const ENROLLMENT_PREFIX: &str = "whalerein/v1/enrollment";
 const AUTHORIZATION_VERSION: &str = "whalerein/v1/ext-auth-v1";
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const PROBES_PER_CANDIDATE: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateNode {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "regionId")]
+    pub region_id: String,
+    #[serde(rename = "httpsUrl")]
+    pub https_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeProbe {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "rttMs")]
+    pub rtt_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum RouteCheckDecision {
+    Stay {
+        reason: String,
+        candidates: Vec<CandidateNode>,
+    },
+    Switch {
+        reason: String,
+        credential: Box<RelayCredential>,
+        candidates: Vec<CandidateNode>,
+    },
+}
 
 #[derive(Clone)]
 pub struct CloudEnrollmentConfig {
@@ -25,8 +58,8 @@ pub struct CloudEnrollmentConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct BrokerCredential {
-    pub mqtt_url: String,
+pub struct RelayCredential {
+    pub ws_url: String,
     pub username: String,
     pub password: String,
     pub node_id: String,
@@ -43,9 +76,9 @@ pub struct BrokerCredential {
     pub operation_id: String,
 }
 
-impl std::fmt::Debug for BrokerCredential {
+impl std::fmt::Debug for RelayCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BrokerCredential")
+        f.debug_struct("RelayCredential")
             .field("username", &self.username)
             .field("region", &self.region)
             .field("operation_id", &self.operation_id)
@@ -114,7 +147,7 @@ pub struct CloudEnrollment {
     identity: HostIdentity,
 }
 
-impl BrokerCredential {
+impl RelayCredential {
     pub fn authority(&self) -> String {
         format!("cloud:{}:{}", self.workspace_id, self.region)
     }
@@ -175,10 +208,29 @@ impl CloudEnrollment {
         &self,
         bearer: &str,
         expected_workspace: &str,
-    ) -> Result<BrokerCredential, CloudError> {
+    ) -> Result<RelayCredential, CloudError> {
+        self.enroll_with_bearer_and_probes(bearer, expected_workspace, &[])
+            .await
+    }
+
+    pub async fn enroll_with_bearer_and_probes(
+        &self,
+        bearer: &str,
+        expected_workspace: &str,
+        probes: &[NodeProbe],
+    ) -> Result<RelayCredential, CloudError> {
         let signing_key = self.identity.authorization_public_key();
         let pq_key = self.identity.pq_public_key();
         let subject = format!("{}:{}", self.config.host_id, URL_SAFE_NO_PAD.encode(pq_key));
+        let mut body = json!({
+            "hostId": self.config.host_id,
+            "displayName": self.config.display_name,
+            "hostSigningPublicKey": STANDARD.encode(signing_key),
+            "hostPqPublicKey": STANDARD.encode(pq_key),
+        });
+        if !probes.is_empty() {
+            body["probes"] = json!(probes);
+        }
         let response = self
             .http
             .post(format!(
@@ -190,12 +242,7 @@ impl CloudEnrollment {
                 HOST_PROOF_HEADER,
                 self.host_proof("enroll_authorization", &subject),
             )
-            .json(&json!({
-                "hostId": self.config.host_id,
-                "displayName": self.config.display_name,
-                "hostSigningPublicKey": STANDARD.encode(signing_key),
-                "hostPqPublicKey": STANDARD.encode(pq_key),
-            }))
+            .json(&body)
             .send()
             .await
             .map_err(|_| CloudError::Network)?;
@@ -244,6 +291,154 @@ impl CloudEnrollment {
         }
     }
 
+    /// Fetch the region-stratified candidate Access node list using a Cloud
+    /// bearer token (used before initial enrollment).
+    pub async fn fetch_candidates_with_bearer(
+        &self,
+        bearer: &str,
+    ) -> Result<Vec<CandidateNode>, CloudError> {
+        let response = self
+            .http
+            .get(format!("{}/api/v1/hub/candidates", self.config.api_origin))
+            .bearer_auth(bearer)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|_| CloudError::Network)?;
+        check_response(response.status(), "Hub candidates", true)?;
+        parse_candidates_response(response).await
+    }
+
+    /// Fetch the region-stratified candidate Access node list using a signed
+    /// Host ownership proof (used by already-enrolled Hubs during idle checks).
+    pub async fn fetch_candidates_with_proof(&self) -> Result<Vec<CandidateNode>, CloudError> {
+        let response = self
+            .http
+            .get(format!("{}/api/v1/hub/candidates", self.config.api_origin))
+            .header(
+                HOST_PROOF_HEADER,
+                self.host_proof("hub_candidates", &self.config.host_id),
+            )
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|_| CloudError::Network)?;
+        check_response(response.status(), "Hub candidates", false)?;
+        parse_candidates_response(response).await
+    }
+
+    /// Concurrently measure HTTP `/healthz` RTT (min of up to 2 probes, 1.5s
+    /// per-probe timeout, 2s total budget) to each candidate Access node.
+    /// A candidate that fails its first probe fast-fails immediately so an
+    /// unreachable overseas node never stalls login or migration.
+    pub async fn probe_candidates(&self, candidates: &[CandidateNode]) -> Vec<NodeProbe> {
+        const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut set = tokio::task::JoinSet::new();
+        for cand in candidates {
+            let url = format!("{}/healthz", cand.https_url.trim_end_matches('/'));
+            if validate_origin(
+                cand.https_url.trim_end_matches('/'),
+                self.config.allow_loopback,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let node_id = cand.node_id.clone();
+            let http = self.http.clone();
+            set.spawn(async move {
+                let mut best_ms: Option<u32> = None;
+                for _ in 0..PROBES_PER_CANDIDATE {
+                    let started = std::time::Instant::now();
+                    let ok = matches!(
+                        http.get(&url).timeout(PROBE_TIMEOUT).send().await,
+                        Ok(resp) if resp.status().is_success()
+                    );
+                    if ok {
+                        let elapsed = started.elapsed().as_millis().clamp(1, 60_000) as u32;
+                        best_ms = Some(best_ms.map_or(elapsed, |prev| prev.min(elapsed)));
+                    } else {
+                        break;
+                    }
+                }
+                best_ms.map(|rtt_ms| NodeProbe { node_id, rtt_ms })
+            });
+        }
+        let deadline = tokio::time::Instant::now() + TOTAL_BUDGET;
+        let mut results = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok(Some(probe)))) => results.push(probe),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            }
+        }
+        results.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        results
+    }
+
+    /// Ask Central whether this idle Hub should stay on its current Access node
+    /// or migrate to a better one. When Central returns `switch`, this method
+    /// enrolls on the target Access node and returns the fresh `RelayCredential`.
+    pub async fn check_route(
+        &self,
+        current_access_origin: &str,
+        expected_workspace: &str,
+        connected_clients: usize,
+        recent_disconnects: usize,
+        probes: &[NodeProbe],
+    ) -> Result<RouteCheckDecision, CloudError> {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/hub/route-check", self.config.api_origin))
+            .header(
+                HOST_PROOF_HEADER,
+                self.host_proof("route_check", &self.config.host_id),
+            )
+            .json(&json!({
+                "hostId": self.config.host_id,
+                "currentAccessOrigin": current_access_origin,
+                "connectedClients": connected_clients,
+                "recentDisconnects": recent_disconnects,
+                "probes": probes,
+            }))
+            .send()
+            .await
+            .map_err(|_| CloudError::Network)?;
+        check_response(response.status(), "Hub route check", false)?;
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|_| CloudError::Protocol("Hub route check response is invalid".into()))?;
+        let candidates: Vec<CandidateNode> = payload
+            .get("candidates")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let reason = payload["reason"].as_str().unwrap_or_default().to_string();
+        match payload["action"].as_str() {
+            Some("switch") => {
+                let enroll_payload = json!({
+                    "authorization": payload["authorization"],
+                    "route": payload["target"],
+                });
+                let credential = self.enroll(&enroll_payload, expected_workspace).await?;
+                Ok(RouteCheckDecision::Switch {
+                    reason,
+                    credential: Box::new(credential),
+                    candidates,
+                })
+            }
+            Some("stay") => Ok(RouteCheckDecision::Stay { reason, candidates }),
+            _ => Err(CloudError::Protocol(
+                "Hub route check returned unknown action".into(),
+            )),
+        }
+    }
+
     fn host_proof(&self, purpose: &str, subject: &str) -> String {
         let issued_at = now_unix_ms();
         let mut nonce = [0u8; 16];
@@ -267,7 +462,7 @@ impl CloudEnrollment {
         &self,
         payload: &Value,
         expected_workspace: &str,
-    ) -> Result<BrokerCredential, CloudError> {
+    ) -> Result<RelayCredential, CloudError> {
         let authorization = &payload["authorization"];
         let route = &payload["route"];
         let access_origin = string_field(route, "accessOrigin")?;
@@ -376,11 +571,11 @@ impl CloudEnrollment {
         let password = string_field(credential, "password")?;
         if credential["hostId"].as_str() != Some(host_id) {
             return Err(CloudError::Rejected(
-                "Access broker credential Host does not match".into(),
+                "Access relay credential Host does not match".into(),
             ));
         }
-        Ok(BrokerCredential {
-            mqtt_url: string_field(credential, "mqttUrl")?.into(),
+        Ok(RelayCredential {
+            ws_url: string_field(credential, "wsUrl")?.into(),
             username: string_field(credential, "username")?.into(),
             password: password.into(),
             node_id: string_field(credential, "nodeId")?.into(),
@@ -429,6 +624,21 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
     STANDARD
         .decode(value)
         .or_else(|_| URL_SAFE_NO_PAD.decode(value))
+}
+
+async fn parse_candidates_response(
+    response: reqwest::Response,
+) -> Result<Vec<CandidateNode>, CloudError> {
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|_| CloudError::Protocol("Hub candidates response is invalid".into()))?;
+    let candidates = payload
+        .get("candidates")
+        .cloned()
+        .ok_or_else(|| CloudError::Protocol("Hub candidates field is missing".into()))?;
+    serde_json::from_value(candidates)
+        .map_err(|_| CloudError::Protocol("Hub candidates list is invalid".into()))
 }
 
 fn check_response(
@@ -589,9 +799,9 @@ mod tests {
             },
             "credential": {
                 "hostId": HOST,
-                "mqttUrl": "mqtts://access.test:443",
+                "wsUrl": "wss://access.test/v1/ws",
                 "username": format!("host:{HOST}"),
-                "password": "broker-fixture",
+                "password": "relay-fixture",
                 "nodeId": "node-1",
                 "incarnation": "incarnation-1",
                 "authorityPublicKey": STANDARD.encode([1; 32]),
@@ -675,7 +885,7 @@ mod tests {
         assert_eq!(credential.issuer, origin);
         assert_eq!(credential.access_origin, origin);
         assert_eq!(credential.authority_verification_key(), Some([1; 32]));
-        assert!(!format!("{credential:?}").contains("broker-fixture"));
+        assert!(!format!("{credential:?}").contains("relay-fixture"));
         client.disable_host(BEARER).await.unwrap();
         server.await.unwrap();
     }
@@ -905,5 +1115,80 @@ mod tests {
         assert!(validate_origin("https://user:pass@account.test", true).is_err());
         assert!(validate_origin("https://account.test/#fragment", true).is_err());
         assert!(validate_origin("not a URL", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_candidates_and_route_check_stay_and_switch() {
+        let (client, listener, origin, identity) = fixture().await;
+        let origin_for_server = origin.clone();
+        let server = tokio::spawn(async move {
+            // 1. Two healthz probes for node-1
+            for _ in 0..PROBES_PER_CANDIDATE {
+                let (req, socket) = receive(&listener).await;
+                assert!(req.line.starts_with("GET /healthz "));
+                respond(socket, "200 OK", &json!({"status": "ok"})).await;
+            }
+            // 2. route-check returning stay
+            let (req, socket) = receive(&listener).await;
+            assert!(req.line.starts_with("POST /api/v1/hub/route-check "));
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "action": "stay",
+                    "reason": "hysteresis",
+                    "candidates": [{"nodeId": "node-1", "regionId": "region-1", "httpsUrl": origin_for_server}]
+                }),
+            )
+            .await;
+            // 3. route-check returning switch + target enrollment
+            let (req, socket) = receive(&listener).await;
+            assert!(req.line.starts_with("POST /api/v1/hub/route-check "));
+            let auth_payload = authorization(&origin_for_server, &identity);
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "action": "switch",
+                    "reason": "better_node",
+                    "authorization": auth_payload["authorization"],
+                    "target": auth_payload["route"],
+                    "candidates": []
+                }),
+            )
+            .await;
+            // 4. Access enrollment on target node
+            let (req, socket) = receive(&listener).await;
+            assert!(req.line.starts_with("POST /v1/enrollments/hosts "));
+            respond(socket, "200 OK", &access_response()).await;
+        });
+
+        let cands = vec![CandidateNode {
+            node_id: "node-1".into(),
+            region_id: "region-1".into(),
+            https_url: origin.clone(),
+        }];
+        let probes = client.probe_candidates(&cands).await;
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].node_id, "node-1");
+        assert!(probes[0].rtt_ms >= 1);
+
+        let stay = client
+            .check_route(&origin, "workspace-1", 0, 0, &probes)
+            .await
+            .expect("stay decision");
+        assert!(matches!(stay, RouteCheckDecision::Stay { reason, .. } if reason == "hysteresis"));
+
+        let switched = client
+            .check_route(&origin, "workspace-1", 0, 0, &probes)
+            .await
+            .expect("switch decision");
+        assert!(matches!(
+            switched,
+            RouteCheckDecision::Switch { reason, credential, .. }
+                if reason == "better_node" && credential.node_id == "node-1"
+        ));
+
+        server.await.unwrap();
     }
 }

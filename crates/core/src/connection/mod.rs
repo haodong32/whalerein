@@ -1,19 +1,19 @@
 //! One device connection per Host.
 //!
-//! The device subscribes to exactly one topic per Host
-//! (`whalerein/v1/h/<host>/d/<device>/event`); every session's frames arrive
-//! there. A connection therefore belongs to the Host, not to a session:
-//! sessions attach to it, read the frames tagged with their session id, and
-//! detach without disturbing it.
+//! The device subscribes to the target Host's channels over WebSocket
+//! (`host/<host>/device/<device>/event` and control lanes); every session's
+//! frames arrive there. A connection therefore belongs to the Host, not to a
+//! session: sessions attach to it, read the frames tagged with their session
+//! id, and detach without disturbing it.
 //!
 //! ```text
-//! Connecting -> Connected (broker session and subscriptions acknowledged)
-//! Connected -> Reconnecting (broker dropped) -> Connecting ...
+//! Connecting -> Connected (WebSocket connected and host channels subscribed)
+//! Connected -> Reconnecting (WebSocket dropped) -> Connecting ...
 //! any -> Offline { code } (terminal: TLS, credentials, revocation)
 //! ```
 //!
-//! `Connected` requires the broker to acknowledge the control and live
-//! subscriptions; reaching HTTPS alone never counts.
+//! `Connected` requires the relay to acknowledge the control and live
+//! channel subscriptions; reaching HTTPS alone never counts.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -26,7 +26,8 @@ use tokio::task::JoinHandle;
 use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
 
 use crate::access::{
-    DeliveryClass, DeviceMqttClient, MqttConnectionEvent, MqttSettings, PublisherSlot, QueryReply,
+    DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, RequestLaneClient, RequestLaneSlot,
+    WsConnectionEvent, WsSettings,
 };
 use crate::api::{Cancellation, CoreError, CoreResult};
 use crate::diagnostics::journal::Diagnostics;
@@ -74,13 +75,28 @@ fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) type RouteRefreshFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
 /// Inputs a connection needs. Owned data only: a connection never holds the
 /// `Core` that owns the registry, so the two cannot keep each other alive.
 pub(crate) struct ConnectionInput {
     pub host_id: String,
     pub device_id: String,
-    pub settings: MqttSettings,
+    pub settings: WsSettings,
     pub token: String,
+    /// Asynchronous permit source for proactive renewal and in-band
+    /// reauthentication. Present for managed Cloud sessions; absent for
+    /// standalone device tokens.
+    pub permit_refresh: Option<crate::access::ws::PermitRefreshFn>,
+    /// Server-issued expiry (Unix seconds) of the initial permit. Enables the
+    /// proactive renewal schedule.
+    pub permit_expires_at: Option<u64>,
+    /// Best-effort async route check invoked on disconnect for Cloud sessions.
+    /// Returns `true` if the Host migrated to a new Access node and this stale
+    /// connection should stop so the caller reconnects to the updated route.
+    pub route_refresh: Option<RouteRefreshFn>,
     pub cloud_session: Option<String>,
     pub runtime: Arc<Runtime>,
     pub diagnostics: Arc<Diagnostics>,
@@ -235,7 +251,7 @@ impl QueryWaiters {
         true
     }
 
-    /// Fail every waiter, for example because the broker session ended. Safe
+    /// Fail every waiter, for example because the WebSocket session ended. Safe
     /// reads may reissue with their remaining caller deadline.
     fn fail_all(&self, failure: &impl Fn() -> CoreError) {
         let entries = std::mem::take(&mut *self.entries.lock().expect("query waiters"));
@@ -382,17 +398,17 @@ pub(crate) struct HostConnection {
     task: Mutex<Option<JoinHandle<()>>>,
     running: AtomicBool,
     queue_bytes: usize,
-    /// Broker session generation. It advances on every CONNACK and fences
+    /// WebSocket connection generation. Advances on every reconnect and fences
     /// waiters created under an older session.
     generation: AtomicU64,
+    /// Generation that installed the channel currently cached in the Runtime.
+    /// Zero means no channel has been installed through this connection.
+    channel_generation: AtomicU64,
     queries: QueryWaiters,
     notices: Arc<NoticeWaiters>,
     publisher: Arc<PublisherSlot>,
+    request_lane: Arc<RequestLaneSlot>,
     bench: Arc<BenchContext>,
-    /// The target connection stamp observed for the current generation. Core
-    /// does not know its own broker connection id; it validates that every
-    /// reply for a generation is addressed to the same target.
-    target: Mutex<Option<(u64, String)>>,
 }
 
 impl HostConnection {
@@ -411,17 +427,23 @@ impl HostConnection {
             running: AtomicBool::new(true),
             queue_bytes: input.queue_bytes,
             generation: AtomicU64::new(0),
+            channel_generation: AtomicU64::new(0),
             queries: QueryWaiters::default(),
             notices: Arc::new(NoticeWaiters::default()),
             publisher: Arc::new(PublisherSlot::default()),
+            request_lane: Arc::new(RequestLaneSlot::default()),
             bench: input.diagnostics.bench().clone(),
-            target: Mutex::new(None),
         });
         connection.set_state(ConnectionState::Connecting);
         let owner = Arc::downgrade(&connection);
         let publisher = connection.publisher.clone();
-        *connection.task.lock().expect("connection task") =
-            Some(tokio::spawn(Self::run(owner, input, publisher)));
+        let request_lane = connection.request_lane.clone();
+        *connection.task.lock().expect("connection task") = Some(tokio::spawn(Self::run(
+            owner,
+            input,
+            publisher,
+            request_lane,
+        )));
         connection
     }
 
@@ -437,6 +459,11 @@ impl HostConnection {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Live durable request-lane handle for this connection, when running.
+    pub(crate) fn request_lane(&self) -> Option<RequestLaneClient> {
+        self.request_lane.get()
+    }
+
     pub(crate) fn host_id(&self) -> &str {
         &self.host_id
     }
@@ -445,9 +472,19 @@ impl HostConnection {
         &self.device_id
     }
 
-    /// The current broker session generation. Zero means no session yet.
+    /// The current WebSocket session generation. Zero means no session yet.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Record the generation whose transport carried the current handshake. A
+    /// later generation means the cached channel belongs to a dead connection.
+    pub(crate) fn note_channel_generation(&self, generation: u64) {
+        self.channel_generation.store(generation, Ordering::SeqCst);
+    }
+
+    pub(crate) fn channel_generation(&self) -> u64 {
+        self.channel_generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -478,14 +515,13 @@ impl HostConnection {
         }
         let exchange = async {
             self.wait_ready(cancellation).await?;
-            let publisher = self
-                .publisher
-                .get()
-                .ok_or_else(|| CoreError::Unavailable("MQTT query lane is not ready".into()))?;
+            let publisher = self.publisher.get().ok_or_else(|| {
+                CoreError::Unavailable("WebSocket query lane is not ready".into())
+            })?;
             let generation = self.generation();
             if generation == 0 {
                 return Err(CoreError::Unavailable(
-                    "MQTT query lane is not ready".into(),
+                    "WebSocket query lane is not ready".into(),
                 ));
             }
             let (_registration, receiver) =
@@ -501,7 +537,7 @@ impl HostConnection {
             _ = cancellation.cancelled() => Err(CoreError::Cancelled),
             _ = tokio::time::sleep(Duration::from_millis(remaining as u64)) => Err(CoreError::Timeout),
         };
-        // The application deadline is authoritative even when the broker
+        // The application deadline is authoritative even when the relay
         // delivered the reply late.
         match result {
             Ok(_) if crate::util::now_unix_ms() > request.expires_at_unix_ms => {
@@ -533,23 +569,9 @@ impl HostConnection {
         if crate::access::transport::require_relay_epoch(result.relay_version).is_err() {
             return true;
         }
-        // The reply must be addressed to this connection's session. Core does
-        // not know its own broker reference, so it accepts the first stamp for
-        // a generation and rejects a different one for the same generation.
-        let Some(target) = reply.target.as_deref().filter(|value| !value.is_empty()) else {
-            return true;
-        };
-        {
-            let mut observed = self.target.lock().expect("query target");
-            if observed.as_ref().is_some_and(|(generation, expected)| {
-                *generation == reply.connection_generation && expected != target
-            }) {
-                return true;
-            }
-            if self.queries.dispatch(&reply) {
-                *observed = Some((reply.connection_generation, target.to_owned()));
-            }
-        }
+        // A WebSocket reply is scoped by its channel and generation; there is
+        // no Access target stamp to compare.
+        self.queries.dispatch(&reply);
         true
     }
 
@@ -648,12 +670,8 @@ impl HostConnection {
 
     fn interrupt_subscribers(&self, failure: impl Fn() -> CoreError) {
         self.queries.fail_all(&failure);
-        for subscriber in self
-            .subscribers
-            .lock()
-            .expect("connection subscribers")
-            .iter()
-        {
+        let subscribers = self.subscribers.lock().expect("connection subscribers");
+        for subscriber in subscribers.iter() {
             *subscriber.error.lock().expect("subscriber error") = Some(failure());
             subscriber.interrupted.store(true, Ordering::SeqCst);
         }
@@ -674,12 +692,8 @@ impl HostConnection {
         } else {
             0
         };
-        for subscriber in self
-            .subscribers
-            .lock()
-            .expect("connection subscribers")
-            .iter()
-        {
+        let subscribers = self.subscribers.lock().expect("connection subscribers");
+        for subscriber in subscribers.iter() {
             let (sender, counter, depth, budget, overflow) = match class {
                 DeliveryClass::Control => (
                     &subscriber.control,
@@ -740,7 +754,7 @@ impl HostConnection {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // The transport may be blocked in a broker poll. Cancel the task
+        // The transport may be blocked in a WebSocket poll. Cancel the task
         // rather than waiting for a poll or keepalive to complete.
         if let Some(task) = task.take() {
             task.abort();
@@ -763,8 +777,13 @@ impl HostConnection {
         Some(f(&owner))
     }
 
-    async fn run(owner: Weak<Self>, input: ConnectionInput, publisher: Arc<PublisherSlot>) {
-        let mut client = DeviceMqttClient::with_diagnostics(
+    async fn run(
+        owner: Weak<Self>,
+        input: ConnectionInput,
+        publisher: Arc<PublisherSlot>,
+        request_lane: Arc<RequestLaneSlot>,
+    ) {
+        let mut client = DeviceWsClient::with_diagnostics(
             input.settings,
             &input.host_id,
             &input.device_id,
@@ -774,6 +793,17 @@ impl HostConnection {
         if let Some(session) = input.cloud_session {
             client = client.with_cloud_session(session);
         }
+        if let Some(refresh) = input.permit_refresh {
+            client = client.with_permit_refresh(refresh);
+        }
+        if let Some(expires_at) = input.permit_expires_at {
+            client = client.with_permit_expiry(expires_at);
+        }
+        let route_refresh = input.route_refresh;
+        let last_route_check_ms = Arc::new(AtomicU64::new(0));
+        let owner_for_refresh = owner.clone();
+        let client = Arc::new(client);
+        request_lane.set(RequestLaneClient::new(client.clone()));
         let result = client
             .run(
                 || {
@@ -802,48 +832,81 @@ impl HostConnection {
                 },
                 |event| {
                     Self::while_active(&owner, |owner| match event {
-                        // A broker session is ready only once every subscription
-                        // is acknowledged. Fail waiters from earlier generations.
-                        MqttConnectionEvent::Connected { generation } => {
+                        // A host connection is ready once its channels are
+                        // subscribed. Fail waiters from earlier generations.
+                        WsConnectionEvent::Connected { generation } => {
                             owner.generation.store(generation, Ordering::SeqCst);
                             owner.queries.fail_before(generation);
-                            *owner.target.lock().expect("query target") = None;
                         }
-                        MqttConnectionEvent::Subscribed { .. } => {
+                        WsConnectionEvent::Subscribed { .. } => {
                             owner.notices.reconnected();
                             owner.set_state(ConnectionState::Connected);
                         }
-                        MqttConnectionEvent::Disconnected => {
+                        WsConnectionEvent::Disconnected => {
                             owner.interrupt_subscribers(|| {
                                 CoreError::Unavailable("device connection was interrupted".into())
                             });
                             owner.set_state(ConnectionState::Reconnecting);
+                            if let Some(refresh) = route_refresh.as_ref() {
+                                const DEBOUNCE_MS: u64 = 10_000;
+                                let now = crate::util::now_unix_ms() as u64;
+                                let prev = last_route_check_ms.load(Ordering::Acquire);
+                                if now.saturating_sub(prev) >= DEBOUNCE_MS
+                                    && last_route_check_ms
+                                        .compare_exchange(
+                                            prev,
+                                            now,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    let refresh = Arc::clone(refresh);
+                                    let owner_weak = owner_for_refresh.clone();
+                                    tokio::spawn(async move {
+                                        if refresh().await {
+                                            if let Some(conn) = owner_weak.upgrade() {
+                                                conn.stop.store(true, Ordering::SeqCst);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                         }
                     });
                 },
                 Some(&publisher),
             )
             .await;
-        Self::while_active(&owner, |owner| {
-            match result {
-                Ok(()) => {
-                    owner.interrupt_subscribers(|| {
-                        CoreError::Unavailable("the host connection closed".into())
-                    });
-                    owner.set_state(ConnectionState::Offline);
-                }
-                Err(error) => {
-                    let error = CoreError::from(error);
-                    let code = error.code();
-                    owner.interrupt_subscribers(|| terminal_error(Some(code)));
-                    let _ = owner
-                        .runtime
-                        .set_state(&owner.host_id, ConnectionState::Offline);
-                    owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+        request_lane.clear();
+        // This epilogue must always run. A route hook can set `stop` while the
+        // transport is unwinding; clearing `running` must not be skipped or the
+        // registry keeps handing out a dead handle forever.
+        if let Some(owner) = owner.upgrade() {
+            let _task = owner.task.lock().expect("connection task");
+            if !owner.stop.load(Ordering::SeqCst) {
+                match result {
+                    Ok(()) => {
+                        owner.interrupt_subscribers(|| {
+                            CoreError::Unavailable("the host connection closed".into())
+                        });
+                        owner.set_state(ConnectionState::Offline);
+                    }
+                    Err(error) => {
+                        let error = CoreError::from(error);
+                        let code = error.code();
+                        owner.interrupt_subscribers(|| terminal_error(Some(code)));
+                        let _ = owner
+                            .runtime
+                            .set_state(&owner.host_id, ConnectionState::Offline);
+                        owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+                    }
                 }
             }
+            // Even when an explicit stop already published Disconnected, this
+            // unconditional clear is what makes the handle non-running.
             owner.running.store(false, Ordering::SeqCst);
-        });
+        }
     }
 }
 
@@ -871,11 +934,11 @@ fn terminal_error(code: Option<&str>) -> CoreError {
     }
 }
 
-/// Start one connection against an in-process test broker. The caller owns
+/// Start one connection against an in-process test WebSocket server. The caller owns
 /// the returned handle; dropping it stops the transport.
 #[cfg(test)]
 pub(crate) fn test_connection(
-    settings: MqttSettings,
+    settings: WsSettings,
     host_id: &str,
     device_id: &str,
     token: &str,
@@ -887,6 +950,9 @@ pub(crate) fn test_connection(
             device_id: device_id.to_owned(),
             settings,
             token: token.to_owned(),
+            permit_refresh: None,
+            permit_expires_at: None,
+            route_refresh: None,
             cloud_session: None,
             runtime: Arc::new(Runtime::new()),
             diagnostics: Arc::new(Diagnostics::default()),

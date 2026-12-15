@@ -22,7 +22,6 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
@@ -45,15 +44,15 @@ type configValues struct {
 	publicPort   int
 	internalPort int
 	databaseURL  string
-	brokerURL    string
+	wsURL        string
 	logLevel     string
 	cleanup      string
 }
 
 func writeConfig(t *testing.T, values configValues) string {
 	t.Helper()
-	if values.brokerURL == "" {
-		values.brokerURL = "tcp://127.0.0.1:1"
+	if values.wsURL == "" {
+		values.wsURL = "ws://127.0.0.1:1/v1/ws"
 	}
 	if values.logLevel == "" {
 		values.logLevel = "error"
@@ -63,33 +62,18 @@ func writeConfig(t *testing.T, values configValues) string {
 	}
 	body := fmt.Sprintf(`
 listen: "127.0.0.1:%d"
-internal_listen: "127.0.0.1:%d"
 public_url: "https://access.example.com"
 database_path: "%s"
 admin_token: "admin-token-value"
 host_provisioning_token: "host-token-value"
-broker:
-  url: "%s"
-  client_id: "whalerein-access"
-  username: "access"
-  password: "broker-password-value"
-  connect_timeout: 100ms
+ws:
+  public_url: "%s"
   publish_timeout: 100ms
-  keep_alive: 5s
-  reconnect_min: 10ms
-  reconnect_max: 50ms
-line:
-  policy_ttl: 10s
-  reconcile_interval: 1s
-  heartbeat_interval: 5s
-  operation_timeout: 1s
 admission:
   max_entries: 1000
   ttl: 1m
   load_timeout: 100ms
   max_background_loads: 16
-internal:
-  callback_token: "internal-token-value"
 http:
   read_header_timeout: 1s
   read_timeout: 5s
@@ -109,8 +93,6 @@ requests:
   batch_size: 5
 revocation:
   ack_timeout: 100ms
-presence:
-  cache_ttl: 10s
 cleanup:
   interval: %s
   pairing_token_retention: 1h
@@ -121,7 +103,7 @@ protocol:
   version: 1
 log:
   level: "%s"
-`, values.publicPort, values.internalPort, values.databaseURL, values.brokerURL, values.cleanup, values.logLevel)
+`, values.publicPort, values.databaseURL, values.wsURL, values.cleanup, values.logLevel)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -170,17 +152,12 @@ func TestCheckConfigReportsMissingEnvironmentVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(`
 listen: "127.0.0.1:1"
-internal_listen: "127.0.0.1:2"
 public_url: "https://access.example.com"
 database_path: "${MISSING_DATABASE_URL}"
 admin_token: "a"
 host_provisioning_token: "b"
-broker:
-  url: "tcp://127.0.0.1:1883"
-  username: "access"
-  password: "c"
-internal:
-  callback_token: "d"
+ws:
+  public_url: "ws://127.0.0.1:8443/v1/ws"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +311,7 @@ func TestRunReportsObservationOutletFailure(t *testing.T) {
 	}
 }
 
-func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
+func TestRunServerReportsTransportConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	missing := config.Config{}
 	missing.External.ControlURL = "https://central.example"
@@ -342,22 +319,18 @@ func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
 	if err := runServerWithStore(context.Background(), missing, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "open store") {
 		t.Fatalf("incomplete sync config error = %v", err)
 	}
-	complete := config.Config{}
-	complete.External.ControlURL = "https://central.example"
-	complete.External.NodeID = "node-a"
-	complete.External.NodeToken = "node-token"
-	complete.External.Incarnation = "inc-1"
-	complete.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), complete, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure broker") {
-		t.Fatalf("sync startup error = %v", err)
+	// The transport validates its keepalive bounds before serving, and an empty
+	// dedicated listener is the deployment shape now that the transport mounts
+	// on the public HTTPS handler.
+	unusable := config.Default()
+	unusable.DatabasePath = filepath.Join(t.TempDir(), "access.db")
+	unusable.WS.PingInterval = config.Duration(time.Second)
+	unusable.WS.IdleTimeout = config.Duration(time.Millisecond)
+	if err := runServerWithStore(context.Background(), unusable, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "ws transport") {
+		t.Fatalf("unusable transport startup error = %v", err)
 	}
-	// A missing credential disables the sync channel instead of failing
-	// startup; there is no separate control client to validate.
-	invalid := complete
-	invalid.External.NodeToken = ""
-	invalid.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), invalid, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure broker") {
-		t.Fatalf("disabled sync startup error = %v", err)
+	if config.Default().WS.Listen != "" {
+		t.Fatal("the default deployment shape must not require a dedicated ws listener")
 	}
 }
 
@@ -468,11 +441,11 @@ func TestEarliestSessionExpiryMetricUsesTheStoreAggregate(t *testing.T) {
 		t.Fatalf("empty expiry = %v", got)
 	}
 	expires := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	if err := data.InstallDeviceSession(ctx, store.DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, store.DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{1}, 32), Revision: 1, ExpiresAt: expires,
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if got := earliestSessionExpiryUnix(data); got != float64(expires.Unix()) {
@@ -488,16 +461,6 @@ func TestPendingRouteMetricHandlesNilAndQueue(t *testing.T) {
 	if got := pendingRoutes(service); got != 0 {
 		t.Fatalf("empty pending = %v", got)
 	}
-}
-
-func TestRunAuthorityWorkerRequiresCompleteConfiguration(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	runAuthorityWorker(ctx, nil, nil, nil, nil, nil, config.Config{}, nil)
-	runAuthorityWorker(ctx, &authority.SyncIssuer{}, nil, nil, nil, nil, config.Config{}, nil)
-	cfg := config.Config{}
-	cfg.External.SessionEnvironment = "production"
-	runAuthorityWorker(ctx, &authority.SyncIssuer{}, nil, nil, nil, nil, cfg, nil)
 }
 
 func TestAuthorityPublicKeyAcceptsEmptyAndConfiguredTrust(t *testing.T) {

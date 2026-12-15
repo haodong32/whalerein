@@ -3,7 +3,7 @@
 
 The validator starts a fresh stack, pairs the repository CLI through the real
 Access, Rust Host and DSH App Server path, exercises history, idle/steer/queue sends, approval
-resolution, stop, Access/broker recovery, and verified teardown. It writes
+resolution, stop, Access/relay recovery, and verified teardown. It writes
 redacted evidence under `.local-docs/acceptance/add-ios-client/`.
 
 Usage (from the repository root, after building the CLI):
@@ -410,7 +410,7 @@ def main() -> int:
         )
         control_checked = True
 
-        for target in ("access", "broker"):
+        for target in ("access", "ws"):
             restarted = stack("restart", target, timeout=180)
             recorder.add(
                 f"restart {target}",

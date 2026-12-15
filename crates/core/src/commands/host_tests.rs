@@ -452,3 +452,74 @@ fn await_command_result_without_notices_does_not_busy_spin_after_backoff() {
         .expect("await_command_result busy-spun instead of sleeping after backoff exhaustion");
     assert!(completed);
 }
+
+#[tokio::test]
+async fn production_request_lane_fails_closed_without_a_live_connection() {
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:9").unwrap(), None).unwrap());
+    let cache = Arc::new(Cache::open_in_memory([9u8; 32]).unwrap());
+    let service = CommandService::new(access, cache)
+        .with_connections(Arc::new(crate::connection::HostConnections::new()));
+    let request = build_request(
+        "r-1",
+        "host-1",
+        "d-1",
+        RequestKind::Command,
+        "c-1",
+        vec![1; 32],
+        now_unix_ms() + 60_000,
+        "ch-1",
+        Vec::new(),
+    );
+    let error = service
+        .submit_on_lane(&request, Instant::now() + Duration::from_secs(1))
+        .await
+        .expect_err("a shared connection without a live lane must fail closed");
+    assert!(
+        error.is_retryable_transport(),
+        "missing lane must be retryable: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn production_request_lane_waits_for_a_reconnecting_generation() {
+    let connections = Arc::new(crate::connection::HostConnections::new());
+    connections.connect(crate::connection::ConnectionInput {
+        host_id: "host-1".into(),
+        device_id: "d-1".into(),
+        settings: crate::access::WsSettings::parse("ws://127.0.0.1:9").unwrap(),
+        token: "test".into(),
+        permit_refresh: None,
+        permit_expires_at: None,
+        route_refresh: None,
+        cloud_session: None,
+        runtime: Arc::new(Runtime::new()),
+        diagnostics: Arc::new(crate::diagnostics::journal::Diagnostics::default()),
+        queue_bytes: 64 * 1024,
+    });
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:9").unwrap(), None).unwrap());
+    let cache = Arc::new(Cache::open_in_memory([9u8; 32]).unwrap());
+    let service = CommandService::new(access, cache).with_connections(connections);
+    let request = build_request(
+        "r-1",
+        "host-1",
+        "d-1",
+        RequestKind::Command,
+        "c-1",
+        vec![1; 32],
+        now_unix_ms() + 60_000,
+        "ch-1",
+        Vec::new(),
+    );
+    let started = Instant::now();
+    let error = service
+        .submit_on_lane(&request, Instant::now() + Duration::from_millis(300))
+        .await
+        .expect_err("a reconnect window that never subscribes must time out");
+    assert_eq!(error.kind, crate::access::AccessErrorKind::WaitTimeout);
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "lane acquisition must wait for the next generation instead of failing fast"
+    );
+}

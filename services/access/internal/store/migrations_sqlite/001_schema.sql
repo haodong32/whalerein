@@ -1,6 +1,6 @@
 -- SQLite schema for one Access node.
--- Generated from the reviewed PostgreSQL migrations; timestamps are Unix milliseconds.
--- This is the single runtime schema: Access opens no PostgreSQL connection.
+-- Single clean runtime schema; timestamps are Unix milliseconds.
+-- Access opens no PostgreSQL connection.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS device_sessions (
     key_fingerprint text,
     authority_revision text,
     credential_hash BLOB,
+    proof_public_key BLOB,
     revision INTEGER NOT NULL,
     expires_at INTEGER,
     revoked INTEGER DEFAULT 0 NOT NULL,
@@ -57,8 +58,8 @@ CREATE TABLE IF NOT EXISTS external_enrollments (
     workspace_id text NOT NULL,
     enrollment_revision text NOT NULL,
     host_signing_public_key BLOB NOT NULL,
-    host_noise_public_key BLOB NOT NULL,
-    broker_credential_hash BLOB NOT NULL,
+    host_pq_public_key BLOB NOT NULL,
+    relay_credential_hash BLOB NOT NULL,
     operation_id text NOT NULL,
     state text DEFAULT 'enrollment_pending',
     created_at INTEGER DEFAULT (unixepoch()*1000) NOT NULL,
@@ -138,7 +139,33 @@ CREATE TABLE IF NOT EXISTS pairing_outcomes (
     host_confirmed INTEGER DEFAULT 0 NOT NULL,
     commit_binding_verified INTEGER DEFAULT 0 NOT NULL,
     host_confirmation_verified INTEGER DEFAULT 0 NOT NULL,
+    grant_id text,
     PRIMARY KEY (claim_id)
+);
+
+CREATE TABLE IF NOT EXISTS pairing_evidence (
+    operation_id text NOT NULL,
+    request_id text NOT NULL,
+    token_hash BLOB NOT NULL,
+    host_id text NOT NULL,
+    device_id text NOT NULL,
+    fingerprint text NOT NULL,
+    auth_hash BLOB NOT NULL,
+    protocol_version INTEGER NOT NULL,
+    notice BLOB NOT NULL,
+    result BLOB,
+    status text NOT NULL DEFAULT 'received',
+    error_code INTEGER NOT NULL DEFAULT 0,
+    error_message text NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_forward_at INTEGER NOT NULL,
+    device_session_id text,
+    device_session_authority text,
+    trace_id text NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (operation_id)
 );
 
 CREATE TABLE IF NOT EXISTS host_proof_nonces (
@@ -165,6 +192,17 @@ CREATE TABLE IF NOT EXISTS hosts (
     created_at INTEGER DEFAULT (unixepoch()*1000) NOT NULL,
     updated_at INTEGER DEFAULT (unixepoch()*1000) NOT NULL,
     authorization_public_key BLOB,
+    display_name TEXT NOT NULL DEFAULT '',
+    os_family TEXT NOT NULL DEFAULT '',
+    summary_authority_id TEXT NOT NULL DEFAULT '',
+    summary_display_name TEXT NOT NULL DEFAULT '',
+    summary_generation INTEGER NOT NULL DEFAULT 0,
+    summary_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+    summary_received_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+    agent_count INTEGER NOT NULL DEFAULT 0,
+    connected_clients INTEGER NOT NULL DEFAULT 0,
+    hybrid_authorization_public_key BLOB
+        CHECK (hybrid_authorization_public_key IS NULL OR length(hybrid_authorization_public_key) = 1984),
     PRIMARY KEY (host_id)
 );
 
@@ -197,6 +235,12 @@ CREATE TABLE IF NOT EXISTS pairing_operations (
     PRIMARY KEY (claim_id)
 );
 
+CREATE TABLE IF NOT EXISTS pending_pairing_approvals (
+    claim_id TEXT PRIMARY KEY REFERENCES pairing_operations(claim_id) ON DELETE CASCADE,
+    finish_hash BLOB NOT NULL,
+    status INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pairing_tokens (
     token_hash BLOB NOT NULL,
     host_id text NOT NULL,
@@ -214,12 +258,12 @@ CREATE TABLE IF NOT EXISTS requests (
     host_id text NOT NULL,
     device_id text NOT NULL,
     command_id text DEFAULT '',
-    payload_digest BLOB DEFAULT '\x',
+    payload_digest BLOB DEFAULT (x''),
     kind INTEGER NOT NULL,
     protocol_version INTEGER DEFAULT 0 NOT NULL,
     status text NOT NULL,
-    request_body BLOB DEFAULT '\x',
-    result_body BLOB DEFAULT '\x',
+    request_body BLOB DEFAULT (x''),
+    result_body BLOB DEFAULT (x''),
     error_code INTEGER DEFAULT 0 NOT NULL,
     error_message text DEFAULT '',
     channel_id text DEFAULT '',
@@ -236,9 +280,6 @@ CREATE TABLE IF NOT EXISTS requests (
     forward_provenance_known INTEGER DEFAULT 0 NOT NULL,
     client_lease_until INTEGER,
     client_lease_state text DEFAULT 'live',
-    cancel_pending INTEGER DEFAULT 0 NOT NULL,
-    cancel_published_at INTEGER,
-    cancel_attempts INTEGER DEFAULT 0 NOT NULL,
     device_session_id text,
     device_session_authority text,
     grant_generation INTEGER,
@@ -246,8 +287,8 @@ CREATE TABLE IF NOT EXISTS requests (
     device_revocation_generation INTEGER,
     result_limit_bytes INTEGER,
     relay_version INTEGER DEFAULT 0 NOT NULL,
-    body_reference BLOB DEFAULT '\x',
-    result_reference BLOB DEFAULT '\x',
+    body_reference BLOB DEFAULT (x''),
+    result_reference BLOB DEFAULT (x''),
     notice_pending INTEGER DEFAULT 0 NOT NULL,
     notice_attempts INTEGER DEFAULT 0 NOT NULL,
     notice_next_attempt INTEGER,
@@ -294,11 +335,68 @@ CREATE TABLE IF NOT EXISTS temporary_ciphertext_objects (
     enrollment_generation INTEGER,
     connection_ref text DEFAULT '',
     issued_at INTEGER,
+    backend TEXT NOT NULL DEFAULT 'access-http',
+    upload_id TEXT NOT NULL DEFAULT '',
+    upload_key TEXT NOT NULL DEFAULT '',
+    destination TEXT NOT NULL DEFAULT '',
+    part_manifest BLOB,
+    attachment_scope TEXT NOT NULL DEFAULT '',
+    attachment_fence_generation INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (object_id)
 );
 
+CREATE TABLE IF NOT EXISTS attachment_fences (
+    host_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (host_id, scope)
+);
+
+CREATE TABLE IF NOT EXISTS pending_routes (
+    host_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch()*1000)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_blocks (
+    workspace_id TEXT NOT NULL,
+    meter TEXT NOT NULL,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    until_ms INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, meter)
+);
+
+CREATE TABLE IF NOT EXISTS object_download_charges (
+    object_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (object_id, device_id)
+);
+
+-- The revocation cursor tracks the highest Central revocation log sequence
+-- applied on this node and when freshness was last proven. A node that cannot
+-- refresh it within the configured window refuses new managed connections.
+CREATE TABLE IF NOT EXISTS revocation_cursor (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    seq               INTEGER NOT NULL DEFAULT 0 CHECK (seq >= 0),
+    synced_at_unix_ms INTEGER NOT NULL DEFAULT 0 CHECK (synced_at_unix_ms >= 0)
+);
+
+INSERT OR IGNORE INTO revocation_cursor (id, seq, synced_at_unix_ms) VALUES (1, 0, 0);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS attachment_fences_updated_at_idx ON attachment_fences (updated_at);
+CREATE INDEX IF NOT EXISTS attachment_fences_host_updated_idx ON attachment_fences (host_id, updated_at);
 CREATE INDEX IF NOT EXISTS cloud_pairing_outcomes_auth_idx ON pairing_outcomes (device_id, auth_hash) WHERE (length(token_hash) = 33);
 CREATE INDEX IF NOT EXISTS cloud_pairing_outcomes_grant_idx ON pairing_outcomes (host_id, device_id, grant_generation) WHERE (length(token_hash) = 33);
+CREATE INDEX IF NOT EXISTS device_sessions_revoked ON device_sessions (revoked) WHERE revoked = 1;
+CREATE INDEX IF NOT EXISTS device_sessions_device_workspace ON device_sessions (device_id, workspace_id) WHERE revoked = 0;
 CREATE INDEX IF NOT EXISTS external_device_revocations_generation ON external_device_revocations (host_id, generation, device_id);
 CREATE INDEX IF NOT EXISTS external_enrollments_workspace ON external_enrollments (workspace_id, state);
 CREATE INDEX IF NOT EXISTS external_operations_host ON external_operations (host_id, operation_id);
@@ -307,9 +405,13 @@ CREATE INDEX IF NOT EXISTS grants_device_idx ON grants (device_id);
 CREATE INDEX IF NOT EXISTS grants_pending_revocation_idx ON grants (host_id) WHERE ((revoked_at IS NOT NULL) AND (replayed_at IS NULL));
 CREATE INDEX IF NOT EXISTS host_proof_nonces_created_at ON host_proof_nonces (created_at);
 CREATE INDEX IF NOT EXISTS host_signature_replays_created_at ON host_signature_replays (created_at);
+CREATE INDEX IF NOT EXISTS object_download_charges_expiry ON object_download_charges (expires_at);
+CREATE INDEX IF NOT EXISTS owner_pairing_outcomes_auth_idx ON pairing_outcomes (device_id, auth_hash) WHERE grant_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS owner_pairing_outcomes_grant_idx ON pairing_outcomes (host_id, device_id, grant_generation, grant_id) WHERE grant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS pairing_evidence_request ON pairing_evidence (request_id);
+CREATE INDEX IF NOT EXISTS pairing_evidence_due ON pairing_evidence (status, next_forward_at);
 CREATE INDEX IF NOT EXISTS pairing_operations_expiry ON pairing_operations (expires_at);
 CREATE INDEX IF NOT EXISTS pairing_tokens_expiry_idx ON pairing_tokens (expires_at);
-CREATE INDEX IF NOT EXISTS requests_cancel_pending ON requests (client_lease_until, request_id) WHERE cancel_pending;
 CREATE INDEX IF NOT EXISTS requests_client_lease_due ON requests (client_lease_until, request_id) WHERE ((client_lease_state = 'live') AND (client_lease_until IS NOT NULL));
 CREATE UNIQUE INDEX IF NOT EXISTS requests_command_unique ON requests (host_id, device_id, command_id) WHERE (command_id <> '');
 CREATE INDEX IF NOT EXISTS requests_device_session_live ON requests (device_session_id) WHERE ((device_session_id IS NOT NULL) AND (client_lease_state = 'live'));
@@ -327,8 +429,9 @@ CREATE INDEX IF NOT EXISTS temporary_ciphertext_objects_query_scope_idx ON tempo
 CREATE INDEX IF NOT EXISTS temporary_ciphertext_objects_scope_idx ON temporary_ciphertext_objects (host_id, purpose, request_id, message_id, event_id, part_id) WHERE (state IN ('reserved', 'ready'));
 CREATE INDEX IF NOT EXISTS temporary_ciphertext_objects_stale_idx ON temporary_ciphertext_objects (updated_at, object_id) WHERE (state = 'reserved');
 CREATE INDEX IF NOT EXISTS temporary_ciphertext_objects_tombstone_idx ON temporary_ciphertext_objects (updated_at, object_id) WHERE (state = 'deleted');
+CREATE INDEX IF NOT EXISTS workspace_blocks_active ON workspace_blocks (meter, blocked, until_ms);
 
-
+-- Views & Triggers
 CREATE VIEW IF NOT EXISTS grant_authority AS
 SELECT host_id,
     device_id,
@@ -346,12 +449,12 @@ SELECT host_id,
              JOIN external_enrollments e ON ((e.host_id = r.host_id)))
           WHERE ((r.host_id = g.host_id) AND (r.device_id = g.device_id) AND (r.generation = e.generation))))) AND (NOT (EXISTS ( SELECT 1
            FROM pairing_outcomes p
-          WHERE ((p.host_id = g.host_id) AND (p.device_id = g.device_id) AND (p.grant_generation = g.grant_generation) AND (length(p.token_hash) = 33) AND (NOT (p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified))))))) AS active
+          WHERE ((p.host_id = g.host_id) AND (p.device_id = g.device_id) AND (p.grant_generation = g.grant_generation) AND (length(p.token_hash) = 33 OR p.grant_id IS NOT NULL) AND (NOT (p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified))))))) AS active
    FROM grants g;
 
 CREATE TRIGGER IF NOT EXISTS session_pairing_activation
 BEFORE UPDATE OF host_confirmed, host_confirmation_verified ON pairing_outcomes
-FOR EACH ROW WHEN (new.host_confirmed = 1 AND new.host_confirmation_verified = 1 AND old.host_confirmation_verified = 0)
+FOR EACH ROW WHEN (new.host_confirmed = 1 AND new.host_confirmation_verified = 1 AND NOT (old.host_confirmed = 1 AND old.host_confirmation_verified = 1))
 BEGIN
     SELECT RAISE(ABORT, 'pairing session is inactive')
     WHERE EXISTS (

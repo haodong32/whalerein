@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -93,13 +94,13 @@ type ExternalEnrollment struct {
 	RevocationCount int
 }
 
-// EnrollmentCredential is the broker admission record for one enrolled Host.
+// EnrollmentCredential is the relay admission record for one enrolled Host.
 // Only the hash is stored; plaintext never enters this row.
 type EnrollmentCredential struct {
-	HostID               string
-	BrokerCredentialHash []byte
-	State                string
-	DisabledAt           *time.Time
+	HostID              string
+	RelayCredentialHash []byte
+	State               string
+	DisabledAt          *time.Time
 }
 
 // EnrollHost records one Host enrollment.
@@ -179,9 +180,9 @@ func (s *Store) EnrollHost(
 	err = scanEnrollment(tx.QueryRow(ctx, `
 		INSERT INTO external_enrollments
 			(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
-			 host_noise_public_key, broker_credential_hash, operation_id, state,
+			 host_pq_public_key, relay_credential_hash, operation_id, state,
 			 current_credential_operation_id, credential_generation)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'enrollment_pending', $8, 1)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'enrollment_pending', ?8, 1)
 		ON CONFLICT (host_id) DO NOTHING
 		RETURNING `+enrollmentColumns,
 		enrollment.HostID, admitted.WorkspaceID, admitted.EnrollmentRevision,
@@ -220,17 +221,17 @@ func (s *Store) EnrollHost(
 		}
 		err = scanEnrollment(tx.QueryRow(ctx, `
 			UPDATE external_enrollments
-			SET enrollment_revision = $2,
-			    generation = $3,
-			    host_signing_public_key = $4,
-			    host_noise_public_key = $5,
-			    broker_credential_hash = $6,
-			    operation_id = $7,
+			SET enrollment_revision = ?2,
+			    generation = ?3,
+			    host_signing_public_key = ?4,
+			    host_pq_public_key = ?5,
+			    relay_credential_hash = ?6,
+			    operation_id = ?7,
 			    state = 'enrollment_pending',
 			    disabled_at = NULL,
-			    current_credential_operation_id = $7,
+			    current_credential_operation_id = ?7,
 			    credential_generation = credential_generation + 1
-			WHERE host_id = $1
+			WHERE host_id = ?1
 			RETURNING `+enrollmentColumns,
 			enrollment.HostID, admitted.EnrollmentRevision, revisionGeneration(admitted.EnrollmentRevision),
 			enrollment.HostSigningPublicKey, enrollment.HostPqPublicKey,
@@ -245,10 +246,10 @@ func (s *Store) EnrollHost(
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations
 		SET state = 'operation_committed', outcome = 'committed', reason = '',
-		    committed_at = clock_timestamp(), updated_at = clock_timestamp(),
-		    credential_issued = true, credential_generation = $2,
-		    credential_operation_id = $1
-		WHERE operation_id = $1`, admitted.OperationID, recorded.CredentialGeneration); err != nil {
+		    committed_at = (unixepoch()*1000), updated_at = (unixepoch()*1000),
+		    credential_issued = true, credential_generation = ?2,
+		    credential_operation_id = ?1
+		WHERE operation_id = ?1`, admitted.OperationID, recorded.CredentialGeneration); err != nil {
 		return ExternalEnrollment{}, "", false, fmt.Errorf("record enrollment outcome: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -290,8 +291,8 @@ func (s *Store) AdmitOperation(ctx context.Context, operation ExternalOperation)
 			 payload_digest, state, enrollment_revision, expected_workspace_id,
 			 expected_enrollment_revision, authorization_expires_at, outcome,
 			 admitted_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'operation_admitted', $8, $9, $10, $11,
-		        'admitted', clock_timestamp(), clock_timestamp())
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'operation_admitted', ?8, ?9, ?10, ?11,
+		        'admitted', (unixepoch()*1000), (unixepoch()*1000))
 		ON CONFLICT (authorization_id) DO NOTHING
 		RETURNING operation_id`,
 		operation.OperationID, operation.AuthorizationID, operation.Purpose,
@@ -357,6 +358,135 @@ func (s *Store) Enrollment(ctx context.Context, hostID string) (ExternalEnrollme
 	return enrollment, nil
 }
 
+// ListEnrollments returns every external Host enrollment with its current
+// removal lifecycle attached using two bulk queries instead of 2N+1 per-host
+// queries.
+func (s *Store) ListEnrollments(ctx context.Context) ([]ExternalEnrollment, error) {
+	rows, err := s.poolQuery(ctx, `SELECT `+enrollmentColumns+` FROM external_enrollments ORDER BY host_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list enrollments: %w", err)
+	}
+	enrollments := make([]ExternalEnrollment, 0)
+	for rows.Next() {
+		var enrollment ExternalEnrollment
+		if err := scanEnrollment(rows, &enrollment); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan enrollment: %w", err)
+		}
+		enrollments = append(enrollments, enrollment)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("list enrollments: %w", err)
+	}
+	rows.Close()
+	if len(enrollments) == 0 {
+		return enrollments, nil
+	}
+
+	remRows, err := s.poolQuery(ctx, `
+		SELECT removal_operation_id, host_id, workspace_id, enrollment_operation_id,
+		       enrollment_revision, disabled_at, enforced_at, revocations
+		FROM external_removals
+		ORDER BY host_id, disabled_at DESC, created_at DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list latest removals: %w", err)
+	}
+	latestByHost := make(map[string]*removalRow)
+	for remRows.Next() {
+		var r removalRow
+		var revocations []byte
+		if err := remRows.Scan(
+			&r.RemovalOperationID, &r.HostID, &r.WorkspaceID,
+			&r.EnrollmentOperationID, &r.EnrollmentRevision,
+			&r.DisabledAt, &r.EnforcedAt, &revocations,
+		); err != nil {
+			remRows.Close()
+			return nil, fmt.Errorf("scan removal: %w", err)
+		}
+		if _, exists := latestByHost[r.HostID]; exists {
+			continue
+		}
+		r.Generation = revisionGeneration(r.EnrollmentRevision)
+		r.Revocations = map[string]uint64{}
+		if len(revocations) > 0 {
+			if err := json.Unmarshal(revocations, &r.Revocations); err != nil {
+				remRows.Close()
+				return nil, fmt.Errorf("decode removal revocations: %w", err)
+			}
+		}
+		remCopy := r
+		latestByHost[r.HostID] = &remCopy
+	}
+	if err := remRows.Err(); err != nil {
+		remRows.Close()
+		return nil, fmt.Errorf("list latest removals: %w", err)
+	}
+	remRows.Close()
+
+	for i := range enrollments {
+		removal := latestByHost[enrollments[i].HostID]
+		if removal != nil && removal.Generation != enrollments[i].Generation {
+			removal = nil
+		}
+		applyRemoval(&enrollments[i], removal)
+	}
+	return enrollments, nil
+}
+
+// EvictEnrollments deletes local external_enrollments rows for Hosts that
+// Central has confirmed are now routed to another Access node.
+func (s *Store) EvictEnrollments(ctx context.Context, hostIDs []string) (int64, error) {
+	if len(hostIDs) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin evict enrollments: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var total int64
+	for _, hostID := range hostIDs {
+		if hostID == "" {
+			continue
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM external_enrollments WHERE host_id = ?1`, hostID)
+		if err != nil {
+			return 0, fmt.Errorf("evict enrollment %s: %w", hostID, err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM external_operations WHERE host_id = ?1`, hostID); err != nil {
+			return 0, fmt.Errorf("evict operations %s: %w", hostID, err)
+		}
+		total += tag.RowsAffected()
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit evict enrollments: %w", err)
+	}
+	return total, nil
+}
+
+// RecordForeignDeviceRevocation persists a generation-0 revocation tombstone
+// for a (host_id, device_id) pair when the Host is not yet enrolled on this
+// Access node. If the Host later migrates onto this node, the tombstone fences
+// the revoked device immediately at the relay layer.
+func (s *Store) RecordForeignDeviceRevocation(ctx context.Context, hostID, deviceID string, at time.Time) error {
+	if hostID == "" || deviceID == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	_, err := s.db.Exec(ctx, `
+		INSERT INTO external_device_revocations (host_id, device_id, revoked_at, generation)
+		VALUES (?1, ?2, ?3, 0)
+		ON CONFLICT (host_id, device_id, generation) DO NOTHING`,
+		hostID, deviceID, at.UTC())
+	if err != nil {
+		return fmt.Errorf("record foreign device revocation: %w", err)
+	}
+	return nil
+}
+
 func higherRevision(candidate, current string) bool {
 	candidateValue, candidateErr := strconv.ParseUint(candidate, 10, 64)
 	currentValue, currentErr := strconv.ParseUint(current, 10, 64)
@@ -375,7 +505,7 @@ func revisionGeneration(revision string) int64 {
 }
 
 const enrollmentColumns = `host_id, workspace_id, enrollment_revision, host_signing_public_key,
-	       host_noise_public_key, operation_id, state, disabled_at,
+	       host_pq_public_key, operation_id, state, disabled_at,
 	       current_credential_operation_id, credential_generation`
 
 type rowScanner interface {
@@ -402,7 +532,7 @@ func scanEnrollment(row rowScanner, enrollment *ExternalEnrollment) error {
 func loadEnrollment(ctx context.Context, q querier, hostID string) (ExternalEnrollment, error) {
 	var enrollment ExternalEnrollment
 	err := scanEnrollment(q.QueryRow(ctx, `SELECT `+enrollmentColumns+`
-		FROM external_enrollments WHERE host_id = $1`, hostID), &enrollment)
+		FROM external_enrollments WHERE host_id = ?1`, hostID), &enrollment)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalEnrollment{}, ErrNotFound
 	}
@@ -412,21 +542,21 @@ func loadEnrollment(ctx context.Context, q querier, hostID string) (ExternalEnro
 	return enrollment, nil
 }
 
-// HostBrokerCredential loads the credential hash and lifecycle state for
-// broker admission. It never loads plaintext and returns ErrNotFound when no
+// HostRelayCredential loads the credential hash and lifecycle state for
+// WebSocket admission. It never loads plaintext and returns ErrNotFound when no
 // external enrollment exists for the Host.
-func (s *Store) HostBrokerCredential(ctx context.Context, hostID string) (EnrollmentCredential, error) {
+func (s *Store) HostRelayCredential(ctx context.Context, hostID string) (EnrollmentCredential, error) {
 	var credential EnrollmentCredential
 	err := s.db.QueryRow(ctx, `
-		SELECT host_id, broker_credential_hash, state, disabled_at
-		FROM external_enrollments WHERE host_id = $1`, hostID).Scan(
-		&credential.HostID, &credential.BrokerCredentialHash,
+		SELECT host_id, relay_credential_hash, state, disabled_at
+		FROM external_enrollments WHERE host_id = ?1`, hostID).Scan(
+		&credential.HostID, &credential.RelayCredentialHash,
 		&credential.State, &credential.DisabledAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EnrollmentCredential{}, ErrNotFound
 	}
 	if err != nil {
-		return EnrollmentCredential{}, fmt.Errorf("load host broker credential: %w", err)
+		return EnrollmentCredential{}, fmt.Errorf("load host relay credential: %w", err)
 	}
 	return credential, nil
 }
@@ -446,7 +576,7 @@ func (s *Store) MarkEnrollmentReady(ctx context.Context, hostID string, at time.
 
 	var enrollment ExternalEnrollment
 	err = scanEnrollment(tx.QueryRow(ctx, `UPDATE external_enrollments SET state = 'enrollment_ready'
-		WHERE host_id = $1 AND state = 'enrollment_pending' AND disabled_at IS NULL
+		WHERE host_id = ?1 AND state = 'enrollment_pending' AND disabled_at IS NULL
 		RETURNING `+enrollmentColumns, hostID), &enrollment)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A HostReady for an unknown host is a standalone Host or already
@@ -464,8 +594,8 @@ func (s *Store) MarkEnrollmentReady(ctx context.Context, hostID string, at time.
 		return ExternalEnrollment{}, false, fmt.Errorf("advance enrollment ready: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE external_operations SET outcome = 'enrollment_ready', updated_at = $2
-		WHERE operation_id = $1`, enrollment.OperationID, at); err != nil {
+		UPDATE external_operations SET outcome = 'enrollment_ready', updated_at = ?2
+		WHERE operation_id = ?1`, enrollment.OperationID, at); err != nil {
 		return ExternalEnrollment{}, false, fmt.Errorf("record enrollment readiness: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -534,9 +664,9 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 	var enrollment ExternalEnrollment
 	err = scanEnrollment(tx.QueryRow(ctx, `
 		UPDATE external_enrollments
-		SET broker_credential_hash = $2, current_credential_operation_id = $3,
+		SET relay_credential_hash = ?2, current_credential_operation_id = ?3,
 		    credential_generation = credential_generation + 1
-		WHERE host_id = $1 AND workspace_id = $4 AND enrollment_revision = $5
+		WHERE host_id = ?1 AND workspace_id = ?4 AND enrollment_revision = ?5
 		  AND disabled_at IS NULL AND state <> 'enrollment_disabled'
 		RETURNING `+enrollmentColumns,
 		operation.HostID, hashCredential(credential), admitted.OperationID,
@@ -559,10 +689,10 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations
 		SET state = 'operation_committed', outcome = 'committed', reason = '',
-		    committed_at = clock_timestamp(), updated_at = clock_timestamp(),
-		    credential_issued = true, credential_generation = $2,
-		    credential_operation_id = $1
-		WHERE operation_id = $1`, admitted.OperationID, enrollment.CredentialGeneration); err != nil {
+		    committed_at = (unixepoch()*1000), updated_at = (unixepoch()*1000),
+		    credential_issued = true, credential_generation = ?2,
+		    credential_operation_id = ?1
+		WHERE operation_id = ?1`, admitted.OperationID, enrollment.CredentialGeneration); err != nil {
 		return ExternalEnrollment{}, "", fmt.Errorf("record credential replacement outcome: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -597,7 +727,7 @@ func scanOperation(row rowScanner, operation *ExternalOperation) error {
 func loadOperationByID(ctx context.Context, q querier, operationID string) (ExternalOperation, error) {
 	var operation ExternalOperation
 	err := scanOperation(q.QueryRow(ctx, `SELECT `+operationColumns+`
-		FROM external_operations WHERE operation_id = $1`, operationID), &operation)
+		FROM external_operations WHERE operation_id = ?1 /* FOR UPDATE */`, operationID), &operation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalOperation{}, ErrNotFound
 	}
@@ -610,7 +740,7 @@ func loadOperationByID(ctx context.Context, q querier, operationID string) (Exte
 func loadOperationByAuthorization(ctx context.Context, q querier, authorizationID string) (ExternalOperation, error) {
 	var operation ExternalOperation
 	err := scanOperation(q.QueryRow(ctx, `SELECT `+operationColumns+`
-		FROM external_operations WHERE authorization_id = $1`, authorizationID), &operation)
+		FROM external_operations WHERE authorization_id = ?1`, authorizationID), &operation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalOperation{}, ErrNotFound
 	}
@@ -623,7 +753,7 @@ func loadOperationByAuthorization(ctx context.Context, q querier, authorizationI
 func loadOperationForUpdate(ctx context.Context, tx pgx.Tx, operationID string) (ExternalOperation, error) {
 	var operation ExternalOperation
 	err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+`
-		FROM external_operations WHERE operation_id = $1 FOR UPDATE`, operationID), &operation)
+		FROM external_operations WHERE operation_id = ?1 /* FOR UPDATE */`, operationID), &operation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalOperation{}, ErrNotFound
 	}
@@ -634,7 +764,7 @@ func loadOperationForUpdate(ctx context.Context, tx pgx.Tx, operationID string) 
 }
 
 func lockHostScope(ctx context.Context, tx pgx.Tx, hostID string) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-host:' || $1, 0))`, hostID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, hostID); err != nil {
 		return fmt.Errorf("lock host scope: %w", err)
 	}
 	return nil
@@ -650,8 +780,8 @@ func operationAdmissionExpired(ctx context.Context, tx pgx.Tx, operation Externa
 	}
 	var expired bool
 	if err := tx.QueryRow(ctx, `
-		SELECT clock_timestamp() >= $1
-		   AND COALESCE($2::timestamptz, clock_timestamp()) >= $1`,
+		SELECT (unixepoch()*1000) >= ?1
+		   AND COALESCE(?2, (unixepoch()*1000)) >= ?1`,
 		operation.AuthorizationExpiresAt, operation.AdmittedAt).Scan(&expired); err != nil {
 		return false, fmt.Errorf("check operation admission deadline: %w", err)
 	}
@@ -672,8 +802,8 @@ func markOperationOutcome(ctx context.Context, tx pgx.Tx, operationID, outcome, 
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations
-		SET state = $2, outcome = $3, reason = $4, updated_at = clock_timestamp()
-		WHERE operation_id = $1`, operationID, state, outcome, reason); err != nil {
+		SET state = ?2, outcome = ?3, reason = ?4, updated_at = (unixepoch()*1000)
+		WHERE operation_id = ?1`, operationID, state, outcome, reason); err != nil {
 		return fmt.Errorf("record operation outcome: %w", err)
 	}
 	return nil

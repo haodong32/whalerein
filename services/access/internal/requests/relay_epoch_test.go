@@ -108,10 +108,10 @@ func TestSubmitReferencedCommandPersistsAndForwardsReference(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 {
-		t.Fatalf("published %d envelopes", len(f.broker.published))
+	if len(f.relay.published) != 1 {
+		t.Fatalf("published %d envelopes", len(f.relay.published))
 	}
-	envelope := f.broker.published[0]
+	envelope := f.relay.published[0]
 	if envelope.GetRelayVersion() != RelayEpoch || envelope.GetBodyReference() == nil || len(envelope.GetBody()) != 0 {
 		t.Fatalf("forwarded envelope = %+v", envelope)
 	}
@@ -194,10 +194,10 @@ func TestPublishDueNoticesPublishesLatestStateAndRetries(t *testing.T) {
 	if err := f.service.PublishDueNotices(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.notices) != 1 {
-		t.Fatalf("notices = %d", len(f.broker.notices))
+	if len(f.relay.notices) != 1 {
+		t.Fatalf("notices = %d", len(f.relay.notices))
 	}
-	notice := f.broker.notices[0]
+	notice := f.relay.notices[0]
 	if notice.GetStatus() != whalereinv1.OnlineStatus_succeeded || notice.GetCommandId() != "c1" ||
 		notice.GetRelayVersion() != RelayEpoch || notice.GetResultReference() == nil {
 		t.Fatalf("notice = %+v", notice)
@@ -209,7 +209,7 @@ func TestPublishDueNoticesPublishesLatestStateAndRetries(t *testing.T) {
 	// A failed publication keeps the intent pending and schedules a retry.
 	f = newFixture(t)
 	f.store.noticeRows = []store.Request{row}
-	f.broker.noticeErr = errors.New("mqtt down")
+	f.relay.noticeErr = errors.New("ws down")
 	if err := f.service.PublishDueNotices(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestPublishDueNoticesSkipsDeviceLessRowsAndReportsMarkFailures(t *testing.T
 	if err := f.service.PublishDueNotices(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.store.noticePublished) != 1 || len(f.broker.notices) != 0 {
+	if len(f.store.noticePublished) != 1 || len(f.relay.notices) != 0 {
 		t.Fatal("device-less row was not recorded as handled")
 	}
 
@@ -303,7 +303,7 @@ func TestPublishDueNoticesSkipsDeviceLessRowsAndReportsMarkFailures(t *testing.T
 	if err := f.service.PublishDueNotices(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.notices) != 1 {
+	if len(f.relay.notices) != 1 {
 		t.Fatal("notice not published")
 	}
 }

@@ -1,7 +1,7 @@
 """Protocol contract and version-compatibility integration cases.
 
 These cases use only local files and tools (protoc, Python, Node); they do not
-need PostgreSQL, a broker, or a device. They are still part of the ``protocol``
+need PostgreSQL, a relay, or a device. They are still part of the ``protocol``
 group so the coordinator runs them with the rest of the protocol suite.
 """
 
@@ -185,21 +185,21 @@ def _wire_routes() -> list[str]:
     return routes
 
 
-def _wire_topics() -> list[str]:
+def _wire_channels() -> list[str]:
     text = WIRE.read_text(encoding="utf-8")
-    block = text.split("## Topics", 1)[1].split("```text", 1)[1].split("```", 1)[0]
+    block = text.split("## Channels", 1)[1].split("```text", 1)[1].split("```", 1)[0]
     return [line.strip() for line in block.strip().splitlines() if line.strip()]
 
 
 @pytest.mark.description(
-    "When the contract surface snapshot is compared with WIRE.md and the generated descriptor, heartbeat, routes, topics and type names cannot drift."
+    "When the contract surface snapshot is compared with WIRE.md and the generated descriptor, heartbeat, routes, channels and type names cannot drift."
 )
 def test_contract_surface_snapshot():
     surface = json.loads(SURFACE.read_text(encoding="utf-8"))
     assert surface["schema"] == "whalerein/proto-surface/v1"
     assert surface["httpRoutes"] == _wire_routes()
-    assert "POST /v1/requests/{request_id}/heartbeat" in surface["httpRoutes"]
-    assert surface["mqttTopics"] == _wire_topics()
+    assert not any("/v1/requests" in route for route in surface["httpRoutes"])
+    assert surface["channels"] == _wire_channels()
     assert surface["zeroValuePolicy"] == "omitted"
     assert surface["int64JsonEncoding"] == "decimal-string"
     assert surface["timeUnit"] == "unix-epoch-milliseconds"

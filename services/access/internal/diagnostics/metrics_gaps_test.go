@@ -13,17 +13,8 @@ func TestTransportAndCleanupMetricsBoundTheirLabels(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.TransportRejected("packet_limit", 10, 100)
 	metrics.TransportRejected("not-a-code", 0, 0)
-	metrics.TransportPacket("inline", 2048)
-	metrics.TransportPacket("reference", 0)
-	metrics.TransportPacket("sideways", 5)
-	metrics.TransportQueue("request", 2)
-	metrics.TransportQueue("not-a-flow", -1)
-	metrics.TransportInFlightCount("event", 1)
-	metrics.TransportInFlightCount("not-a-flow", -1)
 	metrics.CleanupCompleted("bodies")
 	metrics.CleanupCompleted("not-an-operation")
-	metrics.TransportBudgetFallback("device")
-	metrics.TransportBudgetFallback("not-a-route")
 
 	for code, want := range map[string]float64{
 		"packet_limit": 1,
@@ -36,32 +27,11 @@ func TestTransportAndCleanupMetricsBoundTheirLabels(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.TransportRejectedBytes.WithLabelValues("packet_limit")); got != 10 {
 		t.Fatalf("rejected bytes = %v", got)
 	}
-	if got := testutil.ToFloat64(metrics.TransportPackets.WithLabelValues("inline")); got != 2 {
-		t.Fatalf("inline packets = %v", got)
-	}
-	if got := testutil.ToFloat64(metrics.TransportPackets.WithLabelValues("reference")); got != 1 {
-		t.Fatalf("unknown representation did not normalize: %v", got)
-	}
-	if got := testutil.ToFloat64(metrics.TransportPacketBytes.WithLabelValues("inline")); got != 2053 {
-		t.Fatalf("inline bytes = %v", got)
-	}
-	if got := testutil.ToFloat64(metrics.TransportQueueDepth.WithLabelValues("request")); got != 2 {
-		t.Fatalf("queue depth = %v", got)
-	}
-	if got := testutil.ToFloat64(metrics.TransportQueueDepth.WithLabelValues("other")); got != 0 {
-		t.Fatalf("negative queue depth was not clamped: %v", got)
-	}
-	if got := testutil.ToFloat64(metrics.TransportInFlightWork.WithLabelValues("event")); got != 1 {
-		t.Fatalf("in flight = %v", got)
-	}
 	if got := testutil.ToFloat64(metrics.CleanupLastRun.WithLabelValues("bodies")); got <= 0 {
 		t.Fatalf("cleanup completion = %v", got)
 	}
 	if got := testutil.ToFloat64(metrics.CleanupLastRun.WithLabelValues("unknown")); got <= 0 {
 		t.Fatalf("unknown cleanup completion = %v", got)
-	}
-	if got := testutil.ToFloat64(metrics.TransportBudgetFallbacks.WithLabelValues("device")); got != 2 {
-		t.Fatalf("device fallback = %v", got)
 	}
 }
 
@@ -92,22 +62,14 @@ func TestZeroValueMetricsIgnoreUninitializedSubsystems(t *testing.T) {
 	metrics.ReleaseDenied()
 	metrics.RequestClaimStale()
 	metrics.TransportRejected("packet_limit", 1, 1)
-	metrics.TransportPacket("inline", 1)
-	metrics.TransportQueue("request", 1)
-	metrics.TransportInFlightCount("request", 1)
 	metrics.CleanupCompleted("bodies")
-	metrics.TransportBudgetFallback("device")
 
 	var nilMetrics *Metrics
 	nilMetrics.ResultRejected()
 	nilMetrics.ReleaseDenied()
 	nilMetrics.RequestClaimStale()
 	nilMetrics.TransportRejected("frame_header", 0, 0)
-	nilMetrics.TransportPacket("reference", 0)
-	nilMetrics.TransportQueue("request", 0)
-	nilMetrics.TransportInFlightCount("request", 0)
 	nilMetrics.CleanupCompleted("tokens")
-	nilMetrics.TransportBudgetFallback("device")
 }
 
 // Retention operations outside the fixed vocabulary are counted as unknown

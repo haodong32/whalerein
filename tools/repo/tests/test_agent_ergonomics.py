@@ -144,7 +144,10 @@ def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
     assert "CODE_SIGNING_ALLOWED=NO" in calls[1]
 
 
-def test_unit_runner_executes_distinct_languages_in_parallel(monkeypatch, tmp_path, out):
+def test_unit_runner_executes_distinct_languages_in_parallel_with_opt_in(
+    monkeypatch, tmp_path, out
+):
+    monkeypatch.setenv("WHALEREIN_PARALLEL_UNIT_LANES", "1")
     import threading
     from types import SimpleNamespace
 
@@ -198,6 +201,56 @@ def test_unit_runner_executes_distinct_languages_in_parallel(monkeypatch, tmp_pa
     assert max_rust == 1
     report = json.loads(Path(data["json"]).read_text())
     assert [scope["project"] for scope in report["scopes"]] == ["r1", "g1", "r2"]
+
+
+def test_unit_runner_serializes_languages_by_default(monkeypatch, tmp_path, out):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from repo import testing
+    from repo.projects import Project
+
+    monkeypatch.delenv("WHALEREIN_PARALLEL_UNIT_LANES", raising=False)
+    active = 0
+    peak = 0
+    order = []
+    lock = threading.Lock()
+
+    def make_collector(kind):
+        def collect(project, runner, execute, only=None, **options):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                order.append((kind, project.id))
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            return {
+                "completeness": "complete",
+                "exit_code": 0,
+                "tests": [{"id": "case", "status": "passed"}],
+            }
+
+        return SimpleNamespace(collect=collect)
+
+    monkeypatch.setitem(testing.RUNNERS, "rust", make_collector("rust"))
+    monkeypatch.setitem(testing.RUNNERS, "go", make_collector("go"))
+
+    projects = [
+        Project("r1", "rust", tmp_path, tmp_path / "Cargo.toml", tmp_path, "r1"),
+        Project("g1", "go", tmp_path, tmp_path / "go.mod", tmp_path, "g1"),
+    ]
+    data, code = testing.run(
+        tmp_path,
+        projects,
+        SimpleNamespace(out=out),
+        testing.TestRequest(suite="unit", projects=("r1", "g1")),
+    )
+    assert code == 0
+    assert peak == 1
+    assert [entry[1] for entry in order] == ["r1", "g1"]
 
 
 def test_integration_auto_parallel_defaults_for_large_targets(monkeypatch):

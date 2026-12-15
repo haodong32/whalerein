@@ -35,6 +35,9 @@ impl Core {
 
     pub async fn select_default_host(&self, host: &str) -> CoreResult<()> {
         self.ensure_authorized_host(host)?;
+        if self.instance.as_ref().is_some_and(|i| i.cloud.is_some()) {
+            let _ = self.refresh_cloud_host_route(host).await;
+        }
         // Only publish a target after its own authenticated query succeeds.
         self.runtime_snapshot(host).await?;
         self.set_default_host(host)
@@ -382,7 +385,38 @@ impl Core {
             }
             return Ok(record.outcome);
         }
-        let receipt = self.recover_command(host, id, id).await?;
+        // The operation id is not the Host journal's command id. A pending
+        // command keeps both, so recovery must use that binding; the
+        // request-id fallback only serves older records without one.
+        let pending = self
+            .pending_commands()?
+            .into_iter()
+            .find(|pending| pending.request_id == id);
+        let receipt = match pending {
+            Some(pending) => {
+                // Recovery must not depend on the optional Access copy: after
+                // an Access restart the WebSocket request lane does not exist
+                // yet, while the durable Host journal remains authoritative
+                // for a command that may have executed. Validate the pending
+                // identity here and query the Host journal directly.
+                if pending.host_id.is_empty()
+                    || pending.device_id != record.device_id
+                    || (!managed && pending.access_url != record.access_url)
+                {
+                    return Err(CoreError::Conflict(
+                        "command recovery identity is unavailable for this profile".into(),
+                    ));
+                }
+                if pending.host_fingerprint != self.confirmed_host_fingerprint(&pending.host_id)? {
+                    return Err(CoreError::Conflict(
+                        "command belongs to a different confirmed Host identity".into(),
+                    ));
+                }
+                self.recover_command(host, &pending.request_id, &pending.command_id)
+                    .await?
+            }
+            None => self.recover_command(host, id, id).await?,
+        };
         let path = self.send_record_path(id)?;
         let _lock = writer::ConfigLock::acquire(&writer::lock_path(&path))?;
         record = self.read_send_record(id)?;
@@ -704,7 +738,7 @@ impl Core {
             (_, Some("revoked")) => DeviceAccess::Revoked,
             (_, Some("revocation_pending")) => DeviceAccess::RevocationPending,
             _ if !self.is_paired() => DeviceAccess::Unpaired,
-            _ => match tokio::time::timeout(Duration::from_secs(5), self.inspect_regional_hosts())
+            _ => match tokio::time::timeout(Duration::from_secs(5), self.probe_regional_hosts())
                 .await
             {
                 Ok(Ok(hosts))
@@ -751,9 +785,75 @@ impl Core {
     }
 
     /// Read the regional Host directory without modifying cached or local authorization state.
+    ///
+    /// A closed Access degrades to the last cached directory with `online=false`
+    /// instead of failing the user-facing listing; authorization and revocation
+    /// failures still propagate.
     pub async fn inspect_regional_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        self.regional_hosts(true).await
+    }
+
+    /// Strict probe for the status view: a transport failure is reported as
+    /// unavailable instead of degrading to the cached directory.
+    async fn probe_regional_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        self.regional_hosts(false).await
+    }
+
+    async fn regional_hosts(&self, degrade: bool) -> CoreResult<Vec<HostInfo>> {
         let access = self.access_client().await?;
-        let (hosts, complete) = access.inspect_hosts().await?;
+        let (hosts, complete) = match access.inspect_hosts().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                let error = CoreError::from(error);
+                if degrade
+                    && (error.is_retryable_transport()
+                        || matches!(error, CoreError::Unavailable(_)))
+                {
+                    let mut cached = self.sync_service()?.load_hosts()?;
+                    if cached.is_empty() {
+                        // Pairing may predate the first cached directory. The
+                        // profile still knows its authorized hosts, so present
+                        // them as offline instead of an empty list.
+                        if let Ok(config) = self.require_config() {
+                            let mut seen = std::collections::HashSet::new();
+                            let mut hosts = Vec::new();
+                            // A standalone profile keeps its primary Host in
+                            // `host_id`/`host_fingerprint`, not in the map.
+                            if !config.host_id.is_empty() && seen.insert(config.host_id.clone()) {
+                                hosts.push(HostInfo {
+                                    host_id: config.host_id.clone(),
+                                    fingerprint: config
+                                        .host_fingerprint
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    online: false,
+                                    ..HostInfo::default()
+                                });
+                            }
+                            for (host_id, fingerprint) in &config.host_fingerprints {
+                                if seen.insert(host_id.clone()) {
+                                    hosts.push(HostInfo {
+                                        host_id: host_id.clone(),
+                                        fingerprint: fingerprint.clone(),
+                                        online: false,
+                                        ..HostInfo::default()
+                                    });
+                                }
+                            }
+                            cached = hosts;
+                        }
+                    }
+                    return Ok(cached
+                        .into_iter()
+                        .map(|mut host| {
+                            host.online = false;
+                            host
+                        })
+                        .collect());
+                }
+                return Err(error);
+            }
+        };
         if !complete {
             return Err(CoreError::Unavailable(
                 "regional Host listing is incomplete. Select a Host with --host.".into(),
@@ -909,6 +1009,22 @@ mod tests {
             core.send_operations(),
             Err(CoreError::InvalidInput(_))
         ));
+    }
+
+    // A standalone profile whose cache is still empty must still present its
+    // primary Host as offline instead of an empty directory.
+    #[tokio::test]
+    async fn a_degraded_directory_seeds_the_primary_host() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        core.cache().unwrap().put_hosts(&[]).unwrap();
+        let mut config = core.current_config().unwrap();
+        config.host_fingerprints.clear();
+        core.config_store().save(&config).unwrap();
+        access.server.stop();
+        let hosts = core.inspect_regional_hosts().await.unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host_id, config.host_id);
+        assert!(!hosts[0].online);
     }
 
     #[tokio::test]
@@ -1215,5 +1331,32 @@ mod tests {
         assert!(matches!(timed_out, SendReply::Uncertain));
         assert_eq!(core.send_operation(&id).unwrap().target, target);
         assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+    }
+    // Recovering a detached operation must use the durable Host journal, not
+    // an optional Access copy: after an Access restart there is no request
+    // lane, which is exactly the CLI `operation recover` case.
+    #[tokio::test]
+    async fn operation_recovery_reads_the_host_journal() {
+        let (_directory, path, core, access, secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let id = Core::new_command_id();
+        access.host.lock().unwrap().drop_command_receipts = true;
+        assert!(core
+            .submit_message_operation(&id, &target, "fixture-input", DeliveryMode::EnqueueAfterRun)
+            .await
+            .is_err());
+        assert_eq!(core.send_operations().unwrap().len(), 1);
+        drop(core);
+
+        access.host.lock().unwrap().drop_command_receipts = false;
+        let reopened = Core::open(&path, secrets).unwrap();
+        let recovered = reopened.recover_send_operation(&id).await.unwrap();
+        assert_eq!(recovered.operation_id, id);
+        assert_eq!(recovered.target, target);
+        assert_eq!(
+            recovered.receipt.as_ref().expect("receipt").status,
+            crate::api::OnlineStatus::Succeeded
+        );
+        assert!(reopened.pending_commands().unwrap().is_empty());
     }
 }

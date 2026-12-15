@@ -49,20 +49,27 @@ def collect(project, runner, execute, only=None):
         "exit_code": None,
         "note": "Compiled test targets and enabled library doctests; current configuration only.",
     }
-    build = runner.run(
-        [
-            "cargo",
-            "test",
-            "--manifest-path",
-            str(project.manifest),
-            "--no-run",
-            "--message-format=json",
-        ],
-        project.path,
-        quiet=True,
-        timeout=1800,
-    )
+    build_argv = [
+        "cargo",
+        "test",
+        "--manifest-path",
+        str(project.manifest),
+        "--no-run",
+        "--message-format=json",
+    ]
+    build = runner.run(build_argv, project.path, quiet=True, timeout=1800)
+    if build.returncode == 127:
+        # A loaded machine can refuse to spawn a present tool; the same command
+        # succeeds moments later. Retry once before treating it as a failure.
+        build = runner.run(build_argv, project.path, quiet=True, timeout=1800)
     scope["exit_code"] = build.returncode
+    if build.missing:
+        # A tool that cannot be spawned before any test runs is a missing
+        # tool, not a failing suite: report it distinctly so the CLI can block
+        # the run instead of pretending the project had test failures.
+        scope["exit_code"] = 3
+        scope["errors"] = ["required tool not found: cargo"]
+        return scope
     if not build.ok:
         scope["errors"] = [sanitize(build.tail()) or "Rust test compilation failed"]
         return scope
@@ -90,11 +97,20 @@ def collect(project, runner, execute, only=None):
         command = ["cargo", "test", "--manifest-path", str(project.manifest), "--doc", "--"]
         targets.append(("doctest", command, command))
     for index, (target, list_command, run_command) in enumerate(targets):
-        listed = runner.run(
-            [*list_command, "--list", "--format=terse"], project.path, quiet=True, timeout=1800
-        )
+        listed_argv = [*list_command, "--list", "--format=terse"]
+        listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
+        retried_listing = False
+        if not listed.ok and listed.returncode != 130:
+            listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
+            retried_listing = True
         names = [line[:-6] for line in listed.stdout.splitlines() if line.endswith(": test")]
         if not listed.ok or len(names) != len(set(names)):
+            complete = False
+        elif retried_listing and not names:
+            # A failed listing followed by an empty successful retry is not
+            # evidence that the target has no cases. A target that lists no
+            # cases on the first attempt is legitimately empty (for example a
+            # thin binary entry point with no tests).
             complete = False
         cases = {name: {"id": target + "::" + name, "status": "not_run"} for name in names}
         if only:

@@ -456,7 +456,6 @@ def _product_manifest(products):
 def _expected_paths(artifacts):
     paths = {
         "access": [".verification/bin/whalerein-access"],
-        "broker-plugin": [".verification/lib/whalerein.so"],
         "cli": ["target/debug/whalerein"],
         "noise-peer": [
             "tests/integration/drivers/noise/rust-peer/target/debug/whalerein-noise-peer"
@@ -464,13 +463,13 @@ def _expected_paths(artifacts):
         "proto-peer": [
             "tests/integration/drivers/protobuf/rust-peer/target/debug/whalerein-proto-peer"
         ],
-        "mqtt-driver": ["target/debug/examples/mqtt_transport_driver"],
+        "ws-driver": ["target/debug/examples/ws_transport_driver"],
         "delivery-driver": ["target/debug/examples/delivery_driver"],
         "wait-driver": ["target/debug/examples/wait_concurrency_driver"],
-        "broker-tests": [".verification/bin/broker-tests"],
         "server-tests": [".verification/bin/server-tests"],
         "dsh-host": ["target/debug/examples/relay_host"],
         "identity-host": ["target/debug/examples/identity_transport"],
+        "request-lane": ["target/debug/request-lane"],
     }
     return {path for artifact in artifacts for path in paths[artifact]}
 
@@ -567,8 +566,6 @@ def _create_pytest(
             "/tmp:rw,exec,size=1024m,mode=1777",
             "--env",
             "WHALEREIN_PROGRESS=events",
-            "--env",
-            "WHALEREIN_INTEGRATION_SHARED_BROKER",
             *_mount(workspace, "/workspace", readonly=True),
             *_mount(export, "/reports"),
         ],

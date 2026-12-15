@@ -133,11 +133,9 @@ def load_profiles(root: Path) -> dict:
     profiles = data.get("profiles")
     if not isinstance(profiles, dict) or not profiles:
         raise RepoError(f"{PROFILES_REL}: profiles must be a non-empty object")
-    broker_limit = _uint(
-        "broker", "brokerPacketLimitBytes", data.get("brokerPacketLimitBytes"), UINT32_LIMIT
-    )
-    if broker_limit == 0:
-        raise RepoError(f"{PROFILES_REL}: brokerPacketLimitBytes must be positive")
+    frame_limit = _uint("frame", "frameLimitBytes", data.get("frameLimitBytes"), UINT32_LIMIT)
+    if frame_limit == 0:
+        raise RepoError(f"{PROFILES_REL}: frameLimitBytes must be positive")
     default = data.get("defaultProfile")
     if default not in profiles:
         raise RepoError(f"{PROFILES_REL}: defaultProfile must name a packaged profile")
@@ -159,8 +157,8 @@ def load_profiles(root: Path) -> dict:
             raise RepoError(f"{PROFILES_REL}: {name} limits and timeout must be positive")
         if overhead >= packet:
             raise RepoError(f"{PROFILES_REL}: {name}.packetOverheadBytes must be below packetBytes")
-        if packet > broker_limit:
-            raise RepoError(f"{PROFILES_REL}: {name}.packetBytes exceeds brokerPacketLimitBytes")
+        if packet > frame_limit:
+            raise RepoError(f"{PROFILES_REL}: {name}.packetBytes exceeds frameLimitBytes")
         if envelope < packet:
             raise RepoError(f"{PROFILES_REL}: {name}.envelopeBytes must cover one packet")
         if reserved < envelope:
@@ -192,8 +190,8 @@ def render_go_profiles(data: dict) -> str:
         "// DefaultTransportProfile names the packaged default profile.",
         f'const DefaultTransportProfile = "{data["defaultProfile"]}"',
         "",
-        "// BrokerPacketLimitBytes is the checked broker PUBLISH ceiling.",
-        f"const BrokerPacketLimitBytes uint64 = {data['brokerPacketLimitBytes']}",
+        "// FrameLimitBytes is the checked frame ceiling.",
+        f"const FrameLimitBytes uint64 = {data['frameLimitBytes']}",
         "",
         "// TransportProfileValues is one validated packaged transport profile.",
         "type TransportProfileValues struct {",
@@ -244,8 +242,8 @@ def render_go_profiles(data: dict) -> str:
         "\tif profile.PacketOverheadBytes >= profile.PacketBytes {",
         '\t\treturn fmt.Errorf("transport profile %s: packet overhead must be below the packet budget", profile.Name)',  # noqa: E501
         "\t}",
-        "\tif uint64(profile.PacketBytes) > BrokerPacketLimitBytes {",
-        '\t\treturn fmt.Errorf("transport profile %s: packet budget exceeds the broker limit", profile.Name)',  # noqa: E501
+        "\tif uint64(profile.PacketBytes) > FrameLimitBytes {",
+        '\t\treturn fmt.Errorf("transport profile %s: packet budget exceeds the frame limit", profile.Name)',  # noqa: E501
         "\t}",
         "\tif profile.EnvelopeBytes < uint64(profile.PacketBytes) {",
         '\t\treturn fmt.Errorf("transport profile %s: envelope must cover one packet", profile.Name)',  # noqa: E501
@@ -278,7 +276,7 @@ def render_node_profiles(data: dict) -> str:
         "",
         f"export const DEFAULT_TRANSPORT_PROFILE = '{data['defaultProfile']}'",
         "",
-        f"export const BROKER_PACKET_LIMIT_BYTES = {data['brokerPacketLimitBytes']}",
+        f"export const FRAME_LIMIT_BYTES = {data['frameLimitBytes']}",
         "",
         "export const TRANSPORT_PROFILES = Object.freeze({",
     ]
@@ -318,8 +316,8 @@ def render_rust_profiles(data: dict) -> str:
         "/// Packaged default profile name.",
         f'pub const DEFAULT_TRANSPORT_PROFILE: &str = "{data["defaultProfile"]}";',
         "",
-        "/// Checked broker PUBLISH ceiling.",
-        f"pub const BROKER_PACKET_LIMIT_BYTES: u64 = {data['brokerPacketLimitBytes']};",
+        "/// Checked WebSocket frame ceiling.",
+        f"pub const FRAME_LIMIT_BYTES: u64 = {data['frameLimitBytes']};",
         "",
         "/// One validated packaged transport profile. Byte counts are encoded bytes.",
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
@@ -399,8 +397,8 @@ def render_rust_profiles(data: dict) -> str:
         "    if profile.packet_overhead_bytes >= profile.packet_bytes {",
         '        return Err(error("packet overhead must be below the packet budget"));',
         "    }",
-        "    if u64::from(profile.packet_bytes) > BROKER_PACKET_LIMIT_BYTES {",
-        '        return Err(error("packet budget exceeds the broker limit"));',
+        "    if u64::from(profile.packet_bytes) > FRAME_LIMIT_BYTES {",
+        '        return Err(error("packet budget exceeds the frame limit"));',
         "    }",
         "    if profile.envelope_bytes < u64::from(profile.packet_bytes) {",
         '        return Err(error("envelope must cover one packet"));',

@@ -531,7 +531,7 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
     cloudEnvironment: debug ? 'staging' : 'production',
     allowEnvironmentSelection: debug,
     accountEmail: signedIn ? 'operator@example.test' : null,
-    standaloneRelay: scenario === 'standalone' ? 'relay.example.test:1883' : null,
+    standaloneRelay: scenario === 'standalone' ? 'relay.example.test:8443' : null,
     hostName: 'Studio Mac',
     hostId: 'host-test-1',
     fingerprint: 'A4F29C0188E37B1D'
@@ -561,7 +561,7 @@ export function initialCloud(scenario: Scenario): MockCloud {
       lastError: mockError(
         'transport_configuration_failed',
         'transport',
-        'The relay transport could not start; check the broker settings and credentials.',
+        'The relay transport could not start; check the relay settings and credentials.',
         Date.now() - 30_000
       ),
       reconnects: 0
@@ -619,7 +619,7 @@ export function initialRecentErrors(scenario: Scenario): RecentError[] {
     mockError(
       'transport_stopped',
       'transport',
-      'The relay transport stopped; check the broker settings and credentials.',
+      'The relay transport stopped; check the relay settings and credentials.',
       Date.now() - 90_000
     ),
     mockError(

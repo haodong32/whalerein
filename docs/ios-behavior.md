@@ -69,7 +69,7 @@ Per-instance materialized Core configuration lives at
 writes and validates the materialized instance before committing
 `app.active_instance`, so a failed write keeps the previous selection.
 Cloud instances without an imported CA use the iOS platform verifier for both
-HTTPS and MQTT; an imported CA replaces that trust for the instance.
+HTTPS and WebSocket; an imported CA replaces that trust for the instance.
 
 The welcome screen and Settings offer Cloud production and Standalone service
 selection. Debug Developer Tools also offers Staging and Local. Local requires

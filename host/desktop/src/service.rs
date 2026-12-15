@@ -1,9 +1,9 @@
-//! Non-secret service settings and environment-scoped broker provisioning.
+//! Non-secret service settings and environment-scoped relay provisioning.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use whalerein_hub::cloud::{BrokerCredential, CloudEnrollment, CloudEnrollmentConfig};
+use whalerein_hub::cloud::{CloudEnrollment, CloudEnrollmentConfig, RelayCredential};
 use whalerein_hub::transport::crypto::HostIdentity;
 
 pub use crate::auth::SignInView;
@@ -38,63 +38,7 @@ impl Mode {
     }
 }
 
-/// Official Cloud environment. Production is the default when unspecified.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CloudEnvironment {
-    Local,
-    Staging,
-    #[default]
-    Production,
-}
-
-impl CloudEnvironment {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Staging => "staging",
-            Self::Production => "production",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "local" => Ok(Self::Local),
-            "staging" => Ok(Self::Staging),
-            "production" => Ok(Self::Production),
-            other => Err(format!("unknown Cloud environment: {other}")),
-        }
-    }
-
-    /// Compiled-in origin and service identity for this environment.
-    pub fn catalog(self) -> CatalogEntry {
-        match self {
-            Self::Local => CatalogEntry {
-                api_origin: "https://app.whalerein.test",
-                issuer: "https://auth.whalerein.test/oidc",
-                service: "official-local",
-            },
-            Self::Staging => CatalogEntry {
-                api_origin: "https://app.staging.whalerein.com",
-                issuer: "https://auth.staging.whalerein.com/oidc",
-                service: "official-staging",
-            },
-            Self::Production => CatalogEntry {
-                api_origin: "https://app.whalerein.com",
-                issuer: "https://login.whalerein.com/oidc",
-                service: "official-production",
-            },
-        }
-    }
-}
-
-/// One baked catalog row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CatalogEntry {
-    pub api_origin: &'static str,
-    pub issuer: &'static str,
-    pub service: &'static str,
-}
+pub use whalerein_cloud_account::CloudEnvironment;
 
 /// Persisted, non-secret service selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +63,7 @@ impl Default for ServiceConfig {
 impl ServiceConfig {
     pub fn relay(&self) -> Option<String> {
         self.standalone_relay.clone().or_else(|| {
-            std::env::var("WHALEREIN_HUB_MQTT")
+            std::env::var("WHALEREIN_HUB_WS_URL")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         })
@@ -175,26 +119,37 @@ pub fn split_relay(value: &str) -> Result<(&str, u16), String> {
 }
 
 fn credential_path(data_dir: &Path, environment: CloudEnvironment) -> PathBuf {
-    data_dir.join(format!("broker-credential-{}.json", environment.as_str()))
+    data_dir.join(format!("relay-credential-{}.json", environment.as_str()))
 }
 
 pub fn save_credential(
     data_dir: &Path,
     environment: CloudEnvironment,
-    credential: &BrokerCredential,
+    credential: &RelayCredential,
+) -> Result<(), String> {
+    save_credential_for_env_name(data_dir, environment.as_str(), credential)
+}
+
+pub fn save_credential_for_env_name(
+    data_dir: &Path,
+    env_name: &str,
+    credential: &RelayCredential,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(credential)
-        .map_err(|_| "Cloud broker credential could not be encoded.".to_string())?;
-    write_private_atomic(&credential_path(data_dir, environment), &bytes)
+        .map_err(|_| "Cloud relay credential could not be encoded.".to_string())?;
+    write_private_atomic(
+        &data_dir.join(format!("relay-credential-{env_name}.json")),
+        &bytes,
+    )
 }
 
 pub fn read_credential(
     data_dir: &Path,
     environment: CloudEnvironment,
     workspace: &str,
-) -> Option<BrokerCredential> {
+) -> Option<RelayCredential> {
     let bytes = std::fs::read(credential_path(data_dir, environment)).ok()?;
-    let credential: BrokerCredential = serde_json::from_slice(&bytes).ok()?;
+    let credential: RelayCredential = serde_json::from_slice(&bytes).ok()?;
     (credential.environment == environment.as_str()
         && credential.service == environment.catalog().service
         && credential.workspace_id == workspace)
@@ -419,9 +374,9 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
 mod tests {
     use super::*;
 
-    fn credential(environment: CloudEnvironment, workspace: &str) -> BrokerCredential {
-        BrokerCredential {
-            mqtt_url: "mqtts://broker.example.test:8883".to_string(),
+    fn credential(environment: CloudEnvironment, workspace: &str) -> RelayCredential {
+        RelayCredential {
+            ws_url: "wss://relay.example.test:443".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -490,18 +445,18 @@ mod tests {
     fn relay_uses_the_persisted_value_before_the_environment() {
         let _guard = crate::test_support::env_lock();
         // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_MQTT", " relay.example:1883 ");
+        std::env::set_var("WHALEREIN_HUB_WS_URL", " relay.example:8443 ");
         let config = ServiceConfig {
-            standalone_relay: Some("chosen.example:1883".to_string()),
+            standalone_relay: Some("chosen.example:8443".to_string()),
             ..ServiceConfig::default()
         };
-        assert_eq!(config.relay().as_deref(), Some("chosen.example:1883"));
+        assert_eq!(config.relay().as_deref(), Some("chosen.example:8443"));
         let empty = ServiceConfig::default();
-        assert_eq!(empty.relay().as_deref(), Some(" relay.example:1883 "));
+        assert_eq!(empty.relay().as_deref(), Some(" relay.example:8443 "));
         // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_MQTT", "   ");
+        std::env::set_var("WHALEREIN_HUB_WS_URL", "   ");
         assert_eq!(ServiceConfig::default().relay(), None);
-        std::env::remove_var("WHALEREIN_HUB_MQTT");
+        std::env::remove_var("WHALEREIN_HUB_WS_URL");
         assert_eq!(ServiceConfig::default().relay(), None);
     }
 
@@ -518,16 +473,16 @@ mod tests {
     fn relay_parser_rejects_malformed_ipv6_and_ports() {
         for invalid in [
             "host:port",
-            "[::1:1883",
+            "[::1:8443",
             "host:-1",
             "host: 1",
-            "2001:db8::1:1883",
+            "2001:db8::1:8443",
         ] {
             assert!(split_relay(invalid).is_err(), "{invalid}");
         }
         assert_eq!(
-            split_relay("[2001:db8::1]:1883").unwrap(),
-            ("2001:db8::1", 1883)
+            split_relay("[2001:db8::1]:8443").unwrap(),
+            ("2001:db8::1", 8443)
         );
     }
 
@@ -596,7 +551,7 @@ mod tests {
     fn unreadable_credentials_are_discarded_instead_of_panicking() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            dir.path().join("broker-credential-production.json"),
+            dir.path().join("relay-credential-production.json"),
             b"not a credential",
         )
         .unwrap();
@@ -606,7 +561,7 @@ mod tests {
     #[test]
     fn unremovable_credentials_surface_a_safe_error() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("broker-credential-production.json")).unwrap();
+        std::fs::create_dir(dir.path().join("relay-credential-production.json")).unwrap();
         assert_eq!(
             remove_credential(dir.path(), CloudEnvironment::Production),
             Err("A local Cloud credential could not be removed.".to_string())
@@ -675,7 +630,7 @@ mod tests {
             configured: ServiceConfig {
                 mode: Mode::Standalone,
                 environment: CloudEnvironment::Staging,
-                standalone_relay: Some("relay.example:1883".to_string()),
+                standalone_relay: Some("relay.example:8443".to_string()),
             },
             account: Some(crate::auth::test_account("owner@example.test")),
             enrolled: true,
@@ -690,7 +645,7 @@ mod tests {
         );
         assert_eq!(
             settings.standalone_relay.as_deref(),
-            Some("relay.example:1883")
+            Some("relay.example:8443")
         );
         assert_eq!(settings.host_name.as_deref(), Some("Studio"));
         assert_eq!(settings.host_id.as_deref(), Some("installation-1"));
@@ -804,7 +759,7 @@ mod tests {
             0o700
         );
         assert_eq!(
-            std::fs::metadata(nested.join("broker-credential-production.json"))
+            std::fs::metadata(nested.join("relay-credential-production.json"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -820,7 +775,7 @@ mod tests {
         assert_eq!(ServiceConfig::default().mode, Mode::Cloud);
         let config = ServiceConfig {
             mode: Mode::Standalone,
-            standalone_relay: Some("relay.example:1883".to_string()),
+            standalone_relay: Some("relay.example:8443".to_string()),
             ..ServiceConfig::default()
         };
         save_config(dir.path(), &config).unwrap();
@@ -830,15 +785,15 @@ mod tests {
     #[test]
     fn relay_address_requires_a_host_and_valid_port() {
         assert_eq!(
-            split_relay(" localhost:1883 ").unwrap(),
-            ("localhost", 1883)
+            split_relay(" localhost:8443 ").unwrap(),
+            ("localhost", 8443)
         );
-        assert_eq!(split_relay("[::1]:1883").unwrap(), ("::1", 1883));
+        assert_eq!(split_relay("[::1]:8443").unwrap(), ("::1", 8443));
         for invalid in [
             "",
-            "mqtt://host:1883",
+            "ws://host:8443",
             "host:0",
-            ":1883",
+            ":8443",
             "host:66000",
             "a b:80",
         ] {

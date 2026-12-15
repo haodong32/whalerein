@@ -5,38 +5,29 @@ mode: standalone
 # Tokens and passwords are never written here and are never logged.
 
 listen: "127.0.0.1:8080"
-internal_listen: "127.0.0.1:8081"
 public_url: "https://access.example.com"
 
 database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
-broker:
-  # Access -> broker. Use tls:// for production.
-  url: "${WHALEREIN_BROKER_URL}"
+ws:
   # URL advertised to clients in whalerein://pair URIs.
-  # Official: mqtts://access.example.com:443 (ALPN mqtt).
-  # Self-hosted: mqtts://mqtt.example.com:8883.
-  public_url: "mqtts://access.example.com:443"
-  client_id: "whalerein-access"
-  username: "access"
-  password: "${WHALEREIN_BROKER_PASSWORD}"
-  ca_file: ""
-  server_name: ""
-  insecure_skip_verify: false
-  connect_timeout: 10s
+  # Official: wss://access.example.com/v1/ws.
+  # Self-hosted: wss://access.example.com/v1/ws.
+  public_url: "wss://access.example.com/v1/ws"
   publish_timeout: 5s
-  keep_alive: 30s
-  reconnect_min: 500ms
-  reconnect_max: 30s
-
-line:
-  # Broker policy validity sent with each update. Must exceed heartbeat_interval.
-  policy_ttl: 10s
-  reconcile_interval: 10s
-  heartbeat_interval: 5s
-  operation_timeout: 5s
+  # Optional dedicated WebSocket listener. Leave empty to serve /v1/ws on the
+  # public HTTPS handler (the production shape). Plaintext is loopback-only;
+  # TLS requires both a certificate and a key.
+  # listen: "127.0.0.1:8082"
+  # tls_cert: "/etc/whalerein/access/tls.crt"
+  # tls_key: "/etc/whalerein/access/tls.key"
+  max_frame: 1048576
+  ping_interval: 20s
+  idle_timeout: 60s
+  max_connections_per_ip: 32
+  max_connections_per_principal: 8
 
 admission:
   # Bounded local grant cache shared by event admission and device ACL checks.
@@ -44,9 +35,6 @@ admission:
   ttl: 5m
   load_timeout: 250ms
   max_background_loads: 64
-
-internal:
-  callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
 
 http:
   read_header_timeout: 5s
@@ -66,7 +54,7 @@ http:
   # 256-bit key with `openssl rand -base64 32` and keep it out of files and
   # logs. Without a key, access records carry only the address status.
   # client_reference:
-  #   key: "${WHALEREIN_CLIENT_REF_KEY}"
+  #   key: "${WHALEREIN_CLIENT_REF_KEY:-}"
   #   window: monthly   # or daily
 
 transport:
@@ -81,13 +69,6 @@ transport:
   # bulk_concurrency: 4
   # reserved_bytes: 33554432
   # transfer_timeout: 120s
-  # CONNECT Receive Maximum and the ordered publisher bounds. Each topic flow
-  # keeps FIFO order with bounded waiting depth and bytes; an exhausted queue
-  # returns a typed error instead of blocking unrelated flows.
-  # receive_maximum: 16
-  # send_in_flight: 16
-  # send_queue_depth: 1024
-  # send_queue_bytes: 33554432
   # Raw ciphertext retained per encrypted result. Omitted derives from the
   # profile envelope and may not exceed it.
   # result_limit_bytes: 16777216
@@ -112,9 +93,6 @@ requests:
 
 revocation:
   ack_timeout: 10s
-
-presence:
-  cache_ttl: 45s
 
 cleanup:
   interval: 1m

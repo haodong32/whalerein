@@ -11,25 +11,8 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
-// A resolved budget keeps its packaged wire identity so the peer validates the
-// exact profile rather than a caller-supplied name.
-func TestTransportProfileWireMappingRejectsUnknownNames(t *testing.T) {
-	for _, name := range whalereinv1.TransportProfileNames() {
-		wire, ok := WireNameForProfile(name)
-		if !ok || wire == "" {
-			t.Fatalf("profile %q has no wire name", name)
-		}
-		resolved, ok := ProfileForWireName(wire)
-		if !ok || resolved != name {
-			t.Fatalf("wire %q resolved to %q/%v, want %q", wire, resolved, ok, name)
-		}
-	}
-	if _, ok := WireNameForProfile("not-a-profile"); ok {
-		t.Fatal("unknown profile name resolved")
-	}
-	if _, ok := ProfileForWireName("not.a.wire.Name"); ok {
-		t.Fatal("unknown wire name resolved")
-	}
+// Unknown wire profile names map to the unspecified enum value.
+func TestWireProfileForRejectsUnknownNames(t *testing.T) {
 	if got := wireProfileFor("not.a.wire.Name"); got != whalereinv1.TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED {
 		t.Fatalf("unknown wire profile = %v", got)
 	}
@@ -115,27 +98,14 @@ func TestTimestampRendersOpenAndClosedBounds(t *testing.T) {
 	}
 }
 
-func TestPublicMQTTURLDerivationDefaultsThePort(t *testing.T) {
-	for _, tc := range []struct{ public, want string }{
-		{"http://access.example.com", "mqtt://access.example.com:1883"},
-		{"https://access.example.com", "mqtts://access.example.com:443"},
-	} {
-		got, derived := (Config{PublicURL: tc.public}).ResolveMQTTPublicURL()
-		if !derived || got != tc.want {
-			t.Fatalf("%s = %q/%v, want %q", tc.public, got, derived, tc.want)
-		}
-	}
-}
-
-func TestValidationRejectsNonAbsoluteBrokerURLs(t *testing.T) {
+func TestValidationRejectsNonAbsoluteWSURLs(t *testing.T) {
 	cfg := validConfig(t)
-	cfg.Broker.PublicURL = ":::"
-	cfg.Broker.URL = "tcp://"
+	cfg.WS.PublicURL = ":::"
 	err := cfg.Validate()
 	if err == nil {
-		t.Fatal("non-absolute broker URLs accepted")
+		t.Fatal("non-absolute ws URLs accepted")
 	}
-	for _, want := range []string{"broker.public_url must be an absolute URL", "broker.url must be an absolute URL"} {
+	for _, want := range []string{"ws.public_url must be an absolute URL"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("missing %q in %v", want, err)
 		}
@@ -145,7 +115,7 @@ func TestValidationRejectsNonAbsoluteBrokerURLs(t *testing.T) {
 func TestLoopbackHostRecognizesNamesAndAddresses(t *testing.T) {
 	for host, want := range map[string]bool{
 		"localhost": true, "LOCALHOST": true, "127.0.0.1": true, "::1": true,
-		"mqtt.example.com": false, "10.0.0.1": false, "": false,
+		"ws.example.com": false, "10.0.0.1": false, "": false,
 	} {
 		if got := loopbackHost(host); got != want {
 			t.Fatalf("loopbackHost(%q) = %v", host, got)

@@ -8,7 +8,6 @@ package config
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -56,21 +55,17 @@ type Config struct {
 	// placing new Hosts on it.
 	Drain                 bool             `yaml:"drain"`
 	Listen                string           `yaml:"listen"`
-	InternalListen        string           `yaml:"internal_listen"`
 	PublicURL             string           `yaml:"public_url"`
 	DatabasePath          string           `yaml:"database_path"`
 	AdminToken            string           `yaml:"admin_token"`
 	HostProvisioningToken string           `yaml:"host_provisioning_token"`
-	Broker                BrokerConfig     `yaml:"broker"`
-	Line                  LineConfig       `yaml:"line"`
+	WS                    WSConfig         `yaml:"ws"`
 	Admission             AdmissionConfig  `yaml:"admission"`
-	Internal              InternalConfig   `yaml:"internal"`
 	HTTP                  HTTPConfig       `yaml:"http"`
 	External              ExternalConfig   `yaml:"external"`
 	Pairing               PairingConfig    `yaml:"pairing"`
 	Requests              RequestConfig    `yaml:"requests"`
 	Revocation            RevocationConfig `yaml:"revocation"`
-	Presence              PresenceConfig   `yaml:"presence"`
 	Cleanup               CleanupConfig    `yaml:"cleanup"`
 	Storage               StorageConfig    `yaml:"storage"`
 	Transport             TransportConfig  `yaml:"transport"`
@@ -91,7 +86,7 @@ type ExternalConfig struct {
 	ServiceIdentity  string                    `yaml:"service_identity"`
 	Issuer           string                    `yaml:"issuer"`
 	Region           string                    `yaml:"region"`
-	MQTTURL          string                    `yaml:"mqtt_url"`
+	WSURL            string                    `yaml:"ws_url"`
 	ClockSkew        Duration                  `yaml:"clock_skew"`
 	VerificationKeys []ExternalVerificationKey `yaml:"verification_keys"`
 
@@ -113,7 +108,7 @@ type ExternalConfig struct {
 	Meter ExternalMeterConfig `yaml:"meter"`
 }
 
-// ExternalMeterConfig configures broker usage ingestion, report cadence and
+// ExternalMeterConfig configures relay usage ingestion, report cadence and
 // object admission bounds.
 //
 // ReportInterval is the initial usage report cadence in External mode; Cloud
@@ -132,19 +127,13 @@ type ExternalMeterConfig struct {
 	MaxInflightObjects int      `yaml:"max_inflight_objects"`
 }
 
-// ExternalSyncConfig bounds the node-initiated sync channel.
-//
-// Hold is the requested long-poll duration; Cloud may cap it with a hint, and
-// the client halves it after repeated proxy timeouts. ReportInterval is the
-// usage-report cadence that Cloud hints may tighten. RequestTimeout bounds one
-// push request and the hold's response wait; PushTimeout bounds a push that
-// must not park.
+// ExternalSyncConfig bounds Access's control heartbeat and revocation cursor
+// freshness window.
 type ExternalSyncConfig struct {
-	Enabled        bool     `yaml:"enabled"`
-	Hold           Duration `yaml:"hold"`
 	ReportInterval Duration `yaml:"report_interval"`
-	RequestTimeout Duration `yaml:"request_timeout"`
-	PushTimeout    Duration `yaml:"push_timeout"`
+	// FreshWindow bounds how long a proven revocation cursor stays usable. A
+	// node that cannot refresh it refuses new managed sessions.
+	FreshWindow Duration `yaml:"fresh_window"`
 }
 
 // ExternalVerificationKey is one pinned issuer key with its validity window.
@@ -194,29 +183,28 @@ func (t Timestamp) MarshalYAML() (any, error) {
 // Time returns the instant, or the zero time when the bound is open.
 func (t Timestamp) Time() time.Time { return time.Time(t) }
 
-// BrokerConfig describes the MQTT 5 broker connection.
-type BrokerConfig struct {
-	URL                string   `yaml:"url"`
-	PublicURL          string   `yaml:"public_url"`
-	ClientID           string   `yaml:"client_id"`
-	Username           string   `yaml:"username"`
-	Password           string   `yaml:"password"`
-	CAFile             string   `yaml:"ca_file"`
-	ServerName         string   `yaml:"server_name"`
-	InsecureSkipVerify bool     `yaml:"insecure_skip_verify"`
-	ConnectTimeout     Duration `yaml:"connect_timeout"`
-	PublishTimeout     Duration `yaml:"publish_timeout"`
-	KeepAlive          Duration `yaml:"keep_alive"`
-	ReconnectMin       Duration `yaml:"reconnect_min"`
-	ReconnectMax       Duration `yaml:"reconnect_max"`
-}
-
-// LineConfig bounds Mosquitto policy reconciliation.
-type LineConfig struct {
-	PolicyTTL         Duration `yaml:"policy_ttl"`
-	ReconcileInterval Duration `yaml:"reconcile_interval"`
-	HeartbeatInterval Duration `yaml:"heartbeat_interval"`
-	OperationTimeout  Duration `yaml:"operation_timeout"`
+// WSConfig is the in-process WebSocket transport. Access terminates TLS itself
+// and authenticates every connection with the same signed permit the HTTPS API
+// uses.
+type WSConfig struct {
+	// PublicURL is the advertised WebSocket endpoint, e.g.
+	// wss://access.example.com/v1/ws. An empty value derives it from the
+	// public HTTPS origin.
+	PublicURL      string   `yaml:"public_url"`
+	PublishTimeout Duration `yaml:"publish_timeout"`
+	Listen         string   `yaml:"listen"`
+	TLSCert        string   `yaml:"tls_cert"`
+	TLSKey         string   `yaml:"tls_key"`
+	MaxFrame       int      `yaml:"max_frame"`
+	PingInterval   Duration `yaml:"ping_interval"`
+	IdleTimeout    Duration `yaml:"idle_timeout"`
+	// MaxConnectionsPerIP bounds one resolved client address; the address comes
+	// from the trusted-proxy resolver, never from a raw RemoteAddr behind an
+	// ingress.
+	MaxConnectionsPerIP int `yaml:"max_connections_per_ip"`
+	// MaxConnectionsPerPrincipal bounds concurrent sockets for one Host or
+	// device session regardless of the source address.
+	MaxConnectionsPerPrincipal int `yaml:"max_connections_per_principal"`
 }
 
 // AdmissionConfig bounds the local grant cache.
@@ -227,12 +215,7 @@ type AdmissionConfig struct {
 	MaxBackgroundLoads int      `yaml:"max_background_loads"`
 }
 
-// InternalConfig guards the broker callback endpoints.
-type InternalConfig struct {
-	CallbackToken string `yaml:"callback_token"`
-}
-
-// HTTPConfig holds public/internal HTTP server tunables.
+// HTTPConfig holds public HTTP server tunables.
 type HTTPConfig struct {
 	ReadHeaderTimeout Duration              `yaml:"read_header_timeout"`
 	ReadTimeout       Duration              `yaml:"read_timeout"`
@@ -280,11 +263,6 @@ type RequestConfig struct {
 // RevocationConfig holds revocation acknowledgement wait time.
 type RevocationConfig struct {
 	AckTimeout Duration `yaml:"ack_timeout"`
-}
-
-// PresenceConfig controls how long broker presence is cached.
-type PresenceConfig struct {
-	CacheTTL Duration `yaml:"cache_ttl"`
 }
 
 // CleanupConfig controls periodic retention work.
@@ -383,15 +361,15 @@ const (
 // MaxS3PresignTTL bounds how long an issued part or read URL can stay valid.
 const MaxS3PresignTTL = 7 * 24 * time.Hour
 
-// Node sync channel defaults and bounds. The hold stays below common CDN
-// origin idle timeouts; the bounds keep a misconfiguration from parking a node
-// forever or from hammering Cloud.
+// Control heartbeat and revocation freshness defaults and bounds.
 const (
-	DefaultSyncHold           = 20 * time.Second
-	MaxSyncHold               = 60 * time.Second
 	DefaultSyncReportInterval = 60 * time.Second
-	DefaultSyncRequestTimeout = 10 * time.Second
-	DefaultSyncPushTimeout    = 5 * time.Second
+	DefaultSyncFreshWindow    = 60 * time.Second
+	MaxSyncFreshWindow        = 5 * time.Minute
+	// MaxExternalClockSkew bounds how far a signed authorization's issue time
+	// may lead the local clock. A larger tolerance would stretch every bearer
+	// permit's accepted lifetime and every key validity window.
+	MaxExternalClockSkew = 60 * time.Second
 )
 
 // Usage meter defaults and bounds. ReportInterval is the initial cadence; a
@@ -416,17 +394,7 @@ const (
 	RelaySignatureWindow = 3 * time.Minute
 )
 
-// tlsBrokerSchemes are the broker URL schemes that require TLS verification.
-func tlsBrokerScheme(scheme string) bool {
-	switch scheme {
-	case "tls", "mqtts", "ssl":
-		return true
-	default:
-		return false
-	}
-}
-
-// loopbackHost reports whether a broker target is a local test endpoint.
+// loopbackHost reports whether a relay target is a local test endpoint.
 func loopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
@@ -438,25 +406,17 @@ func loopbackHost(host string) bool {
 // Default returns the baseline configuration used with a YAML overlay.
 func Default() Config {
 	return Config{
-		Mode:           "standalone",
-		Listen:         ":8080",
-		InternalListen: "127.0.0.1:8081",
-		Broker: BrokerConfig{
-			ClientID:       "whalerein-access",
-			Username:       "access",
-			ConnectTimeout: Duration(10 * time.Second),
-			PublishTimeout: Duration(5 * time.Second),
-			KeepAlive:      Duration(30 * time.Second),
-			ReconnectMin:   Duration(500 * time.Millisecond),
-			ReconnectMax:   Duration(30 * time.Second),
-		},
-		Line: LineConfig{
-			PolicyTTL: Duration(30 * time.Second),
-			// Reconcile must stay well inside the presence TTL: a snapshot is
-			// the only repair for a lost disconnect event.
-			ReconcileInterval: Duration(15 * time.Second),
-			HeartbeatInterval: Duration(10 * time.Second),
-			OperationTimeout:  Duration(5 * time.Second),
+		Mode:   "standalone",
+		Listen: ":8080",
+		WS: WSConfig{
+			// Empty Listen by default: the transport is mounted on the public
+			// HTTPS handler and a deployment needs exactly one public port.
+			PublishTimeout:             Duration(5 * time.Second),
+			MaxFrame:                   1 << 20,
+			PingInterval:               Duration(20 * time.Second),
+			IdleTimeout:                Duration(60 * time.Second),
+			MaxConnectionsPerIP:        32,
+			MaxConnectionsPerPrincipal: 8,
 		},
 		Admission: AdmissionConfig{
 			MaxEntries:         10000,
@@ -490,7 +450,6 @@ func Default() Config {
 			MaxResultBytes: 0,
 		},
 		Revocation: RevocationConfig{AckTimeout: Duration(10 * time.Second)},
-		Presence:   PresenceConfig{CacheTTL: Duration(45 * time.Second)},
 		Cleanup: CleanupConfig{
 			Interval:              Duration(time.Minute),
 			PairingTokenRetention: Duration(24 * time.Hour),
@@ -523,11 +482,8 @@ func Default() Config {
 		Log:       LogConfig{Level: "info"},
 		External: ExternalConfig{
 			Sync: ExternalSyncConfig{
-				Enabled:        true,
-				Hold:           Duration(DefaultSyncHold),
 				ReportInterval: Duration(DefaultSyncReportInterval),
-				RequestTimeout: Duration(DefaultSyncRequestTimeout),
-				PushTimeout:    Duration(DefaultSyncPushTimeout),
+				FreshWindow:    Duration(DefaultSyncFreshWindow),
 			},
 			Meter: ExternalMeterConfig{
 				Enabled:            true,
@@ -620,6 +576,12 @@ func (c Config) validateExternal() []string {
 			problems = append(problems, name+" is required")
 		}
 	}
+	if !c.External.RequireDeviceSession {
+		// External mode always verifies the signed App-session permit; without
+		// the device-session precondition there is nothing to compare against,
+		// so every permit would be rejected. Fail at validation instead.
+		problems = append(problems, "external.require_device_session must be true in external mode")
+	}
 	require("external.service_identity", c.External.ServiceIdentity)
 	require("external.issuer", c.External.Issuer)
 	require("external.region", c.External.Region)
@@ -627,7 +589,10 @@ func (c Config) validateExternal() []string {
 		require("external.session_environment", c.External.SessionEnvironment)
 		require("external.session_authority_revision", c.External.SessionAuthorityRevision)
 	}
-	require("external.mqtt_url", c.External.MQTTURL)
+	require("external.ws_url", c.External.WSURL)
+	if c.External.ClockSkew < 0 || c.External.ClockSkew.D() > MaxExternalClockSkew {
+		problems = append(problems, "external.clock_skew must be between 0 and 60s")
+	}
 	controlSet := c.External.ControlURL != "" || c.External.NodeID != "" ||
 		c.External.NodeToken != "" || c.External.Incarnation != ""
 	if controlSet {
@@ -675,25 +640,19 @@ func (c Config) validateExternal() []string {
 		}
 	}
 	sync := c.External.Sync
-	if sync.Hold == 0 && sync.ReportInterval == 0 && sync.RequestTimeout == 0 && sync.PushTimeout == 0 {
+	if sync == (ExternalSyncConfig{}) {
 		// A Config built directly from Go rather than Parse may omit the whole
 		// section. Treat it as the documented defaults instead of refusing an
 		// otherwise complete configuration.
 		sync = Default().External.Sync
 	}
-	if sync.Hold <= 0 {
-		problems = append(problems, "external.sync.hold must be positive")
-	} else if sync.Hold.D() > MaxSyncHold {
-		problems = append(problems, "external.sync.hold must not exceed 60s")
-	}
 	if sync.ReportInterval <= 0 {
 		problems = append(problems, "external.sync.report_interval must be positive")
 	}
-	if sync.RequestTimeout <= 0 {
-		problems = append(problems, "external.sync.request_timeout must be positive")
-	}
-	if sync.PushTimeout <= 0 {
-		problems = append(problems, "external.sync.push_timeout must be positive")
+	if sync.FreshWindow <= 0 {
+		problems = append(problems, "external.sync.fresh_window must be positive")
+	} else if sync.FreshWindow.D() > MaxSyncFreshWindow {
+		problems = append(problems, "external.sync.fresh_window must not exceed 5m")
 	}
 	meter := c.External.Meter
 	if meter == (ExternalMeterConfig{}) {
@@ -727,6 +686,51 @@ func (c Config) validateExternal() []string {
 
 // Validate checks required values and bounded tunables without echoing
 // secret values.
+// validateWS enforces the transport contract: a configured listener always has
+// bounded frame and keepalive settings, TLS is all-or-nothing, and a plaintext
+// listener may only bind loopback.
+func (c Config) validateWS() []string {
+	var problems []string
+	ws := c.WS
+	if ws.MaxFrame <= 0 || ws.MaxFrame > 1<<20 {
+		problems = append(problems, "ws.max_frame must be between 1 and 1048576 bytes")
+	}
+	if ws.PingInterval <= 0 {
+		problems = append(problems, "ws.ping_interval must be positive")
+	}
+	if ws.IdleTimeout <= 0 || ws.IdleTimeout <= ws.PingInterval {
+		problems = append(problems, "ws.idle_timeout must be positive and greater than ws.ping_interval")
+	}
+	if ws.MaxConnectionsPerIP <= 0 || ws.MaxConnectionsPerIP > 4096 {
+		problems = append(problems, "ws.max_connections_per_ip must be between 1 and 4096")
+	}
+	if ws.MaxConnectionsPerPrincipal <= 0 || ws.MaxConnectionsPerPrincipal > 256 {
+		problems = append(problems, "ws.max_connections_per_principal must be between 1 and 256")
+	}
+	if (ws.TLSCert == "") != (ws.TLSKey == "") {
+		problems = append(problems, "ws.tls_cert and ws.tls_key must be configured together")
+	}
+	if ws.Listen == "" {
+		// The transport is mounted on the public HTTPS handler, which is the
+		// deployment shape. An empty listener therefore needs no TLS of its own.
+		if ws.TLSCert != "" || ws.TLSKey != "" {
+			problems = append(problems, "ws.tls_cert and ws.tls_key require ws.listen")
+		}
+		return problems
+	}
+	host, _, err := net.SplitHostPort(ws.Listen)
+	if err != nil || host == "" {
+		return append(problems, "ws.listen must be a host:port address")
+	}
+	if ws.TLSCert == "" {
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			problems = append(problems, "ws.listen is plaintext and must bind a loopback address")
+		}
+	}
+	return problems
+}
+
 func (c Config) Validate() error {
 	var problems []string
 	switch c.Mode {
@@ -738,7 +742,7 @@ func (c Config) Validate() error {
 			c.External.NodeID != "" || c.External.NodeToken != "" || c.External.Incarnation != "" ||
 			c.External.RequireDeviceSession || c.External.SessionEnvironment != "" ||
 			c.External.SessionAuthorityRevision != "" || c.External.ServiceIdentity != "" ||
-			c.External.Region != "" || c.External.MQTTURL != "" || c.External.ClockSkew != 0 ||
+			c.External.Region != "" || c.External.WSURL != "" || c.External.ClockSkew != 0 ||
 			c.External.Sync != Default().External.Sync || c.External.Meter != Default().External.Meter {
 			problems = append(problems, "external settings are only valid in external mode")
 		}
@@ -753,10 +757,6 @@ func (c Config) Validate() error {
 		}
 	}
 	require("listen", c.Listen)
-	require("internal_listen", c.InternalListen)
-	if c.Listen == c.InternalListen {
-		problems = append(problems, "internal_listen must differ from listen")
-	}
 	require("public_url", c.PublicURL)
 	if c.PublicURL != "" {
 		u, err := url.Parse(c.PublicURL)
@@ -773,62 +773,22 @@ func (c Config) Validate() error {
 	require("database_path", c.DatabasePath)
 	require("admin_token", c.AdminToken)
 	require("host_provisioning_token", c.HostProvisioningToken)
-	require("broker.url", c.Broker.URL)
-	if c.Broker.PublicURL != "" {
-		u, err := url.Parse(c.Broker.PublicURL)
+	problems = append(problems, c.validateWS()...)
+	if c.WS.PublicURL != "" {
+		u, err := url.Parse(c.WS.PublicURL)
 		switch {
 		case err != nil || u.Host == "":
-			problems = append(problems, "broker.public_url must be an absolute URL")
+			problems = append(problems, "ws.public_url must be an absolute URL")
 		case u.User != nil:
-			// The advertised broker endpoint is copied into pairing URIs.
-			problems = append(problems, "broker.public_url must not embed credentials (userinfo)")
+			// The advertised WebSocket endpoint is copied into pairing URIs.
+			problems = append(problems, "ws.public_url must not embed credentials (userinfo)")
 		default:
 			switch u.Scheme {
-			case "mqtt", "mqtts", "tcp", "tls", "ssl":
+			case "ws", "wss":
 			default:
-				problems = append(problems, "broker.public_url must use mqtt, mqtts, tcp, tls or ssl")
+				problems = append(problems, "ws.public_url must use ws or wss")
 			}
 		}
-	}
-	if c.Broker.URL != "" {
-		u, err := url.Parse(c.Broker.URL)
-		if err != nil || u.Host == "" {
-			// url.Parse returns a nil URL for several malformed inputs, so the
-			// absolute-URL check must run before any field access.
-			problems = append(problems, "broker.url must be an absolute URL")
-		} else {
-			switch u.Scheme {
-			case "tcp", "tls", "mqtt", "mqtts", "ssl":
-			default:
-				problems = append(problems, "broker.url must use tcp, tls, mqtt, mqtts or ssl")
-			}
-			switch {
-			case tlsBrokerScheme(u.Scheme):
-				if c.Broker.InsecureSkipVerify {
-					if !loopbackHost(u.Hostname()) {
-						problems = append(problems, "broker.insecure_skip_verify is only allowed for a loopback broker; configure broker.ca_file for a remote TLS broker")
-					}
-					if c.Broker.CAFile != "" {
-						problems = append(problems, "broker.ca_file has no effect while broker.insecure_skip_verify is true")
-					}
-				}
-				if c.Broker.CAFile != "" {
-					if err := validateCAFile(c.Broker.CAFile); err != nil {
-						problems = append(problems, "broker.ca_file: "+err.Error())
-					}
-				}
-			default:
-				if c.Broker.CAFile != "" || c.Broker.ServerName != "" || c.Broker.InsecureSkipVerify {
-					problems = append(problems, "broker.ca_file, broker.server_name and broker.insecure_skip_verify require a TLS broker.url")
-				}
-			}
-		}
-	}
-	require("broker.username", c.Broker.Username)
-	require("broker.password", c.Broker.Password)
-	require("internal.callback_token", c.Internal.CallbackToken)
-	if c.Internal.CallbackToken != "" && c.Internal.CallbackToken == c.AdminToken {
-		problems = append(problems, "internal.callback_token must differ from admin_token")
 	}
 	effectiveTransport, transportErr := c.ResolveTransport()
 	if transportErr != nil {
@@ -859,16 +819,6 @@ func (c Config) Validate() error {
 			problems = append(problems, "http.client_reference.key: "+err.Error())
 		}
 	}
-	if c.Line.PolicyTTL.D() <= 0 || c.Line.ReconcileInterval.D() <= 0 ||
-		c.Line.HeartbeatInterval.D() <= 0 || c.Line.OperationTimeout.D() <= 0 {
-		problems = append(problems, "line durations must be positive")
-	}
-	if c.Line.PolicyTTL.D() < time.Second || c.Line.PolicyTTL.D() > 120*time.Second {
-		problems = append(problems, "line.policy_ttl must be between 1s and 120s")
-	}
-	if c.Line.HeartbeatInterval.D() >= c.Line.PolicyTTL.D() {
-		problems = append(problems, "line.heartbeat_interval must be shorter than line.policy_ttl")
-	}
 	if c.Admission.MaxEntries <= 0 || c.Admission.TTL.D() <= 0 ||
 		c.Admission.LoadTimeout.D() <= 0 || c.Admission.MaxBackgroundLoads <= 0 {
 		problems = append(problems, "admission tunables must be positive")
@@ -886,16 +836,6 @@ func (c Config) Validate() error {
 	if c.Revocation.AckTimeout <= 0 {
 		problems = append(problems, "revocation.ack_timeout must be positive")
 	}
-	if c.Presence.CacheTTL <= 0 {
-		problems = append(problems, "presence.cache_ttl must be positive")
-	} else {
-		if c.Presence.CacheTTL.D() < c.Line.ReconcileInterval.D() {
-			problems = append(problems, "presence.cache_ttl must be at least line.reconcile_interval")
-		}
-		if c.Line.HeartbeatInterval.D() >= c.Presence.CacheTTL.D() {
-			problems = append(problems, "line.heartbeat_interval must be shorter than presence.cache_ttl")
-		}
-	}
 	if c.Cleanup.Interval <= 0 || c.Cleanup.PairingTokenRetention <= 0 {
 		problems = append(problems, "cleanup durations must be positive")
 	}
@@ -905,10 +845,8 @@ func (c Config) Validate() error {
 			"protocol.version %d is unsupported; supported versions: %d-%d",
 			c.Protocol.Version, MinSupportedProtocolVersion, MaxSupportedProtocolVersion))
 	}
-	switch c.Broker.ConnectTimeout.D() <= 0 || c.Broker.PublishTimeout.D() <= 0 || c.Broker.KeepAlive.D() <= 0 ||
-		c.Broker.ReconnectMin.D() <= 0 || c.Broker.ReconnectMax.D() <= 0 {
-	case true:
-		problems = append(problems, "broker durations must be positive")
+	if c.WS.PublishTimeout.D() <= 0 {
+		problems = append(problems, "ws.publish_timeout must be positive")
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":
@@ -1009,7 +947,10 @@ func (c Config) validateHTTPStorage() []string {
 		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
 	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
 		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
-	if len(problems) == 0 {
+	// A disabled access-http backend never touches the payload directory, so it
+	// must not require a writable one at startup. Enable it only with a
+	// dedicated writable quota volume.
+	if len(problems) == 0 && c.Storage.Enabled {
 		if err := ensureStorageRoot(c.Storage.RootDir); err != nil {
 			problems = append(problems, "storage.root_dir: "+err.Error())
 		}
@@ -1083,45 +1024,23 @@ func ensureStorageRoot(root string) error {
 	return nil
 }
 
-// validateCAFile reads the configured CA bundle at startup so a missing or
-// non-PEM file fails check-config instead of the first TLS handshake.
-func validateCAFile(path string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return errors.New("cannot be read")
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(raw) {
-		return errors.New("contains no PEM certificate")
-	}
-	return nil
-}
-
-// ResolveMQTTPublicURL returns the broker URL advertised in pairing URIs. When
-// broker.public_url is omitted it is derived from public_url and the returned
-// derived flag lets the caller warn about the fallback.
-func (c Config) ResolveMQTTPublicURL() (string, bool) {
-	if strings.TrimSpace(c.Broker.PublicURL) != "" {
-		return strings.TrimRight(c.Broker.PublicURL, "/"), false
+// ResolveWSPublicURL returns the WebSocket URL advertised in pairing URIs.
+// When ws.public_url is omitted it is derived from public_url and the
+// returned derived flag lets the caller warn about the fallback.
+func (c Config) ResolveWSPublicURL() (string, bool) {
+	if strings.TrimSpace(c.WS.PublicURL) != "" {
+		return strings.TrimRight(c.WS.PublicURL, "/"), false
 	}
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || u.Hostname() == "" {
 		return "", false
 	}
-	host := u.Hostname()
-	port := u.Port()
-	scheme := "mqtts"
+	scheme := "wss"
 	if u.Scheme == "http" {
-		scheme = "mqtt"
+		scheme = "ws"
 	}
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "1883"
-		}
-	}
-	return scheme + "://" + net.JoinHostPort(host, port), true
+	endpoint := url.URL{Scheme: scheme, Host: u.Host, Path: "/v1/ws"}
+	return endpoint.String(), true
 }
 
 func sanitizeURL(raw string) string {
@@ -1138,13 +1057,10 @@ func sanitizeURL(raw string) string {
 func (c Config) Redacted() map[string]any {
 	return map[string]any{
 		"listen":                              c.Listen,
-		"internal_listen":                     c.InternalListen,
 		"mode":                                c.Mode,
 		"public_url":                          sanitizeURL(c.PublicURL),
-		"broker_url":                          sanitizeURL(c.Broker.URL),
-		"broker_public_url":                   sanitizeURL(c.Broker.PublicURL),
-		"broker_username":                     c.Broker.Username,
-		"line_policy_ttl":                     c.Line.PolicyTTL.D().String(),
+		"ws_public_url":                       sanitizeURL(c.WS.PublicURL),
+		"ws_listen":                           c.WS.Listen,
 		"admission_entries":                   c.Admission.MaxEntries,
 		"protocol_version":                    c.Protocol.Version,
 		"log_level":                           c.Log.Level,
@@ -1170,11 +1086,8 @@ func (c Config) Redacted() map[string]any {
 		"storage_s3_endpoint":                 c.Storage.S3.Endpoint,
 		"storage_s3_prefix":                   c.Storage.S3.Prefix,
 		"storage_s3_presign_ttl":              c.Storage.S3.PresignTTL.D().String(),
-		"external_sync_enabled":               c.External.Sync.Enabled,
-		"external_sync_hold":                  c.External.Sync.Hold.D().String(),
 		"external_sync_report_interval":       c.External.Sync.ReportInterval.D().String(),
-		"external_sync_request_timeout":       c.External.Sync.RequestTimeout.D().String(),
-		"external_sync_push_timeout":          c.External.Sync.PushTimeout.D().String(),
+		"external_sync_fresh_window":          c.External.Sync.FreshWindow.D().String(),
 		"external_meter_enabled":              c.External.Meter.Enabled,
 		"external_meter_report_interval":      c.External.Meter.ReportInterval.D().String(),
 		"external_meter_nic_interface":        c.External.Meter.NICInterface,

@@ -77,10 +77,10 @@ func TestNewLoggerWritesJSONAtConfiguredLevel(t *testing.T) {
 func TestReadinessHandlersReflectDependencyHealth(t *testing.T) {
 	readiness := NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
-	readiness.Add("broker", func(context.Context) error { return errors.New("down") })
+	readiness.Add("relay", func(context.Context) error { return errors.New("down") })
 
 	failures := readiness.Check(context.Background())
-	if len(failures) != 1 || failures["broker"] != "unavailable" {
+	if len(failures) != 1 || failures["relay"] != "unavailable" {
 		t.Fatalf("failures = %v", failures)
 	}
 
@@ -96,11 +96,11 @@ func TestReadinessHandlersReflectDependencyHealth(t *testing.T) {
 	if body["status"] != "unavailable" {
 		t.Fatalf("body = %v", body)
 	}
-	if _, ok := body["checks"].(map[string]any)["broker"]; !ok {
+	if _, ok := body["checks"].(map[string]any)["relay"]; !ok {
 		t.Fatalf("body = %v", body)
 	}
 
-	readiness.Add("broker", func(context.Context) error { return nil })
+	readiness.Add("relay", func(context.Context) error { return nil })
 	recorder = httptest.NewRecorder()
 	readiness.ReadyHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "ready") {
@@ -133,52 +133,13 @@ func TestMetricsExposeExpectedSeriesWithoutIdentityLabels(t *testing.T) {
 	metrics.ObserveHostRequest(2*time.Millisecond, false)
 	metrics.RouteError()
 	metrics.EventDropped()
-	metrics.LiveDropped("disconnected")
-	metrics.LiveDropped("not-a-reason")
-	metrics.SetConnected(2, 3)
 	metrics.ObserveRevocation(100 * time.Millisecond)
-	metrics.PresenceEvent("sys", "offline")
-	metrics.PresenceEvent("will", "online")
-	metrics.PresenceEvent("unexpected", "unexpected")
-	metrics.PresenceDuplicate()
-	metrics.PresenceInvalid()
-	metrics.DeviceOfflinePublishFailed()
 
 	if value := testutil.ToFloat64(metrics.HTTPRequestErrors.WithLabelValues("invalid_argument")); value != 1 {
 		t.Fatalf("http errors = %v", value)
 	}
-	if value := testutil.ToFloat64(metrics.ConnectedHosts); value != 2 {
-		t.Fatalf("hosts = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.ConnectedDevices); value != 3 {
-		t.Fatalf("devices = %v", value)
-	}
 	if count := testutil.CollectAndCount(metrics.RevocationLatency); count != 1 {
 		t.Fatalf("revocation metric count = %d", count)
-	}
-	if value := testutil.ToFloat64(metrics.LiveDrops.WithLabelValues("disconnected")); value != 1 {
-		t.Fatalf("live drops = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.LiveDrops.WithLabelValues("publish")); value != 1 {
-		t.Fatalf("normalized live drops = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.DevicePresenceEvents.WithLabelValues("sys", "offline")); value != 1 {
-		t.Fatalf("sys offline presence = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.DevicePresenceEvents.WithLabelValues("will", "online")); value != 1 {
-		t.Fatalf("will online presence = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.DevicePresenceEvents.WithLabelValues("unknown", "unknown")); value != 1 {
-		t.Fatalf("unknown presence = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.PresenceDuplicatesIgnored); value != 1 {
-		t.Fatalf("duplicates = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.PresenceInvalidPayloads); value != 1 {
-		t.Fatalf("invalid payloads = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.DeviceOfflinePublishFail); value != 1 {
-		t.Fatalf("publish failures = %v", value)
 	}
 
 	families, err := metrics.Registry.Gather()
@@ -199,8 +160,8 @@ func TestMetricsExposeExpectedSeriesWithoutIdentityLabels(t *testing.T) {
 	}
 	for _, want := range []string{
 		"http_request_duration_ms", "http_request_errors_total", "host_request_duration_ms",
-		"host_request_errors_total", "mqtt_route_errors_total", "connected_hosts",
-		"connected_devices", "revocation_latency_ms",
+		"host_request_errors_total", "ws_route_errors_total", "event_route_dropped_total",
+		"revocation_latency_ms",
 	} {
 		if !names[want] {
 			t.Fatalf("missing metric %q in %v", want, names)
@@ -209,7 +170,7 @@ func TestMetricsExposeExpectedSeriesWithoutIdentityLabels(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	metrics.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "connected_hosts 2") {
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "event_route_dropped_total 1") {
 		t.Fatalf("metrics status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
@@ -220,8 +181,6 @@ func TestNilMetricsAcceptObservationsSafely(t *testing.T) {
 	metrics.ObserveHostRequest(time.Second, true)
 	metrics.RouteError()
 	metrics.EventDropped()
-	metrics.LiveDropped("publish")
-	metrics.SetConnected(1, 1)
 	metrics.ObserveRevocation(time.Second)
 }
 
@@ -273,10 +232,6 @@ func TestTraceContextCorrelatesHostResultMetrics(t *testing.T) {
 	}
 	var absent *Metrics
 	absent.ObserveHostResult(0, 0)
-	absent.PresenceEvent("sys", "offline")
-	absent.PresenceDuplicate()
-	absent.PresenceInvalid()
-	absent.DeviceOfflinePublishFailed()
 }
 
 func TestMaskerRedactMasksKnownIdentifiersAndSQLValues(t *testing.T) {

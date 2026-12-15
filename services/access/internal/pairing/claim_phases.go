@@ -71,12 +71,12 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 		return nil, ErrHostOffline
 	}
 	claim := &whalereinv1.PairingClaim{
-		ClaimId:         request.GetClaimId(),
-		TokenHash:       hashHex,
-		Phase:           whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
-		NoiseMessage:    request.GetNoiseMessage(),
-		DeviceId:        request.GetDeviceId(),
-		ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(),
+		ClaimId:          request.GetClaimId(),
+		TokenHash:        hashHex,
+		Phase:            whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
+		HandshakeMessage: request.GetHandshakeMessage(),
+		DeviceId:         request.GetDeviceId(),
+		ExpiresAtUnixMs:  token.ExpiresAt.UnixMilli(),
 	}
 	if scope != nil {
 		claim.DevicePublicKey, claim.DevicePqPublicKey = identity.Split(scope.DeviceKey)
@@ -87,7 +87,7 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 		return nil, err
 	}
 	claimResult, err := decodePairingResult(result)
-	if err != nil || len(claimResult.GetNoiseMessage()) == 0 || !scope.matchesHost(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())) {
+	if err != nil || len(claimResult.GetHandshakeMessage()) == 0 || !scope.matchesHost(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())) {
 		s.recordFailure(ctx, token.TokenHash, now)
 		return nil, ErrHostRejected
 	}
@@ -107,22 +107,22 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 	s.logger.Info("pairing hello relayed",
 		"host", s.masker.Host(token.HostID), "device", s.masker.Device(request.GetDeviceId()))
 	reply := &whalereinv1.PairingClaimResponse{
-		ClaimId:         request.GetClaimId(),
-		HostId:          token.HostID,
-		Phase:           whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
-		NoiseMessage:    claimResult.GetNoiseMessage(),
-		HostPublicKey:   claimResult.GetHostPublicKey(),
-		HostPqPublicKey: claimResult.GetHostPqPublicKey(),
-		HostFingerprint: identity.Fingerprint(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())),
-		DeviceId:        request.GetDeviceId(),
-		ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(),
-		ProtocolVersion: request.GetProtocolVersion(),
+		ClaimId:          request.GetClaimId(),
+		HostId:           token.HostID,
+		Phase:            whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
+		HandshakeMessage: claimResult.GetHandshakeMessage(),
+		HostPublicKey:    claimResult.GetHostPublicKey(),
+		HostPqPublicKey:  claimResult.GetHostPqPublicKey(),
+		HostFingerprint:  identity.Fingerprint(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())),
+		DeviceId:         request.GetDeviceId(),
+		ExpiresAtUnixMs:  token.ExpiresAt.UnixMilli(),
+		ProtocolVersion:  request.GetProtocolVersion(),
 	}
 	encoded, err := proto.Marshal(reply)
 	if err != nil {
 		return nil, ErrInternal
 	}
-	digest := sha256.Sum256(request.NoiseMessage)
+	digest := sha256.Sum256(request.HandshakeMessage)
 	operation := store.PairingOperation{ClaimID: request.ClaimId, TokenHash: token.TokenHash,
 		HostID: token.HostID, DeviceID: request.DeviceId, DeviceGeneration: deviceGeneration,
 		HostGeneration: hostGeneration, HelloHash: digest[:], HelloResponse: encoded, ExpiresAt: now.Add(s.cfg.ClaimTTL)}
@@ -194,12 +194,12 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 	}
 
 	claim := &whalereinv1.PairingClaim{
-		ClaimId:         request.GetClaimId(),
-		TokenHash:       hashHex,
-		Phase:           phase,
-		NoiseMessage:    request.GetNoiseMessage(),
-		DeviceId:        request.GetDeviceId(),
-		ExpiresAtUnixMs: expiresAt.UnixMilli(),
+		ClaimId:          request.GetClaimId(),
+		TokenHash:        hashHex,
+		Phase:            phase,
+		HandshakeMessage: request.GetHandshakeMessage(),
+		DeviceId:         request.GetDeviceId(),
+		ExpiresAtUnixMs:  expiresAt.UnixMilli(),
 	}
 	authHash := sha256.Sum256([]byte(request.DeviceToken))
 	claim.DeviceAuthHash = authHash[:]
@@ -392,13 +392,7 @@ func (s *Service) completeClaim(ctx context.Context, done *completedClaim) (*wha
 		}
 		var err error
 		if done.managed {
-			sessions, ok := s.store.(interface {
-				PublishDuringDeviceSession(context.Context, string, func() error) error
-			})
-			if !ok {
-				return nil, ErrInternal
-			}
-			err = sessions.PublishDuringDeviceSession(ctx, done.commit.RequestId, publish)
+			err = publishManagedPairing(ctx, s.store, done.commit.RequestId, publish)
 		} else {
 			err = publish()
 		}
@@ -508,4 +502,18 @@ func claimDigest(request *whalereinv1.PairingClaimRequest) []byte {
 	encoded, _ := proto.MarshalOptions{Deterministic: true}.Marshal(request)
 	hash := sha256.Sum256(encoded)
 	return hash[:]
+}
+
+// publishManagedPairing routes a managed pairing claim through the evidence
+// fence. Pairing commits are durably recorded in pairing_evidence, not in the
+// requests table, so a store that only implements the command fence must fail
+// closed instead of silently publishing without a session check.
+func publishManagedPairing(ctx context.Context, store any, requestID string, publish func() error) error {
+	evidence, ok := store.(interface {
+		PublishDuringPairingEvidence(context.Context, string, func() error) error
+	})
+	if !ok {
+		return ErrInternal
+	}
+	return evidence.PublishDuringPairingEvidence(ctx, requestID, publish)
 }

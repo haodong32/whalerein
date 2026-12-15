@@ -83,7 +83,7 @@
         "token": "pairing-token-1",
         "claimId": "claim-1",
         "phase": "PAIRING_PHASE_HELLO",
-        "noiseMessage": "bXNnMQ==",
+        "handshakeMessage": "bXNnMQ==",
         "deviceId": "device-1",
         "protocolVersion": 1,
         "confirmed": true
@@ -98,7 +98,7 @@
         "claimId": "claim-1",
         "hostId": "host-1",
         "phase": "PAIRING_PHASE_HELLO",
-        "noiseMessage": "bXNnMg==",
+        "handshakeMessage": "bXNnMg==",
         "hostPublicKey": "aG9zdC1wdWJsaWMta2V5",
         "hostFingerprint": "fp-1",
         "deviceId": "device-1",

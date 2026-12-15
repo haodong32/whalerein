@@ -403,7 +403,7 @@ impl From<AccessError> for CoreError {
             AccessErrorKind::NotSent | AccessErrorKind::Transport => {
                 Self::Unavailable(error.message)
             }
-            AccessErrorKind::Timeout => Self::Timeout,
+            AccessErrorKind::Timeout | AccessErrorKind::WaitTimeout => Self::Timeout,
             AccessErrorKind::Http => {
                 if error.status == Some(404) {
                     Self::NotFound(error.message)

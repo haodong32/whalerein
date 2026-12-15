@@ -7,7 +7,7 @@
 
 import { AdapterError } from '../errors.mjs'
 import {
-  BROKER_PACKET_LIMIT_BYTES,
+  FRAME_LIMIT_BYTES,
   DEFAULT_TRANSPORT_PROFILE,
   TRANSPORT_PROFILES,
   TRANSPORT_PROFILES_SCHEMA,
@@ -15,36 +15,23 @@ import {
 } from '../../../../../proto/v1/bindings/js/transport-profiles.mjs'
 
 export {
-  BROKER_PACKET_LIMIT_BYTES,
+  FRAME_LIMIT_BYTES,
   DEFAULT_TRANSPORT_PROFILE,
   TRANSPORT_PROFILES,
   TRANSPORT_PROFILES_SCHEMA,
   TRANSPORT_PROFILE_WIRE_NAMES,
 }
 
-/** The one coordinated MQTT relay epoch. There is no fallback or dual epoch. */
+/** The one coordinated WebSocket relay epoch. There is no fallback or dual epoch. */
 export const RELAY_VERSION = 6
 
 export const DEFAULT_ENVELOPE_BYTES = TRANSPORT_PROFILES[DEFAULT_TRANSPORT_PROFILE].envelopeBytes
 
-// A Broker-issued connection identity is `<broker-epoch>:<connection-instance>`.
-// The broker epoch is one random 16-hex-character process identity; the
-// connection instance is opaque to Host and is compared only for exact equality.
-const BROKER_CONNECTION_REF = /^[0-9a-f]{16}:\S{1,128}$/
-
-/** Validate one Broker-issued connection reference. */
-export function validateBrokerConnectionRef(value) {
-  if (typeof value !== 'string' || !BROKER_CONNECTION_REF.test(value)) {
-    throw new AdapterError('invalid_argument', 'broker connection reference invalid')
-  }
-  return value
-}
-
 /**
- * Remaining MQTT 5 Message Expiry Interval in whole seconds.
+ * Remaining WebSocket Message Expiry Interval in whole seconds.
  *
  * The value is the positive ceiling of the original application deadline and is
- * capped by any shorter upstream MQTT expiry. `null` means the publication is
+ * capped by any shorter upstream WebSocket expiry. `null` means the publication is
  * not deadline-bound; `0` means it has already elapsed and must not be
  * published. Forwarding and retries never restart the deadline.
  */
@@ -104,10 +91,10 @@ function validateProfileValues(name, profile) {
   if (!positive(packetBytes) || !safe(packetOverheadBytes)) {
     throw new AdapterError('invalid_argument', `transport profile ${name} packet budget invalid`)
   }
-  if (packetBytes > BROKER_PACKET_LIMIT_BYTES) {
+  if (packetBytes > FRAME_LIMIT_BYTES) {
     throw new AdapterError(
       'invalid_argument',
-      `transport profile ${name} packet budget exceeds the broker ceiling`,
+      `transport profile ${name} packet budget exceeds the frame ceiling`,
     )
   }
   if (!positive(envelopeBytes) || envelopeBytes < packetBytes) {
@@ -137,7 +124,7 @@ export function resolveTransportProfile(profile) {
  * Validate one transport budget and return a frozen normalized copy.
  *
  * Values are checked, never clamped: a sender takes the minimum of its local
- * limit, the broker limit and every advertised receiver limit.
+ * limit, the frame limit and every advertised receiver limit.
  */
 export function validateTransportBudget(budget) {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) {
@@ -156,8 +143,8 @@ export function validateTransportBudget(budget) {
   const concurrency = wireUint32(bulkConcurrency)
   const transferTimeout = wireUint32(transferTimeoutMs)
   if (packet === null) throw new AdapterError('invalid_argument', 'transport packet budget invalid')
-  if (packet > BROKER_PACKET_LIMIT_BYTES) {
-    throw new AdapterError('invalid_argument', 'transport packet budget exceeds the broker ceiling')
+  if (packet > FRAME_LIMIT_BYTES) {
+    throw new AdapterError('invalid_argument', 'transport packet budget exceeds the frame ceiling')
   }
   if (envelope === null || envelope <= 0 || envelope < packet) {
     throw new AdapterError('invalid_argument', 'transport envelope budget invalid')

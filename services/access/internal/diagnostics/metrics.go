@@ -49,21 +49,14 @@ type Metrics struct {
 	HTTPRouteResponses    *prometheus.CounterVec
 	HostRequestDuration   prometheus.Histogram
 	HostRequestErrors     prometheus.Counter
-	MQTTRouteErrors       prometheus.Counter
+	WSRouteErrors         prometheus.Counter
 	EventRouteDropped     prometheus.Counter
-	LiveDrops             *prometheus.CounterVec
-	ConnectedHosts        prometheus.Gauge
-	ConnectedDevices      prometheus.Gauge
 	RevocationLatency     prometheus.Histogram
 	RequestForwardRetries prometheus.Counter
 	ResultBoundRejected   prometheus.Counter
 	ReleaseFenced         prometheus.Counter
 
-	DevicePresenceEvents      *prometheus.CounterVec
-	PresenceDuplicatesIgnored prometheus.Counter
-	PresenceInvalidPayloads   prometheus.Counter
-	DeviceOfflinePublishFail  prometheus.Counter
-	ClientPollStale           prometheus.Counter
+	ClientPollStale prometheus.Counter
 
 	AdmissionHits            prometheus.Counter
 	AdmissionLoads           prometheus.Counter
@@ -86,13 +79,8 @@ type Metrics struct {
 	CleanupBacklogTotal prometheus.Counter
 	CleanupLastRun      *prometheus.GaugeVec
 
-	TransportRejections      *prometheus.CounterVec
-	TransportRejectedBytes   *prometheus.CounterVec
-	TransportPackets         *prometheus.CounterVec
-	TransportPacketBytes     *prometheus.CounterVec
-	TransportQueueDepth      *prometheus.GaugeVec
-	TransportInFlightWork    *prometheus.GaugeVec
-	TransportBudgetFallbacks *prometheus.CounterVec
+	TransportRejections    *prometheus.CounterVec
+	TransportRejectedBytes *prometheus.CounterVec
 
 	// Temporary ciphertext storage. Every label is a bounded enum and no
 	// object id, path, content or credential is ever attached.
@@ -192,25 +180,13 @@ func NewMetrics() *Metrics {
 			Name: "host_request_errors_total",
 			Help: "HostRequest operations that failed.",
 		}),
-		MQTTRouteErrors: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "mqtt_route_errors_total",
-			Help: "MQTT messages that could not be validated or routed.",
+		WSRouteErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "ws_route_errors_total",
+			Help: "WebSocket frames that could not be validated or routed.",
 		}),
 		EventRouteDropped: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "event_route_dropped_total",
 			Help: "Events dropped because the device grant is missing or revoked.",
-		}),
-		LiveDrops: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "live_preview_dropped_total",
-			Help: "QoS 0 live previews dropped by bounded reason.",
-		}, []string{"reason"}),
-		ConnectedHosts: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "connected_hosts",
-			Help: "Broker-reported connected hosts.",
-		}),
-		ConnectedDevices: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "connected_devices",
-			Help: "Broker-reported connected devices.",
 		}),
 		RevocationLatency: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "revocation_latency_ms",
@@ -228,22 +204,6 @@ func NewMetrics() *Metrics {
 		ReleaseFenced: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "request_release_fenced_total",
 			Help: "Result GETs whose ciphertext was fenced by grant revisions or retention.",
-		}),
-		DevicePresenceEvents: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "device_presence_events_total",
-			Help: "Accepted device presence events by bounded source and state.",
-		}, []string{"source", "state"}),
-		PresenceDuplicatesIgnored: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "presence_duplicates_ignored_total",
-			Help: "Repeated device offline events ignored without a new callback.",
-		}),
-		PresenceInvalidPayloads: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "presence_invalid_payloads_total",
-			Help: "Presence payloads or topics dropped as unknown or invalid.",
-		}),
-		DeviceOfflinePublishFail: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "device_offline_publish_failures_total",
-			Help: "Device offline events that could not be published to a host.",
 		}),
 		ClientPollStale: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "request_client_stale_total",
@@ -305,26 +265,6 @@ func NewMetrics() *Metrics {
 			Name: "transport_rejected_bytes_total",
 			Help: "Payload bytes seen by logical transport rejections by bounded stable code.",
 		}, []string{"code"}),
-		TransportPackets: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "transport_packets_total",
-			Help: "Complete MQTT packets published by representation.",
-		}, []string{"representation"}),
-		TransportPacketBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "transport_packet_bytes_total",
-			Help: "Complete encoded message bytes published by representation.",
-		}, []string{"representation"}),
-		TransportQueueDepth: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "transport_queue_depth",
-			Help: "Ordered publication queue depth by bounded destination flow.",
-		}, []string{"flow"}),
-		TransportInFlightWork: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "transport_in_flight",
-			Help: "Ordered publication flows with one publication in flight.",
-		}, []string{"flow"}),
-		TransportBudgetFallbacks: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "transport_budget_fallbacks_total",
-			Help: "Routes that used the local budget because an end-to-end peer advertisement is not observable by Access.",
-		}, []string{"route"}),
 		PayloadFreeBytes: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "payload_free_bytes",
 			Help: "Filesystem bytes available on the temporary ciphertext quota volume.",
@@ -447,7 +387,7 @@ func NewMetrics() *Metrics {
 		}),
 		MeterIngest: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "whalerein_meter_ingest_total",
-			Help: "Broker usage events by bounded ingestion result.",
+			Help: "Relay usage events by bounded ingestion result.",
 		}, []string{"result"}),
 		MeterUnresolvedRefs: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "whalerein_meter_unresolved_refs",
@@ -463,7 +403,7 @@ func NewMetrics() *Metrics {
 		}, []string{"result"}),
 		AccessStageDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "access_stage_duration_ms",
-			Help:    "Access-owned query, durable command, relay and broker-notice stage duration in milliseconds; version 1, population access-process-lifetime, aggregate mode.",
+			Help:    "Access-owned query, durable command, relay and notice stage duration in milliseconds; version 1, population access-process-lifetime, aggregate mode.",
 			Buckets: accessStageBuckets,
 		}, []string{"stage"}),
 		AccessStageTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -488,19 +428,12 @@ func NewMetrics() *Metrics {
 		m.HTTPRouteResponses,
 		m.HostRequestDuration,
 		m.HostRequestErrors,
-		m.MQTTRouteErrors,
+		m.WSRouteErrors,
 		m.EventRouteDropped,
-		m.LiveDrops,
-		m.ConnectedHosts,
-		m.ConnectedDevices,
 		m.RevocationLatency,
 		m.RequestForwardRetries,
 		m.ResultBoundRejected,
 		m.ReleaseFenced,
-		m.DevicePresenceEvents,
-		m.PresenceDuplicatesIgnored,
-		m.PresenceInvalidPayloads,
-		m.DeviceOfflinePublishFail,
 		m.ClientPollStale,
 		m.AdmissionHits,
 		m.AdmissionLoads,
@@ -516,11 +449,6 @@ func NewMetrics() *Metrics {
 		m.CleanupLastRun,
 		m.TransportRejections,
 		m.TransportRejectedBytes,
-		m.TransportPackets,
-		m.TransportPacketBytes,
-		m.TransportQueueDepth,
-		m.TransportInFlightWork,
-		m.TransportBudgetFallbacks,
 		m.PayloadFreeBytes,
 		m.PayloadHeadroomBytes,
 		m.PayloadReadyBytes,
@@ -620,25 +548,11 @@ func (m *Metrics) ObserveHostRequest(duration time.Duration, failed bool) {
 	}
 }
 
-// RouteError records an MQTT routing failure.
+// RouteError records a WebSocket routing failure.
 func (m *Metrics) RouteError() {
 	if m != nil {
-		m.MQTTRouteErrors.Inc()
+		m.WSRouteErrors.Inc()
 	}
-}
-
-// LiveDropped records one QoS 0 live preview dropped by a bounded reason.
-// Identities are never attached.
-func (m *Metrics) LiveDropped(reason string) {
-	if m == nil || m.LiveDrops == nil {
-		return
-	}
-	switch reason {
-	case "disconnected", "backpressure", "publish":
-	default:
-		reason = "publish"
-	}
-	m.LiveDrops.WithLabelValues(reason).Inc()
 }
 
 // EventDropped records an event dropped for a missing/revoked grant.
@@ -646,15 +560,6 @@ func (m *Metrics) EventDropped() {
 	if m != nil {
 		m.EventRouteDropped.Inc()
 	}
-}
-
-// SetConnected updates broker-derived connection gauges.
-func (m *Metrics) SetConnected(hosts, devices int) {
-	if m == nil {
-		return
-	}
-	m.ConnectedHosts.Set(float64(hosts))
-	m.ConnectedDevices.Set(float64(devices))
 }
 
 // ObserveRevocation records the acknowledgement latency.
@@ -679,53 +584,11 @@ func (m *Metrics) ReleaseDenied() {
 	}
 }
 
-// PresenceEvent records one accepted broker/device presence event. Labels are
-// bounded: an unknown source or state collapses to "unknown" so a malformed
-// caller cannot grow metric cardinality.
-func (m *Metrics) PresenceEvent(source, state string) {
-	if m == nil {
-		return
-	}
-	switch source {
-	case "sys", "will", "broker":
-	default:
-		source = "unknown"
-	}
-	switch state {
-	case "online", "offline":
-	default:
-		state = "unknown"
-	}
-	m.DevicePresenceEvents.WithLabelValues(source, state).Inc()
-}
-
-// PresenceDuplicate records a repeated device offline event.
-func (m *Metrics) PresenceDuplicate() {
-	if m != nil {
-		m.PresenceDuplicatesIgnored.Inc()
-	}
-}
-
-// PresenceInvalid records a presence topic or payload that was dropped.
-func (m *Metrics) PresenceInvalid() {
-	if m != nil {
-		m.PresenceInvalidPayloads.Inc()
-	}
-}
-
-// DeviceOfflinePublishFailed records a device offline event that did not reach
-// every authorized host.
 // RequestClaimStale records one request released after its HTTP client
 // stopped polling.
 func (m *Metrics) RequestClaimStale() {
 	if m != nil && m.ClientPollStale != nil {
 		m.ClientPollStale.Inc()
-	}
-}
-
-func (m *Metrics) DeviceOfflinePublishFailed() {
-	if m != nil {
-		m.DeviceOfflinePublishFail.Inc()
 	}
 }
 
@@ -778,7 +641,7 @@ func (m *Metrics) TransportRejected(code string, bytes, limit int64) {
 	}
 	switch code {
 	case "packet_limit", "envelope_header", "envelope_budget", "reference_limit",
-		"relay_topic", "staging", "queue", "budget_missing", "budget_invalid",
+		"staging", "queue", "budget_missing", "budget_invalid",
 		"relay_epoch", "frame_header":
 	default:
 		code = "frame_header"
@@ -788,56 +651,6 @@ func (m *Metrics) TransportRejected(code string, bytes, limit int64) {
 		m.TransportRejectedBytes.WithLabelValues(code).Add(float64(bytes))
 	}
 	_ = limit
-}
-
-// TransportPacket counts one complete MQTT publication by representation.
-func (m *Metrics) TransportPacket(representation string, bytes int64) {
-	if m == nil || m.TransportPackets == nil {
-		return
-	}
-	switch representation {
-	case "inline", "reference":
-	default:
-		representation = "inline"
-	}
-	m.TransportPackets.WithLabelValues(representation).Inc()
-	if bytes > 0 {
-		m.TransportPacketBytes.WithLabelValues(representation).Add(float64(bytes))
-	}
-}
-
-// TransportQueueDepth reports the current ordered queue depth for one bounded
-// destination flow.
-func (m *Metrics) TransportQueue(flow string, depth int) {
-	if m == nil || m.TransportQueueDepth == nil {
-		return
-	}
-	switch flow {
-	case "request", "result", "event", "device_event", "notice", "presence", "other":
-	default:
-		flow = "other"
-	}
-	if depth < 0 {
-		depth = 0
-	}
-	m.TransportQueueDepth.WithLabelValues(flow).Set(float64(depth))
-}
-
-// TransportInFlight reports whether one bounded destination flow has an
-// in-flight publication.
-func (m *Metrics) TransportInFlightCount(flow string, inFlight int) {
-	if m == nil || m.TransportInFlightWork == nil {
-		return
-	}
-	switch flow {
-	case "request", "result", "event", "device_event", "notice", "presence", "other":
-	default:
-		flow = "other"
-	}
-	if inFlight < 0 {
-		inFlight = 0
-	}
-	m.TransportInFlightWork.WithLabelValues(flow).Set(float64(inFlight))
 }
 
 // CleanupCompleted records the completion instant of one cleanup operation.
@@ -851,20 +664,6 @@ func (m *Metrics) CleanupCompleted(operation string) {
 		operation = "unknown"
 	}
 	m.CleanupLastRun.WithLabelValues(operation).SetToCurrentTime()
-}
-
-// TransportBudgetFallback records a route that used the local budget because
-// the peer receive advertisement is not observable by Access.
-func (m *Metrics) TransportBudgetFallback(route string) {
-	if m == nil || m.TransportBudgetFallbacks == nil {
-		return
-	}
-	switch route {
-	case "device":
-	default:
-		route = "device"
-	}
-	m.TransportBudgetFallbacks.WithLabelValues(route).Inc()
 }
 
 // PayloadStorage publishes one accounting snapshot. Sizes are aggregate bytes;

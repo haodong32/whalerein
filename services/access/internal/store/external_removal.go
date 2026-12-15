@@ -61,7 +61,7 @@ func (s *Store) DisableEnrollment(ctx context.Context, hostID string, at time.Ti
 // DisableEnrollmentWithTarget is the durable Host removal. It validates the
 // expected binding under the Host lock before any mutation, freezes the target
 // and the exact revoked grant generations in a removal row, and is idempotent
-// per removal operation id. A retry after the database commit or a lost broker
+// per removal operation id. A retry after the database commit or a lost relay
 // acknowledgement returns the stored target and revocations without revoking a
 // second time.
 func (s *Store) DisableEnrollmentWithTarget(
@@ -87,7 +87,7 @@ func (s *Store) DisableEnrollmentWithTarget(
 	var disabledAt *time.Time
 	err = tx.QueryRow(ctx, `
 		SELECT operation_id, workspace_id, enrollment_revision, disabled_at
-		FROM external_enrollments WHERE host_id = $1 FOR UPDATE`, hostID).Scan(
+		FROM external_enrollments WHERE host_id = ?1 /* FOR UPDATE */`, hostID).Scan(
 		&enrollmentOperationID, &workspaceID, &enrollmentRevision, &disabledAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DisabledEnrollment{}, ErrNotFound
@@ -129,15 +129,15 @@ func (s *Store) DisableEnrollmentWithTarget(
 	if disabledAt == nil {
 		if err := tx.QueryRow(ctx, `
 			UPDATE external_enrollments
-			SET disabled_at = $2, state = 'enrollment_disabled'
-			WHERE host_id = $1
+			SET disabled_at = ?2, state = 'enrollment_disabled'
+			WHERE host_id = ?1
 			RETURNING disabled_at`, hostID, at).Scan(&disabledAt); err != nil {
 			return DisabledEnrollment{}, fmt.Errorf("disable enrollment: %w", err)
 		}
 		rows, err := tx.Query(ctx, `
-			UPDATE grants SET revoked_at = COALESCE(revoked_at, $2), updated_at = $2,
+			UPDATE grants SET revoked_at = COALESCE(revoked_at, ?2), updated_at = ?2,
 			       revocation_generation = revocation_generation + 1
-			WHERE host_id = $1 AND revoked_at IS NULL
+			WHERE host_id = ?1 AND revoked_at IS NULL
 			RETURNING device_id, grant_generation`, hostID, at)
 		if err != nil {
 			return DisabledEnrollment{}, fmt.Errorf("revoke disabled host grants: %w", err)
@@ -162,16 +162,16 @@ func (s *Store) DisableEnrollmentWithTarget(
 			// credential, matching the ordinary revoke path.
 			if _, err := tx.Exec(ctx, `
 				DELETE FROM device_credentials dc
-				WHERE dc.device_id = ANY($1)
+				WHERE dc.device_id IN (SELECT value FROM json_each(?1))
 				  AND NOT EXISTS (
 					SELECT 1 FROM grants g
-					WHERE g.device_id = dc.device_id AND g.revoked_at IS NULL)`, deviceIDs); err != nil {
+					WHERE g.device_id = dc.device_id AND g.revoked_at IS NULL)`, jsonList(deviceIDs)); err != nil {
 				return DisabledEnrollment{}, fmt.Errorf("delete disabled host credentials: %w", err)
 			}
 		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE external_operations SET outcome = 'enrollment_disabled', updated_at = $2
-			WHERE operation_id = $1`, enrollmentOperationID, at); err != nil {
+			UPDATE external_operations SET outcome = 'enrollment_disabled', updated_at = ?2
+			WHERE operation_id = ?1`, enrollmentOperationID, at); err != nil {
 			return DisabledEnrollment{}, fmt.Errorf("record enrollment disable: %w", err)
 		}
 	}
@@ -189,7 +189,7 @@ func (s *Store) DisableEnrollmentWithTarget(
 		INSERT INTO external_removals
 			(removal_operation_id, host_id, workspace_id, enrollment_operation_id,
 			 enrollment_revision, generation, disabled_at, revocations)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 		ON CONFLICT (removal_operation_id) DO NOTHING
 		RETURNING removal_operation_id`,
 		newID, hostID, effective.WorkspaceID, effective.EnrollmentOperationID,
@@ -224,7 +224,7 @@ func (s *Store) DisableEnrollmentWithTarget(
 	}, nil
 }
 
-// MarkRemovalEnforcedAt records a matching broker acknowledgement and the
+// MarkRemovalEnforcedAt records a matching WebSocket acknowledgement and the
 // exact connection instance it applied to. It only sets the columns once and
 // never changes the frozen target or revoked generations.
 func (s *Store) MarkRemovalEnforcedAt(ctx context.Context, removalOperationID string, applied *ConnectionRef, at time.Time) error {
@@ -242,10 +242,10 @@ func (s *Store) MarkRemovalEnforcedAt(ctx context.Context, removalOperationID st
 	}
 	tag, err := s.db.Exec(ctx, `
 		UPDATE external_removals
-		SET enforced_at = COALESCE(enforced_at, $2),
-		    enforced_connection_epoch = COALESCE(enforced_connection_epoch, $3),
-		    enforced_connection_id = COALESCE(enforced_connection_id, $4)
-		WHERE removal_operation_id = $1`, removalOperationID, at, epoch, id)
+		SET enforced_at = COALESCE(enforced_at, ?2),
+		    enforced_connection_epoch = COALESCE(enforced_connection_epoch, ?3),
+		    enforced_connection_id = COALESCE(enforced_connection_id, ?4)
+		WHERE removal_operation_id = ?1`, removalOperationID, at, epoch, id)
 	if err != nil {
 		return fmt.Errorf("mark removal enforced: %w", err)
 	}
@@ -255,7 +255,7 @@ func (s *Store) MarkRemovalEnforcedAt(ctx context.Context, removalOperationID st
 	return nil
 }
 
-// MarkRemovalEnforced records a matching broker acknowledgement. It only sets
+// MarkRemovalEnforced records a matching WebSocket acknowledgement. It only sets
 // enforced_at once and never changes the frozen target or revoked generations.
 func (s *Store) MarkRemovalEnforced(ctx context.Context, removalOperationID string, at time.Time) error {
 	if removalOperationID == "" {
@@ -265,8 +265,8 @@ func (s *Store) MarkRemovalEnforced(ctx context.Context, removalOperationID stri
 		at = time.Now().UTC()
 	}
 	tag, err := s.db.Exec(ctx, `
-		UPDATE external_removals SET enforced_at = COALESCE(enforced_at, $2)
-		WHERE removal_operation_id = $1`, removalOperationID, at)
+		UPDATE external_removals SET enforced_at = COALESCE(enforced_at, ?2)
+		WHERE removal_operation_id = ?1`, removalOperationID, at)
 	if err != nil {
 		return fmt.Errorf("mark removal enforced: %w", err)
 	}
@@ -282,7 +282,7 @@ func loadRemoval(ctx context.Context, q querier, removalOperationID string) (rem
 	err := q.QueryRow(ctx, `
 		SELECT removal_operation_id, host_id, workspace_id, enrollment_operation_id,
 		       enrollment_revision, disabled_at, enforced_at, revocations
-		FROM external_removals WHERE removal_operation_id = $1`, removalOperationID).Scan(
+		FROM external_removals WHERE removal_operation_id = ?1`, removalOperationID).Scan(
 		&removal.RemovalOperationID, &removal.HostID, &removal.WorkspaceID,
 		&removal.EnrollmentOperationID, &removal.EnrollmentRevision,
 		&removal.DisabledAt, &removal.EnforcedAt, &revocations)
@@ -308,7 +308,7 @@ func loadLatestRemoval(ctx context.Context, q querier, hostID string) (*removalR
 	err := q.QueryRow(ctx, `
 		SELECT removal_operation_id, host_id, workspace_id, enrollment_operation_id,
 		       enrollment_revision, disabled_at, enforced_at, revocations
-		FROM external_removals WHERE host_id = $1
+		FROM external_removals WHERE host_id = ?1
 		ORDER BY disabled_at DESC, created_at DESC LIMIT 1`, hostID).Scan(
 		&removal.RemovalOperationID, &removal.HostID, &removal.WorkspaceID,
 		&removal.EnrollmentOperationID, &removal.EnrollmentRevision,

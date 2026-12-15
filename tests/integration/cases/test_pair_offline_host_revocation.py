@@ -5,7 +5,7 @@ import socketserver
 import threading
 
 import pytest
-from environment import http, wait
+from environment import ACCESS_WS_PORT, http, wait
 from journey_helpers import wait_online
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
@@ -23,8 +23,8 @@ def revoked_token_is_rejected(token):
         http("/v1/hosts", token=token)
 
 
-class HostMqttRelay:
-    """Loopback TCP relay for one Host's MQTT connection."""
+class HostWsRelay:
+    """Loopback TCP relay for one Host's WebSocket connection."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -58,7 +58,7 @@ class HostMqttRelay:
             if not self._online:
                 return
         try:
-            with socket.create_connection(("127.0.0.1", 1883), timeout=3) as upstream:
+            with socket.create_connection(("127.0.0.1", ACCESS_WS_PORT), timeout=3) as upstream:
                 pair = (client, upstream)
                 with self._lock:
                     if not self._online:
@@ -85,12 +85,12 @@ class HostMqttRelay:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
-        assert not self._thread.is_alive(), "Host MQTT relay did not stop"
+        assert not self._thread.is_alive(), "Host WebSocket relay did not stop"
 
 
 @pytest.fixture
-def host_mqtt_relay():
-    relay = HostMqttRelay()
+def host_ws_relay():
+    relay = HostWsRelay()
     try:
         yield relay
     finally:
@@ -128,7 +128,7 @@ def revoke_while_offline(scenario, device, relay, revoke):
     "clears the Host peer and leaves the old token rejected"
 )
 def test_device_revocation_while_host_offline_replays_on_reconnect(
-    rust_scenario, rust_paired_device, host_mqtt_relay
+    rust_scenario, rust_paired_device, host_ws_relay
 ):
-    revoke_while_offline(rust_scenario, rust_paired_device, host_mqtt_relay, rust_paired_device.revoke)
+    revoke_while_offline(rust_scenario, rust_paired_device, host_ws_relay, rust_paired_device.revoke)
 

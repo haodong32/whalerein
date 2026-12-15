@@ -2,24 +2,22 @@ package requests
 
 import (
 	"context"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 func (s *Service) ForwardDue(ctx context.Context) error {
 	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
 	now := s.now()
 	if !s.presence.Available() {
-		// Broker state is not established yet. Leave queued rows untouched so
-		// the next tick can forward them instead of publishing into a topic
+		// WebSocket state is not established yet. Leave queued rows untouched so
+		// the next tick can forward them instead of publishing into a channel
 		// with no subscriber or closing them as host_offline.
 		return nil
 	}
@@ -71,11 +69,6 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			}
 		}
 		if !s.presence.IsHostOnline(ctx, row.HostID) {
-			if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE {
-				// Pairing COMMIT is a durable outbox item. Keep it leased for
-				// the next retry instead of publishing while the host is gone.
-				continue
-			}
 			if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
 				RequestID: row.RequestID,
 				HostID:    row.HostID,
@@ -102,7 +95,7 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				}
 			}
 		}
-		publish := func() error { return s.broker.PublishRequest(ctx, row.HostID, envelope) }
+		publish := func() error { return s.transport.PublishRequest(ctx, row.HostID, envelope) }
 		var err error
 		if s.sessions != nil {
 			err = s.sessions.PublishDuringDeviceSession(ctx, row.RequestID, publish)
@@ -113,17 +106,9 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, broker.ErrPeerTransportUnsupported) || errors.Is(err, broker.ErrMessageBudget) {
-				// Pairing COMMIT is a durable outbox item and must keep retrying
-				// until its deadline, including across transient peer capability.
-				if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE {
-					if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
-						return markErr
-					}
-					continue
-				}
+			if errors.Is(err, ws.ErrPeerTransportUnsupported) || errors.Is(err, ws.ErrMessageBudget) {
 				code := whalereinv1.ErrorCode_protocol_version_incompatible
-				if errors.Is(err, broker.ErrMessageBudget) {
+				if errors.Is(err, ws.ErrMessageBudget) {
 					code = whalereinv1.ErrorCode_payload_too_large
 				}
 				if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID, Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code, At: now}); applyErr != nil {
@@ -246,131 +231,32 @@ func (s *Service) readableResultReference(ctx context.Context, row store.Request
 	return reference
 }
 
-// cancellationPayload is the bounded exact-scope cancellation published to the
-// owning Host presence topic. It carries identity and deadline metadata only;
-// no question, answer, request body or result content is included.
-type cancellationPayload struct {
-	Event     string `json:"event"`
-	RequestID string `json:"request_id"`
-	HostID    string `json:"host_id"`
-	DeviceID  string `json:"device_id"`
-	CommandID string `json:"command_id,omitempty"`
-	// Digest binds a command notice to the exact payload; absent for queries.
-	Digest          string `json:"digest,omitempty"`
-	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
-	Reason          string `json:"reason"`
-	ObservedAt      string `json:"observed_at"`
-}
-
-// SweepClientLeases durably expires elapsed exact-request leases and replays
-// pending exact cancellations. Expiry and renewal have one transaction winner;
-// a failed or unavailable publish leaves cancel_pending set so a later sweep
-// (including after restart) retries the same exact identity. Publication alone
-// is never reported as native release.
+// SweepClientLeases expires elapsed exact-request leases. Expiry stops
+// forwarding and records the local poll-timeout disposition; the Host's hard
+// request deadline (`expires_at_unix_ms`) is the only cancel path, so Access
+// no longer publishes a stale/cancel notice on the presence channel.
 func (s *Service) SweepClientLeases(ctx context.Context) {
 	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
-	now := s.now()
 	expired, err := s.store.ExpireClientLeases(ctx, clientSweepBatch)
 	if err != nil {
 		s.logger.Warn("client lease expiry failed", "error", err.Error())
 		return
 	}
-	if len(expired) > 0 && s.metrics != nil {
+	if len(expired) == 0 {
+		return
+	}
+	if s.metrics != nil {
 		s.metrics.RequestClaimStale()
 	}
-	candidates := expired
-	if len(expired) < clientSweepBatch {
-		pending, err := s.store.PendingCancelRequests(ctx, clientSweepBatch)
-		if err != nil {
-			s.logger.Warn("pending cancellation query failed", "error", err.Error())
-			return
-		}
-		seen := make(map[string]bool, len(expired)+len(pending))
-		for _, row := range expired {
-			seen[row.RequestID] = true
-		}
-		for _, row := range pending {
-			if !seen[row.RequestID] {
-				candidates = append(candidates, row)
-			}
+	for _, row := range expired {
+		// Only a lease that this sweep moved to expired is a new terminal
+		// disposition; pending cancellations are no longer replayed because
+		// the Host enforces the hard deadline itself.
+		s.observeCommand(commandScope(row.HostID, row.DeviceID), row.RequestID, uint64(row.ForwardAttempts)+1, observation.CommandTerminal, observation.OutcomeExpired, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStageDisposition("command_terminal", string(observation.OutcomeExpired))
 		}
 	}
-	for index, row := range candidates {
-		if ctx.Err() != nil {
-			return
-		}
-		if index < len(expired) {
-			// Only a lease that this sweep moved to expired is a new terminal
-			// disposition. A replayed pending cancellation keeps its earlier
-			// terminal fact and must not inflate the count every pass.
-			s.observeCommand(commandScope(row.HostID, row.DeviceID), row.RequestID, uint64(row.ForwardAttempts)+1, observation.CommandTerminal, observation.OutcomeExpired, 0)
-			if s.metrics != nil {
-				s.metrics.ObserveAccessStageDisposition("command_terminal", string(observation.OutcomeExpired))
-			}
-		}
-		s.publishCancellation(ctx, row, now)
-	}
-}
-
-// cancellationDigest renders the exact command payload digest for a notice.
-// Queries and handshakes have no digest and carry no executable command scope.
-func cancellationDigest(row store.Request) string {
-	if row.CommandID == "" || len(row.PayloadDigest) == 0 {
-		return ""
-	}
-	return hex.EncodeToString(row.PayloadDigest)
-}
-
-func (s *Service) publishCancellation(ctx context.Context, row store.Request, now time.Time) {
-	if !s.presence.Available() || !s.presence.IsHostOnline(ctx, row.HostID) {
-		// Unknown/offline transport is a retryable delivery condition, not a
-		// reason to drop the retained cancellation.
-		return
-	}
-	reason := "client_poll_expired"
-	if s.sessions != nil {
-		ended, err := s.sessions.SessionCancellationReason(ctx, row.RequestID)
-		if err != nil {
-			return
-		}
-		if ended {
-			reason = "cloud_session_ended"
-		}
-	}
-	payload, err := json.Marshal(cancellationPayload{
-		Event:           "request_stale",
-		RequestID:       row.RequestID,
-		HostID:          row.HostID,
-		DeviceID:        row.DeviceID,
-		CommandID:       row.CommandID,
-		Digest:          cancellationDigest(row),
-		ExpiresAtUnixMs: row.ExpiresAt.UnixMilli(),
-		Reason:          reason,
-		ObservedAt:      now.UTC().Format(time.RFC3339Nano),
-	})
-	if err != nil {
-		return
-	}
-	if err := s.broker.PublishPresence(ctx, row.HostID, payload); err != nil {
-		s.logger.Warn("request stale publish failed",
-			"host", s.masker.Host(row.HostID), "device", s.masker.Device(row.DeviceID),
-			"request", s.masker.Request(row.RequestID), "attempt", row.CancelAttempts+1, "error", err.Error())
-		if markErr := s.store.MarkCancelAttempt(ctx, row.RequestID); markErr != nil {
-			s.logger.Warn("request stale attempt not recorded",
-				"request", s.masker.Request(row.RequestID), "error", markErr.Error())
-		}
-		return
-	}
-	if err := s.store.MarkCancelPublished(ctx, row.RequestID); err != nil {
-		// The notice may already have reached the Host; retaining pending
-		// metadata can duplicate a harmless exact notice, never reopen R.
-		s.logger.Warn("request stale publish not recorded",
-			"request", s.masker.Request(row.RequestID), "error", err.Error())
-		return
-	}
-	s.logger.Info("request stale released",
-		"host", s.masker.Host(row.HostID), "device", s.masker.Device(row.DeviceID),
-		"request", s.masker.Request(row.RequestID), "command", s.masker.Request(row.CommandID))
 }
 
 // NoticeRetryDelay is the capped backoff between publication attempts for one
@@ -431,7 +317,7 @@ func (s *Service) PublishDueNotices(ctx context.Context) error {
 		if reference := s.readableResultReference(ctx, row); reference != nil {
 			notice.ResultReference = reference
 		}
-		if err := s.broker.PublishDeviceNotice(ctx, row.HostID, row.DeviceID, notice); err != nil {
+		if err := s.transport.PublishDeviceNotice(ctx, row.HostID, row.DeviceID, notice); err != nil {
 			if s.metrics != nil {
 				s.metrics.NoticePublishRetry()
 			}
@@ -511,6 +397,58 @@ func (s *Service) Run(ctx context.Context) error {
 			if err := s.ForwardDue(ctx); err != nil && ctx.Err() == nil {
 				s.logger.Warn("forward loop failed", "error", err.Error())
 			}
+			if err := s.ForwardDuePairingEvidence(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Warn("pairing evidence forward failed", "error", err.Error())
+			}
 		}
 	}
+}
+
+// ForwardDuePairingEvidence delivers the durable pairing COMMIT outbox. It is
+// separate from the command forwarder because pairing evidence retries until
+// its deadline and never becomes terminal through attempt exhaustion.
+func (s *Service) ForwardDuePairingEvidence(ctx context.Context) error {
+	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
+	now := s.now()
+	if !s.presence.Available() {
+		return nil
+	}
+	rows, err := s.store.ClaimDuePairingEvidence(ctx, now, s.cfg.BatchSize, s.cfg.Lease)
+	if err != nil {
+		return err
+	}
+	for _, ev := range rows {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !s.presence.IsHostOnline(ctx, ev.HostID) {
+			if err := s.store.RetryPairingEvidence(ctx, ev.RequestID, now, now.Add(s.cfg.RetryInterval)); err != nil {
+				return err
+			}
+			continue
+		}
+		request := &whalereinv1.HostRequest{
+			RequestId:       ev.RequestID,
+			HostId:          ev.HostID,
+			DeviceId:        ev.DeviceID,
+			Kind:            whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE,
+			ProtocolVersion: ev.Protocol,
+			Body:            ev.Notice,
+			ExpiresAtUnixMs: ev.ExpiresAt.UnixMilli(),
+			TraceId:         ev.TraceID,
+			RelayVersion:    RelayEpoch,
+			DeviceSessionId: ev.SessionID,
+		}
+		publish := func() error { return s.transport.PublishRequest(ctx, ev.HostID, request) }
+		if err := s.store.PublishDuringPairingEvidence(ctx, ev.RequestID, publish); err != nil {
+			if errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err := s.store.RetryPairingEvidence(ctx, ev.RequestID, now, now.Add(s.cfg.RetryInterval)); err != nil {
+				return err
+			}
+			s.logger.Warn("pairing evidence publish failed", "request", s.masker.Request(ev.RequestID), "trace_id", ev.TraceID)
+		}
+	}
+	return nil
 }

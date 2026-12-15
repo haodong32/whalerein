@@ -152,6 +152,7 @@ impl CloudFixture {
                         "accessOrigin": self.access_origin,
                         "expiresAt": now_seconds() + 5,
                         "revision": self.revision,
+                        "permit": format!("fixture-permit-{}", self.revision),
                     }),
                 )
             }
@@ -564,6 +565,7 @@ async fn cloud_transport_deduplicates_concurrent_renewals_and_revalidates_soft_e
                         "accessOrigin": "https://access.fixture.test",
                         "expiresAt": now_seconds() + 60,
                         "revision": n,
+                        "permit": format!("fixture-permit-{n}"),
                     }),
                 )
             }

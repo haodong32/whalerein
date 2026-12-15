@@ -181,7 +181,7 @@ type PairingToken struct {
 	UpdatedAt     time.Time
 }
 
-// ForwardState tracks the MQTT publish lifecycle of a request row.
+// ForwardState tracks the WebSocket publish lifecycle of a request row.
 type ForwardState string
 
 // Forward states stored in requests.forward_state.
@@ -254,11 +254,8 @@ type Request struct {
 	Stamp *GrantStamp
 	// ClientLeaseUntil is the HTTP liveness deadline. NULL means a historical
 	// row whose liveness was never recorded; it is never treated as elapsed.
-	ClientLeaseUntil  *time.Time
-	ClientLeaseState  ClientLeaseState
-	CancelPending     bool
-	CancelPublishedAt *time.Time
-	CancelAttempts    int
+	ClientLeaseUntil *time.Time
+	ClientLeaseState ClientLeaseState
 	// Durable notice intent. The transaction that applies the status change
 	// writes these fields; the notice worker publishes and records success.
 	NoticePending     bool
@@ -303,7 +300,7 @@ var requestInsertColumns = `request_id, host_id, device_id, command_id, payload_
 	protocol_version, status, request_body, result_body, error_code, error_message,
 	channel_id, trace_id, expires_at, forward_state, forward_after, forward_attempts,
 	published_once, created_at, updated_at, client_transport_version,
-	client_lease_until, client_lease_state, cancel_pending, cancel_published_at, cancel_attempts,
+	client_lease_until, client_lease_state,
 	grant_generation, revocation_generation, device_revocation_generation, result_limit_bytes,
 	relay_version, body_reference, result_reference,
 	notice_pending, notice_attempts, notice_next_attempt, notice_published_at,
@@ -356,9 +353,6 @@ func (s *requestScan) targets() []any {
 		&s.req.ClientTransportVersion,
 		&s.req.ClientLeaseUntil,
 		&s.clientLeaseState,
-		&s.req.CancelPending,
-		&s.req.CancelPublishedAt,
-		&s.req.CancelAttempts,
 		&s.grantGeneration,
 		&s.revocationGeneration,
 		&s.deviceRevocationGeneration,

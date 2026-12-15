@@ -31,18 +31,18 @@ func TestDeviceSessionPermissionRenewalAndFenceOrdering(t *testing.T) {
 			t.Fatalf("permission session=%q revision=%d expiry=%v, err=%v", got.ID, got.Revision, got.ExpiresAt, err)
 		}
 	}
-	if err := s.InstallDeviceSession(ctx, permission); err != nil {
+	if err := s.AdmitDeviceSession(ctx, permission, now); err != nil {
 		t.Fatal(err)
 	}
 	check(1, permission.ExpiresAt)
 	renewed := permission
 	renewed.Revision = 2
 	renewed.ExpiresAt = now.Add(2 * time.Minute)
-	if err := s.InstallDeviceSession(ctx, renewed); err != nil {
+	if err := s.AdmitDeviceSession(ctx, renewed, now); err != nil {
 		t.Fatal(err)
 	}
 	check(2, renewed.ExpiresAt)
-	if err := s.InstallDeviceSession(ctx, permission); !errors.Is(err, store.ErrPairingFenced) {
+	if err := s.AdmitDeviceSession(ctx, permission, now); !errors.Is(err, store.ErrPairingFenced) {
 		t.Fatalf("stale renewal: %v", err)
 	}
 	if _, err := s.DeviceSessionByCredential(ctx, permission.CredentialHash, renewed.ExpiresAt); !errors.Is(err, store.ErrNotFound) {
@@ -51,14 +51,14 @@ func TestDeviceSessionPermissionRenewalAndFenceOrdering(t *testing.T) {
 	secondToken := sha256.Sum256([]byte("second test credential"))
 	second := permission
 	second.ID, second.CredentialHash = "session-b", secondToken[:]
-	if err := s.InstallDeviceSession(ctx, second); err != nil {
+	if err := s.AdmitDeviceSession(ctx, second, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RevokeDeviceSession(ctx, permission.ID, 3); err != nil {
 		t.Fatal(err)
 	}
 	renewed.Revision = 4
-	if err := s.InstallDeviceSession(ctx, renewed); !errors.Is(err, store.ErrPairingFenced) {
+	if err := s.AdmitDeviceSession(ctx, renewed, now); !errors.Is(err, store.ErrPairingFenced) {
 		t.Fatalf("delayed permission reopened revoked session: %v", err)
 	}
 	if _, err := s.DeviceSessionByCredential(ctx, permission.CredentialHash, now); !errors.Is(err, store.ErrNotFound) {
@@ -73,7 +73,7 @@ func TestDeviceSessionPermissionRenewalAndFenceOrdering(t *testing.T) {
 	if err := s.RevokeDeviceSession(ctx, third.ID, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.InstallDeviceSession(ctx, third); !errors.Is(err, store.ErrPairingFenced) {
+	if err := s.AdmitDeviceSession(ctx, third, now); !errors.Is(err, store.ErrPairingFenced) {
 		t.Fatalf("revocation-before-install lost its fence: %v", err)
 	}
 }
@@ -97,7 +97,7 @@ func TestRevokedPermissionStopsForwardingAndPreservesExactCancellation(t *testin
 		KeyFingerprint: "key", AuthorityRevision: "revision", CredentialHash: digest[:],
 		Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, permission); err != nil {
+	if err := s.AdmitDeviceSession(ctx, permission, now); err != nil {
 		t.Fatal(err)
 	}
 	request := store.Request{
@@ -132,7 +132,7 @@ func TestRevokedPermissionStopsForwardingAndPreservesExactCancellation(t *testin
 	assertFenced()
 	next := permission
 	next.AuthorityRevision, next.Revision = "next-revision", 2
-	if err := s.InstallDeviceSession(current, next); err != nil {
+	if err := s.AdmitDeviceSession(current, next, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	assertFenced()
@@ -149,8 +149,8 @@ func TestRevokedPermissionStopsForwardingAndPreservesExactCancellation(t *testin
 		t.Fatalf("forwarding fence: %v", err)
 	}
 	if expired, err := s.ExpireClientLeases(ctx, 10); err != nil || len(expired) != 1 ||
-		expired[0].RequestID != request.RequestID || expired[0].CommandID != request.CommandID || !expired[0].CancelPending {
-		t.Fatalf("expected original request's exact cancellation work, rows=%d err=%v", len(expired), err)
+		expired[0].RequestID != request.RequestID || expired[0].CommandID != request.CommandID {
+		t.Fatalf("expected original request to expire, rows=%d err=%v", len(expired), err)
 	}
 	if ended, err := s.SessionCancellationReason(ctx, request.RequestID); err != nil || !ended {
 		t.Fatalf("managed cancellation reason=%v err=%v", ended, err)

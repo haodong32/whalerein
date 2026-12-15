@@ -2,17 +2,17 @@
 //!
 //! This example is a *test harness*, not a product entry point. It wires the
 //! real Hub store, the DSH adapter, a durable Host identity, the Access HTTP
-//! client and the MQTT relay loop together, then prints one or more standalone
+//! client and the WebSocket relay loop together, then prints one or more standalone
 //! pairing invitations. It is intentionally environment-driven so it can be
-//! started against a disposable Access + Mosquitto + S3 stack without putting
+//! started against a disposable Access + S3 stack without putting
 //! credentials, tokens or pairing secrets in a file.
 //!
 //! ```text
 //! WHALEREIN_HUB_STATE_DIR=/tmp/wr-host \
 //! WHALEREIN_HUB_HOST_ID=hub-local \
 //! WHALEREIN_HUB_HOST_KEY_HEX="$(cat host-key.hex)" \
-//! WHALEREIN_HUB_MQTT=127.0.0.1:1883 \
-//! WHALEREIN_HUB_MQTT_PASSWORD="$(cat host-broker-token)" \
+//! WHALEREIN_HUB_WS_URL=ws://127.0.0.1:8080/v1/ws \
+//! WHALEREIN_HUB_WS_PASSWORD="$(cat host-relay-token)" \
 //! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
 //! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
 //! WHALEREIN_DSH_HOME=/tmp/wr-dsh-home \
@@ -25,10 +25,10 @@
 //! | Variable | Meaning |
 //! | --- | --- |
 //! | `WHALEREIN_HUB_STATE_DIR` | Durable Hub state root (created if absent). |
-//! | `WHALEREIN_HUB_HOST_ID` | Host identity used by MQTT topics and pairing. |
-//! | `WHALEREIN_HUB_MQTT` | Broker `host:port`. |
-//! | `WHALEREIN_HUB_MQTT_CA_FILE` | PEM bundle for the TLS broker fixture. Optional. |
-//! | `WHALEREIN_HUB_MQTT_PASSWORD` | Broker credential; empty is allowed by a test broker. |
+//! | `WHALEREIN_HUB_HOST_ID` | Host identity used by transport channels and pairing. |
+//! | `WHALEREIN_HUB_WS_URL` | WebSocket endpoint, e.g. `ws://127.0.0.1:8080/v1/ws`. |
+//! | `WHALEREIN_HUB_WS_CA` | PEM bundle for a TLS transport fixture. Optional. |
+//! | `WHALEREIN_HUB_WS_PASSWORD` | Transport credential; empty is allowed by a loopback fixture. |
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |
 //! | `WHALEREIN_DSH_BUNDLE` | Path to `host/plugins/dsh-app-server`. |
 //! | `WHALEREIN_HUB_ACCESS` | Access public base URL, for example `http://127.0.0.1:8080`. |
@@ -61,8 +61,8 @@ use std::time::Duration;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::{AgentAdapter, AuthorityId, Hub, HubConfig, ServiceMode};
 use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
 use whalerein_hub_dsh::{DshAdapter, DshConfig};
@@ -116,21 +116,40 @@ fn host_identity() -> Result<HostIdentity, Box<dyn std::error::Error>> {
     }
 }
 
-/// Parse the harness' `host:port` broker endpoint without accepting an empty
-/// host or a missing port.
-fn broker_endpoint(value: &str) -> Result<(String, u16), Box<dyn std::error::Error>> {
-    let (host, port) = value
-        .rsplit_once(':')
-        .ok_or("WHALEREIN_HUB_MQTT must be host:port")?;
-    if host.is_empty() {
-        return Err("WHALEREIN_HUB_MQTT host is empty".into());
+/// Parse the transport endpoint. Only `ws` and `wss` are accepted; the path is
+/// fixed to `/v1/ws`, so any other explicit path is a configuration error.
+fn ws_endpoint(value: &str) -> Result<(String, u16), Box<dyn std::error::Error>> {
+    let value = value.trim();
+    let (scheme, rest) = value
+        .split_once("://")
+        .ok_or("WHALEREIN_HUB_WS_URL must be an absolute ws:// or wss:// URL")?;
+    let default_port = match scheme {
+        "ws" => 80,
+        "wss" => 443,
+        other => {
+            return Err(format!("WHALEREIN_HUB_WS_URL has unsupported scheme {other:?}").into())
+        }
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    if !path.is_empty() && path != "/v1/ws" {
+        return Err("WHALEREIN_HUB_WS_URL path must be /v1/ws".into());
     }
-    Ok((host.to_string(), port.parse()?))
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>()?),
+        None => (authority, default_port),
+    };
+    if host.is_empty() {
+        return Err("WHALEREIN_HUB_WS_URL host is empty".into());
+    }
+    Ok((host.to_string(), port))
 }
 
 /// Ask Access for an invitation until the Host is visible to it.
 ///
-/// Access creates the Host row on the first authenticated broker CONNECT, so a
+/// Access creates the Host row on the first authenticated relay CONNECT, so a
 /// freshly started stack can briefly answer `404`. Retrying here keeps the
 /// harness deterministic without a fixed sleep.
 async fn create_invitation(
@@ -151,18 +170,18 @@ async fn create_invitation(
     }
 }
 
-type BrokerTask = (
+type RelayTask = (
     tokio::sync::watch::Sender<bool>,
-    tokio::task::JoinHandle<Result<(), mqtt::MqttError>>,
+    tokio::task::JoinHandle<Result<(), ws::WsError>>,
 );
 
-fn start_broker(router: &Arc<HostRouter>, config: &MqttConfig) -> BrokerTask {
+fn start_relay(router: &Arc<HostRouter>, config: &WsConfig) -> RelayTask {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(mqtt::run(Arc::clone(router), config.clone(), receiver));
+    let task = tokio::spawn(ws::run(Arc::clone(router), config.clone(), receiver));
     (shutdown, task)
 }
 
-async fn stop_broker(relay: BrokerTask) {
+async fn stop_relay(relay: RelayTask) {
     let (shutdown, mut task) = relay;
     let _ = shutdown.send(true);
     if tokio::time::timeout(Duration::from_secs(2), &mut task)
@@ -251,8 +270,8 @@ enum OwnerCommand {
 async fn fixture_command(
     router: &Arc<HostRouter>,
     access: &AccessClient,
-    config: &MqttConfig,
-    relay: &mut Option<BrokerTask>,
+    config: &WsConfig,
+    relay: &mut Option<RelayTask>,
     command: OwnerCommand,
     host: (&str, &HostIdentity),
     agent: (&Hub, &str),
@@ -297,14 +316,14 @@ async fn fixture_command(
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
-            stop_broker(relay.take().ok_or("fixture broker is stopped")?).await;
+            stop_relay(relay.take().ok_or("fixture relay is stopped")?).await;
             router.decide_pairing(&claim_id, true)?;
         }
         ResumeRelay => {
             if relay.is_some() {
-                return Err("fixture broker is running".into());
+                return Err("fixture relay is running".into());
             }
-            *relay = Some(start_broker(router, config));
+            *relay = Some(start_relay(router, config));
         }
         HoldRevocations => router.set_access(AccessClient::new("http://127.0.0.1:0")),
         ReleaseRevocations => router.set_access(access.clone()),
@@ -349,8 +368,8 @@ async fn run_owner_fixture(
     directory: &Path,
     router: &Arc<HostRouter>,
     access: &AccessClient,
-    config: &MqttConfig,
-    relay: &mut Option<BrokerTask>,
+    config: &WsConfig,
+    relay: &mut Option<RelayTask>,
     host: (&str, &HostIdentity),
     agent: (&Hub, &str),
 ) -> std::io::Result<()> {
@@ -396,7 +415,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR")
         .unwrap_or_else(|_| "/tmp/whalerein-relay-host".into());
     let host_id = required("WHALEREIN_HUB_HOST_ID")?;
-    let (broker_host, broker_port) = broker_endpoint(&required("WHALEREIN_HUB_MQTT")?)?;
+    let (ws_host, ws_port) = ws_endpoint(&required("WHALEREIN_HUB_WS_URL")?)?;
     let dsh_home = required("WHALEREIN_DSH_HOME")?;
     let bundle = required("WHALEREIN_DSH_BUNDLE")?;
     let access_url = required("WHALEREIN_HUB_ACCESS")?;
@@ -509,20 +528,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("FINGERPRINT={}", identity.fingerprint());
     println!("ATTACHED_INSTANCE={}", instance.public_id);
 
-    let config = MqttConfig {
-        host: broker_host,
-        port: broker_port,
-        client_id: format!("whalerein-host-{host_id}"),
+    let config = WsConfig {
+        host: ws_host,
+        port: ws_port,
+        path: String::new(),
         username: format!("host:{host_id}"),
-        password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
-        keep_alive: Duration::from_secs(30),
-        tls: optional("WHALEREIN_HUB_MQTT_CA_FILE")
+        password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
+        tls: optional("WHALEREIN_HUB_WS_CA")
             .map(std::fs::read)
             .transpose()?
-            .map(mqtt::tls_with_ca),
+            .map(ws::tls_with_ca),
     };
-    let mut relay = Some(start_broker(&router, &config));
-    // The MQTT loop connects asynchronously. Invitations retry until Access has
+    let mut relay = Some(start_relay(&router, &config));
+    // The WebSocket loop connects asynchronously. Invitations retry until Access has
     // observed the Host, so no fixed startup delay is needed here.
 
     for index in 0..invitation_count() {
@@ -573,7 +591,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }, if owner_directory.is_some() => result?,
     }
     if let Some(relay) = relay {
-        stop_broker(relay).await;
+        stop_relay(relay).await;
     }
     hub.close();
     Ok(())

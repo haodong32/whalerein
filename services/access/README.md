@@ -4,11 +4,11 @@ Internal design: [Access architecture](../../docs/architecture/access.md).
 
 WhaleRein Access is the Standalone-mode Go modular monolith for transport
 authorization, one-time pairing, `HostRequest` copies, and encrypted message
-relay. It owns one local SQLite database and one local MQTT 5 broker session. It does
+relay. It owns one local SQLite database and one authenticated WebSocket listener. It does
 not execute DSH business logic and never parses encrypted payloads.
 
 The wire contract is `proto/v1/WIRE.md` and `proto/v1/whalerein.proto`. HTTPS
-uses proto3 JSON; MQTT uses binary protobuf. There is no second schema.
+uses proto3 JSON; the WebSocket data plane uses binary protobuf. There is no second schema.
 
 ## Layout
 
@@ -22,8 +22,8 @@ services/access/
 │  ├─ pairing                 invitations and HELLO/FINISH registration
 │  ├─ payload                 temporary ciphertext admission, staging and cleanup
 │  ├─ requests                request copy, dedupe and forwarding lease
-│  ├─ events                  device event routing by outer device_id
-│  ├─ broker                  MQTT 5 client, presence, callbacks support
+│  ├─ ws                      in-process WebSocket transport, presence and channel routing
+│  ├─ control                 stateless Cloud heartbeat and host-eviction client
 │  ├─ store                   node-local SQLite state and migrations
 │  └─ diagnostics             logs, /healthz, /readyz, /metrics
 └─ pkg/                       Go packages shared with Cloud and tools
@@ -31,26 +31,21 @@ services/access/
    └─ routeproof              route and summary signature verification
 ```
 
-Dependency direction: `httpapi -> auth,pairing,requests,payload`; `requests,events ->
-store,broker`; `pairing -> store,broker`; `auth -> store`; `payload -> store`; `auth` never imports
-`broker`, `broker` never imports `auth`, and `httpapi` never touches
-SQLite or MQTT directly. No other Access node shares its store or broker.
+Dependency direction: `httpapi -> auth,pairing,requests,payload`; `requests ->
+store,ws`; `pairing -> store,ws`; `auth -> store`; `payload -> store`; `auth` never imports
+`ws`, `ws` never imports `auth`, and `httpapi` never touches
+SQLite or the WebSocket data plane directly. No other Access node shares its store.
 
 ## Local SQLite schema
 
-All Access replicas must run the same version during a schema upgrade. Stop old
-replicas before applying migration 008 and start only versions that enforce its
-pairing fences; older binaries do not honor those fences. The migration invalidates
-unfinished pre-upgrade pairing intents whose ordering cannot be proven; clients
-must use a fresh invitation after receiving the explicit invalidation response.
-Already committed pairing receipts keep their existing recovery rules.
-
-Before migration 010, stop all older Access processes; older code does not
-verify the durable COMMIT binding before trusting Host confirmation. Do not
-run old and new Access binaries together. The migration ledger prevents an
-older binary from starting against the newer schema. There is no lossless
-downgrade procedure for the new proof state; do not remove the migration or
-proof columns to bypass that check.
+Access applies one squashed, checksummed, apply-once schema
+(`internal/store/migrations_sqlite/001_schema.sql`). This is a hard cutover: a
+node database created before the WebSocket cutover has a different checksum and
+is refused at startup with an explicit rebuild instruction. Stop the node,
+delete the SQLite file, let Access create the new schema, then let every paired
+Device re-authenticate. A node database is never migrated or downgraded in
+place, and old and new Access binaries must not run against the same file. See
+[the database rebuild section](../../docs/deploy.md#node-database-rebuild-for-the-websocket-cutover).
 
 Pairing admission checks the original invitation, pending intent and COMMIT
 deadlines again after Host replies and database lock waits. Its final transaction
@@ -59,7 +54,7 @@ preserves its earlier Access observation. A clock that runs ahead can cause earl
 the check does not promise that the physical database commit finishes before the
 deadline.
 
-Migration 010 also records whether request/result bodies have been cleared.
+The schema also records whether request/result bodies have been cleared.
 New rows start uncleared; expiry cleanup marks every eligible row even when both
 bodies were already empty. Older rows have unknown retention history. A legacy
 row with a nonempty request body can still accept an in-deadline result; when
@@ -80,7 +75,7 @@ under the same device revocation fence. A matching original FINISH can be
 recovered after cleanup only while that original grant is active and the Host
 confirmation and public-key binding are durable. The proof is derived by Access
 from its trusted database state inside the device-fenced transaction; it is not
-an independent cryptographic signature. Broker topic and request/result identity
+an independent cryptographic signature. Channel and request/result identity
 checks authenticate the Host result before confirmation is recorded. COMMIT
 binding and Host acknowledgement have separate durable proof flags. A legacy
 confirmation is trusted only if both the retained outbox and a matching timely
@@ -136,7 +131,7 @@ same object/upload lifecycle and quota authority. A configured backend that
 differs from the startup-persisted binding is rejected while any object row is
 live or pending cleanup. Object ids, paths, ciphertext and credentials are never
 logged.
-Presence remains broker-derived. No users, subscriptions or payment records
+Presence is derived from the in-process WebSocket registry. No users, subscriptions or payment records
 are stored. Standalone is the default. External account mode validates signed
 Host and Device authorization against the configured issuer and region.
 
@@ -161,9 +156,6 @@ escapes a literal dollar sign. Missing required variables fail startup.
 export WHALEREIN_DATABASE_PATH='/var/lib/whalerein/data/access.db'
 export WHALEREIN_ADMIN_TOKEN='replace-me'
 export WHALEREIN_HOST_PROVISIONING_TOKEN='replace-me-too'
-export WHALEREIN_BROKER_PASSWORD='replace-me-three'
-export WHALEREIN_INTERNAL_TOKEN='replace-me-four'
-export WHALEREIN_BROKER_URL='tcp://127.0.0.1:1883'
 # Required object transport; choose exactly one.
 export WHALEREIN_STORAGE_BACKEND='access-http'
 # s3 only; never commit these values.
@@ -178,7 +170,7 @@ Configuration summary:
 | Key | Meaning |
 |---|---|
 | `mode` | `standalone` (default) or `external` with configured trust and region |
-| `listen` / `internal_listen` | public and internal listener addresses |
+| `listen` | public HTTP + WebSocket listener address |
 | `public_url` | public Access URL used in pairing URIs |
 | `database_path` | absolute path to this node's SQLite database; it is never a network DSN |
 | `external.control_url` | Central base URL for managed node registration and heartbeats |
@@ -187,20 +179,15 @@ Configuration summary:
 | `external.node_capacity` | Whole-Host placement capacity advertised in the heartbeat |
 | `admin_token` | admin bearer for `DELETE /v1/devices/{id}`. The Host signs local owner invitation and grant revocation requests with Ed25519 |
 | `host_provisioning_token` | shared deployment provisioning token |
-| `broker.url` | Access MQTT URL (`tcp://`, `tls://`, ...) |
-| `broker.public_url` | MQTT URL advertised in `whalerein://pair?...&mqtt=...` |
-| `broker.username` / `broker.password` | Access broker credential |
-| `broker.ca_file` / `server_name` | MQTT TLS verification; a CA file must exist and contain a PEM certificate, and `insecure_skip_verify` is rejected for a remote broker and when a CA file is set |
-| `line.policy_ttl` | Broker policy validity sent with each update |
-| `line.reconcile_interval` / `heartbeat_interval` | Policy reconcile and validity refresh cadence |
-| `line.operation_timeout` | Bounded broker control operation |
+| `ws.listen` | Optional dedicated WebSocket listener; empty serves `/v1/ws` on the public HTTPS handler. Plaintext is loopback-only, TLS requires a cert/key |
+| `ws.tls_cert` / `ws.tls_key` | In-process TLS identity for the public WebSocket listener |
+| `ws.public_url` | Optional advertised WebSocket endpoint; defaults to `wss://<public-host>/v1/ws` derived from `public_url` |
+| `ws.max_frame` / `ws.ping_interval` / `ws.idle_timeout` | Frame bound, RFC 6455 Ping/Pong keepalive cadence and idle deadline enforced by the data plane |
 | `admission.max_entries` / `ttl` / `load_timeout` | Local grant cache bounds |
 | `admission.max_background_loads` | Bounded asynchronous cold loads |
-| `internal.callback_token` | value of `X-Whalerein-Internal-Token` |
 | `pairing.*` | invitation TTL, claim timeout/TTL, failure budget |
 | `requests.*` | max TTL, forward interval, lease, retry, attempts, batch |
 | `revocation.ack_timeout` | host acknowledgement wait |
-| `presence.cache_ttl` | broker presence cache |
 | `cleanup.*` | cleanup interval and token retention |
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
 | `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
@@ -244,14 +231,14 @@ The window changes automatically; the master key changes only on compromise or
 an explicit annual rotation. Old logs can be correlated only with the master
 key and the `client_ref_window` they recorded.
 
-If `broker.public_url` is omitted, Access derives `mqtts://<public-host>:443`
-from an `https` `public_url` (or `mqtt://<host>:1883` from `http`) and logs a
-warning. Set it explicitly for self-hosted brokers and official 443/ALPN.
+If `ws.public_url` is omitted, Access derives
+`wss://<public-host>/v1/ws` from `public_url`. Set it
+explicitly when the edge publishes a different WebSocket endpoint.
 
 ## Docker Compose
 
 The Access server image is built by `deploy/docker/access.Dockerfile` and is
-part of `deploy/compose/stack.yaml` together with Mosquitto 2.1.4. Copy
+part of `deploy/compose/stack.yaml` as one Access container. Copy
 `deploy/.env.example` to `deploy/.env` and set a private internal token first:
 
 ```bash
@@ -269,11 +256,10 @@ Set `WHALEREIN_INTERNAL_ADDR` to a literal loopback address with a port, such as
 `127.0.0.1:9080`, to provide Prometheus `GET /metrics` on a dedicated listener.
 Requests on this listener need no bearer token. The application listener removes
 its legacy authenticated metrics route when the dedicated listener is enabled.
-The broker callback listener and token are configured separately.
 
 Hosted deployments can set `WHALEREIN_RELEASE_VERSION` and
 `WHALEREIN_RELEASE_RING` for the `whalerein_access_info` gauge. The dedicated
-listener also reports broker-derived online Hosts, live MQTT connections, HTTP
+listener also reports connection-derived online Hosts, live WebSocket connections, HTTP
 response counts by method, route and status, and latency in seconds.
 
 The Access metrics endpoint exports bounded operational signals, including
@@ -303,7 +289,7 @@ is already running, stop it first with
 
 ```bash
 # Dependencies only; the Access process runs natively below.
-docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d mosquitto
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d access
 # Access creates its SQLite database under the mounted data volume.
 
 # Validate config and apply versioned migrations.
@@ -313,7 +299,7 @@ cp services/access/config.example.yaml services/access/config.yaml
 go run ./services/access/cmd/server -config services/access/config.yaml -check-config
 go run ./services/access/cmd/server -config services/access/config.yaml -migrate-only
 
-# Run public :8080 and internal :8081.
+# Run public :8080.
 go run ./services/access/cmd/server -config services/access/config.yaml
 ```
 
@@ -321,14 +307,11 @@ Endpoints:
 
 ```text
 GET    /healthz     process liveness, always 200 while serving
-GET    /readyz      database ping plus write probe and established MQTT session
+GET    /readyz      database ping plus write probe and established WebSocket transport
 GET    /metrics     Legacy Prometheus exposition (admin bearer; dedicated listener disables this route)
 POST   /v1/pairing/invitations
 POST   /v1/pairing/claims
 GET    /v1/hosts
-POST   /v1/hosts/{host_id}/requests
-GET    /v1/requests/{request_id}
-POST   /v1/requests/{request_id}/heartbeat
 DELETE /v1/devices/{device_id}
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation
 POST   /v1/enrollments/hosts
@@ -349,16 +332,9 @@ Method handling is explicit:
 - `HEAD` is served by the `GET` route with status and headers but no body.
 - An unknown path is always `404 not_found`.
 
-Internal routes are bound only on `internal_listen` and require the fixed
-header `X-Whalerein-Internal-Token`:
-
-```text
-POST /internal/broker/connect
-```
-
-`POST /internal/broker/connect` is the only internal route: it answers one
-deferred Mosquitto CONNECT with the versioned policy text. There is no
-per-operation ACL or presence callback.
+The WebSocket data plane authorizes every connect, subscribe and publish
+in-process against the same admission and policy state. There is no separate
+internal callback listener or external relay callback.
 
 ### Request bodies and version skew
 
@@ -403,118 +379,53 @@ Create the invitation from the local Hub owner view. Access accepts only a
 Host-signed invitation request and uses the signature's Host identity to
 scope the invitation.
 
-The invitation request returns 404 until the host has authenticated to the
-broker at least once (`hosts` row created on first auth). The pairing URI
-contains `v`, `access`, optional `mqtt`, `host`, the one-time `token`, and `exp`
+The invitation request returns 404 until the host has authenticated to
+Access at least once (`hosts` row created on first auth). The pairing URI
+contains `v`, `access`, optional `ws`, `host`, the one-time `token`, and `exp`
 (the invitation expiry in whole Unix seconds, also returned as
 `expiresAtUnixMs`, so clients can reject an expired link locally).
 
-## Mosquitto line
+## WebSocket transport
 
-Access expects a Mosquitto 2.1.4 broker with the WhaleRein plugin described in
-[the Mosquitto line architecture](../../docs/architecture/mosquitto.md). The broker
-validates CONNECT, publish, subscribe, delivery and Will decisions locally; it
-does not ask Access per operation.
+Access terminates the client data plane itself at `/v1/ws` (subprotocol
+`whalerein.v1`). There is no external relay and no C plugin. The listener
+verifies the signed App-session permit or the per-enrollment Host credential
+from the `Authorization` header before the upgrade, binds the principal to the
+connection, and authorizes every subscribe and publish against the live grant
+and enrollment state.
 
-### Deferred CONNECT validation
+Frames are length-framed binary protobuf envelopes carrying a type, a channel,
+an optional correlation id, a monotonic `message_id`, a deadline and the
+existing payload message. Canonical channels are
+(`host/{h}/request`, `host/{h}/result`, `host/{h}/event`,
+`host/{h}/device/{d}/...`, `presence/{h}`). Reliable channels require an ACK
+within the connection's pending-ACK budget (no same-TCP retry loop or 10-minute
+dedupe cache); channels ending in `/live` are best effort. A slow consumer is
+disconnected instead of growing an unbounded queue. Access closes a revoked
+connection with code 4403 only after the durable fence commits, an expired
+permit with 4401, a failed reauth with 4402, a slow consumer with 4408, and an
+unanswered keepalive with 4409.
 
-The plugin posts form-encoded credentials to the internal listener and installs
-the returned policy for that connection:
-
-```http
-POST http://127.0.0.1:8081/internal/broker/connect
-Content-Type: application/x-www-form-urlencoded
-X-Whalerein-Internal-Token: <internal.callback_token>
-
-clientid=...&username=...&password=...&will=<optional will topic>
-```
-
-The response is a versioned policy with the principal, its complete ACL set,
-the monotonic revision and (for devices) the authorized Will topic:
-
-```text
-whalerein/1
-ok
-kind device
-device dev_123
-revision 7
-ready 1
-will whalerein/v1/presence/device/dev_123
-acl subscribe 7 host_1 whalerein/v1/h/host_1/d/dev_123/event
-...
-```
-
-Any other response is a denial. Access accepts `username=access` with the broker
-password, `username=host:{host_id}` with the provisioning token, and
-`username=device:{device_id}` with a transport token that has at least one live
-grant. A Will topic outside the device policy is denied.
-
-### Local ACL rules
-
-| Principal | Subscribe | Publish |
-|---|---|---|
-| Access (plugin-local) | results, events, live previews, device wills, device ready advertisements, self-status service replies, control replies/events | own-host requests, self-status service requests, device events/notices, device live previews, host presence, `$CONTROL/whalerein/v1` |
-| Host | own `whalerein/v1/h/{host}/request`, `presence` and `svc/self-status/request` | own `result`, own `event`, own `live` and `svc/self-status/reply` |
-| Device | own `.../event`, `.../notice` and `.../live` for each live grant | own `.../ready` and own Will topic |
-| Probe | none | none |
-
-Host and device topics may not contain wildcards. A revoked grant removes its
-local ACL entries and closes the superseded connection. The
-`svc/self-status` subtree is service-only: no Device policy ever contains it, so
-a Device cannot publish or subscribe on the bounded bootstrap lane even while it
-holds another live grant.
-
-### Presence and revocation
-
-Primary presence comes from ordered broker connection notifications on
-`whalerein/v1/control/events`. On connect, Access requests a broker snapshot with
-a sequence boundary, then applies later notifications in order. A delayed
-notification for a superseded connection identity is ignored. The device last
-will and the Host `HostReady` result remain the existing fallbacks when a
-notification is lost. Presence stays unavailable until the first snapshot
-establishes current state.
-
-Revocation installs a local Access deny before the SQLite write, then denies
-the matching broker scope and closes the device connection through
-`$CONTROL/whalerein/v1`. Completion requires the durable commit, the broker
-acknowledgement and the closure. Without a control path the broker fails closed
-after its bounded policy validity window.
-
-### Active disconnect and revocation
-
-Access issues private control operations on `$CONTROL/whalerein/v1`:
-
-```text
-op kick
-username device:{device_id}
-```
-
-The plugin disconnects matching connections and acknowledges the operation. A
-Host-scoped revocation denies that exact grant scope; a device-wide revocation
-denies each affected grant and then disconnects the device.
-
-Revocation writes `grants.revoked_at` first. Access also installed a local
-admission deny before the write, so event forwarding and broker policy updates
-stop immediately. Access then disconnects the device, publishes
-`RevocationNotice` to the host, and writes `replayed_at` only after
-`RevocationAck`. On every host Ready signal it replays all pending revocations
-and publishes a final empty `RevocationNotice`; both batches are acknowledged.
+In-process routing replaces the WebSocket plugin: the authenticated handshake
+replaces deferred CONNECT validation, channel authorization replaces the plugin
+ACL projection, and the connection registry handles in-process presence and
+`op kick` disconnects. Metering reads per-connection byte counters instead of
+plugin counters.
 
 ### TLS
 
-For production set TLS on both links:
+Set in-process TLS for the public data plane:
 
 ```yaml
-broker:
-  url: "tls://mqtt.internal:8883"
-  ca_file: "/etc/whalerein/ca.pem"
-  server_name: "mqtt.internal"
-  public_url: "mqtts://access.example.com:443"
+ws:
+  listen: "0.0.0.0:8443"
+  tls_cert: "/etc/whalerein/ws.pem"
+  tls_key: "/etc/whalerein/ws.key"
+  max_frame: 1048576
 ```
 
-Nginx terminates public TLS/ALPN `mqtt` on 443 and proxies to the broker; the
-self-hosted deployment exposes an explicit `mqtts://host:8883` instead. Access
-itself does not terminate client MQTT TLS.
+The edge proxies `/v1/ws` with HTTP/1.1 Upgrade to this listener. There is no
+443 listener, no ALPN `ws` branch and no WebSocket TLS configuration.
 
 ## Pairing and recovery
 
@@ -554,14 +465,18 @@ operator-authorized re-enrollment, not automatic restoration of revoked access.
 
 ## Request forwarding
 
-`POST /v1/hosts/{host_id}/requests`:
+Durable commands travel over the device WebSocket request channels: a Device
+publishes a `COMMAND` `HostRequest` to `host/{host}/device/{device}/command`,
+reads state on `.../read`, renews its lease on `.../heartbeat`, and receives
+`receipt`/`state`/`heartbeat-ack` frames on the server-origin lanes. The
+handler:
 
-1. authenticates the device bearer token and live grant (HTTP layer);
+1. authenticates the connection principal and live grant;
 2. validates `expires_at`, protocol version, kind and command fields;
 3. deduplicates `(host_id, device_id, command_id)`: same digest returns the
    existing row, a different digest returns `payload_digest_mismatch` without
    forwarding;
-4. if broker presence says the host is offline, writes `host_offline` with
+4. if registry presence says the host is offline, writes `host_offline` with
    `forward_state=none` and publishes nothing;
 5. otherwise inserts `received`/`pending`, commits, then leases due rows with
    `SELECT ... FOR UPDATE SKIP LOCKED` and publishes binary protobuf outside
@@ -571,7 +486,7 @@ operator-authorized re-enrollment, not automatic restoration of revoked access.
    were published stay `received` until expiry.
 
 `HostResult` updates only its `request_id` row, is validated against the
-result topic host, and follows exactly:
+result channel host, and follows exactly:
 
 ```text
 received      -> host_offline, rejected, host_accepted, succeeded, failed, unknown
@@ -585,12 +500,12 @@ is stored verbatim while the row has not expired. A late result may still advanc
 ## Diagnostics
 
 - `/healthz`: process liveness only.
-- `/readyz`: database ping plus an established, subscribed MQTT session; when
+- `/readyz`: database ping plus an established WebSocket data-plane listener; when
   temporary storage is enabled it also requires a writable quota directory and
   free space above the configured reserve.
 - The legacy application `/metrics` route requires the Access admin bearer and exposes `http_request_duration_ms`, `http_request_errors_total{code}`,
   `host_request_duration_ms`, `host_request_errors_total`,
-  `mqtt_route_errors_total`, `event_route_dropped_total`, `connected_hosts`,
+  `ws_route_errors_total`, `event_route_dropped_total`, `connected_hosts`,
   `connected_devices`, `revocation_latency_ms`,
   `request_forward_retries_total`, and the bounded `payload_*` series for
   headroom, ready/reserved/expired bytes, object and upload counts, expiry
@@ -623,21 +538,21 @@ Run from the repository root:
 The [repo reference](../../tools/repo/README.md) defines project selection and
 coverage gates; native Go tools remain available for specialized debugging.
 
-Database and MQTT integration tests run in the single Linux test container:
+Database and WebSocket integration tests run in the single Linux test container:
 
 ```bash
 ./repo test storage
 ./repo test transport
 ```
 
-Pytest owns isolated SQLite databases, Mosquitto, fixture callbacks, and native driver execution.
+Pytest owns isolated SQLite databases, the WebSocket fixture server, fixture callbacks, and native driver execution.
 Go integration assertions use the `integration` build tag and are excluded from
 unit execution. Each database test uses an isolated schema; transport fixtures
 own their listeners instead of reusing development Access credentials. No opt-in
 environment flags or host service setup are needed. See the
 [integration guide](../../tests/integration/README.md).
 
-Production TLS listeners, reverse-proxy ALPN and live broker administration
+Production TLS listeners and reverse-proxy routing
 require deployment smoke tests in the target environment; see [testing policy](../../docs/testing.md).
 
 ### Request and revocation diagnostics
@@ -656,27 +571,26 @@ logs include original revocation timestamps instead of implying a new revoke.
 
 ### Stable identity and complete-packet relay
 
-Access publishes one complete MQTT 5 message per PUBLISH and requires
+Access delivers one complete binary frame per delivery and requires
 `relay_version=6` on requests, results, events, readiness proofs and receive
 advertisements. Epoch 5 and earlier are retired and rejected with
 `protocol_version_incompatible`. A hop selects inline or reference from the exact encoded
-packet and the minimum of the local profile, broker and receiver packet limits;
+packet and the minimum of the local profile, `ws.max_frame` and receiver packet limits;
 an oversized durable body is staged as exact ciphertext and published only as a
 packet-sized reference after staging completes. Each connection uses ordered
-per-topic queues with bounded depth, waiting bytes and in-flight work. There are
-no fragments, reassembly buffers, transfer receipts or device ACK topics.
+per-channel queues with bounded depth, waiting bytes and in-flight work. There are
+no fragments, reassembly buffers, transfer receipts or separate ACK channels.
 
-Live previews are the second delivery class: Access subscribes to
-`whalerein/v1/h/+/live`, checks the same grant as control events and republishes
-the exact opaque `EventEnvelope` to `whalerein/v1/h/{host}/d/{device}/live` at
-QoS 0. Live bypasses the ordered queue and every durable outbox, receipt or
-notice; a missing session, failed handoff or full bounded live slot set drops the
-preview instead of blocking control. Control remains QoS 1 and ordered.
+Live previews are the second delivery class: the Host publishes directly to
+`host/{host}/device/{device}/live` and Access authorizes the grant in-process
+and fans out the exact opaque `EventEnvelope` best effort (no ACK). Live
+bypasses the durable outbox, receipt and notice paths; a missing session or
+full outbound buffer drops the preview instead of blocking control. Control
+remains reliable and ordered.
 
 Packet, envelope, concurrency, reservation and transfer budgets come from the
-`transport:` configuration block and its packaged profile; `receive_maximum`,
-`send_in_flight`, `send_queue_depth` and `send_queue_bytes` bound the ordered
-publisher. Explicit overrides must satisfy the same relations. The HTTP
+`transport:` configuration block and its packaged profile. Explicit overrides
+must satisfy the same relations. The HTTP
 result-body budget derives from the selected profile (24 MiB for the default
 16 MiB envelope) so base64 expansion and JSON framing always fit. Configuration
 changes take effect only after a process restart.
@@ -698,24 +612,26 @@ host COMMIT delivery until its deadline, including after Access restart. IDs
 cannot be rebound to another public-key fingerprint. Pairing recovery reuses
 the identity; it never revokes an older active grant as compensation.
 
-A Device publishes its own `.../d/{device_id}/ready` receive advertisement and
-subscribes to its own event, notice and live topics; it no longer publishes an
-acknowledgement. A Host publishes live previews only on its own
-`.../live` topic. Keep the broker policy version-aligned with Access and clients.
+A Device advertises readiness on its own device channel and subscribes only to
+its own event, notice and live channels; it no longer publishes an
+acknowledgement. A Host publishes live previews only on its own `/live`
+channel. Access authorizes every subscription against the live grant.
 
 ## Managed Device sessions
 
-In External account mode, configure `external.session_environment` and
-`external.session_authority_revision` to match the selected account service.
-Enable `external.require_device_session` after the account service and clients
-support session credentials. Readiness requires the managed-session capability
-from the Mosquitto plugin. The cutover denies legacy Device credentials on HTTP
-and MQTT and disables invitation pairing on that deployment. Standalone
+In External account mode, configure `external.session_environment`,
+`external.session_authority_revision` and `external.require_device_session: true`.
+The flag is mandatory: Access always verifies the signed App-session permit in
+external mode, so disabling it would reject every device credential. Readiness
+requires the WebSocket data plane and a fresh revocation cursor. The cutover denies legacy Device credentials on HTTP
+and the data plane and disables invitation pairing on that deployment. Standalone
 instances continue to use local invitations and local Device credentials.
 
-The external account service installs a signed `ExternalAuthorization` with a
-node-sync `session_permit` command (`install`). The authorization uses the
-existing canonical signing input and this field mapping.
+The external account service returns a signed `ExternalAuthorization` to the
+client, which presents it directly to Access as its bearer credential. Access
+verifies the signature with the pinned account-service key and admits the
+session locally; nothing is pushed to a node to make a login work. The
+authorization uses the existing canonical signing input and this field mapping.
 
 | Field | Managed Device session value |
 | --- | --- |
@@ -724,16 +640,18 @@ existing canonical signing input and this field mapping.
 | `precondition` | Configured account environment |
 | `enrollment_revision` | Configured serving authority revision |
 | `expected_revision` | Increasing decimal permission revision |
-| `nonce` | Raw SHA-256 of the UTF-8 regional credential |
+| `nonce` | Raw SHA-256 of the Device proof challenge credential |
 | `device_public_keys` | One 32-byte Device Noise public key |
 | `device_id`, `workspace_id`, `region_id` | Device, workspace and region bound to the permit |
 | `issued_at_unix_ms`, `expires_at_unix_ms` | Permission window, capped at five minutes by Access |
 
 The account service proves possession of the Device key before issuing the
 signed permit. Access checks the fingerprint against the durable grant when
-authorizing Host traffic. HTTP uses the regional bearer. MQTT uses username
-`session:<session_id>` and client ID `whalerein-session-<session_id>`, with the
-usual optional lower-case alphanumeric process suffix. Managed pairing uses the
+authorizing Host traffic. HTTP and the WebSocket handshake both use the signed
+permit as their bearer; the WS handshake also requires the `whalerein.v1`
+subprotocol and a fresh REAUTH before the permit expires. The
+permit lifetime is capped at five minutes, so a revoked session stops working
+even if no revocation message arrives. Managed pairing uses the
 same regional bearer and binds the signed pairing authorization's
 `precondition` to the session ID. Existing grants require a verified Host
 activation before they can carry traffic.
@@ -744,17 +662,16 @@ pairing outcome under its current Device and workspace. The response contains
 a `state` of `pending`, `ready`, or `terminal`. An unknown operation returns
 `404`. It leaves the outcome unresolved if the original region is unavailable.
 
-A node-sync `session_permit` command with action `revoke` and the session's
-`revision` makes Access persist a terminal fence, block pending admission and
-forwarding, close matching live MQTT connections, and queue exact cancellation
-as needed. Acknowledgment covers the broker connected to this Access process.
-Other independently connected brokers reconcile against the same regional
-database and stop live access when their local policy window closes. Deployments
-with multiple independent brokers need regional acknowledgment coordination
-before treating a single broker reply as region-wide confirmation.
+Revocation is the only account-service-to-Access control channel. Access pulls
+`GET /api/v1/nodes/revocations?since=<cursor>` with its node credential,
+persists a monotonic cursor, commits the local terminal fence and only then
+closes the matching live WebSocket connections. The fence is written before the
+close, so a racing admission is already refused. A node that cannot prove its
+cursor is fresh within `external.sync.fresh_window` (default 60s) refuses new
+managed sessions instead of admitting a possibly revoked one.
 
 Advancing the configured serving authority gates old credentials on HTTP and
-MQTT and prevents prior-authority queued work from forwarding. The operator
+the WebSocket data plane and prevents prior-authority queued work from forwarding. The operator
 must enforce exclusive serving authority and current revocation state before
 promoting a different region or a restored database.
 

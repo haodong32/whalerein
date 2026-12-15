@@ -23,6 +23,6 @@ RUN addgroup -S whalerein && adduser -S -G whalerein whalerein && \
 COPY --from=build /out/whalerein-access /usr/local/bin/whalerein-access
 COPY --from=build /out/whalerein-access-backup /usr/local/bin/whalerein-access-backup
 USER whalerein
-EXPOSE 8080 8081
+EXPOSE 8080
 ENTRYPOINT ["whalerein-access"]
 CMD ["--config", "/etc/whalerein/access.yaml"]

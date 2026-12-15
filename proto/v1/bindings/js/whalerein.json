@@ -951,6 +951,53 @@
                 }
               }
             },
+            "WsFrameType": {
+              "values": {
+                "WS_FRAME_TYPE_UNSPECIFIED": 0,
+                "WS_FRAME_TYPE_SUBSCRIBE": 1,
+                "WS_FRAME_TYPE_UNSUBSCRIBE": 2,
+                "WS_FRAME_TYPE_PUBLISH": 3,
+                "WS_FRAME_TYPE_DELIVER": 4,
+                "WS_FRAME_TYPE_ACK": 5,
+                "WS_FRAME_TYPE_REAUTH": 8
+              }
+            },
+            "WsFrame": {
+              "fields": {
+                "type": {
+                  "type": "WsFrameType",
+                  "id": 1
+                },
+                "flags": {
+                  "type": "uint32",
+                  "id": 2
+                },
+                "message_id": {
+                  "type": "uint64",
+                  "id": 3
+                },
+                "deadline_unix_ms": {
+                  "type": "int64",
+                  "id": 4
+                },
+                "error_code": {
+                  "type": "uint32",
+                  "id": 5
+                },
+                "channel": {
+                  "type": "string",
+                  "id": 6
+                },
+                "correlation": {
+                  "type": "bytes",
+                  "id": 7
+                },
+                "body": {
+                  "type": "bytes",
+                  "id": 8
+                }
+              }
+            },
             "PairingInvitationRequest": {
               "fields": {
                 "host_id": {
@@ -1021,7 +1068,7 @@
                   "type": "PairingPhase",
                   "id": 3
                 },
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 4
                 },
@@ -1057,7 +1104,7 @@
                   "type": "PairingPhase",
                   "id": 3
                 },
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 4
                 },
@@ -1121,7 +1168,7 @@
                   "type": "PairingPhase",
                   "id": 3
                 },
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 4
                 },
@@ -1161,7 +1208,7 @@
             },
             "PairingClaimResult": {
               "fields": {
-                "noise_message": {
+                "handshake_message": {
                   "type": "bytes",
                   "id": 1
                 },
@@ -1342,9 +1389,6 @@
                   14,
                   14
                 ],
-                "authorization_public_key",
-                "route_signing_public_key",
-                "route_noise_public_key",
                 [
                   4,
                   4
@@ -4436,7 +4480,7 @@
                   "type": "string",
                   "id": 4
                 },
-                "mqtt_url": {
+                "ws_url": {
                   "type": "string",
                   "id": 5
                 },
@@ -4489,7 +4533,7 @@
                   "type": "string",
                   "id": 9
                 },
-                "mqtt_connections_active": {
+                "ws_connections_active": {
                   "type": "uint32",
                   "id": 10
                 },
@@ -4610,8 +4654,7 @@
                 [
                   12,
                   12
-                ],
-                "host_noise_public_key"
+                ]
               ]
             },
             "HostRoute": {
@@ -4816,7 +4859,7 @@
                   "type": "string",
                   "id": 3
                 },
-                "mqtt_url": {
+                "ws_url": {
                   "type": "string",
                   "id": 4
                 },
@@ -4872,22 +4915,6 @@
                   "type": "string",
                   "id": 9
                 },
-                "grant_generation": {
-                  "type": "uint64",
-                  "id": 10
-                },
-                "host_grant_generation": {
-                  "type": "uint64",
-                  "id": 11
-                },
-                "serving_node_id": {
-                  "type": "string",
-                  "id": 12
-                },
-                "route_generation": {
-                  "type": "uint64",
-                  "id": 13
-                },
                 "session_proof_public_key": {
                   "type": "bytes",
                   "id": 14
@@ -4912,101 +4939,25 @@
                   "type": "bytes",
                   "id": 19
                 }
-              }
-            },
-            "AuthorityRenewalRequest": {
-              "fields": {
-                "host_id": {
-                  "type": "string",
-                  "id": 1
-                },
-                "device_id": {
-                  "type": "string",
-                  "id": 2
-                },
-                "session_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "grant_generation": {
-                  "type": "uint64",
-                  "id": 4
-                },
-                "route_generation": {
-                  "type": "uint64",
-                  "id": 5
-                },
-                "node_id": {
-                  "type": "string",
-                  "id": 6
-                },
-                "incarnation": {
-                  "type": "string",
-                  "id": 7
-                },
-                "current_authority_ids": {
-                  "rule": "repeated",
-                  "type": "string",
-                  "id": 8
-                },
-                "environment": {
-                  "type": "string",
-                  "id": 9
-                },
-                "session_proof_public_key": {
-                  "type": "bytes",
-                  "id": 10
-                },
-                "host_grant_generation": {
-                  "type": "uint64",
-                  "id": 11
-                }
-              }
-            },
-            "AuthorityRenewalResponse": {
-              "fields": {
-                "authority": {
-                  "type": "ScopedAuthority",
-                  "id": 1
-                },
-                "maximum_expires_at_unix_ms": {
-                  "type": "int64",
-                  "id": 2
-                },
-                "error_code": {
-                  "type": "ErrorCode",
-                  "id": 3
-                },
-                "reason": {
-                  "type": "string",
-                  "id": 4
-                }
-              }
-            },
-            "AuthorityAcknowledgement": {
-              "fields": {
-                "node_id": {
-                  "type": "string",
-                  "id": 1
-                },
-                "incarnation": {
-                  "type": "string",
-                  "id": 2
-                },
-                "authority_ids": {
-                  "rule": "repeated",
-                  "type": "string",
-                  "id": 3
-                },
-                "applied_policy_revision": {
-                  "type": "string",
-                  "id": 4
-                },
-                "applied_at_unix_ms": {
-                  "type": "int64",
-                  "id": 5
-                }
-              }
+              },
+              "reserved": [
+                [
+                  10,
+                  10
+                ],
+                [
+                  11,
+                  11
+                ],
+                [
+                  12,
+                  12
+                ],
+                [
+                  13,
+                  13
+                ]
+              ]
             },
             "RevocationState": {
               "values": {
@@ -5164,8 +5115,7 @@
                 [
                   5,
                   5
-                ],
-                "host_noise_public_key"
+                ]
               ]
             },
             "HostCredential": {
@@ -5174,7 +5124,7 @@
                   "type": "string",
                   "id": 1
                 },
-                "mqtt_url": {
+                "ws_url": {
                   "type": "string",
                   "id": 2
                 },
@@ -5263,8 +5213,7 @@
                 [
                   7,
                   7
-                ],
-                "host_noise_public_key"
+                ]
               ]
             },
             "HostEnrollmentResponse": {

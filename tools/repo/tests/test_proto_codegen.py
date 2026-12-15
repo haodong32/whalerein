@@ -24,7 +24,7 @@ def make_root(tmp_path: Path) -> Path:
             {
                 "schema": "whalerein/transport-profiles/v1",
                 "defaultProfile": "default",
-                "brokerPacketLimitBytes": 1048576,
+                "frameLimitBytes": 1048576,
                 "profiles": {
                     "default": {
                         "wireName": "TRANSPORT_PROFILE_DEFAULT",

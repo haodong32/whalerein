@@ -223,7 +223,7 @@ specialized options that the repository interface does not expose.
 
 ## Link performance benchmark
 
-`./repo bench` measures delivery through the Rust Host, broker, Access
+`./repo bench` measures delivery through the Rust Host, Access (in-process WebSocket)
 and CLI in an isolated Linux container. Each Watch attaches before the native DSH fixture
 emits a fixed 32-increment reply at an independent cadence. The first actual
 source emission starts the clock. The fixture checks for zero native sends.
@@ -248,10 +248,10 @@ historical artifacts and start new baselines from identical current-format
 conditions. The DSH App Server and Rust Host change the measured runtime, so
 start a new benchmark baseline after migrating from the legacy fixture.
 Trace mode captures fixture emissions, the App Server's native Watch callback
-and successful socket write, Rust Host queue admission and removal, MQTT client
+and successful socket write, Rust Host queue admission and removal, WebSocket client
 publication, Core receipt and delivery, and CLI output. Preview joins use
 run-local stream and block tokens plus the exact frame range. Host publication
-records MQTT client acceptance, while Core receipt proves arrival at the
+records WebSocket client acceptance, while Core receipt proves arrival at the
 receiver. Capture completeness measures recorded data and stage coverage
 measures the instrumented boundaries.
 
@@ -314,7 +314,7 @@ shortens for fast cadences so source text continues during recovery.
 | `jitter` | 280 ms | 40 ms, normal distribution | 0% |
 | `loss` | 280 ms | 0 ms | 1% |
 
-`--link host` shapes Host MQTT. `--link client` shapes the client's MQTT and
+`--link host` shapes Host WebSocket. `--link client` shapes the client's WebSocket and
 HTTP connections. `--link both` shapes both endpoints. The fixture probes both
 endpoint listeners and a reference listener before measurement.
 
@@ -335,7 +335,7 @@ endpoint listeners and a reference listener before measurement.
   stdout record. Matched edges are unioned inside the increment window; missing
   or ambiguous edges stay explicit and the remainder is `residual_ms`. Host
   coalesced batches join per-frame handoffs by sequence-range containment, not
-  by a merged batch token. `access_transport` covers client-bound broker
+  by a merged batch token. `access_transport` covers client-bound WebSocket
   forwarding only; it has no stream identity, so preview transport is not
   claimed as a per-increment join.
 

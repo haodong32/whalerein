@@ -24,7 +24,7 @@ pub struct HostRoute {
     #[serde(default)]
     pub https_url: String,
     #[serde(default)]
-    pub mqtt_url: String,
+    pub ws_url: String,
     #[serde(default)]
     pub reason: String,
 }
@@ -154,7 +154,7 @@ mod tests {
             directory: directory.into(),
             last_observed_at: "2026-11-26T00:00:00Z".into(),
             https_url: "https://b".into(),
-            mqtt_url: "mqtts://b".into(),
+            ws_url: "wss://b".into(),
             reason: String::new(),
         }
     }

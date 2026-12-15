@@ -6,20 +6,23 @@ import urllib.error
 import urllib.request
 import pytest
 from environment import Process, RelayDirectory, wait
+import ws_lane
 
 pytestmark = pytest.mark.chain
 
-NODE_B = 18082
+# The first node keeps its public listener on 18080 and its WebSocket listener
+# on 18082; the second node needs its own free public port.
+NODE_B = 18086
 NODE_A_OWNER = "node-integration"
 NODE_B_OWNER = "node-b-integration"
 
 
 def second_node(model, owner=None):
-    """Start a second Access node on the same database and broker as the first.
+    """Start a second Access node on the same database as the first.
 
-    Only the listeners and the broker client id change. The database path, the
-    admin and provisioning tokens and the broker credentials stay shared, so
-    the two processes are front ends of one region rather than two regions.
+    Only the listeners change. The database path and the admin and provisioning
+    tokens stay shared, so the two processes are front ends of one region rather
+    than two regions.
 
     When ``owner`` is given the second node gets its own storage root and
     owner/node identity. It is then a genuinely different owner in the same
@@ -31,9 +34,13 @@ def second_node(model, owner=None):
     directory.mkdir()
     config = directory / 'access-b.yaml'
     text = model.config.read_text()
-    text = text.replace('127.0.0.1:18080', f'127.0.0.1:{NODE_B}')
+    # Replace through a placeholder: the public listener moves onto the port the
+    # first node uses for WebSocket, so a chained replace would rewrite the new
+    # public port again and collide with the second node's own WS listener.
+    text = text.replace('127.0.0.1:18080', '127.0.0.1:__NODE_B_PUBLIC__')
     text = text.replace('127.0.0.1:18081', '127.0.0.1:18084')
-    text = text.replace(model.access_client_id, model.access_client_id + '-b')
+    text = text.replace('127.0.0.1:18082', '127.0.0.1:18085')
+    text = text.replace('__NODE_B_PUBLIC__', str(NODE_B))
     if owner is not None:
         root = directory / 'payloads'
         root.mkdir()
@@ -54,8 +61,30 @@ def second_node(model, owner=None):
     return node
 
 
+def _dump_lane_error(which, error):
+    try:
+        from pathlib import Path as _Path
+        reports = _Path('/reports')
+        if reports.is_dir():
+            (reports / f'ws-lane-{which}.txt').write_text(str(error), encoding='utf-8')
+    except OSError:
+        pass
+
+
 def await_ready(node):
-    wait(lambda: status_at(NODE_B, '/readyz') == 200, process=node)
+    try:
+        wait(lambda: status_at(NODE_B, '/readyz') == 200, process=node)
+    except Exception:
+        try:
+            from pathlib import Path as _Path
+            node.output.flush()
+            node.output.seek(0)
+            reports = _Path('/reports')
+            if reports.is_dir():
+                (reports / 'node-b.log').write_text(node.output.read(), encoding='utf-8')
+        except (OSError, ValueError):
+            pass
+        raise
 
 
 def status_at(port, path):
@@ -143,7 +172,7 @@ def test_second_node_serves_the_operation_recorded_by_the_first(rust_scenario, r
     """A request admitted through one node reports the same status through the other."""
     scenario, device = rust_scenario, rust_paired_device
     # The first node admits the command. Start its peer before comparing
-    # the same durable receipt through the two independent HTTP listeners.
+    # the same durable receipt through the two independent WebSocket lanes.
     request_id = device.send_confirmed(
         rust_session_id, "synthetic two-node command", delivery="start-if-idle",
     )["request_id"]
@@ -153,9 +182,24 @@ def test_second_node_serves_the_operation_recorded_by_the_first(rust_scenario, r
         status, hosts = read_at(NODE_B, '/v1/hosts', token)
     assert status == 200
     assert scenario.host in {row['hostId'] for row in hosts['hosts']}
+    device_id = device.identity["device_id"]
     with scenario.fixture_bearer(device) as token:
-        first_status, first_body = read_at(18080, f'/v1/requests/{request_id}', token)
-        second_status, second_body = read_at(NODE_B, f'/v1/requests/{request_id}', token)
+        try:
+            first_status, first_body = ws_lane.read(
+                'ws://127.0.0.1:18082/v1/ws', token, request_id,
+                host_id=scenario.host, device_id=device_id,
+            )
+        except Exception as error:
+            _dump_lane_error('first', error)
+            raise
+        try:
+            second_status, second_body = ws_lane.read(
+                'ws://127.0.0.1:18085/v1/ws', token, request_id,
+                host_id=scenario.host, device_id=device_id,
+            )
+        except Exception as error:
+            _dump_lane_error('second', error)
+            raise
     assert first_status == second_status == 200
     assert first_body['status'] == second_body['status']
 

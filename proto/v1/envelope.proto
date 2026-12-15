@@ -17,10 +17,9 @@ import "common.proto";
 // fragment-based fallback.
 //
 // Epoch 5 hard-cuts epoch 4: post-pairing Noise establishment, session queries
-// and observation checks use MQTT 5 request/reply on the query lane with
-// Broker-stamped connection identity and Message Expiry Interval. Device
-// previews travel directly from the Host as QoS 0; Access no longer republishes
-// them. The command lane keeps its durable HTTPS admission, heartbeat and
+// and observation checks use the WebSocket request/reply lane with
+// connection-bound identity and a frame deadline. Device previews travel
+// directly from the Host as best effort; Access no longer republishes them. The command lane keeps its durable HTTPS admission, heartbeat and
 // result read. Epoch 6 keeps that transport and replaces the single HTTP-only
 // object directory with one deployment-selected backend (`access-http` or
 // `s3`). Epoch 5 and earlier are retired and never accepted; there is no dual
@@ -47,7 +46,7 @@ enum RelayEpoch {
 // application protocol version 1 or the relay epoch.
 enum TransportProfile {
   TRANSPORT_PROFILE_UNSPECIFIED = 0;
-  // 64 KiB packet and 16 MiB logical envelope.
+  // 512 KiB packet and 16 MiB logical envelope.
   TRANSPORT_PROFILE_DEFAULT = 1;
   // Smaller deployment profile; see transport_profiles.json.
   TRANSPORT_PROFILE_COMPACT = 2;
@@ -56,10 +55,10 @@ enum TransportProfile {
 }
 
 // One validated set of encoded receive limits. All byte counts are encoded
-// bytes, never canonical content bytes. A complete message is one MQTT
-// envelope; it is never a fragment. `packet_bytes` is the largest complete
-// encoded MQTT PUBLISH this receiver accepts, including the fixed header,
-// topic name, MQTT 5 properties, outer envelope and ciphertext framing.
+// bytes, never canonical content bytes. A complete message is one WebSocket
+// binary frame; it is never a fragment. `packet_bytes` is the largest complete
+// frame this receiver accepts, including the envelope header, channel,
+// correlation, outer envelope and ciphertext framing.
 message TransportBudget {
   uint32 packet_bytes = 1;
   // Retired fragment geometry. Tags and names stay reserved so an old writer
@@ -79,10 +78,10 @@ message TransportBudget {
 // A relay receive advertisement. It applies only to the authenticated
 // transport connection generation that carried it; a reconnect starts a new
 // generation, and a delayed or replayed advertisement can never update a newer
-// connection. Access registers an advertisement against the broker-derived
+// connection. Access registers an advertisement against the Access-derived
 // connection identity, and only receive information crosses this seam. A peer
 // cannot raise another peer's limit; every sender takes the minimum of its own
-// limit, the broker limit and every advertised limit on the route.
+// limit, the frame limit, and every advertised limit on the route.
 message ReceiveAdvertisement {
   TransportProfile profile = 1;
   TransportBudget budget = 2;
@@ -141,7 +140,7 @@ message RelayObjectReserveRequest {
   int64 signed_at_unix_ms = 11;
   bytes signature = 12;
   // Parent request for a result. Transient query results also carry their
-  // Broker connection scope. Pre-admission request bodies have no parent.
+  // WebSocket connection scope. Pre-admission request bodies have no parent.
   string request_id = 13;
   uint64 enrollment_generation = 14;
   string connection_ref = 15;
@@ -315,9 +314,9 @@ message HostRequest {
   // PAIRING_CLAIM and internal Access notices are small bootstrap bodies and
   // must stay inline, so they never carry body_reference.
   PayloadReference body_reference = 16;
-  // Broker-issued `<broker-epoch>:<connection-instance>` for the authenticated
+  // Access-issued `<access-epoch>:<connection-instance>` for the authenticated
   // Device connection that submitted a query-lane request. Access fills this
-  // from the Broker ingress stamp after admission; a Device cannot set it
+  // from the Access ingress stamp after admission; a Device cannot set it
   // because it never publishes on the Access -> Host lane. Host binds
   // observation ownership and reply affinity to it.
   string connection_ref = 17;
@@ -403,7 +402,7 @@ message RequestState {
 }
 
 // Scoped, packet-sized result notice published by Access on the Device notice
-// topic after the authoritative outcome and durable notice intent commit. It
+// channel after the authoritative outcome and durable notice intent commit. It
 // carries no plaintext content: only status metadata and, once the ciphertext
 // is readable, an opaque reference. Duplicate notices are harmless; Core reads
 // the complete result over HTTPS and reconciles by the original request or
@@ -437,7 +436,7 @@ message HostList {
 }
 
 // ---------------------------------------------------------------------------
-// Event envelope (MQTT)
+// Event envelope (relay frame)
 // ---------------------------------------------------------------------------
 
 message EventEnvelope {
@@ -458,4 +457,43 @@ message EventEnvelope {
   // `payload_reference` is set; the reference resolves to the same ciphertext
   // under the same event identity and `nonce`.
   PayloadReference payload_reference = 9;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket transport frame
+// ---------------------------------------------------------------------------
+
+// Frame types carried inside binary WebSocket messages on `/v1/ws`
+// (subprotocol `whalerein.v1`). Keepalive uses RFC 6455 Ping/Pong control
+// frames and teardown uses RFC 6455 Close frames (codes 4400-4409).
+enum WsFrameType {
+  WS_FRAME_TYPE_UNSPECIFIED = 0;
+  WS_FRAME_TYPE_SUBSCRIBE = 1;
+  WS_FRAME_TYPE_UNSUBSCRIBE = 2;
+  WS_FRAME_TYPE_PUBLISH = 3;
+  WS_FRAME_TYPE_DELIVER = 4;
+  WS_FRAME_TYPE_ACK = 5;
+  WS_FRAME_TYPE_REAUTH = 8;
+}
+
+// Single canonical WebSocket transport envelope shared by Access, Core, Hub,
+// and integration drivers.
+message WsFrame {
+  // Frame type. See proto/v1/WIRE.md, "WsFrame envelope".
+  WsFrameType type = 1;
+  // Bit 0x1 is FLAG_RELIABLE; every other bit is rejected.
+  uint32 flags = 2;
+  // Per-connection delivery identity; an ACK echoes the acknowledged id.
+  uint64 message_id = 3;
+  // Absolute application deadline in Unix milliseconds; 0 means no deadline.
+  int64 deadline_unix_ms = 4;
+  // ACK status (0, 1, 2) or a server-only receipt/state/heartbeat-ack status
+  // (0, 403, 404, 409, 503). The vocabularies are documented separately.
+  uint32 error_code = 5;
+  // Exact canonical channel; never a wildcard or a pattern.
+  string channel = 6;
+  // UTF-8 request id, or the request id for command-lane read/heartbeat.
+  bytes correlation = 7;
+  // One complete serialized message; empty on the server-only status lanes.
+  bytes body = 8;
 }

@@ -36,7 +36,7 @@ func TestRunServerWithStoreReportsAnInvalidSyncBaseURL(t *testing.T) {
 		},
 	}
 	err := runServerWithStore(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ops)
-	if err == nil || !strings.Contains(err.Error(), "node sync client") {
+	if err == nil || !strings.Contains(err.Error(), "control client") {
 		t.Fatalf("startup error = %v", err)
 	}
 }
@@ -48,7 +48,7 @@ func TestRunServerWithStoreReportsAnInvalidSyncBaseURL(t *testing.T) {
 func TestRunServerWithStoreStartsTheSyncChannel(t *testing.T) {
 	polls := make(chan struct{}, 8)
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/nodes/sync" {
+		if r.URL.Path == "/api/v1/nodes/heartbeat" {
 			select {
 			case polls <- struct{}{}:
 			default:
@@ -72,14 +72,9 @@ func TestRunServerWithStoreStartsTheSyncChannel(t *testing.T) {
 	cfg.External.Sync = config.Default().External.Sync
 	cfg.DatabasePath = "fixture"
 	cfg.PublicURL = "https://access.example.com"
-	cfg.Broker.URL = "tcp://127.0.0.1:1"
 	cfg.Listen = "127.0.0.1:0"
-	cfg.InternalListen = "127.0.0.1:0"
 	cfg.Requests.ForwardInterval = config.Duration(time.Hour)
 	cfg.Cleanup.Interval = config.Duration(time.Hour)
-	cfg.Line.HeartbeatInterval = config.Duration(time.Hour)
-	cfg.Line.ReconcileInterval = config.Duration(time.Hour)
-	cfg.Presence.CacheTTL = config.Duration(time.Second)
 
 	path := filepath.Join(t.TempDir(), "access.db")
 	ops := startupStoreOps{

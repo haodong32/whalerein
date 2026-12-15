@@ -1,5 +1,5 @@
 // Package requests accepts HostRequest envelopes, keeps the single Access
-// status copy and forwards encrypted bytes to the host over MQTT.
+// status copy and forwards encrypted bytes to the host over WebSocket.
 //
 // The package does not execute DSH business logic. It never parses an
 // encrypted body and never creates a second in-memory copy of authorization or
@@ -61,20 +61,21 @@ type Store interface {
 	RenewClientLease(ctx context.Context, deviceID, requestID string, lease time.Duration) (bool, error)
 	HeartbeatRequest(ctx context.Context, deviceID, sessionID, requestID string, lease time.Duration) (store.HeartbeatOutcome, error)
 	ExpireClientLeases(ctx context.Context, limit int) ([]store.Request, error)
-	PendingCancelRequests(ctx context.Context, limit int) ([]store.Request, error)
-	MarkCancelPublished(ctx context.Context, requestID string) error
-	MarkCancelAttempt(ctx context.Context, requestID string) error
 	ClaimNoticeIntents(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.Request, error)
 	MarkNoticePublished(ctx context.Context, requestID string, status whalereinv1.OnlineStatus, updatedAt time.Time, now time.Time) (bool, error)
 	MarkNoticeFailure(ctx context.Context, requestID string, now, nextAttempt time.Time) error
 	NoticeStats(ctx context.Context) (store.NoticeBacklog, error)
+	ClaimDuePairingEvidence(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.PairingEvidence, error)
+	RetryPairingEvidence(ctx context.Context, requestID string, now, next time.Time) error
+	PairingEvidence(ctx context.Context, requestID string) (store.PairingEvidence, error)
+	ApplyPairingEvidenceResult(ctx context.Context, update store.PairingEvidenceResult) (bool, error)
+	PublishDuringPairingEvidence(ctx context.Context, requestID string, publish func() error) error
 }
 
-// Broker publishes one HostRequest after the transaction commits, the exact
-// cancellation notice and one packet-sized RequestStateNotice.
-type Broker interface {
+// Transport publishes one HostRequest after the transaction commits and one
+// packet-sized RequestStateNotice.
+type Transport interface {
 	PublishRequest(ctx context.Context, hostID string, request *whalereinv1.HostRequest) error
-	PublishPresence(ctx context.Context, hostID string, payload []byte) error
 	PublishDeviceNotice(ctx context.Context, hostID, deviceID string, notice *whalereinv1.RequestStateNotice) error
 }
 
@@ -84,10 +85,10 @@ type PayloadChecker interface {
 	CheckPayload(ctx context.Context, reference *whalereinv1.PayloadReference, scope store.PayloadCheckScope) error
 }
 
-// Presence is broker-derived host connectivity.
+// Presence is WebSocket-derived host connectivity.
 //
-// Available distinguishes "the broker has not told us the current state yet"
-// from "the host is known to be offline". During an Access restart or broker
+// Available distinguishes "the WebSocket layer has not reported the current state yet"
+// from "the host is known to be offline". During an Access restart or relay
 // reconnect the first answer is unavailable, not offline; treating it as
 // offline would terminally fail every in-flight request.
 type proofSessionReader interface {
@@ -143,7 +144,7 @@ type DeviceSessionStore interface {
 type Dependencies struct {
 	Sessions    DeviceSessionStore
 	Store       Store
-	Broker      Broker
+	Transport   Transport
 	Presence    Presence
 	Grants      GrantAuthority
 	Payloads    PayloadChecker
@@ -159,7 +160,7 @@ type Dependencies struct {
 type Service struct {
 	sessions    DeviceSessionStore
 	store       Store
-	broker      Broker
+	transport   Transport
 	presence    Presence
 	grants      GrantAuthority
 	payloads    PayloadChecker
@@ -193,8 +194,8 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Store == nil {
 		return nil, errors.New("requests: store is required")
 	}
-	if deps.Broker == nil {
-		return nil, errors.New("requests: broker is required")
+	if deps.Transport == nil {
+		return nil, errors.New("requests: transport is required")
 	}
 	if deps.Presence == nil {
 		return nil, errors.New("requests: presence is required")
@@ -235,7 +236,7 @@ func New(deps Dependencies) (*Service, error) {
 	return &Service{
 		store:       deps.Store,
 		sessions:    deps.Sessions,
-		broker:      deps.Broker,
+		transport:   deps.Transport,
 		presence:    deps.Presence,
 		grants:      deps.Grants,
 		payloads:    deps.Payloads,
@@ -312,7 +313,7 @@ func (s *Service) Submit(ctx context.Context, input SubmitInput) (result store.R
 	}
 	switch {
 	case !s.presence.Available():
-		// Presence has not established broker state yet. Queue the request as
+		// Presence has not established WebSocket state yet. Queue the request as
 		// non-terminal; the forward loop will publish it once presence is
 		// known, or close it as host_offline if the host is genuinely offline.
 		req.Status = whalereinv1.OnlineStatus_received
@@ -490,9 +491,9 @@ func (s *Service) validate(input SubmitInput) (store.Request, error) {
 		whalereinv1.RequestKind_REQUEST_KIND_QUERY:
 		// Post-pairing Noise establishment and session queries were retired
 		// from the durable HTTP request route since epoch 5. They must arrive on
-		// the MQTT query lane; this route fails before creating a row or
+		// the WebSocket query lane; this route fails before creating a row or
 		// forwarding anything.
-		return store.Request{}, fmt.Errorf("%w: query and handshake use the MQTT query lane", ErrProtocolVersion)
+		return store.Request{}, fmt.Errorf("%w: query and handshake use the WebSocket query lane", ErrProtocolVersion)
 	case whalereinv1.RequestKind_REQUEST_KIND_COMMAND:
 		if hasBody == hasReference {
 			return store.Request{}, fmt.Errorf("%w: exactly one of body and body_reference is required", ErrInvalidRequest)
@@ -521,7 +522,7 @@ func (s *Service) validate(input SubmitInput) (store.Request, error) {
 			reference.BodyReference = encoded
 		}
 	default:
-		return store.Request{}, fmt.Errorf("%w: request kind is not accepted over HTTP", ErrInvalidRequest)
+		return store.Request{}, fmt.Errorf("%w: request kind is not accepted on the durable command lane", ErrInvalidRequest)
 	}
 
 	return store.Request{
@@ -625,7 +626,7 @@ func leaseDeadline(expiresAt *time.Time, now time.Time, lease time.Duration) *ti
 // ForwardDue leases due rows with FOR UPDATE SKIP LOCKED, publishes outside the
 // lease transaction and records the publish outcome on the same row.
 // envelopeFor builds the exact HostRequest Access forwards. Admission uses the
-// same function so the size it accepts is the size the broker later publishes.
+// same function so the size it accepts is the size Access later publishes.
 func (s *Service) envelopeFor(row store.Request) *whalereinv1.HostRequest {
 	envelope := &whalereinv1.HostRequest{
 		RequestId:       row.RequestID,

@@ -85,12 +85,12 @@ func (s *Store) BindObjectTransport(ctx context.Context, backend, destination st
 		}
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO app_settings(key,value) VALUES ('object.backend',$1)
+		`INSERT INTO app_settings(key,value) VALUES ('object.backend',?1)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, backend); err != nil {
 		return fmt.Errorf("write object backend: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO app_settings(key,value) VALUES ('object.destination',$1)
+		`INSERT INTO app_settings(key,value) VALUES ('object.destination',?1)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, destination); err != nil {
 		return fmt.Errorf("write object destination: %w", err)
 	}

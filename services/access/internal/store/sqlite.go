@@ -1,9 +1,15 @@
 package store
 
 // SQLite is the only Access runtime storage. The adapter keeps the narrow pgx
-// shaped seam used by the rest of the package so the SQL and its callers are
-// shared with the historical PostgreSQL fixtures; production code never opens
-// a PostgreSQL connection.
+// shaped seam the store callers already use, but every query below is native
+// SQLite SQL: no dialect translation layer exists.
+//
+// Concurrency model: Open pins the pool to a single connection
+// (SetMaxOpenConns(1)), so statements are serialized. Claims that used
+// `FOR UPDATE SKIP LOCKED` keep only a comment as the ordering contract; a
+// read-then-write pair still needs to run inside one transaction when its
+// correctness depends on it. SQLite >= 3.35 is required for RETURNING and
+// json_each-based IN lists.
 
 import (
 	"bytes"
@@ -15,7 +21,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -74,33 +79,21 @@ func (d *sqliteDatabase) Ping(ctx context.Context) error { return d.db.PingConte
 func (d *sqliteDatabase) Close()                         { _ = d.db.Close() }
 
 func (d *sqliteDatabase) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
-	rewritten, values, err := translateSQL(query, args)
+	rows, err := d.db.QueryContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
-		return nil, err
-	}
-	rows, err := d.db.QueryContext(ctx, rewritten, values...)
-	if err != nil {
-		return nil, fmt.Errorf("%w [%s]", d.normalize(err), rewritten)
+		return nil, fmt.Errorf("%w [%s]", d.normalize(err), query)
 	}
 	return &sqliteRows{rows: rows}, nil
 }
 
 func (d *sqliteDatabase) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
-	rewritten, values, err := translateSQL(query, args)
-	if err != nil {
-		return errorRow{err: err}
-	}
-	return &sqliteRow{row: d.db.QueryRowContext(ctx, rewritten, values...)}
+	return &sqliteRow{row: d.db.QueryRowContext(ctx, query, normalizeArgs(args)...)}
 }
 
 func (d *sqliteDatabase) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
-	rewritten, values, err := translateSQL(query, args)
+	result, err := d.db.ExecContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
-		return pgconn.CommandTag{}, err
-	}
-	result, err := d.db.ExecContext(ctx, rewritten, values...)
-	if err != nil {
-		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", d.normalize(err), rewritten)
+		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", d.normalize(err), query)
 	}
 	affected, _ := result.RowsAffected()
 	return pgconn.NewCommandTag(fmt.Sprintf("UPDATE %d", affected)), nil
@@ -125,33 +118,21 @@ type sqliteTx struct {
 }
 
 func (t *sqliteTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
-	rewritten, values, err := translateSQL(query, args)
+	rows, err := t.tx.QueryContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
-		return nil, err
-	}
-	rows, err := t.tx.QueryContext(ctx, rewritten, values...)
-	if err != nil {
-		return nil, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), rewritten)
+		return nil, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), query)
 	}
 	return &sqliteRows{rows: rows}, nil
 }
 
 func (t *sqliteTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
-	rewritten, values, err := translateSQL(query, args)
-	if err != nil {
-		return errorRow{err: err}
-	}
-	return &sqliteRow{row: t.tx.QueryRowContext(ctx, rewritten, values...)}
+	return &sqliteRow{row: t.tx.QueryRowContext(ctx, query, normalizeArgs(args)...)}
 }
 
 func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
-	rewritten, values, err := translateSQL(query, args)
+	result, err := t.tx.ExecContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
-		return pgconn.CommandTag{}, err
-	}
-	result, err := t.tx.ExecContext(ctx, rewritten, values...)
-	if err != nil {
-		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), rewritten)
+		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), query)
 	}
 	affected, _ := result.RowsAffected()
 	return pgconn.NewCommandTag(fmt.Sprintf("UPDATE %d", affected)), nil
@@ -515,157 +496,12 @@ var ErrStorageFull = errors.New("storage full")
 // ErrCorrupt reports an unreadable local database.
 var ErrCorrupt = errors.New("storage corrupt")
 
-var castPattern = regexp.MustCompile(`::(?:timestamptz|timestamp(?: with(?:out)? time zone)?|double precision|integer|smallint|bigint|int8|int4|int2|float8|float4|boolean|numeric|varchar|jsonb|json|bytea|text|uuid|bool|int)`)
-var intervalPattern = regexp.MustCompile(`(?i)interval\s+'([0-9]+)\s+(second|seconds|minute|minutes|hour|hours|day|days)'`)
-
-var rowLockPattern = regexp.MustCompile(`(?is)\s+FOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE)(\s+SKIP\s+LOCKED)?`)
-var skipLockedPattern = regexp.MustCompile(`(?i)\s+SKIP\s+LOCKED`)
-var updateAliasPattern = regexp.MustCompile(`(?i)\bUPDATE\s+([a-z_][a-z0-9_]*)\s+([a-z_][a-z0-9_]*)\s+SET\b`)
-var deleteAliasPattern = regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+([a-z_][a-z0-9_]*)\s+([a-z_][a-z0-9_]*)\s+WHERE\b`)
-var greatestPattern = regexp.MustCompile(`(?i)GREATEST\(`)
-var leastPattern = regexp.MustCompile(`(?i)LEAST\(`)
-var wallClockPattern = regexp.MustCompile(`(?i)(now|clock_timestamp)\(\)`)
-
-// translateSQL maps the store's PostgreSQL-shaped SQL onto SQLite. It handles
-// the placeholder form, bool/time argument conversion and the small set of
-// PostgreSQL expressions used by the store.
-func translateSQL(query string, args []any) (string, []any, error) {
-	// One documented session setting backs the pairing trigger.
-	if strings.HasPrefix(strings.TrimSpace(query), "SELECT set_config('whalerein.session_authority'") {
-		if len(args) != 1 {
-			return "", nil, errors.New("set_config: one argument is required")
-		}
-		return "INSERT OR REPLACE INTO app_settings(key,value) VALUES ('whalerein.session_authority',?)", []any{stringValue(args[0])}, nil
+func normalizeArgs(args []any) []any {
+	values := make([]any, len(args))
+	for i, arg := range args {
+		values[i] = normalizeArg(arg)
 	}
-	if strings.Contains(strings.ToLower(query), "pg_advisory") {
-		return "SELECT 1", nil, nil
-	}
-
-	var values []any
-	var builder strings.Builder
-	for index := 0; index < len(query); {
-		if query[index] == '$' {
-			end := index + 1
-			for end < len(query) && query[end] >= '0' && query[end] <= '9' {
-				end++
-			}
-			if end > index+1 {
-				position, err := strconv.Atoi(query[index+1 : end])
-				if err != nil || position < 1 || position > len(args) {
-					return "", nil, fmt.Errorf("placeholder $%s has no argument", query[index+1:end])
-				}
-				argument := args[position-1]
-				prefix := builder.String()
-				if len(prefix) >= 4 && strings.EqualFold(prefix[len(prefix)-4:], "any(") {
-					reflection := reflect.ValueOf(argument)
-					if reflection.Kind() == reflect.Slice || reflection.Kind() == reflect.Array {
-						listPrefix := prefix[:len(prefix)-4]
-						// `= ANY(...)` becomes `IN (...)`, not `= IN (...)`.
-						trimmed := strings.TrimRight(listPrefix, " ")
-						if strings.HasSuffix(trimmed, "=") {
-							listPrefix = strings.TrimRight(trimmed[:len(trimmed)-1], " ") + " "
-						}
-						builder.Reset()
-						builder.WriteString(listPrefix)
-						builder.WriteString("IN (")
-						for i := 0; i < reflection.Len(); i++ {
-							if i > 0 {
-								builder.WriteByte(',')
-							}
-							builder.WriteByte('?')
-							values = append(values, normalizeArg(reflection.Index(i).Interface()))
-						}
-						// The query's own closing parenthesis closes the list.
-						index = end
-						continue
-					}
-				}
-				builder.WriteByte('?')
-				values = append(values, normalizeArg(argument))
-				index = end
-				continue
-			}
-		}
-		builder.WriteByte(query[index])
-		index++
-	}
-	translated := builder.String()
-
-	// SQLite has no row locks; one serialized writer provides the same
-	// transaction boundary.
-	translated = rowLockPattern.ReplaceAllString(translated, "")
-	translated = skipLockedPattern.ReplaceAllString(translated, "")
-	translated = castPattern.ReplaceAllString(translated, "")
-	translated = updateAliasPattern.ReplaceAllString(translated, "UPDATE $1 AS $2 SET")
-	// SQLite requires AS before a DELETE table alias.
-	translated = deleteAliasPattern.ReplaceAllString(translated, "DELETE FROM $1 AS $2 WHERE")
-	// SQLite's UPDATE ... FROM does not resolve the target alias inside
-	// RETURNING, so strip only that qualified prefix.
-	if index := strings.LastIndex(strings.ToUpper(translated), "RETURNING"); index >= 0 {
-		translated = translated[:index] + strings.ReplaceAll(translated[index:], "r.", "")
-	}
-	translated = greatestPattern.ReplaceAllString(translated, "max(")
-	translated = leastPattern.ReplaceAllString(translated, "min(")
-	translated = wallClockPattern.ReplaceAllString(translated, "(unixepoch()*1000)")
-	translated = intervalPattern.ReplaceAllStringFunc(translated, func(match string) string {
-		parts := intervalPattern.FindStringSubmatch(match)
-		amount, _ := strconv.ParseInt(parts[1], 10, 64)
-		switch strings.ToLower(parts[2]) {
-		case "second", "seconds":
-			return strconv.FormatInt(amount*1000, 10)
-		case "minute", "minutes":
-			return strconv.FormatInt(amount*60*1000, 10)
-		case "hour", "hours":
-			return strconv.FormatInt(amount*3600*1000, 10)
-		default:
-			return strconv.FormatInt(amount*24*3600*1000, 10)
-		}
-	})
-	translated, err := rewriteExtractEpoch(translated)
-	if err != nil {
-		return "", nil, err
-	}
-	return translated, values, nil
-}
-
-// rewriteExtractEpoch converts EXTRACT(EPOCH FROM (a - b)) to a millisecond
-// difference in seconds. The store only uses this for age metrics.
-func rewriteExtractEpoch(query string) (string, error) {
-	lower := strings.ToLower(query)
-	for {
-		start := strings.Index(lower, "extract(epoch from (")
-		if start < 0 {
-			return query, nil
-		}
-		open := start + len("extract(epoch from ")
-		depth := 0
-		closeIndex := -1
-		for i := open; i < len(query); i++ {
-			switch query[i] {
-			case '(':
-				depth++
-			case ')':
-				depth--
-				if depth == 0 {
-					closeIndex = i
-				}
-			}
-			if closeIndex >= 0 {
-				break
-			}
-		}
-		if closeIndex < 0 {
-			return "", errors.New("unbalanced EXTRACT expression")
-		}
-		inner := strings.TrimSpace(query[open+1 : closeIndex])
-		end := closeIndex + 1
-		if end < len(query) && query[end] == ')' {
-			end++
-		}
-		replacement := "((" + inner + ")/1000.0)"
-		query = query[:start] + replacement + query[end:]
-		lower = strings.ToLower(query)
-	}
+	return values
 }
 
 func normalizeArg(value any) any {
@@ -739,10 +575,10 @@ func (s *Store) MigrateSQLite(ctx context.Context) error {
 		}
 		checksum := sha256.Sum256(raw)
 		var applied []byte
-		err = s.db.QueryRow(ctx, `SELECT checksum FROM schema_migrations WHERE name=$1`, entry.Name()).Scan(&applied)
+		err = s.db.QueryRow(ctx, `SELECT checksum FROM schema_migrations WHERE name=?1`, entry.Name()).Scan(&applied)
 		if err == nil {
 			if !bytes.Equal(applied, checksum[:]) {
-				return fmt.Errorf("migration checksum changed: %s", entry.Name())
+				return fmt.Errorf("migration checksum changed for %s: the pre-cutover node database must be rebuilt; see docs/deploy.md", entry.Name())
 			}
 			continue
 		}
@@ -752,7 +588,7 @@ func (s *Store) MigrateSQLite(ctx context.Context) error {
 		if _, err := s.db.Exec(ctx, string(raw)); err != nil {
 			return fmt.Errorf("apply migration %s: %w", entry.Name(), err)
 		}
-		if _, err := s.db.Exec(ctx, `INSERT INTO schema_migrations(name,checksum) VALUES ($1,$2)`, entry.Name(), checksum[:]); err != nil {
+		if _, err := s.db.Exec(ctx, `INSERT INTO schema_migrations(name,checksum) VALUES (?1,?2)`, entry.Name(), checksum[:]); err != nil {
 			return fmt.Errorf("record migration %s: %w", entry.Name(), err)
 		}
 	}
@@ -771,7 +607,7 @@ func (s *Store) Snapshot(ctx context.Context, destination string) error {
 	if strings.TrimSpace(destination) == "" {
 		return errors.New("snapshot destination is required")
 	}
-	if _, err := s.db.Exec(ctx, `VACUUM INTO $1`, destination); err != nil {
+	if _, err := s.db.Exec(ctx, `VACUUM INTO ?1`, destination); err != nil {
 		return fmt.Errorf("snapshot database: %w", err)
 	}
 	return nil

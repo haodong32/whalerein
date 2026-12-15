@@ -10,7 +10,7 @@ import (
 )
 
 // DisableHostScope applies the realtime side of a durable Host enrollment
-// disable: local admission is fenced for every revoked grant and the Broker
+// disable: local admission is fenced for every revoked grant and the Relay
 // denies exactly the frozen grant generations and closes the admitted Host
 // connection.
 //
@@ -30,7 +30,7 @@ func (s *Service) DisableHostScope(ctx context.Context, scope store.RevocationSc
 	replaced := frozen.EnrollmentReplaced(current)
 	if !replaced {
 		// The durable removal only stores the grant generation. Read the
-		// post-commit revocation generations so the Broker fence covers the
+		// post-commit revocation generations so the WebSocket fence covers the
 		// ACLs that were installed for the revoked authorization.
 		for index := range frozen.Grants {
 			grant, err := s.store.AdmissionGrantFor(ctx, frozen.HostID, frozen.Grants[index].DeviceID)

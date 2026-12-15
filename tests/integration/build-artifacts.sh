@@ -20,11 +20,6 @@ for artifact in "$@"; do
         access)
             mkdir -p /products/.verification/bin
             go build -o /products/.verification/bin/whalerein-access ./services/access/cmd/server ;;
-        broker-plugin)
-            mkdir -p /cache/plugin
-            rsync -c deploy/mosquitto/plugin/{Makefile,*.c,*.h} /cache/plugin
-            make -C /cache/plugin MOSQUITTO_INCLUDE=/opt/mosquitto/include
-            publish /cache/plugin/whalerein.so .verification/lib/whalerein.so ;;
         cli)
             cargo_build -p whalerein-cli --features bench,whalerein-core/protocol-testing
             publish /cache/target/debug/whalerein target/debug/whalerein ;;
@@ -33,9 +28,12 @@ for artifact in "$@"; do
             path="tests/integration/drivers/$driver/rust-peer"
             cargo_build --manifest-path "$path/Cargo.toml"
             publish "/cache/target/debug/whalerein-$artifact" "$path/target/debug/whalerein-$artifact" ;;
-        mqtt-driver|delivery-driver|wait-driver)
+        request-lane)
+            mkdir -p /products/target/debug
+            go build -o /products/target/debug/request-lane ./tests/integration/tools/wsrequestlane ;;
+        ws-driver|delivery-driver|wait-driver)
             case "$artifact" in
-                mqtt-driver) example=mqtt_transport_driver ;;
+                ws-driver) example=ws_transport_driver ;;
                 delivery-driver) example=delivery_driver ;;
                 wait-driver) example=wait_concurrency_driver ;;
             esac
@@ -47,13 +45,9 @@ for artifact in "$@"; do
         identity-host)
             cargo_build --example identity_transport -p whalerein-hub --features test-support
             publish /cache/target/debug/examples/identity_transport target/debug/examples/identity_transport ;;
-        broker-tests|server-tests)
+        server-tests)
             mkdir -p /products/.verification/bin
-            if [[ "$artifact" == broker-tests ]]; then
-                go_tests broker services/access/internal/broker
-            else
-                go_tests server services/access/cmd/server
-            fi ;;
+            go_tests server services/access/cmd/server ;;
         *) printf 'Unknown build artifact: %s\n' "$artifact" >&2; exit 2 ;;
     esac
 done

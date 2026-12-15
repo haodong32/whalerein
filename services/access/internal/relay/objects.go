@@ -922,7 +922,7 @@ func (s *Service) observeRelay(scope, request, object string, stage observation.
 	emitObjectFact(s.observation, scope, request, object, stage, outcome, bytes)
 }
 
-// emitObjectFact is shared by the HTTP relay service and the broker stager.
+// emitObjectFact is shared by the HTTP relay service and the WebSocket stager.
 // Both carry reference-route object boundaries; only the sink owner differs.
 func emitObjectFact(sink *observation.Sink, scope, request, object string, stage observation.RelayStage, outcome observation.Outcome, bytes int) {
 	if sink == nil {

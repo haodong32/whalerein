@@ -6,7 +6,7 @@ import java.security.cert.X509Certificate
 import java.util.Base64
 
 /**
- * Android platform trust for Core's system-trust consumer (HTTPS and MQTT).
+ * Android platform trust for Core's system-trust consumer (HTTPS and WebSocket).
  *
  * Rust cannot enumerate Android's system store, so this helper reads
  * `AndroidCAStore` and returns its system anchors as one PEM bundle. Core receives that

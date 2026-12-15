@@ -73,17 +73,12 @@ func TestRunWithReportsMigrationAndServeFailures(t *testing.T) {
 	path := dir + "/config.yaml"
 	body := `
 listen: "127.0.0.1:1"
-internal_listen: "127.0.0.1:2"
 public_url: "https://access.example.com"
 database_path: "postgres://127.0.0.1:1/db"
 admin_token: "a"
 host_provisioning_token: "b"
-broker:
-  url: "tcp://127.0.0.1:1883"
-  username: "access"
-  password: "c"
-internal:
-  callback_token: "d"
+ws:
+  public_url: "ws://127.0.0.1:8443/v1/ws"
 http:
   client_reference:
     key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -117,7 +112,7 @@ storage:
 	}
 }
 
-func TestRunServerWithStoreRejectsStorageAndBrokerConfiguration(t *testing.T) {
+func TestRunServerWithStoreRejectsStorageConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ops := startupStoreOps{
 		open:    func(context.Context, string) (*store.Store, error) { return &store.Store{}, nil },
@@ -130,11 +125,5 @@ func TestRunServerWithStoreRejectsStorageAndBrokerConfiguration(t *testing.T) {
 	invalidStorage.Storage.RootDir = "relative/payloads"
 	if err := runServerWithStore(context.Background(), invalidStorage, logger, ops); err == nil {
 		t.Fatal("relative storage root accepted")
-	}
-	invalidBroker := config.Default()
-	invalidBroker.Storage.Backend = config.StorageBackendAccessHTTP
-	invalidBroker.Broker.URL = "http://127.0.0.1:1"
-	if err := runServerWithStore(context.Background(), invalidBroker, logger, ops); err == nil {
-		t.Fatal("unsupported broker scheme accepted")
 	}
 }

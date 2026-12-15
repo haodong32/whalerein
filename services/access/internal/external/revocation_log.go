@@ -1,0 +1,93 @@
+package external
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// revocationRemovalTarget matches Central's hosts.RemovalTarget JSON encoding
+// (snake_case) in revocation_log payloads.
+type revocationRemovalTarget struct {
+	WorkspaceID           string `json:"workspace_id"`
+	HostID                string `json:"host_id"`
+	EnrollmentOperationID string `json:"enrollment_operation_id"`
+	EnrollmentRevision    string `json:"enrollment_revision"`
+}
+
+// RemoveHostFromLog enforces a host_removed entry from Central's monotonic
+// revocation log. It is idempotent and replays safely across restarts.
+//
+// Because revocation_log is environment-scoped, every Access node in the
+// environment observes every host_removed entry. A node that does not hold
+// this Host treats the entry as a no-op so the environment-wide cursor does not
+// stall on every other node's Hosts. An idempotent replay of the same removal is
+// handled by the store, which returns the frozen row; a target mismatch or an
+// operation conflict is a real divergence and must fail closed instead of
+// being reported as applied and never retried.
+func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error {
+	if s == nil {
+		return errors.New("external: service is required")
+	}
+	var target *RemovalTarget
+	if len(targetJSON) > 0 && string(targetJSON) != "null" {
+		var parsed revocationRemovalTarget
+		if err := json.Unmarshal(targetJSON, &parsed); err != nil {
+			return err
+		}
+		if parsed.WorkspaceID != "" || parsed.EnrollmentOperationID != "" || parsed.EnrollmentRevision != "" {
+			target = &RemovalTarget{
+				WorkspaceID:           parsed.WorkspaceID,
+				EnrollmentOperationID: parsed.EnrollmentOperationID,
+				EnrollmentRevision:    parsed.EnrollmentRevision,
+			}
+		}
+	}
+	if hostID == "" {
+		return errors.New("external: host_removed entry requires host id")
+	}
+	if operationID == "" {
+		return errors.New("external: host_removed entry requires operation id")
+	}
+	_, err := s.RemoveHost(ctx, hostID, RemovalRequest{
+		RemovalOperationID: operationID,
+		Target:             target,
+	})
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("external: enforce host_removed entry: %w", err)
+	}
+	return nil
+}
+
+// RevokeDeviceFromLog enforces a device_revoked entry from Central's monotonic
+// revocation log. A node that does not serve this Host treats ErrNotFound as a
+// no-op so the environment-wide revocation cursor never stalls.
+func (s *Service) RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error {
+	if s == nil {
+		return errors.New("external: service is required")
+	}
+	if workspaceID == "" || hostID == "" || deviceID == "" {
+		return errors.New("external: device_revoked entry requires workspace, host and device ids")
+	}
+	err := s.RevokeDeviceGrant(ctx, workspaceID, hostID, deviceID)
+	if errors.Is(err, ErrNotFound) {
+		// Host is currently on another Access node; persist a generation-0
+		// tombstone so if the Host migrates to this node later, the revoked
+		// device remains fenced at the relay layer.
+		type foreignRevocationStore interface {
+			RecordForeignDeviceRevocation(ctx context.Context, hostID, deviceID string, at time.Time) error
+		}
+		if fs, ok := s.deviceGrants.(foreignRevocationStore); ok {
+			if recErr := fs.RecordForeignDeviceRevocation(ctx, hostID, deviceID, s.now()); recErr != nil {
+				return recErr
+			}
+		}
+		return nil
+	}
+	return err
+}

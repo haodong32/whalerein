@@ -16,7 +16,7 @@ class Leaf:
         return tuple(f"tests/integration/cases/test_{name}.py" for name in self.modules)
 
 
-SCENARIO = ("access", "broker-plugin", "node-dependencies")
+SCENARIO = ("access", "node-dependencies")
 CLI = (*SCENARIO, "cli")
 LEAVES = {
     "protocol-vectors": Leaf(
@@ -25,13 +25,10 @@ LEAVES = {
     ),
     "transport": Leaf(
         (
-            "relay_authorization",
             "relay_transport",
             "transport",
-            "transport_presence",
-            "transport_tls",
         ),
-        (*CLI, "mqtt-driver", "broker-tests", "server-tests", "identity-host", "dsh-host"),
+        (*CLI, "ws-driver", "server-tests", "identity-host", "dsh-host"),
     ),
     "chain": Leaf(
         (
@@ -45,7 +42,7 @@ LEAVES = {
             "two_node_operation",
             "wait_deadline",
         ),
-        (*CLI, "delivery-driver", "wait-driver", "dsh-host"),
+        (*CLI, "delivery-driver", "wait-driver", "request-lane", "dsh-host"),
     ),
     "native-dsh": Leaf(
         (
@@ -63,7 +60,7 @@ LEAVES = {
             "pair_offline_host_revocation",
             "primary_host_repair",
         ),
-        (*CLI, "dsh-host"),
+        (*CLI, "request-lane", "dsh-host"),
     ),
 }
 TARGETS = tuple(LEAVES)

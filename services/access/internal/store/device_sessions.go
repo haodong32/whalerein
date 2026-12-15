@@ -18,21 +18,26 @@ type DeviceSession struct {
 	ExpiresAt                                                              time.Time
 }
 
-// InstallDeviceSession changes only the revision and deadline on renewal.
-// An irreversible session fence wins even if the initial permit is in flight.
-func (s *Store) InstallDeviceSession(ctx context.Context, permission DeviceSession) error {
+// AdmitDeviceSession caches the verified claims of one signed permit. The
+// permit is the single source of authority; this row is only the local
+// admission record that request and pairing transactions can read. A newer
+// permit for the same session replaces the credential digest, while a revoked
+// session or a different identity can never be revived by a replayed permit.
+func (s *Store) AdmitDeviceSession(ctx context.Context, permission DeviceSession, now time.Time) error {
+	if !permission.ExpiresAt.After(now) || permission.Revision <= 0 || len(permission.CredentialHash) != 32 {
+		return ErrNotFound
+	}
 	tag, err := s.db.Exec(ctx, `
 		INSERT INTO device_sessions (session_id,workspace_id,region_id,device_id,key_fingerprint,
-			authority_revision, credential_hash,revision,expires_at,proof_public_key)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			authority_revision, credential_hash,revision,expires_at,proof_public_key,revoked)
+		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)
 		ON CONFLICT (session_id) DO UPDATE SET revision=excluded.revision,expires_at=excluded.expires_at,
-			authority_revision=excluded.authority_revision
+			authority_revision=excluded.authority_revision, credential_hash=excluded.credential_hash
 		WHERE NOT device_sessions.revoked
 			AND device_sessions.workspace_id=excluded.workspace_id
 			AND device_sessions.region_id=excluded.region_id
 			AND device_sessions.device_id=excluded.device_id
 			AND device_sessions.key_fingerprint=excluded.key_fingerprint
-			AND device_sessions.credential_hash=excluded.credential_hash
 			AND (device_sessions.revision < excluded.revision OR
 		         (device_sessions.revision=excluded.revision AND device_sessions.expires_at=excluded.expires_at
 				 AND device_sessions.authority_revision=excluded.authority_revision))`,
@@ -48,8 +53,8 @@ func (s *Store) InstallDeviceSession(ctx context.Context, permission DeviceSessi
 // RevokeDeviceSession creates a durable, terminal fence, even for an unknown session.
 func (s *Store) RevokeDeviceSession(ctx context.Context, id string, revision int64) error {
 	_, err := s.db.Exec(ctx, `
-		INSERT INTO device_sessions (session_id,revision,revoked) VALUES ($1,$2,true)
-		ON CONFLICT (session_id) DO UPDATE SET revision=GREATEST(device_sessions.revision,excluded.revision),revoked=true`, id, revision)
+		INSERT INTO device_sessions (session_id,revision,revoked) VALUES (?1,?2,true)
+		ON CONFLICT (session_id) DO UPDATE SET revision=max(device_sessions.revision,excluded.revision),revoked=true`, id, revision)
 	return err
 }
 
@@ -58,14 +63,14 @@ func (s *Store) RevokeDeviceSession(ctx context.Context, id string, revision int
 func (s *Store) DeviceSessionByCredential(ctx context.Context, digest []byte, now time.Time) (DeviceSession, error) {
 	return scanDeviceSession(s.db.QueryRow(ctx, `
 		SELECT session_id,workspace_id,region_id,device_id,key_fingerprint,authority_revision,revision,expires_at,proof_public_key
-		FROM device_sessions WHERE credential_hash=$1 AND NOT revoked AND expires_at>$2`, digest, now))
+		FROM device_sessions WHERE credential_hash=?1 AND NOT revoked AND expires_at>?2`, digest, now))
 }
 
 // ActiveDeviceSession checks the installed permission for live use.
 func (s *Store) ActiveDeviceSession(ctx context.Context, id string, now time.Time) (DeviceSession, error) {
 	return scanDeviceSession(s.db.QueryRow(ctx, `
 		SELECT session_id,workspace_id,region_id,device_id,key_fingerprint,authority_revision,revision,expires_at,proof_public_key
-		FROM device_sessions WHERE session_id=$1 AND NOT revoked AND expires_at>$2`, id, now))
+		FROM device_sessions WHERE session_id=?1 AND NOT revoked AND expires_at>?2`, id, now))
 }
 
 func scanDeviceSession(row interface{ Scan(...any) error }) (DeviceSession, error) {
@@ -77,21 +82,22 @@ func scanDeviceSession(row interface{ Scan(...any) error }) (DeviceSession, erro
 }
 
 // deviceSessionHostScope is shared by policy projection and Host paging.
-const deviceSessionHostScope = ` FROM grant_authority g
-		JOIN hosts h ON h.host_id=g.host_id
-		JOIN external_enrollments e ON e.host_id=g.host_id
-		JOIN devices d ON d.device_id=g.device_id
-		WHERE g.device_id=$1 AND d.public_key_fingerprint=$2 AND g.active
-		AND e.workspace_id=$3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
-		AND EXISTS (SELECT 1 FROM pairing_outcomes p
-			WHERE p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
-			AND p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified
-			AND octet_length(p.token_hash)=33)`
+// In Cloud/External mode, a Central-signed Device Session authorizes any ready
+// Host enrolled in the same workspace unless explicitly revoked or key-mismatched.
+const deviceSessionHostScope = ` FROM external_enrollments e
+		JOIN hosts h ON h.host_id=e.host_id
+		WHERE e.workspace_id=?3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
+			WHERE r.host_id=e.host_id AND r.device_id=?1 AND (r.generation=0 OR r.generation=e.generation))
+		AND NOT EXISTS (SELECT 1 FROM grant_authority g
+			WHERE g.host_id=e.host_id AND g.device_id=?1 AND NOT g.active)
+		AND NOT EXISTS (SELECT 1 FROM devices d
+			WHERE d.device_id=?1 AND d.public_key_fingerprint<>'' AND d.public_key_fingerprint<>?2)`
 
-// DeviceSessionHosts restricts the Device's grants to the permit's workspace
+// DeviceSessionHosts restricts the Device's access to the permit's workspace
 // and the enrolled key. A Device ID alone never establishes session authority.
 func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession) (map[string]bool, error) {
-	rows, err := s.poolQuery(ctx, `SELECT g.host_id`+deviceSessionHostScope, permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID)
+	rows, err := s.poolQuery(ctx, `SELECT e.host_id`+deviceSessionHostScope, permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +113,16 @@ func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession
 	return hosts, rows.Err()
 }
 
+// DeviceSessionAllowsHost performs a single-row existence check for one Host
+// under the managed session's workspace scope, avoiding a full-workspace scan
+// and map allocation on the AuthorizeHost hot path.
+func (s *Store) DeviceSessionAllowsHost(ctx context.Context, permission DeviceSession, hostID string) (bool, error) {
+	var allowed bool
+	err := s.poolQueryRow(ctx, `SELECT EXISTS(SELECT 1`+deviceSessionHostScope+` AND e.host_id=?4)`,
+		permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID, hostID).Scan(&allowed)
+	return allowed, err
+}
+
 // DeviceSessionPairingStatus reports only a pairing bound to the current
 // Device, workspace and requested Host. A missing outcome is distinct from a
 // durable terminal fence, even when a renewal or response is in flight.
@@ -118,8 +134,8 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 				OR r.host_id IS NOT NULL OR g.revoked_at IS NOT NULL THEN 'terminal'
 			WHEN o.host_confirmed AND o.host_confirmation_verified AND o.commit_binding_verified
 				AND o.grant_generation=g.grant_generation AND g.revoked_at IS NULL THEN 'ready'
-			WHEN p.expires_at <= clock_timestamp() OR prior.revoked
-				OR p.authority_revision<>$6 OR prior.authority_revision<>p.authority_revision THEN 'terminal'
+			WHEN p.expires_at <= (unixepoch()*1000) OR prior.revoked
+				OR p.authority_revision<>?6 OR prior.authority_revision<>p.authority_revision THEN 'terminal'
 			ELSE 'pending' END
 		FROM pairing_device_sessions p
 		JOIN device_sessions prior ON prior.session_id=p.session_id
@@ -128,8 +144,8 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 		LEFT JOIN grants g ON g.host_id=p.host_id AND g.device_id=p.device_id
 		LEFT JOIN external_device_revocations r ON r.host_id=p.host_id AND r.device_id=p.device_id
 			AND r.generation=e.generation
-		WHERE p.claim_id=$1 AND p.host_id=$2 AND p.device_id=$3 AND p.workspace_id=$4
-		AND prior.key_fingerprint=$5`, claimID, hostID, permission.DeviceID, permission.WorkspaceID,
+		WHERE p.claim_id=?1 AND p.host_id=?2 AND p.device_id=?3 AND p.workspace_id=?4
+		AND prior.key_fingerprint=?5`, claimID, hostID, permission.DeviceID, permission.WorkspaceID,
 		permission.KeyFingerprint, permission.AuthorityRevision).Scan(&state)
 	return state, wrapRequestScan(err)
 }
@@ -138,10 +154,9 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 // revocation. The timestamp is evaluated after PostgreSQL obtains the lock.
 func lockActiveDeviceSession(ctx context.Context, tx pgx.Tx, id, deviceID, workspaceID, authority string) error {
 	var active bool
-	err := tx.QueryRow(ctx, `SELECT NOT revoked AND expires_at>clock_timestamp()
-		FROM device_sessions WHERE session_id=$1 AND device_id=$2 AND ($3='' OR workspace_id=$3)
-		AND ($4='' OR authority_revision=$4)
-		FOR SHARE`, id, deviceID, workspaceID, authority).Scan(&active)
+	err := tx.QueryRow(ctx, `SELECT NOT revoked AND expires_at>(unixepoch()*1000)
+		FROM device_sessions WHERE session_id=?1 AND device_id=?2 AND (?3='' OR workspace_id=?3)
+		AND (?4='' OR authority_revision=?4) /* FOR SHARE */`, id, deviceID, workspaceID, authority).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
 		return ErrDeviceSessionEnded
 	}
@@ -158,7 +173,7 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 	var hostID, deviceID string
 	var kind int
 	err := s.poolQueryRow(ctx, `SELECT device_session_id,device_session_authority,host_id,device_id,kind
-		FROM requests WHERE request_id=$1`, requestID).Scan(&sessionID, &authority, &hostID, &deviceID, &kind)
+		FROM requests WHERE request_id=?1`, requestID).Scan(&sessionID, &authority, &hostID, &deviceID, &kind)
 	if err != nil {
 		return wrapRequestScan(err)
 	}
@@ -180,10 +195,14 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 	if kind != int(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE) {
 		var granted bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM grant_authority g JOIN external_enrollments e ON e.host_id=g.host_id
+			SELECT 1 FROM external_enrollments e
 			JOIN device_sessions s ON s.workspace_id=e.workspace_id
-			WHERE s.session_id=$1 AND g.device_id=$2 AND g.host_id=$3 AND g.active
-			AND e.state='enrollment_ready' AND e.disabled_at IS NULL)`, *sessionID, deviceID, hostID).Scan(&granted)
+			WHERE s.session_id=?1 AND e.host_id=?3
+			AND e.state='enrollment_ready' AND e.disabled_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
+				WHERE r.host_id=e.host_id AND r.device_id=?2 AND (r.generation=0 OR r.generation=e.generation))
+			AND NOT EXISTS (SELECT 1 FROM grant_authority g
+				WHERE g.host_id=e.host_id AND g.device_id=?2 AND NOT g.active))`, *sessionID, deviceID, hostID).Scan(&granted)
 		if err != nil {
 			return err
 		}
@@ -200,9 +219,9 @@ func (s *Store) SessionCancellationReason(ctx context.Context, requestID string)
 	var ended bool
 	err := s.poolQueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM requests r JOIN device_sessions s ON s.session_id=r.device_session_id
-		WHERE r.request_id=$1 AND (s.revoked OR s.expires_at<=clock_timestamp()
+		WHERE r.request_id=?1 AND (s.revoked OR s.expires_at<=(unixepoch()*1000)
 			OR s.authority_revision IS DISTINCT FROM r.device_session_authority
-			OR ($2<>'' AND s.authority_revision<>$2)))`, requestID, servingDeviceSessionAuthority(ctx)).Scan(&ended)
+			OR (?2<>'' AND s.authority_revision<>?2)))`, requestID, servingDeviceSessionAuthority(ctx)).Scan(&ended)
 	return ended, err
 }
 
@@ -237,7 +256,7 @@ func applyDeviceSessionAuthority(ctx context.Context, tx pgx.Tx) error {
 	if authority == "" {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('whalerein.session_authority',$1,true)`, authority)
+	_, err := tx.Exec(ctx, `INSERT OR REPLACE INTO app_settings(key,value) VALUES ('whalerein.session_authority',?1)`, authority)
 	return err
 }
 
@@ -263,7 +282,7 @@ func (s *Store) DeviceSessionHasProof(ctx context.Context, id string) (bool, err
 	}
 	var expected bool
 	err := s.db.QueryRow(ctx, `SELECT NOT revoked AND length(proof_public_key)=32
-		FROM device_sessions WHERE session_id=$1`, id).Scan(&expected)
+		FROM device_sessions WHERE session_id=?1`, id).Scan(&expected)
 	if err != nil {
 		return false, wrapRequestScan(err)
 	}

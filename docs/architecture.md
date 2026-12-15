@@ -2,8 +2,8 @@
 
 WhaleRein remotely operates local coding-agent sessions (DSH and Codex): session
 queries, live output, messages, tool approvals, interruption, and recovery.
-Clients (CLI, iOS, Android) share Rust Core and connect through Access and
-Mosquitto to a local WhaleRein Hub Host.
+Clients (CLI, iOS, Android) share Rust Core and connect through Access's
+WebSocket data plane to a local WhaleRein Hub Host.
 
 ## Components
 
@@ -12,9 +12,8 @@ flowchart LR
     Clients["CLI / iOS / Android"] --> Core["Rust Core"]
     Core -->|HTTPS commands, recovery and objects| Access["Go Access"]
     Access --> DB[(Node-local SQLite)]
-    Access <-->|MQTT 5| Broker["Mosquitto + plugin"]
-    Broker <-->|MQTT 5| Hub["Hub Host (host/hub)"]
-    Broker <-->|MQTT queries, replies, control and previews| Core
+    Access <-->|WebSocket channels| Hub["Hub Host (host/hub)"]
+    Access <-->|WebSocket queries, replies, control and previews| Core
     Hub -->|0600 UDS / Pipe JSON-RPC| DSH["DSH + @whalerein/dsh-app-server"]
     Hub -->|0600 UDS / stdio JSON-RPC| Codex["Codex App Server"]
 ```
@@ -42,6 +41,13 @@ All product APIs, credentials, projections, and subscriptions stay behind the
 adapter boundary (`host/hub/src/adapter.rs`). Access is a Go monolith backed by
 node-local SQLite and uses the same database for forwarding work. Deployment configuration
 stays in `deploy/`.
+
+`crates/cloud-account` is the one shared client crate for Cloud account
+concerns: environment catalogue, HTTP calls, session validation, the
+`SecretStore` boundary (memory, file and OS keyring) and the permit renewal
+policy. Core re-exports its secret store and delegates renewal to it, and the
+desktop uses the same store instead of a private keychain implementation, so
+credential handling and renewal timing cannot drift between clients.
 
 ## Repository boundaries
 
@@ -72,30 +78,67 @@ implementation packages stay under `services/access/internal/`.
 | Transport grants and revocation | Access / Host | Host enforces local fence; Access enforces relay admission. |
 | Directory summary counts | Host (signed `HostReady`) | Access and Central verify signature and track server freshness. |
 | Local client presence | Hub (`OwnerSnapshot`) | Local-only; remote views receive counts only. |
-| MQTT connection | Broker | Access derives presence. |
+| WebSocket connection | Access registry | Access derives presence and meters bytes. |
+| Usage collection (per-node counters, report batches) | Access (`meter`) | Durable outbox in SQLite; Cloud dedupes by `(node, incarnation, seq)`. |
+| Billing ledger, node cost and NIC reconciliation | Cloud (`limits`, `node_usage_daily`, `node_nic_daily`) | Access keeps no day/month rollups. |
+| Device-facing command record (delivery queue, answer cache, notices, revocation fence) | Access `requests` (SQLite) | None: the Host journal holds execution truth, not the device-facing answer. |
+| Command execution truth (admitted → finished, journal) | Host journal | Access stores only the returned outcome for device polls. |
+| Workspace blocks and quota decisions | Cloud (`limits`); Access `blocks` only enforces | Access mirrors the durable block rows and kicks blocked Devices. |
+| Usage and limit audit | Cloud (`limits_audit`, usage rows) | Access logs only; no local audit replica. |
 | Client connection/channel | Core runtime | Memory only. |
+
+## Metering and enforcement boundary
+
+`services/access/internal/meter` counts bytes only: it turns transport
+counters and relay bodies into attributed deltas, folds them into UTC-minute
+windows and hands durable `usage_batch` events to the Cloud sync outbox. It owns
+no billing period, no day/month rollup and no enforcement decision.
+`services/access/internal/blocks` owns enforcement alone: it applies Cloud's
+`workspace_block` command, keeps the blocked-principal set, pushes it to clients
+and kicks Device connections. NIC counter IO lives in
+`services/access/internal/hostnic`.
+
+Cloud is the single accounting authority: `limits` compares the ledger against
+the effective quota, records `usage_monthly`, `node_usage_daily`,
+`node_nic_daily` and the audit log, and publishes blocks. Keeping the rollups
+only in Cloud is what removes the duplication without dropping billing, audit
+or blocking: Access remains an offline-capable collector whose batches are
+deduplicated by node, incarnation and sequence.
+
+### Why Access keeps the `requests` table
+
+`requests` is not a duplicate of the Host journal. It holds the facts only the
+device-facing gateway can own: the outbound queue and retry state for an offline
+Device, the durable answer cache a poll/receipt/heartbeat reads when the Host or
+Access just restarted, the notice delivery state, the idempotent create key, and
+the grant/revocation generations plus client lease that make admission
+fail-closed. The Host journal owns execution truth (admitted, running, finished)
+and records no device-facing queue. Deleting `requests` would have to move those
+four guarantees somewhere else and would change offline/recovery/revocation
+semantics, so it stays as the single Access-side authority; the schema is not
+split further because a split adds migration and dual-read risk with no
+user-visible gain.
 
 ## Request and event paths
 
 ```text
-Command: Core --HTTPS--> Access/SQLite --MQTT--> Host
-Result:  Host --MQTT--> Access/SQLite --HTTPS result read--> Core
-Query:   Core --MQTT query lane--> Access --MQTT request--> Host
-Reply:   Host --MQTT result--> Access --MQTT reply--> Core
-Event:   Host --MQTT--> Access --MQTT device topic--> Core
-Preview: Host --MQTT QoS 0 device live topic--> Core
+Command: Core --HTTPS--> Access/SQLite --WS host request--> Host
+Result:  Host --WS host result--> Access/SQLite --HTTPS result read--> Core
+Query:   Core --WS device query--> Access --WS host request--> Host
+Reply:   Host --WS host result--> Access --WS device reply--> Core
+Event:   Host --WS host event--> Access --WS device event--> Core
+Preview: Host --WS host live--> Access --WS device live--> Core
 ```
 
-After pairing, hybrid SIGMA-I handshakes and session queries use the MQTT 5 query lane;
-durable commands still use `POST /v1/hosts/{host_id}/requests` with the exact
-`POST /v1/requests/{request_id}/heartbeat` and an authoritative result read by
-`request_id`. Session operations have no separate HTTP routes, and the retired
+After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
+durable commands use the device request channels (`command`, `heartbeat`,
+`read`) and their server-origin replies. Session operations have no separate HTTP routes, and the retired
 post-pairing HTTPS handshake/query path is not a fallback. The Host opens
 outbound connections only and exposes no inbound listener.
 
 [`whalerein.proto`](../proto/v1/whalerein.proto) is the entry point for the v1 message schemas. Messages use
-proto3 JSON over HTTPS and binary protobuf over MQTT. The
-[wire contract](../proto/v1/WIRE.md) defines topics, framing, errors, and IDs.
+proto3 JSON over HTTPS and binary protobuf over WebSocket. The
+[wire contract](../proto/v1/WIRE.md) defines channels, framing, errors, and IDs.
 
 | Field | Purpose |
 |---|---|
@@ -121,8 +164,8 @@ Core and Hub share `crates/crypto` for hybrid identities,
 SIGMA-I, records, replay windows and attachment STREAM framing. Protocol v1
 uses ephemeral X25519 and ML-KEM-768, with Ed25519 and ML-DSA-65
 authentication. Pairing confirms the fingerprint of the authenticated hybrid
-Host identity. Access and the broker observe routing metadata. Public HTTPS
-and MQTT negotiate TLS 1.3 with `X25519MLKEM768`.
+Host identity. Access observes routing metadata only; E2EE payloads stay
+opaque. Public HTTPS and WebSocket negotiate TLS 1.3 with `X25519MLKEM768`.
 
 Access commits revocation before disconnecting the device and notifying hosts.
 A reconnecting host waits for revocation replay before accepting new channels.
@@ -134,8 +177,8 @@ replaces the cache with a snapshot. Offline operation is read-only.
 
 ## Deployment
 
-The [Compose stack](../deploy/README.md) runs Access with node-local SQLite and Mosquitto 2.1.4
-with loopback plaintext development ports. Hub runs on the agent host. Production TLS must be configured separately; clients use advertised endpoints.
+The [Compose stack](../deploy/README.md) runs one Access container with node-local
+SQLite and its in-process WebSocket data plane on loopback development ports. Hub runs on the agent host. Production TLS must be configured separately; clients use advertised endpoints.
 
 ## Access operating modes
 

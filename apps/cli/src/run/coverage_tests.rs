@@ -283,24 +283,7 @@ async fn grouped_lifecycle_fork_keeps_child_on_failed_summary() {
 }
 
 pub(super) fn approval(id: &str, state: ApprovalState) -> Approval {
-    Approval {
-        approval_id: id.into(),
-        session_id: "session-1".into(),
-        tool_name: "fixture".into(),
-        call_id: format!("call-{id}"),
-        reason: "review".into(),
-        digest: vec![1; 32],
-        version: 3,
-        expires_at_unix_ms: 9,
-        state: state as i32,
-        decision: ApprovalDecision::Unspecified as i32,
-        instance_id: String::new(),
-        review_action: "Change one file".into(),
-        review_target: "Sources/App.swift".into(),
-        review_impact: "Replaces the selected file content.".into(),
-        review_availability: whalerein_proto::ApprovalReviewAvailability::ApprovalReviewComplete
-            as i32,
-    }
+    whalerein_core::api::test_support::live_approval(id, "session-1", state, 3, 9)
 }
 
 #[tokio::test]
@@ -418,8 +401,8 @@ async fn approval_review_renders_host_facts_and_states_limitation() {
     assert!(!list.human.contains("target: fixture"));
     assert!(!list.human.contains("action: review"));
 
-    // Reject remains available with the explicit digest/version guard while
-    // approval presence does not change that requirement.
+    // A decision for an approval the Host cannot re-read fails closed: the
+    // client never submits a resolution it could not verify.
     let rejected = f
         .run(&[
             "session",
@@ -434,15 +417,15 @@ async fn approval_review_renders_host_facts_and_states_limitation() {
             "host-1",
         ])
         .await;
-    assert_eq!(rejected.exit, 0, "{rejected:?}");
-    assert_eq!(
-        f.access.host.lock().unwrap().approval_resolutions.last(),
-        Some(&(
-            "host-1".into(),
-            "absent".into(),
-            ApprovalDecision::Reject as i32
-        ))
-    );
+    assert_ne!(rejected.exit, 0, "{rejected:?}");
+    assert!(!f
+        .access
+        .host
+        .lock()
+        .unwrap()
+        .approval_resolutions
+        .iter()
+        .any(|(_, id, _)| id == "absent"));
 }
 
 #[tokio::test]
@@ -454,23 +437,21 @@ async fn approval_approve_submits_incomplete_and_complete_reviews_without_a_deta
             {
                 // Keep the complete fixture on the digest this test submits,
                 // so the approved resolution matches the review it displays.
-                let mut complete = approval("complete", ApprovalState::Pending);
-                complete.digest = vec![0xab; 32];
-                complete
+                approval("complete", ApprovalState::Pending)
             },
             {
                 let mut incomplete = approval("incomplete", ApprovalState::Pending);
-                incomplete.digest = vec![0xab; 32];
                 incomplete.review_impact = String::new();
                 incomplete.review_availability =
                     whalerein_proto::ApprovalReviewAvailability::ApprovalReviewIncomplete as i32;
+                whalerein_core::api::test_support::seal_approval(&mut incomplete);
                 incomplete
             },
             {
                 let mut unavailable = approval("unavailable", ApprovalState::Pending);
-                unavailable.digest = vec![0xab; 32];
                 unavailable.review_availability =
                     whalerein_proto::ApprovalReviewAvailability::ApprovalReviewUnavailable as i32;
+                whalerein_core::api::test_support::seal_approval(&mut unavailable);
                 unavailable
             },
             {
@@ -478,14 +459,24 @@ async fn approval_approve_submits_incomplete_and_complete_reviews_without_a_deta
                 // fact; the limitation display still calls it out, but it no
                 // longer blocks the resolution.
                 let mut empty_fact = approval("empty-fact", ApprovalState::Pending);
-                empty_fact.digest = vec![0xab; 32];
                 empty_fact.review_target = String::new();
+                whalerein_core::api::test_support::seal_approval(&mut empty_fact);
                 empty_fact
             },
         ];
     }
-    let digest = "ab".repeat(32);
     for request in ["complete", "incomplete", "unavailable", "empty-fact"] {
+        let digest = {
+            let host = f.access.host.lock().unwrap();
+            hex::encode(
+                host.approvals
+                    .iter()
+                    .find(|approval| approval.approval_id == request)
+                    .expect("seeded approval")
+                    .digest
+                    .clone(),
+            )
+        };
         let (commands_before, queries_before, resolutions_before) = {
             let host = f.access.host.lock().unwrap();
             (
@@ -528,20 +519,20 @@ async fn approval_approve_submits_incomplete_and_complete_reviews_without_a_deta
             "{request}"
         );
         assert_eq!(host.commands_seen, commands_before + 1, "{request}");
-        // Approve must not pre-read the detail: review facts belong to the
-        // list/detail read path only.
-        assert_eq!(host.approval_queries.len(), queries_before, "{request}");
+        // Routed approvals always re-read the live approval and verify the
+        // public digest before dispatch.
+        assert_eq!(host.approval_queries.len(), queries_before + 1, "{request}");
     }
     assert_eq!(f.access.host.lock().unwrap().approval_resolutions.len(), 4);
 }
 
 #[tokio::test]
-async fn approval_approve_ignores_detail_read_failure_and_keeps_core_error_mapping() {
+async fn approval_approve_fails_closed_when_the_live_read_fails() {
     let f = Fixture::paired().await;
     {
         let mut host = f.access.host.lock().unwrap();
-        // A pre-read would fail here. Approve has no pre-read, so the
-        // resolution still goes out exactly once.
+        // A routed approval re-reads the live record before dispatch, so a
+        // failed read must refuse instead of submitting a decision.
         host.approval_error = Some(ErrorCode::Unavailable);
     }
     let commands_before = f.access.host.lock().unwrap().commands_seen;
@@ -559,57 +550,20 @@ async fn approval_approve_ignores_detail_read_failure_and_keeps_core_error_mappi
             "host-1",
         ])
         .await;
-    assert_eq!(outcome.exit, 0, "{outcome:?}");
-    assert_eq!(outcome.to_json()["command"], "session.approval.approve");
-    {
-        let host = f.access.host.lock().unwrap();
-        assert_eq!(
-            host.approval_resolutions,
-            vec![(
-                "host-1".into(),
-                "request-1".into(),
-                ApprovalDecision::Approve as i32
-            )]
-        );
-        assert_eq!(host.commands_seen, commands_before + 1);
-        assert!(
-            host.approval_queries.is_empty(),
-            "{:?}",
-            host.approval_queries
-        );
-    }
-
-    // Core failures keep their normal mapping; there is no special
-    // `approval_unavailable` rewrite left on the approve path.
-    f.access.host.lock().unwrap().host_online = false;
-    let offline = f
-        .run(&[
-            "session",
-            "approval",
-            "approve",
-            "request-1",
-            "--digest",
-            &"ab".repeat(32),
-            "--version",
-            "3",
-            "--host",
-            "host-1",
-        ])
-        .await;
-    assert_eq!(offline.exit, 5, "{offline:?}");
-    assert_eq!(offline.to_json()["error"]["code"], "host_offline");
+    assert_eq!(outcome.exit, 5, "{outcome:?}");
     let host = f.access.host.lock().unwrap();
-    assert_eq!(host.approval_resolutions.len(), 1);
-    assert_eq!(host.commands_seen, commands_before + 1);
-    assert!(host.approval_queries.is_empty());
+    assert!(host.approval_resolutions.is_empty());
+    assert_eq!(host.commands_seen, commands_before);
+    assert!(!host.approval_queries.is_empty());
 }
 
 #[tokio::test]
 async fn grouped_approval_actions_reject_invalid_digest_before_submission() {
     let f = Fixture::paired().await;
     // Seed a pending approval so both resolutions use the same visible request.
-    f.access.host.lock().unwrap().approvals = vec![approval("request-1", ApprovalState::Pending)];
-    let digest = "01".repeat(32);
+    let seeded = approval("request-1", ApprovalState::Pending);
+    let digest = hex::encode(&seeded.digest);
+    f.access.host.lock().unwrap().approvals = vec![seeded];
     for (action, decision) in [
         ("approve", ApprovalDecision::Approve),
         ("reject", ApprovalDecision::Reject),

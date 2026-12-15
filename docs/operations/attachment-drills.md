@@ -35,7 +35,7 @@ whalerein ... session download "$NEW_REFERENCE" --host "$HOST" --session "$SESSI
 
 Expected:
 
-- `/readyz` returns to `ready` after SQLite, broker, presence and storage checks.
+- `/readyz` returns to `ready` after SQLite, WebSocket, presence and storage checks.
 - The new download succeeds and its SHA-256 matches the first download.
 - Access `whalerein_relay_attachment_reservations_total{mode=...,result="ok"}`
   does not increase for the second download; `GET /v1/relay/objects/{id}`
@@ -91,7 +91,7 @@ Expected:
   Access retains the reservation until `upload_timeout`/retention, then aborts
   the provider multipart. Provider multipart listing must return zero after the
   sweep.
-- Broker presence eventually marks the Host offline; clients should surface a
+- WebSocket registry presence eventually marks the Host offline; clients should surface a
   transient error and retry, never a digest mismatch.
 - After removing the partition, restart reconciliation (`Recover`) either
   publishes a complete object with matching length/digest or deletes it.

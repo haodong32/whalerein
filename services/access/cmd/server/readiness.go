@@ -8,11 +8,8 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 )
 
-// readinessSession reports whether the broker session and its subscriptions are ready.
-type readinessSession interface{ Ready() bool }
-
-// readinessPresence reports whether broker presence has been reconciled.
-type readinessPresence interface{ Available() bool }
+// readinessTransport reports whether the in-process WebSocket transport is ready.
+type readinessTransport interface{ Ready() bool }
 
 // readinessStorage reports whether temporary ciphertext storage can accept work.
 type readinessStorage interface {
@@ -20,16 +17,13 @@ type readinessStorage interface {
 	Ready(context.Context) error
 }
 
-// addReadinessChecks registers the broker readiness check and, when the operator
-// enabled it, the storage check. Database readiness is registered separately
-// because it owns the write probe.
-func addReadinessChecks(registry *diagnostics.Readiness, session readinessSession, presence readinessPresence, storage readinessStorage) {
-	registry.Add("broker", func(context.Context) error {
-		if !session.Ready() {
-			return errors.New("mqtt session is not ready")
-		}
-		if !presence.Available() {
-			return errors.New("broker presence is not reconciled")
+// addReadinessChecks registers the transport readiness check and, when the
+// operator enabled it, the storage check. Database readiness is registered
+// separately because it owns the write probe.
+func addReadinessChecks(registry *diagnostics.Readiness, transport readinessTransport, storage readinessStorage) {
+	registry.Add("transport", func(context.Context) error {
+		if !transport.Ready() {
+			return errors.New("transport is not ready")
 		}
 		return nil
 	})

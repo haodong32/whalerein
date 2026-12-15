@@ -407,3 +407,74 @@ async fn a_session_proof_is_a_no_op_without_a_stored_proof_key() {
         .await
         .unwrap();
 }
+
+/// Read one HTTP request (headers + declared body) from a socket.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buffer.len() >= end + 4 + length {
+                return String::from_utf8_lossy(&buffer).into_owned();
+            }
+        }
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+async fn relay_with_status(status: u16, body: &'static str) -> (Result<(), AccessError>, String) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        request
+    });
+    let client = AccessClient::new(
+        Url::parse(&format!("http://{address}")).unwrap(),
+        Some("permit".into()),
+    )
+    .unwrap();
+    let result = client.relay_authority("host-1", b"authority-bytes").await;
+    (result, server.await.unwrap())
+}
+
+#[tokio::test]
+async fn authority_relay_posts_the_scoped_payload_to_the_host() {
+    let (result, request) = relay_with_status(200, "{\"state\":\"forwarded\"}").await;
+    result.unwrap();
+    let head = request.to_ascii_lowercase();
+    assert!(
+        head.starts_with("post /v1/hosts/host-1/authority "),
+        "{head}"
+    );
+    assert!(head.contains("authorization: bearer permit"), "{head}");
+    assert!(
+        request.contains("\"authority\":\"YXV0aG9yaXR5LWJ5dGVz\""),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn authority_relay_surfaces_access_rejection() {
+    let (result, _) = relay_with_status(409, "{\"code\":\"authority_scope_mismatch\"}").await;
+    assert!(result.is_err());
+}

@@ -39,7 +39,10 @@ the service directory metadata.
 
 `host status` opens this client's Host connection, waits a bounded time, and
 reports its authoritative connection `state`, terminal `code`, and
-`since_unix_ms`.
+`since_unix_ms`. `host connect --json` reports `data.ws_ready`: `true` after the
+WebSocket Host channels are ready, or `false` with `data.paired = true` when a
+paired Host connection timed out. The retired transport's `mqtt_ready` key was
+renamed without an alias in the hard cutover, so scripts must read `ws_ready`.
 
 `host show --host HOST` reads the Host's live Agent catalog and connected-client
 count. JSON under `host.show` includes `host_id`, `connected_clients`, and
@@ -90,10 +93,10 @@ selector from silently producing a different Host's local diagnostics.
 `session show` reads live metadata and labels the cached summary if a
 transport failure requires fallback. `session history` is the
 independent committed-history entry point. It performs one bounded Core page
-read with no watch lease, MQTT subscription or cache write, starts with the
+read with no watch lease, WebSocket subscription or cache write, starts with the
 latest page and walks older pages only through the opaque Core continuation.
 The first visible page packs the largest in-order prefix that fits the encoded
-MQTT result packet; when the leading record alone does not fit, Core returns it
+WebSocket result packet; when the leading record alone does not fit, Core returns it
 through the authorized ciphertext reference without changing the command. The
 CLI renders the same page either way, and bulk history may carry a larger page
 by reference.

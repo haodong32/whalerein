@@ -27,36 +27,15 @@ type TransportConfig struct {
 	ReservedBytes       *uint64   `yaml:"reserved_bytes"`
 	TransferTimeout     *Duration `yaml:"transfer_timeout"`
 
-	// Ordered publisher flow control. ReceiveMaximum is advertised in CONNECT;
-	// the queue depth and byte bound cap waiting work per destination flow and
-	// across the publisher. SendInFlight bounds concurrent QoS 1 publications.
-	ReceiveMaximum *uint16 `yaml:"receive_maximum"`
-	SendQueueDepth *uint32 `yaml:"send_queue_depth"`
-	SendQueueBytes *uint64 `yaml:"send_queue_bytes"`
-	SendInFlight   *uint32 `yaml:"send_in_flight"`
-
 	// ResultLimitBytes is Access-only: the raw ciphertext retained for one
 	// encrypted result. It is not a wire field. When omitted it derives from
 	// the selected profile envelope.
 	ResultLimitBytes *int64 `yaml:"result_limit_bytes"`
 }
 
-// Default ordered-publisher bounds. They are deliberately independent of the
-// packaged transport profile so the wire vocabulary stays limited to encoded
-// receive limits. A MQTT 5 peer that advertises a smaller Receive Maximum
-// lowers the effective in-flight bound; it never raises the local one.
-const (
-	defaultReceiveMaximum uint16 = 16
-	defaultSendQueueDepth uint32 = 1024
-	defaultSendQueueBytes uint64 = 32 << 20
-	defaultSendInFlight   uint32 = 16
-	maxReceiveMaximum     uint16 = 65535
-)
-
 // TransportEffective is one fully resolved and validated transport budget.
 // HTTPBodyBytes and ResultLimitBytes are local Access bounds derived from the
-// profile; every other value is the encoded transport budget or a bounded
-// local publisher setting.
+// profile; every other value is the encoded transport budget.
 type TransportEffective struct {
 	Profile             string
 	WireName            string
@@ -69,14 +48,6 @@ type TransportEffective struct {
 	TransferTimeout     time.Duration
 	ResultLimitBytes    int64
 	HTTPBodyBytes       int64
-
-	// Ordered publisher settings. Zero means "use the packaged default"; the
-	// accessor methods below normalize an unset value so callers never derive
-	// an unbounded queue from a zero field.
-	ReceiveMaximum uint16
-	SendQueueDepth uint32
-	SendQueueBytes uint64
-	SendInFlight   uint32
 }
 
 // resultBodyOverheadBytes is the JSON/protobuf framing allowance added to the
@@ -106,10 +77,6 @@ func transportEffectiveFromValues(values whalereinv1.TransportProfileValues) Tra
 		BulkConcurrency:     values.BulkConcurrency,
 		ReservedBytes:       values.ReservedBytes,
 		TransferTimeout:     time.Duration(values.TransferTimeoutMs) * time.Millisecond,
-		ReceiveMaximum:      defaultReceiveMaximum,
-		SendQueueDepth:      defaultSendQueueDepth,
-		SendQueueBytes:      defaultSendQueueBytes,
-		SendInFlight:        defaultSendInFlight,
 	}
 }
 
@@ -120,73 +87,6 @@ func wireProfileFor(wireName string) whalereinv1.TransportProfile {
 		}
 	}
 	return whalereinv1.TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED
-}
-
-// WireNameForProfile maps a packaged profile name to its enum wire name.
-func WireNameForProfile(name string) (string, bool) {
-	values, ok := whalereinv1.TransportProfileValuesFor(name)
-	if !ok {
-		return "", false
-	}
-	return values.WireName, true
-}
-
-// ProfileForWireName resolves an enum wire name to the packaged profile name.
-func ProfileForWireName(wireName string) (string, bool) {
-	for _, name := range whalereinv1.TransportProfileNames() {
-		values, ok := whalereinv1.TransportProfileValuesFor(name)
-		if ok && values.WireName == wireName {
-			return name, true
-		}
-	}
-	return "", false
-}
-
-// MaxReceive returns the effective CONNECT Receive Maximum.
-func (e TransportEffective) MaxReceive() uint16 {
-	if e.ReceiveMaximum == 0 {
-		return defaultReceiveMaximum
-	}
-	return e.ReceiveMaximum
-}
-
-// MaxInFlight returns the bounded concurrent QoS 1 publication count.
-func (e TransportEffective) MaxInFlight() int {
-	value := e.SendInFlight
-	if value == 0 {
-		value = defaultSendInFlight
-	}
-	if value > 1024 {
-		value = 1024
-	}
-	return int(value)
-}
-
-// QueueDepth returns the per-destination ordered queue bound.
-func (e TransportEffective) QueueDepth() int {
-	value := e.SendQueueDepth
-	if value == 0 {
-		value = defaultSendQueueDepth
-	}
-	if value > 65536 {
-		value = 65536
-	}
-	return int(value)
-}
-
-// QueueBytes returns the bounded waiting bytes across one publisher.
-func (e TransportEffective) QueueBytes() int64 {
-	value := e.SendQueueBytes
-	if value == 0 {
-		value = defaultSendQueueBytes
-	}
-	if value > math.MaxInt64 {
-		value = math.MaxInt64
-	}
-	if value < uint64(e.PacketBytes) {
-		value = uint64(e.PacketBytes)
-	}
-	return int64(value)
 }
 
 // ceilDiv returns ceil(value/divisor). Callers must reject a zero divisor.
@@ -281,27 +181,6 @@ func (c Config) ResolveTransport() (TransportEffective, error) {
 	if c.Transport.TransferTimeout != nil {
 		effective.TransferTimeout = c.Transport.TransferTimeout.D()
 	}
-	if c.Transport.ReceiveMaximum != nil {
-		if *c.Transport.ReceiveMaximum == 0 {
-			return TransportEffective{}, errors.New("transport.receive_maximum must be positive")
-		}
-		effective.ReceiveMaximum = *c.Transport.ReceiveMaximum
-	}
-	if c.Transport.SendQueueDepth != nil {
-		if *c.Transport.SendQueueDepth == 0 {
-			return TransportEffective{}, errors.New("transport.send_queue_depth must be positive")
-		}
-		effective.SendQueueDepth = *c.Transport.SendQueueDepth
-	}
-	if c.Transport.SendQueueBytes != nil {
-		effective.SendQueueBytes = *c.Transport.SendQueueBytes
-	}
-	if c.Transport.SendInFlight != nil {
-		if *c.Transport.SendInFlight == 0 {
-			return TransportEffective{}, errors.New("transport.send_in_flight must be positive")
-		}
-		effective.SendInFlight = *c.Transport.SendInFlight
-	}
 	if err := ValidateTransportEffective(effective); err != nil {
 		return TransportEffective{}, err
 	}
@@ -334,12 +213,12 @@ func ValidateTransportEffective(effective TransportEffective) error {
 	add(effective.EnvelopeBytes == 0, "transport.envelope_bytes must be positive")
 	add(effective.BulkConcurrency == 0, "transport.bulk_concurrency must be positive")
 	add(effective.ReservedBytes == 0, "transport.reserved_bytes must be positive")
-	add(uint64(effective.PacketBytes) > whalereinv1.BrokerPacketLimitBytes,
-		"transport.packet_bytes must not exceed the broker packet limit")
+	add(uint64(effective.PacketBytes) > whalereinv1.FrameLimitBytes,
+		"transport.packet_bytes must not exceed the packaged frame limit")
 	add(effective.PacketOverheadBytes >= effective.PacketBytes && effective.PacketBytes > 0,
 		"transport.packet_overhead_bytes must be below transport.packet_bytes")
 	add(effective.EnvelopeBytes < uint64(effective.PacketBytes),
-		"transport.envelope_bytes must cover one complete MQTT packet")
+		"transport.envelope_bytes must cover one complete transport frame")
 	add(effective.ReservedBytes < effective.EnvelopeBytes,
 		"transport.reserved_bytes does not cover one logical envelope")
 	if effective.TransferTimeout <= 0 {
@@ -348,15 +227,6 @@ func ValidateTransportEffective(effective TransportEffective) error {
 	if _, err := durationMillis(effective.TransferTimeout); err != nil {
 		problems = append(problems, "transport.transfer_timeout "+err.Error())
 	}
-	if effective.ReceiveMaximum == 0 && effective.SendInFlight == 0 && effective.SendQueueDepth == 0 && effective.SendQueueBytes == 0 {
-		// Unresolved peer budget: ordered settings are not part of the wire.
-		return joinProblems(problems)
-	}
-	add(effective.MaxReceive() == 0, "transport.receive_maximum must be positive")
-	add(effective.MaxInFlight() <= 0, "transport.send_in_flight must be positive")
-	add(effective.QueueDepth() <= 0, "transport.send_queue_depth must be positive")
-	add(effective.SendQueueBytes != 0 && effective.SendQueueBytes < uint64(effective.PacketBytes),
-		"transport.send_queue_bytes must cover one complete MQTT packet")
 	return joinProblems(problems)
 }
 

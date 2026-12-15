@@ -1,13 +1,13 @@
-// Package query implements the transient MQTT 5 query and handshake lane.
+// Package query implements the transient WebSocket query and handshake lane.
 //
 // A Device publishes a deadline-bound HostRequest on
-// whalerein/v1/h/{host}/d/{device}/query. Access admits it only with the
-// Broker-stamped connection reference, the current grant and enrollment, the
-// exact correlation data and the fixed reply topic, then forwards the same
-// envelope on the existing Host request topic. No durable request row is
-// created. A matching HostResult resolves the transient waiter, issues any
-// ciphertext reference and publishes the reply on the Device reply topic with
-// the original connection target.
+// host/{host}/device/{device}/query. Access admits it only with the
+// transport-stamped connection reference, the current grant and enrollment, the
+// exact correlation data and the fixed reply channel, then forwards the same
+// envelope on the Host request channel. No durable request row is created. A
+// matching HostResult resolves the transient waiter, issues any ciphertext
+// reference and publishes the reply on the Device reply channel with the
+// original connection target.
 package query
 
 import (
@@ -15,38 +15,40 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
-// Typed admission and completion refusals. They never carry a topic, peer
+// Typed admission and completion refusals. They never carry a channel, peer
 // identity or payload byte.
 var (
-	ErrInvalidTopic  = errors.New("query: invalid topic")
-	ErrInvalidKind   = errors.New("query: unsupported request kind")
-	ErrInvalidBody   = errors.New("query: invalid body representation")
-	ErrCorrelation   = errors.New("query: missing or mismatched correlation data")
-	ErrResponseTopic = errors.New("query: missing or foreign response topic")
-	ErrMessageExpiry = errors.New("query: missing or invalid message expiry")
-	ErrExpired       = errors.New("query: request deadline has passed")
-	ErrStaleConn     = errors.New("query: connection reference is not current")
-	ErrScope         = errors.New("query: request scope does not match its topic")
-	ErrGrant         = errors.New("query: grant is not active")
-	ErrDuplicate     = errors.New("query: request id is already waiting")
-	ErrCapacity      = errors.New("query: waiter bound reached")
-	ErrProtocol      = errors.New("query: unsupported protocol or relay epoch")
-	ErrNoWaiter      = errors.New("query: no matching waiter")
-	ErrObject        = errors.New("query: result reference is not authorized")
+	ErrInvalidChannel = errors.New("query: invalid channel")
+	ErrInvalidKind    = errors.New("query: unsupported request kind")
+	ErrInvalidBody    = errors.New("query: invalid body representation")
+	ErrCorrelation    = errors.New("query: missing or mismatched correlation data")
+	ErrMessageExpiry  = errors.New("query: missing or invalid message expiry")
+	ErrExpired        = errors.New("query: request deadline has passed")
+	ErrStaleConn      = errors.New("query: connection reference is not current")
+	ErrScope          = errors.New("query: request scope does not match its channel")
+	ErrGrant          = errors.New("query: grant is not active")
+	ErrDuplicate      = errors.New("query: request id is already waiting")
+	ErrCapacity       = errors.New("query: waiter bound reached")
+	ErrProtocol       = errors.New("query: unsupported protocol or relay epoch")
+	ErrNoWaiter       = errors.New("query: no matching waiter")
+	ErrObject         = errors.New("query: result reference is not authorized")
 )
+
+// reserveExpiryRoundingMs tolerates the Host's whole-second expiry rounding
+// when it reserves a result object for an admitted query.
+const reserveExpiryRoundingMs = 1_000
 
 // Store is the durable authority this service reads and updates.
 type Store interface {
@@ -55,20 +57,20 @@ type Store interface {
 	MarkPayloadIssued(ctx context.Context, scope store.PayloadIssueScope, now time.Time) (bool, error)
 }
 
-// Connections reports the Broker-issued connection instances Access currently
+// Connections reports the transport connection instances Access currently
 // observes. An old epoch or a replaced connection never satisfies a query.
 type Connections interface {
-	DeviceConnectionSession(deviceID string, ref broker.ConnectionRef) (string, bool)
+	DeviceConnectionSession(deviceID string, ref store.ConnectionRef) (string, bool)
 }
 
-// Hosts reports Broker-derived Host presence.
+// Hosts reports transport-derived Host presence.
 type Hosts interface {
 	HostPresence(hostID string) (online, known bool)
 }
 
-// Publisher publishes one complete MQTT 5 message.
+// Publisher publishes one complete WebSocket message.
 type Publisher interface {
-	PublishMessage(ctx context.Context, message broker.Message) error
+	PublishMessage(ctx context.Context, message ws.ServerMessage) error
 }
 
 // Config bounds the transient waiter registry and the accepted TTL.
@@ -88,7 +90,7 @@ type waiter struct {
 	waiterKey
 	DeviceSessionID string
 	ChannelID       string
-	Conn            broker.ConnectionRef
+	Conn            store.ConnectionRef
 	Grant           store.AdmissionGrant
 	Deadline        time.Time
 	Route           observation.Route
@@ -154,7 +156,7 @@ func New(deps Dependencies) (*Service, error) {
 
 // Admit validates one inbound query envelope and forwards it to the Host. The
 // waiter is registered before publication so a fast result cannot race it.
-func (s *Service) Admit(ctx context.Context, message broker.Message) (err error) {
+func (s *Service) Admit(ctx context.Context, message ws.ServerMessage) (err error) {
 	started := time.Now()
 	requestID := ""
 	requestScope := ""
@@ -172,21 +174,18 @@ func (s *Service) Admit(ctx context.Context, message broker.Message) (err error)
 			s.metrics.ObserveAccessStage("query_admit", time.Since(started), string(outcome))
 		}
 	}()
-	if message.QoS != 1 {
-		return ErrInvalidTopic
-	}
-	parsed, err := broker.ParseTopic(message.Topic)
-	if err != nil || parsed.Kind != broker.KindDeviceQuery {
-		return ErrInvalidTopic
+	parsed, err := ws.ParseChannel(message.Channel)
+	if err != nil || parsed.Kind != ws.ChannelDevice || parsed.Verb != ws.VerbQuery {
+		return ErrInvalidChannel
 	}
 	var request whalereinv1.HostRequest
-	if err := proto.Unmarshal(message.Payload, &request); err != nil {
-		return ErrInvalidTopic
+	if err := proto.Unmarshal(message.Body, &request); err != nil {
+		return ErrInvalidChannel
 	}
 	requestID = request.GetRequestId()
 	requestScope = operationScope(parsed.HostID, parsed.DeviceID)
 	route = queryRoute(&request)
-	if request.GetProtocolVersion() != config.MinSupportedProtocolVersion || request.GetRelayVersion() != broker.RelayEpoch {
+	if request.GetProtocolVersion() != config.MinSupportedProtocolVersion || request.GetRelayVersion() != ws.RelayEpoch {
 		return ErrProtocol
 	}
 	if request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_QUERY &&
@@ -205,15 +204,11 @@ func (s *Service) Admit(ctx context.Context, message broker.Message) (err error)
 	if err := validBody(&request); err != nil {
 		return err
 	}
-	if len(message.Properties.CorrelationData) == 0 ||
-		subtle.ConstantTimeCompare(message.Properties.CorrelationData, []byte(request.GetRequestId())) != 1 {
+	if message.Correlation == "" ||
+		subtle.ConstantTimeCompare([]byte(message.Correlation), []byte(request.GetRequestId())) != 1 {
 		return ErrCorrelation
 	}
-	replyTopic := broker.DeviceReplyTopic(parsed.HostID, parsed.DeviceID)
-	if message.Properties.ResponseTopic != replyTopic {
-		return ErrResponseTopic
-	}
-	if message.Properties.MessageExpiry == nil || *message.Properties.MessageExpiry == 0 {
+	if message.Deadline.IsZero() {
 		return ErrMessageExpiry
 	}
 	now := s.config.Now()
@@ -224,16 +219,20 @@ func (s *Service) Admit(ctx context.Context, message broker.Message) (err error)
 	if deadline.After(now.Add(s.config.MaxTTL)) {
 		return ErrExpired
 	}
-	// The Broker's remaining expiry can only shorten the application deadline.
-	upstream := time.Duration(*message.Properties.MessageExpiry) * time.Second
-	if capped := now.Add(upstream); capped.Before(deadline) {
-		deadline = capped
+	// The transport frame deadline can only shorten the application deadline.
+	if message.Deadline.Before(deadline) {
+		if !message.Deadline.After(now) {
+			return ErrExpired
+		}
+		deadline = message.Deadline
 	}
-	// The reserved connection reference must be the Broker-stamped instance
-	// Access currently observes for this Device. A client-supplied or stale
-	// copy never matches.
-	ref, ok := broker.ParseConnectionRef(message.Properties.Get(broker.PropertyConnection))
-	if !ok {
+	// The connection reference must be the transport-stamped instance Access
+	// currently observes for this Device.
+	ref := store.ConnectionRef{
+		Epoch: message.Publisher.Connection.Epoch,
+		ID:    message.Publisher.Connection.ID,
+	}
+	if !ref.Valid() {
 		return ErrStaleConn
 	}
 	deviceSession, active := s.connections.DeviceConnectionSession(parsed.DeviceID, ref)
@@ -268,7 +267,7 @@ func (s *Service) Admit(ctx context.Context, message broker.Message) (err error)
 			}
 			s.recordQueryAdmission(scope, started)
 			admitted = true
-			return s.publishReply(ctx, scope, result, message.Properties.MessageExpiry)
+			return s.publishReply(ctx, scope, result, message.Deadline)
 		}
 	}
 	needsForward, err := s.register(scope)
@@ -280,7 +279,7 @@ func (s *Service) Admit(ctx context.Context, message broker.Message) (err error)
 	if !needsForward {
 		return nil
 	}
-	if err := s.forward(ctx, scope, &request, message.Properties.MessageExpiry); err != nil {
+	if err := s.forward(ctx, scope, &request, message.Deadline); err != nil {
 		s.removeWaiter(scope)
 		return err
 	}
@@ -373,7 +372,7 @@ func queryRoute(request *whalereinv1.HostRequest) observation.Route {
 	return observation.RouteInline
 }
 
-func (s *Service) forward(ctx context.Context, scope *waiter, request *whalereinv1.HostRequest, upstream *uint32) (err error) {
+func (s *Service) forward(ctx context.Context, scope *waiter, request *whalereinv1.HostRequest, upstream time.Time) (err error) {
 	started := time.Now()
 	defer func() {
 		outcome := admitOutcome(err)
@@ -397,19 +396,15 @@ func (s *Service) forward(ctx context.Context, scope *waiter, request *whalerein
 	if err != nil {
 		return fmt.Errorf("%w: marshal: %v", ErrInvalidBody, err)
 	}
-	expiry := remainingExpiry(scope.Deadline, s.config.Now(), upstream)
-	if expiry == nil {
+	deadline := effectiveDeadline(scope.Deadline, s.config.Now(), upstream)
+	if deadline.IsZero() {
 		return ErrExpired
 	}
-	err = s.publisher.PublishMessage(ctx, broker.Message{
-		Topic:   broker.RequestTopic(scope.HostID),
-		Payload: payload,
-		QoS:     1,
-		Properties: broker.MessageProperties{
-			CorrelationData: []byte(scope.RequestID),
-			ResponseTopic:   broker.ResultTopic(scope.HostID),
-			MessageExpiry:   expiry,
-		},
+	err = s.publisher.PublishMessage(ctx, ws.ServerMessage{
+		Channel:     ws.HostRequestChannel(scope.HostID),
+		Body:        payload,
+		Correlation: scope.RequestID,
+		Deadline:    deadline,
 	})
 	if err == nil && s.metrics != nil {
 		s.metrics.ObserveAccessStageBytes("query_forward", int64(len(payload)))
@@ -417,7 +412,7 @@ func (s *Service) forward(ctx context.Context, scope *waiter, request *whalerein
 	return err
 }
 
-func (s *Service) connectionWaitersLocked(ref broker.ConnectionRef) int {
+func (s *Service) connectionWaitersLocked(ref store.ConnectionRef) int {
 	count := 0
 	for _, waiter := range s.waiters {
 		if waiter.Conn == ref {
@@ -429,24 +424,21 @@ func (s *Service) connectionWaitersLocked(ref broker.ConnectionRef) int {
 
 // Complete resolves one HostResult against a transient waiter. It returns true
 // when the result belonged to the query lane (published or deliberately
-// dropped); false lets the broker continue to the durable command path.
-func (s *Service) Complete(ctx context.Context, hostID string, message broker.Message) bool {
+// dropped); false lets the relay continue to the durable command path.
+func (s *Service) Complete(ctx context.Context, hostID string, message ws.ServerMessage) bool {
 	var result whalereinv1.HostResult
-	if err := proto.Unmarshal(message.Payload, &result); err != nil {
+	if err := proto.Unmarshal(message.Body, &result); err != nil {
 		return false
 	}
 	if result.GetRequestId() == "" {
 		return false
 	}
-	scope, matched := s.takeResultWaiter(hostID, &result, message.Properties)
+	scope, matched := s.takeResultWaiter(hostID, &result, message)
 	if scope == nil {
 		return matched
 	}
 	now := s.config.Now()
 	if !now.Before(scope.Deadline) {
-		// A Host result that arrives after the caller deadline is late. It is
-		// recorded as such and can never turn the observed timeout into a
-		// successful reply; the waiter settlement is still consumed.
 		s.observeQuery(operationScope(scope.HostID, scope.DeviceID), scope.RequestID, scope.Route, 1, observation.QueryExpire, observation.OutcomeLate, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStageDisposition("query_expire", string(observation.OutcomeLate))
@@ -459,18 +451,16 @@ func (s *Service) Complete(ctx context.Context, hostID string, message broker.Me
 	}
 	if reference := result.GetResultReference(); reference != nil {
 		if err := s.issueReference(ctx, scope, grant, reference); err != nil {
-			// A reference that no longer matches its original scope is never
-			// handed to the Device; the unissued object ages out.
 			return true
 		}
 	}
-	_ = s.publishReply(ctx, scope, &result, message.Properties.MessageExpiry)
+	_ = s.publishReply(ctx, scope, &result, message.Deadline)
 	return true
 }
 
 // Match and consume one waiter under the same lock. A mismatched result
 // leaves the waiter available for its own reply.
-func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult, properties broker.MessageProperties) (*waiter, bool) {
+func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult, message ws.ServerMessage) (*waiter, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := waiterKey{hostID, result.GetDeviceId(), result.GetRequestId()}
@@ -488,20 +478,16 @@ func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult
 	if w == nil || (result.GetChannelId() != "" && w.ChannelID != "" && result.GetChannelId() != w.ChannelID) {
 		return nil, false
 	}
-	// Existing Hosts omit both properties. Their reply remains bound by
-	// the admitted scope and its deadline. New replies must carry both.
-	if properties.ResponseTopic != "" ||
-		((len(properties.CorrelationData) != 0 || properties.MessageExpiry != nil) &&
-			(string(properties.CorrelationData) != w.RequestID ||
-				properties.MessageExpiry == nil || *properties.MessageExpiry == 0)) {
+	if (message.Correlation != "" || !message.Deadline.IsZero()) &&
+		(message.Correlation != w.RequestID || message.Deadline.IsZero()) {
 		return nil, true
 	}
 	delete(s.waiters, key)
 	return w, true
 }
 
-// publishReply sends a terminal result only to the admitted connection.
-func (s *Service) publishReply(ctx context.Context, scope *waiter, reply *whalereinv1.HostResult, upstream *uint32) (err error) {
+// publishReply sends a terminal result to the Device's reply channel.
+func (s *Service) publishReply(ctx context.Context, scope *waiter, reply *whalereinv1.HostResult, upstream time.Time) (err error) {
 	started := time.Now()
 	observedBytes := 0
 	defer func() {
@@ -515,21 +501,20 @@ func (s *Service) publishReply(ctx context.Context, scope *waiter, reply *whaler
 	reply.DeviceId = scope.DeviceID
 	reply.RequestId = scope.RequestID
 	reply.ChannelId = scope.ChannelID
-	reply.RelayVersion = broker.RelayEpoch
+	reply.RelayVersion = ws.RelayEpoch
 	payload, err := proto.Marshal(reply)
 	if err != nil {
 		return err
 	}
-	expiry := remainingExpiry(scope.Deadline, s.config.Now(), upstream)
-	if expiry == nil {
+	deadline := effectiveDeadline(scope.Deadline, s.config.Now(), upstream)
+	if deadline.IsZero() {
 		return ErrExpired
 	}
-	properties := broker.MessageProperties{
-		CorrelationData: []byte(scope.RequestID),
-		MessageExpiry:   expiry,
-	}.WithUserProperty(broker.PropertyTarget, scope.Conn.String())
-	err = s.publisher.PublishMessage(ctx, broker.Message{
-		Topic: broker.DeviceReplyTopic(scope.HostID, scope.DeviceID), Payload: payload, QoS: 1, Properties: properties,
+	err = s.publisher.PublishMessage(ctx, ws.ServerMessage{
+		Channel:     ws.DeviceReplyChannel(scope.HostID, scope.DeviceID),
+		Body:        payload,
+		Correlation: scope.RequestID,
+		Deadline:    deadline,
 	})
 	if err == nil {
 		observedBytes = len(payload)
@@ -565,8 +550,11 @@ func (s *Service) issueReference(ctx context.Context, scope *waiter, grant store
 		}
 		return err
 	}
+	// The Host's whole-second expiry rounding can push a result object just
+	// past the admitted deadline; the same tolerance accepted at reserve time
+	// applies here so a staged result is still handed over.
 	if object.State != store.PayloadReady || !object.ExpiresAt.After(s.config.Now()) ||
-		object.ExpiresAt.After(scope.Deadline) {
+		object.ExpiresAt.After(scope.Deadline.Add(reserveExpiryRoundingMs*time.Millisecond)) {
 		return ErrObject
 	}
 	if object.HostID != scope.HostID || object.DeviceID != scope.DeviceID ||
@@ -640,7 +628,10 @@ func (s *Service) AuthorizeObjectReserve(ctx context.Context, hostID, deviceID, 
 		return "", ErrScope
 	}
 	// The object may not outlive the original admitted deadline.
-	if expiresAtUnixMs <= 0 || expiresAtUnixMs > scope.Deadline.UnixMilli() {
+	// The Host derives the object expiry from whole-second message-expiry
+	// arithmetic, so it can overshoot the admitted deadline by under a second.
+	// That rounding is not a scope violation; a larger overshoot still is.
+	if expiresAtUnixMs <= 0 || expiresAtUnixMs > scope.Deadline.UnixMilli()+reserveExpiryRoundingMs {
 		return "", ErrExpired
 	}
 	grant, err := s.store.AdmissionGrantFor(ctx, hostID, deviceID)
@@ -650,8 +641,8 @@ func (s *Service) AuthorizeObjectReserve(ctx context.Context, hostID, deviceID, 
 	return scope.DeviceSessionID, nil
 }
 
-// CancelConnection drops every waiter owned by one Broker connection.
-func (s *Service) CancelConnection(ref broker.ConnectionRef) {
+// CancelConnection drops every waiter owned by one transport connection.
+func (s *Service) CancelConnection(ref store.ConnectionRef) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, waiter := range s.waiters {
@@ -661,7 +652,7 @@ func (s *Service) CancelConnection(ref broker.ConnectionRef) {
 	}
 }
 
-// CancelAll drops every waiter. It is called when Access loses its MQTT
+// CancelAll drops every waiter. It is called when Access loses its WebSocket
 // session and when the process restarts; safe reads retry.
 func (s *Service) CancelAll() {
 	s.mu.Lock()
@@ -688,26 +679,17 @@ func (s *Service) Sweep() int {
 	return removed
 }
 
-// remainingExpiry renders the positive remaining whole seconds from the
-// original deadline, rounded up and capped by a shorter upstream expiry. A nil
-// result means the publication must be skipped.
-func remainingExpiry(deadline, now time.Time, upstream *uint32) *uint32 {
-	remaining := deadline.Sub(now)
-	if remaining <= 0 {
-		return nil
+// effectiveDeadline returns the earlier of the waiter deadline and any
+// positive upstream deadline, or zero if the deadline has already passed.
+func effectiveDeadline(deadline, now, upstream time.Time) time.Time {
+	effective := deadline
+	if !upstream.IsZero() && upstream.Before(effective) {
+		effective = upstream
 	}
-	seconds := uint64(remaining / time.Second)
-	if remaining%time.Second != 0 {
-		seconds++
+	if !effective.After(now) {
+		return time.Time{}
 	}
-	if upstream != nil {
-		seconds = min(seconds, uint64(*upstream))
-	}
-	if seconds == 0 || seconds > math.MaxUint32 {
-		return nil
-	}
-	value := uint32(seconds)
-	return &value
+	return effective
 }
 
 // operationScope binds a request token to the authenticated host/device pair

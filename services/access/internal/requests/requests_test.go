@@ -7,15 +7,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"strings"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 type payloadCheckCall struct {
@@ -68,18 +68,12 @@ type fakeStore struct {
 	applyResult    *bool
 	applyErr       error
 
-	renewCalls    []renewCall
-	renewResult   bool
-	renewErr      error
-	expireRows    []store.Request
-	expireErr     error
-	expireLimit   int
-	pendingRows   []store.Request
-	pendingErr    error
-	cancelMarked  []string
-	cancelMarkErr error
-	attemptMarked []string
-	attemptErr    error
+	renewCalls  []renewCall
+	renewResult bool
+	renewErr    error
+	expireRows  []store.Request
+	expireErr   error
+	expireLimit int
 
 	releaseOutcome store.ReleaseOutcome
 	releaseErr     error
@@ -96,6 +90,13 @@ type fakeStore struct {
 	noticeMarkErr   error
 	noticeStats     store.NoticeBacklog
 	noticeStatsErr  error
+
+	pairingRows       []store.PairingEvidence
+	pairingByID       map[string]store.PairingEvidence
+	pairingRetries    []string
+	pairingApplied    []store.PairingEvidenceResult
+	pairingAppliedIDs map[string]bool
+	pairingIgnored    int
 }
 
 type noticePublishCall struct {
@@ -240,30 +241,7 @@ func (f *fakeStore) ExpireClientLeases(_ context.Context, limit int) ([]store.Re
 	return f.expireRows, nil
 }
 
-func (f *fakeStore) PendingCancelRequests(_ context.Context, _ int) ([]store.Request, error) {
-	if f.pendingErr != nil {
-		return nil, f.pendingErr
-	}
-	return f.pendingRows, nil
-}
-
-func (f *fakeStore) MarkCancelPublished(_ context.Context, requestID string) error {
-	if f.cancelMarkErr != nil {
-		return f.cancelMarkErr
-	}
-	f.cancelMarked = append(f.cancelMarked, requestID)
-	return nil
-}
-
-func (f *fakeStore) MarkCancelAttempt(_ context.Context, requestID string) error {
-	if f.attemptErr != nil {
-		return f.attemptErr
-	}
-	f.attemptMarked = append(f.attemptMarked, requestID)
-	return nil
-}
-
-type fakeBroker struct {
+type fakeRelay struct {
 	published []*whalereinv1.HostRequest
 	hosts     []string
 	presence  []string
@@ -272,18 +250,13 @@ type fakeBroker struct {
 	err       error
 }
 
-func (f *fakeBroker) PublishRequest(_ context.Context, hostID string, request *whalereinv1.HostRequest) error {
+func (f *fakeRelay) PublishRequest(_ context.Context, hostID string, request *whalereinv1.HostRequest) error {
 	f.hosts = append(f.hosts, hostID)
 	f.published = append(f.published, request)
 	return f.err
 }
 
-func (f *fakeBroker) PublishPresence(_ context.Context, hostID string, payload []byte) error {
-	f.presence = append(f.presence, hostID+"|"+string(payload))
-	return f.err
-}
-
-func (f *fakeBroker) PublishDeviceNotice(_ context.Context, _, _ string, notice *whalereinv1.RequestStateNotice) error {
+func (f *fakeRelay) PublishDeviceNotice(_ context.Context, _, _ string, notice *whalereinv1.RequestStateNotice) error {
 	f.notices = append(f.notices, notice)
 	return f.noticeErr
 }
@@ -314,7 +287,7 @@ func (f *fakePresence) Available() bool {
 type fixture struct {
 	service  *Service
 	store    *fakeStore
-	broker   *fakeBroker
+	relay    *fakeRelay
 	presence *fakePresence
 	grants   *fakeGrantAuthority
 	payloads *fakePayloadChecker
@@ -324,16 +297,16 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	fs := newFakeStore()
-	broker := &fakeBroker{}
+	relay := &fakeRelay{}
 	presence := &fakePresence{online: map[string]bool{"h1": true}}
 	grants := &fakeGrantAuthority{grants: map[string]store.AdmissionGrant{
 		"h1|d1": {HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 7, RevocationGeneration: 3, DeviceRevocationGeneration: 2},
 	}}
 	payloads := &fakePayloadChecker{}
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	ref := &fixture{store: fs, broker: broker, presence: presence, grants: grants, payloads: payloads, now: now}
+	ref := &fixture{store: fs, relay: relay, presence: presence, grants: grants, payloads: payloads, now: now}
 	service, err := New(Dependencies{
-		Store: fs, Broker: broker, Presence: presence, Grants: grants, Payloads: payloads,
+		Store: fs, Transport: relay, Presence: presence, Grants: grants, Payloads: payloads,
 		Config: Config{
 			ProtocolVersion: 1, MaxTTL: time.Hour, ForwardInterval: time.Second,
 			Lease: 30 * time.Second, RetryInterval: 5 * time.Second, MaxAttempts: 3, BatchSize: 10,
@@ -376,12 +349,12 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	if _, err := New(Dependencies{Store: newFakeStore()}); err == nil {
-		t.Fatal("expected broker error")
+		t.Fatal("expected relay error")
 	}
-	if _, err := New(Dependencies{Store: newFakeStore(), Broker: &fakeBroker{}}); err == nil {
+	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeRelay{}}); err == nil {
 		t.Fatal("expected presence error")
 	}
-	if _, err := New(Dependencies{Store: newFakeStore(), Broker: &fakeBroker{}, Presence: &fakePresence{online: map[string]bool{}}}); err == nil {
+	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeRelay{}, Presence: &fakePresence{online: map[string]bool{}}}); err == nil {
 		t.Fatal("expected grant authority error")
 	}
 }
@@ -448,7 +421,7 @@ func TestSubmitMarksOfflineHostWithoutPublishing(t *testing.T) {
 	if row.Status != whalereinv1.OnlineStatus_host_offline || row.ForwardState != store.ForwardNone {
 		t.Fatalf("row = %+v", row)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("host offline request was published")
 	}
 }
@@ -466,11 +439,11 @@ func TestSubmitQueuesWhilePresenceIsUnavailableInsteadOfClosingHostOffline(t *te
 	if row.Status != whalereinv1.OnlineStatus_received || row.ForwardState != store.ForwardPending {
 		t.Fatalf("unavailable presence closed the request: %+v", row)
 	}
-	if len(f.broker.published) != 0 || len(f.store.applyCalls) != 0 {
+	if len(f.relay.published) != 0 || len(f.store.applyCalls) != 0 {
 		t.Fatal("request was published or finalized while presence was unavailable")
 	}
 
-	// Once broker state is established and the host is online, the retry loop
+	// Once WebSocket state is established and the host is online, the retry loop
 	// forwards the queued request exactly once.
 	available := true
 	f.presence.available = &available
@@ -479,8 +452,8 @@ func TestSubmitQueuesWhilePresenceIsUnavailableInsteadOfClosingHostOffline(t *te
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || len(f.store.published) != 1 {
-		t.Fatalf("queued request was not forwarded: broker=%d store=%d", len(f.broker.published), len(f.store.published))
+	if len(f.relay.published) != 1 || len(f.store.published) != 1 {
+		t.Fatalf("queued request was not forwarded: relay=%d store=%d", len(f.relay.published), len(f.store.published))
 	}
 }
 
@@ -497,7 +470,7 @@ func TestForwardLoopSkipsUnavailablePresenceAndClosesKnownOfflineHost(t *testing
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 0 || len(f.store.applyCalls) != 0 {
+	if len(f.relay.published) != 0 || len(f.store.applyCalls) != 0 {
 		t.Fatal("unavailable presence published or finalized a queued request")
 	}
 
@@ -507,7 +480,7 @@ func TestForwardLoopSkipsUnavailablePresenceAndClosesKnownOfflineHost(t *testing
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("known-offline host received a publish")
 	}
 	if len(f.store.applyCalls) != 1 || f.store.applyCalls[0].Status != whalereinv1.OnlineStatus_host_offline {
@@ -515,23 +488,38 @@ func TestForwardLoopSkipsUnavailablePresenceAndClosesKnownOfflineHost(t *testing
 	}
 }
 
-func TestForwardLoopRetainsPairingCommitWhileHostIsOffline(t *testing.T) {
+func TestPairingEvidenceRetriesWhileHostIsOffline(t *testing.T) {
 	f := newFixture(t)
 	f.presence.online["h1"] = false
-	f.store.claimRows = []store.Request{{
+	f.store.pairingRows = []store.PairingEvidence{{
 		RequestID: "pair-1", HostID: "h1", DeviceID: "d1",
-		Kind:   whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE,
-		Status: whalereinv1.OnlineStatus_received, ForwardState: store.ForwardPending,
 		ExpiresAt: f.now.Add(time.Minute),
 	}}
-	if err := f.service.ForwardDue(context.Background()); err != nil {
+	if err := f.service.ForwardDuePairingEvidence(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 0 {
-		t.Fatal("pairing commit was published to an offline host")
+	if len(f.relay.published) != 0 {
+		t.Fatal("pairing evidence was published to an offline host")
 	}
-	if len(f.store.applyCalls) != 0 {
-		t.Fatal("pairing commit was finalized while the host was offline")
+	if len(f.store.pairingRetries) != 1 || f.store.pairingRetries[0] != "pair-1" {
+		t.Fatalf("evidence retry = %v", f.store.pairingRetries)
+	}
+	if len(f.store.pairingApplied) != 0 {
+		t.Fatal("pairing evidence was finalized while the host was offline")
+	}
+}
+
+func TestPairingEvidencePublishesToOnlineHost(t *testing.T) {
+	f := newFixture(t)
+	f.store.pairingRows = []store.PairingEvidence{{
+		RequestID: "pair-2", HostID: "h1", DeviceID: "d1", Protocol: 1,
+		Notice: []byte("notice"), ExpiresAt: f.now.Add(time.Minute), TraceID: "trace",
+	}}
+	if err := f.service.ForwardDuePairingEvidence(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.relay.published) != 1 || f.relay.published[0].GetRequestId() != "pair-2" {
+		t.Fatalf("published = %v", f.relay.published)
 	}
 }
 
@@ -557,10 +545,10 @@ func TestSubmitPersistsRequestBeforePublishingOnlineHost(t *testing.T) {
 	if row.Status != whalereinv1.OnlineStatus_received {
 		t.Fatalf("status = %v", row.Status)
 	}
-	if len(f.broker.published) != 1 {
-		t.Fatalf("published = %d", len(f.broker.published))
+	if len(f.relay.published) != 1 {
+		t.Fatalf("published = %d", len(f.relay.published))
 	}
-	published := f.broker.published[0]
+	published := f.relay.published[0]
 	if published.GetRequestId() != "req-1" || published.GetHostId() != "h1" || published.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_COMMAND ||
 		!bytes.Equal(published.GetBody(), []byte("ciphertext")) || !bytes.Equal(published.GetPayloadDigest(), []byte("digest")) {
 		t.Fatalf("published = %+v", published)
@@ -582,7 +570,7 @@ func TestSubmitDeduplicatesMatchingCommandAndRejectsChangedDigest(t *testing.T) 
 	if err != nil || created || row.RequestID != "req-old" {
 		t.Fatalf("row=%+v created=%v err=%v", row, created, err)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("deduped request republished")
 	}
 
@@ -618,10 +606,10 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || len(f.store.published) != 1 || f.store.published[0] != "r1" || testutil.ToFloat64(f.service.metrics.RequestForwardRetries) != 2 {
+	if len(f.relay.published) != 1 || len(f.store.published) != 1 || f.store.published[0] != "r1" || testutil.ToFloat64(f.service.metrics.RequestForwardRetries) != 2 {
 		t.Fatal("forwarding did not publish, persist, and count retries")
 	}
-	f.broker.err = errors.New("mqtt down")
+	f.relay.err = errors.New("ws down")
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +622,7 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	}
 	f.store.failureErr = nil
 	f.store.publishErr = errors.New("db down")
-	f.broker.err = nil
+	f.relay.err = nil
 	if err := f.service.ForwardDue(context.Background()); err == nil {
 		t.Fatal("expected published mark error")
 	}
@@ -653,11 +641,11 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	f.store.claimRows = []store.Request{{RequestID: "r2", HostID: "h1", DeviceID: "d1", ExpiresAt: f.now.Add(time.Hour)}}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	before := len(f.broker.published)
+	before := len(f.relay.published)
 	if err := f.service.ForwardDue(cancelled); err != nil {
 		t.Fatalf("cancelled forward = %v", err)
 	}
-	if len(f.broker.published) != before {
+	if len(f.relay.published) != before {
 		t.Fatal("cancelled worker published its next request")
 	}
 }
@@ -752,13 +740,13 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 
 	cases := []struct {
 		name    string
-		topic   string
+		channel string
 		request *whalereinv1.HostResult
 		wantErr error
 	}{
 		{"rejects nil host result", "h1", nil, ErrInvalidResult},
 		{"rejects host result without request ID", "h1", &whalereinv1.HostResult{}, ErrInvalidResult},
-		{"rejects host result without topic host", "", result, ErrInvalidResult},
+		{"rejects host result without channel host", "", result, ErrInvalidResult},
 		{"rejects host result for a different host", "h2", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", HostId: "h2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
 		{"rejects host result when stored host differs", "h2", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
 		{"rejects host result for a different device", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", DeviceId: "d2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
@@ -770,7 +758,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := f.service.HandleHostResult(context.Background(), tc.topic, tc.request)
+			err := f.service.HandleHostResult(context.Background(), tc.channel, tc.request)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
@@ -798,7 +786,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 
 func TestSubmitWithoutOptionalMetricsRecordsOfflineAcceptanceAndInvalidRequestFailure(t *testing.T) {
 	f := newFixture(t)
-	service, err := New(Dependencies{Store: f.store, Broker: f.broker, Presence: f.presence, Grants: f.grants, Config: f.service.cfg, Logger: f.service.logger, Masker: f.service.masker, Now: func() time.Time { return f.now }})
+	service, err := New(Dependencies{Store: f.store, Transport: f.relay, Presence: f.presence, Grants: f.grants, Config: f.service.cfg, Logger: f.service.logger, Masker: f.service.masker, Now: func() time.Time { return f.now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -808,7 +796,7 @@ func TestSubmitWithoutOptionalMetricsRecordsOfflineAcceptanceAndInvalidRequestFa
 	f.presence.online["h1"] = false
 	request := validRequest(f.now, "c1")
 	row, _, err := service.Submit(context.Background(), input(request))
-	if err != nil || row.Status != whalereinv1.OnlineStatus_host_offline || len(f.broker.published) != 0 {
+	if err != nil || row.Status != whalereinv1.OnlineStatus_host_offline || len(f.relay.published) != 0 {
 		t.Fatal("offline acceptance changed status or published a command")
 	}
 	if _, _, err := service.Submit(context.Background(), input(nil)); !errors.Is(err, ErrInvalidRequest) {
@@ -853,10 +841,10 @@ func TestHostFailureLogUsesRequestTraceAndWireErrorCode(t *testing.T) {
 }
 
 func TestTransportBudgetAndVersionRejectionsStayDistinctFromHostOffline(t *testing.T) {
-	for _, failure := range []error{broker.ErrPeerTransportUnsupported, broker.ErrMessageBudget} {
+	for _, failure := range []error{ws.ErrPeerTransportUnsupported, ws.ErrMessageBudget} {
 		f := newFixture(t)
 		f.store.claimRows = []store.Request{{RequestID: "r", HostID: "h1", DeviceID: "d1", Kind: whalereinv1.RequestKind_REQUEST_KIND_QUERY, Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-		f.broker.err = failure
+		f.relay.err = failure
 		if err := f.service.ForwardDue(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -864,7 +852,7 @@ func TestTransportBudgetAndVersionRejectionsStayDistinctFromHostOffline(t *testi
 			t.Fatal("transport failure misreported")
 		}
 		expected := whalereinv1.ErrorCode_protocol_version_incompatible
-		if failure == broker.ErrMessageBudget {
+		if failure == ws.ErrMessageBudget {
 			expected = whalereinv1.ErrorCode_payload_too_large
 		}
 		if f.store.applyCalls[0].ErrorCode != expected {
@@ -887,7 +875,7 @@ func TestRelayEpochSurvivesDurableForwardingAndRejectsForeignEpochs(t *testing.T
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) == 0 || f.broker.published[len(f.broker.published)-1].RelayVersion != RelayEpoch {
+	if len(f.relay.published) == 0 || f.relay.published[len(f.relay.published)-1].RelayVersion != RelayEpoch {
 		t.Fatal("relay epoch lost on replay")
 	}
 	for _, version := range []uint32{0, 2, 3, 4} {
@@ -977,133 +965,24 @@ func TestSessionObservationAC27TerminalStatusStopsRenewal(t *testing.T) {
 	}
 }
 
-// TestSessionObservationAC28LeaseExpiryPublishesExactCancellation covers the
-// lease-expiry branch: the sweep publishes the expired exact identity.
-func TestSessionObservationAC28LeaseExpiryPublishesExactCancellation(t *testing.T) {
+// TestLeaseExpiryPublishesNoCancellation pins the hard-cut contract: Access
+// expires the local poll lease but the Host's request deadline is the only
+// cancel path, so no presence notice is published.
+func TestLeaseExpiryPublishesNoCancellation(t *testing.T) {
 	f := newFixture(t)
-	row := store.Request{RequestID: "req-expired", HostID: "h1", DeviceID: "d1", CommandID: "cmd-1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}
-	f.store.expireRows = []store.Request{row}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 1 || !strings.HasPrefix(f.broker.presence[0], "h1|") {
-		t.Fatalf("presence = %v", f.broker.presence)
-	}
-	if len(f.store.cancelMarked) != 1 || f.store.cancelMarked[0] != "req-expired" {
-		t.Fatalf("publish not recorded: %v", f.store.cancelMarked)
-	}
-	if len(f.store.attemptMarked) != 0 {
-		t.Fatalf("successful publish recorded as an attempt: %v", f.store.attemptMarked)
-	}
-}
-
-// TestSessionObservationAC30FirstPublishFailsThenRetries covers durable replay:
-// a failed publish retains pending metadata, and a later sweep retries the same
-// exact identity from the pending query.
-func TestSessionObservationAC30FirstPublishFailsThenRetries(t *testing.T) {
-	f := newFixture(t)
-	row := store.Request{RequestID: "req-retry", HostID: "h1", DeviceID: "d1", CommandID: "cmd-r", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}
-	f.store.expireRows = []store.Request{row}
-	f.broker.err = errors.New("mqtt unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.attemptMarked) != 1 || f.store.attemptMarked[0] != "req-retry" {
-		t.Fatalf("failed publish did not retain pending metadata: %v", f.store.attemptMarked)
-	}
-	if len(f.store.cancelMarked) != 0 {
-		t.Fatal("failed publish was recorded as published")
-	}
-
-	// Restart/pending replay: the same row is read from the pending query and
-	// published once. A second publish cannot affect another request.
-	f.broker.err = nil
-	f.store.expireRows = nil
-	f.store.pendingRows = []store.Request{row}
-	f.store.attemptMarked = nil
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 2 || !strings.Contains(f.broker.presence[1], "req-retry") {
-		t.Fatalf("replay did not publish the exact request: %v", f.broker.presence)
-	}
-	if len(f.store.cancelMarked) != 1 || f.store.cancelMarked[0] != "req-retry" {
-		t.Fatalf("replay publish not recorded: %v", f.store.cancelMarked)
-	}
-}
-
-// TestSessionObservationAC35PublishFailureIsNotNativeRelease covers the
-// honest-fallback branch: a failed publish never claims release, and the row
-// remains retryable.
-func TestSessionObservationAC35PublishFailureIsNotNativeRelease(t *testing.T) {
-	f := newFixture(t)
-	f.broker.err = errors.New("mqtt down")
-	f.store.expireRows = []store.Request{{RequestID: "req-fail", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.cancelMarked) != 0 {
-		t.Fatal("failed publish marked native release")
-	}
-	if len(f.store.attemptMarked) != 1 {
-		t.Fatal("failed publish did not increment its durable attempt")
-	}
-}
-
-// TestSessionObservationAC33ExpiryTargetsOwningHostOnly covers the
-// Host-scoped branch: each cancellation goes only to its row's owning host.
-func TestSessionObservationAC33ExpiryTargetsOwningHostOnly(t *testing.T) {
-	f := newFixture(t)
-	f.presence.online["h2"] = true
+	f.presence.online["h1"] = true
 	f.store.expireRows = []store.Request{
-		{RequestID: "req-a", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)},
-		{RequestID: "req-b", HostID: "h2", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)},
+		{
+			RequestID: "req-expired", HostID: "h1", DeviceID: "d1", CommandID: "cmd-expired",
+			Status:      whalereinv1.OnlineStatus_received,
+			ExpiresAt:   f.now.Add(time.Minute),
+			RequestBody: []byte("question-and-answer-secret"),
+			ResultBody:  []byte("answer-secret"),
+		},
 	}
 	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 2 {
-		t.Fatalf("presence = %v", f.broker.presence)
-	}
-	if !strings.HasPrefix(f.broker.presence[0], "h1|") || !strings.Contains(f.broker.presence[0], "req-a") {
-		t.Fatalf("first host scope = %q", f.broker.presence[0])
-	}
-	if !strings.HasPrefix(f.broker.presence[1], "h2|") || !strings.Contains(f.broker.presence[1], "req-b") {
-		t.Fatalf("second host scope = %q", f.broker.presence[1])
-	}
-}
-
-// TestSessionObservationAC34CancellationPayloadIsBoundedAndExact covers the
-// no-content/exact-scope branch: only bounded identity/deadline metadata is
-// published, never request, question or answer content.
-func TestSessionObservationAC34CancellationPayloadIsBoundedAndExact(t *testing.T) {
-	f := newFixture(t)
-	row := store.Request{
-		RequestID: "req-payload", HostID: "h1", DeviceID: "d1", CommandID: "cmd-payload",
-		Status:      whalereinv1.OnlineStatus_received,
-		ExpiresAt:   f.now.Add(time.Minute),
-		RequestBody: []byte("question-and-answer-secret"),
-		ResultBody:  []byte("answer-secret"),
-	}
-	f.store.expireRows = []store.Request{row}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 1 {
-		t.Fatalf("presence = %v", f.broker.presence)
-	}
-	payload := f.broker.presence[0]
-	if !strings.HasPrefix(payload, "h1|") {
-		t.Fatalf("topic scope = %q", payload)
-	}
-	body := strings.TrimPrefix(payload, "h1|")
-	if len(body) > 512 {
-		t.Fatalf("cancellation payload is unbounded: %d bytes", len(body))
-	}
-	for _, forbidden := range []string{"secret", "question", "answer", "request_body", "result_body"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("payload leaked %q: %s", forbidden, body)
-		}
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
-		t.Fatalf("payload is not JSON: %v", err)
-	}
-	for _, key := range []string{"event", "request_id", "host_id", "device_id", "command_id", "expires_at_unix_ms", "reason", "observed_at"} {
-		if _, ok := decoded[key]; !ok {
-			t.Fatalf("payload lost %q: %s", key, body)
-		}
-	}
-	if decoded["request_id"] != "req-payload" || decoded["command_id"] != "cmd-payload" {
-		t.Fatalf("payload identity = %s", body)
+	if len(f.relay.presence) != 0 {
+		t.Fatalf("expiry published a cancel notice: %v", f.relay.presence)
 	}
 }
 
@@ -1169,8 +1048,8 @@ func TestPresenceUnavailableKnownUnknownAndOnlineAreDistinct(t *testing.T) {
 	if err := f.service.ForwardDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || len(f.store.published) != 1 {
-		t.Fatalf("online request not forwarded: broker=%d store=%d", len(f.broker.published), len(f.store.published))
+	if len(f.relay.published) != 1 || len(f.store.published) != 1 {
+		t.Fatalf("online request not forwarded: relay=%d store=%d", len(f.relay.published), len(f.store.published))
 	}
 }
 
@@ -1195,58 +1074,6 @@ func TestSessionObservationAC29TouchReportsRenewalFailure(t *testing.T) {
 	}
 }
 
-func TestSessionObservationAC30SweepStoreFailuresRetainWork(t *testing.T) {
-	f := newFixture(t)
-	f.store.expireErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 {
-		t.Fatal("expiry failure published a notice")
-	}
-
-	f.store.expireErr = nil
-	f.store.pendingErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 {
-		t.Fatal("pending query failure published a notice")
-	}
-}
-
-func TestSessionObservationAC30OfflineHostRetainsPendingCancellation(t *testing.T) {
-	f := newFixture(t)
-	f.store.expireRows = []store.Request{{RequestID: "r1", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-	f.presence.online["h1"] = false
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 || len(f.store.cancelMarked) != 0 || len(f.store.attemptMarked) != 0 {
-		t.Fatalf("offline host was treated as delivered: %v %v %v", f.broker.presence, f.store.cancelMarked, f.store.attemptMarked)
-	}
-
-	unavailable := false
-	f.presence.available = &unavailable
-	f.presence.online["h1"] = true
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 || len(f.store.cancelMarked) != 0 {
-		t.Fatal("unavailable presence published a notice")
-	}
-}
-
-func TestSessionObservationAC35BookkeepingFailuresDoNotClaimRelease(t *testing.T) {
-	f := newFixture(t)
-	f.store.expireRows = []store.Request{{RequestID: "r1", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-	f.store.cancelMarkErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.attemptMarked) != 0 {
-		t.Fatal("a successful publish was counted as a failed attempt")
-	}
-
-	f.store.cancelMarkErr = nil
-	f.broker.err = errors.New("mqtt unavailable")
-	f.store.attemptErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.cancelMarked) != 0 {
-		t.Fatal("failed bookkeeping claimed release")
-	}
-}
-
 func TestSessionObservationAC30DuplicateSubmitRenewalFailure(t *testing.T) {
 	f := newFixture(t)
 	request := validRequest(f.now, "c-replay")
@@ -1260,15 +1087,15 @@ func TestSessionObservationAC30DuplicateSubmitRenewalFailure(t *testing.T) {
 }
 
 func TestNewRejectsMissingDependencies(t *testing.T) {
-	broker := &fakeBroker{}
+	relay := &fakeRelay{}
 	presence := &fakePresence{online: map[string]bool{}}
 	for _, tc := range []struct {
 		name string
 		deps Dependencies
 	}{
-		{"store", Dependencies{Broker: broker, Presence: presence}},
-		{"broker", Dependencies{Store: newFakeStore(), Presence: presence}},
-		{"presence", Dependencies{Store: newFakeStore(), Broker: broker}},
+		{"store", Dependencies{Transport: relay, Presence: presence}},
+		{"relay", Dependencies{Store: newFakeStore(), Presence: presence}},
+		{"presence", Dependencies{Store: newFakeStore(), Transport: relay}},
 	} {
 		if _, err := New(tc.deps); err == nil {
 			t.Fatalf("missing %s accepted", tc.name)
@@ -1328,10 +1155,10 @@ func TestSubmitCapturesDurableStampAndIgnoresCallerGeneration(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 {
-		t.Fatalf("published = %d", len(f.broker.published))
+	if len(f.relay.published) != 1 {
+		t.Fatalf("published = %d", len(f.relay.published))
 	}
-	forwarded := f.broker.published[0].GetTransport()
+	forwarded := f.relay.published[0].GetTransport()
 	if forwarded.GetGrantGeneration() != 7 || forwarded.GetRevocationGeneration() != 3 {
 		t.Fatalf("forwarded metadata did not carry durable revisions: %+v", forwarded)
 	}
@@ -1375,7 +1202,7 @@ func TestSubmitReplayDoesNotRefreshStoredStamp(t *testing.T) {
 	if row.Stamp == nil || row.Stamp.GrantGeneration != 2 || row.Stamp.ResultLimitBytes != 10 {
 		t.Fatalf("replay refreshed the stored stamp: %+v", row.Stamp)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("replay republished the request")
 	}
 }
@@ -1561,5 +1388,154 @@ func TestSubmitClampsDeclaredResultBoundToAccessBudgets(t *testing.T) {
 	row, _, err = f.service.Submit(context.Background(), input(request))
 	if err != nil || row.Stamp == nil || row.Stamp.ResultLimitBytes != f.service.cfg.MaxResultBytes {
 		t.Fatalf("unset declaration did not use the Access cap: %+v, %v", row.Stamp, err)
+	}
+}
+
+func (f *fakeStore) ClaimDuePairingEvidence(context.Context, time.Time, int, time.Duration) ([]store.PairingEvidence, error) {
+	return f.pairingRows, nil
+}
+
+func (f *fakeStore) RetryPairingEvidence(_ context.Context, requestID string, _, _ time.Time) error {
+	f.pairingRetries = append(f.pairingRetries, requestID)
+	return nil
+}
+
+func (f *fakeStore) PairingEvidence(_ context.Context, requestID string) (store.PairingEvidence, error) {
+	if row, ok := f.pairingByID[requestID]; ok {
+		return row, nil
+	}
+	return store.PairingEvidence{}, store.ErrNotFound
+}
+
+func (f *fakeStore) ApplyPairingEvidenceResult(_ context.Context, update store.PairingEvidenceResult) (bool, error) {
+	f.pairingApplied = append(f.pairingApplied, update)
+	if f.pairingAppliedIDs == nil {
+		f.pairingAppliedIDs = map[string]bool{}
+	}
+	if f.pairingAppliedIDs[update.RequestID] {
+		f.pairingIgnored++
+		return false, nil
+	}
+	f.pairingAppliedIDs[update.RequestID] = true
+	return true, nil
+}
+
+func (f *fakeStore) PublishDuringPairingEvidence(_ context.Context, _ string, publish func() error) error {
+	return publish()
+}
+
+func pairingAckFixture(t *testing.T, requestID string) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.service.cfg.MaxResultBytes = 1024
+	f.service.cfg.MaxDeliveryBytes = 1 << 20
+	f.store.pairingByID = map[string]store.PairingEvidence{
+		requestID: {RequestID: requestID, HostID: "h1", DeviceID: "d1", ExpiresAt: f.now.Add(time.Minute)},
+	}
+	return f
+}
+
+func pairingAck(requestID string, status whalereinv1.OnlineStatus) *whalereinv1.HostResult {
+	return &whalereinv1.HostResult{
+		RequestId: requestID, HostId: "h1", DeviceId: "d1", ProtocolVersion: 1,
+		RelayVersion: RelayEpoch, Status: status,
+	}
+}
+
+// Only a terminal outcome may leave the pairing evidence outbox claimable;
+// transport observations must not stop the retry loop.
+func TestPairingEvidenceAckRejectsNonTerminalStatuses(t *testing.T) {
+	for _, status := range []whalereinv1.OnlineStatus{
+		whalereinv1.OnlineStatus_host_accepted,
+		whalereinv1.OnlineStatus_host_offline,
+		whalereinv1.OnlineStatus_unknown,
+	} {
+		f := pairingAckFixture(t, "pair-nonterminal-"+status.String())
+		requestID := "pair-nonterminal-" + status.String()
+		if err := f.service.HandleHostResult(context.Background(), "h1", pairingAck(requestID, status)); !errors.Is(err, ErrInvalidResult) {
+			t.Fatalf("%s: error = %v, want ErrInvalidResult", status, err)
+		}
+		if len(f.store.pairingApplied) != 0 {
+			t.Fatalf("%s: non-terminal ack mutated the evidence row", status)
+		}
+	}
+}
+
+func TestPairingEvidenceAckAppliesTerminalStatusOnce(t *testing.T) {
+	const requestID = "pair-terminal"
+	f := pairingAckFixture(t, requestID)
+	ack := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	ack.ResultBody = []byte("grant")
+	if err := f.service.HandleHostResult(context.Background(), "h1", ack); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.HandleHostResult(context.Background(), "h1", ack); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.store.pairingApplied) != 2 || f.store.pairingIgnored != 1 {
+		t.Fatalf("applied=%d ignored=%d", len(f.store.pairingApplied), f.store.pairingIgnored)
+	}
+}
+
+func TestPairingEvidenceAckRejectsInvalidShape(t *testing.T) {
+	const requestID = "pair-shape"
+	oversized := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	oversized.ResultBody = make([]byte, 2048)
+	referenced := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	referenced.ResultReference = &whalereinv1.PayloadReference{}
+	foreignRelay := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	foreignRelay.RelayVersion = RelayEpoch + 1
+	for name, ack := range map[string]*whalereinv1.HostResult{
+		"oversized": oversized, "referenced": referenced, "foreign relay": foreignRelay,
+	} {
+		f := pairingAckFixture(t, requestID)
+		err := f.service.HandleHostResult(context.Background(), "h1", ack)
+		if !errors.Is(err, ErrInvalidResult) && !errors.Is(err, ErrProtocolVersion) {
+			t.Fatalf("%s: error = %v", name, err)
+		}
+		if len(f.store.pairingApplied) != 0 {
+			t.Fatalf("%s: invalid ack mutated the evidence row", name)
+		}
+	}
+}
+
+// TestNewDefaultsTheClockAndObservabilitySinks proves a valid wiring without
+// explicit test seams still constructs a usable service.
+func TestNewDefaultsTheClockAndObservabilitySinks(t *testing.T) {
+	service, err := New(Dependencies{
+		Store: newFakeStore(), Transport: &fakeRelay{},
+		Presence: &fakePresence{online: map[string]bool{}}, Grants: &fakeGrantAuthority{},
+	})
+	if err != nil {
+		t.Fatalf("defaulted service: %v", err)
+	}
+	if service.now().IsZero() || service.logger == nil || service.metrics == nil || service.masker == nil {
+		t.Fatal("defaulted service has a nil seam")
+	}
+}
+
+// TestSubmitRejectsAnEnvelopeOverTheConfiguredBudget proves the forwarding
+// size gate refuses a request before it reaches the Host, and a missing payload
+// reference is an explicit validation error.
+func TestSubmitRejectsAnEnvelopeOverTheConfiguredBudget(t *testing.T) {
+	f := newFixture(t)
+	f.service.cfg.EnvelopeBytes = 1
+	_, _, err := f.service.Submit(context.Background(), input(validRequest(f.now, "cmd-1")))
+	if !errors.Is(err, ErrRequestTooLarge) {
+		t.Fatalf("oversize envelope error = %v", err)
+	}
+	if err := f.service.validateReference(nil, whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, nil, 0); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("missing reference error = %v", err)
+	}
+}
+
+// TestResultLimitsBoundTheEncodedAndRawBudget covers the overflow guard and the
+// zero-allowance floor used when a peer advertises an extreme envelope.
+func TestResultLimitsBoundTheEncodedAndRawBudget(t *testing.T) {
+	if got := EncodedResultLimit(math.MaxInt64); got != math.MaxInt64 {
+		t.Fatalf("overflow bound = %d", got)
+	}
+	if got := ResultValueLimit(0); got != 0 {
+		t.Fatalf("empty result budget = %d", got)
 	}
 }

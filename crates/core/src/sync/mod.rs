@@ -32,6 +32,10 @@ impl SyncService {
     pub fn store_hosts(&self, hosts: &[HostInfo]) -> CoreResult<()> {
         Ok(self.cache.put_hosts(hosts)?)
     }
+    /// Last known Host directory, used when Access is unreachable.
+    pub fn load_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        Ok(self.cache.load_hosts()?)
+    }
     pub fn store_sessions(
         &self,
         host: &str,
@@ -98,7 +102,7 @@ impl SyncService {
 pub(crate) enum OpenedEvent {
     Update(SessionUpdate),
     Closed(whalerein_proto::WatchClosed),
-    /// The AEAD counter was already accepted (e.g. MQTT QoS 1 redelivery).
+    /// The AEAD counter was already accepted (e.g. reconnect or outbox redelivery).
     Duplicate,
     /// The AEAD counter fell behind the channel's 128-frame receive window.
     StaleCounter,

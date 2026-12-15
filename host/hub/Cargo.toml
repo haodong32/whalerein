@@ -23,7 +23,8 @@ rand = { workspace = true }
 prost = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-tls-native-roots-no-provider", "stream"] }
 base64 = { workspace = true }
-rumqttc = "0.25"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
 rustls-native-certs = "0.8"
 rustls.workspace = true
 rustls-pemfile = "2"

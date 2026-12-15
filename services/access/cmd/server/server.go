@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -15,27 +16,29 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/whalerein/whalerein/services/access/internal/admission"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/blocks"
 	"github.com/whalerein/whalerein/services/access/internal/config"
+	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/enforce"
 	"github.com/whalerein/whalerein/services/access/internal/external"
+	"github.com/whalerein/whalerein/services/access/internal/hostnic"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
-	"github.com/whalerein/whalerein/services/access/internal/line"
 	"github.com/whalerein/whalerein/services/access/internal/meter"
 	latencyobs "github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/query"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
+	"github.com/whalerein/whalerein/services/access/internal/requestlane"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
-	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
-	"github.com/whalerein/whalerein/services/access/internal/syncquery"
-	"github.com/whalerein/whalerein/services/access/internal/syncwrite"
+	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -76,7 +79,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	errorLog := log.New(clientaddr.NewRedactor(os.Stderr, referencer), "", 0)
 
 	// Validate the packaged vocabulary and the effective budget before any
-	// listener, database or broker connection becomes ready.
+	// listener, database or WebSocket connection becomes ready.
 	transport, err := cfg.ResolveTransport()
 	if err != nil {
 		return fmt.Errorf("transport configuration: %w", err)
@@ -88,10 +91,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		"bulk_concurrency", transport.BulkConcurrency,
 		"reserved_bytes", transport.ReservedBytes,
 		"transfer_timeout_ms", transport.TransferTimeout.Milliseconds(),
-		"receive_maximum", transport.MaxReceive(),
-		"send_in_flight", transport.MaxInFlight(),
-		"send_queue_depth", transport.QueueDepth(),
-		"send_queue_bytes", transport.QueueBytes(),
 		"result_limit_bytes", transport.ResultLimitBytes,
 		"http_max_body_bytes", transport.HTTPBodyBytes)
 
@@ -119,7 +118,24 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}, func() float64 { return earliestSessionExpiryUnix(db) }))
 	}
 
-	presence := broker.NewPresence(cfg.Presence.CacheTTL.D(), metrics, logger)
+	wsServer, err := ws.NewUnbound(ws.Config{
+		Listen:                     cfg.WS.Listen,
+		MaxFrame:                   cfg.WS.MaxFrame,
+		PingInterval:               cfg.WS.PingInterval.D(),
+		IdleTimeout:                cfg.WS.IdleTimeout.D(),
+		MaxConnectionsPerIP:        cfg.WS.MaxConnectionsPerIP,
+		MaxConnectionsPerPrincipal: cfg.WS.MaxConnectionsPerPrincipal,
+		ClientIP:                   wsClientIP(resolver),
+	}, logger)
+	if err != nil {
+		return fmt.Errorf("ws transport: %w", err)
+	}
+	wsServer.ConfigureRelay(ws.RelayConfig{
+		Transport:      transport,
+		PublishTimeout: cfg.WS.PublishTimeout.D(),
+		Metrics:        metrics,
+		Masker:         masker,
+	})
 	readiness := diagnostics.NewReadiness()
 
 	releaseVersion := os.Getenv("WHALEREIN_RELEASE_VERSION")
@@ -130,28 +146,84 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if ring == "" {
 		ring = "stable"
 	}
-	metrics.RegisterBusinessMetrics(releaseVersion, ring, presence.ServingCounts)
+	metrics.RegisterBusinessMetrics(releaseVersion, ring, wsServer.ServingCounts)
 	load := newMachineLoad()
-	snapshot := nodeSnapshot(readiness, presence.ServingCounts, load, releaseVersion)
+	snapshot := nodeSnapshot(readiness, wsServer.ServingCounts, load, releaseVersion)
 
-	nicReader := meter.NewNICReader(cfg.External.Meter.NICInterface)
-	healthProvider := func(ctx context.Context) accesssync.Health {
-		ready, hosts, _ := snapshot(ctx)
+	nicReader := hostnic.New(cfg.External.Meter.NICInterface)
+	healthProvider := func(ctx context.Context) control.Health {
+		ready, hosts, telemetry := snapshot(ctx)
 		counters := nicReader.Read()
-		return accesssync.Health{
-			Ready: ready, Capacity: uint32(cfg.External.NodeCapacity), HostCount: hosts,
-			BootID: counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
+		return control.Health{
+			Ready: ready, HostCount: hosts,
+			WSConnections: telemetry.WSConnections,
+			CPUPercent:    telemetry.CPUPercent,
+			MemPercent:    telemetry.MemPercent,
+			BootID:        counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
 			NICScope:   cfg.External.Meter.NICScope,
 			NICTxBytes: counters.TxBytes, NICRxBytes: counters.RxBytes,
 		}
 	}
-	syncClient, err := accesssync.NewFromConfig(cfg, releaseVersion, db, logger, func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) }, healthProvider)
-	if err != nil {
-		return fmt.Errorf("node sync client: %w", err)
+	var blockEnforcer *blocks.Enforcer
+	var blockHandler *blocks.BlockHandler
+	var controlClient *control.Client
+	if cfg.Mode == "external" && cfg.External.ControlURL != "" && cfg.External.NodeToken != "" && cfg.External.NodeID != "" {
+		blockEnforcer, err = blocks.NewEnforcer(blocks.EnforcerConfig{}, db, wsServer, logger)
+		if err != nil {
+			return fmt.Errorf("workspace block enforcement: %w", err)
+		}
+		blockHandler, err = blocks.NewBlockHandler(db, blockEnforcer.Notify)
+		if err != nil {
+			return fmt.Errorf("workspace block handler: %w", err)
+		}
+		controlClient, err = control.New(control.Config{
+			BaseURL:     cfg.External.ControlURL,
+			Token:       cfg.External.NodeToken,
+			NodeID:      cfg.External.NodeID,
+			Incarnation: cfg.External.Incarnation,
+			RegionID:    cfg.External.Region,
+			HTTPSURL:    cfg.PublicURL,
+			WSURL:       cfg.External.WSURL,
+			Version:     releaseVersion,
+			Capacity:    uint32(cfg.External.NodeCapacity),
+			Interval:    cfg.External.Sync.ReportInterval.D(),
+			Health:      healthProvider,
+			Store:       db,
+			Presence:    wsServer,
+			Blocks:      blockHandler,
+			OnEvictHosts: func(evictCtx context.Context, hostIDs []string) error {
+				if _, err := db.EvictEnrollments(evictCtx, hostIDs); err != nil {
+					return err
+				}
+				for _, hostID := range hostIDs {
+					wsServer.KickHost(hostID)
+					wsServer.DropHostScope(func(p ws.Principal) bool { return p.Kind == ws.KindDevice }, hostID)
+				}
+				return nil
+			},
+			OnSuccess: func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
+			Logger:    logger,
+		})
+		if err != nil {
+			return fmt.Errorf("control client: %w", err)
+		}
+		if cfg.Drain {
+			controlClient.SetDraining(true)
+		}
 	}
 	var usageMeter *meter.Meter
-	if syncClient != nil && cfg.External.Meter.Enabled {
-		usageMeter, err = meter.New(meter.Config{}, db, syncClient, metrics, logger)
+	if controlClient != nil && cfg.External.Meter.Enabled {
+		usageReporter, reporterErr := meter.NewHTTPReporter(meter.HTTPReporterConfig{
+			BaseURL:  cfg.External.ControlURL,
+			NodeID:   cfg.External.NodeID,
+			Token:    cfg.External.NodeToken,
+			Interval: cfg.External.Meter.ReportInterval.D(),
+			Sequence: db,
+		})
+		if reporterErr != nil {
+			return fmt.Errorf("usage reporter: %w", reporterErr)
+		}
+		usageMeter, err = meter.New(meter.Config{}, db, usageReporter, metrics, logger)
 		if err != nil {
 			return fmt.Errorf("usage meter: %w", err)
 		}
@@ -163,49 +235,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	storageEnabled := storage.backend != nil
 
-	mqttPublicURL, derived := cfg.ResolveMQTTPublicURL()
+	wsPublicURL, derived := cfg.ResolveWSPublicURL()
 	if derived {
-		logger.Warn("broker.public_url is not configured; deriving the pairing MQTT URL",
-			"mqtt_public_url", mqttPublicURL)
-	}
-
-	var service *broker.Service
-	connector, err := broker.NewPahoConnectorWithTransport(cfg.Broker, transport, metrics, func(message broker.Message) {
-		service.HandleMessage(message)
-	}, logger)
-	if err != nil {
-		return fmt.Errorf("configure broker: %w", err)
-	}
-	service, err = broker.New(broker.Dependencies{
-		Config:      cfg.Broker,
-		Transport:   transport,
-		Presence:    presence,
-		Connector:   connector,
-		DeviceHosts: db.ListAuthorizedHostIDs,
-		Metrics:     metrics,
-		Masker:      masker,
-		Logger:      logger,
-		Observation: sink,
-	})
-	if err != nil {
-		return err
-	}
-	if usageMeter != nil {
-		service.SetControlEventSink(usageMeter.Ingest)
-	}
-	var blockEnforcer *meter.Enforcer
-	if syncClient != nil {
-		blockEnforcer, err = meter.NewEnforcer(meter.EnforcerConfig{}, db, service, logger)
-		if err != nil {
-			return fmt.Errorf("workspace block enforcement: %w", err)
-		}
-		blockHandler, handlerErr := meter.NewBlockHandler(db, blockEnforcer.Notify)
-		if handlerErr != nil {
-			return fmt.Errorf("workspace block handler: %w", handlerErr)
-		}
-		if err := syncClient.RegisterCommand(meter.WorkspaceBlockKind, blockHandler); err != nil {
-			return fmt.Errorf("register workspace block handler: %w", err)
-		}
+		logger.Warn("ws.public_url is not configured; deriving the pairing WebSocket URL",
+			"ws_public_url", wsPublicURL)
 	}
 
 	admissionService, err := admission.New(admission.Dependencies{
@@ -224,39 +257,20 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	lineManager, err := line.New(line.Dependencies{
-		Store:     db,
-		Control:   service.Control(),
-		Admission: admissionService,
-		Presence:  presence,
-		Config: line.Config{
-			PolicyTTL: cfg.Line.PolicyTTL.D(),
-			Timeout:   cfg.Line.OperationTimeout.D(),
-		},
-		Metrics: metrics,
-		Masker:  masker,
-		Logger:  logger,
-	})
-	if err != nil {
-		return err
-	}
+	enforcer := enforce.New(admissionService)
 
-	var authorityPublications *authority.Tracker
 	authDeps := auth.Dependencies{
 		Store:     db.Control(),
 		Admission: admissionService,
-		Enforcer:  lineManager,
-		Observer:  lineManager,
-		Presence:  service,
-		Transport: service,
+		Enforcer:  enforcer,
+		Presence:  wsServer,
+		Transport: wsServer,
 		Metrics:   metrics,
 		Masker:    masker,
 		Logger:    logger,
 		Config: auth.Config{
 			AdminToken:               cfg.AdminToken,
 			HostProvisioningToken:    cfg.HostProvisioningToken,
-			AccessUsername:           cfg.Broker.Username,
-			AccessPassword:           cfg.Broker.Password,
 			ProtocolVersion:          cfg.Protocol.Version,
 			RevocationAckTimeout:     cfg.Revocation.AckTimeout.D(),
 			RequireHostEnrollment:    cfg.Mode == "external",
@@ -265,9 +279,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		},
 	}
 	if cfg.Mode == "external" {
-		authorityPublications = authority.NewTracker()
 		authDeps.Sessions = db.Control()
-		authDeps.AuthorityDelivery = authorityPublications
 	}
 	authService, err := auth.New(authDeps)
 	if err != nil {
@@ -312,7 +324,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 
 	// Production staging adapter: exact ciphertext reservation and transfer
-	// through the deployment-selected backend. The broker blocks a reference
+	// through the deployment-selected backend. The relay blocks a reference
 	// publish until Stage returns a readable object.
 	stager, err := relay.NewStagerWithBackend(db, storage.backend, relay.StagerConfig{
 		Enabled:     storageEnabled,
@@ -326,13 +338,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return fmt.Errorf("payload stager: %w", err)
 	}
-	service.SetPayloadStager(stager)
 
 	queryService, err := query.New(query.Dependencies{
 		Store:       db,
-		Connections: presence,
-		Hosts:       presence,
-		Publisher:   service,
+		Connections: wsServer,
+		Hosts:       wsServer,
+		Publisher:   wsServer,
 		Config: query.Config{
 			MaxTTL: cfg.Requests.MaxTTL.D(),
 		},
@@ -345,8 +356,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	relayService.SetQueryScopes(queryService)
 
 	selfStatusService, err := selfstatus.New(selfstatus.Dependencies{
-		Presence:  presence,
-		Publisher: service,
+		Presence:  wsServer,
+		Publisher: wsServer,
 		Metrics:   metrics,
 		Logger:    logger,
 	})
@@ -355,11 +366,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 
 	requestDeps := requests.Dependencies{
-		Store:    db,
-		Broker:   service,
-		Presence: service,
-		Grants:   db,
-		Payloads: stager,
+		Store:     db,
+		Transport: wsServer,
+		Presence:  wsServer,
+		Grants:    db,
+		Payloads:  stager,
 		Config: requests.Config{
 			SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
 			ProtocolVersion:          cfg.Protocol.Version,
@@ -389,8 +400,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	eventService, err := broker.NewEventRouter(broker.EventRouterDependencies{
-		Admission: admissionService, Broker: service, Metrics: metrics, Masker: masker, Logger: logger,
+	eventService, err := ws.NewEventRouter(ws.EventRouterDependencies{
+		Admission: admissionService, Publisher: wsServer, Metrics: metrics, Masker: masker, Logger: logger,
 	})
 	if err != nil {
 		return err
@@ -398,12 +409,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 	pairingService, err := pairing.New(pairing.Dependencies{
 		Store:     db.Control(),
-		Policy:    lineManager,
-		Transport: service,
-		Presence:  service,
+		Policy:    enforcer,
+		Transport: wsServer,
+		Presence:  wsServer,
 		Config: pairing.Config{
 			PublicURL:       cfg.PublicURL,
-			MQTTURL:         mqttPublicURL,
+			WSURL:           wsPublicURL,
 			InvitationTTL:   cfg.Pairing.InvitationTTL.D(),
 			ClaimTimeout:    cfg.Pairing.ClaimTimeout.D(),
 			ClaimTTL:        cfg.Pairing.ClaimTTL.D(),
@@ -421,21 +432,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// A ping-only check would keep a read-only replica or an exhausted pool in
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
-	addReadinessChecks(readiness, service, presence, storage.readiness)
+	addReadinessChecks(readiness, wsServer, storage.readiness)
 	if blockEnforcer != nil {
 		readiness.Add("workspace_blocks", blockSetReadiness(blockEnforcer.Ready))
 	}
 
-	if cfg.Mode == "external" {
-		// Cloud mode has managed sessions and one explicit broker policy
-		// publisher. A missing publisher must stop startup, not surface as a
-		// runtime reconcile error.
-		lineManager.SetSessionPolicy(authService.ManagedBrokerPolicy)
-		if err := lineManager.ValidateManagedSessions(); err != nil {
-			return fmt.Errorf("external mode: %w", err)
-		}
-	}
 	var externalService *external.Service
+	var revocationClient *revocations.Client
 	if cfg.Mode == "external" {
 		trust, err := externalTrust(cfg)
 		if err != nil {
@@ -444,7 +447,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		externalService, err = external.New(external.Dependencies{
 			Trust:                 trust,
 			Store:                 db,
-			MQTTURL:               cfg.External.MQTTURL,
+			WSURL:                 cfg.External.WSURL,
 			NodeID:                cfg.External.NodeID,
 			Incarnation:           cfg.External.Incarnation,
 			AuthorityPublicKey:    authorityPublicKey(trust),
@@ -453,37 +456,31 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			DeviceGrants:          db,
 			DeviceEnforcer:        authService,
 			HostClientGrants:      db,
-			HostClientProbe:       service,
-			HostPresence:          presence,
+			HostClientProbe:       wsServer,
+			HostPresence:          wsServer,
 			DeviceSessions:        db,
-			DeviceSessionEnforcer: service,
+			DeviceSessionEnforcer: wsServer,
 			RequireDeviceSession:  cfg.External.RequireDeviceSession,
 		})
 		if err != nil {
 			return fmt.Errorf("external service: %w", err)
 		}
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
-	}
-	if syncClient != nil && externalService != nil {
-		queries, err := syncquery.New(syncquery.Dependencies{
-			Service:  externalService,
-			Presence: presence,
-		})
+		// App-session admission is local, but it is only safe while this node
+		// can prove its revocation cursor is current. A deployment without the
+		// channel fails startup instead of silently admitting stale sessions.
+		revocationClient, err = revocations.New(ctx, revocations.Config{
+			BaseURL:     cfg.External.ControlURL,
+			Token:       cfg.External.NodeToken,
+			NodeID:      cfg.External.NodeID,
+			FreshWindow: cfg.External.Sync.FreshWindow.D(),
+		}, db, externalService, logger)
 		if err != nil {
-			return fmt.Errorf("node sync query handlers: %w", err)
+			return fmt.Errorf("revocation channel: %w", err)
 		}
-		if err := queries.Register(syncClient); err != nil {
-			return fmt.Errorf("register node sync query handlers: %w", err)
-		}
-		writes, err := syncwrite.New(syncwrite.Dependencies{
-			Service:        externalService,
-			DeviceSessions: externalService,
-		})
-		if err != nil {
-			return fmt.Errorf("node sync write handlers: %w", err)
-		}
-		if err := writes.Register(syncClient); err != nil {
-			return fmt.Errorf("register node sync write handlers: %w", err)
+		authService.ConfigureSessionPermits(externalService, revocationClient)
+		if revocationClient != nil && externalService != nil {
+			revocationClient.SetCommandApplier(externalService, controlClient.Trigger)
 		}
 	}
 
@@ -491,12 +488,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// enrollment. A probe principal cannot publish a Result, so it never
 	// reaches this handler, and the auth replay keeps its existing behavior.
 	var routeControl route.ControlClient
-	if syncClient != nil {
-		routeControl = &route.SyncControl{Client: syncClient}
-	}
-	var authorityIssuer authority.AuthorityIssuer
-	if syncClient != nil {
-		authorityIssuer = &authority.SyncIssuer{Client: syncClient}
+	if controlClient != nil {
+		routeControl = controlClient
 	}
 	routeService = &route.Service{
 		Enrollments: db, Control: routeControl,
@@ -518,7 +511,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			identity.Signature(ready.GetRouteSignature(), ready.GetRoutePqSignature()))
 	}
 	handleReady := func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
-		return processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
+		err := processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
 			authService.ReplayPendingRevocations,
 			func(ctx context.Context, hostID string) error {
 				if externalService == nil {
@@ -526,12 +519,39 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				}
 				return externalService.HandleHostReady(ctx, hostID)
 			}, logger)
+		if err == nil && controlClient != nil {
+			controlClient.Trigger()
+		}
+		return err
 	}
-	if err := service.BindHandlers(broker.Handlers{
-		Result: requestService.HandleHostResult, Event: eventService.Handle,
-		Query: queryService, SelfStatus: selfStatusService,
-		VerifyReady: verifyReady, Ready: handleReady,
-		RememberKey: authService.RememberHostAuthorizationKey, Connected: lineManager.Reconcile,
+	var laneQuota requestlane.QuotaChecker
+	if blockEnforcer != nil {
+		laneQuota = blockEnforcer
+	}
+	requestLaneService, err := requestlane.New(requestlane.Dependencies{
+		Auth: authService, Requests: requestService, Quota: laneQuota, Publisher: wsServer,
+		MaxBodyBytes: transport.HTTPBodyBytes, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("request lane: %w", err)
+	}
+	if controlClient != nil {
+		wsServer.SetPresenceObserver(func(_ ws.Principal, _ ws.Ref, _ bool) {
+			controlClient.Trigger()
+		})
+	}
+	wsServer.SetAuthenticators(wsAuth{service: authService}, wsAuth{service: authService})
+	wsServer.SetHostDeviceGrants(hostDeviceGrants{store: db})
+	enforcer.SetRegistry(wsServer)
+	if err := wsServer.BindHandlers(ctx, ws.Handlers{
+		Result:      requestService.HandleHostResult,
+		Event:       eventService.Handle,
+		RequestLane: requestLaneService,
+		Query:       queryService,
+		SelfStatus:  selfStatusService,
+		VerifyReady: verifyReady,
+		Ready:       handleReady,
+		RememberKey: authService.RememberHostAuthorizationKey,
 	}); err != nil {
 		return err
 	}
@@ -542,7 +562,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
 		Auth:                     authService,
 		Pairing:                  pairingService,
-		Requests:                 requestService,
 		Directory:                pairingService,
 		SelfStatus:               selfStatusService,
 		SelfStatusMaxBytes:       selfstatus.MaxRequestBytes,
@@ -550,7 +569,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Metrics:                  metrics,
 		Masker:                   masker,
 		Logger:                   logger,
-		InternalToken:            cfg.Internal.CallbackToken,
 		MaxBodyBytes:             transport.HTTPBodyBytes,
 		ClientAddress:            resolver,
 		ClientReference:          referencer,
@@ -579,16 +597,17 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return fmt.Errorf("listen public: %w", err)
 	}
-	internalListener, err := net.Listen("tcp", cfg.InternalListen)
-	if err != nil {
-		_ = publicListener.Close()
-		return fmt.Errorf("listen internal: %w", err)
-	}
 
-	lifecycle := serviceLifecycle{readiness: readiness, readyDelay: time.Second, shutdownTimeout: 120 * time.Second}
+	lifecycle := serviceLifecycle{
+		readiness:       readiness,
+		readyDelay:      time.Second,
+		shutdownTimeout: 120 * time.Second,
+	}
+	if controlClient != nil {
+		lifecycle.onDrain = func() { controlClient.SetDraining(true) }
+	}
 	lifecycle.metrics, lifecycle.metricsListener, err = openMetricsListener(metricsAddr, metrics.Handler())
 	if err != nil {
-		_ = internalListener.Close()
 		_ = publicListener.Close()
 		return fmt.Errorf("listen metrics: %w", err)
 	}
@@ -602,15 +621,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		cfg.Storage.UploadTimeout.D(), cfg.Storage.ReadTimeout.D())
 
 	publicServer := &http.Server{
-		Handler:           api.PublicHandler(),
-		ErrorLog:          errorLog,
-		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout.D(),
-		ReadTimeout:       readTimeout,
-		WriteTimeout:      writeTimeout,
-		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
-	}
-	internalServer := &http.Server{
-		Handler:           api.InternalHandler(),
+		Handler:           mountWebSocket(api.PublicHandler(), wsServer.Handler()),
 		ErrorLog:          errorLog,
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout.D(),
 		ReadTimeout:       readTimeout,
@@ -618,15 +629,58 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
 	}
 
-	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
-		service.Run, requestService.Run, requestService.RunNotices,
-		func(runCtx context.Context) error {
-			return runLine(runCtx, lineManager, cfg, logger)
-		},
+	var wsListener net.Listener
+	if cfg.WS.Listen != "" {
+		wsListener, err = net.Listen("tcp", cfg.WS.Listen)
+		if err != nil {
+			if lifecycle.metricsListener != nil {
+				_ = lifecycle.metricsListener.Close()
+			}
+			_ = publicListener.Close()
+			return fmt.Errorf("listen ws: %w", err)
+		}
+		if cfg.WS.TLSCert != "" {
+			certificate, err := tls.LoadX509KeyPair(cfg.WS.TLSCert, cfg.WS.TLSKey)
+			if err != nil {
+				_ = wsListener.Close()
+				if lifecycle.metricsListener != nil {
+					_ = lifecycle.metricsListener.Close()
+				}
+				_ = publicListener.Close()
+				return fmt.Errorf("ws tls: %w", err)
+			}
+			wsListener = tls.NewListener(wsListener, &tls.Config{
+				Certificates: []tls.Certificate{certificate},
+				MinVersion:   tls.VersionTLS13,
+			})
+		}
+	}
+
+	var usageWorker func(context.Context) error
+	if usageMeter != nil {
+		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
+	}
+	relayWorker := func(runCtx context.Context) error {
+		<-runCtx.Done()
+		wsServer.ShutdownRelay()
+		return nil
+	}
+	return runServices(ctx, publicServer, publicListener,
+		relayWorker, requestService.Run, requestService.RunNotices, usageWorker,
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
-			if syncClient != nil {
-				background.Go(func() { _ = syncClient.Run(runCtx) })
+			if controlClient != nil {
+				background.Go(func() { controlClient.Run(runCtx) })
+			}
+			if revocationClient != nil {
+				background.Go(func() { revocationClient.Run(runCtx) })
+			}
+			if wsListener != nil {
+				background.Go(func() {
+					if err := wsServer.Serve(runCtx, wsListener); err != nil {
+						logger.Warn("ws transport stopped", "error", err.Error())
+					}
+				})
 			}
 			if usageMeter != nil {
 				background.Go(func() { _ = usageMeter.Run(runCtx) })
@@ -635,16 +689,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				background.Go(func() { _ = blockEnforcer.Run(runCtx) })
 			}
 			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
-			var publisher authority.Publisher
-			if externalService != nil {
-				publisher = externalService
-				background.Go(func() {
-					runManagedPolicies(runCtx, lineManager, cfg.Line.HeartbeatInterval.D(), logger)
-				})
-			}
-			background.Go(func() {
-				runAuthorityWorker(runCtx, authorityIssuer, db, routeService, publisher, authorityPublications, cfg, logger)
-			})
 			if storageEnabled {
 				background.Go(func() {
 					relay.RunObjectStorage(runCtx, storageWorker(storage.payloads, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)
@@ -660,7 +704,97 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			background.Go(func() {
 				ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
 			})
-			background.Go(func() { lineManager.RunPairingPolicy(runCtx) })
 			background.Wait()
 		}, logger, lifecycle)
+}
+
+// wsClientIP adapts the trusted-proxy resolver to the WebSocket admission cap.
+// An unresolvable address becomes the transport's shared fail-closed bucket.
+func wsClientIP(resolver *clientaddr.Resolver) func(*http.Request) string {
+	return func(r *http.Request) string {
+		identity := resolver.Resolve(r.RemoteAddr, r.Header)
+		if identity.Address.IsValid() {
+			return identity.Address.String()
+		}
+		return ""
+	}
+}
+
+// mountWebSocket routes the one transport path on the public handler and leaves
+// every other route untouched. The ingress upgrades /v1/ws on the same public
+// port, so no second listener is required in a deployment.
+func mountWebSocket(public, transport http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/v1/ws", transport)
+	mux.Handle("/", public)
+	return mux
+}
+
+// wsAuth adapts the auth service to the transport's local identity types, so
+// the transport package never imports the auth domain.
+type wsAuth struct{ service wsAuthService }
+
+// admissionGrantReader is the narrow grant lookup the WebSocket presence gate
+// needs. *store.Store implements it; keeping the seam explicit lets tests model
+// a missing, revoked and unavailable grant without a database.
+type admissionGrantReader interface {
+	AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (store.AdmissionGrant, error)
+}
+
+// hostDeviceGrants gates Host subscriptions to one Device's presence lane on an
+// active grant. A missing row and a revoked row are indistinguishable to the
+// caller (both forbidden).
+type hostDeviceGrants struct{ store admissionGrantReader }
+
+func (g hostDeviceGrants) HostHasDeviceGrant(ctx context.Context, hostID, deviceID string) error {
+	grant, err := g.store.AdmissionGrantFor(ctx, hostID, deviceID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ws.ErrForbidden
+		}
+		return ws.ErrUnavailable
+	}
+	if !grant.Active {
+		return ws.ErrForbidden
+	}
+	return nil
+}
+
+// wsAuthService is the authentication surface the WebSocket transport needs.
+// *auth.Service implements it; the narrow seam keeps the transport adapter
+// testable without a database.
+type wsAuthService interface {
+	AuthenticateDeviceToken(ctx context.Context, token string) (auth.Identity, error)
+	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
+	AuthenticateHost(ctx context.Context, hostID, credential string) error
+}
+
+func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
+	identity, err := a.service.AuthenticateDeviceToken(ctx, token)
+	if err != nil {
+		if errors.Is(err, auth.ErrUnavailable) {
+			return ws.DeviceIdentity{}, ws.ErrUnavailable
+		}
+		return ws.DeviceIdentity{}, err
+	}
+	return ws.DeviceIdentity{DeviceID: identity.DeviceID, SessionID: identity.SessionID,
+		ExpiresAt: identity.ExpiresAt}, nil
+}
+
+func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, hostID string) error {
+	err := a.service.AuthorizeHost(ctx, auth.Identity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, hostID)
+	if errors.Is(err, auth.ErrUnavailable) {
+		return ws.ErrUnavailable
+	}
+	return err
+}
+
+func (a wsAuth) AuthenticateHost(ctx context.Context, hostID, credential string) (ws.HostIdentity, error) {
+	if err := a.service.AuthenticateHost(ctx, hostID, credential); err != nil {
+		if errors.Is(err, auth.ErrUnavailable) {
+			return ws.HostIdentity{}, ws.ErrUnavailable
+		}
+		return ws.HostIdentity{}, err
+	}
+	return ws.HostIdentity{HostID: hostID}, nil
 }

@@ -8,7 +8,7 @@ pub mod attachment_object;
 pub mod attachment_spool;
 pub mod attachment_verify_cache;
 pub mod crypto;
-pub mod mqtt;
 #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
 mod preview_trace;
 pub mod router;
+pub mod ws;

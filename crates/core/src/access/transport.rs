@@ -1,7 +1,7 @@
 //! Complete-message relay transport.
 //!
 //! One coordinated relay epoch (`relay_version = 6`) carries a complete
-//! application message as exactly one MQTT PUBLISH. Each hop selects the
+//! application message as exactly one WebSocket PUBLISH frame. Each hop selects the
 //! representation for its own outgoing packet:
 //!
 //! - **inline** — the outer envelope carries the complete opaque body;
@@ -26,7 +26,7 @@ use whalerein_proto::{
     ReceiveAdvertisement, RequestKind, TransportBudget as WireTransportBudget,
 };
 
-/// The only accepted MQTT relay epoch.
+/// The only accepted relay epoch.
 pub const RELAY_EPOCH_V6: u32 = 6;
 
 /// Default logical envelope retained for callers that only need the baseline.
@@ -64,7 +64,6 @@ impl TransportProfile {
 /// Optional local overrides applied to one packaged profile. Every relation is
 /// validated again, so an override cannot bypass the encoded limits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransportOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packet_bytes: Option<u32>,
@@ -82,7 +81,6 @@ pub struct TransportOverrides {
 
 /// Additive `[transport]` section of the client TOML.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransportSettings {
     #[serde(default)]
     pub profile: TransportProfile,
@@ -188,8 +186,8 @@ impl TransportBudget {
         if u64::from(self.packet_overhead_bytes) >= u64::from(self.packet_bytes) {
             return Err("packet overhead must be below the packet budget".into());
         }
-        if u64::from(self.packet_bytes) > whalerein_proto::BROKER_PACKET_LIMIT_BYTES {
-            return Err("packet budget exceeds the broker limit".into());
+        if u64::from(self.packet_bytes) > whalerein_proto::FRAME_LIMIT_BYTES {
+            return Err("packet budget exceeds the WebSocket frame limit".into());
         }
         if self.envelope_bytes < u64::from(self.packet_bytes) {
             return Err("envelope bytes do not cover one packet".into());
@@ -258,19 +256,11 @@ impl TransportBudget {
         })
     }
 
-    /// Largest complete request envelope this device sends inline. The local
-    /// packet limit is reduced by the planning reserve for the actual topic,
-    /// MQTT 5 properties, packet identifier and fixed header that Access uses
-    /// when it forwards the request to the Host. The exact encoded packet
-    /// remains authoritative on the sending hop; Core never over-estimates it.
+    /// Largest complete request envelope this device sends inline over WebSocket.
+    /// `packet_overhead_bytes` reserves space for the WebSocket frame envelope
+    /// and channel routing metadata that Access uses when forwarding to the Host.
     pub fn inline_request_bytes(&self) -> u64 {
-        // The empty-payload PUBLISH framing is the fixed header plus the
-        // zero-length topic/properties prefixes; the planning reserve covers
-        // the actual topic, packet identifier and property bytes.
-        let framing = encoded_publish_bytes("", 0, 0).saturating_sub(1);
-        u64::from(self.packet_bytes)
-            .saturating_sub(u64::from(self.packet_overhead_bytes))
-            .saturating_sub(framing)
+        u64::from(self.packet_bytes).saturating_sub(u64::from(self.packet_overhead_bytes))
     }
 
     /// Validate a peer advertisement against the packaged profile vocabulary
@@ -362,7 +352,7 @@ pub fn require_relay_epoch(version: u32) -> Result<(), AccessError> {
         Ok(())
     } else {
         Err(protocol_incompatible(
-            "unsupported MQTT relay epoch; upgrade the peer to relay epoch 6",
+            "unsupported relay epoch; upgrade the peer to relay epoch 6",
         ))
     }
 }
@@ -500,7 +490,7 @@ pub fn validate_event_representation(envelope: &EventEnvelope) -> Result<(), Acc
     Ok(())
 }
 
-/// Validate a live-class event envelope. Live previews are QoS 0 derived
+/// Validate a live-class event envelope. Live previews are best-effort derived
 /// state and are always an inline ciphertext: they never use the HTTPS
 /// reference carrier. The class payload rule is enforced again after
 /// decryption by observation.
@@ -605,29 +595,6 @@ pub async fn resolve_event_envelope(
     resolved.ciphertext = ciphertext;
     resolved.payload_reference = None;
     Ok(resolved)
-}
-
-/// Encoded length of one MQTT 5 PUBLISH packet, counting the fixed header,
-/// topic name, packet identifier, properties and payload.
-pub fn encoded_publish_bytes(topic: &str, properties_bytes: u64, payload_bytes: u64) -> u64 {
-    let remaining = 2u64
-        + topic.len() as u64
-        + 2
-        + varint_len(properties_bytes)
-        + properties_bytes
-        + payload_bytes;
-    1 + varint_len(remaining) + remaining
-}
-
-/// Number of bytes a protobuf/MQTT variable-length integer occupies.
-pub fn varint_len(value: u64) -> u64 {
-    let mut value = value;
-    let mut bytes = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        bytes += 1;
-    }
-    bytes
 }
 
 #[cfg(test)]
@@ -799,29 +766,6 @@ mod tests {
         let _ = SessionUpdate::default();
         let _ = EventPayload::default();
         let _ = request_payload::Payload::Ping(Default::default());
-    }
-
-    #[test]
-    fn publish_arithmetic_counts_topic_identifier_and_properties() {
-        // remaining = 2 + topic + 2 + varint(properties) + properties + payload
-        assert_eq!(varint_len(0), 1);
-        assert_eq!(varint_len(127), 1);
-        assert_eq!(varint_len(128), 2);
-        assert_eq!(varint_len(16_383), 2);
-        assert_eq!(varint_len(16_384), 3);
-        assert_eq!(
-            encoded_publish_bytes("t", 0, 10),
-            1 + 1 + (2 + 1 + 2 + 1 + 10)
-        );
-        assert_eq!(
-            encoded_publish_bytes("topic", 5, 0),
-            1 + 1 + (2 + 5 + 2 + 1 + 5)
-        );
-        // A larger remaining length costs another varint byte.
-        let small = encoded_publish_bytes("t", 0, 100);
-        let large = encoded_publish_bytes("t", 0, 200);
-        // A larger remaining length adds one varint byte: 206 - 106 + 1.
-        assert_eq!(large - small, 101);
     }
 }
 

@@ -2,7 +2,7 @@
 
 Internal design: [Core architecture](../../docs/architecture/core.md).
 
-Self-contained Rust client core for WhaleRein. It owns HTTPS, MQTT 5, SQLite,
+Self-contained Rust client core for WhaleRein. It owns HTTPS, the WebSocket data plane, SQLite,
 SIGMA-I, command projection, event sync and diagnostics. `SecretStore` is the
 only injected capability.
 
@@ -23,7 +23,7 @@ machine and policy. Implementation modules are private.
 | `commands` | Request submission, polling, command projection |
 | `sync` | Event cursor, gaps, snapshots, the only session/event cache writer |
 | `cache` | SQLite with encrypted payload columns |
-| `access` | Internal Access HTTPS and MQTT 5 transports |
+| `access` | Internal Access HTTPS and WebSocket transports |
 | `diagnostics` | Redacted doctor report, detail mode, aggregate metrics |
 
 ## Security invariants
@@ -58,7 +58,7 @@ cargo llvm-cov -p whalerein-core --summary-only
 The `test-support` feature exposes a fake Access/host fixture for integration
 tests. It is not enabled by default.
 
-The separate `protocol-testing` feature exports low-level crypto and MQTT
-drivers through `testing`. It is used by the `mqtt_transport_driver` example,
+The separate `protocol-testing` feature exports low-level crypto and WebSocket
+drivers through `testing`. It is used by the `ws_transport_driver` example,
 not by client applications. The example requires
 this feature explicitly.

@@ -1,5 +1,5 @@
 // Command server runs WhaleRein Access as one modular Go process: HTTPS API,
-// internal broker callbacks, node-local SQLite state and one MQTT 5 session.
+// internal callbacks, node-local SQLite state and one WebSocket data plane.
 package main
 
 import (
@@ -80,7 +80,7 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 		return 2
 	}
 	if opts.checkConfig {
-		mqttURL, derived := cfg.ResolveMQTTPublicURL()
+		wsURL, derived := cfg.ResolveWSPublicURL()
 		source := "configured"
 		if derived {
 			source = "derived"
@@ -90,8 +90,8 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			fmt.Fprintf(stderr, "access: invalid configuration: %v\n", err)
 			return 2
 		}
-		fmt.Fprintf(stdout, "config ok: mode=%s listen=%s internal_listen=%s protocol=%d mqtt_public_url=%s (%s)\n",
-			cfg.Mode, cfg.Listen, cfg.InternalListen, cfg.Protocol.Version, mqttURL, source)
+		fmt.Fprintf(stdout, "config ok: mode=%s listen=%s protocol=%d ws_public_url=%s (%s)\n",
+			cfg.Mode, cfg.Listen, cfg.Protocol.Version, wsURL, source)
 		fmt.Fprintf(stdout, "storage: backend=%s enabled=%t root=%s node=%s s3_bucket=%s s3_region=%s s3_endpoint=%s s3_prefix=%s s3_presign_ttl=%s max_object_bytes=%d max_host_bytes=%d max_node_bytes=%d max_objects=%d max_active_uploads=%d free_space_reserve_bytes=%d retention=%s cleanup_interval=%s\n",
 			cfg.Storage.Backend, cfg.Storage.Enabled, cfg.Storage.RootDir, cfg.Storage.NodeID,
 			cfg.Storage.S3.Bucket, cfg.Storage.S3.Region, cfg.Storage.S3.Endpoint,
@@ -99,15 +99,13 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			cfg.Storage.MaxObjectBytes, cfg.Storage.MaxHostBytes, cfg.Storage.MaxNodeBytes,
 			cfg.Storage.MaxObjects, cfg.Storage.MaxActiveUploads,
 			cfg.Storage.FreeSpaceReserveBytes, cfg.Storage.Retention.D(), cfg.Storage.CleanupInterval.D())
-		fmt.Fprintf(stdout, "transport: profile=%s packet_bytes=%d overhead_bytes=%d envelope_bytes=%d bulk_concurrency=%d reserved_bytes=%d transfer_timeout=%s receive_maximum=%d send_in_flight=%d send_queue_depth=%d send_queue_bytes=%d result_limit_bytes=%d http_max_body_bytes=%d\n",
+		fmt.Fprintf(stdout, "transport: profile=%s packet_bytes=%d overhead_bytes=%d envelope_bytes=%d bulk_concurrency=%d reserved_bytes=%d transfer_timeout=%s result_limit_bytes=%d http_max_body_bytes=%d\n",
 			effective.Profile, effective.PacketBytes, effective.PacketOverheadBytes,
 			effective.EnvelopeBytes, effective.BulkConcurrency, effective.ReservedBytes,
-			effective.TransferTimeout, effective.MaxReceive(), effective.MaxInFlight(),
-			effective.QueueDepth(), effective.QueueBytes(),
+			effective.TransferTimeout,
 			effective.ResultLimitBytes, effective.HTTPBodyBytes)
-		fmt.Fprintf(stdout, "sync: enabled=%t hold=%s report_interval=%s request_timeout=%s push_timeout=%s\n",
-			cfg.External.Sync.Enabled, cfg.External.Sync.Hold.D(), cfg.External.Sync.ReportInterval.D(),
-			cfg.External.Sync.RequestTimeout.D(), cfg.External.Sync.PushTimeout.D())
+		fmt.Fprintf(stdout, "sync: report_interval=%s fresh_window=%s\n",
+			cfg.External.Sync.ReportInterval.D(), cfg.External.Sync.FreshWindow.D())
 		return 0
 	}
 

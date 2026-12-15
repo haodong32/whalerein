@@ -225,12 +225,25 @@ impl HostRouter {
         let (session, payload) = match pending.handshake.finish(&request.body) {
             Ok(result) => result,
             Err(_) => {
+                // Access redelivers a request until its reply is acknowledged.
+                // A retransmitted HELLO must restart the pending handshake
+                // instead of being decoded as a malformed FINISH.
+                let prologue = channel_prologue(
+                    &self.host_id,
+                    request.device_id.as_str(),
+                    &request.channel_id,
+                );
+                if IncomingHello::parse(&prologue, &request.body).is_ok() {
+                    return self
+                        .start_handshake(request, device, peer_key, grant_id)
+                        .await;
+                }
                 return self.reply(
                     &request,
                     OnlineStatus::Rejected,
                     ErrorCode::Unauthorized,
                     "handshake finish rejected",
-                )
+                );
             }
         };
         if !payload.is_empty()
@@ -277,7 +290,6 @@ impl HostRouter {
             &request.channel_id,
             &request.device_id,
             grant_id,
-            request.connection_ref.clone(),
             channel,
             now,
         ) {

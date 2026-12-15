@@ -52,8 +52,8 @@ pub async fn ensure_channel(
 /// Establish the channel over the shared Host connection owner.
 ///
 /// The caller must already have waited for the authorized subscription, so the
-/// Noise messages travel on the same MQTT query/reply lane as session work.
-/// The resulting channel is bound to the broker connection generation that
+/// Noise messages travel on the same WebSocket query/reply lane as session work.
+/// The resulting channel is bound to the WebSocket connection generation that
 /// carried the negotiation; a replacement during negotiation never installs
 /// the old channel.
 #[allow(clippy::too_many_arguments)]
@@ -551,11 +551,11 @@ async fn send_handshake(
         proof_expected: false,
     };
     let Some(connection) = connection else {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             return send_handshake_http(access, request).await;
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             return Err(CoreError::Internal(
                 "Noise establishment requires the shared host connection".into(),
@@ -594,8 +594,8 @@ async fn send_handshake(
 
 /// Test-only handshake over the HTTP request/poll fixture. Production
 /// post-pairing Noise establishment always uses `send_handshake` on the shared
-/// MQTT query lane.
-#[cfg(test)]
+/// WebSocket query lane.
+#[cfg(any(test, feature = "test-support"))]
 async fn send_handshake_http(access: &AccessClient, request: HostRequest) -> CoreResult<Vec<u8>> {
     let receipt = access.submit_request(&request.host_id, &request).await?;
     match OnlineStatus::from_proto(receipt.status) {
@@ -822,7 +822,7 @@ mod fake_host_tests {
         assert_eq!(installed.packet_bytes, 48 * 1024);
         assert_eq!(runtime.host_receive_generation("host-1"), Some(9));
 
-        // Reconnect on the same Host broker connection: the local generation
+        // Reconnect on the same Host WebSocket connection: the local generation
         // advances while the Host channel advertisement keeps generation 9.
         let _second = ensure_channel(
             &runtime,

@@ -39,7 +39,7 @@ produce the full-suite verification record.
 The storage target compiles tagged Go test binaries and publishes the native
 case inventories and authored descriptions before importing its Python module.
 Tests already present in the unit binaries are excluded from the inventory.
-The transport target builds tagged Go broker tests for MQTT packet boundaries,
+The transport target builds tagged Go tests for WebSocket packet boundaries,
 receiver budgets, staged messages, and delivery classes. The Rust Hub fixture
 runs the CLI identity flow against Access and also exercises the Host request
 router against retired epochs and invalid object responses. The identity case
@@ -48,47 +48,21 @@ Hub API as the application owner.
 
 ## Isolation and fixtures
 
-PostgreSQL is acquired once per run for cases that need it. Each DSH-backed
-chain case owns a node-local Access SQLite database, Rust Host state, an isolated
-CLI keyring and a pinned DSH App Server profile. One warm
-Mosquitto line is shared per container by default; transport cases temporarily
-stop it and own a case-scoped broker. Cases that connect a Host or Device also
-start the deferred CONNECT policy callback for those principals. Access's service account authenticates
-locally against the plugin password file, so its startup never waits on its own
-HTTP callback. No case depends on a preceding case's pairing, session, or topic
-namespace.
-Local runs default to one container. CI runs the full suite with two containers.
-`--parallel N` starts N independent containers with deterministic
-`--shard INDEX/COUNT` hash partitions. PostgreSQL, ports,
-processes and schemas stay container-local, so per-case isolation is unchanged
-and sharding excludes no case from the selected suite. With the default shared
-broker, each shard container starts and reuses its own warm broker.
-
-A warm broker is shared by default for local/CI speed:
-
-```bash
-./repo test chain
-WHALEREIN_INTEGRATION_SHARED_BROKER=0 ./repo test chain  # per-case broker
-```
-
-It starts one Mosquitto broker per container and reuses it across cases. MQTT
-clients use clean-start sessions and publications are non-retained, so no case
-inherits subscriptions or retained state; the transport cases stop the warm
-broker and start their case-scoped broker per case. Use the `=0` opt-out while
-investigating broker-state isolation.
-
-Access authenticates locally against the plugin password file and uses a
-case-unique host/client-id namespace, so a shared broker does not couple Access
-startup to its own HTTP callback and cannot reuse another case's session. A
-broker that exits between cases is restarted by the fixture supervisor; its
-plugin state and data directory live on the container tmpfs.
+Each DSH-backed chain case owns a node-local Access SQLite database (with
+in-process WebSocket transport), Rust Host state, an isolated CLI keyring and a
+pinned DSH App Server profile. No case depends on a preceding case's pairing,
+session, or channel namespace. Local runs default to one container. CI runs the
+full suite with two containers. `--parallel N` starts N independent containers
+with deterministic `--shard INDEX/COUNT` hash partitions. Ports, processes and
+databases stay container-local, so per-case isolation is unchanged and sharding
+excludes no case from the selected suite.
 
 Chain, transport and native Host cases share `rust_scenario`. It runs
 the current Rust Host relay with a real App Server profile, the disposable
-model provider, Access on SQLite and the case broker. Owner commands use
+model provider, and Access on SQLite. Owner commands use
 case-local files. Tests use the CLI for public session IDs and the App Server
 for native session IDs. Transport-only certificate failures can use
-`access_scenario` to start Access against an isolated broker.
+`access_scenario` to start an isolated Access instance.
 
 `rust_paired_device` pairs through the selected CLI/Core and
 `rust_session_id` creates a real native session. Each case owns its Rust
@@ -104,7 +78,7 @@ facility fails setup, and readiness waits have explicit deadlines.
 
 `native-dsh` uses the Linux runner and pins DSH to `0.2.2-rc.1`. Use
 `--only` to select an individual case. `--list` collects cases without starting
-DSH, Chromium, PostgreSQL or the broker.
+DSH, Chromium or Access.
 
 The creation and restart case installs the shipped
 [`@whalerein/dsh-app-server`](../../host/plugins/dsh-app-server/README.md)
@@ -133,25 +107,33 @@ fixtures are independent of the native DSH case collection.
 
 The `transport` leaf includes the epoch-6 relay, query-lane and live-class
 cases. `test_relay_transport.py` exercises Access packet sizing, staged
-references, asymmetric hop budgets, and QoS behavior through Mosquitto. Its
+references, asymmetric hop budgets, and reliable/best-effort delivery through Access WebSocket transport. Its
 Rust Host cases verify retired-epoch rejection and invalid payload references
-at the request router. The CLI identity flow uses the Rust Host across the
-broker and checks reference delivery through Access. Access unit tests cover
-the HTTP version and representation checks. `test_relay_authorization.py` adds
-the Broker-level reserved-property rule (a Device-supplied
-`whalerein-connection` is denied while the same query without it is accepted)
-and the directed-reply target rule (a reply targeted at a replaced same-ID
-connection is dropped while the current target is delivered). In the `chain`
-leaf, `test_relay_chain.py` observes the real broker to prove a preview travels
-directly on the Device live topic at QoS 0 with no `whalerein-target` stamp and
-that the retired `h/{host}/live` topic stays empty; a committed message is
-delivered at QoS 1 over a missing preview; and a disconnected live receiver
-does not block a same-Device control send.
+at the request router. The CLI identity flow uses the Rust Host across Access
+WebSocket and checks reference delivery through Access. Access unit tests cover
+the HTTP version and representation checks. `test_relay_authorization.py` verifies
+in-process channel authorization and the directed-reply target rule (a reply
+targeted at a replaced same-ID connection is dropped while the current target is
+delivered). In the `chain` leaf, `test_relay_chain.py` observes the WebSocket
+transport to prove a preview travels directly on the Device live channel as
+best-effort and that the retired `h/{host}/live` channel stays empty; a committed
+message is delivered reliably over a missing preview; and a disconnected live
+receiver does not block a same-Device control send.
 Access unit tests exercise ciphertext directory authorization, quota, and
 expiry. The Host-to-Access reference and exact-bytes resolution case is
 `test_relay_chain.py` in the `chain` leaf. The quota subcase remains explicitly
 unsupported until a measurable Receive Maximum is available; it is reported as a
 skip, never as a pass.
+
+## Durable command lane
+
+Durable command submission, state reads and heartbeat renewal travel over the
+Access WebSocket request lanes (`host/{host}/device/{device}/command|read|heartbeat`
+with replies on `receipt|state|heartbeat-ack`). The container image has no
+protobuf runtime, so `target/debug/request-lane` (built from
+`tests/integration/tools/wsrequestlane`) owns the protobuf encoding and the
+pytest helpers in `ws_lane.py` exchange JSON with it. The helper authenticates
+with the same device credential the retired HTTP submission used.
 
 ## Protocol
 
@@ -179,7 +161,7 @@ an empty shard is valid when N exceeds the selected case count.
 
 N is a resource tradeoff, not a promise of linear scaling. The acceptance VM is
 4 vCPU/8 GB; two to three containers is the recommended range there. Each shard
-still starts PostgreSQL, Mosquitto, DSH and browser tooling, so CPU, memory and image
+still starts PostgreSQL, Access WebSocket transport, DSH and browser tooling, so CPU, memory and image
 build cache contention can dominate and additional shards may not reduce wall
 time. Case durations are uneven, so the slowest shard bounds merged wall time.
 

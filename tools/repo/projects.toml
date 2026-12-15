@@ -5,8 +5,14 @@ path = "crates/crypto"
 kind = "rust"
 
 [[projects]]
+id = "cloud-account"
+depends_on = ["proto"]
+path = "crates/cloud-account"
+kind = "rust"
+
+[[projects]]
 id = "core"
-depends_on = ["proto", "crypto"]
+depends_on = ["proto", "crypto", "cloud-account"]
 path = "crates/core"
 kind = "rust"
 
@@ -69,7 +75,7 @@ kind = "rust"
 
 [[projects]]
 id = "hub-app"
-depends_on = ["hub", "hub-codex", "hub-dsh"]
+depends_on = ["hub", "hub-codex", "hub-dsh", "cloud-account"]
 path = "host/desktop"
 kind = "rust"
 

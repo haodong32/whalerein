@@ -11,7 +11,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [features]
 default = ["keyring"]
-keyring = ["dep:keyring", "dep:directories", "dep:windows-sys"]
+keyring = ["whalerein-cloud-account/keyring"]
 bench = ["dep:hmac"]
 # Test-only fake Access/host fixture for the CLI and Core integration tests.
 test-support = ["whalerein-crypto/protocol-testing"]
@@ -27,6 +27,7 @@ bindgen = ["ffi", "uniffi/cli"]
 
 [dependencies]
 whalerein-crypto.workspace = true
+whalerein-cloud-account.workspace = true
 zeroize = { version = "=1.9.1", features = ["derive"] }
 whalerein-proto = { workspace = true }
 base64 = { workspace = true }
@@ -51,9 +52,10 @@ tokio-util = { workspace = true }
 url = { version = "2", features = ["serde"] }
 uniffi = { version = "0.29", optional = true }
 
-# MQTT 5 is built directly on the rustls version used by rumqttc.
-# Use the same explicitly selected hybrid TLS provider for HTTPS and MQTT.
-rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+# The WebSocket transport shares the same explicitly selected hybrid TLS
+# provider as HTTPS.
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 rustls = { workspace = true, features = ["tls12"] }
 rustls-pemfile = "2"
 
@@ -67,17 +69,6 @@ rustls-platform-verifier = "0.7"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3.6", features = ["apple-native"], optional = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3.6", features = ["windows-native"], optional = true }
-directories = { workspace = true, optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"], optional = true }
-
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"], optional = true }
-
 [dev-dependencies]
 fs4 = { workspace = true }
 directories = { workspace = true }
@@ -90,7 +81,7 @@ tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [[example]]
-name = "mqtt_transport_driver"
+name = "ws_transport_driver"
 required-features = ["protocol-testing"]
 
 [[example]]

@@ -15,8 +15,8 @@ func insertTestPayload(t *testing.T, db *Store, objectID, hostID, deviceID, stat
 	if _, err := db.db.Exec(context.Background(), `INSERT INTO temporary_ciphertext_objects
 		(object_id, node_id, owner_id, host_id, device_id, purpose, state,
 		 reserved_bytes, length_bytes, digest, expires_at, created_at, updated_at)
-		VALUES ($1, 'node-1', 'owner-1', $2, $3, 'PAYLOAD_PURPOSE_RESULT', $4,
-			4, 4, X'00', $5, $6, $6)`,
+		VALUES (?1, 'node-1', 'owner-1', ?2, ?3, 'PAYLOAD_PURPOSE_RESULT', ?4,
+			4, 4, X'00', ?5, ?6, ?6)`,
 		objectID, hostID, deviceID, state, expiresAt, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestCountActiveWorkspaceObjectsTracksReservationLifecycle(t *testing.T) {
 	}
 }
 
-const insertTestChargeSQL = `INSERT INTO object_download_charges (object_id, device_id, expires_at) VALUES ($1, $2, $3)`
+const insertTestChargeSQL = `INSERT INTO object_download_charges (object_id, device_id, expires_at) VALUES (?1, ?2, ?3)`
 
 func insertTestCharge(t *testing.T, db *Store, objectID, deviceID string, expiresAt time.Time) {
 	t.Helper()

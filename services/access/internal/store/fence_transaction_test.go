@@ -476,10 +476,10 @@ func (tx *commitPairingTx) Exec(_ context.Context, sql string, args ...any) (pgc
 		step = "credential-write"
 	case strings.Contains(sql, "INSERT INTO grants"):
 		step = "grant-write"
-	case strings.Contains(sql, "INSERT INTO requests"):
+	case strings.Contains(sql, "INSERT INTO pairing_evidence"):
 		step = "notice-write"
-		if len(args) > 5 {
-			tx.insertedNotice = append([]byte(nil), args[5].([]byte)...)
+		if len(args) > 8 {
+			tx.insertedNotice = append([]byte(nil), args[8].([]byte)...)
 		}
 	case strings.Contains(sql, "UPDATE pairing_operations"):
 		step = "operation-write"
@@ -505,7 +505,7 @@ func (tx *commitPairingTx) QueryRow(_ context.Context, sql string, _ ...any) pgx
 	step := "grant-generation"
 	values := []any{uint64(9)}
 	switch {
-	case strings.Contains(sql, "SELECT clock_timestamp()"):
+	case strings.Contains(sql, "SELECT (unixepoch()*1000)"):
 		step = "deadline"
 		at, tokenExpiry, operationExpiry := tx.databaseNow, tx.tokenExpiry, tx.operationExpiry
 		if at.IsZero() {
@@ -741,7 +741,7 @@ func (tx *saveFenceTx) Exec(_ context.Context, sql string, args ...any) (pgconn.
 func (tx *saveFenceTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	step := "device"
 	var value any = tx.device
-	if strings.Contains(sql, "SELECT clock_timestamp()") {
+	if strings.Contains(sql, "SELECT (unixepoch()*1000)") {
 		step = "deadline"
 		at, tokenExpiry := tx.databaseNow, tx.tokenExpiry
 		if at.IsZero() {

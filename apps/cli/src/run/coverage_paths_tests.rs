@@ -426,7 +426,7 @@ async fn session_show_names_the_cache_source_without_json() {
         "{}",
         fresh.human
     );
-    assert!(fresh.human.contains("Agent: test-agent"));
+    assert!(fresh.human.contains("Agent: DSH · default"));
     assert!(!fresh.human.contains("Source: local cache"));
 }
 
@@ -1080,13 +1080,13 @@ async fn session_list_reuses_a_cached_catalog_for_human_output() {
     let listed = f.run_text(&["session", "list"]).await;
     assert_eq!(listed.exit, 0, "{listed:?}");
     assert!(listed.human.contains("test session"), "{}", listed.human);
-    assert!(listed.human.contains("test-agent"));
+    assert!(listed.human.contains("DSH · default"));
 }
 
 #[tokio::test]
 async fn an_interrupted_connect_reports_cancellation() {
     let f = Fixture::paired().await;
-    f.access.broker.set_admitting(false);
+    f.access.ws.set_admitting(false);
     let outcome = f
         .run_with_interrupt(&["host", "connect", "host-1"], async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1109,7 +1109,7 @@ async fn connect_to_an_offline_host_keeps_the_pairing_and_reports_the_state() {
     let value = outcome.to_json();
     if outcome.exit == 0 {
         assert_eq!(value["data"]["paired"], true, "{value}");
-        assert_eq!(value["data"]["mqtt_ready"], false, "{value}");
+        assert_eq!(value["data"]["ws_ready"], false, "{value}");
         assert!(value["error"]["message"]
             .as_str()
             .unwrap()
@@ -1284,7 +1284,7 @@ async fn finish_host_connect_keeps_a_pairing_that_is_not_yet_reachable() {
     .unwrap();
     let value = outcome.to_json();
     assert_eq!(value["data"]["paired"], true, "{value}");
-    assert_eq!(value["data"]["mqtt_ready"], false, "{value}");
+    assert_eq!(value["data"]["ws_ready"], false, "{value}");
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()

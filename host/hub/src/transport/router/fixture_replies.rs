@@ -1,8 +1,7 @@
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Notify;
 
-use super::{HostResult, HostRouter, OnlineStatus};
+use super::HostRouter;
 
 #[derive(Default)]
 pub(super) struct ReplyDrop {
@@ -12,6 +11,19 @@ pub(super) struct ReplyDrop {
     pair_commit_dropped: usize,
     hold_pair_commit: Option<Arc<Notify>>,
     pair_commit_held: usize,
+}
+
+impl ReplyDrop {
+    /// Consume the pending drop when the finished command matches. The command
+    /// still ran and persisted; only its reply is suppressed.
+    pub(super) fn take_dropped_command(&mut self, command_id: &str) -> bool {
+        if self.command.as_deref() != Some(command_id) {
+            return false;
+        }
+        self.command = None;
+        self.dropped += 1;
+        true
+    }
 }
 
 impl HostRouter {
@@ -48,42 +60,21 @@ impl HostRouter {
     pub fn fixture_held_pair_commit_replies(&self) -> usize {
         self.fixture_reply_drop.lock().unwrap().pair_commit_held
     }
+}
 
-    /// Hold after Host commitment so Access can time out its transient waiter
-    /// and still process the actual late result when the fixture releases it.
-    pub(in crate::transport) async fn fixture_hold_pair_commit_reply(&self, result: &HostResult) {
-        if result.status != OnlineStatus::Succeeded as i32
-            || !result.request_id.starts_with("pair-commit-")
-        {
-            return;
-        }
-        let pending = {
-            let mut state = self.fixture_reply_drop.lock().unwrap();
-            let Some(gate) = state.hold_pair_commit.clone() else {
-                return;
-            };
-            state.pair_commit_held += 1;
-            gate.notified_owned()
+#[cfg(test)]
+mod tests {
+    use super::ReplyDrop;
+
+    #[test]
+    fn a_configured_command_reply_drops_exactly_once() {
+        let mut state = ReplyDrop {
+            command: Some("command-1".into()),
+            ..ReplyDrop::default()
         };
-        let _ = tokio::time::timeout(Duration::from_secs(60), pending).await;
-    }
-
-    pub(in crate::transport) fn fixture_suppress_reply(&self, result: &HostResult) -> bool {
-        if result.status != OnlineStatus::Succeeded as i32 {
-            return false;
-        }
-        let mut drop = self.fixture_reply_drop.lock().unwrap();
-        // Pair commit replies have a request identity but no command ID.
-        // Drop every retry until the test stops the original pairing client.
-        if drop.drop_pair_commit && result.request_id.starts_with("pair-commit-") {
-            drop.pair_commit_dropped += 1;
-            return true;
-        }
-        if result.command_id.is_empty() || drop.command.as_deref() != Some(&result.command_id) {
-            return false;
-        }
-        drop.command.take();
-        drop.dropped += 1;
-        true
+        assert!(!state.take_dropped_command("command-2"));
+        assert!(state.take_dropped_command("command-1"));
+        assert!(!state.take_dropped_command("command-1"));
+        assert_eq!(state.dropped, 1);
     }
 }

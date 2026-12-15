@@ -32,7 +32,7 @@ struct MarkdownTableTests {
         | Check | State |
         | :--- | ---: |
         | HTTPS | ok |
-        | MQTT | failed |
+        | WebSocket | failed |
 
         After the table.
         """

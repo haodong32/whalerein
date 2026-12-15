@@ -65,6 +65,7 @@ ROOT = Path(__file__).resolve().parents[3]
                 "hub-codex",
                 "hub-dsh",
                 "hub-app",
+                "cloud-account",
             },
         ),
         (
@@ -267,6 +268,7 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "access",
         "adapter-jsonrpc",
         "cli",
+        "cloud-account",
         "core",
         "crypto",
         "dsh-app-server",

@@ -1,9 +1,8 @@
 # One-command WhaleRein server stack:
 #   docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 #
-# Services: Mosquitto 2.1.4 (WhaleRein plugin) and one independent Access node.
-# The DSH plugin runs on the DSH host (not in this compose) and connects to the
-# published MQTT port. MQTT is plaintext on loopback and Access is HTTP.
+# Services: one independent Access node serving the HTTPS API and the
+# authenticated WebSocket data plane in-process.
 # Published ports are loopback-only.
 #
 # Object transport is fixed per deployment by WHALEREIN_STORAGE_BACKEND:
@@ -15,36 +14,6 @@
 name: whalerein
 
 services:
-  mosquitto:
-    image: whalerein-mosquitto:local
-    build:
-      context: ../..
-      dockerfile: deploy/docker/mosquitto.Dockerfile
-    container_name: whalerein-mosquitto
-    restart: unless-stopped
-    environment:
-      WHALEREIN_BROKER_PASSWORD: "${WHALEREIN_BROKER_PASSWORD:-dev-broker-password}"
-      WHALEREIN_INTERNAL_TOKEN: "${WHALEREIN_INTERNAL_TOKEN:?set WHALEREIN_INTERNAL_TOKEN}"
-      # Broker PUBLISH ceiling. The packaged brokerPacketLimitBytes is 1 MiB
-      # and every transport profile packet budget must not exceed it. The
-      # entrypoint renders the mounted config from this value.
-      WHALEREIN_MQTT_MAX_PACKET_SIZE: "${WHALEREIN_MQTT_MAX_PACKET_SIZE:-1048576}"
-    ports:
-      - "127.0.0.1:1883:1883"
-    volumes:
-      - "../mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro"
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
-      start_period: 10s
-
   access:
     image: whalerein-access:local
     build:
@@ -56,8 +25,6 @@ services:
       WHALEREIN_DATABASE_PATH: "/var/lib/whalerein/data/access.db"
       WHALEREIN_ADMIN_TOKEN: "${WHALEREIN_ADMIN_TOKEN:-dev-admin-token}"
       WHALEREIN_HOST_PROVISIONING_TOKEN: "${WHALEREIN_HOST_PROVISIONING_TOKEN:-dev-host-token}"
-      WHALEREIN_BROKER_PASSWORD: "${WHALEREIN_BROKER_PASSWORD:-dev-broker-password}"
-      WHALEREIN_INTERNAL_TOKEN: "${WHALEREIN_INTERNAL_TOKEN:?set WHALEREIN_INTERNAL_TOKEN}"
       # Must match the Host/client transport profile. Access fails startup on
       # an unknown or invalid profile, and derives HTTP result bounds from it.
       WHALEREIN_TRANSPORT_PROFILE: "${WHALEREIN_TRANSPORT_PROFILE:-default}"
@@ -75,7 +42,6 @@ services:
       WHALEREIN_S3_SESSION_TOKEN: "${WHALEREIN_S3_SESSION_TOKEN:-}"
     ports:
       - "127.0.0.1:8080:8080"
-      - "127.0.0.1:8081:8081"
     volumes:
       - ../compose/access.yaml:/etc/whalerein/access.yaml:ro
       # One node-local durable volume. SQLite holds grants, pairing state,

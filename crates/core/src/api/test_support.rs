@@ -84,6 +84,12 @@ impl MockServer {
         }
     }
 
+    /// Stop accepting connections so callers observe a transport failure.
+    #[cfg(test)]
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+
     #[cfg(test)]
     pub async fn start_tls(handler: Handler) -> (Self, Vec<u8>) {
         use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -329,6 +335,64 @@ pub struct HistoryReadGate {
 }
 
 /// Canonical runtime snapshot fixture served by the fake Host.
+/// The source agent every fake Host advertises by default.
+pub const DEFAULT_FAKE_SOURCE_AGENT: &str = "test-agent";
+
+/// Build one live approval whose public `wehalerein/v2/approval` digest matches
+/// its own displayed facts. A routed client re-reads the approval and verifies
+/// this digest before dispatching a decision, so every approval fixture that a
+/// test resolves must be built (or resealed) this way.
+pub fn live_approval(
+    approval_id: &str,
+    session_id: &str,
+    state: whalerein_proto::ApprovalState,
+    version: i64,
+    expires_at_unix_ms: i64,
+) -> whalerein_proto::Approval {
+    let mut approval = whalerein_proto::Approval {
+        approval_id: approval_id.into(),
+        session_id: session_id.into(),
+        tool_name: "fixture".into(),
+        call_id: format!("call-{approval_id}"),
+        reason: "review".into(),
+        version,
+        expires_at_unix_ms,
+        state: state as i32,
+        decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
+        instance_id: DEFAULT_FAKE_SOURCE_AGENT.into(),
+        review_action: "Change one file".into(),
+        review_target: "Sources/App.swift".into(),
+        review_impact: "Replaces the selected file content.".into(),
+        review_availability: whalerein_proto::ApprovalReviewAvailability::ApprovalReviewComplete
+            as i32,
+        ..Default::default()
+    };
+    seal_approval(&mut approval);
+    approval
+}
+
+/// Recompute the public digest after a fixture mutates displayed facts. The
+/// availability label mapping is the same one `ApprovalInfo::from` uses.
+pub fn seal_approval(approval: &mut whalerein_proto::Approval) {
+    if approval.instance_id.is_empty() {
+        approval.instance_id = DEFAULT_FAKE_SOURCE_AGENT.into();
+    }
+    approval.digest = crate::security::approval_digest(
+        &approval.approval_id,
+        &approval.session_id,
+        &approval.tool_name,
+        &approval.call_id,
+        &approval.reason,
+        &approval.review_action,
+        &approval.review_target,
+        &approval.review_impact,
+        crate::conversation::review_availability_token(approval.review_availability),
+        approval.version,
+        approval.expires_at_unix_ms,
+    )
+    .to_vec();
+}
+
 pub fn default_runtime_snapshot_json() -> String {
     serde_json::json!({
         "schema_version": 2,
@@ -604,7 +668,14 @@ pub struct FakeHost {
     pub settled_error_code: Option<ErrorCode>,
     pub request_traces: Vec<String>,
     pairing: Option<HandshakeSession>,
-    pending_noise: Option<HandshakeSession>,
+    /// One in-flight channel handshake per negotiation id. A Device retries an
+    /// unchanged request (at-least-once HTTP) and may overlap handshakes for
+    /// two channels, so state must be keyed by channel rather than consumed as
+    /// a single slot.
+    pending_noise: HashMap<String, HandshakeSession>,
+    /// Completed handshake responses keyed by request id. Retrying a request
+    /// must return the exact earlier response without advancing the responder.
+    handshake_responses: HashMap<String, (OnlineStatus, Vec<u8>)>,
     channel: Option<SecureChannel>,
     device_id: Option<String>,
     requests: HashMap<String, RequestState>,
@@ -866,10 +937,10 @@ impl FakeHost {
             reject_channel_handshakes: false,
             handshake_rejection: None,
             channel_capabilities: None,
-            routing_version: 0,
+            routing_version: crate::runtime::ROUTING_VERSION,
             last_hello_routing_version: 0,
             sources: vec![whalerein_proto::SourceInstance {
-                agent_id: "test-agent".into(),
+                agent_id: DEFAULT_FAKE_SOURCE_AGENT.into(),
                 name: "DSH · default".into(),
                 product: "dsh".into(),
                 status: "ready".into(),
@@ -958,7 +1029,8 @@ impl FakeHost {
             settled_error_code: None,
             request_traces: Vec::new(),
             pairing: None,
-            pending_noise: None,
+            pending_noise: HashMap::new(),
+            handshake_responses: HashMap::new(),
             channel: None,
             device_id: None,
             requests: HashMap::new(),
@@ -1126,7 +1198,7 @@ impl FakeHost {
 
     pub fn drop_channel(&mut self) {
         self.channel = None;
-        self.pending_noise = None;
+        self.pending_noise.clear();
     }
 
     fn lifecycle_receipt(
@@ -1319,7 +1391,7 @@ impl FakeHost {
                     Ok(noise) => noise,
                     Err(_) => return error_response(500, ErrorCode::Internal, "noise failed"),
                 };
-                let payload = match noise.read(&claim.noise_message) {
+                let payload = match noise.read(&claim.handshake_message) {
                     Ok(payload) => payload,
                     Err(_) => return error_response(400, ErrorCode::InvalidArgument, "bad msg1"),
                 };
@@ -1345,7 +1417,7 @@ impl FakeHost {
                         claim_id: claim.claim_id,
                         host_id: self.host_id.clone(),
                         phase: PairingPhase::Hello as i32,
-                        noise_message: message,
+                        handshake_message: message,
                         host_public_key: self.identity.public_key()[..32].to_vec(),
                         host_pq_public_key: self.identity.public_key()[32..].to_vec(),
                         host_fingerprint: crate::security::fingerprint(self.identity.public_key()),
@@ -1361,7 +1433,7 @@ impl FakeHost {
                     Some(noise) => noise,
                     None => return error_response(409, ErrorCode::Conflict, "no hello"),
                 };
-                let payload = match noise.read(&claim.noise_message) {
+                let payload = match noise.read(&claim.handshake_message) {
                     Ok(payload) => payload,
                     Err(_) => return error_response(400, ErrorCode::InvalidArgument, "bad msg3"),
                 };
@@ -1555,12 +1627,18 @@ impl FakeHost {
     }
 
     fn handshake(&mut self, request: &HostRequest) -> Result<(OnlineStatus, Vec<u8>), ErrorCode> {
+        // An at-least-once retry of the same request must observe the exact
+        // response the Host already produced, not re-enter the responder state
+        // machine. This also keeps a lost receipt from advancing the handshake.
+        if let Some(response) = self.handshake_responses.get(&request.request_id) {
+            return Ok(response.clone());
+        }
         self.channel_handshake_steps += 1;
         if self.reject_channel_handshakes {
             return Err(ErrorCode::Unauthorized);
         }
         let prologue = channel_prologue(&request.host_id, &request.device_id, &request.channel_id);
-        if let Some(mut noise) = self.pending_noise.take() {
+        if let Some(mut noise) = self.pending_noise.remove(&request.channel_id) {
             let payload = noise
                 .read(&request.body)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
@@ -1580,7 +1658,10 @@ impl FakeHost {
             if let Some(channel) = self.channel.as_ref() {
                 channel.publish_state_for_test();
             }
-            return Ok((OnlineStatus::Succeeded, Vec::new()));
+            let response = (OnlineStatus::Succeeded, Vec::new());
+            self.handshake_responses
+                .insert(request.request_id.clone(), response.clone());
+            return Ok(response);
         }
 
         let mut noise = HandshakeSession::responder(&self.identity, &prologue)
@@ -1626,8 +1707,11 @@ impl FakeHost {
         let message = noise
             .write(&ready.encode_to_vec())
             .map_err(|_| ErrorCode::Internal)?;
-        self.pending_noise = Some(noise);
-        Ok((OnlineStatus::Succeeded, message))
+        self.pending_noise.insert(request.channel_id.clone(), noise);
+        let response = (OnlineStatus::Succeeded, message);
+        self.handshake_responses
+            .insert(request.request_id.clone(), response.clone());
+        Ok(response)
     }
 
     fn query(&mut self, request: &HostRequest) -> Result<Vec<u8>, ErrorCode> {
@@ -2559,46 +2643,49 @@ fn error_response(status: u16, code: ErrorCode, message: &str) -> MockResponse {
     )
 }
 
-/// An in-process MQTT 5 broker for the fake Access/Host pair.
+/// An in-process WebSocket relay for the fake Access/Host pair.
 ///
-/// The HTTP fixture cannot serve the epoch-6 query lane. This broker accepts
+/// The HTTP fixture cannot serve the epoch-6 query lane. This WebSocket server accepts
 /// the device connection, acknowledges its subscriptions, routes each `query`
 /// PUBLISH to the same `FakeHost` used by the HTTP fixture, and publishes the
-/// correlated `HostResult` on the device reply topic with MQTT 5 Correlation
+/// correlated `HostResult` on the device reply topic with WebSocket Correlation
 /// Data, Response Topic and Message Expiry semantics. Tests can also publish
 /// control events, previews and notices into the subscribed device session.
-pub struct FakeBroker {
+pub struct FakeWs {
     url: String,
-    shared: Arc<BrokerShared>,
+    shared: Arc<WsShared>,
 }
 
-struct BrokerShared {
+struct WsShared {
     host: Arc<Mutex<FakeHost>>,
     admitting: tokio::sync::watch::Sender<bool>,
-    state: Mutex<BrokerState>,
+    state: Mutex<WsState>,
     ready: tokio::sync::Notify,
 }
 
-struct BrokerState {
+struct WsState {
     next_conn: u64,
     next_pkid: u16,
-    connections: HashMap<u64, BrokerConn>,
+    connections: HashMap<u64, WsConn>,
 }
 
-struct BrokerConn {
+struct WsConn {
     filters: Vec<String>,
     outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    target: String,
 }
 
-impl FakeBroker {
+impl FakeWs {
     pub async fn start(host: Arc<Mutex<FakeHost>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("mqtt://{}", listener.local_addr().unwrap());
-        let shared = Arc::new(BrokerShared {
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            crate::access::ws::WS_PATH
+        );
+        let shared = Arc::new(WsShared {
             host,
             admitting: tokio::sync::watch::channel(true).0,
-            state: Mutex::new(BrokerState {
+            state: Mutex::new(WsState {
                 next_conn: 1,
                 next_pkid: 1,
                 connections: HashMap::new(),
@@ -2613,7 +2700,7 @@ impl FakeBroker {
                 };
                 let shared = accept.clone();
                 tokio::spawn(async move {
-                    serve_broker_connection(shared, stream).await;
+                    serve_ws_connection(shared, stream).await;
                 });
             }
         });
@@ -2628,17 +2715,10 @@ impl FakeBroker {
         self.shared.admitting.send_replace(admitting);
     }
 
-    /// Wait until one device session has acknowledged its reply subscription.
+    /// Wait until one device session has connected.
     pub async fn wait_ready(&self) {
         loop {
-            let ready = self
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .connections
-                .values()
-                .any(|conn| conn.filters.iter().any(|filter| filter.ends_with("/reply")));
+            let ready = !self.shared.state.lock().unwrap().connections.is_empty();
             if ready {
                 return;
             }
@@ -2646,213 +2726,301 @@ impl FakeBroker {
         }
     }
 
-    fn publish_to_subscribers(&self, topic: &str, qos: u8, payload: Vec<u8>) {
+    fn publish_to_subscribers(&self, channel: &str, reliable: bool, payload: Vec<u8>) {
         let mut senders = Vec::new();
-        let mut pkids = Vec::new();
+        let mut ids = Vec::new();
         {
             let mut state = self.shared.state.lock().unwrap();
             let matching: Vec<_> = state
                 .connections
                 .values()
-                .filter(|conn| conn.filters.iter().any(|filter| filter == topic))
+                .filter(|conn| {
+                    conn.filters.is_empty() || conn.filters.iter().any(|filter| filter == channel)
+                })
                 .map(|conn| conn.outgoing.clone())
                 .collect();
             for outgoing in matching {
                 state.next_pkid = state.next_pkid.wrapping_add(1).max(1);
                 senders.push(outgoing);
-                pkids.push(state.next_pkid);
+                ids.push(state.next_pkid);
             }
         }
-        for (tx, pkid) in senders.into_iter().zip(pkids) {
-            let _ = tx.send(broker_publish(topic, qos, payload.clone(), pkid, None));
+        for (tx, id) in senders.into_iter().zip(ids) {
+            let frame = ws_frame(
+                crate::access::ws::FrameType::Deliver,
+                if reliable {
+                    crate::access::ws::FLAG_RELIABLE
+                } else {
+                    crate::access::ws::FLAG_BEST_EFFORT
+                },
+                channel,
+                Vec::new(),
+                payload.clone(),
+                if reliable { u64::from(id) } else { 0 },
+            );
+            let _ = tx.send(frame);
         }
     }
 
-    /// Publish one control-class event envelope to the device event topic.
+    /// Publish one control-class event envelope to the device event channel.
     pub fn publish_event(&self, envelope: &whalerein_proto::EventEnvelope) {
-        let topic = crate::access::device_event_topic(&envelope.host_id, &envelope.device_id);
-        self.publish_to_subscribers(&topic, 1, envelope.encode_to_vec());
+        let channel = crate::access::device_event_channel(&envelope.host_id, &envelope.device_id);
+        self.publish_to_subscribers(&channel, true, envelope.encode_to_vec());
     }
 
-    /// Publish one live-class preview envelope to the device live topic.
+    /// Publish one live-class preview envelope to the device live channel.
     pub fn publish_live(&self, envelope: &whalerein_proto::EventEnvelope) {
-        let topic = crate::access::device_live_topic(&envelope.host_id, &envelope.device_id);
-        self.publish_to_subscribers(&topic, 0, envelope.encode_to_vec());
+        let channel = crate::access::device_live_channel(&envelope.host_id, &envelope.device_id);
+        self.publish_to_subscribers(&channel, false, envelope.encode_to_vec());
     }
 
-    /// Publish one packet-sized result notice to the device notice topic.
+    /// Publish one packet-sized result notice to the device notice channel.
     pub fn publish_notice(&self, notice: &whalerein_proto::RequestStateNotice) {
-        let topic = crate::access::device_notice_topic(&notice.host_id, &notice.device_id);
-        self.publish_to_subscribers(&topic, 1, notice.encode_to_vec());
+        let channel = crate::access::device_notice_channel(&notice.host_id, &notice.device_id);
+        self.publish_to_subscribers(&channel, true, notice.encode_to_vec());
     }
 }
 
-fn broker_publish(
-    topic: &str,
-    qos: u8,
-    payload: Vec<u8>,
-    pkid: u16,
-    properties: Option<rumqttc::v5::mqttbytes::v5::PublishProperties>,
+/// Encode one test frame with the production codec.
+fn ws_frame(
+    kind: crate::access::ws::FrameType,
+    flags: u16,
+    channel: &str,
+    correlation: Vec<u8>,
+    body: Vec<u8>,
+    message_id: u64,
 ) -> Vec<u8> {
-    use rumqttc::v5::mqttbytes::v5::{Packet, Publish};
-    use rumqttc::v5::mqttbytes::QoS;
-    let qos = match qos {
-        1 => QoS::AtLeastOnce,
-        _ => QoS::AtMostOnce,
-    };
-    let mut publish = Publish::new(topic, qos, payload, properties);
-    if qos == QoS::AtLeastOnce {
-        publish.pkid = pkid;
+    crate::access::ws::Frame {
+        kind: Some(kind),
+        flags,
+        message_id,
+        channel: channel.to_owned(),
+        correlation,
+        body,
+        ..Default::default()
     }
-    let mut bytes = bytes::BytesMut::new();
-    Packet::Publish(publish).write(&mut bytes, None).unwrap();
-    bytes.to_vec()
+    .encode()
+    .expect("fixture frame")
 }
 
-async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::TcpStream) {
-    use rumqttc::v5::mqttbytes::v5::Packet;
-    use tokio::io::AsyncWriteExt;
-
-    let (mut reader, mut writer) = stream.into_split();
+async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStream) {
+    use futures_util::SinkExt;
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let socket = accept_ws_socket(stream).await;
+    let (mut sink, mut incoming) = socket.split();
     let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         while let Some(bytes) = outgoing_rx.recv().await {
-            if writer.write_all(&bytes).await.is_err() {
+            if sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
                 return;
             }
         }
     });
 
-    let mut conn_id: Option<u64> = None;
-    let mut buffer = bytes::BytesMut::new();
-    loop {
-        let packet = loop {
-            if let Ok(packet) = Packet::read(&mut buffer, None) {
-                break packet;
+    let mut admitting = shared.admitting.subscribe();
+    if admitting.wait_for(|ready| *ready).await.is_err() {
+        writer.abort();
+        return;
+    }
+    let id = {
+        let mut state = shared.state.lock().unwrap();
+        let id = state.next_conn;
+        state.next_conn = state.next_conn.saturating_add(1);
+        state.connections.insert(
+            id,
+            WsConn {
+                filters: Vec::new(),
+                outgoing: outgoing.clone(),
+            },
+        );
+        id
+    };
+    shared.ready.notify_waiters();
+    while let Some(message) = incoming.next().await {
+        let Ok(WsMessage::Binary(bytes)) = message else {
+            if matches!(message, Ok(WsMessage::Close(_)) | Err(_)) {
+                break;
             }
-            if reader.read_buf(&mut buffer).await.unwrap_or(0) == 0 {
-                return;
-            }
+            continue;
         };
-        match packet {
-            Packet::Connect(..) => {
-                let mut admitting = shared.admitting.subscribe();
-                if admitting.wait_for(|ready| *ready).await.is_err() {
-                    return;
+        let Ok(frame) = crate::access::ws::Frame::decode(&bytes) else {
+            break;
+        };
+        match frame.kind {
+            Some(crate::access::ws::FrameType::Subscribe) => {
+                let mut state = shared.state.lock().unwrap();
+                if let Some(conn) = state.connections.get_mut(&id) {
+                    conn.filters.push(frame.channel.clone());
                 }
-                let id = {
-                    let mut state = shared.state.lock().unwrap();
-                    let id = state.next_conn;
-                    state.next_conn = state.next_conn.saturating_add(1);
-                    state.connections.insert(
-                        id,
-                        BrokerConn {
-                            filters: Vec::new(),
-                            outgoing: outgoing.clone(),
-                            target: format!("0123456789abcdef:{id}"),
-                        },
-                    );
-                    id
-                };
-                conn_id = Some(id);
-                let _ = outgoing.send(vec![0x20, 3, 0, 0, 0]);
-            }
-            Packet::Subscribe(subscription) => {
-                let mut codes = Vec::new();
-                if let Some(id) = conn_id {
-                    let mut state = shared.state.lock().unwrap();
-                    if let Some(conn) = state.connections.get_mut(&id) {
-                        for filter in &subscription.filters {
-                            conn.filters.push(filter.path.clone());
-                            // Every granted subscription is QoS 1-capable in
-                            // the fake; the client still receives QoS 0 live
-                            // payloads because the broker publishes them at 0.
-                            codes.push(0u8);
-                        }
-                    }
-                }
-                let [high, low] = subscription.pkid.to_be_bytes();
-                // MQTT 5 SUBACK adds a zero-length property block between the
-                // packet identity and the reason codes.
-                let mut ack = vec![0x90, (3 + codes.len()) as u8, high, low, 0];
-                ack.extend(codes);
-                let _ = outgoing.send(ack);
                 shared.ready.notify_waiters();
             }
-            Packet::Publish(publish) => {
-                if publish.qos == rumqttc::v5::mqttbytes::QoS::AtLeastOnce {
-                    let [high, low] = publish.pkid.to_be_bytes();
-                    // MQTT 5 PUBACK: packet identity, success reason code and a
-                    // zero-length property block.
-                    let _ = outgoing.send(vec![0x40, 4, high, low, 0, 0]);
-                }
-                let topic = String::from_utf8_lossy(&publish.topic).into_owned();
-                if topic.ends_with("/ready") {
-                    continue;
-                }
-                if !topic.ends_with("/query") {
-                    continue;
-                }
-                let Ok(request) = HostRequest::decode(publish.payload.clone()) else {
-                    continue;
-                };
-                let Some(target) = conn_id.and_then(|id| {
-                    shared
-                        .state
+            Some(crate::access::ws::FrameType::Publish) => {
+                if frame.channel.ends_with("/read") {
+                    let Ok(request_id) = String::from_utf8(frame.correlation.clone()) else {
+                        continue;
+                    };
+                    let state = shared
+                        .host
                         .lock()
                         .unwrap()
-                        .connections
-                        .get(&id)
-                        .map(|conn| conn.target.clone())
-                }) else {
+                        .requests
+                        .get(&request_id)
+                        .cloned();
+                    if let Some(state) = state {
+                        let reply_channel =
+                            crate::access::device_state_channel(&state.host_id, &state.device_id);
+                        let message_id = {
+                            let mut inner = shared.state.lock().unwrap();
+                            inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                            inner.next_pkid
+                        };
+                        let bytes = ws_frame(
+                            crate::access::ws::FrameType::Deliver,
+                            crate::access::ws::FLAG_RELIABLE,
+                            &reply_channel,
+                            request_id.into_bytes(),
+                            state.encode_to_vec(),
+                            u64::from(message_id),
+                        );
+                        let _ = outgoing.send(bytes);
+                    }
+                    continue;
+                }
+                if frame.channel.ends_with("/heartbeat") {
+                    let reply_channel = match frame.channel.rsplit_once("/device/") {
+                        Some((prefix, rest)) => {
+                            let device = rest.trim_end_matches("/heartbeat");
+                            format!("{prefix}/device/{device}/heartbeat-ack")
+                        }
+                        None => continue,
+                    };
+                    let message_id = {
+                        let mut inner = shared.state.lock().unwrap();
+                        inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                        inner.next_pkid
+                    };
+                    let bytes = ws_frame(
+                        crate::access::ws::FrameType::Deliver,
+                        crate::access::ws::FLAG_RELIABLE,
+                        &reply_channel,
+                        frame.correlation.clone(),
+                        Vec::new(),
+                        u64::from(message_id),
+                    );
+                    let _ = outgoing.send(bytes);
+                    continue;
+                }
+                if frame.channel.ends_with("/command") {
+                    let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
+                        continue;
+                    };
+                    let (receipt, state) = {
+                        let mut host = shared.host.lock().unwrap();
+                        if !host.host_online {
+                            let state = RequestState {
+                                request_id: request.request_id.clone(),
+                                host_id: request.host_id.clone(),
+                                device_id: request.device_id.clone(),
+                                status: OnlineStatus::HostOffline as i32,
+                                command_id: request.command_id.clone(),
+                                payload_digest: request.payload_digest.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                                ..Default::default()
+                            };
+                            host.requests
+                                .insert(request.request_id.clone(), state.clone());
+                            let receipt = RequestReceipt {
+                                request_id: request.request_id.clone(),
+                                status: OnlineStatus::HostOffline as i32,
+                                command_id: request.command_id.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                            };
+                            (receipt, state)
+                        } else {
+                            let (status, body) = match host.command(&request) {
+                                Ok((status, body)) => (status, body),
+                                Err(_) => (OnlineStatus::Rejected, Vec::new()),
+                            };
+                            let state = RequestState {
+                                request_id: request.request_id.clone(),
+                                host_id: request.host_id.clone(),
+                                device_id: request.device_id.clone(),
+                                status: status as i32,
+                                command_id: request.command_id.clone(),
+                                payload_digest: request.payload_digest.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                                result_body: body,
+                                ..Default::default()
+                            };
+                            host.requests
+                                .insert(request.request_id.clone(), state.clone());
+                            let receipt = RequestReceipt {
+                                request_id: request.request_id.clone(),
+                                status: status as i32,
+                                command_id: request.command_id.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                            };
+                            (receipt, state)
+                        }
+                    };
+                    let _ = state;
+                    if shared.host.lock().unwrap().drop_command_receipts {
+                        continue;
+                    }
+                    let reply_channel =
+                        crate::access::device_receipt_channel(&request.host_id, &request.device_id);
+                    let message_id = {
+                        let mut inner = shared.state.lock().unwrap();
+                        inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                        inner.next_pkid
+                    };
+                    let bytes = ws_frame(
+                        crate::access::ws::FrameType::Deliver,
+                        crate::access::ws::FLAG_RELIABLE,
+                        &reply_channel,
+                        request.request_id.clone().into_bytes(),
+                        receipt.encode_to_vec(),
+                        u64::from(message_id),
+                    );
+                    let _ = outgoing.send(bytes);
+                    continue;
+                }
+                if !frame.channel.ends_with("/query") {
+                    continue;
+                }
+                let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
                     continue;
                 };
                 let (result, delay_ms, history_gate) = {
                     let mut host = shared.host.lock().unwrap();
-                    let (result, delay_ms) = broker_answer(&mut host, &request);
+                    let (result, delay_ms) = ws_answer(&mut host, &request);
                     (result, delay_ms, host.pending_history_gate.take())
                 };
                 if delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
-                let properties = publish.properties.clone();
-                let reply_topic = properties
-                    .as_ref()
-                    .and_then(|properties| properties.response_topic.clone())
-                    .unwrap_or_else(|| {
-                        crate::access::device_reply_topic(&request.host_id, &request.device_id)
-                    });
-                let expiry = properties
-                    .as_ref()
-                    .and_then(|properties| properties.message_expiry_interval);
-                let reply_properties = rumqttc::v5::mqttbytes::v5::PublishProperties {
-                    response_topic: None,
-                    correlation_data: Some(bytes::Bytes::from(
-                        request.request_id.clone().into_bytes(),
-                    )),
-                    message_expiry_interval: expiry,
-                    user_properties: vec![(
-                        crate::access::TARGET_PROPERTY.to_owned(),
-                        target.clone(),
-                    )],
-                    ..Default::default()
-                };
+                let reply_channel =
+                    crate::access::device_reply_channel(&request.host_id, &request.device_id);
+                let deadline = frame.deadline_unix_ms;
                 let reply_state = shared.clone();
                 let reply_sender = outgoing.clone();
                 let send_reply = move || {
-                    let pkid = {
+                    let message_id = {
                         let mut state = reply_state.state.lock().unwrap();
                         state.next_pkid = state.next_pkid.wrapping_add(1).max(1);
                         state.next_pkid
                     };
-                    let bytes = broker_publish(
-                        &reply_topic,
-                        1,
+                    let bytes = ws_frame(
+                        crate::access::ws::FrameType::Deliver,
+                        crate::access::ws::FLAG_RELIABLE,
+                        &reply_channel,
+                        request.request_id.as_bytes().to_vec(),
                         result.encode_to_vec(),
-                        pkid,
-                        Some(reply_properties),
+                        u64::from(message_id),
                     );
                     let _ = reply_sender.send(bytes);
+                    let _ = deadline;
                 };
                 if let Some(gate) = history_gate {
                     tokio::spawn(async move {
@@ -2864,32 +3032,192 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                     send_reply();
                 }
             }
-            Packet::PingReq(_) => {
-                let _ = outgoing.send(vec![0xD0, 0]);
-            }
-            Packet::Disconnect(_) => break,
             _ => {}
         }
     }
-    if let Some(id) = conn_id {
-        shared.state.lock().unwrap().connections.remove(&id);
+    shared.state.lock().unwrap().connections.remove(&id);
+    writer.abort();
+}
+
+/// A server-side WebSocket peer that answers the device query lane.
+///
+/// The peer decodes every inbound frame. A query publication is answered with
+/// a rejected result so a caller observes a definite, bounded outcome instead
+/// of waiting for a reply the fixture never sends. Every other frame is
+/// forwarded to the test.
+pub struct TestWsPeer {
+    out: tokio::sync::mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>,
+    frames: tokio::sync::mpsc::UnboundedReceiver<crate::access::ws::Frame>,
+    _reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestWsPeer {
+    fn drop(&mut self) {
+        // Closing the peer closes the socket: the outbound sender is dropped
+        // with the struct, and the reader must stop holding the read half.
+        self._reader.abort();
     }
+}
+
+/// Accept the WebSocket handshake and start the query responder.
+pub async fn accept_ws_peer(stream: tokio::net::TcpStream) -> TestWsPeer {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let socket = accept_ws_socket(stream).await;
+    let (mut sink, mut stream) = socket.split();
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+    let (frames_tx, frames) = tokio::sync::mpsc::unbounded_channel();
+    let outbound = out.clone();
+    tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            if sink.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(message) = stream.next().await {
+            match message {
+                Ok(WsMessage::Binary(bytes)) => {
+                    let Ok(frame) = crate::access::ws::Frame::decode(&bytes) else {
+                        break;
+                    };
+                    if matches!(frame.kind, Some(crate::access::ws::FrameType::Publish))
+                        && frame.channel.ends_with("/query")
+                    {
+                        let reply_channel =
+                            frame.channel.trim_end_matches("/query").to_owned() + "/reply";
+                        let result = whalerein_proto::HostResult {
+                            request_id: String::from_utf8_lossy(&frame.correlation).into_owned(),
+                            status: whalerein_proto::OnlineStatus::Rejected as i32,
+                            error_code: whalerein_proto::ErrorCode::Unavailable as i32,
+                            relay_version: crate::access::transport::RELAY_EPOCH_V6,
+                            ..Default::default()
+                        };
+                        let reply = crate::access::ws::Frame {
+                            kind: Some(crate::access::ws::FrameType::Deliver),
+                            flags: crate::access::ws::FLAG_RELIABLE,
+                            message_id: 1,
+                            channel: reply_channel,
+                            correlation: frame.correlation.clone(),
+                            body: result.encode_to_vec(),
+                            ..Default::default()
+                        };
+                        let Ok(bytes) = reply.encode() else { break };
+                        if outbound.send(WsMessage::Binary(bytes.into())).is_err() {
+                            break;
+                        }
+                    } else if frames_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+                Ok(WsMessage::Ping(payload)) => {
+                    if outbound.send(WsMessage::Pong(payload)).is_err() {
+                        break;
+                    }
+                }
+                Ok(WsMessage::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    TestWsPeer {
+        out,
+        frames,
+        _reader: reader,
+    }
+}
+
+async fn accept_ws_socket(
+    stream: tokio::net::TcpStream,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    #[allow(clippy::result_large_err)]
+    let callback = |_request: &Request, mut response: Response| {
+        response.headers_mut().insert(
+            "sec-websocket-protocol",
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                crate::access::ws::WS_SUBPROTOCOL,
+            ),
+        );
+        Ok::<Response, ErrorResponse>(response)
+    };
+    tokio_tungstenite::accept_hdr_async(stream, callback)
+        .await
+        .expect("websocket handshake")
+}
+
+/// Read one forwarded frame.
+pub async fn next_frame(peer: &mut TestWsPeer) -> crate::access::ws::Frame {
+    peer.frames.recv().await.expect("websocket peer closed")
+}
+
+/// Read one forwarded frame, or `None` once the client closed.
+pub async fn next_frame_or_closed(peer: &mut TestWsPeer) -> Option<crate::access::ws::Frame> {
+    peer.frames.recv().await
+}
+
+/// Complete the device handshake. Access auto-subscribes all fixed device
+/// channels during the `?host_id=<id>` HTTP upgrade, so the client sends zero
+/// post-upgrade handshake frames.
+pub async fn complete_device_handshake(_peer: &mut TestWsPeer) {}
+
+/// Send one delivery for a channel.
+pub async fn deliver(
+    peer: &mut TestWsPeer,
+    channel: &str,
+    correlation: Vec<u8>,
+    body: Vec<u8>,
+    reliable: bool,
+    message_id: u64,
+) {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let frame = crate::access::ws::Frame {
+        kind: Some(crate::access::ws::FrameType::Deliver),
+        flags: if reliable {
+            crate::access::ws::FLAG_RELIABLE
+        } else {
+            crate::access::ws::FLAG_BEST_EFFORT
+        },
+        message_id,
+        channel: channel.to_owned(),
+        correlation,
+        body,
+        ..Default::default()
+    };
+    peer.out
+        .send(WsMessage::Binary(frame.encode().expect("frame").into()))
+        .expect("deliver");
+}
+
+/// Close the peer with a library close code.
+pub async fn close_peer(peer: &mut TestWsPeer, code: u16) {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    peer.out
+        .send(WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::Library(code),
+            reason: "fixture".into(),
+        })))
+        .expect("close");
 }
 
 /// Answer one query-lane request through the same dispatch surface the HTTP
 /// fixture uses, then translate the recorded outcome into a `HostResult`.
-fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::HostResult, u64) {
-    // The fake Host models one Host availability for both HTTP and the broker
+fn ws_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::HostResult, u64) {
+    // The fake Host models one Host availability for both HTTP and the relay
     // lane. An offline Host rejects the query lane before dispatch so a client
     // reports host_offline instead of waiting for an uncertain command.
     if !host.host_online {
-        let mut result = broker_error_result(request, ErrorCode::Unavailable);
+        let mut result = ws_error_result(request, ErrorCode::Unavailable);
         result.status = OnlineStatus::HostOffline as i32;
         return (result, 0);
     }
     let body = match serde_json::to_vec(request) {
         Ok(body) => body,
-        Err(_) => return (broker_error_result(request, ErrorCode::InvalidArgument), 0),
+        Err(_) => return (ws_error_result(request, ErrorCode::InvalidArgument), 0),
     };
     let response = host.host_request(&request.host_id, &body);
     let delay_ms = response.delay_ms;
@@ -2917,7 +3245,7 @@ fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto
     };
     let Some((status, result_body, error_code, command_id, channel_id, payload_digest)) = outcome
     else {
-        return (broker_error_result(request, ErrorCode::Internal), delay_ms);
+        return (ws_error_result(request, ErrorCode::Internal), delay_ms);
     };
     (
         whalerein_proto::HostResult {
@@ -2941,7 +3269,7 @@ fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto
     )
 }
 
-fn broker_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_proto::HostResult {
+fn ws_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_proto::HostResult {
     whalerein_proto::HostResult {
         request_id: request.request_id.clone(),
         host_id: request.host_id.clone(),
@@ -2961,13 +3289,13 @@ fn broker_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_prot
 pub struct FakeAccess {
     pub host: Arc<Mutex<FakeHost>>,
     pub server: MockServer,
-    pub broker: FakeBroker,
+    pub ws: FakeWs,
 }
 
 impl FakeAccess {
     pub async fn start() -> Self {
         let host = Arc::new(Mutex::new(FakeHost::new()));
-        let broker = FakeBroker::start(host.clone()).await;
+        let ws = FakeWs::start(host.clone()).await;
         let handler_host = host.clone();
         let server = MockServer::start(Arc::new(move |request| {
             let mut host = handler_host.lock().expect("fake host");
@@ -3062,31 +3390,27 @@ impl FakeAccess {
             }
         }))
         .await;
-        Self {
-            host,
-            server,
-            broker,
-        }
+        Self { host, server, ws }
     }
 
     pub fn url(&self) -> url::Url {
         self.server.url()
     }
 
-    /// The in-process MQTT broker URL backing this fixture.
-    pub fn mqtt_url(&self) -> String {
-        self.broker.url()
+    /// The in-process WebSocket relay URL backing this fixture.
+    pub fn ws_url(&self) -> String {
+        self.ws.url()
     }
 
     pub fn pairing_uri(&self) -> String {
         let host = self.host.lock().unwrap();
         format!(
-            "whalerein://pair?v=1&access={}&host={}&token={}&mqtt={}",
+            "whalerein://pair?v=1&access={}&host={}&token={}&ws={}",
             url::form_urlencoded::byte_serialize(self.url().as_str().as_bytes())
                 .collect::<String>(),
             host.host_id,
             host.token,
-            url::form_urlencoded::byte_serialize(self.broker.url().as_bytes()).collect::<String>()
+            url::form_urlencoded::byte_serialize(self.ws.url().as_bytes()).collect::<String>()
         )
     }
 
@@ -3222,5 +3546,151 @@ fn fake_question(
                 | whalerein_proto::QuestionPhase::QuestionContinued
         ),
         content_unavailable: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whalerein_crypto::{EphemeralSeed, Initiator};
+
+    fn handshake_request(request_id: &str, channel_id: &str, body: Vec<u8>) -> HostRequest {
+        HostRequest {
+            request_id: request_id.into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            kind: RequestKind::Handshake as i32,
+            channel_id: channel_id.into(),
+            body,
+            expires_at_unix_ms: 1,
+            ..Default::default()
+        }
+    }
+
+    fn begin_handshake(channel_id: &str) -> (Initiator, Vec<u8>) {
+        let hello = ChannelHello {
+            device_id: "device-1".into(),
+            host_id: "host-1".into(),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: Some(default_capabilities()),
+            client_nonce: "device-channel-nonce".into(),
+            grant_id: "grant-1".into(),
+            routing_version: 0,
+            ..Default::default()
+        };
+        Initiator::start(
+            &channel_prologue("host-1", "device-1", channel_id),
+            &hello.encode_to_vec(),
+            &EphemeralSeed::generate().expect("ephemeral seed"),
+        )
+        .expect("handshake start")
+    }
+
+    fn complete_handshake(
+        host: &FakeHost,
+        device: &StaticIdentity,
+        initiator: Initiator,
+        ready: &[u8],
+    ) -> Vec<u8> {
+        let authenticated = initiator.receive(ready).expect("authenticate responder");
+        let pin = host.identity.signing().public_key().fingerprint();
+        let (_session, msg3) = authenticated
+            .finish(&pin, device.signing(), &[])
+            .expect("finish handshake");
+        msg3
+    }
+
+    #[test]
+    fn retried_and_overlapping_handshakes_are_idempotent_and_channel_scoped() {
+        let mut host = FakeHost::new();
+        let device = StaticIdentity::generate();
+
+        // First channel: start the handshake, then replay the same request id.
+        let (init_a, msg1_a) = begin_handshake("chan-a");
+        let start_a = handshake_request("req-a-1", "chan-a", msg1_a.clone());
+        let first_a = host.handshake(&start_a).expect("channel a start");
+        let retried_a = host.handshake(&start_a).expect("channel a retry");
+        assert_eq!(
+            first_a.1, retried_a.1,
+            "an at-least-once retry must return the recorded response"
+        );
+        assert_eq!(
+            host.channel_handshake_steps, 1,
+            "a retry must not advance the responder a second time"
+        );
+
+        // A second channel starts while the first is still pending. The
+        // per-channel state must keep both handshakes alive.
+        let (init_b, msg1_b) = begin_handshake("chan-b");
+        let start_b = handshake_request("req-b-1", "chan-b", msg1_b.clone());
+        let first_b = host.handshake(&start_b).expect("channel b start");
+        let retried_b = host.handshake(&start_b).expect("channel b retry");
+        assert_eq!(first_b.1, retried_b.1);
+        assert_eq!(host.channel_handshake_steps, 2);
+
+        // Complete channel a. It becomes the one active encrypted channel.
+        let msg3_a = complete_handshake(&host, &device, init_a, &first_a.1);
+        let finish_a = handshake_request("req-a-2", "chan-a", msg3_a);
+        assert!(host
+            .handshake(&finish_a)
+            .expect("channel a completion")
+            .1
+            .is_empty());
+        assert_eq!(host.channel_id().as_deref(), Some("chan-a"));
+
+        // Replaying the completion is a no-op, not a second responder step.
+        assert!(host
+            .handshake(&finish_a)
+            .expect("channel a completion retry")
+            .1
+            .is_empty());
+        assert_eq!(host.channel_id().as_deref(), Some("chan-a"));
+
+        // Channel b completes later and deterministically replaces channel a.
+        let msg3_b = complete_handshake(&host, &device, init_b, &first_b.1);
+        host.handshake(&handshake_request("req-b-2", "chan-b", msg3_b))
+            .expect("channel b completion");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-b"));
+
+        // A stale retry of channel a's completion cannot restore the old
+        // channel now that the active channel moved to b.
+        host.handshake(&finish_a)
+            .expect("channel a completion replay");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-b"));
+        assert_eq!(host.channel_handshake_steps, 4);
+    }
+
+    #[test]
+    fn a_different_channel_retry_never_consumes_the_pending_handshake() {
+        let mut host = FakeHost::new();
+        let device = StaticIdentity::generate();
+
+        let (init_a, msg1_a) = begin_handshake("chan-a");
+        let start_a = handshake_request("req-a-1", "chan-a", msg1_a);
+        let ready_a = host.handshake(&start_a).expect("channel a start").1;
+
+        // Replaying channel a's start after another channel opened must still
+        // return the originally recorded ready message.
+        let (init_b, msg1_b) = begin_handshake("chan-b");
+        let ready_b = host
+            .handshake(&handshake_request("req-b-1", "chan-b", msg1_b))
+            .expect("channel b start")
+            .1;
+        let replay_a = host
+            .handshake(&start_a)
+            .expect("channel a start replay after overlap")
+            .1;
+        assert_eq!(replay_a, ready_a);
+
+        // Both pending responders are still usable, in either order.
+        let msg3_b = complete_handshake(&host, &device, init_b, &ready_b);
+        host.handshake(&handshake_request("req-b-2", "chan-b", msg3_b))
+            .expect("channel b completion");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-b"));
+
+        let msg3_a = complete_handshake(&host, &device, init_a, &ready_a);
+        host.handshake(&handshake_request("req-a-2", "chan-a", msg3_a))
+            .expect("channel a completion after overlap");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-a"));
     }
 }

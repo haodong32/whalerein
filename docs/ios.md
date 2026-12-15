@@ -139,7 +139,7 @@ deployment baseline.
 `tools/ios-stack/` starts the disposable backend and writes a state contract
 (invitation URI, Host, session) for the `Integration` plan. It exposes a
 token-protected loopback control API for fresh invitations, fixture events,
-Access restarts, and separate broker stop/start so transport loss can be tested
+Access restarts, and WebSocket transport fault injection so transport loss can be tested
 while HTTPS stays reachable. See [tools/ios-stack/README.md](../tools/ios-stack/README.md)
 for variables and lifecycle, and [CI test tiers](testing.md#ci-test-tiers) for
 self-hosted runner configuration (`WHALEREIN_IOS_STACK_RUNNER`). Live contract
@@ -192,7 +192,7 @@ primary/standalone actions (Send, Reload).
 
 ## Known limitations
 
-- Physical-iPhone acceptance, Keychain backup behavior, native MQTT TLS/ALPN on
+- Physical-iPhone acceptance, Keychain backup behavior, native WebSocket TLS/ALPN on
   a device and Instruments measurements require a signed device and are release
   evidence, not Simulator evidence.
 - The local development host may not have an iOS 18 Simulator runtime; the
@@ -200,7 +200,7 @@ primary/standalone actions (Send, Reload).
   runtime. There is no physical iPad or iPhone evidence.
 - Mac Catalyst builds and runs with signing disabled, but `Unit`/`UI` CI plans
   run on the iOS Simulator and no signed Mac distribution exists.
-- The loopback stack uses plaintext HTTP/MQTT, the Rust Host and a pinned DSH
+- The loopback stack uses plaintext HTTP/WebSocket, the Rust Host and a pinned DSH
   App Server profile with one seeded session. Deployment TLS and multi-Host
   behavior have separate validation.
 - Textual is not adopted in the first baseline. Committed assistant text uses

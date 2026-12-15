@@ -2,7 +2,7 @@
 //!
 //! One public path serves a latest-first page and an exact committed-message
 //! read. Online reads own their request budget and never create a watch lease,
-//! MQTT subscription or cache write. Cache reads use the existing encrypted
+//! WebSocket subscription or cache write. Cache reads use the existing encrypted
 //! cache reader and are served locally.
 use crate::api::{Core, CoreError, CoreResult};
 use crate::conversation::{ConversationMessage, ToolActivities, ToolActivity};
@@ -531,7 +531,7 @@ impl Core {
         result
     }
 
-    /// Largest first visible page that can travel inline on the MQTT reply
+    /// Largest first visible page that can travel inline on the WebSocket reply
     /// lane. The packet includes the HostResult envelope, HistoryPage and
     /// batch framing, so only the remainder is available to committed
     /// messages. Later pages and bulk synchronization keep their caller bound.

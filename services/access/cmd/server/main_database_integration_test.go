@@ -32,7 +32,7 @@ func TestCheckConfigAndMigrateOnlyExitWithoutServing(t *testing.T) {
 	if code := run(context.Background(), []string{"-config", path, "-check-config"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("check-config code = %d stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "config ok") || !strings.Contains(stdout.String(), "mqtts://access.example.com:443") {
+	if !strings.Contains(stdout.String(), "config ok") || !strings.Contains(stdout.String(), "ws_public_url=ws://127.0.0.1:1/v1/ws") {
 		t.Fatalf("check output = %q", stdout.String())
 	}
 	stdout.Reset()
@@ -42,9 +42,9 @@ func TestCheckConfigAndMigrateOnlyExitWithoutServing(t *testing.T) {
 	}
 }
 
-// With PostgreSQL available and the broker unavailable, liveness is 200 but readiness
+// With PostgreSQL available and the relay unavailable, liveness is 200 but readiness
 // is 503; public unauthenticated hosts and wrong-token callbacks return 401, while
-// authenticated broker callbacks return 200 and no configured credential is logged.
+// authenticated relay callbacks return 200 and no configured credential is logged.
 func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	_, db := storetest.NewSQLite(t)
 	publicPort := freePort(t)
@@ -78,14 +78,19 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	}
 	_ = response.Body.Close()
 
-	response, err = http.Get(base + "/readyz")
-	if err != nil {
-		t.Fatal(err)
+	// The in-process WebSocket transport subscribes immediately, so an
+	// otherwise healthy node is ready without any external relay.
+	if err := waitFor(t, 5*time.Second, func() bool {
+		response, err := http.Get(base + "/readyz")
+		if err != nil {
+			return false
+		}
+		defer response.Body.Close()
+		return response.StatusCode == http.StatusOK
+	}); err != nil {
+		cancel()
+		t.Fatalf("server not ready with the in-process transport: %v stderr=%s", err, stderr.String())
 	}
-	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("ready should fail without broker = %d", response.StatusCode)
-	}
-	_ = response.Body.Close()
 
 	response, err = http.Get(base + "/v1/hosts")
 	if err != nil {
@@ -111,18 +116,6 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 		t.Fatalf("metrics = %d %s", response.StatusCode, metrics)
 	}
 
-	internalBase := fmt.Sprintf("http://127.0.0.1:%d", internalPort)
-	connectBody := "clientid=whalerein-host-h1&username=host%3Ah1&password=host-token-value"
-	response = postInternal(t, internalBase+"/internal/broker/connect", connectBody, "internal-token-value")
-	policyBody := readBody(t, response)
-	if response.StatusCode != http.StatusOK || !strings.HasPrefix(policyBody, "whalerein/1\nok\nkind host\n") {
-		t.Fatalf("policy callback = %d %s", response.StatusCode, policyBody)
-	}
-	response = postInternal(t, internalBase+"/internal/broker/connect", connectBody, "wrong")
-	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("bad internal token = %d", response.StatusCode)
-	}
-
 	cancel()
 	select {
 	case code := <-done:
@@ -133,7 +126,7 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 		t.Fatal("run did not stop")
 	}
 	logs := stderr.String()
-	for _, secret := range []string{"admin-token-value", "host-token-value", "broker-password-value", "internal-token-value"} {
+	for _, secret := range []string{"admin-token-value", "host-token-value", "relay-password-value"} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("logs contain secret %q: %s", secret, logs)
 		}
@@ -274,7 +267,7 @@ func TestRunCleanupLogsStoreFailures(t *testing.T) {
 	}
 }
 
-// When broker or listener configuration is invalid, Access rejects startup.
+// When relay or listener configuration is invalid, Access rejects startup.
 func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	newConfig := func(t *testing.T, db *storetest.DB) config.Config {
 		t.Helper()
@@ -287,17 +280,7 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	t.Run("rejects server startup when broker connector is invalid", func(t *testing.T) {
-		_, db := storetest.NewSQLite(t)
-		cfg := newConfig(t, db)
-		cfg.Broker.URL = "bad://host"
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := runServer(ctx, cfg, logger); err == nil || !strings.Contains(err.Error(), "broker") {
-			t.Fatalf("err = %v", err)
-		}
-	})
-	t.Run("rejects server startup when internal listener cannot bind", func(t *testing.T) {
+	t.Run("rejects server startup when public listener cannot bind", func(t *testing.T) {
 		_, db := storetest.NewSQLite(t)
 		occupied, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -305,10 +288,10 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 		}
 		defer occupied.Close()
 		cfg := newConfig(t, db)
-		cfg.InternalListen = occupied.Addr().String()
+		cfg.Listen = occupied.Addr().String()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := runServer(ctx, cfg, logger); err == nil || !strings.Contains(err.Error(), "internal") {
+		if err := runServer(ctx, cfg, logger); err == nil || !strings.Contains(err.Error(), "public") {
 			t.Fatalf("err = %v", err)
 		}
 	})

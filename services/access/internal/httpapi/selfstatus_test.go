@@ -10,9 +10,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -36,7 +36,7 @@ func selfStatusEnvelope(t *testing.T, hostID string, kind whalereinv1.RequestKin
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err := protojson.Marshal(&whalereinv1.HostRequest{HostId: hostID, ProtocolVersion: 1, Kind: kind, Body: frame})
+	envelope, err := protojson.Marshal(&whalereinv1.HostRequest{HostId: hostID, ProtocolVersion: 1, Kind: kind, Body: frame, RelayVersion: ws.RelayEpoch})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +116,7 @@ func TestSelfStatusRouteRejectsOrdinaryEnvelopeFieldsAndWrongClaims(t *testing.T
 		"rejects a foreign host claim":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, HostId: "h2"},
 		"rejects an unsupported protocol":      {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ProtocolVersion: 2},
 		"rejects a foreign relay epoch":        {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, RelayVersion: 4},
+		"rejects a missing relay epoch":        {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame},
 		"rejects a missing frame body":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS},
 	}
 	for name, envelope := range cases {
@@ -234,16 +235,8 @@ func TestSelfStatusWithoutConfiguredRelayIsExplicitlyUnsupported(t *testing.T) {
 	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
 }
 
-func TestSelfStatusRouteIsNotOnTheInternalListener(t *testing.T) {
-	f := newAPIFixture(t)
-	installSelfStatus(f, &fakeSelfStatusService{})
-	recorder := doRequest(t, f.server.InternalHandler(), http.MethodPost, "/v1/hosts/h1/self-status", []byte("{}"),
-		map[string]string{InternalHeader: "internal-token"})
-	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
-}
-
 // TestSelfStatusRouteCompletesThroughTheRealRelay wires HTTP -> selfstatus ->
-// a fake Host publisher and proves the whole bounded exchange without a broker.
+// a fake Host publisher and proves the whole bounded exchange without a relay.
 func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 	f := newAPIFixture(t)
 	value := testChallenge(8)
@@ -258,9 +251,9 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		var request whalereinv1.HostRequest
-		if err := proto.Unmarshal(message.Payload, &request); err != nil {
+		if err := proto.Unmarshal(message.Body, &request); err != nil {
 			t.Error(err)
 			return
 		}
@@ -269,7 +262,7 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 		})
 		service.Complete(context.Background(), "h1", &whalereinv1.HostResult{
 			RequestId: request.GetRequestId(), HostId: "h1",
-			Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: broker.RelayEpoch,
+			Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: ws.RelayEpoch,
 		})
 	}
 	installSelfStatus(f, service)
@@ -320,10 +313,10 @@ type relayTestPresence struct {
 func (p relayTestPresence) HostPresence(string) (bool, bool) { return p.online, p.known }
 
 type relayTestPublisher struct {
-	onPublish func(broker.Message)
+	onPublish func(ws.ServerMessage)
 }
 
-func (p *relayTestPublisher) PublishMessage(_ context.Context, message broker.Message) error {
+func (p *relayTestPublisher) PublishMessage(_ context.Context, message ws.ServerMessage) error {
 	if p.onPublish != nil {
 		p.onPublish(message)
 	}

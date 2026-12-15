@@ -315,6 +315,7 @@ impl AppController {
         match self.shared.backend.cloud_auth_recover().await {
             Ok(account) => {
                 self.shared.update(|state| {
+                    state.shell.clear_connections();
                     state.shell.cloud_mutate(|cloud| {
                         cloud.attempt_cleared();
                         cloud.account(account);
@@ -345,6 +346,7 @@ impl AppController {
         match self.shared.backend.cloud_auth_complete(callback_url).await {
             Ok(account) => {
                 self.shared.update(|state| {
+                    state.shell.clear_connections();
                     state.shell.cloud_mutate(|cloud| {
                         cloud.attempt_cleared();
                         cloud.account(account);
@@ -435,6 +437,7 @@ impl AppController {
         match self.shared.backend.cloud_sign_out().await {
             Ok(confirmed) => {
                 self.shared.update(|state| {
+                    state.shell.clear_connections();
                     state
                         .shell
                         .cloud_mutate(|cloud| cloud.signed_out(!confirmed));

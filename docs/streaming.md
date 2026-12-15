@@ -26,23 +26,23 @@ visible text; reset replaces a provisional block. The first delta after an idle 
 Provider internal chunks do not create gaps in this normalized sequence.
 
 On relay epoch 6 the Host publishes each live preview as one complete
-packet-sized message at QoS 0 directly on the granted Device's
-`.../d/{device_id}/live` topic, not as a fragment, acknowledged transfer frame
+packet-sized best-effort frame directly on the granted Device's
+`.../d/{device_id}/live` channel, not as a fragment, acknowledged transfer frame
 or HTTPS reference. Access neither subscribes to nor republishes previews. It
 takes the smallest usable
 outbound budget across its local profile, Access's advertised receive budget and
 the Device `ChannelHello.receive` budget, splits only on valid UTF-8 boundaries,
-assigns contiguous normalized intervals and rechecks the fully encoded QoS 0
-MQTT PUBLISH before publication. A preview that does not fit the live hop is
+assigns contiguous normalized intervals and rechecks the fully encoded best-effort
+WebSocket delivery before publication. A preview that does not fit the live hop is
 dropped; a gap or loss only marks the preview incomplete, and the committed
 control message or an authoritative HTTPS read repairs the final view. Live
 previews never use the reference carrier and never wait for an acknowledgement.
-Control messages remain QoS 1 and may inline a complete body or publish a
+Control messages remain reliable (ACKed) and may inline a complete body or publish a
 reference to complete HTTPS ciphertext. A Device publishes its `ready`
 `ReceiveAdvertisement` after each authenticated connect and budget change, and
-subscribes to its own QoS 0 `.../d/{device_id}/live` topic beside its control
-event and notice topics. Access publishes a packet-sized `RequestStateNotice` on
-the Device `notice` topic only from durably committed state. A lost notice is
+subscribes to its own best-effort `.../d/{device_id}/live` channel beside its control
+event and notice channels. Access publishes a packet-sized `RequestStateNotice` on
+the Device `notice` channel only from durably committed state. A lost notice is
 repaired from authoritative state and the next read-only `CheckVersions` query,
 and a notice is never proof that native execution completed.
 
@@ -69,14 +69,14 @@ completion (`session watch --once`). This is a presentation choice; it never
 changes authorization.
 
 One active session observation per Core instance selects Conversation, Questions
-or both over one Watch and one device MQTT client. Question observation is
+or both over one Watch and one device WebSocket connection. Question observation is
 independent of history readiness: a lost or unsupported history facet does not
 hide a readable pending question. The source stamp (observation epoch plus
 monotonic revision) drives a private same-stamp reducer; unchanged inventory and
 token/runtime traffic do not re-read question content. Only a complete collection
 with one stamp replaces the visible view, so mixed, regressed or partial pages
 never become Current. The existing five-second refresh repairs a lost final
-question hint without a client timer. This avoids competing device MQTT clients
+question hint without a client timer. This avoids competing device WebSocket clients
 rather than pre-building multi-session multiplexing. A visible preview
 or committed Message can finish `tail --once`; lifecycle/state/reset metadata alone
 cannot, and a marker-only deadline reports timeout.
@@ -108,7 +108,7 @@ against the installed cut. Current DSH native reads may still materialize a
 source snapshot. Page budgets do not claim to eliminate that native allocation;
 incomplete source ranges fail explicitly.
 
-Core subscribes MQTT before WatchSession and synchronization. A bounded background
+Core subscribes over WebSocket before WatchSession and synchronization. A bounded background
 pump continues handling receipts while HTTP queries execute. Typed updates wait
 until the baseline is installed and reconcile against its cursor. The pump has
 RAII cancellation; deadlines/callback stops cannot leave a detached subscription.
@@ -119,7 +119,7 @@ lost. Runtime/approval revisions suppress stale state, overlapping checks are
 coalesced by Host per session and facet, and a Questions-only check does not
 read conversation. The check never extends ownership. Unwatch
 is attempted on normal completion; explicit close, ordered disconnect, snapshot
-repair or a Broker epoch change closes only the matching connection instance's
+repair or a WebSocket connection-generation change closes only the matching connection instance's
 observations. Preview gaps do not request historical token replay; the
 authoritative Message repairs them. Approval decisions revalidate the real
 pending action at execution.
@@ -129,12 +129,12 @@ pending action at execution.
 Per-recipient live and committed lanes are independent. One stalled receiver does
 not block another. Preview admission is bounded to 64 publications / 256 KiB, with
 a one-second queue-age target. History pages target 256 KiB plus a count cap;
-a single indivisible Message can exceed that target. MQTT carries one complete
-message per PUBLISH under the active profile. On the QoS 1 control class a body
+a single indivisible Message can exceed that target. The WebSocket frame carries one complete
+message per WebSocket frame under the active profile. On the reliable control class a body
 above the packet budget is carried as a reference and read as a complete HTTPS
-ciphertext object; on the QoS 0 live class no reference exists and an
+ciphertext object; on the best-effort live class no reference exists and an
 over-budget preview is dropped. There is no application fragmentation,
-reassembly, transfer receipt or device ACK topic.
+reassembly, transfer receipt or device ACK channel.
 The logical envelope ceiling remains 16 MiB in the default profile.
 
 The Source owns conversation content; Host SQLite stores operational/identifier
@@ -152,7 +152,7 @@ later read failure, slow-recipient isolation, pending approvals, encrypted
 Host-scoped cache staging, receipt conflicts, conversation reduction, pump
 cancellation and human/JSON output. Generated field contracts and Node/Rust vectors cover typed
 history, state, Watch baselines, capabilities and live updates alongside security
-vectors. Isolated stack cases use CLI/Core, Access, Mosquitto and the Rust Host
+vectors. Isolated stack cases use CLI/Core, Access's WebSocket data plane and the Rust Host
 with a pinned DSH App Server profile. Release acceptance covers the target
 credential store, runtime profile and deployment.
 

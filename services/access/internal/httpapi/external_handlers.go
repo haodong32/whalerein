@@ -138,7 +138,7 @@ func (s *Server) handleCredentialReplacement(w http.ResponseWriter, r *http.Requ
 	s.writeJSON(w, http.StatusOK, credentialReplacementResponse{
 		Credential: issuedCredentialResponse{
 			HostID:             replacement.Credential.HostID,
-			MQTTURL:            replacement.Credential.MQTTURL,
+			WSURL:              replacement.Credential.WSURL,
 			Username:           replacement.Credential.Username,
 			Password:           replacement.Credential.Password,
 			NodeID:             replacement.Credential.NodeID,
@@ -166,7 +166,7 @@ func requireHostProof(r *http.Request) (external.HostOwnershipProof, error) {
 
 type issuedCredentialResponse struct {
 	HostID             string `json:"hostId"`
-	MQTTURL            string `json:"mqttUrl"`
+	WSURL              string `json:"wsUrl"`
 	Username           string `json:"username"`
 	Password           string `json:"password"`
 	NodeID             string `json:"nodeId,omitempty"`

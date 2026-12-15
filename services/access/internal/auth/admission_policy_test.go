@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -108,63 +107,11 @@ func TestRevokeHostGrantPropagatesEnforcerFailureAfterDurableRevocation(t *testi
 	ctx := context.Background()
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	fs.grants[grantKey("h1", "d1")] = true
-	enforcer.err = errors.New("broker policy unavailable")
+	enforcer.err = errors.New("WebSocket policy unavailable")
 	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err == nil {
 		t.Fatal("expected enforcer error")
 	}
 	if fs.grants[grantKey("h1", "d1")] {
 		t.Fatal("durable revocation was rolled back by enforcer failure")
-	}
-}
-
-func TestBrokerPolicyBuildsDeviceGrantsAndHostPreviewScope(t *testing.T) {
-	service, fs, _, _, _, _ := newServiceWithFakes(t)
-	ctx := context.Background()
-	fs.grants[grantKey("h1", "d1")] = true
-	fs.grants[grantKey("h2", "d1")] = false
-	fs.grants[grantKey("h3", "d2")] = true
-
-	device, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindDevice, DeviceID: "d1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if device.Kind != policy.KindDevice || device.DeviceID != "d1" || device.Will != "" {
-		t.Fatalf("device policy = %+v", device)
-	}
-	if len(device.Entries) != 10 { // Exact epoch-5 entries for h1.
-		t.Fatalf("device entries = %+v", device.Entries)
-	}
-	for _, entry := range device.Entries {
-		if entry.HostID != "" && entry.HostID != "h1" {
-			t.Fatalf("revoked or foreign grant entered the policy: %+v", entry)
-		}
-	}
-	if fs.listCalls != 1 {
-		t.Fatalf("device policy store calls = %d", fs.listCalls)
-	}
-
-	host, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindHost, HostID: "h1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if host.Kind != policy.KindHost || host.HostID != "h1" || len(host.Entries) != 11 {
-		t.Fatalf("host policy = %+v", host)
-	}
-	if fs.listCalls != 2 {
-		t.Fatalf("host policy store calls = %d", fs.listCalls)
-	}
-	foundPreview := false
-	for _, entry := range host.Entries {
-		if entry.Filter == "whalerein/v1/h/h1/d/d1/live" {
-			foundPreview = true
-		}
-	}
-	if !foundPreview {
-		t.Fatalf("host policy has no direct preview write: %+v", host.Entries)
-	}
-
-	fs.listGrantErr = errors.New("db down")
-	if _, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}); err == nil {
-		t.Fatal("expected grant listing failure")
 	}
 }

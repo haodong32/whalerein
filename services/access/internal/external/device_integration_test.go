@@ -46,7 +46,7 @@ func (p *regionalPairingPeer) PublishAndAwait(_ context.Context, _ string, req *
 	result := &whalereinv1.PairingClaimResult{DeviceId: claim.DeviceId, HostPublicKey: p.hostKey, HostPqPublicKey: p.hostPQKey}
 	switch claim.Phase {
 	case whalereinv1.PairingPhase_PAIRING_PHASE_HELLO:
-		result.NoiseMessage = []byte("scripted-noise-hello")
+		result.HandshakeMessage = []byte("scripted-noise-hello")
 	case whalereinv1.PairingPhase_PAIRING_PHASE_FINISH:
 		result.DevicePublicKey = p.deviceKey
 		result.DevicePqPublicKey = p.devicePQKey
@@ -115,14 +115,14 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	deps := externalDependencies(external.Trust{
 		Issuer: issuerID, ServiceIdentity: serviceURL, Region: regionID,
 		Keys: []external.VerificationKey{{ID: provider.key.id, PublicKey: provider.key.public}},
-	}, database, "mqtts://access.fixture.test:443")
+	}, database, "wss://access.fixture.test:443")
 	deps.DevicePairing, deps.DeviceGrants, deps.DeviceEnforcer = claims, database, enforcement
 	service, err := external.New(deps)
 	if err != nil {
 		t.Fatal(err)
 	}
 	api, err := httpapi.New(httpapi.Dependencies{
-		Auth: &acceptAdmin{}, Pairing: claims, Requests: stubRequests{}, External: service,
+		Auth: &acceptAdmin{}, Pairing: claims, External: service,
 		Readiness: diagnostics.NewReadiness(),
 	})
 	if err != nil {
@@ -199,12 +199,12 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 		}
 	}
 	hello := &whalereinv1.PairingClaimRequest{
-		ClaimId: "pairing", DeviceId: "device", NoiseMessage: []byte("hello"),
+		ClaimId: "pairing", DeviceId: "device", HandshakeMessage: []byte("hello"),
 		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1,
 	}
 	finish := proto.Clone(hello).(*whalereinv1.PairingClaimRequest)
 	finish.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
-	finish.NoiseMessage = []byte("finish")
+	finish.HandshakeMessage = []byte("finish")
 	finish.Confirmed = true
 	finish.DeviceToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32))
 	proof := auth("device", "pairing")

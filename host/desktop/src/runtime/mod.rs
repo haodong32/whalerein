@@ -3,7 +3,7 @@
 //! One [`Runtime`] owns every handle that outlives a single tray command: the
 //! Hub, the relay router, the diagnostic ring, metrics, the loopback health
 //! server and the source supervisor. Tauri commands only read projections of
-//! this runtime; they never parse broker details or reconcile sources
+//! this runtime; they never parse relay details or reconcile sources
 //! themselves.
 //!
 //! [`RuntimeSnapshot`] is the single status surface. A command may project it
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use whalerein_hub::cloud::BrokerCredential;
+use whalerein_hub::cloud::RelayCredential;
 use whalerein_hub::observe::health::{HealthProbe, HealthServer};
 use whalerein_hub::observe::logging::{self, LogFields, LoggingConfig, LoggingGuard};
 use whalerein_hub::observe::metrics::HubMetrics;
@@ -31,8 +31,8 @@ use whalerein_hub::runtime::{
     SourceStatus,
 };
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt;
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws;
 use whalerein_hub::{AuthorityId, CatalogInstance, Hub, ServiceMode};
 
 use self::supervisor::SourceSupervisor;
@@ -105,7 +105,7 @@ impl Runtime {
     pub(crate) fn start(
         hub: Arc<Hub>,
         identity: Arc<HostIdentity>,
-        cloud: Option<BrokerCredential>,
+        cloud: Option<RelayCredential>,
         installation_id: &str,
         standalone_relay: Option<&str>,
     ) -> Arc<Self> {
@@ -127,7 +127,7 @@ impl Runtime {
     pub(crate) async fn start_async(
         hub: Arc<Hub>,
         identity: Arc<HostIdentity>,
-        cloud: Option<BrokerCredential>,
+        cloud: Option<RelayCredential>,
         installation_id: &str,
         standalone_relay: Option<&str>,
     ) -> Arc<Self> {
@@ -178,7 +178,7 @@ impl Runtime {
 
     fn start_relay(
         self: &Arc<Self>,
-        cloud: Option<&BrokerCredential>,
+        cloud: Option<&RelayCredential>,
         standalone_relay: Option<&str>,
         installation_id: &str,
     ) -> Result<(), String> {
@@ -217,18 +217,34 @@ impl Runtime {
             (Some(router), Some(config), Some(receiver)) => {
                 let weak = Arc::downgrade(self);
                 let rejected = Arc::clone(&rejected);
+                if let Some(cloud_cred) = cloud.cloned() {
+                    let monitor_weak = Arc::downgrade(self);
+                    let monitor_router = Arc::clone(&router);
+                    let monitor_shutdown = receiver.clone();
+                    let monitor_install_id = installation_id.to_string();
+                    tokio::spawn(async move {
+                        run_idle_route_monitor(
+                            monitor_weak,
+                            monitor_router,
+                            cloud_cred,
+                            monitor_install_id,
+                            monitor_shutdown,
+                        )
+                        .await;
+                    });
+                }
                 Some(tokio::spawn(async move {
-                    let result = mqtt::run(router.clone(), config, receiver).await;
+                    let result = ws::run(router.clone(), config, receiver).await;
                     router.note_transport_stopped();
                     if let Some(runtime) = weak.upgrade() {
                         match result {
-                            Err(mqtt::MqttError::CredentialRejected) => {
+                            Err(ws::WsError::CredentialRejected) => {
                                 rejected.store(true, Ordering::Release);
                             }
                             Err(_) => runtime.record_error(
                                 "transport_stopped",
                                 ErrorLayer::Transport,
-                                "the relay transport stopped; check the broker settings and credentials",
+                                "the relay transport stopped; check the relay settings and credentials",
                             ),
                             Ok(()) => (),
                         }
@@ -255,12 +271,12 @@ impl Runtime {
         Ok(())
     }
 
-    /// Fence the previous broker connection before exposing a replacement.
+    /// Fence the previous WebSocket connection before exposing a replacement.
     /// The Hub, source supervisor and diagnostics keep their process lifetime.
     pub(crate) async fn reconfigure(
         self: &Arc<Self>,
         installation_id: &str,
-        cloud: Option<&BrokerCredential>,
+        cloud: Option<&RelayCredential>,
         standalone_relay: Option<&str>,
     ) -> Result<(), String> {
         let (authority, mode) = match cloud {
@@ -468,7 +484,7 @@ impl Runtime {
 
     /// Graceful variant used by the interactive quit path.
     ///
-    /// The MQTT task publishes the route-closing advertisement and the MQTT
+    /// The WebSocket task publishes the route-closing advertisement and the WebSocket
     /// `DISCONNECT` before it returns. Waiting for that task (bounded) keeps
     /// the Hub open long enough for the event loop to flush those writes, then
     /// closes the Hub and the loopback diagnostics listener.
@@ -571,6 +587,178 @@ impl HealthProbe for RuntimeProbe {
     }
 }
 
+/// Timing knobs for [`run_idle_route_monitor`]. Production keeps the fixed
+/// cadence below; tests shorten it so one or more idle checks run promptly.
+#[derive(Clone, Copy)]
+struct IdleRouteTiming {
+    initial_delay: Duration,
+    check_interval: Duration,
+}
+
+const IDLE_ROUTE_TIMING: IdleRouteTiming = IdleRouteTiming {
+    initial_delay: Duration::from_secs(30),
+    check_interval: Duration::from_secs(600),
+};
+
+/// Periodically checks with Central while this Cloud-connected Hub has zero
+/// connected clients, migrating smoothly to a better Access node if Central
+/// recommends a switch. Exits immediately when `shutdown` becomes `true`.
+async fn run_idle_route_monitor(
+    weak: std::sync::Weak<Runtime>,
+    router: Arc<HostRouter>,
+    credential: RelayCredential,
+    installation_id: String,
+    shutdown: watch::Receiver<bool>,
+) {
+    let idle_router = Arc::clone(&router);
+    run_idle_route_monitor_with(
+        weak,
+        router,
+        credential,
+        installation_id,
+        shutdown,
+        IDLE_ROUTE_TIMING,
+        move || idle_router.connected_client_count() == 0,
+    )
+    .await;
+}
+
+/// [`run_idle_route_monitor`] with injectable timing and an idle predicate.
+/// The predicate always derives from the router in production; tests use it to
+/// model a client connecting between the probe and the switch decision.
+async fn run_idle_route_monitor_with<I>(
+    weak: std::sync::Weak<Runtime>,
+    router: Arc<HostRouter>,
+    credential: RelayCredential,
+    installation_id: String,
+    mut shutdown: watch::Receiver<bool>,
+    timing: IdleRouteTiming,
+    mut is_idle: I,
+) where
+    I: FnMut() -> bool,
+{
+    let mut cached_candidates: Vec<whalerein_hub::cloud::CandidateNode> = Vec::new();
+    let mut cached_client: Option<whalerein_hub::cloud::CloudEnrollment> = None;
+    let disconnect_notify = router.disconnect_notifier();
+    let mut first = true;
+    loop {
+        let wait = if first {
+            first = false;
+            timing.initial_delay
+        } else {
+            timing.check_interval
+        };
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = disconnect_notify.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        if !is_idle() {
+            continue;
+        }
+        let Some(runtime) = weak.upgrade() else {
+            return;
+        };
+        if runtime.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let client = match cached_client.as_ref() {
+            Some(existing) => existing,
+            None => {
+                let allow_loopback = credential.issuer.starts_with("http://");
+                let ca_pem = if allow_loopback {
+                    std::env::var_os("WHALEREIN_HUB_WS_CA").and_then(|p| std::fs::read(p).ok())
+                } else {
+                    None
+                };
+                let Ok(built) = whalerein_hub::cloud::CloudEnrollment::new(
+                    whalerein_hub::cloud::CloudEnrollmentConfig {
+                        api_origin: credential.issuer.clone(),
+                        host_id: installation_id.clone(),
+                        display_name: String::new(),
+                        service: credential.service.clone(),
+                        environment: credential.environment.clone(),
+                        allow_loopback,
+                        ca_pem,
+                    },
+                    (*runtime.identity()).clone(),
+                ) else {
+                    return;
+                };
+                cached_client.insert(built)
+            }
+        };
+        let candidates = if cached_candidates.is_empty() {
+            match client.fetch_candidates_with_proof().await {
+                Ok(list) => list,
+                Err(_) => continue,
+            }
+        } else {
+            cached_candidates.clone()
+        };
+        if candidates.is_empty() {
+            continue;
+        }
+        let probes = client.probe_candidates(&candidates).await;
+        if probes.is_empty() {
+            // Clear stale cached candidates so the next check fetches a fresh
+            // list from Central instead of re-probing retired nodes forever.
+            cached_candidates.clear();
+            continue;
+        }
+        if *shutdown.borrow() || !is_idle() {
+            continue;
+        }
+        let recent_disconnects = router.recent_disconnect_count();
+        match client
+            .check_route(
+                &credential.access_origin,
+                &credential.workspace_id,
+                0,
+                recent_disconnects,
+                &probes,
+            )
+            .await
+        {
+            Ok(whalerein_hub::cloud::RouteCheckDecision::Stay { candidates, .. }) => {
+                if !candidates.is_empty() {
+                    cached_candidates = candidates;
+                }
+            }
+            Ok(whalerein_hub::cloud::RouteCheckDecision::Switch {
+                credential: next, ..
+            }) => {
+                // Re-check idle condition right before switching so an active
+                // client that just connected is never interrupted.
+                if *shutdown.borrow() || !is_idle() {
+                    continue;
+                }
+                // Persist the migrated credential so a Desktop restart does not
+                // reconnect to the old (possibly drained or evicted) node.
+                if let Some(data_dir) = runtime.hub.config().state_dir.parent() {
+                    let _ = crate::service::save_credential_for_env_name(
+                        data_dir,
+                        &next.environment,
+                        &next,
+                    );
+                }
+                let _ = runtime
+                    .reconfigure(&installation_id, Some(&next), None)
+                    .await;
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -628,7 +816,7 @@ mod tests {
         .await
     }
 
-    async fn test_cloud_runtime(state: &TempState, broker: SocketAddr) -> Arc<Runtime> {
+    async fn test_cloud_runtime(state: &TempState, relay: SocketAddr) -> Arc<Runtime> {
         let _metrics_guard = METRICS_ENV_LOCK.lock().await;
         let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
         hub.set_authority(
@@ -639,16 +827,16 @@ mod tests {
         Runtime::start_async(
             hub,
             Arc::new(HostIdentity::generate()),
-            Some(test_credential(broker)),
+            Some(test_credential(relay)),
             "runtime-test",
             None,
         )
         .await
     }
 
-    fn test_credential(broker: SocketAddr) -> BrokerCredential {
-        BrokerCredential {
-            mqtt_url: format!("mqtt://{broker}"),
+    fn test_credential(relay: SocketAddr) -> RelayCredential {
+        RelayCredential {
+            ws_url: format!("ws://{relay}"),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -666,12 +854,12 @@ mod tests {
         }
     }
 
-    /// A broker that accepts the TCP connection but never answers MQTT, so the
+    /// A WebSocket server that accepts the TCP connection but never answers WebSocket, so the
     /// transport stays in one connection attempt for the duration of a test.
-    async fn stalled_broker() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn stalled_ws() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("a loopback broker listener");
+            .expect("a loopback WebSocket listener");
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut held = Vec::new();
@@ -682,82 +870,81 @@ mod tests {
         (address, task)
     }
 
-    /// Minimal MQTT packet reader for the graceful-close fixture. It only
-    /// needs the fixed header type and the remaining bytes, not a decoder.
-    async fn read_mqtt_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
-        let mut first = [0u8; 1];
-        stream.read_exact(&mut first).await.ok()?;
-        let mut remaining = 0usize;
-        let mut shift = 0usize;
-        loop {
-            let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).await.ok()?;
-            remaining |= usize::from(byte[0] & 0x7f) << shift;
-            if byte[0] & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-            if shift > 21 {
-                return None;
-            }
-        }
-        let mut payload = vec![0u8; remaining];
-        stream.read_exact(&mut payload).await.ok()?;
-        Some((first[0] >> 4, payload))
-    }
-
-    /// A broker that only completes CONNECT/CONNACK and reports the first
-    /// PUBLISH after the gate opens. That publish is the graceful route close.
-    async fn closing_broker() -> (
+    /// A relay that completes the WebSocket upgrade and reports each binary
+    /// message the Host publishes. The first publish is readiness; the first
+    /// publish after the gate opens is the graceful route close.
+    async fn closing_ws() -> (
         SocketAddr,
         tokio::task::JoinHandle<()>,
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::watch::Sender<bool>,
     ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("a loopback broker listener");
+            .expect("a loopback relay listener");
         let address = listener.local_addr().unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let mut ready_tx = Some(ready_tx);
         let (closing_tx, closing_rx) = tokio::sync::oneshot::channel();
-        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let (gate_tx, mut gate_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let Ok((socket, _)) = listener.accept().await else {
                 return;
             };
-            let Some((kind, _)) = read_mqtt_packet(&mut socket).await else {
+            let Ok(mut websocket) = tokio_tungstenite::accept_hdr_async(
+                socket,
+                #[allow(clippy::result_large_err)]
+                |_request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            "whalerein.v1",
+                        ),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            else {
                 return;
             };
-            if kind != 1 {
-                return;
-            }
-            if socket
-                .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
-                .await
-                .is_err()
-            {
-                return;
-            }
             let mut ready = false;
             loop {
-                let Some((kind, _)) = read_mqtt_packet(&mut socket).await else {
+                let Some(Ok(message)) = websocket.next().await else {
                     return;
                 };
-                match kind {
-                    3 => {
+                match message {
+                    Message::Binary(frame) => {
+                        let publish = frame.get(1).copied() == Some(3);
+                        if let Some(ack) = control_ack(&frame) {
+                            let _ = websocket.send(Message::Binary(ack.into())).await;
+                            if !publish {
+                                continue;
+                            }
+                        }
+                        if !publish {
+                            continue;
+                        }
+                        let gated = *gate_rx.borrow_and_update();
                         if !ready {
                             ready = true;
                             if let Some(tx) = ready_tx.take() {
                                 let _ = tx.send(());
                             }
-                        } else if *gate_rx.borrow() {
+                        } else if gated {
                             let _ = closing_tx.send(());
                             return;
                         }
                     }
-                    14 => return,
+                    Message::Ping(payload) => {
+                        let _ = websocket.send(Message::Pong(payload)).await;
+                    }
+                    Message::Close(_) => return,
                     _ => {}
                 }
             }
@@ -765,14 +952,49 @@ mod tests {
         (address, task, ready_rx, closing_rx, gate_tx)
     }
 
+    /// Acknowledge one control frame (SUBSCRIBE, UNSUBSCRIBE or PUBLISH) with
+    /// the frame envelope the transport expects: same message id, channel
+    /// correlation and a zero error code.
+    fn control_ack(frame: &[u8]) -> Option<Vec<u8>> {
+        const HEADER: usize = 32;
+        if frame.len() < HEADER + 4 || frame[0] != 1 {
+            return None;
+        }
+        let kind = frame[1];
+        if !matches!(kind, 1..=3) {
+            return None;
+        }
+        let message_id = u64::from_be_bytes(frame[4..12].try_into().ok()?);
+        let channel_len = u16::from_be_bytes(frame[HEADER..HEADER + 2].try_into().ok()?) as usize;
+        if frame.len() < HEADER + 2 + channel_len + 2 {
+            return None;
+        }
+        let channel = &frame[HEADER + 2..HEADER + 2 + channel_len];
+        let mut ack = Vec::with_capacity(HEADER + 2 + channel.len() + 2 + 4);
+        ack.push(1);
+        ack.push(5);
+        ack.extend_from_slice(&[0, 0]);
+        ack.extend_from_slice(&message_id.to_be_bytes());
+        ack.extend_from_slice(&0u64.to_be_bytes());
+        ack.extend_from_slice(&0u64.to_be_bytes());
+        ack.extend_from_slice(&0u32.to_be_bytes());
+        // The transport acknowledges a control request by repeating its
+        // channel in the correlation field.
+        ack.extend_from_slice(&0u16.to_be_bytes());
+        ack.extend_from_slice(&(channel.len() as u16).to_be_bytes());
+        ack.extend_from_slice(channel);
+        ack.extend_from_slice(&0u32.to_be_bytes());
+        Some(ack)
+    }
+
     #[tokio::test]
-    async fn graceful_quit_is_bounded_when_the_broker_never_answers_connect() {
+    async fn graceful_quit_is_bounded_when_the_ws_never_answers_connect() {
         let state = TempState::new();
-        let (broker, server) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, server) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         tokio::time::timeout(Duration::from_secs(5), runtime.shutdown_gracefully())
             .await
-            .expect("quit must not hang on a broker that never completes CONNECT");
+            .expect("quit must not hang on a WebSocket server that never completes CONNECT");
         assert!(runtime.hub().is_closed());
         server.abort();
     }
@@ -780,12 +1002,12 @@ mod tests {
     #[tokio::test]
     async fn graceful_quit_path_flushes_route_close_before_hub_close() {
         let state = TempState::new();
-        let (broker, broker_task, ready, closing, gate) = closing_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, ws_task, ready, closing, gate) = closing_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         tokio::time::timeout(Duration::from_secs(5), ready)
             .await
             .expect("the Host must publish its initial readiness")
-            .expect("the broker fixture stays alive");
+            .expect("the WebSocket fixture stays alive");
         // Let the immediate post-connect presence summary arrive while the
         // gate is still closed; the only publish after the gate is the
         // graceful route close.
@@ -796,8 +1018,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), closing)
             .await
             .expect("graceful quit must flush the route close")
-            .expect("the broker fixture stays alive");
-        broker_task.abort();
+            .expect("the WebSocket fixture stays alive");
+        ws_task.abort();
     }
 
     #[tokio::test]
@@ -806,8 +1028,8 @@ mod tests {
         let runtime = test_runtime(&directory).await;
         let hub = runtime.hub();
         let diagnostics = runtime.diagnostics_addr();
-        let (broker, server) = stalled_broker().await;
-        let credential = test_credential(broker);
+        let (relay, server) = stalled_ws().await;
+        let credential = test_credential(relay);
         let expected = AuthorityId::parse(credential.authority()).unwrap();
 
         runtime
@@ -819,7 +1041,7 @@ mod tests {
         assert_eq!(hub.authority().unwrap().mode, ServiceMode::Cloud);
 
         runtime
-            .reconfigure("runtime-test", None, Some(&broker.to_string()))
+            .reconfigure("runtime-test", None, Some(&relay.to_string()))
             .await
             .unwrap();
         let standalone = runtime.router().unwrap();
@@ -840,22 +1062,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_cloud_broker_credential_requests_recovery() {
+    async fn rejected_cloud_relay_credential_requests_recovery() {
         let directory = TempState::new();
-        let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = broker.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let fixture = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = broker.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut connect = [0; 512];
-                    if stream
-                        .read(&mut connect)
-                        .await
-                        .is_ok_and(|received| received > 0)
-                    {
-                        // MQTT 5 CONNACK with Not Authorized, empty properties.
-                        let _ = stream.write_all(&[0x20, 0x03, 0x00, 0x87, 0x00]).await;
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 512];
+                    // Read the upgrade request head, then refuse it before the
+                    // handshake completes.
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(received) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if received == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..received]);
                     }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                        .await;
                 });
             }
         });
@@ -866,7 +1095,7 @@ mod tests {
             }
         })
         .await
-        .expect("Cloud runtime must surface the broker credential rejection");
+        .expect("Cloud runtime must surface the relay credential rejection");
         fixture.abort();
         assert_eq!(runtime.snapshot().cloud.state, CloudState::Stopped);
         runtime.shutdown();
@@ -875,17 +1104,17 @@ mod tests {
     #[tokio::test]
     async fn runtime_installs_observability_handles_into_the_router() {
         let state = TempState::new();
-        let (broker, broker_task) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, ws_task) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         let router = runtime
             .router()
             .expect("a Cloud runtime owns a relay router");
 
-        // Credentials and a route alone do not prove a broker connection.
+        // Credentials and a route alone do not prove a live WebSocket connection.
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Connecting);
         assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
-        // The MQTT loop calls this only after a CONNACK.
+        // The WebSocket loop calls this only after the upgrade and readiness handshake.
         router.note_cloud_ready();
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Ready);
@@ -936,21 +1165,21 @@ mod tests {
         assert!(body.contains("whalerein_hub_operations_total{"), "{body}");
 
         runtime.shutdown();
-        broker_task.abort();
+        ws_task.abort();
     }
 
     #[tokio::test]
     async fn readiness_waits_for_the_relay_connection_not_just_credentials() {
         let state = TempState::new();
-        let (broker, broker_task) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, ws_task) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         let router = runtime
             .router()
             .expect("a Cloud runtime owns a relay router");
         let address = runtime.diagnostics_addr().expect("diagnostics listener");
 
         // A valid Cloud credential selected an authority and installed a route
-        // proof, but the broker never sent CONNACK.
+        // proof, but the WebSocket handshake never completed.
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Connecting);
         assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
@@ -962,7 +1191,7 @@ mod tests {
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("\"cloud_ready\":false"), "{body}");
 
-        // Only the transport's post-CONNACK transition makes it ready.
+        // Only the transport's post-handshake transition makes it ready.
         router.note_cloud_ready();
         assert_eq!(runtime.snapshot().cloud.state, CloudState::Ready);
         let (status, body) = fetch(
@@ -974,7 +1203,7 @@ mod tests {
         assert!(body.contains("\"cloud_ready\":true"), "{body}");
 
         runtime.shutdown();
-        broker_task.abort();
+        ws_task.abort();
     }
 
     #[tokio::test]
@@ -989,8 +1218,8 @@ mod tests {
         // A Cloud credential that cannot be turned into a relay route: the URL
         // scheme is unsupported, so transport composition fails before a router
         // exists.
-        let credential = BrokerCredential {
-            mqtt_url: "https://broker.invalid".to_string(),
+        let credential = RelayCredential {
+            ws_url: "https://relay.invalid".to_string(),
             ..test_credential(SocketAddr::from(([127, 0, 0, 1], 1)))
         };
 
@@ -1017,7 +1246,7 @@ mod tests {
         assert_eq!(error.layer, ErrorLayer::Transport);
         assert_eq!(error.code, "transport_configuration_failed");
         assert!(
-            !error.message.contains("broker.invalid"),
+            !error.message.contains("relay.invalid"),
             "the diagnostic summary is redacted and display-safe"
         );
         runtime.shutdown();
@@ -1257,7 +1486,7 @@ mod tests {
         let runtime = test_runtime(&state).await;
         runtime.shutdown();
         let error = runtime
-            .reconfigure("runtime-test", None, Some("relay.example:1883"))
+            .reconfigure("runtime-test", None, Some("relay.example:8443"))
             .await
             .unwrap_err();
         assert_eq!(error, "The Hub is shutting down.");
@@ -1270,15 +1499,15 @@ mod tests {
     #[tokio::test]
     async fn transport_configuration_failure_is_reported_in_the_cloud_status() {
         let state = TempState::new();
-        let (broker, server) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
-        let mut credential = test_credential(broker);
-        credential.mqtt_url = "http://not-mqtt".to_string();
+        let (relay, server) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
+        let mut credential = test_credential(relay);
+        credential.ws_url = "http://not-ws".to_string();
         let error = runtime
             .reconfigure("runtime-test", Some(&credential), None)
             .await
             .unwrap_err();
-        assert!(error.contains("Cloud MQTT URL"), "{error}");
+        assert!(error.contains("Cloud WebSocket URL"), "{error}");
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Stopped);
         assert!(snapshot
@@ -1286,7 +1515,7 @@ mod tests {
             .iter()
             .any(|recent| recent.code == "transport_configuration_failed"));
         let cloud_error = snapshot.cloud.last_error.expect("cloud error");
-        assert!(cloud_error.message.contains("Cloud MQTT URL"));
+        assert!(cloud_error.message.contains("Cloud WebSocket URL"));
         server.abort();
         runtime.shutdown_gracefully().await;
     }
@@ -1338,5 +1567,474 @@ mod tests {
             .iter()
             .any(|recent| recent.code == "transport_stopped"));
         runtime.shutdown();
+    }
+
+    /// A loopback Cloud/​Access HTTP fixture. `reply` receives the request
+    /// ordinal, the exact path, and the body, and returns status plus JSON.
+    async fn serve_cloud_http<F>(
+        listener: tokio::net::TcpListener,
+        seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        reply: F,
+    ) where
+        F: Fn(usize, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
+    {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some((path, body)) = read_test_http_request(&mut stream).await else {
+                continue;
+            };
+            let index = {
+                let mut seen = seen.lock().unwrap();
+                let index = seen.len();
+                seen.push((path.clone(), body.clone()));
+                index
+            };
+            let (status, body) = reply(index, &path, &body);
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Internal Server Error",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    }
+
+    async fn read_test_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+            let path = head.lines().next()?.split_whitespace().nth(1)?.to_string();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buffer.len() < end + 4 + content_length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 {
+                    return None;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body = buffer[end + 4..end + 4 + content_length].to_vec();
+            return Some((path, body));
+        }
+    }
+
+    fn cloud_candidates(origin: &str) -> String {
+        serde_json::json!({
+            "candidates": [{
+                "nodeId": "node-2",
+                "regionId": "local",
+                "httpsUrl": origin,
+            }]
+        })
+        .to_string()
+    }
+
+    fn enrollment_authorization(
+        origin: &str,
+        host_id: &str,
+        identity: &HostIdentity,
+    ) -> serde_json::Value {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        serde_json::json!({
+            "authorization": {
+                "authVersion": "whalerein/v1/ext-auth-v1",
+                "purpose": "host_enrollment",
+                "hostId": host_id,
+                "issuer": origin,
+                "audience": origin,
+                "regionId": "local",
+                "expiresAtUnixMs": whalerein_hub::util::now_unix_ms() + 60_000,
+                "hostPublicKeys": [
+                    STANDARD.encode(identity.authorization_public_key()),
+                    STANDARD.encode(identity.pq_public_key()),
+                ],
+                "authorizationId": "authorization-1",
+                "operationId": "op-1",
+                "workspaceId": "ws",
+                "enrollmentRevision": "1",
+                "nonce": STANDARD.encode([7u8; 16]),
+            }
+        })
+    }
+
+    fn enrollment_response(host_id: &str, ws_url: &str) -> String {
+        serde_json::json!({
+            "status": {
+                "hostId": host_id,
+                "workspaceId": "ws",
+                "enrollmentRevision": "1",
+                "operationId": "op-1",
+            },
+            "credential": {
+                "password": "secret",
+                "hostId": host_id,
+                "wsUrl": ws_url,
+                "username": "host",
+                "nodeId": "node-2",
+                "incarnation": "2",
+                "authorityPublicKey": "A".repeat(43),
+            }
+        })
+        .to_string()
+    }
+
+    fn idle_route_credential(issuer: &str, ws_url: String) -> RelayCredential {
+        RelayCredential {
+            ws_url,
+            username: "host".to_string(),
+            password: "secret".to_string(),
+            node_id: "node-1".to_string(),
+            incarnation: "1".to_string(),
+            authority_public_key: "A".repeat(43),
+            access_origin: "https://access.example".to_string(),
+            issuer: issuer.to_string(),
+            workspace_id: "ws".to_string(),
+            region: "local".to_string(),
+            service: "service".to_string(),
+            environment: "local".to_string(),
+            enrollment_revision: "1".to_string(),
+            operation_id: "op".to_string(),
+        }
+    }
+
+    async fn cloud_runtime_with_identity(
+        state: &TempState,
+        identity: Arc<HostIdentity>,
+        credential: RelayCredential,
+    ) -> Arc<Runtime> {
+        let _metrics_guard = METRICS_ENV_LOCK.lock().await;
+        let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::cloud("ws", "local").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        Runtime::start_async(hub, identity, Some(credential), "runtime-test", None).await
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_switches_and_persists_the_migrated_credential() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let (target_relay, target_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let target_ws = format!("ws://{target_relay}");
+        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |index, path, _body| match (index, path) {
+                (0, "/api/v1/hub/candidates") => (200, candidates.clone()),
+                (1 | 2, "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
+                (3, "/api/v1/hub/route-check") => (
+                    200,
+                    serde_json::json!({
+                        "action": "switch",
+                        "reason": "better_node",
+                        "authorization": authorization["authorization"],
+                        "target": {
+                            "accessOrigin": target_origin.clone(),
+                            "region": "local",
+                        },
+                        "candidates": [],
+                    })
+                    .to_string(),
+                ),
+                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                _ => (404, "{}".to_string()),
+            },
+        ));
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            || true,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the idle monitor must finish after a switch")
+            .expect("monitor task");
+
+        let saved_path = state.path().join("relay-credential-local.json");
+        let saved: RelayCredential = serde_json::from_slice(
+            &std::fs::read(&saved_path).expect("the migrated credential must be persisted"),
+        )
+        .expect("persisted credential");
+        assert_eq!(saved.node_id, "node-2");
+        assert_eq!(saved.ws_url, target_ws);
+        assert_eq!(saved.access_origin, origin);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|(path, _)| path == "/api/v1/hub/candidates")
+                .count(),
+            1
+        );
+        assert!(seen
+            .iter()
+            .any(|(path, _)| path == "/api/v1/hub/route-check"));
+        assert!(seen.iter().any(|(path, _)| path == "/v1/enrollments/hosts"));
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_rechecks_idle_after_the_route_decision() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let enrolled = enrollment_response("runtime-test", "ws://127.0.0.1:1");
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |index, path, _body| match (index, path) {
+                (0, "/api/v1/hub/candidates") => (200, candidates.clone()),
+                (1 | 2, "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
+                (3, "/api/v1/hub/route-check") => (
+                    200,
+                    serde_json::json!({
+                        "action": "switch",
+                        "reason": "better_node",
+                        "authorization": authorization["authorization"],
+                        "target": {
+                            "accessOrigin": target_origin.clone(),
+                            "region": "local",
+                        },
+                        "candidates": [],
+                    })
+                    .to_string(),
+                ),
+                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                _ => (500, "{}".to_string()),
+            },
+        ));
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let idle_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle_for_monitor = Arc::clone(&idle_calls);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            move || idle_for_monitor.fetch_add(1, Ordering::SeqCst) < 2,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let decided = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(path, _)| path == "/api/v1/hub/route-check");
+                if decided {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor must consult Central while idle");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while idle_calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the switch decision must be re-checked against the idle predicate");
+        assert!(
+            !state.path().join("relay-credential-local.json").exists(),
+            "a client that connected before the switch must keep the current route"
+        );
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the monitor must stop on shutdown")
+            .expect("monitor task");
+        assert!(idle_calls.load(Ordering::SeqCst) >= 3);
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_exits_immediately_on_shutdown() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            |_index, _path, _body| (500, "{}".to_string()),
+        ));
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_secs(30),
+                check_interval: Duration::from_secs(600),
+            },
+            || true,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("shutdown must interrupt the initial delay")
+            .expect("monitor task");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "shutdown during the initial delay must not consult Central"
+        );
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_refetches_candidates_after_an_empty_probe_set() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let candidates = cloud_candidates(&origin);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |_index, path, _body| match path {
+                "/api/v1/hub/candidates" => (200, candidates.clone()),
+                "/healthz" => (500, "{}".to_string()),
+                _ => (500, "{}".to_string()),
+            },
+        ));
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(10),
+            },
+            || true,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let fetches = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(path, _)| path == "/api/v1/hub/candidates")
+                    .count();
+                if fetches >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stale candidates must be cleared before the next check");
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the monitor must stop on shutdown")
+            .expect("monitor task");
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|(path, _)| path == "/api/v1/hub/route-check"),
+            "an empty probe set must not produce a route decision"
+        );
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
     }
 }

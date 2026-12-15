@@ -46,7 +46,7 @@ func TestPermissionRenewalKeepsTheWatchAndInterruptionExpiresAtTheDeadline(t *te
 		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: authority,
 		CredentialHash: digest[:], Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, permission); err != nil {
+	if err := s.AdmitDeviceSession(ctx, permission, now); err != nil {
 		t.Fatal(err)
 	}
 	scoped := store.WithDeviceSessionAuthority(ctx, authority)
@@ -58,7 +58,7 @@ func TestPermissionRenewalKeepsTheWatchAndInterruptionExpiresAtTheDeadline(t *te
 	// Renewal extends the same session and keeps the original grant scope.
 	renewed := permission
 	renewed.Revision, renewed.ExpiresAt = 2, now.Add(2*time.Minute)
-	if err := s.InstallDeviceSession(ctx, renewed); err != nil {
+	if err := s.AdmitDeviceSession(ctx, renewed, now); err != nil {
 		t.Fatalf("renewal failed: %v", err)
 	}
 	stored, err := s.DeviceSessionByCredential(ctx, digest[:], now.Add(90*time.Second))
@@ -81,7 +81,7 @@ func TestPermissionRenewalKeepsTheWatchAndInterruptionExpiresAtTheDeadline(t *te
 	interrupted := sha256.Sum256([]byte("interrupted credential"))
 	stale := permission
 	stale.ID, stale.CredentialHash = "interrupted-session", interrupted[:]
-	if err := s.InstallDeviceSession(ctx, stale); err != nil {
+	if err := s.AdmitDeviceSession(ctx, stale, now); err != nil {
 		t.Fatal(err)
 	}
 	interruptedWatch := "interrupted-watch"

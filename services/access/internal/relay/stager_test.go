@@ -11,9 +11,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 type stagerStore struct {
@@ -133,7 +133,7 @@ func stagerFixture(t *testing.T) (*Stager, *stagerStore, *stagerPayloads) {
 func TestStagerStagesRequestWithDurableScope(t *testing.T) {
 	service, _, payloads := stagerFixture(t)
 	ciphertext := []byte("sealed command")
-	reference, err := service.Stage(context.Background(), broker.StageRequest{
+	reference, err := service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", RequestID: "r1", MessageID: "r1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, Ciphertext: ciphertext,
 	})
@@ -169,25 +169,25 @@ func storeRequestDeadline() time.Time { return time.UnixMilli(1_700_000_200_000)
 
 func TestStagerFailsExplicitlyWhenDisabledOrRefused(t *testing.T) {
 	disabled, _ := NewStagerWithBackend(nil, nil, StagerConfig{})
-	if _, err := disabled.Stage(context.Background(), broker.StageRequest{Ciphertext: []byte("x")}); !errors.Is(err, broker.ErrStagingUnavailable) {
+	if _, err := disabled.Stage(context.Background(), StageRequest{Ciphertext: []byte("x")}); !errors.Is(err, ErrStagingUnavailable) {
 		t.Fatalf("disabled = %v", err)
 	}
 	service, _, payloads := stagerFixture(t)
 	payloads.reserveErr = payload.ErrTooLarge
-	_, err := service.Stage(context.Background(), broker.StageRequest{
+	_, err := service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", RequestID: "r1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, Ciphertext: []byte("x"),
 	})
-	if !errors.Is(err, broker.ErrMessageBudget) {
+	if !errors.Is(err, ws.ErrMessageBudget) {
 		t.Fatalf("refused = %v", err)
 	}
 	payloads.reserveErr = nil
 	payloads.writeErr = errors.New("disk full")
-	_, err = service.Stage(context.Background(), broker.StageRequest{
+	_, err = service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", RequestID: "r1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, Ciphertext: []byte("x"),
 	})
-	if err == nil || !errors.Is(err, broker.ErrPeerTransportUnsupported) {
+	if err == nil || !errors.Is(err, ws.ErrPeerTransportUnsupported) {
 		t.Fatalf("write failure = %v", err)
 	}
 	if len(payloads.cancelled) != 1 {
@@ -246,8 +246,8 @@ func TestStagerSweepCancelsRevokedScopes(t *testing.T) {
 	}
 }
 
-func requestStage(requestID string) broker.StageRequest {
-	return broker.StageRequest{
+func requestStage(requestID string) StageRequest {
+	return StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", RequestID: requestID,
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, Ciphertext: []byte("sealed"),
 	}
@@ -256,31 +256,31 @@ func requestStage(requestID string) broker.StageRequest {
 func TestStagerStageRejectsIncompleteScopes(t *testing.T) {
 	cases := []struct {
 		name    string
-		mutate  func(*Stager, *stagerStore, *stagerPayloads, *broker.StageRequest)
+		mutate  func(*Stager, *stagerStore, *stagerPayloads, *StageRequest)
 		want    error
 		minimal bool
 	}{
-		{"empty ciphertext", func(_ *Stager, _ *stagerStore, _ *stagerPayloads, r *broker.StageRequest) {
+		{"empty ciphertext", func(_ *Stager, _ *stagerStore, _ *stagerPayloads, r *StageRequest) {
 			r.Ciphertext = nil
-		}, broker.ErrStagingFailed, false},
-		{"missing request identity", func(_ *Stager, _ *stagerStore, _ *stagerPayloads, r *broker.StageRequest) {
+		}, ErrStagingFailed, false},
+		{"missing request identity", func(_ *Stager, _ *stagerStore, _ *stagerPayloads, r *StageRequest) {
 			r.RequestID = ""
-		}, broker.ErrStagingFailed, false},
-		{"request lookup failure", func(_ *Stager, s *stagerStore, _ *stagerPayloads, _ *broker.StageRequest) {
+		}, ErrStagingFailed, false},
+		{"request lookup failure", func(_ *Stager, s *stagerStore, _ *stagerPayloads, _ *StageRequest) {
 			s.err = errors.New("db down")
-		}, broker.ErrPeerTransportUnsupported, false},
-		{"request host mismatch", func(_ *Stager, s *stagerStore, _ *stagerPayloads, _ *broker.StageRequest) {
+		}, ws.ErrPeerTransportUnsupported, false},
+		{"request host mismatch", func(_ *Stager, s *stagerStore, _ *stagerPayloads, _ *StageRequest) {
 			s.request.HostID = "other"
-		}, broker.ErrStagingFailed, false},
-		{"missing grant stamp", func(_ *Stager, s *stagerStore, _ *stagerPayloads, _ *broker.StageRequest) {
+		}, ErrStagingFailed, false},
+		{"missing grant stamp", func(_ *Stager, s *stagerStore, _ *stagerPayloads, _ *StageRequest) {
 			s.request.Stamp = nil
-		}, broker.ErrStagingFailed, false},
-		{"channel mismatch", func(_ *Stager, s *stagerStore, _ *stagerPayloads, r *broker.StageRequest) {
+		}, ErrStagingFailed, false},
+		{"channel mismatch", func(_ *Stager, s *stagerStore, _ *stagerPayloads, r *StageRequest) {
 			r.ChannelID = "other"
-		}, broker.ErrStagingFailed, false},
-		{"unsupported purpose", func(_ *Stager, _ *stagerStore, _ *stagerPayloads, r *broker.StageRequest) {
+		}, ErrStagingFailed, false},
+		{"unsupported purpose", func(_ *Stager, _ *stagerStore, _ *stagerPayloads, r *StageRequest) {
 			r.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART
-		}, broker.ErrStagingFailed, false},
+		}, ErrStagingFailed, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -296,7 +296,7 @@ func TestStagerStageRejectsIncompleteScopes(t *testing.T) {
 
 func TestStagerStagesEventUnderCurrentGrant(t *testing.T) {
 	service, _, payloads := stagerFixture(t)
-	reference, err := service.Stage(context.Background(), broker.StageRequest{
+	reference, err := service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", MessageID: "event-1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT, Ciphertext: []byte("event"),
 	})
@@ -313,17 +313,17 @@ func TestStagerStagesEventUnderCurrentGrant(t *testing.T) {
 
 func TestStagerStageEventRejectsIncompleteScopeAndInactiveGrant(t *testing.T) {
 	service, state, _ := stagerFixture(t)
-	base := broker.StageRequest{
+	base := StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", MessageID: "event-1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT, Ciphertext: []byte("event"),
 	}
 	missing := base
 	missing.MessageID = ""
-	if _, err := service.Stage(context.Background(), missing); !errors.Is(err, broker.ErrStagingFailed) {
+	if _, err := service.Stage(context.Background(), missing); !errors.Is(err, ErrStagingFailed) {
 		t.Fatalf("incomplete event = %v", err)
 	}
 	state.grant.Active = false
-	if _, err := service.Stage(context.Background(), base); !errors.Is(err, broker.ErrPeerTransportUnsupported) {
+	if _, err := service.Stage(context.Background(), base); !errors.Is(err, ws.ErrPeerTransportUnsupported) {
 		t.Fatalf("inactive grant = %v", err)
 	}
 }
@@ -331,7 +331,7 @@ func TestStagerStageEventRejectsIncompleteScopeAndInactiveGrant(t *testing.T) {
 func TestStagerFinishFailureCancelsAndStaysExplicit(t *testing.T) {
 	service, _, payloads := stagerFixture(t)
 	payloads.finishErr = errors.New("rename failed")
-	if _, err := service.Stage(context.Background(), requestStage("r1")); !errors.Is(err, broker.ErrPeerTransportUnsupported) {
+	if _, err := service.Stage(context.Background(), requestStage("r1")); !errors.Is(err, ws.ErrPeerTransportUnsupported) {
 		t.Fatalf("finish failure = %v", err)
 	}
 	if len(payloads.cancelled) != 1 {
@@ -401,11 +401,11 @@ func TestStagerMapsS3ReserveRefusalToTheMessageBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.now = func() time.Time { return time.UnixMilli(1_700_000_000_000) }
-	_, err = service.Stage(context.Background(), broker.StageRequest{
+	_, err = service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", MessageID: "event-1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT, Ciphertext: []byte("sealed event"),
 	})
-	if !errors.Is(err, broker.ErrMessageBudget) {
+	if !errors.Is(err, ws.ErrMessageBudget) {
 		t.Fatalf("s3 quota refusal = %v, want ErrMessageBudget", err)
 	}
 }

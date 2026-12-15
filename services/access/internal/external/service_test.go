@@ -286,7 +286,7 @@ func newHarness(t *testing.T) harness {
 	data := newFakeStore()
 	enforcer := &fakeEnforcer{}
 	service, err := New(Dependencies{
-		Trust: trustFor(signer), Store: data, MQTTURL: "mqtts://access.fixture.test:8883",
+		Trust: trustFor(signer), Store: data, WSURL: "wss://access.fixture.test/v1/ws",
 		HostEnforcer:          enforcer,
 		HostClientGrants:      nopHostClients{},
 		HostClientProbe:       nopHostClients{},
@@ -324,10 +324,10 @@ func TestEnrollHostCommitsOnceAndReturnsTheCredential(t *testing.T) {
 		t.Fatal("the committing call must deliver the credential")
 	}
 	if got := response.GetCredential().GetUsername(); got != "host:host-1" {
-		t.Fatalf("unexpected broker username %q", got)
+		t.Fatalf("unexpected WebSocket username %q", got)
 	}
-	if got := response.GetCredential().GetMqttUrl(); got != "mqtts://access.fixture.test:8883" {
-		t.Fatalf("unexpected MQTT URL %q", got)
+	if got := response.GetCredential().GetWsUrl(); got != "wss://access.fixture.test/v1/ws" {
+		t.Fatalf("unexpected WebSocket URL %q", got)
 	}
 	if response.GetStatus().GetEnrollmentRevision() != "1" {
 		t.Fatalf("unexpected revision %q", response.GetStatus().GetEnrollmentRevision())
@@ -893,7 +893,7 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 	signer, _, _, _ := enrollmentFixtureWithKey(t)
 	complete := func() Dependencies {
 		return Dependencies{
-			Trust: trustFor(signer), Store: newFakeStore(), MQTTURL: "mqtts://access.fixture.test:8883",
+			Trust: trustFor(signer), Store: newFakeStore(), WSURL: "wss://access.fixture.test/v1/ws",
 			HostEnforcer:          &fakeEnforcer{},
 			HostClientGrants:      nopHostClients{},
 			HostClientProbe:       nopHostClients{},

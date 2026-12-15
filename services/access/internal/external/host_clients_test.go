@@ -2,7 +2,6 @@ package external
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"reflect"
 	"strconv"
@@ -64,7 +63,7 @@ func TestHostClientsUsesOnlyMatchingConfirmedGrantsAndCurrentHostEvidence(t *tes
 	}{
 		{"online", "known", true, true, func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) { return result(req), nil }, true},
 		{"paused", "known", false, true, nil, false},
-		{"reconciling broker", "unavailable", false, false, nil, false},
+		{"reconciling relay", "unavailable", false, false, nil, false},
 		{"timeout", "unavailable", true, true, func(*whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
 			return nil, context.DeadlineExceeded
 		}, false},
@@ -159,35 +158,6 @@ func TestHostClientsWithoutPresenceSourceReportsUnavailable(t *testing.T) {
 	}
 }
 
-func TestPublishAuthorityWaitsForHostAcceptance(t *testing.T) {
-	var sent *whalereinv1.ScopedAuthority
-	fixture := &hostClientsFixture{observe: func(request *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
-		if request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_AUTHORITY || request.GetHostId() != "host-1" ||
-			request.GetDeviceId() != "device-1" || request.GetRequestId() == "" || request.GetExpiresAtUnixMs() == 0 {
-			t.Fatalf("authority request = %v", request)
-		}
-		sent = &whalereinv1.ScopedAuthority{}
-		if err := proto.Unmarshal(request.GetBody(), sent); err != nil {
-			t.Fatal(err)
-		}
-		return &whalereinv1.HostResult{
-			RequestId: request.GetRequestId(), HostId: "host-1",
-			Status: whalereinv1.OnlineStatus_succeeded,
-		}, nil
-	}}
-	service := &Service{hostClientProbe: fixture, now: func() time.Time { return time.Unix(1, 0) }}
-	permit := &whalereinv1.ScopedAuthority{AuthorityId: "authority-1", HostId: "host-1", DeviceId: "device-1", SessionId: "session-1", ExpiresAtUnixMs: 2000}
-	if err := service.PublishAuthority(context.Background(), "host-1", permit); err != nil {
-		t.Fatal(err)
-	}
-	if sent.GetAuthorityId() != "authority-1" || sent.GetSessionId() != "session-1" {
-		t.Fatalf("sent authority = %#v", sent)
-	}
-	if err := service.PublishAuthority(context.Background(), "host-1", nil); !errors.Is(err, ErrEnforcementUnavailable) {
-		t.Fatalf("nil authority = %v", err)
-	}
-}
-
 type proofSessionStore struct {
 	session store.DeviceSession
 	err     error
@@ -220,72 +190,5 @@ func TestSessionProofInputMatchesTheCoreVector(t *testing.T) {
 	const want = "whalerein/v1/session-proof|session-1|host-1|device-1|channel-1|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|1700000000000|1700000030000"
 	if got := string(sessionProofInput(proof)); got != want {
 		t.Fatalf("session proof canonicalization drifted from Core:\n got %q\nwant %q", got, want)
-	}
-}
-
-func TestRegisterSessionProofChecksTheBearerSessionThenRelaysTheExactProof(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	proof := &whalereinv1.SessionProof{
-		SessionId: "session-1", HostId: "host-1", DeviceId: "device-1",
-		ChannelId: "channel-1", TranscriptHash: make([]byte, 32),
-		IssuedAtUnixMs: now.UnixMilli(), ExpiresAtUnixMs: now.Add(30 * time.Second).UnixMilli(),
-	}
-	pub, private, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof.Signature = ed25519.Sign(private, sessionProofInput(proof))
-	var relayed []whalereinv1.RequestKind
-	fixture := &hostClientsFixture{observe: func(request *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
-		relayed = append(relayed, request.GetKind())
-		if request.GetHostId() != "host-1" {
-			t.Fatalf("wrong Host relay: %v", request)
-		}
-		if request.GetKind() == whalereinv1.RequestKind_REQUEST_KIND_SESSION_PROOF {
-			if request.GetChannelId() != "channel-1" {
-				t.Fatalf("wrong proof channel: %v", request)
-			}
-			var got whalereinv1.SessionProof
-			if err := proto.Unmarshal(request.GetBody(), &got); err != nil {
-				t.Fatal(err)
-			}
-			if !proto.Equal(&got, proof) {
-				t.Fatalf("relayed proof = %v", &got)
-			}
-		}
-		return &whalereinv1.HostResult{
-			RequestId: request.GetRequestId(), HostId: request.GetHostId(),
-			Status: whalereinv1.OnlineStatus_succeeded,
-		}, nil
-	}}
-	service := &Service{
-		hostClientProbe: fixture, now: func() time.Time { return now },
-		deviceSessions: proofSessionStore{session: store.DeviceSession{
-			ID: "session-1", DeviceID: "device-1", ProofPublicKey: pub, ExpiresAt: now.Add(time.Minute),
-		}},
-	}
-	if err := service.RegisterSessionProof(context.Background(), "session-1", "credential", proof); err != nil {
-		t.Fatal(err)
-	}
-	if fixture.calls != 1 || len(relayed) != 1 {
-		t.Fatalf("relay calls = %d/%v", fixture.calls, relayed)
-	}
-	authority := &whalereinv1.ScopedAuthority{SessionId: "session-1", HostId: "host-1", DeviceId: "device-1",
-		SessionProofPublicKey: pub, ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli()}
-	if err := service.PublishAuthority(context.Background(), "host-1", authority); err != nil {
-		t.Fatal(err)
-	}
-	if fixture.calls != 3 || len(relayed) != 3 ||
-		relayed[1] != whalereinv1.RequestKind_REQUEST_KIND_AUTHORITY ||
-		relayed[2] != whalereinv1.RequestKind_REQUEST_KIND_SESSION_PROOF {
-		t.Fatalf("authority/proof retry = %d/%v", fixture.calls, relayed)
-	}
-	if err := service.RegisterSessionProof(context.Background(), "session-2", "credential", proof); !errors.Is(err, ErrAuthorizationMismatch) {
-		t.Fatalf("wrong session = %v", err)
-	}
-	stale := proto.Clone(proof).(*whalereinv1.SessionProof)
-	stale.ExpiresAtUnixMs = now.UnixMilli()
-	if err := service.RegisterSessionProof(context.Background(), "session-1", "credential", stale); !errors.Is(err, ErrAuthorizationMismatch) {
-		t.Fatalf("stale proof = %v", err)
 	}
 }

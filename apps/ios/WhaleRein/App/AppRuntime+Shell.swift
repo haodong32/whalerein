@@ -465,7 +465,7 @@ extension AppRuntime {
     }
 
     /// Observe iOS network path transitions (e.g. Wi-Fi <-> Cellular or offline
-    /// recovery) so foreground MQTT connections do not wait for keepalive timeout.
+    /// recovery) so foreground WebSocket connections do not wait for keepalive timeout.
     func startNetworkPathMonitor() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()

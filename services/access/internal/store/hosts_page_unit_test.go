@@ -32,18 +32,18 @@ func TestListDeviceSessionHostsPageAppliesWorkspaceScopeBeforePaging(t *testing.
 			t.Fatal(err)
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO external_enrollments
-			(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_noise_public_key, broker_credential_hash, operation_id, state)
-			VALUES ($1, $2, 'revision', X'', X'', X'', $1, 'enrollment_ready')`, host.id, host.workspace); err != nil {
+			(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_pq_public_key, relay_credential_hash, operation_id, state)
+			VALUES (?1, ?2, 'revision', X'', X'', X'', ?1, 'enrollment_ready')`, host.id, host.workspace); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO grants(host_id, device_id, grant_generation, enrollment_generation)
-			VALUES ($1, 'device', 1, 1)`, host.id); err != nil {
+			VALUES (?1, 'device', 1, 1)`, host.id); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO pairing_outcomes
 			(claim_id, token_hash, host_id, device_id, finish_hash, grant_generation, auth_hash, commit_request_id,
 				host_confirmed, commit_binding_verified, host_confirmation_verified)
-			VALUES ($1, zeroblob(33), $1, 'device', X'', 1, X'', $1, 1, 1, 1)`, host.id); err != nil {
+			VALUES (?1, zeroblob(33), ?1, 'device', X'', 1, X'', ?1, 1, 1, 1)`, host.id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -90,7 +90,7 @@ func TestListAuthorizedHostsPagePreservesOrderAndForwardsTheWindow(t *testing.T)
 	}}
 	var gotLimit, gotOffset int
 	db := &fakeDB{t: t, queryFn: func(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
-		if !strings.Contains(sql, "LIMIT $2 OFFSET $3") {
+		if !strings.Contains(sql, "LIMIT ?2 OFFSET ?3") {
 			t.Fatalf("page query lost its window: %q", sql)
 		}
 		if len(args) != 3 || args[0] != "device" {
@@ -193,21 +193,5 @@ func TestListDeviceGrantsFailsClosed(t *testing.T) {
 				t.Fatalf("cursor closed %d times", tc.rows.closed)
 			}
 		})
-	}
-}
-
-func TestListAuthorizedHostIDsPropagatesListingFailures(t *testing.T) {
-	db := &fakeDB{t: t, queryFn: func(context.Context, string, ...any) (pgx.Rows, error) {
-		return nil, errStoreUnit
-	}}
-	if _, err := newStore(db).ListAuthorizedHostIDs(context.Background(), "device"); !errors.Is(err, errStoreUnit) {
-		t.Fatalf("id listing error = %v", err)
-	}
-
-	rows := &fakeRowSet{rows: []pgx.Row{hostRow("host-a", "", 1, time.Now().UTC()), hostRow("host-b", "", 1, time.Now().UTC())}}
-	db = &fakeDB{t: t, queryFn: func(context.Context, string, ...any) (pgx.Rows, error) { return rows, nil }}
-	ids, err := newStore(db).ListAuthorizedHostIDs(context.Background(), "device")
-	if err != nil || len(ids) != 2 || ids[0] != "host-a" || ids[1] != "host-b" {
-		t.Fatalf("ids = %v err=%v", ids, err)
 	}
 }

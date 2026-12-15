@@ -64,7 +64,7 @@ func (s *Store) ApplyWorkspaceBlock(ctx context.Context, block WorkspaceBlock) (
 	defer func() { _ = tx.Rollback(ctx) }()
 	var current int64
 	err = tx.QueryRow(ctx,
-		`SELECT revision FROM workspace_blocks WHERE workspace_id=$1 AND meter=$2 FOR UPDATE`,
+		`SELECT revision FROM workspace_blocks WHERE workspace_id=?1 AND meter=?2 /* FOR UPDATE */`,
 		block.WorkspaceID, block.Meter).Scan(&current)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, fmt.Errorf("apply workspace block: read revision: %w", err)
@@ -82,7 +82,7 @@ func (s *Store) ApplyWorkspaceBlock(ctx context.Context, block WorkspaceBlock) (
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO workspace_blocks
 		    (workspace_id, meter, blocked, reason, until_ms, revision, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		VALUES (?1,?2,?3,?4,?5,?6,?7)
 		ON CONFLICT (workspace_id, meter) DO UPDATE SET
 		    blocked=excluded.blocked, reason=excluded.reason, until_ms=excluded.until_ms,
 		    revision=excluded.revision, updated_at=excluded.updated_at`,
@@ -130,7 +130,7 @@ func (s *Store) ActiveWorkspaceBlocks(ctx context.Context, meter string, now tim
 	rows, err := s.db.Query(ctx, `
 		SELECT workspace_id, meter, blocked, reason, until_ms, revision, updated_at
 		FROM workspace_blocks
-		WHERE meter=$1 AND blocked=1 AND until_ms>$2
+		WHERE meter=?1 AND blocked=1 AND until_ms>?2
 		ORDER BY workspace_id`, meter, now)
 	if err != nil {
 		return nil, fmt.Errorf("load active workspace blocks: %w", err)
@@ -158,7 +158,7 @@ func (s *Store) ActiveWorkspaceBlock(ctx context.Context, workspaceID, meter str
 	block, err := scanWorkspaceBlock(s.db.QueryRow(ctx, `
 		SELECT workspace_id, meter, blocked, reason, until_ms, revision, updated_at
 		FROM workspace_blocks
-		WHERE workspace_id=$1 AND meter=$2 AND blocked=1 AND until_ms>$3`,
+		WHERE workspace_id=?1 AND meter=?2 AND blocked=1 AND until_ms>?3`,
 		workspaceID, meter, now))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkspaceBlock{}, false, nil
@@ -176,7 +176,7 @@ func (s *Store) DropExpiredWorkspaceBlocks(ctx context.Context, now time.Time) (
 		return 0, ErrUnavailable
 	}
 	tag, err := s.db.Exec(ctx,
-		`DELETE FROM workspace_blocks WHERE blocked=1 AND until_ms<=$1`, now)
+		`DELETE FROM workspace_blocks WHERE blocked=1 AND until_ms<=?1`, now)
 	if err != nil {
 		return 0, fmt.Errorf("drop expired workspace blocks: %w", err)
 	}
@@ -184,7 +184,10 @@ func (s *Store) DropExpiredWorkspaceBlocks(ctx context.Context, now time.Time) (
 }
 
 // ActiveWorkspaceDeviceIDs lists the device principals with a live grant in one
-// workspace. Hosts are deliberately absent: a relay block never cuts a Host.
+// workspace, plus devices that hold an unexpired, unrevoked permit session in
+// it. Migrated Hosts have no local grant row, so the session fallback is what
+// lets a workspace block kick those Devices. Hosts are deliberately absent: a
+// relay block never cuts a Host.
 func (s *Store) ActiveWorkspaceDeviceIDs(ctx context.Context, workspaceID string) ([]string, error) {
 	if s == nil || s.db == nil {
 		return nil, ErrUnavailable
@@ -193,10 +196,17 @@ func (s *Store) ActiveWorkspaceDeviceIDs(ctx context.Context, workspaceID string
 		return nil, nil
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT DISTINCT g.device_id
-		FROM grant_authority g JOIN external_enrollments e ON e.host_id = g.host_id
-		WHERE e.workspace_id=$1 AND g.active
-		ORDER BY g.device_id`, workspaceID)
+		SELECT device_id FROM (
+			SELECT g.device_id
+			FROM grant_authority g JOIN external_enrollments e ON e.host_id = g.host_id
+			WHERE e.workspace_id=?1 AND g.active
+			UNION
+			SELECT s.device_id
+			FROM device_sessions s
+			WHERE s.workspace_id=?1 AND NOT s.revoked AND s.expires_at>(unixepoch()*1000)
+				AND s.device_id IS NOT NULL AND s.device_id<>''
+		)
+		ORDER BY device_id`, workspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("list workspace devices: %w", err)
 	}
@@ -213,7 +223,7 @@ func (s *Store) ActiveWorkspaceDeviceIDs(ctx context.Context, workspaceID string
 }
 
 // ActiveWorkspaceSessionIDs lists the live managed App sessions in one
-// workspace. A managed session's broker username carries the session id, not
+// workspace. A managed session's WebSocket username carries the session id, not
 // the device id, so it needs its own principal.
 func (s *Store) ActiveWorkspaceSessionIDs(ctx context.Context, workspaceID string, now time.Time) ([]string, error) {
 	if s == nil || s.db == nil {
@@ -224,7 +234,7 @@ func (s *Store) ActiveWorkspaceSessionIDs(ctx context.Context, workspaceID strin
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT session_id FROM device_sessions
-		WHERE workspace_id=$1 AND NOT revoked AND expires_at>$2
+		WHERE workspace_id=?1 AND NOT revoked AND expires_at>?2
 		ORDER BY session_id`, workspaceID, now)
 	if err != nil {
 		return nil, fmt.Errorf("list workspace sessions: %w", err)

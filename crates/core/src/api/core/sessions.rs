@@ -326,27 +326,29 @@ impl Core {
     pub(super) async fn ensure_routing_version(&self, host_id: &str) -> CoreResult<u32> {
         self.ensure_authorized_host(host_id)?;
         let _ = self.ensure_channel(host_id, false).await?;
-        Ok(self.runtime.routing_version(host_id))
+        let version = self.runtime.routing_version(host_id);
+        if version == 0 {
+            // A peer that predates routed sources cannot carry an instance
+            // selector or the public approval digest. There is no compatible
+            // mode: the client and Host must be upgraded together.
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        Ok(version)
     }
 
     /// Resolve an optional instance selector before any source dispatch.
     ///
-    /// * A legacy peer (`routing_version = 0`) accepts only an empty selector;
-    ///   a named instance is a protocol mismatch.
-    /// * A routed peer resolves zero (unavailable), one (used directly) or
-    ///   several (selection required) eligible instances.
-    /// * A named instance must exist in the checked catalog and be online.
+    /// A routed peer resolves zero (unavailable), one (used directly) or
+    /// several (selection required) eligible instances. A named instance must
+    /// exist in the checked catalog and be online.
     async fn select_instance(
         &self,
         host_id: &str,
         selector: Option<&str>,
     ) -> CoreResult<Option<String>> {
-        let version = self.ensure_routing_version(host_id).await?;
+        self.ensure_routing_version(host_id).await?;
         let selector = selector.map(str::trim).filter(|value| !value.is_empty());
         let Some(selector) = selector else {
-            if version == 0 {
-                return Ok(None);
-            }
             let catalog = self.list_sources(host_id).await?;
             let eligible = catalog.eligible();
             return match eligible.as_slice() {
@@ -359,9 +361,6 @@ impl Core {
                 }),
             };
         };
-        if version == 0 {
-            return Err(CoreError::ProtocolIncompatible);
-        }
         let catalog = self.list_sources(host_id).await?;
         let instance = catalog
             .resolve_agent(selector)

@@ -94,7 +94,7 @@ func TestStandaloneStatusRecoversAnApprovedGrantAfterCommitDisconnect(t *testing
 	poll := proto.Clone(finish).(*whalereinv1.PairingClaimRequest)
 	poll.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_STATUS
 	tampered := proto.Clone(poll).(*whalereinv1.PairingClaimRequest)
-	tampered.NoiseMessage = []byte("different-proof")
+	tampered.HandshakeMessage = []byte("different-proof")
 	if _, err := f.service.Claim(ctx, tampered); !errors.Is(err, ErrInvalidClaim) {
 		t.Fatalf("tampered STATUS = %v", err)
 	}

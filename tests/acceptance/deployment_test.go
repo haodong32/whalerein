@@ -7,7 +7,6 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -87,14 +86,14 @@ func TestRevocationFenceSurvivesRestart(t *testing.T) {
 			t.Fatalf("device revocation generation = %d, want a durable fence", generation)
 		}
 	})
-	if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
+	if err := tryDeviceHandshake(s.wsAddr, device, token); err == nil {
 		t.Fatal("revoked device credential was still accepted")
 	}
 
 	restart(t, s.restartAccess)
 	waitReady(t, s.accessURL)
 
-	if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
+	if err := tryDeviceHandshake(s.wsAddr, device, token); err == nil {
 		t.Fatal("revoked device credential was still accepted after restart")
 	}
 	s.withStoppedDatabase(t, func(db *sql.DB) {
@@ -133,22 +132,20 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 	// Keep a client polling the in-flight request while SIGTERM arrives.
 	polling := make(chan struct{})
 	stopPolling := make(chan struct{})
+	device := s.devices[0]
 	go func() {
 		defer close(polling)
-		client := &http.Client{Timeout: 2 * time.Second}
+		poller := &wsClient{}
+		poller.connect(t, s.wsAddr, "whalerein-device-"+device, "device:"+device, s.tokens[0])
+		defer poller.close()
 		for {
 			select {
 			case <-stopPolling:
 				return
 			default:
 			}
-			request, err := http.NewRequest(http.MethodGet, s.accessURL+"/v1/requests/"+requestID, nil)
-			if err == nil {
-				request.Header.Set("Authorization", "Bearer "+s.tokens[0])
-				if response, err := client.Do(request); err == nil {
-					response.Body.Close()
-				}
-			}
+			state, _ := poller.readRequestWSWithin(t, s.hostID, device, requestID, 2*time.Second)
+			_ = state
 			time.Sleep(50 * time.Millisecond)
 		}
 	}()
@@ -169,7 +166,7 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 	if !strings.Contains(logs, "access stopped") {
 		t.Fatalf("shutdown log is missing the graceful stop record:\n%s", logs)
 	}
-	for _, secret := range []string{s.adminToken, s.hostToken, s.tokens[0], s.tokens[1], "dev-broker-password", os.Getenv("WHALEREIN_INTERNAL_TOKEN")} {
+	for _, secret := range []string{s.adminToken, s.hostToken, s.tokens[0], s.tokens[1]} {
 		if secret != "" && strings.Contains(logs, secret) {
 			t.Fatal("container log contains a credential")
 		}

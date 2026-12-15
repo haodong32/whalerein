@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,8 +17,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
-	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -27,7 +24,7 @@ import (
 )
 
 // resourceIDPattern is the cross-component identifier contract: the same
-// bound the Host runtime applies to MQTT topic ids. Anything else would reach
+// bound the Host runtime applies to WebSocket channel ids. Anything else would reach
 // SQL as an unbounded value and fail as an internal error.
 var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
@@ -118,31 +115,6 @@ func (s *Server) handleHostRevocation(w http.ResponseWriter, r *http.Request, pa
 
 func validResourceID(value string) bool {
 	return resourceIDPattern.MatchString(value)
-}
-
-// Wire identifier bounds for client-supplied fields that Access persists and
-// logs (proto/v1/WIRE.md). A request whose identifier violates them is
-// invalid_argument and is never forwarded.
-const (
-	maxChannelIdentifierBytes = 128
-	maxTraceIdentifierBytes   = 64
-)
-
-// validWireIdentifier checks one client identifier against its wire bound:
-// at most maxBytes, printable ASCII, and without the "|" AAD separator. An
-// empty value is valid because the contract defines an absent channel id while
-// a channel is being established and an absent client trace id.
-func validWireIdentifier(value string, maxBytes int) bool {
-	if len(value) > maxBytes {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		character := value[i]
-		if character < 0x21 || character > 0x7e || character == '|' {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -258,139 +230,6 @@ func hostListBounds(r *http.Request) (int, int, error) {
 		offset = parsed
 	}
 	return limit, offset, nil
-}
-
-func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map[string]string) {
-	identity, err := s.requireDevice(r)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	hostID := params["host_id"]
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
-		return
-	}
-	if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
-		return
-	}
-	var request whalereinv1.HostRequest
-	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &request); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	// Client-generated identities become durable keys and later path
-	// parameters, so they obey the same bounded contract as route ids.
-	if !validResourceID(request.GetRequestId()) ||
-		(request.GetCommandId() != "" && !validResourceID(request.GetCommandId())) ||
-		!validWireIdentifier(request.GetChannelId(), maxChannelIdentifierBytes) ||
-		!validWireIdentifier(request.GetTraceId(), maxTraceIdentifierBytes) {
-		s.writeError(w, r, auth.ErrBadRequest)
-		return
-	}
-	if request.GetHostId() != "" && request.GetHostId() != hostID {
-		s.writeError(w, r, fmt.Errorf("%w: host_id differs from path", requests.ErrInvalidRequest))
-		return
-	}
-	if request.GetDeviceId() != "" && request.GetDeviceId() != identity.DeviceID {
-		s.writeError(w, r, requests.ErrForbidden)
-		return
-	}
-	request.HostId = hostID
-	request.DeviceId = identity.DeviceID
-	if request.GetTraceId() == "" {
-		// The HTTP correlation id is bounded more loosely than the wire
-		// trace_id; never copy a value that would violate the wire bound.
-		if meta := requestMetaFrom(r.Context()); meta != nil && len(meta.traceID) <= maxTraceIdentifierBytes {
-			request.TraceId = meta.traceID
-		}
-	}
-	receipt, err := s.deps.Requests.SubmitReceipt(r.Context(), requests.SubmitInput{
-		DeviceID:  identity.DeviceID,
-		SessionID: identity.SessionID,
-		HostID:    hostID,
-		Request:   &request,
-	})
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	s.writeProto(w, http.StatusOK, receipt)
-}
-
-func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params map[string]string) {
-	identity, err := s.requireDevice(r)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	requestID := params["request_id"]
-	if !validResourceID(requestID) {
-		s.writeError(w, r, auth.ErrBadRequest)
-		return
-	}
-	// Resolve the request's own Host before consulting the quota. A Device can
-	// hold grants in several workspaces, and an empty Host would resolve the
-	// newest grant instead of the workspace this request belongs to.
-	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	params["host_id"] = hostID
-	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
-		return
-	}
-	// One durable decision authorizes ownership, the active grant revisions and
-	// the result bound. No second authorization call can race a revocation
-	// between the decision and the response write.
-	state, err := s.deps.Requests.ReleaseState(r.Context(), identity.DeviceID, identity.SessionID, requestID,
-		requests.ResultValueLimit(s.deps.MaxBodyBytes))
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	s.writeProto(w, http.StatusOK, state)
-}
-
-func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params map[string]string) {
-	identity, err := s.requireDevice(r)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	requestID := params["request_id"]
-	if !validResourceID(requestID) {
-		s.writeError(w, r, auth.ErrBadRequest)
-		return
-	}
-	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	params["host_id"] = hostID
-	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
-		return
-	}
-	if identity.SessionID != "" {
-		if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {
-			s.writeError(w, r, err)
-			return
-		}
-	}
-	// The store takes the row lock and renews only the exact live,
-	// non-terminal, unexpired request. A non-renewal is a typed 404/410/409,
-	// never a silent 204.
-	if err := s.deps.Requests.RenewLease(r.Context(), identity.DeviceID, identity.SessionID, requestID); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, params map[string]string) {
@@ -655,59 +494,4 @@ func (s *Server) redactions(meta *requestMeta) map[string]string {
 		}
 	}
 	return out
-}
-
-// handleBrokerConnect answers one deferred Mosquitto CONNECT validation. The
-// response is the versioned broker policy for this connection: it carries the
-// principal, its complete local ACL set and the monotonic policy revision.
-func (s *Server) handleBrokerConnect(w http.ResponseWriter, r *http.Request, _ map[string]string) {
-	// Read at most the 64 KiB contract bound plus one byte so an oversized
-	// request is detected without buffering the whole body. The response stays
-	// the versioned text protocol, so a plain deny is written instead of an
-	// HTTP 413.
-	body, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
-	if err != nil || len(body) > 64<<10 {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny malformed_request\n"))
-		return
-	}
-	form, err := url.ParseQuery(string(body))
-	if err != nil {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny malformed_request\n"))
-		return
-	}
-	clientID := form.Get("clientid")
-	username := form.Get("username")
-	password := form.Get("password")
-	will := form.Get("will")
-	identity, err := s.deps.Auth.AuthenticateBroker(r.Context(), clientID, username, password)
-	if err != nil {
-		writeBrokerConnectFailure(w, err)
-		return
-	}
-	connection, err := s.deps.Auth.BrokerPolicy(r.Context(), identity)
-	if err != nil {
-		s.deps.Logger.Warn("broker policy projection failed", "error", err.Error())
-		writeBrokerConnectFailure(w, err)
-		return
-	}
-	if !connection.WillAllowed(will) {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny will_not_authorized\n"))
-		return
-	}
-	writeBrokerPolicy(w, policy.Format(connection))
-}
-
-func writeBrokerConnectFailure(w http.ResponseWriter, err error) {
-	if errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) ||
-		errors.Is(err, auth.ErrBadRequest) || errors.Is(err, auth.ErrNotFound) {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny unauthorized\n"))
-		return
-	}
-	writeBrokerPolicy(w, []byte("whalerein/1\ndeny unavailable\n"))
-}
-
-func writeBrokerPolicy(w http.ResponseWriter, body []byte) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
 }

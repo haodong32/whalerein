@@ -1,0 +1,1373 @@
+use super::*;
+
+pub(crate) fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
+    let selection: crate::ModelSelectionReceipt =
+        serde_json::from_value(result.get("model_selection")?.clone()).ok()?;
+    Some(ResponsePayload {
+        payload: Some(response_payload::Payload::ModelSelectionReceipt(
+            whalerein_proto::ModelSelectionReceipt {
+                selected: Some(whalerein_proto::ModelChoice {
+                    provider: selection.provider,
+                    model: selection.model,
+                    effort: selection.effort,
+                }),
+                effect_scope: selection.effect_scope,
+                default_persistence: selection.default_persistence,
+            },
+        )),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn model_choice(choice: crate::ModelChoice) -> whalerein_proto::ModelChoice {
+    whalerein_proto::ModelChoice {
+        provider: choice.provider,
+        model: choice.model,
+        effort: choice.effort,
+    }
+}
+
+pub(crate) fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {
+    let complete = catalog.failures.is_empty();
+    whalerein_proto::ModelCatalog {
+        default_selection: catalog.default_selection.map(model_choice),
+        groups: catalog
+            .groups
+            .into_iter()
+            .map(|group| whalerein_proto::ModelProvider {
+                id: group.id,
+                name: group.name,
+                models: group
+                    .models
+                    .into_iter()
+                    .map(|model| whalerein_proto::ModelEntry {
+                        id: model.id,
+                        name: model.label,
+                        efforts: model
+                            .efforts
+                            .into_iter()
+                            .map(|effort| whalerein_proto::ModelEffort {
+                                name: effort.clone(),
+                                id: effort,
+                            })
+                            .collect(),
+                        default_effort: model.default_effort.unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        failures: catalog
+            .failures
+            .into_iter()
+            .map(|failure| whalerein_proto::ModelProviderFailure {
+                id: failure.id,
+                name: failure.name,
+                code: ErrorCode::Unavailable as i32,
+            })
+            .collect(),
+        effect_scope: catalog.effect_scope.unwrap_or_else(|| "source".into()),
+        complete,
+    }
+}
+
+/// Opaque pagination cursor: a snapshot digest plus the last emitted session.
+/// The digest binds the cursor to the exact ordered inventory it was produced
+/// from, so an inventory reorder between pages returns `snapshot_required`
+/// instead of silently starting a later page from a shifted position.
+pub(crate) fn encode_session_cursor(snapshot: &str, last_session: &str) -> String {
+    format!("v1.{snapshot}.{last_session}")
+}
+
+pub(crate) fn decode_session_cursor(cursor: &str) -> Option<(String, String)> {
+    let rest = cursor.strip_prefix("v1.")?;
+    let (snapshot, last) = rest.split_once('.')?;
+    if snapshot.len() != 64
+        || !snapshot.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || last.is_empty()
+        || last.contains('.')
+    {
+        return None;
+    }
+    Some((snapshot.to_string(), last.to_string()))
+}
+
+/// Stable digest of the ordered visible session ids for one instance.
+pub(crate) fn session_snapshot_digest(
+    instance_id: &str,
+    sessions: &[crate::VisibleSession],
+) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"whalerein/hub/session-page/v1");
+    hasher.update([0u8]);
+    hasher.update(instance_id.as_bytes());
+    for session in sessions {
+        hasher.update([0u8]);
+        hasher.update(session.session_id.as_str().as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn proto_session(
+    instance_id: &str,
+    operations: &[String],
+    agent_available: bool,
+    session: crate::VisibleSession,
+) -> whalerein_proto::SessionSummary {
+    let origin = if session.parent_session_id.is_some() {
+        "fork"
+    } else {
+        ""
+    };
+    whalerein_proto::SessionSummary {
+        session_id: session.session_id.as_str().to_string(),
+        title: session.title,
+        cwd: session.cwd.unwrap_or_default(),
+        parent_session_id: session.parent_session_id.unwrap_or_default(),
+        origin: origin.into(),
+        created_at_unix_ms: 0,
+        updated_at_unix_ms: session.updated_at_unix_ms,
+        running: session.running,
+        agent_available,
+        queued_prompts: session.queued_prompts,
+        instance_id: instance_id.to_string(),
+        source_capabilities: Some(source_capabilities(operations)),
+        needs_confirmation: session.needs_confirmation,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn history_change(
+    message: crate::HistoryMessage,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+) -> whalerein_proto::MessageUpsert {
+    whalerein_proto::MessageUpsert {
+        message: Some(whalerein_proto::ConversationMessage {
+            message_id: message.message_id,
+            role: role_code(&message.role),
+            blocks: history_blocks(message.text, message.blocks, seal),
+            authored_at_unix_ms: message.authored_at_unix_ms,
+            delivery_id: String::new(),
+        }),
+        origin: None,
+    }
+}
+
+pub(crate) fn history_blocks(
+    text: String,
+    mut blocks: Vec<crate::HistoryBlock>,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+) -> Vec<whalerein_proto::ContentBlock> {
+    use whalerein_proto::content_block::Content;
+    if blocks.is_empty() {
+        blocks.push(crate::HistoryBlock::Text { text });
+    }
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| whalerein_proto::ContentBlock {
+            // A settled message uses the same block identity as its native
+            // attempt, so clients can reconcile the exact preview prefix.
+            block_id: match &block {
+                crate::HistoryBlock::Text { .. } => format!("text-{index}"),
+                crate::HistoryBlock::Reasoning { .. } => format!("reasoning-{index}"),
+                crate::HistoryBlock::ToolActivity(activity) => activity.call_id.clone(),
+                crate::HistoryBlock::Notice(_) => "notice".into(),
+                crate::HistoryBlock::Attachment(_) => "attachment".into(),
+            },
+            content: Some(match block {
+                crate::HistoryBlock::Text { text } => {
+                    Content::Text(whalerein_proto::TextContent { text })
+                }
+                crate::HistoryBlock::Reasoning { text } => {
+                    Content::Reasoning(whalerein_proto::ReasoningContent { text })
+                }
+                crate::HistoryBlock::ToolActivity(activity) => {
+                    Content::ToolActivity(whalerein_proto::ToolActivity {
+                        call_id: activity.call_id,
+                        stages: activity
+                            .stages
+                            .into_iter()
+                            .map(|stage| stage as i32)
+                            .collect(),
+                        name: activity.name,
+                        summary: activity.summary,
+                        result: activity
+                            .result
+                            .into_iter()
+                            .map(|part| whalerein_proto::ToolResultPart {
+                                content: Some(match part {
+                                    crate::ToolResultPart::Text { text } => {
+                                        whalerein_proto::tool_result_part::Content::Text(
+                                            whalerein_proto::TextContent { text },
+                                        )
+                                    }
+                                    crate::ToolResultPart::Attachment(attachment) => {
+                                        whalerein_proto::tool_result_part::Content::Attachment(
+                                            whalerein_proto::AttachmentContent {
+                                                media_type: attachment.media_type,
+                                                name: attachment.name,
+                                                size: attachment.size,
+                                                available: attachment.available,
+                                                attachment_ref: attachment
+                                                    .native
+                                                    .as_ref()
+                                                    .map(seal)
+                                                    .unwrap_or_default(),
+                                            },
+                                        )
+                                    }
+                                }),
+                            })
+                            .collect(),
+                        outcome: activity.outcome as i32,
+                        progress: activity.progress,
+                        failure_code: activity.failure_code,
+                    })
+                }
+                crate::HistoryBlock::Notice(notice) => {
+                    Content::Notice(whalerein_proto::NoticeContent {
+                        category: notice.category as i32,
+                        state: notice.state as i32,
+                        summary: notice.summary,
+                    })
+                }
+                crate::HistoryBlock::Attachment(attachment) => {
+                    Content::Attachment(whalerein_proto::AttachmentContent {
+                        media_type: attachment.media_type,
+                        name: attachment.name,
+                        size: attachment.size,
+                        available: attachment.available,
+                        attachment_ref: attachment.native.as_ref().map(seal).unwrap_or_default(),
+                    })
+                }
+            }),
+        })
+        .collect()
+}
+
+pub(crate) fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) -> bool {
+    let Some(batch) = page.batch.as_mut() else {
+        return false;
+    };
+    if max_bytes == 0 || batch.encoded_len() <= max_bytes {
+        return false;
+    }
+    let mut truncated = false;
+    while batch.encoded_len() > max_bytes {
+        let Some(change) = batch.changes.last_mut() else {
+            break;
+        };
+        if change.message.is_none() {
+            batch.changes.pop();
+            continue;
+        }
+        let message = change.message.as_mut().expect("checked above");
+        if message.blocks.len() > 1 {
+            message.blocks.pop();
+            truncated = true;
+        } else if !message.blocks.is_empty() {
+            message.blocks.clear();
+            truncated = true;
+        } else {
+            // Dropping this change would lose a committed message. The caller
+            // must report the page as too large instead.
+            return true;
+        }
+    }
+    if truncated {
+        if let Some(change) = batch.changes.last_mut() {
+            if let Some(message) = change.message.as_mut() {
+                message.blocks.push(whalerein_proto::ContentBlock {
+                    block_id: "truncated".into(),
+                    content: Some(whalerein_proto::content_block::Content::Text(
+                        whalerein_proto::TextContent {
+                            text: "Content truncated to the history page budget".into(),
+                        },
+                    )),
+                });
+            }
+        }
+    }
+    // The marker itself must fit; without it the client cannot tell that the
+    // retained content was bounded, so report the page as too large instead.
+    batch.encoded_len() > max_bytes
+}
+
+pub(crate) fn event_batch(
+    from: Option<&crate::HistoryCursor>,
+    messages: Vec<crate::HistoryMessage>,
+    to: &crate::HistoryCursor,
+    live_epoch: &str,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+) -> whalerein_proto::HistoryBatch {
+    let changes = messages
+        .into_iter()
+        .map(|mut message| {
+            let origin =
+                message
+                    .origin_attempt
+                    .take()
+                    .map(|attempt_id| whalerein_proto::AttemptRef {
+                        live_epoch: live_epoch.into(),
+                        attempt_id,
+                    });
+            let mut change = history_change(message, seal);
+            change.origin = origin;
+            change
+        })
+        .collect();
+    whalerein_proto::HistoryBatch {
+        from_cursor: from
+            .map(|cursor| cursor.0.clone())
+            .unwrap_or_else(|| "history-start".into()),
+        to_cursor: to.0.clone(),
+        batch_id: hex::encode(crate::util::random_bytes(16)),
+        changes,
+        projection_id: WATCH_PROJECTION.into(),
+    }
+}
+
+pub(crate) struct WatchContext {
+    #[cfg(feature = "test-support")]
+    pub(crate) fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) device: DeviceId,
+    pub(crate) registry: Arc<ChannelRegistry>,
+    pub(crate) outbox: Outbox,
+    pub(crate) channel: Arc<SecureChannel>,
+    pub(crate) host_id: String,
+    pub(crate) device_id: String,
+    pub(crate) watch_id: String,
+    pub(crate) session: whalerein_proto::SessionKey,
+    pub(crate) public_session: PublicSessionId,
+    pub(crate) identity: HostIdentity,
+    pub(crate) authority: String,
+    pub(crate) instance: String,
+    /// Staged session authorities shared with the router so a withdrawn
+    /// session cannot retain its permit until expiry.
+    pub(crate) session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
+}
+
+pub(crate) fn live_frame_parts(
+    update: crate::LiveUpdate,
+) -> (String, whalerein_proto::live_frame::Payload) {
+    use whalerein_proto::{
+        live_frame::Payload, AttemptEnded, AttemptOutcome, AttemptStarted, BlockKind,
+        LiveBlockDelta, LiveBlockReset,
+    };
+    match update {
+        crate::LiveUpdate::Started { .. } => (String::new(), Payload::Started(AttemptStarted {})),
+        crate::LiveUpdate::Delta {
+            block_id,
+            kind,
+            text,
+        } => {
+            let kind = match kind {
+                crate::LiveBlockKind::Text => BlockKind::Text,
+                crate::LiveBlockKind::Reasoning => BlockKind::Reasoning,
+            };
+            (
+                block_id,
+                Payload::Delta(LiveBlockDelta {
+                    kind: kind as i32,
+                    text,
+                }),
+            )
+        }
+        crate::LiveUpdate::Reset {
+            block_id,
+            kind,
+            text,
+        } => {
+            let kind = match kind {
+                crate::LiveBlockKind::Text => BlockKind::Text,
+                crate::LiveBlockKind::Reasoning => BlockKind::Reasoning,
+            };
+            (
+                block_id,
+                Payload::Reset(LiveBlockReset {
+                    kind: kind as i32,
+                    text,
+                }),
+            )
+        }
+        crate::LiveUpdate::Ended { committed, .. } => (
+            String::new(),
+            Payload::Ended(AttemptEnded {
+                outcome: if committed {
+                    AttemptOutcome::Committed as i32
+                } else {
+                    AttemptOutcome::Abandoned as i32
+                },
+            }),
+        ),
+    }
+}
+
+pub(crate) fn request_is_expired(expires_at_unix_ms: i64, now_unix_ms: i64) -> bool {
+    expires_at_unix_ms != 0 && expires_at_unix_ms <= now_unix_ms
+}
+
+/// True when one signed permit is bound to this exact Host process scope.
+///
+/// `route` is the locally trusted Cloud route: a permit for another workspace,
+/// service origin, environment, serving node or route generation is not
+/// installed even when its signature is valid.
+pub(crate) fn authority_scope_matches(
+    host_id: &str,
+    authority: &whalerein_proto::ScopedAuthority,
+    route: &CloudRoute,
+    device_id: &str,
+    session_id: &str,
+) -> bool {
+    const AUTH_VERSION: &str = "whalerein/v1/scoped-authority-v2";
+    !route.workspace_id.is_empty()
+        && !route.issuer.is_empty()
+        && !route.audience.is_empty()
+        && authority.auth_version == AUTH_VERSION
+        && authority.host_id == host_id
+        && authority.device_id == device_id
+        && authority.session_id == session_id
+        && !authority.session_id.is_empty()
+        && authority.workspace_id == route.workspace_id
+        && authority.issuer == route.issuer
+        && authority.audience == route.audience
+        && authority.environment == route.environment
+        && authority.session_proof_public_key.len() == 32
+}
+
+pub(crate) fn authority_canonical(authority: &whalerein_proto::ScopedAuthority) -> String {
+    format!(
+        "whalerein/v1/scoped-authority-v2\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}",
+        authority.authority_id,
+        authority.issuer,
+        authority.audience,
+        authority.environment,
+        authority.workspace_id,
+        authority.host_id,
+        authority.device_id,
+        authority.session_id,
+        base64_url_no_pad(&authority.session_proof_public_key),
+        authority.policy_revision,
+        authority.issued_at_unix_ms,
+        authority.expires_at_unix_ms,
+        authority.key_id,
+    )
+}
+
+pub(crate) fn base64_url_no_pad(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub(crate) const LIVE_DELTA_COALESCE_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(40);
+pub(crate) const LIVE_DELTA_MAX_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CoalescedLiveDelta {
+    pub(crate) attempt: String,
+    pub(crate) block_id: String,
+    pub(crate) kind: crate::LiveBlockKind,
+    pub(crate) first_seq: u64,
+    pub(crate) last_seq: u64,
+    pub(crate) text: String,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveDeltaCoalescer {
+    pending: Option<CoalescedLiveDelta>,
+    last_emit_at: Option<tokio::time::Instant>,
+}
+
+impl LiveDeltaCoalescer {
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending.as_ref()?;
+        Some(
+            self.last_emit_at
+                .map(|last| last + LIVE_DELTA_COALESCE_WINDOW)
+                .unwrap_or_else(tokio::time::Instant::now),
+        )
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        now: tokio::time::Instant,
+        attempt: String,
+        block_id: String,
+        kind: crate::LiveBlockKind,
+        seq: u64,
+        text: String,
+    ) -> Vec<CoalescedLiveDelta> {
+        let mut out = Vec::new();
+        let same_key = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.attempt == attempt && p.block_id == block_id && p.kind == kind);
+        if !same_key {
+            if let Some(prev) = self.pending.take() {
+                self.last_emit_at = Some(now);
+                out.push(prev);
+            }
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.text.push_str(&text);
+            pending.last_seq = seq;
+            if pending.text.len() >= LIVE_DELTA_MAX_BYTES {
+                if let Some(flushed) = self.pending.take() {
+                    self.last_emit_at = Some(now);
+                    out.push(flushed);
+                }
+            }
+            return out;
+        }
+        let within_window = self
+            .last_emit_at
+            .is_some_and(|last| now.saturating_duration_since(last) < LIVE_DELTA_COALESCE_WINDOW);
+        if !within_window || text.len() >= LIVE_DELTA_MAX_BYTES {
+            self.last_emit_at = Some(now);
+            out.push(CoalescedLiveDelta {
+                attempt,
+                block_id,
+                kind,
+                first_seq: seq,
+                last_seq: seq,
+                text,
+            });
+        } else {
+            self.pending = Some(CoalescedLiveDelta {
+                attempt,
+                block_id,
+                kind,
+                first_seq: seq,
+                last_seq: seq,
+                text,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn flush(&mut self, now: tokio::time::Instant) -> Option<CoalescedLiveDelta> {
+        let flushed = self.pending.take()?;
+        self.last_emit_at = Some(now);
+        Some(flushed)
+    }
+}
+
+pub(crate) async fn run_watch(
+    mut events: mpsc::Receiver<crate::RoutedEvent>,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+    context: WatchContext,
+) {
+    let WatchContext {
+        #[cfg(feature = "test-support")]
+        fixture_watch_drops,
+        hub,
+        device,
+        registry,
+        outbox,
+        channel,
+        host_id,
+        device_id,
+        watch_id,
+        session,
+        public_session,
+        identity,
+        authority,
+        instance,
+        session_authorities,
+    } = context;
+    let live_epoch = format!("watch:{watch_id}");
+    let mut live_seq = 0u64;
+    let mut coalescer = LiveDeltaCoalescer::default();
+    let emit = |payload: whalerein_proto::EventPayload, live: bool| {
+        let created_at = crate::util::now_unix_ms();
+        let aad = crate::transport::crypto::EventAad {
+            host_id: &host_id,
+            device_id: &device_id,
+            channel_id: channel.channel_id(),
+            created_at_unix_ms: created_at,
+        };
+        let Ok(frame) = channel.seal_event(
+            &crate::transport::crypto::event_aad(&aad),
+            &payload.encode_to_vec(),
+        ) else {
+            return false;
+        };
+        let envelope = whalerein_proto::EventEnvelope {
+            host_id: host_id.clone(),
+            device_id: device_id.clone(),
+            channel_id: channel.channel_id().to_string(),
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            created_at_unix_ms: created_at,
+            trace_id: String::new(),
+            relay_version: relay_version(),
+            payload_reference: None,
+        };
+        let outbound = if live {
+            Outbound::Live {
+                device_id: device_id.clone(),
+                envelope,
+                #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                preview: outbox
+                    .preview_trace
+                    .as_ref()
+                    .and_then(|trace| trace.capture.preview(&payload)),
+            }
+        } else {
+            Outbound::Event {
+                device_id: device_id.clone(),
+                envelope,
+            }
+        };
+        match outbox.send(outbound) {
+            Ok(true) => {
+                registry.note_watch_delivery(&watch_id, created_at);
+                true
+            }
+            Ok(false) => true,
+            Err(()) => false,
+        }
+    };
+    let emit_coalesced = |delta: CoalescedLiveDelta| {
+        let attempt = whalerein_proto::AttemptRef {
+            live_epoch: live_epoch.clone(),
+            attempt_id: delta.attempt,
+        };
+        let (block_id, payload) = live_frame_parts(crate::LiveUpdate::Delta {
+            block_id: delta.block_id,
+            kind: delta.kind,
+            text: delta.text,
+        });
+        let update = whalerein_proto::SessionUpdate {
+            watch_id: watch_id.clone(),
+            session: Some(session.clone()),
+            payload: Some(whalerein_proto::session_update::Payload::Live(
+                whalerein_proto::LiveFrame {
+                    attempt: Some(attempt),
+                    block_id,
+                    first_seq: delta.first_seq,
+                    last_seq: delta.last_seq,
+                    payload: Some(payload),
+                },
+            )),
+        };
+        emit(
+            whalerein_proto::EventPayload {
+                update: Some(update),
+                watch_closed: None,
+            },
+            true,
+        )
+    };
+    loop {
+        tokio::select! {
+            _ = &mut cancel => return,
+            _ = async {
+                match coalescer.deadline() {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(delta) = coalescer.flush(tokio::time::Instant::now()) {
+                    if !emit_coalesced(delta) {
+                        return;
+                    }
+                }
+            }
+            event = events.recv() => {
+                let is_live_delta = matches!(
+                    event,
+                    Some(crate::RoutedEvent::Live {
+                        update: crate::LiveUpdate::Delta { .. },
+                        ..
+                    })
+                );
+                if !is_live_delta {
+                    if let Some(delta) = coalescer.flush(tokio::time::Instant::now()) {
+                        if !emit_coalesced(delta) {
+                            return;
+                        }
+                    }
+                }
+                match event {
+                    Some(crate::RoutedEvent::HistoryBatch { from, messages, cursor, .. }) => {
+                        #[cfg(feature = "test-support")]
+                        if messages.iter().any(|message| message.role == "assistant")
+                            && fixture_watch_drops.history.consume(&session.session_id) {
+                            // Model loss after publishing this cursor. The client
+                            // lease must still expose the new head for repair.
+                            registry.note_watch_history(&watch_id, cursor.0);
+                            continue;
+                        }
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::History(
+                                event_batch(
+                                    from.as_ref(),
+                                    messages,
+                                    &cursor,
+                                    &live_epoch,
+                                    &|native| {
+                                        crate::transport::attachment_handle::seal(
+                                            &identity,
+                                            &crate::transport::attachment_handle::AttachmentScope {
+                                                host_id: host_id.clone(),
+                                                authority: authority.clone(),
+                                                instance: instance.clone(),
+                                                session: session.session_id.clone(),
+                                                device: device_id.clone(),
+                                            },
+                                            native,
+                                            crate::util::now_unix_ms() + attachment_ttl_ms(),
+                                        )
+                                    },
+                                ),
+                            )),
+                        };
+                        if !emit(whalerein_proto::EventPayload {
+                            update: Some(update),
+                            watch_closed: None,
+                        }, false) {
+                            return;
+                        }
+                        registry.note_watch_history(&watch_id, cursor.0);
+                    }
+                    Some(crate::RoutedEvent::Live { attempt, update, .. }) => {
+                        live_seq += 1;
+                        #[cfg(feature = "test-support")]
+                        if matches!(&update, crate::LiveUpdate::Delta { .. })
+                            && fixture_watch_drops.delta.consume(&session.session_id)
+                        {
+                            continue;
+                        }
+                        if let crate::LiveUpdate::Delta {
+                            block_id,
+                            kind,
+                            text,
+                        } = update
+                        {
+                            for delta in coalescer.push(
+                                tokio::time::Instant::now(),
+                                attempt,
+                                block_id,
+                                kind,
+                                live_seq,
+                                text,
+                            ) {
+                                if !emit_coalesced(delta) {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        let attempt = whalerein_proto::AttemptRef {
+                            live_epoch: live_epoch.clone(),
+                            attempt_id: attempt,
+                        };
+                        let (block_id, payload) = live_frame_parts(update);
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::Live(
+                                whalerein_proto::LiveFrame {
+                                    attempt: Some(attempt),
+                                    block_id,
+                                    first_seq: live_seq,
+                                    last_seq: live_seq,
+                                    payload: Some(payload),
+                                },
+                            )),
+                        };
+                        if !emit(
+                            whalerein_proto::EventPayload {
+                                update: Some(update),
+                                watch_closed: None,
+                            },
+                            true,
+                        ) {
+                            return;
+                        }
+                    }
+                    Some(
+                        crate::RoutedEvent::HistoryReset { reason, .. }
+                        | crate::RoutedEvent::Gap { reason, .. },
+                    ) => {
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::Reset(
+                                whalerein_proto::HistoryReset { reason },
+                            )),
+                        };
+                        if !emit(whalerein_proto::EventPayload {
+                            update: Some(update),
+                            watch_closed: None,
+                        }, false) {
+                            return;
+                        }
+                    }
+                    Some(crate::RoutedEvent::SessionWithdrawn { .. }) => {
+                        // The session ended, so its staged authority is dead
+                        // even if its signed expiry has not passed yet.
+                        session_authorities
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&session.session_id);
+                        let _ = emit(whalerein_proto::EventPayload {
+                            update: None,
+                            watch_closed: Some(whalerein_proto::WatchClosed {
+                                watch_id: watch_id.clone(),
+                                session: Some(session.clone()),
+                                reason: "session_deleted".into(),
+                            }),
+                        }, false);
+                        return;
+                    }
+                    None => {
+                        let _ = emit(whalerein_proto::EventPayload {
+                            update: None,
+                            watch_closed: Some(whalerein_proto::WatchClosed {
+                                watch_id: watch_id.clone(),
+                                session: Some(session.clone()),
+                                reason: "session_withdrawn".into(),
+                            }),
+                        }, false);
+                        return;
+                    }
+                    Some(
+                        crate::RoutedEvent::QuestionsChanged { .. }
+                        | crate::RoutedEvent::QuestionRequested { .. }
+                        | crate::RoutedEvent::QuestionResolved { .. },
+                    ) => {
+                        if registry.watch_question_interest(&watch_id) {
+                            let descriptor =
+                                question::question_descriptor_for(&hub, &device, &public_session)
+                                    .await;
+                            let update = whalerein_proto::SessionUpdate {
+                                watch_id: watch_id.clone(),
+                                session: Some(session.clone()),
+                                payload: Some(
+                                    whalerein_proto::session_update::Payload::Questions(descriptor),
+                                ),
+                            };
+                            if !emit(
+                                whalerein_proto::EventPayload {
+                                    update: Some(update),
+                                    watch_closed: None,
+                                },
+                                false,
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn question_batch(
+    question: crate::RoutedQuestion,
+    stamp: &whalerein_proto::QuestionStamp,
+) -> whalerein_proto::QuestionBatch {
+    let options = question
+        .options
+        .into_iter()
+        .map(|option| whalerein_proto::QuestionOption {
+            label: option.label,
+            description: None,
+        })
+        .collect();
+    whalerein_proto::QuestionBatch {
+        session_id: question.session.as_str().to_string(),
+        batch_id: question.question_id.as_str().to_string(),
+        source_epoch: stamp.observation_epoch.clone(),
+        version: question.version as u64,
+        digest: hex::decode(&question.digest_hex).unwrap_or_default(),
+        phase: if question.answered {
+            whalerein_proto::QuestionPhase::QuestionSettled as i32
+        } else {
+            whalerein_proto::QuestionPhase::QuestionOpen as i32
+        },
+        questions: vec![whalerein_proto::QuestionItem {
+            id: question.question_id.as_str().to_string(),
+            question: question.prompt,
+            detail: None,
+            header: None,
+            options,
+            multi_select: question.answers.is_some_and(|answers| answers > 1),
+            intent: None,
+        }],
+        answerable: !question.answered,
+        content_unavailable: false,
+    }
+}
+
+pub(crate) fn question_stamp(session: &str) -> whalerein_proto::QuestionStamp {
+    whalerein_proto::QuestionStamp {
+        observation_epoch: format!("questions:{session}"),
+        revision: 0,
+    }
+}
+
+pub(crate) fn proto_approval(approval: crate::RoutedApproval) -> whalerein_proto::Approval {
+    let decision = match approval.decision.as_deref() {
+        Some("approve") => whalerein_proto::ApprovalDecision::Approve,
+        Some("reject") => whalerein_proto::ApprovalDecision::Reject,
+        _ => whalerein_proto::ApprovalDecision::Unspecified,
+    };
+    let state = match approval.decision.as_deref() {
+        Some("approve") => whalerein_proto::ApprovalState::Approved,
+        Some("reject") => whalerein_proto::ApprovalState::Rejected,
+        _ => whalerein_proto::ApprovalState::Pending,
+    };
+    whalerein_proto::Approval {
+        approval_id: approval.approval_id.as_str().to_string(),
+        session_id: approval.session.as_str().to_string(),
+        tool_name: approval.tool_name,
+        call_id: approval.call_id,
+        reason: approval.reason,
+        digest: hex::decode(&approval.digest_hex).unwrap_or_default(),
+        version: approval.version,
+        expires_at_unix_ms: approval.expires_at_unix_ms,
+        state: state as i32,
+        decision: decision as i32,
+        instance_id: approval.instance,
+        review_availability: whalerein_proto::ApprovalReviewAvailability::ApprovalReviewUnavailable
+            as i32,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn role_code(role: &str) -> i32 {
+    use whalerein_proto::MessageRole;
+    match role {
+        "user" => MessageRole::User as i32,
+        "assistant" => MessageRole::Assistant as i32,
+        "tool" => MessageRole::Tool as i32,
+        "notice" => MessageRole::Notice as i32,
+        _ => MessageRole::Unspecified as i32,
+    }
+}
+
+pub(crate) fn map_operation(
+    payload: request_payload::Payload,
+) -> Result<(OperationKind, OperationTarget, OperationPayload), (ErrorCode, String)> {
+    use request_payload::Payload as P;
+    let agent = |id: String| {
+        if id.is_empty() {
+            return Err((ErrorCode::InvalidArgument, "agent_id is required".into()));
+        }
+        Ok(OperationTarget::Instance(id))
+    };
+    let session = |id: &str| {
+        PublicSessionId::from_hex(id)
+            .map(OperationTarget::Session)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
+    };
+    match payload {
+        P::SendMessage(send) => {
+            if send.images.len() > 4 {
+                return Err((
+                    ErrorCode::InvalidArgument,
+                    "at most four images may be attached".into(),
+                ));
+            }
+            let total: usize = send.images.iter().map(|image| image.data.len()).sum();
+            if total > 8 * 1024 * 1024
+                || send
+                    .images
+                    .iter()
+                    .any(|image| !image.media_type.starts_with("image/") || image.data.is_empty())
+            {
+                return Err((
+                    ErrorCode::InvalidArgument,
+                    "invalid image attachment".into(),
+                ));
+            }
+            let target = session(&send.session_id)?;
+            let mode = match whalerein_proto::DeliveryMode::try_from(send.delivery_mode) {
+                Ok(whalerein_proto::DeliveryMode::StartIfIdle) => crate::DeliveryMode::StartIfIdle,
+                Ok(whalerein_proto::DeliveryMode::Steer) => crate::DeliveryMode::Steer,
+                Ok(
+                    whalerein_proto::DeliveryMode::EnqueueAfterRun
+                    | whalerein_proto::DeliveryMode::Unspecified,
+                ) => crate::DeliveryMode::EnqueueAfterRun,
+                Err(_) => return Err((ErrorCode::InvalidArgument, "invalid delivery mode".into())),
+            };
+            Ok((
+                OperationKind::Send,
+                target,
+                OperationPayload::Deliver {
+                    text: send.text,
+                    mode,
+                    images: send
+                        .images
+                        .into_iter()
+                        .map(|image| crate::InputImage {
+                            media_type: image.media_type,
+                            name: image.name,
+                            data: image.data,
+                        })
+                        .collect(),
+                },
+            ))
+        }
+        P::Interrupt(interrupt) => Ok((
+            OperationKind::Interrupt,
+            session(&interrupt.session_id)?,
+            OperationPayload::Interrupt { turn: None },
+        )),
+        P::ResolveApproval(resolve) => {
+            let id = PublicApprovalId::from_hex(&resolve.approval_id)
+                .map_err(|_| (ErrorCode::InvalidArgument, "invalid approval id".into()))?;
+            let decision = match whalerein_proto::ApprovalDecision::try_from(resolve.decision) {
+                Ok(whalerein_proto::ApprovalDecision::Approve) => crate::Decision::Approve,
+                Ok(whalerein_proto::ApprovalDecision::Reject) => crate::Decision::Reject,
+                _ => return Err((ErrorCode::InvalidArgument, "invalid decision".into())),
+            };
+            Ok((
+                OperationKind::Approve,
+                OperationTarget::Auto,
+                OperationPayload::Approval {
+                    public_id: id,
+                    decision,
+                    digest_hex: hex::encode(resolve.expected_digest),
+                    version: resolve.expected_version,
+                },
+            ))
+        }
+        P::ReadPendingQueue(read) => Ok((
+            OperationKind::QueueList,
+            session(&read.session_id)?,
+            OperationPayload::QueueList,
+        )),
+        P::UpdatePendingQueue(update) => {
+            let action = whalerein_proto::QueueAction::try_from(update.action)
+                .map_err(|_| (ErrorCode::InvalidArgument, "invalid queue action".into()))?;
+            match action {
+                whalerein_proto::QueueAction::Edit
+                | whalerein_proto::QueueAction::Remove
+                | whalerein_proto::QueueAction::Promote => {
+                    let target = session(&update.session_id)?;
+                    let payload = match action {
+                        whalerein_proto::QueueAction::Edit => OperationPayload::QueueEdit {
+                            item: update.item_id,
+                            text: update.text,
+                        },
+                        whalerein_proto::QueueAction::Remove => OperationPayload::QueueRemove {
+                            item: update.item_id,
+                        },
+                        whalerein_proto::QueueAction::Promote => OperationPayload::QueuePromote {
+                            item: update.item_id,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let kind = match action {
+                        whalerein_proto::QueueAction::Edit => OperationKind::QueueEdit,
+                        whalerein_proto::QueueAction::Remove => OperationKind::QueueRemove,
+                        whalerein_proto::QueueAction::Promote => OperationKind::QueuePromote,
+                        _ => unreachable!(),
+                    };
+                    Ok((kind, target, payload))
+                }
+                _ => Err((ErrorCode::InvalidArgument, "invalid queue action".into())),
+            }
+        }
+        P::ReadHistory(read) => {
+            let target = session(&read.session_id)?;
+            let cursor = if !read.after_cursor.is_empty() {
+                Some(crate::HistoryCursor(read.after_cursor))
+            } else if !read.continuation.is_empty() {
+                Some(crate::HistoryCursor(read.continuation))
+            } else {
+                read.page
+                    .map(|page| page.before_cursor)
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(crate::HistoryCursor)
+            };
+            Ok((
+                OperationKind::ReadHistory,
+                target,
+                OperationPayload::ReadHistory {
+                    cursor,
+                    cut: (!read.cut_cursor.is_empty())
+                        .then_some(crate::HistoryCursor(read.cut_cursor)),
+                    // An exact read needs a page wide enough to contain the
+                    // target; the response is filtered back to one message.
+                    limit: if read.exact.is_some() || read.max_messages == 0 {
+                        100
+                    } else {
+                        read.max_messages as usize
+                    },
+                    exact: read.exact.map(|exact| exact.message_id),
+                },
+            ))
+        }
+        P::AnswerQuestion(answer) => {
+            let target = session(&answer.session_id)?;
+            Ok((
+                OperationKind::AnswerQuestion,
+                target,
+                OperationPayload::BatchQuestion(question::parse_answer(answer)?),
+            ))
+        }
+        P::CancelQuestion(cancel) => {
+            let target = session(&cancel.session_id)?;
+            Ok((
+                OperationKind::AnswerQuestion,
+                target,
+                OperationPayload::CancelBatchQuestion(question::parse_cancel(cancel)?),
+            ))
+        }
+        P::ListModels(models) => Ok((
+            OperationKind::ListModels,
+            agent(models.agent_id)?,
+            OperationPayload::ListModels,
+        )),
+        P::SelectSessionModel(select) => {
+            let model = if select.provider.is_empty() {
+                select.model
+            } else {
+                format!("{}/{}", select.provider, select.model)
+            };
+            Ok((
+                OperationKind::SetModel,
+                session(&select.session_id)?,
+                OperationPayload::SetModel {
+                    model,
+                    effort: select.effort,
+                },
+            ))
+        }
+        P::ForkSession(fork) => Ok((
+            OperationKind::Fork,
+            session(&fork.session_id)?,
+            OperationPayload::Fork { from_turn: None },
+        )),
+        P::CreateSession(create) => {
+            let target = agent(create.agent_id)?;
+            Ok((
+                OperationKind::CreateSession,
+                target,
+                OperationPayload::Create {
+                    preferred_session: create
+                        .preferred_session_id
+                        .as_deref()
+                        .map(PublicSessionId::from_hex)
+                        .transpose()
+                        .map_err(|_| {
+                            (
+                                ErrorCode::InvalidArgument,
+                                "invalid preferred session id".into(),
+                            )
+                        })?,
+                    cwd: create.cwd,
+                    workspace: create.workspace_id,
+                    preset: create.agent_preset,
+                },
+            ))
+        }
+        _ => Err((
+            ErrorCode::UnsupportedCapability,
+            "operation is not served by this Host".into(),
+        )),
+    }
+}
+
+/// Metric kind for a query served directly by the router rather than through
+/// [`HostRouter::operation`]. Routed operations return `None` here so they are
+/// counted exactly once, next to their durable receipt.
+pub(crate) fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
+    use request_payload::Payload as P;
+    match payload.payload.as_ref()? {
+        P::ListSources(_) => Some(OperationKind::ListInstances),
+        P::ListSessions(_) => Some(OperationKind::ListSessions),
+        P::GetRuntimeSnapshot(_) | P::GetSession(_) | P::CheckVersions(_) => {
+            Some(OperationKind::ReadState)
+        }
+        P::GetCommandResult(_) => Some(OperationKind::ReadState),
+        P::ReadSessionModel(_) => Some(OperationKind::ReadModel),
+        P::ReadMessageReply(_) => Some(OperationKind::ReadMessageReply),
+        P::WatchSession(_) | P::UnwatchSession(_) => Some(OperationKind::Watch),
+        P::WaitSession(_) => Some(OperationKind::Wait),
+        P::ReadWaitState(_) => Some(OperationKind::ReadState),
+        P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
+        P::ListQuestions(_)
+        | P::GetQuestion(_)
+        | P::CancelQuestionAnswer(_)
+        | P::CancelQuestion(_) => Some(OperationKind::AnswerQuestion),
+        P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),
+        _ => None,
+    }
+}
+
+/// Map a typed error to the operation outcome it represents. A denial and a
+/// stale/busy conflict must still be counted.
+pub(crate) fn outcome_for_error_code(code: ErrorCode) -> OperationOutcome {
+    match code {
+        ErrorCode::Forbidden | ErrorCode::Unauthorized => OperationOutcome::Denied,
+        ErrorCode::Unavailable => OperationOutcome::Unknown,
+        ErrorCode::Internal | ErrorCode::Unspecified => OperationOutcome::Failed,
+        _ => OperationOutcome::Rejected,
+    }
+}
+
+/// Map the durable receipt state to one terminal outcome.
+pub(crate) fn outcome_for_receipt_state(state: ReceiptState) -> OperationOutcome {
+    match state {
+        ReceiptState::Confirmed => OperationOutcome::Confirmed,
+        ReceiptState::Rejected => OperationOutcome::Rejected,
+        ReceiptState::Denied => OperationOutcome::Denied,
+        ReceiptState::FailedBeforeDispatch => OperationOutcome::Failed,
+        ReceiptState::Admitted | ReceiptState::Unknown => OperationOutcome::Unknown,
+    }
+}
+
+pub(crate) fn channel_error(error: RegistryError) -> (ErrorCode, String) {
+    match error {
+        RegistryError::UnknownChannel => {
+            (ErrorCode::Unauthorized, "channel is not installed".into())
+        }
+        RegistryError::DeviceMismatch => (ErrorCode::Forbidden, "channel device mismatch".into()),
+        RegistryError::MissingGrant => (ErrorCode::Unauthorized, "channel has no grant".into()),
+        RegistryError::ChannelConflict => (ErrorCode::Conflict, "channel already installed".into()),
+    }
+}
+
+pub(crate) fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
+    crate::PublicSessionId::from_hex(id)
+        .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
+}
+
+pub(crate) fn hub_error(error: HubError) -> (ErrorCode, String) {
+    match error {
+        HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::SourceUnauthorized => (ErrorCode::Unauthorized, error.to_string()),
+        HubError::SourceResponseTooLarge => (ErrorCode::PayloadTooLarge, error.to_string()),
+        HubError::RecoveryRequired => (
+            ErrorCode::Unauthorized,
+            "device key changed; pair again".into(),
+        ),
+        HubError::Revoked => (ErrorCode::Forbidden, "device grant revoked".into()),
+        HubError::RightDenied => (ErrorCode::Forbidden, "right denied".into()),
+        HubError::NotChecked => (ErrorCode::Forbidden, "instance not checked".into()),
+        HubError::ScopeDenied => (ErrorCode::Forbidden, "scope denied".into()),
+        HubError::SelectionRequired => (ErrorCode::SelectionRequired, "selection required".into()),
+        HubError::InstanceUnavailable => (
+            ErrorCode::InstanceUnavailable,
+            "instance unavailable".into(),
+        ),
+        HubError::InstanceNotFound => (ErrorCode::NotFound, "Agent not found".into()),
+        HubError::AgentConflict => (
+            ErrorCode::Conflict,
+            "Agent has conflicting live processes".into(),
+        ),
+        HubError::Offline | HubError::IdentityUnstable => {
+            (ErrorCode::Unavailable, "Agent unavailable".into())
+        }
+        HubError::InvalidRequest(detail) => (ErrorCode::InvalidArgument, detail),
+        HubError::SessionNotFound => (ErrorCode::NotFound, "session not found".into()),
+        HubError::ApprovalNotFound => (ErrorCode::NotFound, "approval not found".into()),
+        HubError::QuestionNotFound => (ErrorCode::NotFound, "question not found".into()),
+        HubError::ApprovalGuardMismatch => (ErrorCode::Conflict, "approval guard mismatch".into()),
+        HubError::StaleTarget => (ErrorCode::Conflict, "stale target".into()),
+        HubError::OperationConflict(_) => (
+            ErrorCode::PayloadDigestMismatch,
+            "operation id was reused with a different payload".into(),
+        ),
+        HubError::Expired => (ErrorCode::Expired, "expired".into()),
+        HubError::Unsupported => (ErrorCode::UnsupportedCapability, "unsupported".into()),
+        HubError::Busy => (ErrorCode::Conflict, "busy".into()),
+        other => (ErrorCode::Internal, other.to_string()),
+    }
+}
+
+pub(crate) fn error_code_for(detail: Option<&str>) -> ErrorCode {
+    match detail {
+        Some("selection_required") => ErrorCode::SelectionRequired,
+        Some("instance_unavailable") => ErrorCode::InstanceUnavailable,
+        Some("instance_offline") => ErrorCode::Unavailable,
+        Some("agent_conflict") => ErrorCode::Conflict,
+        Some("conflict") => ErrorCode::Conflict,
+        Some("invalid_request") => ErrorCode::InvalidArgument,
+        Some("payload_too_large") => ErrorCode::PayloadTooLarge,
+        Some("capability_missing" | "unsupported") => ErrorCode::UnsupportedCapability,
+        Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
+            ErrorCode::Forbidden
+        }
+        // A command whose grant was revoked is an authorization outcome: the
+        // Device must re-authenticate, not retry an internal failure.
+        Some("grant_revoked") => ErrorCode::Forbidden,
+        Some("protocol_mismatch") => ErrorCode::ProtocolVersionIncompatible,
+        Some("approval_guard_mismatch") => ErrorCode::ApprovalVersionMismatch,
+        // A second decision on a question is a state conflict, not an internal
+        // failure. Approval resolves use the dedicated code above instead.
+        Some("already_decided") | Some("already_answered") => ErrorCode::Conflict,
+        Some("approval_expired") => ErrorCode::ApprovalExpired,
+        Some("approval_already_resolved") => ErrorCode::ApprovalAlreadyResolved,
+        Some("approval_unavailable") => ErrorCode::ApprovalUnavailable,
+        Some("approval_not_found")
+        | Some("question_not_found")
+        | Some("session_not_found")
+        | Some("instance_not_found")
+        | Some("not_found") => ErrorCode::NotFound,
+        Some("stale_target") | Some("target_changed_before_dispatch") => ErrorCode::Conflict,
+        Some("expired") => ErrorCode::Expired,
+        _ => ErrorCode::Internal,
+    }
+}
+
+pub(crate) fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabilities {
+    let has = |name: &str| operations.iter().any(|operation| operation == name);
+    whalerein_proto::SourceCapabilities {
+        history: has("read_history"),
+        resumable_history: has("read_history"),
+        live_text: has("live_text"),
+        interrupt: has("interrupt"),
+        approvals: has("approve"),
+        delivery_modes: if !has("send") {
+            Vec::new()
+        } else if has("queue_list") {
+            vec![
+                whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
+                whalerein_proto::DeliveryMode::Steer as i32,
+            ]
+        } else {
+            vec![whalerein_proto::DeliveryMode::StartIfIdle as i32]
+        },
+        live_reasoning: has("live_reasoning"),
+        tool_activity: has("tool_activity"),
+        conversation_notices: has("conversation_notices"),
+        attachments: has("attachment_open"),
+        model_selection: has("set_model"),
+        pending_queue_read: has("queue_list"),
+        pending_queue_edit: has("queue_edit"),
+        pending_queue_remove: has("queue_remove"),
+        pending_queue_steer: has("queue_promote"),
+        session_fork: has("fork"),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn host_capabilities() -> whalerein_proto::CapabilitySet {
+    use whalerein_proto::Capability;
+    whalerein_proto::CapabilitySet {
+        capabilities: vec![
+            Capability::Sessions as i32,
+            Capability::Events as i32,
+            Capability::Messages as i32,
+            Capability::Approvals as i32,
+            Capability::Interrupt as i32,
+            Capability::Sync as i32,
+            Capability::Snapshot as i32,
+        ],
+        protocol_version: APPLICATION_PROTOCOL,
+    }
+}

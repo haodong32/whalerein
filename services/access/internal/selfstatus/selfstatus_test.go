@@ -11,8 +11,8 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -25,12 +25,12 @@ func (f fakePresence) HostPresence(string) (bool, bool) { return f.online, f.kno
 
 type fakePublisher struct {
 	mu        sync.Mutex
-	messages  []broker.Message
-	onPublish func(broker.Message)
+	messages  []ws.ServerMessage
+	onPublish func(ws.ServerMessage)
 	err       error
 }
 
-func (f *fakePublisher) PublishMessage(_ context.Context, message broker.Message) error {
+func (f *fakePublisher) PublishMessage(_ context.Context, message ws.ServerMessage) error {
 	f.mu.Lock()
 	f.messages = append(f.messages, message)
 	callback := f.onPublish
@@ -51,7 +51,7 @@ func (f *fakePublisher) count() int {
 	return len(f.messages)
 }
 
-func (f *fakePublisher) last(t *testing.T) broker.Message {
+func (f *fakePublisher) last(t *testing.T) ws.ServerMessage {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -100,10 +100,10 @@ func challenge(seed byte) []byte {
 	return value
 }
 
-func decodeRequest(t *testing.T, message broker.Message) *whalereinv1.HostRequest {
+func decodeRequest(t *testing.T, message ws.ServerMessage) *whalereinv1.HostRequest {
 	t.Helper()
 	var request whalereinv1.HostRequest
-	if err := proto.Unmarshal(message.Payload, &request); err != nil {
+	if err := proto.Unmarshal(message.Body, &request); err != nil {
 		t.Fatal(err)
 	}
 	return &request
@@ -122,7 +122,7 @@ func successResult(t *testing.T, requestID, grantID string, value []byte) *whale
 		HostId:       "h1",
 		Status:       whalereinv1.OnlineStatus_succeeded,
 		ResultBody:   body,
-		RelayVersion: broker.RelayEpoch,
+		RelayVersion: ws.RelayEpoch,
 	}
 }
 
@@ -130,7 +130,7 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 	value := challenge(1)
 	publisher := &fakePublisher{}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		reply := successResult(t, request.GetRequestId(), "g1", value)
 		if !service.Complete(context.Background(), "h1", reply) {
@@ -152,20 +152,17 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 	}
 
 	message := publisher.last(t)
-	if message.Topic != broker.SelfStatusRequestTopic("h1") {
-		t.Fatalf("topic = %q", message.Topic)
+	if message.Channel != ws.SelfStatusRequestChannel("h1") {
+		t.Fatalf("channel = %q", message.Channel)
 	}
-	if message.Topic == broker.RequestTopic("h1") {
-		t.Fatal("self-status used the ordinary Host request topic")
+	if message.Channel == ws.HostRequestChannel("h1") {
+		t.Fatal("self-status used the ordinary Host request channel")
 	}
-	if string(message.Properties.CorrelationData) == "" {
+	if message.Correlation == "" {
 		t.Fatal("missing correlation data")
 	}
-	if message.Properties.ResponseTopic != broker.SelfStatusReplyTopic("h1") {
-		t.Fatalf("response topic = %q", message.Properties.ResponseTopic)
-	}
-	if message.QoS != 1 || message.Properties.MessageExpiry == nil || *message.Properties.MessageExpiry == 0 {
-		t.Fatalf("qos/expiry = %d/%v", message.QoS, message.Properties.MessageExpiry)
+	if message.Deadline.IsZero() {
+		t.Fatal("missing deadline")
 	}
 	request := decodeRequest(t, message)
 	if request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS {
@@ -175,7 +172,7 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 		request.GetBodyReference() != nil {
 		t.Fatalf("ordinary fields leaked into the service frame: %+v", request)
 	}
-	if string(message.Properties.CorrelationData) != request.GetRequestId() {
+	if message.Correlation != request.GetRequestId() {
 		t.Fatal("correlation data is not the request id")
 	}
 	var frame whalereinv1.SelfStatusRequest
@@ -194,7 +191,7 @@ func TestSubmitIgnoresForeignTupleRepliesUntilTheBoundedDeadline(t *testing.T) {
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, func(cfg *Config) {
 		cfg.ExchangeTimeout = 40 * time.Millisecond
 	})
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		// Correct request id, wrong challenge.
 		foreign := successResult(t, request.GetRequestId(), "g1", challenge(99))
@@ -206,7 +203,7 @@ func TestSubmitIgnoresForeignTupleRepliesUntilTheBoundedDeadline(t *testing.T) {
 		if service.Complete(context.Background(), "h1", foreign) {
 			t.Error("foreign grant resolved the waiter")
 		}
-		// Correct tuple on the wrong Host topic.
+		// Correct tuple on the wrong Host channel.
 		foreign = successResult(t, request.GetRequestId(), "g1", value)
 		if service.Complete(context.Background(), "h2", foreign) {
 			t.Error("foreign host resolved the waiter")
@@ -226,11 +223,11 @@ func TestSubmitMapsHostRejectionToTheInaccessibleAnswer(t *testing.T) {
 	value := challenge(3)
 	publisher := &fakePublisher{}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		service.Complete(context.Background(), "h1", &whalereinv1.HostResult{
 			RequestId: request.GetRequestId(), HostId: "h1",
-			Status: whalereinv1.OnlineStatus_rejected, RelayVersion: broker.RelayEpoch,
+			Status: whalereinv1.OnlineStatus_rejected, RelayVersion: ws.RelayEpoch,
 		})
 	}
 	_, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value})
@@ -259,7 +256,7 @@ func TestSubmitRejectsAReusedChallenge(t *testing.T) {
 	value := challenge(5)
 	publisher := &fakePublisher{}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value))
 	}
@@ -275,7 +272,7 @@ func TestSubmitRejectsAReusedChallenge(t *testing.T) {
 	// The same challenge on a different Host is a distinct tuple.
 	otherPublisher := &fakePublisher{}
 	other := newTestService(t, fakePresence{online: true, known: true}, otherPublisher, nil)
-	otherPublisher.onPublish = func(message broker.Message) {
+	otherPublisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		reply := successResult(t, request.GetRequestId(), "g1", value)
 		reply.HostId = "h2"
@@ -295,7 +292,7 @@ func TestSubmitBoundsPerHostAndPerCallerAdmission(t *testing.T) {
 		cfg.ExchangeTimeout = 5 * time.Second
 	})
 	published := make(chan struct{}, 1)
-	publisher.onPublish = func(broker.Message) { published <- struct{}{} }
+	publisher.onPublish = func(ws.ServerMessage) { published <- struct{}{} }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -339,7 +336,7 @@ func TestSubmitRejectsMalformedFramesAndIdentifiers(t *testing.T) {
 }
 
 func TestSubmitRetainsReplayProtectionAfterAPublishFailure(t *testing.T) {
-	publisher := &fakePublisher{err: broker.ErrUnavailable}
+	publisher := &fakePublisher{err: ws.ErrUnavailable}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	value := challenge(8)
 	_, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value})
@@ -349,7 +346,7 @@ func TestSubmitRetainsReplayProtectionAfterAPublishFailure(t *testing.T) {
 	// A transport failure does not establish whether the frame was delivered.
 	publisher.mu.Lock()
 	publisher.err = nil
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		request := decodeRequest(t, message)
 		service.Complete(context.Background(), "h1",
 			successResult(t, request.GetRequestId(), "g1", value))

@@ -76,7 +76,7 @@ impl RuntimeSnapshot {
         use crate::diagnostics::redact::redact_text;
         // The build identity is Host-supplied text even though a well-behaved
         // Host fills it from compile-time constants. A foreign or older peer
-        // can put a broker URL, an authorization header or a path-shaped
+        // can put a WebSocket URL, an authorization header or a path-shaped
         // secret here, and every captured and exported document includes it.
         self.build.name = redact_text(&self.build.name);
         self.build.version = redact_text(&self.build.version);

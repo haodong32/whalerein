@@ -291,8 +291,17 @@ async fn completes_pairing_session_control_diagnostics_and_revocation_workflow()
     let session = core.get_session(&key("host-1", "session-1")).await.unwrap();
     assert_eq!(session.title, "test session");
 
+    let live = crate::api::test_support::live_approval(
+        "approval-1",
+        "session-1",
+        whalerein_proto::ApprovalState::Pending,
+        3,
+        9,
+    );
+    let digest = live.digest.clone();
+    access.host.lock().unwrap().approvals = vec![live];
     let approval = core
-        .approve("host-1", "approval-1", &[0xab; 32], 3)
+        .approve("host-1", "approval-1", &digest, 3)
         .await
         .unwrap();
     assert_eq!(approval.status, OnlineStatus::HostAccepted);
@@ -1320,14 +1329,14 @@ fn outbound_envelope_takes_the_minimum_of_local_and_peer_overrides() {
 }
 
 #[tokio::test]
-async fn epoch5_query_lane_uses_the_shared_mqtt_connection() {
+async fn epoch5_query_lane_uses_the_shared_ws_connection() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    core.use_mqtt_queries();
+    core.use_ws_queries();
     let sessions = core.list_sessions("host-1").await.unwrap();
     assert_eq!(sessions.sessions.len(), 1);
     assert_eq!(
@@ -1367,7 +1376,7 @@ async fn a_paired_host_observation_returns_the_live_snapshot_without_a_probe_err
 }
 
 #[tokio::test]
-async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
+async fn warm_ws_queries_reuse_cached_channel_without_reentering_handshake() {
     use crate::api::{DiagnosticEvent, DiagnosticSink};
     use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1396,9 +1405,9 @@ async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    core.use_mqtt_queries();
+    core.use_ws_queries();
 
-    // First query establishes the shared MQTT transport and Noise channel.
+    // First query establishes the shared WebSocket transport and Noise channel.
     assert_eq!(
         core.list_sessions("host-1").await.unwrap().sessions.len(),
         1
@@ -1420,5 +1429,42 @@ async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
         counter.0.load(Ordering::SeqCst),
         after_first,
         "warm queries must not re-enter ensure_channel handshake path"
+    );
+}
+
+#[test]
+fn the_node_probe_gate_is_single_flight_and_per_instance() {
+    let first = NodeProbeState::new();
+    let second = NodeProbeState::new();
+
+    let held = first
+        .begin(false)
+        .expect("the first probe acquires the gate");
+    assert!(
+        first.begin(false).is_none(),
+        "a concurrent probe for the same profile must not start"
+    );
+    assert!(
+        first.begin(true).is_none(),
+        "a forced probe still shares the single-flight gate"
+    );
+    // A different profile has its own window.
+    assert!(second.begin(false).is_some());
+
+    held.mark_reported();
+    drop(held);
+    assert!(
+        first.begin(false).is_none(),
+        "a completed probe inside the cooldown must not run again"
+    );
+    assert!(
+        first.begin(true).is_some(),
+        "an explicit force bypasses the cooldown but not single-flight"
+    );
+
+    first.reset();
+    assert!(
+        first.begin(false).is_some(),
+        "logout resets the cooldown for the next account"
     );
 }

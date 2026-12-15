@@ -29,7 +29,7 @@ message NodeIdentity {
   string incarnation = 2;
   string region_id = 3;
   string https_url = 4;
-  string mqtt_url = 5;
+  string ws_url = 5;
   // Advertised capacity in whole Host slots. Zero means no new placements.
   uint32 capacity = 6;
   int64 registered_at_unix_ms = 7;
@@ -49,7 +49,7 @@ message NodeReport {
   repeated string applied_policy_revisions = 7;
   int64 observed_at_unix_ms = 8;
   string version = 9;
-  uint32 mqtt_connections_active = 10;
+  uint32 ws_connections_active = 10;
   double cpu_percent = 11;
   double mem_percent = 12;
 }
@@ -77,7 +77,6 @@ message HostRouteAttach {
   bytes host_signature = 10;
   bytes host_signing_public_key = 11;
   reserved 12;
-  reserved "host_noise_public_key";
   // True only when the node observed an authenticated Host transport.
   bool node_observed = 13;
   string node_incarnation = 14;
@@ -175,7 +174,7 @@ message RouteDiscovery {
   string host_id = 1;
   HostRoute route = 2;
   string https_url = 3;
-  string mqtt_url = 4;
+  string ws_url = 4;
   bool fresh = 5;
   int64 observed_at_unix_ms = 6;
   // Reasons are stable machine values, never content.
@@ -196,10 +195,7 @@ message ScopedAuthority {
   string host_id = 7;
   string device_id = 8;
   string session_id = 9;
-  uint64 grant_generation = 10;
-  uint64 host_grant_generation = 11;
-  string serving_node_id = 12;
-  uint64 route_generation = 13;
+  reserved 10, 11, 12, 13;
   // App-session proof key bound at session creation. It is immutable for the
   // session and never replaced by a renewal.
   bytes session_proof_public_key = 14;
@@ -210,40 +206,6 @@ message ScopedAuthority {
   bytes signature = 19;
 }
 
-// Access -> Central renewal request. Access batches this with its heartbeat.
-message AuthorityRenewalRequest {
-  string host_id = 1;
-  string device_id = 2;
-  string session_id = 3;
-  uint64 grant_generation = 4;
-  uint64 route_generation = 5;
-  string node_id = 6;
-  string incarnation = 7;
-  repeated string current_authority_ids = 8;
-  string environment = 9;
-  // The App-session proof public key Access holds. Central refuses a
-  // replacement; the binding is immutable for the session.
-  bytes session_proof_public_key = 10;
-  uint64 host_grant_generation = 11;
-}
-
-message AuthorityRenewalResponse {
-  ScopedAuthority authority = 1;
-  // The greatest absolute deadline Central has ever committed for this exact
-  // scope. It never decreases across nodes, routes or restarts while the
-  // scope is outstanding.
-  int64 maximum_expires_at_unix_ms = 2;
-  ErrorCode error_code = 3;
-  string reason = 4;
-}
-
-message AuthorityAcknowledgement {
-  string node_id = 1;
-  string incarnation = 2;
-  repeated string authority_ids = 3;
-  string applied_policy_revision = 4;
-  int64 applied_at_unix_ms = 5;
-}
 
 enum RevocationState {
   REVOCATION_STATE_UNSPECIFIED = 0;
@@ -307,15 +269,14 @@ message HostEnrollmentRequest {
   string host_id = 3;
   bytes host_signing_public_key = 4;
   reserved 5;
-  reserved "host_noise_public_key";
   bytes proof_signature = 6;
   bytes host_pq_public_key = 7;
 }
 
-// Broker credentials are issued once, on the call that commits the enrollment.
+// Relay credentials are issued once, on the call that commits the enrollment.
 message HostCredential {
   string host_id = 1;
-  string mqtt_url = 2;
+  string ws_url = 2;
   string username = 3;
   string password = 4;
   // The serving node identity. The Host signs its route attachment with these
@@ -343,8 +304,7 @@ message HostEnrollmentStatus {
   string operation_id = 5;
   bytes host_signing_public_key = 6;
   reserved 7;
-  reserved "host_noise_public_key";
-  // The credential issuance recorded beside the broker credential hash. A
+  // The credential issuance recorded beside the relay credential hash. A
   // legacy enrollment that never recorded one keeps both fields empty/zero.
   string current_credential_operation_id = 8;
   uint64 credential_generation = 9;

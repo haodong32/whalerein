@@ -32,7 +32,7 @@ func (s *Store) SavePendingRoute(ctx context.Context, route PendingRoute) error 
 	}
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO pending_routes (host_id, kind, generation, payload, updated_at)
-		VALUES ($1,$2,$3,$4,clock_timestamp())
+		VALUES (?1,?2,?3,?4,(unixepoch()*1000))
 		ON CONFLICT (host_id) DO UPDATE SET
 		    kind=excluded.kind, generation=excluded.generation,
 		    payload=excluded.payload, updated_at=excluded.updated_at`,
@@ -49,7 +49,7 @@ func (s *Store) DeletePendingRoute(ctx context.Context, hostID string, generatio
 	if s == nil || s.db == nil {
 		return ErrUnavailable
 	}
-	_, err := s.db.Exec(ctx, `DELETE FROM pending_routes WHERE host_id=$1 AND generation <= $2`, hostID, int64(generation))
+	_, err := s.db.Exec(ctx, `DELETE FROM pending_routes WHERE host_id=?1 AND generation <= ?2`, hostID, int64(generation))
 	if err != nil {
 		return fmt.Errorf("delete pending route: %w", err)
 	}

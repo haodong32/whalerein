@@ -1,7 +1,6 @@
 package query
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -9,9 +8,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -21,7 +20,7 @@ const (
 	testEpoch  = "0123456789abcdef"
 )
 
-var testRef = broker.ConnectionRef{Epoch: testEpoch, ID: 7}
+var testRef = store.ConnectionRef{Epoch: testEpoch, ID: 7}
 
 type fakeStore struct {
 	mu       sync.Mutex
@@ -68,17 +67,17 @@ func (f *fakeStore) MarkPayloadIssued(_ context.Context, scope store.PayloadIssu
 type fakeConnections struct {
 	sessionID string
 	mu        sync.Mutex
-	refs      map[string]map[broker.ConnectionRef]bool
+	refs      map[string]map[store.ConnectionRef]bool
 }
 
-func (f *fakeConnections) DeviceConnectionSession(deviceID string, ref broker.ConnectionRef) (string, bool) {
+func (f *fakeConnections) DeviceConnectionSession(deviceID string, ref store.ConnectionRef) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.sessionID, f.refs[deviceID][ref]
 }
 
 func newFakeConnections() *fakeConnections {
-	return &fakeConnections{refs: map[string]map[broker.ConnectionRef]bool{
+	return &fakeConnections{refs: map[string]map[store.ConnectionRef]bool{
 		testDevice: {testRef: true},
 	}}
 }
@@ -92,11 +91,11 @@ func (f *fakeHosts) HostPresence(string) (bool, bool) { return f.online, !f.unkn
 
 type fakePublisher struct {
 	mu       sync.Mutex
-	messages []broker.Message
+	messages []ws.ServerMessage
 	err      error
 }
 
-func (f *fakePublisher) PublishMessage(_ context.Context, message broker.Message) error {
+func (f *fakePublisher) PublishMessage(_ context.Context, message ws.ServerMessage) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
@@ -106,10 +105,10 @@ func (f *fakePublisher) PublishMessage(_ context.Context, message broker.Message
 	return nil
 }
 
-func (f *fakePublisher) snapshot() []broker.Message {
+func (f *fakePublisher) snapshot() []ws.ServerMessage {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]broker.Message(nil), f.messages...)
+	return append([]ws.ServerMessage(nil), f.messages...)
 }
 
 type harness struct {
@@ -171,7 +170,7 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-func (h *harness) queryMessage(t *testing.T, mutate func(*whalereinv1.HostRequest, *broker.Message)) broker.Message {
+func (h *harness) queryMessage(t *testing.T, mutate func(*whalereinv1.HostRequest, *ws.ServerMessage)) ws.ServerMessage {
 	t.Helper()
 	request := &whalereinv1.HostRequest{
 		RequestId:       "request-1",
@@ -180,28 +179,25 @@ func (h *harness) queryMessage(t *testing.T, mutate func(*whalereinv1.HostReques
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_QUERY,
 		Body:            []byte("ciphertext"),
 		ProtocolVersion: config.MinSupportedProtocolVersion,
-		RelayVersion:    broker.RelayEpoch,
+		RelayVersion:    ws.RelayEpoch,
 		ChannelId:       "channel-1",
 		ExpiresAtUnixMs: h.now.Add(40 * time.Second).UnixMilli(),
 	}
-	expiry := uint32(30)
-	message := broker.Message{
-		Topic: broker.DeviceQueryTopic(testHost, testDevice),
-		QoS:   1,
-		Properties: broker.MessageProperties{
-			CorrelationData: []byte("request-1"),
-			ResponseTopic:   broker.DeviceReplyTopic(testHost, testDevice),
-			MessageExpiry:   &expiry,
-			UserProperties: []broker.UserProperty{
-				{Key: broker.PropertyConnection, Value: testRef.String()},
-			},
+	message := ws.ServerMessage{
+		Channel:     ws.DeviceQueryChannel(testHost, testDevice),
+		Correlation: "request-1",
+		Deadline:    h.now.Add(30 * time.Second),
+		Publisher: ws.Publisher{
+			Kind:       ws.KindDevice,
+			DeviceID:   testDevice,
+			Connection: ws.Ref{Epoch: testRef.Epoch, ID: testRef.ID},
 		},
 	}
 	if mutate != nil {
 		mutate(request, &message)
 	}
-	if message.Payload == nil {
-		message.Payload = mustMarshal(t, request)
+	if message.Body == nil {
+		message.Body = mustMarshal(t, request)
 	}
 	return message
 }
@@ -228,7 +224,7 @@ func TestQueryAdmissionBindsConnectionGrantAndDeadline(t *testing.T) {
 		scope.Grant.EnrollmentGeneration != 3 {
 		t.Fatalf("scope = %+v", scope)
 	}
-	// The Broker's remaining expiry (30s) shortens the application deadline.
+	// The Relay's remaining expiry (30s) shortens the application deadline.
 	if got := scope.Deadline.Sub(h.now); got != 30*time.Second {
 		t.Fatalf("deadline horizon = %v", got)
 	}
@@ -237,16 +233,15 @@ func TestQueryAdmissionBindsConnectionGrantAndDeadline(t *testing.T) {
 		t.Fatalf("forwarded messages = %d", len(messages))
 	}
 	forward := messages[0]
-	if forward.Topic != broker.RequestTopic(testHost) || forward.QoS != 1 {
+	if forward.Channel != ws.HostRequestChannel(testHost) {
 		t.Fatalf("forward = %+v", forward)
 	}
-	if forward.Properties.ResponseTopic != broker.ResultTopic(testHost) ||
-		string(forward.Properties.CorrelationData) != "request-1" ||
-		forward.Properties.MessageExpiry == nil || *forward.Properties.MessageExpiry != 30 {
-		t.Fatalf("forward properties = %+v", forward.Properties)
+	if forward.Correlation != "request-1" ||
+		!forward.Deadline.Equal(h.now.Add(30*time.Second)) {
+		t.Fatalf("forward metadata = %+v", forward)
 	}
 	var forwarded whalereinv1.HostRequest
-	if err := proto.Unmarshal(forward.Payload, &forwarded); err != nil {
+	if err := proto.Unmarshal(forward.Body, &forwarded); err != nil {
 		t.Fatal(err)
 	}
 	if forwarded.GetConnectionRef() != testRef.String() ||
@@ -254,101 +249,92 @@ func TestQueryAdmissionBindsConnectionGrantAndDeadline(t *testing.T) {
 		forwarded.GetTransport().GetEnrollmentGeneration() != 3 {
 		t.Fatalf("forwarded request = %+v", &forwarded)
 	}
-	if forwarded.GetRelayVersion() != broker.RelayEpoch {
+	if forwarded.GetRelayVersion() != ws.RelayEpoch {
 		t.Fatalf("relay version = %d", forwarded.GetRelayVersion())
 	}
 }
 
-func TestQueryRejectsForgedStampAndForeignReplyTopic(t *testing.T) {
+func TestQueryRejectsForgedStampAndForeignReplyChannel(t *testing.T) {
 	cases := []struct {
 		name   string
-		mutate func(*whalereinv1.HostRequest, *broker.Message)
+		mutate func(*whalereinv1.HostRequest, *ws.ServerMessage)
 		setup  func(*harness)
 		want   error
 	}{
 		{
-			name: "wrong ingress topic",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Topic = broker.RequestTopic(testHost)
+			name: "wrong ingress channel",
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Channel = ws.HostRequestChannel(testHost)
 			},
-			want: ErrInvalidTopic,
+			want: ErrInvalidChannel,
 		},
 		{
 			name: "foreign host scope",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.HostId = "h2"
 			},
 			want: ErrScope,
 		},
 		{
 			name: "old relay epoch",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.RelayVersion = 4
 			},
 			want: ErrProtocol,
 		},
 		{
 			name: "command kind",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.Kind = whalereinv1.RequestKind_REQUEST_KIND_COMMAND
 			},
 			want: ErrInvalidKind,
 		},
 		{
 			name: "both inline and reference body",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.BodyReference = &whalereinv1.PayloadReference{ObjectId: "0123456789abcdef0123456789abcdef"}
 			},
 			want: ErrInvalidBody,
 		},
 		{
 			name: "correlation mismatch",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Properties.CorrelationData = []byte("other")
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Correlation = "other"
 			},
 			want: ErrCorrelation,
 		},
 		{
 			name: "missing correlation",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Properties.CorrelationData = nil
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Correlation = ""
 			},
 			want: ErrCorrelation,
 		},
 		{
-			name: "foreign response topic",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Properties.ResponseTopic = broker.RequestTopic(testHost)
-			},
-			want: ErrResponseTopic,
-		},
-		{
-			name: "missing message expiry",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Properties.MessageExpiry = nil
+			name: "missing message deadline",
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Deadline = time.Time{}
 			},
 			want: ErrMessageExpiry,
 		},
 		{
 			name: "elapsed deadline",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.ExpiresAtUnixMs = 1
 			},
 			want: ErrExpired,
 		},
 		{
 			name: "missing connection stamp",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Properties.UserProperties = nil
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Publisher.Connection = ws.Ref{}
 			},
 			want: ErrStaleConn,
 		},
 		{
 			name: "forged connection stamp",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Properties.UserProperties = []broker.UserProperty{
-					{Key: broker.PropertyConnection, Value: "ffffffffffffffff:9"},
-				}
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Publisher.Connection = ws.Ref{Epoch: "ffffffffffffffff", ID: 9}
 			},
 			want: ErrStaleConn,
 		},
@@ -388,13 +374,12 @@ func TestQueryPresenceRepliesOnlyToAdmittedDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 		messages := h.publisher.snapshot()
-		if h.service.waiterCount() != 0 || len(messages) != 1 || messages[0].Topic != message.Properties.ResponseTopic ||
-			messages[0].Properties.Get(broker.PropertyTarget) != testRef.String() ||
-			!bytes.Equal(messages[0].Properties.CorrelationData, message.Properties.CorrelationData) {
+		if h.service.waiterCount() != 0 || len(messages) != 1 || messages[0].Channel != ws.DeviceReplyChannel(testHost, testDevice) ||
+			messages[0].Correlation != message.Correlation {
 			t.Fatal("presence refusal must resolve only its original caller")
 		}
 		var result whalereinv1.HostResult
-		if err := proto.Unmarshal(messages[0].Payload, &result); err != nil {
+		if err := proto.Unmarshal(messages[0].Body, &result); err != nil {
 			t.Fatal(err)
 		}
 		if (!unknown && result.Status != whalereinv1.OnlineStatus_host_offline) ||
@@ -412,17 +397,13 @@ func TestQueryReplyAffinityAndExpiredPublish(t *testing.T) {
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
 		Status: whalereinv1.OnlineStatus_succeeded, ChannelId: "channel-1",
-		ResultBody: []byte("answer"), ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: broker.RelayEpoch,
+		ResultBody: []byte("answer"), ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: ws.RelayEpoch,
 	}
-	expiry := uint32(20)
-	message := broker.Message{
-		Topic:   broker.ResultTopic(testHost),
-		Payload: mustMarshal(t, result),
-		QoS:     1,
-		Properties: broker.MessageProperties{
-			CorrelationData: []byte("request-1"),
-			MessageExpiry:   &expiry,
-		},
+	message := ws.ServerMessage{
+		Channel:     ws.HostResultChannel(testHost),
+		Body:        mustMarshal(t, result),
+		Correlation: "request-1",
+		Deadline:    h.now.Add(20 * time.Second),
 	}
 	if !h.service.Complete(context.Background(), testHost, message) {
 		t.Fatal("waiter result was not handled")
@@ -435,18 +416,17 @@ func TestQueryReplyAffinityAndExpiredPublish(t *testing.T) {
 		t.Fatalf("published messages = %d", len(messages))
 	}
 	reply := messages[1]
-	if reply.Topic != broker.DeviceReplyTopic(testHost, testDevice) || reply.QoS != 1 {
+	if reply.Channel != ws.DeviceReplyChannel(testHost, testDevice) {
 		t.Fatalf("reply = %+v", reply)
 	}
-	if string(reply.Properties.CorrelationData) != "request-1" ||
-		reply.Properties.Get(broker.PropertyTarget) != testRef.String() {
-		t.Fatalf("reply affinity = %+v", reply.Properties)
+	if reply.Correlation != "request-1" {
+		t.Fatalf("reply correlation = %+v", reply.Correlation)
 	}
-	if reply.Properties.MessageExpiry == nil || *reply.Properties.MessageExpiry != 20 {
-		t.Fatalf("reply expiry = %+v", reply.Properties.MessageExpiry)
+	if !reply.Deadline.Equal(h.now.Add(20 * time.Second)) {
+		t.Fatalf("reply deadline = %+v", reply.Deadline)
 	}
 	var replyResult whalereinv1.HostResult
-	if err := proto.Unmarshal(reply.Payload, &replyResult); err != nil {
+	if err := proto.Unmarshal(reply.Body, &replyResult); err != nil {
 		t.Fatal(err)
 	}
 	if replyResult.GetRequestId() != "request-1" || replyResult.GetDeviceId() != testDevice ||
@@ -470,9 +450,9 @@ func TestQueryExpiredWaiterDropsLateResult(t *testing.T) {
 	h.now = h.now.Add(31 * time.Second)
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 	}
-	message := broker.Message{Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result)}
+	message := ws.ServerMessage{Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result)}
 	if !h.service.Complete(context.Background(), testHost, message) {
 		t.Fatal("expired waiter result was not consumed")
 	}
@@ -506,14 +486,14 @@ func TestQueryResultReferenceIssuance(t *testing.T) {
 	}
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 		ResultReference: &whalereinv1.PayloadReference{
 			ObjectId: objectID,
 			Purpose:  whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
 		},
 	}
-	if !h.service.Complete(context.Background(), testHost, broker.Message{
-		Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result),
+	if !h.service.Complete(context.Background(), testHost, ws.ServerMessage{
+		Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result),
 	}) {
 		t.Fatal("reference result was not handled")
 	}
@@ -568,14 +548,14 @@ func TestQueryRejectsUnboundResultReference(t *testing.T) {
 			}
 			result := &whalereinv1.HostResult{
 				RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-				Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+				Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 				ResultReference: &whalereinv1.PayloadReference{
 					ObjectId: objectID,
 					Purpose:  whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
 				},
 			}
-			if !h.service.Complete(context.Background(), testHost, broker.Message{
-				Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result),
+			if !h.service.Complete(context.Background(), testHost, ws.ServerMessage{
+				Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result),
 			}) {
 				t.Fatal("reference result was not consumed")
 			}
@@ -602,10 +582,10 @@ func TestQueryRestartDropsWaiters(t *testing.T) {
 	}
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 	}
-	if h.service.Complete(context.Background(), testHost, broker.Message{
-		Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result),
+	if h.service.Complete(context.Background(), testHost, ws.ServerMessage{
+		Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result),
 	}) {
 		t.Fatal("stale result completed a waiter after restart")
 	}
@@ -613,17 +593,15 @@ func TestQueryRestartDropsWaiters(t *testing.T) {
 
 func TestQueryCancelConnectionDropsOnlyItsWaiters(t *testing.T) {
 	h := newHarness(t)
-	second := broker.ConnectionRef{Epoch: testEpoch, ID: 8}
+	second := store.ConnectionRef{Epoch: testEpoch, ID: 8}
 	h.connections.refs[testDevice][second] = true
 	if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err != nil {
 		t.Fatal(err)
 	}
-	secondMessage := h.queryMessage(t, func(request *whalereinv1.HostRequest, message *broker.Message) {
+	secondMessage := h.queryMessage(t, func(request *whalereinv1.HostRequest, message *ws.ServerMessage) {
 		request.RequestId = "request-2"
-		message.Properties.CorrelationData = []byte("request-2")
-		message.Properties.UserProperties = []broker.UserProperty{
-			{Key: broker.PropertyConnection, Value: second.String()},
-		}
+		message.Correlation = "request-2"
+		message.Publisher.Connection = ws.Ref{Epoch: second.Epoch, ID: second.ID}
 	})
 	if err := h.service.Admit(context.Background(), secondMessage); err != nil {
 		t.Fatal(err)
@@ -650,12 +628,10 @@ func TestQueryDuplicateAndSecondConnectionRejected(t *testing.T) {
 	if len(h.publisher.snapshot()) != 1 {
 		t.Fatal("idempotent repeat forwarded twice")
 	}
-	second := broker.ConnectionRef{Epoch: testEpoch, ID: 8}
+	second := store.ConnectionRef{Epoch: testEpoch, ID: 8}
 	h.connections.refs[testDevice][second] = true
-	foreign := h.queryMessage(t, func(_ *whalereinv1.HostRequest, message *broker.Message) {
-		message.Properties.UserProperties = []broker.UserProperty{
-			{Key: broker.PropertyConnection, Value: second.String()},
-		}
+	foreign := h.queryMessage(t, func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+		message.Publisher.Connection = ws.Ref{Epoch: second.Epoch, ID: second.ID}
 	})
 	if err := h.service.Admit(context.Background(), foreign); !errors.Is(err, ErrDuplicate) {
 		t.Fatalf("duplicate on another connection = %v", err)
@@ -702,7 +678,7 @@ func TestQuerySweepRemovesExpiredWaiters(t *testing.T) {
 
 func TestQueryPublishFailureDropsTheWaiter(t *testing.T) {
 	h := newHarness(t)
-	h.publisher.err = errors.New("mqtt down")
+	h.publisher.err = errors.New("ws down")
 	if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err == nil {
 		t.Fatal("publish failure accepted")
 	}
@@ -711,9 +687,9 @@ func TestQueryPublishFailureDropsTheWaiter(t *testing.T) {
 	}
 }
 
-type publishFunc func(context.Context, broker.Message) error
+type publishFunc func(context.Context, ws.ServerMessage) error
 
-func (f publishFunc) PublishMessage(ctx context.Context, message broker.Message) error {
+func (f publishFunc) PublishMessage(ctx context.Context, message ws.ServerMessage) error {
 	return f(ctx, message)
 }
 
@@ -722,7 +698,7 @@ func TestQueryLatePublishFailurePreservesReadmittedWaiter(t *testing.T) {
 	message := h.queryMessage(t, nil)
 	interrupted := errors.New("publish interrupted")
 	first := true
-	h.service.publisher = publishFunc(func(ctx context.Context, forward broker.Message) error {
+	h.service.publisher = publishFunc(func(ctx context.Context, forward ws.ServerMessage) error {
 		if !first {
 			return h.publisher.PublishMessage(ctx, forward)
 		}
@@ -744,19 +720,38 @@ func TestQueryLatePublishFailurePreservesReadmittedWaiter(t *testing.T) {
 func TestQueryCapacityIsBounded(t *testing.T) {
 	h := newHarness(t)
 	for index := 0; index < 8; index++ {
-		message := h.queryMessage(t, func(request *whalereinv1.HostRequest, message *broker.Message) {
+		message := h.queryMessage(t, func(request *whalereinv1.HostRequest, message *ws.ServerMessage) {
 			request.RequestId = "request-" + string(rune('a'+index))
-			message.Properties.CorrelationData = []byte(request.RequestId)
+			message.Correlation = request.RequestId
 		})
 		if err := h.service.Admit(context.Background(), message); err != nil {
 			t.Fatal(err)
 		}
 	}
-	message := h.queryMessage(t, func(request *whalereinv1.HostRequest, message *broker.Message) {
+	message := h.queryMessage(t, func(request *whalereinv1.HostRequest, message *ws.ServerMessage) {
 		request.RequestId = "request-over"
-		message.Properties.CorrelationData = []byte(request.RequestId)
+		message.Correlation = request.RequestId
 	})
 	if err := h.service.Admit(context.Background(), message); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("per-connection bound = %v", err)
+	}
+}
+
+// The Host derives a result object's expiry from whole-second message-expiry
+// arithmetic, which can overshoot the admitted deadline by under a second. That
+// rounding must not reject the upload; a real overshoot still must.
+func TestQueryObjectReserveToleratesSecondRounding(t *testing.T) {
+	h := newHarness(t)
+	if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := h.now.Add(30 * time.Second).UnixMilli()
+	if _, err := h.service.AuthorizeObjectReserve(context.Background(), testHost, testDevice,
+		"channel-1", "request-1", testRef.String(), 3, deadline+900); err != nil {
+		t.Fatalf("sub-second rounding rejected: %v", err)
+	}
+	if _, err := h.service.AuthorizeObjectReserve(context.Background(), testHost, testDevice,
+		"channel-1", "request-1", testRef.String(), 3, deadline+2_500); !errors.Is(err, ErrExpired) {
+		t.Fatalf("overshoot beyond rounding = %v", err)
 	}
 }

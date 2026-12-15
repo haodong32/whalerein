@@ -17,7 +17,7 @@ not claim their APIs or behavior are implemented.
 | Core | Channel security, cursor continuity, encrypted cache, synchronization and conversation reduction. |
 | CLI | Input, human/JSON presentation and terminal behavior. |
 
-Source adapters do not own Host identity, grants, MQTT topics or presentation.
+Source adapters do not own Host identity, grants, WebSocket channels or presentation.
 Core and CLI do not parse source-native JSON. DSH remains authoritative for its
 history and actions; WhaleRein owns transport authorization, command deduplication
 and client cache state.

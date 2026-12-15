@@ -3,8 +3,8 @@
 //
 // The exchange is a service-only lane: an unauthenticated HTTPS submission is
 // admitted only for the exact SELF_STATUS purpose, relayed to one Host on a
-// private MQTT service topic, and answered by that Host. Access never answers a
-// status itself, never persists a row and never creates ordinary broker
+// private service channel, and answered by that Host. Access never answers a
+// status itself, never persists a row and never creates ordinary relay
 // admission. A Host reply is accepted only for the exact one-shot tuple that
 // created the waiter; every other reply is indistinguishable from an
 // inaccessible tuple and leaves the caller pending.
@@ -20,15 +20,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"regexp"
 	"sync"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -44,7 +43,7 @@ const (
 	MaxChallengeBytes = 64
 	// MaxGrantIDBytes bounds the claimed grant identity.
 	MaxGrantIDBytes = 128
-	// ExchangeTimeout bounds one full HTTPS -> MQTT -> Host -> HTTPS exchange.
+	// ExchangeTimeout bounds one full HTTPS -> WebSocket -> Host exchange.
 	ExchangeTimeout = 5 * time.Second
 	// ReplayTTL is how long a used challenge stays unusable.
 	ReplayTTL = 10 * time.Minute
@@ -60,7 +59,7 @@ const (
 	MaxChallengesPerCaller = 32
 )
 
-// Typed refusals. None of them carries a peer identity, topic or frame byte, so
+// Typed refusals. None of them carries a peer identity, channel or frame byte, so
 // a log line or HTTP error cannot disclose the claimed tuple.
 var (
 	// ErrInvalid is a malformed frame, identifier or oversize body.
@@ -83,15 +82,15 @@ var (
 
 var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
-// Presence is the Broker-derived Host directory. known=false means Access has
+// Presence is the WebSocket-derived Host directory. known=false means Access has
 // no reconciled view, never that the Host is online.
 type Presence interface {
 	HostPresence(hostID string) (online, known bool)
 }
 
-// Publisher publishes one complete MQTT 5 message.
+// Publisher publishes one complete transport message.
 type Publisher interface {
-	PublishMessage(ctx context.Context, message broker.Message) error
+	PublishMessage(ctx context.Context, message ws.ServerMessage) error
 }
 
 // Input is one bounded HTTPS self-status submission.
@@ -332,7 +331,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS,
 		ExpiresAtUnixMs: w.deadline.UnixMilli(),
 		ProtocolVersion: config.MinSupportedProtocolVersion,
-		RelayVersion:    broker.RelayEpoch,
+		RelayVersion:    ws.RelayEpoch,
 		Body:            marshalExchange(input, challenge),
 	}
 	if len(input.TraceID) > 0 && len(input.TraceID) <= 64 {
@@ -342,21 +341,13 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	if err != nil || len(payload) > s.cfg.MaxFrameBytes+256 {
 		return nil, ErrInvalid
 	}
-	expiry := remainingSeconds(s.cfg.ExchangeTimeout)
-	if expiry == nil {
-		return unavailable(ErrHostUnavailable)
-	}
-	if err := s.publisher.PublishMessage(exchangeCtx, broker.Message{
-		Topic:   broker.SelfStatusRequestTopic(input.HostID),
-		Payload: payload,
-		QoS:     1,
-		Properties: broker.MessageProperties{
-			CorrelationData: []byte(requestID),
-			ResponseTopic:   broker.SelfStatusReplyTopic(input.HostID),
-			MessageExpiry:   expiry,
-		},
+	if err := s.publisher.PublishMessage(exchangeCtx, ws.ServerMessage{
+		Channel:     ws.SelfStatusRequestChannel(input.HostID),
+		Body:        payload,
+		Correlation: requestID,
+		Deadline:    w.deadline,
 	}); err != nil {
-		// A publish error can follow broker acceptance. Retain this challenge
+		// A publish error can follow WebSocket acceptance. Retain this challenge
 		// for the replay window and let the caller start a fresh exchange.
 		s.logger.Warn("self-status publish failed", "error", err.Error())
 		return unavailable(ErrHostUnavailable)
@@ -380,16 +371,16 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 // Complete resolves one Host reply for the exact waiter tuple. It returns true
 // only when this reply settled the exchange; a foreign, stale or malformed
 // reply returns false and the waiter stays pending until its deadline.
-func (s *Service) Complete(_ context.Context, topicHost string, result *whalereinv1.HostResult) bool {
+func (s *Service) Complete(_ context.Context, channelHost string, result *whalereinv1.HostResult) bool {
 	if result == nil || result.GetRequestId() == "" {
 		return false
 	}
-	if result.GetHostId() != "" && result.GetHostId() != topicHost {
+	if result.GetHostId() != "" && result.GetHostId() != channelHost {
 		return false
 	}
 	s.mu.Lock()
 	w := s.waiters[result.GetRequestId()]
-	if w == nil || w.completed || w.hostID != topicHost || !s.cfg.Now().Before(w.deadline) {
+	if w == nil || w.completed || w.hostID != channelHost || !s.cfg.Now().Before(w.deadline) {
 		s.mu.Unlock()
 		return false
 	}
@@ -518,20 +509,6 @@ func ValidateExchange(grantID string, challenge []byte, deviceID string, frame [
 		return ErrInvalid
 	}
 	return nil
-}
-
-// remainingSeconds renders the positive remaining whole seconds for the MQTT
-// expiry interval, rounded up.
-func remainingSeconds(timeout time.Duration) *uint32 {
-	if timeout <= 0 {
-		return nil
-	}
-	seconds := uint64(math.Ceil(timeout.Seconds()))
-	if seconds == 0 || seconds > math.MaxUint32 {
-		return nil
-	}
-	value := uint32(seconds)
-	return &value
 }
 
 func (s *Service) observe(stage string, started time.Time, outcome string) {

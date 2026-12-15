@@ -1,7 +1,6 @@
 package external
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -133,7 +132,11 @@ func (s *Service) RegisterSessionProof(ctx context.Context, sessionID, credentia
 		expires-issued > 60_000 || issued > now.Add(5*time.Second).UnixMilli() {
 		return ErrAuthorizationMismatch
 	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, HashBytes([]byte(credential)), now)
+	digest, err := PermitDigest(credential)
+	if err != nil {
+		return ErrAuthorizationMismatch
+	}
+	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
 	if err != nil || permission.ID != sessionID || permission.DeviceID != proof.GetDeviceId() ||
 		permission.AuthorityRevision != s.trust.SessionAuthorityRevision ||
 		len(permission.ProofPublicKey) != ed25519.PublicKeySize {
@@ -158,9 +161,25 @@ func (s *Service) RegisterSessionProof(ctx context.Context, sessionID, credentia
 	if proofExpiry := time.UnixMilli(expires); proofExpiry.Before(cached.expiresAt) {
 		cached.expiresAt = proofExpiry
 	}
+	const maxSessionProofs = 16384
 	s.proofMu.Lock()
 	if s.sessionProofs == nil {
 		s.sessionProofs = make(map[sessionProofScope]cachedSessionProof)
+	}
+	if _, exists := s.sessionProofs[key]; !exists && len(s.sessionProofs) >= maxSessionProofs {
+		now := s.now()
+		for scope, entry := range s.sessionProofs {
+			if !now.Before(entry.expiresAt) {
+				delete(s.sessionProofs, scope)
+			}
+		}
+		if len(s.sessionProofs) >= maxSessionProofs {
+			// Evict one arbitrary entry to enforce the hard memory cap.
+			for scope := range s.sessionProofs {
+				delete(s.sessionProofs, scope)
+				break
+			}
+		}
 	}
 	s.sessionProofs[key] = cached
 	s.proofMu.Unlock()
@@ -228,33 +247,43 @@ func (s *Service) publishHostRequest(
 	return nil
 }
 
-// PublishAuthority sends one Central-signed App-session permit to the Host and
-// waits for its independent acceptance. Access never marks a permit delivered
-// on a lost or rejected response.
-func (s *Service) PublishAuthority(ctx context.Context, hostID string, authority *whalereinv1.ScopedAuthority) error {
-	if s.hostClientProbe == nil || authority == nil {
+// RelayAuthority forwards a Cloud-signed scoped authority to the exact Host it
+// names. Access is stateless here: it authenticates the bearer session, proves
+// the authority belongs to that session and an active grant, and forwards the
+// envelope. The Host verifies the issuer signature independently.
+func (s *Service) RelayAuthority(ctx context.Context, credential string, authority *whalereinv1.ScopedAuthority) error {
+	if s.hostClientProbe == nil || s.deviceSessions == nil || authority == nil {
 		return ErrEnforcementUnavailable
 	}
-	if authority.GetHostId() != hostID || authority.GetExpiresAtUnixMs() <= s.now().UnixMilli() {
+	now := s.now()
+	issued, expires := authority.GetIssuedAtUnixMs(), authority.GetExpiresAtUnixMs()
+	if credential == "" || authority.GetHostId() == "" || authority.GetDeviceId() == "" ||
+		authority.GetSessionId() == "" || len(authority.GetSessionProofPublicKey()) != ed25519.PublicKeySize ||
+		issued <= 0 || expires <= issued || expires <= now.UnixMilli() ||
+		issued > now.Add(5*time.Second).UnixMilli() || now.Sub(time.UnixMilli(issued)) > 5*time.Minute {
+		return ErrAuthorizationMismatch
+	}
+	digest, err := PermitDigest(credential)
+	if err != nil {
+		return ErrAuthorizationMismatch
+	}
+	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
+	if err != nil || permission.ID != authority.GetSessionId() || permission.DeviceID != authority.GetDeviceId() ||
+		permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
+		return ErrAuthorizationMismatch
+	}
+	hosts, err := s.deviceSessions.DeviceSessionHosts(ctx, permission)
+	if err != nil {
+		return fmt.Errorf("%w: read authority scope", ErrEnforcementUnavailable)
+	}
+	if !hosts[authority.GetHostId()] {
 		return ErrAuthorizationMismatch
 	}
 	body, err := proto.Marshal(authority)
 	if err != nil {
 		return err
 	}
-	if err := s.publishHostRequest(ctx, hostID,
+	return s.publishHostRequest(ctx, authority.GetHostId(),
 		whalereinv1.RequestKind_REQUEST_KIND_AUTHORITY,
-		authority.GetDeviceId(), "", body); err != nil {
-		return err
-	}
-	// A proof can arrive before its permit. Retry the stored proof now that the
-	// Host has staged the authority.
-	s.proofMu.Lock()
-	scope := sessionProofScope{authority.GetSessionId(), hostID, authority.GetDeviceId()}
-	cached := s.sessionProofs[scope]
-	s.proofMu.Unlock()
-	if s.now().Before(cached.expiresAt) && bytes.Equal(cached.publicKey[:], authority.GetSessionProofPublicKey()) {
-		_ = s.relaySessionProof(ctx, cached.proof)
-	}
-	return nil
+		authority.GetDeviceId(), "", body)
 }

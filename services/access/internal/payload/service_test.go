@@ -304,3 +304,34 @@ func TestReadyFailsWhenQuotaDirectoryIsRemoved(t *testing.T) {
 		t.Fatal("missing quota directory was reported ready")
 	}
 }
+
+// TestNewDefaultsTheClockAndLogger proves a disabled payload service can be
+// constructed without the optional test seams.
+func TestNewDefaultsTheClockAndLogger(t *testing.T) {
+	service, err := New(Dependencies{Store: &fakeStore{t: t}, Config: Config{}})
+	if err != nil {
+		t.Fatalf("defaulted service: %v", err)
+	}
+	if service.now().IsZero() || service.logger == nil {
+		t.Fatal("defaulted payload service has a nil seam")
+	}
+}
+
+// TestNewRejectsAnEnabledInvalidConfig proves storage is never opened with an
+// inconsistent capacity policy.
+func TestNewRejectsAnEnabledInvalidConfig(t *testing.T) {
+	if _, err := New(Dependencies{Store: &fakeStore{t: t}, Config: Config{Enabled: true}}); err == nil {
+		t.Fatal("enabled config without a root directory was accepted")
+	}
+}
+
+// TestManagedFileNamesRequireTheCanonicalPattern proves the recovery scanner
+// ignores files that are not Access-owned object or temporary names.
+func TestManagedFileNamesRequireTheCanonicalPattern(t *testing.T) {
+	if id, ok := matchObjectName("not-an-object"); ok || id != "" {
+		t.Fatalf("foreign object name matched: %q", id)
+	}
+	if id, ok := matchTemporaryName("not-a-temp"); ok || id != "" {
+		t.Fatalf("foreign temporary name matched: %q", id)
+	}
+}

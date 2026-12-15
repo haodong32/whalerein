@@ -138,7 +138,7 @@ the OS credential store by installation and environment. Cloud enrollment and cr
 The Account Service must implement that contract before this client can
 enroll against it.
 
-An authority change stops the previous MQTT task and fences it before
+An authority change stops the previous WebSocket task and fences it before
 starting another. The Hub process, local Agent adapters and SQLite registry
 survive the transition. Standalone uses the relay address configured in
 Advanced, with the process environment supplying its existing fallback.
@@ -202,7 +202,7 @@ with the native clients.
 `host/hub/src/transport/` implements the Host half of the relay (see
 [Wire contract](../../proto/v1/WIRE.md)):
 
-- one outbound MQTT 5 connection (no inbound listener) for `HostReady` (with
+- one outbound WebSocket connection (no inbound listener) for `HostReady` (with
   Ed25519 authorization key and signed directory summary), requests, self-status
   and `HostResult` replies;
 - Noise XX handshakes with pinned device keys, split-key channels, request/event
@@ -215,8 +215,8 @@ with the native clients.
 - post-`FINISH` standalone pairing approval and generation-fenced revocation.
 
 The tray starts the transport when `WHALEREIN_HUB_HOST_ID` and
-`WHALEREIN_HUB_MQTT=host:port` are set (optional `WHALEREIN_HUB_MQTT_USER`,
-`WHALEREIN_HUB_MQTT_PASSWORD`, `WHALEREIN_HUB_MQTT_CA` for TLS;
+`WHALEREIN_HUB_WS_URL=wss://access.example.com/v1/ws` are set (optional
+`WHALEREIN_HUB_WS_USER`, `WHALEREIN_HUB_WS_PASSWORD`, `WHALEREIN_HUB_WS_CA` for TLS;
 `WHALEREIN_HUB_ACCESS` requests signed Access invitations instead of local
 Standalone ones).
 

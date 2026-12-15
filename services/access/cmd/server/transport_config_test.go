@@ -14,7 +14,7 @@ func TestCheckConfigPrintsResolvedTransportProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated := bytes.Replace(body, []byte("internal:"), []byte("transport:\n  profile: roomy\ninternal:"), 1)
+	updated := bytes.Replace(body, []byte("storage:"), []byte("transport:\n  profile: roomy\nstorage:"), 1)
 	if err := os.WriteFile(path, updated, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestCheckConfigRejectsAnInvalidTransportProfileBeforeReadiness(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated := bytes.Replace(body, []byte("internal:"), []byte("transport:\n  profile: not-a-profile\ninternal:"), 1)
+	updated := bytes.Replace(body, []byte("storage:"), []byte("transport:\n  profile: not-a-profile\nstorage:"), 1)
 	if err := os.WriteFile(path, updated, 0o600); err != nil {
 		t.Fatal(err)
 	}
