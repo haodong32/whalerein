@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/config"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
@@ -85,36 +88,114 @@ func TestParseChannelAcceptsExactlyTheDocumentedNames(t *testing.T) {
 func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 	fixture := newAuthFixture()
 	ctx := context.Background()
+	grants := fakeHostGrants{active: map[string]bool{"h/d": true}}
 	hostPrincipal := Principal{Kind: KindHost, HostID: "h"}
-	for _, channel := range []string{"host/h/request", "host/h/device/d/query", "presence/h"} {
+
+	// A Host subscribes only to its own Host scope and presence. Device lanes
+	// are publisher lanes for a Host, never subscriptions.
+	for _, channel := range []string{"host/h/request", "host/h/result", "presence/h"} {
 		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionSubscribe); err != nil {
-			t.Fatalf("host channel %q: %v", channel, err)
+			t.Fatalf("host subscribe %q: %v", channel, err)
 		}
 	}
-	for _, channel := range []string{"host/other/request", "presence/other", "presence/device/d"} {
+	for _, channel := range []string{
+		"host/other/request", "presence/other", "presence/device/d",
+		"host/h/device/d/query", "host/h/device/d/event",
+	} {
 		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("host channel %q accepted", channel)
+			t.Fatalf("host subscribe %q accepted", channel)
 		}
+	}
+	// A Host publishes its own result/event/self-status reply and the granted
+	// Host-to-Device data lanes only.
+	for _, channel := range []string{
+		"host/h/result", "host/h/event", "host/h/svc/self-status/reply",
+		"host/h/device/d/event", "host/h/device/d/live",
+	} {
+		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionPublish, grants); err != nil {
+			t.Fatalf("host publish %q: %v", channel, err)
+		}
+	}
+	for _, channel := range []string{
+		"host/h/request", "host/h/svc/self-status/request",
+		"host/h/device/d/reply", "host/h/device/d/notice", "host/h/device/d/query",
+		"host/h/device/d/command", "host/h/device/d/receipt", "host/other/device/d/event",
+	} {
+		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionPublish, grants); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("host publish %q accepted", channel)
+		}
+	}
+	if err := authorizeChannel(ctx, fixture, hostPrincipal, "host/h/device/d/event", DirectionPublish); !errors.Is(err, ErrForbidden) {
+		t.Fatal("host device-lane publish was accepted without a grant checker")
 	}
 
 	devicePrincipal := Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s"}
-	if err := authorizeChannel(ctx, fixture, devicePrincipal, "host/h/device/d/query", DirectionSubscribe); err != nil {
-		t.Fatalf("granted device channel: %v", err)
-	}
-	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/h", DirectionSubscribe); err != nil {
-		t.Fatalf("granted device presence: %v", err)
-	}
-	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/device/d", DirectionSubscribe); err != nil {
-		t.Fatalf("own device presence: %v", err)
-	}
+	// A Device subscribes its own inbound lanes but not the lanes it publishes.
 	for _, channel := range []string{
-		"host/h/request", "host/h/device/other/query", "host/other/device/d/query",
-		"presence/other", "presence/device/other",
+		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/reply",
+		"host/h/device/d/receipt", "host/h/device/d/state", "host/h/device/d/heartbeat-ack",
+		"host/h/device/d/live", "presence/h", "presence/device/d",
 	} {
-		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("device channel %q accepted", channel)
+		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionSubscribe); err != nil {
+			t.Fatalf("device subscribe %q: %v", channel, err)
 		}
 	}
+	for _, channel := range []string{
+		"host/h/device/d/query", "host/h/device/d/command", "host/h/device/d/read",
+		"host/h/device/d/heartbeat", "host/h/request", "presence/other",
+		"presence/device/other", "host/h/device/other/event", "host/other/device/d/event",
+	} {
+		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("device subscribe %q accepted", channel)
+		}
+	}
+	// A Device publishes only its own device-origin lanes.
+	for _, channel := range []string{
+		"host/h/device/d/query", "host/h/device/d/command",
+		"host/h/device/d/read", "host/h/device/d/heartbeat",
+	} {
+		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionPublish); err != nil {
+			t.Fatalf("device publish %q: %v", channel, err)
+		}
+	}
+	for _, channel := range []string{
+		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/reply",
+		"host/h/device/d/receipt", "host/h/device/d/state", "host/h/device/d/heartbeat-ack",
+		"host/h/device/d/live", "host/other/device/d/command",
+	} {
+		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionPublish); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("device publish %q accepted", channel)
+		}
+	}
+}
+
+// requestBody builds a valid device-origin HostRequest for wire tests.
+func requestBody(t *testing.T, hostID, deviceID, requestID string, relayVersion uint32) []byte {
+	t.Helper()
+	raw, err := proto.Marshal(&whalereinv1.HostRequest{
+		RequestId: requestID, HostId: hostID, DeviceId: deviceID,
+		Kind:            whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
+		RelayVersion:    relayVersion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// eventBody builds a valid EventEnvelope for Host-origin relay tests.
+func eventBody(t *testing.T, hostID, deviceID string, relayVersion uint32) []byte {
+	t.Helper()
+	raw, err := proto.Marshal(&whalereinv1.EventEnvelope{
+		HostId: hostID, DeviceId: deviceID, ChannelId: "channel-1",
+		Nonce: []byte("nonce-12byte"), Ciphertext: []byte("ciphertext"),
+		RelayVersion: relayVersion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func TestRequestLaneDirectionAndPublisherIdentity(t *testing.T) {
@@ -153,7 +234,7 @@ func TestRequestLaneDirectionAndPublisherIdentity(t *testing.T) {
 
 	// A call lane accepts the owning device and carries its authenticated
 	// identity, not the channel segment.
-	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 200, Channel: "host/h/device/d/command", Body: []byte("call")})
+	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 200, Channel: "host/h/device/d/command", Body: requestBody(t, "h", "d", "req-1", RelayEpoch)})
 	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
 		t.Fatalf("device command publish: status %d", ack.ErrorCode)
 	}
@@ -230,29 +311,32 @@ func TestSubscribePublishAndAckAcrossConnections(t *testing.T) {
 	device := dial(t, url, "device-token")
 	waitConnections(t, server, 2)
 
-	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/query"})
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
+	event := eventBody(t, "h", "d", RelayEpoch)
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
 	ack := readFrame(t, device, TypeAck)
 	if ack.ErrorCode != statusOK {
 		t.Fatalf("subscribe ack = %+v", ack)
 	}
 
-	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/query",
+	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/event",
 		MessageID: 11, Flags: flagReliable, Deadline: time.Now().Add(time.Minute).UnixMilli(),
-		Body: []byte("request")})
+		Body: event})
 	delivered := readFrame(t, device, TypeDeliver)
-	if delivered.Channel != "host/h/device/d/query" || string(delivered.Body) != "request" || delivered.MessageID == 0 {
+	if delivered.Channel != "host/h/device/d/event" || !bytes.Equal(delivered.Body, event) || delivered.MessageID == 0 {
 		t.Fatalf("delivery = %+v", delivered)
 	}
 	writeFrame(t, device, Frame{Type: TypeAck, MessageID: delivered.MessageID})
 
 	// A best-effort message skips the pending table.
+	live := eventBody(t, "h", "d", RelayEpoch)
 	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 2, Channel: "host/h/device/d/live"})
 	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
 		t.Fatalf("live subscribe ack = %+v", ack)
 	}
-	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/live", Body: []byte("live")})
+	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/live", Body: live})
 	bestEffort := readFrame(t, device, TypeDeliver)
-	if bestEffort.MessageID != 0 || string(bestEffort.Body) != "live" {
+	if bestEffort.MessageID != 0 || !bytes.Equal(bestEffort.Body, live) {
 		t.Fatalf("best-effort delivery = %+v", bestEffort)
 	}
 }
@@ -598,10 +682,12 @@ func TestPublicMountRoutesTheUpgradePath(t *testing.T) {
 	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
 		t.Fatalf("subscribe ack = %+v", ack)
 	}
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
+	event := eventBody(t, "h", "d", RelayEpoch)
 	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/event",
-		MessageID: 7, Flags: flagReliable, Body: []byte("public-mount")})
+		MessageID: 7, Flags: flagReliable, Body: event})
 	delivered := readFrame(t, device, TypeDeliver)
-	if string(delivered.Body) != "public-mount" {
+	if !bytes.Equal(delivered.Body, event) {
 		t.Fatalf("delivery over the public mount = %+v", delivered)
 	}
 	writeFrame(t, device, Frame{Type: TypeAck, MessageID: delivered.MessageID})
@@ -644,8 +730,9 @@ func TestPublishWithoutDeadlineReachesServerSubscriptions(t *testing.T) {
 	})
 	defer server.SetInboundHandler(nil)
 
+	body := requestBody(t, "h", "d", "req-1", RelayEpoch)
 	device := dial(t, url, "device-token")
-	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 1, Channel: "host/h/device/d/command", Body: []byte("payload")})
+	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 1, Channel: "host/h/device/d/command", Body: body})
 	_ = readFrame(t, device, TypeAck)
 
 	select {
@@ -653,7 +740,7 @@ func TestPublishWithoutDeadlineReachesServerSubscriptions(t *testing.T) {
 		if !message.Deadline.IsZero() {
 			t.Fatalf("deadline = %v, want zero", message.Deadline)
 		}
-		if string(message.Body) != "payload" || message.Publisher.DeviceID != "d" {
+		if !bytes.Equal(message.Body, body) || message.Publisher.DeviceID != "d" {
 			t.Fatalf("message = %+v", message)
 		}
 	case <-time.After(2 * time.Second):

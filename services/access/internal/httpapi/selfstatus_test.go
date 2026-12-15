@@ -36,7 +36,7 @@ func selfStatusEnvelope(t *testing.T, hostID string, kind whalereinv1.RequestKin
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err := protojson.Marshal(&whalereinv1.HostRequest{HostId: hostID, ProtocolVersion: 1, Kind: kind, Body: frame})
+	envelope, err := protojson.Marshal(&whalereinv1.HostRequest{HostId: hostID, ProtocolVersion: 1, Kind: kind, Body: frame, RelayVersion: ws.RelayEpoch})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +116,7 @@ func TestSelfStatusRouteRejectsOrdinaryEnvelopeFieldsAndWrongClaims(t *testing.T
 		"rejects a foreign host claim":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, HostId: "h2"},
 		"rejects an unsupported protocol":      {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ProtocolVersion: 2},
 		"rejects a foreign relay epoch":        {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, RelayVersion: 4},
+		"rejects a missing relay epoch":        {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame},
 		"rejects a missing frame body":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS},
 	}
 	for name, envelope := range cases {

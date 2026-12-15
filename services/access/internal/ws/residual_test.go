@@ -115,14 +115,15 @@ func TestRevocationInvalidatesAConnectionThatOnlyWarmedTheCache(t *testing.T) {
 	socket := dial(t, url, "device-token")
 	waitConnections(t, server, 1)
 
-	const channel = "host/h/device/d/event"
-	writeFrame(t, socket, Frame{Type: TypePublish, MessageID: 1, Channel: channel, Body: []byte("x")})
+	const channel = "host/h/device/d/command"
+	body := requestBody(t, "h", "d", "req-1", RelayEpoch)
+	writeFrame(t, socket, Frame{Type: TypePublish, MessageID: 1, Channel: channel, Body: body})
 	if status := readAck(t, socket, 1); status != statusOK {
 		t.Fatalf("initial publish status = %d", status)
 	}
 	delete(fixture.grants, "s/h")
 	server.Registry().DropHostScope(func(principal Principal) bool { return principal.SessionID == "s" }, "h")
-	writeFrame(t, socket, Frame{Type: TypePublish, MessageID: 2, Channel: channel, Body: []byte("x")})
+	writeFrame(t, socket, Frame{Type: TypePublish, MessageID: 2, Channel: channel, Body: body})
 	if status := readAck(t, socket, 2); status != statusForbidden {
 		t.Fatalf("publish after revocation status = %d, want forbidden", status)
 	}

@@ -12,8 +12,9 @@ const WebSocket = require('ws')
 const PROTO_PATH = fileURLToPath(
   new URL('../../../../proto/v1/bindings/js/whalerein.json', import.meta.url),
 )
-const wsFrameType = protobuf.Root.fromJSON(JSON.parse(readFileSync(PROTO_PATH, 'utf8')))
-  .lookupType('whalerein.v1.WsFrame')
+const protoRoot = protobuf.Root.fromJSON(JSON.parse(readFileSync(PROTO_PATH, 'utf8')))
+const wsFrameType = protoRoot.lookupType('whalerein.v1.WsFrame')
+const eventEnvelopeType = protoRoot.lookupType('whalerein.v1.EventEnvelope')
 
 export const SUBPROTOCOL = 'whalerein.v1'
 export const MAX_FRAME = 1 << 20
@@ -41,6 +42,26 @@ export function encodeFrame(frame) {
   const raw = Buffer.from(wsFrameType.encode(wsFrameType.create(payload)).finish())
   if (raw.length > MAX_FRAME) throw new Error('frame exceeds the wire bound')
   return raw
+}
+
+// encodeEventEnvelope builds one relay event body. The integration peer uses
+// the same relay epoch and identity fields the real Host and Device emit.
+export function encodeEventEnvelope({ hostId, deviceId, nonce, ciphertext, relayVersion = 6 }) {
+  return Buffer.from(
+    eventEnvelopeType
+      .encode(
+        eventEnvelopeType.create({
+          host_id: hostId,
+          device_id: deviceId,
+          channel_id: 'integration-channel',
+          nonce: Buffer.from(nonce),
+          ciphertext: Buffer.from(ciphertext),
+          created_at_unix_ms: Date.now(),
+          relay_version: relayVersion,
+        }),
+      )
+      .finish(),
+  )
 }
 
 export function decodeFrame(raw) {

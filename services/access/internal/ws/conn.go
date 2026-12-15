@@ -69,8 +69,10 @@ type Conn struct {
 	closed chan struct{}
 	close  sync.Once
 
-	pendingMu  sync.Mutex
-	ackWaiters map[uint64]chan struct{}
+	pendingMu sync.Mutex
+	// ackWaiters carries the delivery result: true for a peer ACK, false for a
+	// pruned expired waiter.
+	ackWaiters map[uint64]chan bool
 	pending    map[uint64]*pendingMessage
 
 	remote string
@@ -100,7 +102,7 @@ func newConn(server *Server, principal Principal, socket *websocket.Conn, remote
 	conn := &Conn{
 		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
 		send: make(chan Frame, sendQueue), closed: make(chan struct{}),
-		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan struct{}{},
+		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan bool{},
 		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
 	if !expiry.IsZero() {
@@ -202,8 +204,14 @@ func (c *Conn) run() {
 
 func (c *Conn) readLoop() {
 	for {
-		_, raw, err := c.socket.Read(c.ctx)
+		messageType, raw, err := c.socket.Read(c.ctx)
 		if err != nil {
+			return
+		}
+		if messageType != websocket.MessageBinary {
+			// The wire contract is binary protobuf. A text frame is not a
+			// recoverable policy refusal, so close with 1003.
+			c.closeWith(int(websocket.StatusUnsupportedData), "binary frames only")
 			return
 		}
 		c.bytesIn.Add(uint64(len(raw)))
@@ -216,7 +224,11 @@ func (c *Conn) readLoop() {
 			c.server.logger.Debug("ws frame rejected",
 				"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
 				"error", err.Error(), "length", len(raw), "head", hex.EncodeToString(head))
-			c.closeWith(int(websocket.StatusProtocolError), "invalid frame")
+			code := websocket.StatusProtocolError
+			if errors.Is(err, ErrFrameSize) {
+				code = websocket.StatusMessageTooBig
+			}
+			c.closeWith(int(code), "invalid frame")
 			return
 		}
 		if !c.handle(frame) {
@@ -288,6 +300,15 @@ func (c *Conn) handle(frame Frame) bool {
 		deadline := time.Time{}
 		if frame.Deadline != 0 {
 			deadline = time.UnixMilli(frame.Deadline)
+		}
+		// Validate the relay epoch and body shape before acknowledging. An ACK
+		// with status 0 promises that Access accepted and routed the frame.
+		parsed, parseErr := ParseChannel(frame.Channel)
+		if parseErr != nil || c.server.validatePublishedBody(parsed, frame.Body) != nil {
+			if frame.MessageID != 0 {
+				c.ack(frame, statusForbidden)
+			}
+			return true
 		}
 		reliable := !isLiveChannel(frame.Channel)
 		c.server.registry.publishFrom(c.publisher(), frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
@@ -410,6 +431,15 @@ func (c *Conn) writeFrame(frame Frame) bool {
 		c.closeWith(int(websocket.StatusMessageTooBig), "frame encode failed")
 		return false
 	}
+	// The configured ws.max_frame bounds both directions. The hard 1 MiB encode
+	// bound is not enough when a deployment negotiates a smaller frame.
+	if max := c.server.config.MaxFrame; max > 0 && len(raw) > max {
+		c.server.logger.Warn("ws outbound frame exceeds the configured bound",
+			"kind", c.principal.Kind, "device", pseudonym(c.principal.DeviceID),
+			"host", pseudonym(c.principal.HostID), "length", len(raw), "max", max)
+		c.closeWith(int(websocket.StatusMessageTooBig), "outbound frame exceeds ws.max_frame")
+		return false
+	}
 	writeCtx, cancel := context.WithTimeout(c.ctx, writeTimeout)
 	err = c.socket.Write(writeCtx, websocket.MessageBinary, raw)
 	cancel()
@@ -427,12 +457,12 @@ func (c *Conn) deliver(channel string, body []byte, correlation string, reliable
 	_, _ = c.deliverWithAck(channel, body, correlation, reliable, deadline, errorCode, false)
 }
 
-// deliverWithAck delivers one reliable message and returns a channel closed when
-// the peer acknowledges it. A caller that needs delivery proof waits on the
-// channel instead of assuming the transport wrote the frame.
-func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, wantAck bool) (<-chan struct{}, bool) {
+// deliverWithAck delivers one reliable message and returns a channel reporting
+// whether the peer acknowledged it. An expired waiter reports false so the
+// caller fails fast instead of waiting out the full publish timeout.
+func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, wantAck bool) (<-chan bool, bool) {
 	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation, ErrorCode: errorCode}
-	var ack chan struct{}
+	var ack chan bool
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()
 		frame.Flags = flagReliable
@@ -449,7 +479,7 @@ func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, r
 		c.pendBytes.Add(int64(len(body)))
 		c.pending[frame.MessageID] = &pendingMessage{bytes: int64(len(body)), deadline: frame.Deadline}
 		if wantAck {
-			ack = make(chan struct{})
+			ack = make(chan bool, 1)
 			c.ackWaiters[frame.MessageID] = ack
 		}
 		c.pendingMu.Unlock()
@@ -493,7 +523,7 @@ func (c *Conn) acknowledge(messageID uint64) {
 		delete(c.pending, messageID)
 	}
 	if waiter, ok := c.ackWaiters[messageID]; ok {
-		close(waiter)
+		waiter <- true
 		delete(c.ackWaiters, messageID)
 	}
 	c.pendingMu.Unlock()
@@ -510,7 +540,12 @@ func (c *Conn) pruneExpiredPendingLocked(nowUnixMs int64) {
 		if pending.deadline > 0 && nowUnixMs >= pending.deadline {
 			c.pendBytes.Add(-pending.bytes)
 			delete(c.pending, id)
-			delete(c.ackWaiters, id)
+			if waiter, ok := c.ackWaiters[id]; ok {
+				// Signal failure so the waiting publisher fails fast instead of
+				// waiting out the full publish timeout.
+				waiter <- false
+				delete(c.ackWaiters, id)
+			}
 		}
 	}
 }

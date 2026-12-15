@@ -304,7 +304,7 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 	}
 	subscribers = newestHostSubset(subscribers)
 	type ackWait struct {
-		ack    <-chan struct{}
+		ack    <-chan bool
 		closed <-chan struct{}
 	}
 	acks := make([]ackWait, 0, len(subscribers))
@@ -325,8 +325,8 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 	// Host lane and the documented fan-out otherwise.
 	for _, wait := range acks {
 		select {
-		case <-wait.ack:
-			return true
+		case acknowledged := <-wait.ack:
+			return acknowledged
 		case <-wait.closed:
 			return false
 		case <-ctx.Done():

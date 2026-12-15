@@ -117,6 +117,7 @@ const (
 	VerbState        = "state"
 	VerbHeartbeatAck = "heartbeat-ack"
 
+	verbQuery        = VerbQuery
 	verbCommand      = VerbCommand
 	verbRead         = VerbRead
 	verbHeartbeat    = VerbHeartbeat
@@ -188,12 +189,27 @@ func ParseChannel(channel string) (ParsedChannel, error) {
 	}, nil
 }
 
+// isDeviceOrigin reports the lanes a Device publishes and Access consumes.
 func isDeviceOrigin(verb string) bool {
-	return verb == verbCommand || verb == verbRead || verb == verbHeartbeat
+	return verb == verbQuery || verb == verbCommand || verb == verbRead || verb == verbHeartbeat
 }
 
+// isServerOrigin reports the lanes Access authors for a Device. A client can
+// subscribe to its own server-origin lanes but never publish on them.
 func isServerOrigin(verb string) bool {
-	return verb == verbReceipt || verb == verbState || verb == verbHeartbeatAck
+	return verb == verbReceipt || verb == verbState || verb == verbHeartbeatAck ||
+		verb == VerbReply || verb == VerbNotice
+}
+
+// isHostOrigin reports the lanes a Host authors for Access.
+func isHostOrigin(verb string) bool {
+	return verb == VerbResult || verb == VerbEvent || verb == VerbSelfStatusReply
+}
+
+// isHostDeviceData reports the Host-to-Device data lanes. A Host may publish
+// them only while it holds an active Device grant.
+func isHostDeviceData(verb string) bool {
+	return verb == VerbEvent || verb == VerbLive
 }
 
 // parseChannel recognizes exactly the documented channels. Wildcards and
@@ -255,30 +271,42 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 		if principal.HostID == "" {
 			return ErrForbidden
 		}
-		// A Host owns every data channel scoped to its own identity, including
-		// the device lanes it publishes events on. The request/reply lanes are
-		// not Host-controlled: replies are server-origin and calls are
-		// device-origin, so a Host can neither forge a reply nor read a
-		// device's durable command traffic.
-		if isDeviceOrigin(parsed.verb) || isServerOrigin(parsed.verb) {
-			return ErrForbidden
-		}
 		if parsed.kind == channelDevicePresence {
 			// A Host may follow one Device's presence only while it holds an
 			// active grant for that Device; presence is subscribe-only for it.
 			if direction != DirectionSubscribe || parsed.device == "" || len(grants) == 0 || grants[0] == nil {
 				return ErrForbidden
 			}
-			if err := grants[0].HostHasDeviceGrant(ctx, principal.HostID, parsed.device); err != nil {
-				if errors.Is(err, ErrUnavailable) {
-					return ErrUnavailable
+			return hostDeviceGrant(ctx, grants[0], principal.HostID, parsed.device)
+		}
+		if direction == DirectionPublish {
+			switch parsed.kind {
+			case channelHost:
+				// Access owns request and self-status/request; a Host authors
+				// only result, event and the self-status reply on its own lanes.
+				if parsed.host != principal.HostID || !isHostOrigin(parsed.verb) {
+					return ErrForbidden
 				}
+				return nil
+			case channelDevice:
+				// A Host may write only the Host-to-Device data lanes, and only
+				// for a Device it is granted. Server-origin reply/notice lanes and
+				// device-origin query/command/read/heartbeat lanes are not Host
+				// publishers.
+				if parsed.host != principal.HostID || !isHostDeviceData(parsed.verb) {
+					return ErrForbidden
+				}
+				if len(grants) == 0 || grants[0] == nil {
+					return ErrForbidden
+				}
+				return hostDeviceGrant(ctx, grants[0], principal.HostID, parsed.device)
+			default:
 				return ErrForbidden
 			}
-			return nil
 		}
+		// A Host subscribes only to its own Host scope and its own presence.
 		if parsed.host == principal.HostID &&
-			(parsed.kind == channelHost || parsed.kind == channelDevice || parsed.kind == channelHostPresence) {
+			(parsed.kind == channelHost || parsed.kind == channelHostPresence) {
 			return nil
 		}
 		return ErrForbidden
@@ -292,32 +320,58 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 			}
 			return ErrForbidden
 		}
-		if parsed.kind == channelDevice && parsed.device != principal.DeviceID {
+		if parsed.kind == channelHostPresence {
+			return deviceAuthorizesHost(ctx, device, principal, parsed.host)
+		}
+		if parsed.kind != channelDevice || parsed.device != principal.DeviceID {
 			return ErrForbidden
 		}
-		// Reply lanes are server-published only. A device may subscribe to its
-		// own replies but can never publish one.
-		if isServerOrigin(parsed.verb) && direction == DirectionPublish {
-			return ErrForbidden
-		}
-		if parsed.kind != channelDevice && parsed.kind != channelHostPresence {
-			return ErrForbidden
-		}
-		if device == nil {
-			return ErrForbidden
-		}
-		if err := device.AuthorizeHost(ctx, DeviceIdentity{
-			DeviceID: principal.DeviceID, SessionID: principal.SessionID,
-		}, parsed.host); err != nil {
-			if errors.Is(err, ErrUnavailable) {
-				return ErrUnavailable
+		if direction == DirectionPublish {
+			// A Device publishes only its own device-origin lanes. It can never
+			// publish the event/notice/reply lanes Access or the Host author, nor
+			// its own receipt/state/heartbeat-ack.
+			if isServerOrigin(parsed.verb) || !isDeviceOrigin(parsed.verb) {
+				return ErrForbidden
 			}
+			return deviceAuthorizesHost(ctx, device, principal, parsed.host)
+		}
+		// A Device subscribes only to its own inbound lanes. Subscribing to the
+		// lanes it publishes would echo control frames back to itself.
+		if isDeviceOrigin(parsed.verb) {
 			return ErrForbidden
 		}
-		return nil
+		return deviceAuthorizesHost(ctx, device, principal, parsed.host)
 	default:
 		return ErrForbidden
 	}
+}
+
+func hostDeviceGrant(ctx context.Context, grants HostDeviceGrants, hostID, deviceID string) error {
+	if grants == nil || deviceID == "" {
+		return ErrForbidden
+	}
+	if err := grants.HostHasDeviceGrant(ctx, hostID, deviceID); err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return ErrUnavailable
+		}
+		return ErrForbidden
+	}
+	return nil
+}
+
+func deviceAuthorizesHost(ctx context.Context, device DeviceAuthenticator, principal Principal, hostID string) error {
+	if device == nil || hostID == "" {
+		return ErrForbidden
+	}
+	if err := device.AuthorizeHost(ctx, DeviceIdentity{
+		DeviceID: principal.DeviceID, SessionID: principal.SessionID,
+	}, hostID); err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return ErrUnavailable
+		}
+		return ErrForbidden
+	}
+	return nil
 }
 
 // isLiveChannel reports the one best-effort family. Every other channel is

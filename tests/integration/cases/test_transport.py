@@ -57,7 +57,7 @@ def _run_peer(scenario, mode, *arguments):
 
 
 @pytest.mark.description(
-    "A Device subscribes its own device lane and receives one acknowledged reliable delivery whose channel and opaque body are preserved."
+    "A granted Host publishes a sealed event to the Device event lane; the Device receives one acknowledged reliable delivery whose channel and body are preserved."
 )
 def test_transport_roundtrip_delivers_and_acknowledges(access_scenario):
     access_scenario.start_access()
@@ -69,7 +69,7 @@ def test_transport_roundtrip_delivers_and_acknowledges(access_scenario):
 
 
 @pytest.mark.description(
-    "A Device cannot subscribe or publish another principal's lane: both are refused with the forbidden status and the connection stays usable."
+    "Channel authorization matches the documented matrix: a Device cannot subscribe or publish another principal's lane or publish its own event lane, and a Host cannot publish query/reply/notice lanes; every refusal is the forbidden status and the connection stays usable."
 )
 def test_transport_refuses_foreign_channels(access_scenario):
     access_scenario.start_access()

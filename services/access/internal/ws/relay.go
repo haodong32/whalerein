@@ -14,7 +14,6 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
-	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"google.golang.org/protobuf/proto"
@@ -62,7 +61,6 @@ type RelayConfig struct {
 	PublishTimeout time.Duration
 	Metrics        *diagnostics.Metrics
 	Masker         *diagnostics.Masker
-	Observation    *observation.Sink
 }
 
 type relayState struct {
@@ -70,7 +68,6 @@ type relayState struct {
 	publishTimeout time.Duration
 	metrics        *diagnostics.Metrics
 	masker         *diagnostics.Masker
-	observation    *observation.Sink
 	logger         *slog.Logger
 
 	handlers atomic.Pointer[Handlers]
@@ -121,18 +118,6 @@ func (s *Server) ConfigureRelay(cfg RelayConfig) {
 	if cfg.Masker != nil {
 		s.relay.masker = cfg.Masker
 	}
-	if cfg.Observation != nil {
-		s.relay.observation = cfg.Observation
-	}
-}
-
-// SetTransport updates the effective transport budget used for outbound notices
-// and Access-ready advertisements.
-func (s *Server) SetTransport(budget config.TransportEffective) {
-	if s == nil || budget.EnvelopeBytes == 0 {
-		return
-	}
-	s.relay.transport = budget
 }
 
 // BindHandlers attaches the application-layer inbound handlers directly to the

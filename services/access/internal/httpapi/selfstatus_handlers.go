@@ -123,7 +123,7 @@ func validateSelfStatusEnvelope(envelope *whalereinv1.HostRequest, hostID string
 	if envelope.GetProtocolVersion() != config.MinSupportedProtocolVersion {
 		return fmt.Errorf("%w: protocol version", selfstatus.ErrInvalid)
 	}
-	if envelope.GetRelayVersion() != 0 && envelope.GetRelayVersion() != requests.RelayEpoch {
+	if envelope.GetRelayVersion() != requests.RelayEpoch {
 		return fmt.Errorf("%w: relay epoch", selfstatus.ErrInvalid)
 	}
 	return nil
