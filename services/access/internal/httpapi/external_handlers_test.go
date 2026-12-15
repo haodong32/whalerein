@@ -30,6 +30,11 @@ type fakeExternal struct {
 	lastHost          string
 	lastProof         external.HostOwnershipProof
 	lastAuthorization *whalereinv1.ExternalAuthorization
+	relayErr          error
+	relayedCredential string
+	relayedAuthority  *whalereinv1.ScopedAuthority
+	proofErr          error
+	registeredProof   *whalereinv1.SessionProof
 }
 
 func (f *fakeExternal) EnrollHost(context.Context, *whalereinv1.HostEnrollmentRequest) (*whalereinv1.HostEnrollmentResponse, error) {
@@ -44,6 +49,18 @@ func (f *fakeExternal) EnrollmentStatusForHost(_ context.Context, hostID string,
 
 func (f *fakeExternal) OperationStatus(context.Context, string) (*whalereinv1.OperationStatus, error) {
 	return f.operation, f.operationErr
+}
+
+func (f *fakeExternal) RegisterSessionProof(_ context.Context, sessionID, credential string, proof *whalereinv1.SessionProof) error {
+	f.relayedCredential = credential
+	f.registeredProof = proof
+	return f.proofErr
+}
+
+func (f *fakeExternal) RelayAuthority(_ context.Context, credential string, authority *whalereinv1.ScopedAuthority) error {
+	f.relayedCredential = credential
+	f.relayedAuthority = authority
+	return f.relayErr
 }
 
 func (f *fakeExternal) RecoverCredential(_ context.Context, hostID string, authorization *whalereinv1.ExternalAuthorization, proof external.HostOwnershipProof) (*external.CredentialReplacement, error) {

@@ -179,3 +179,84 @@ func TestSweepRequiresBounds(t *testing.T) {
 		t.Fatal("empty steps were accepted")
 	}
 }
+
+// TestSweepReportsEveryRecoverableFailure proves each optional lifecycle hook
+// can fail without skipping the remaining bounded steps, and that a missing
+// MarkDeleted is an explicit partial failure rather than silent success.
+func TestSweepReportsEveryRecoverableFailure(t *testing.T) {
+	now := time.Now().UTC()
+	boom := errors.New("boom")
+	base := func() Steps {
+		f := &sweepFixture{
+			claimed: []store.PayloadObject{object("a", store.ObjectBackendHTTP)},
+			deleted: map[string]bool{},
+			failed:  map[string]int{},
+		}
+		return f.steps(now)
+	}
+
+	t.Run("prune leases", func(t *testing.T) {
+		steps := base()
+		steps.PruneLeases = func(context.Context, time.Time, int) (int64, error) { return 0, boom }
+		if _, err := Sweep(context.Background(), steps); !errors.Is(err, boom) {
+			t.Fatalf("prune error = %v", err)
+		}
+	})
+	t.Run("expire", func(t *testing.T) {
+		steps := base()
+		steps.Expire = func(context.Context, time.Time, int) ([]store.PayloadObject, error) { return nil, boom }
+		if _, err := Sweep(context.Background(), steps); !errors.Is(err, boom) {
+			t.Fatalf("expire error = %v", err)
+		}
+	})
+	t.Run("claim", func(t *testing.T) {
+		steps := base()
+		steps.Claim = func(context.Context, time.Time, int, time.Duration) ([]store.PayloadObject, error) {
+			return nil, boom
+		}
+		if _, err := Sweep(context.Background(), steps); !errors.Is(err, boom) {
+			t.Fatalf("claim error = %v", err)
+		}
+	})
+	t.Run("delete and mark failure", func(t *testing.T) {
+		steps := base()
+		steps.Delete = func(context.Context, store.PayloadObject) error { return boom }
+		steps.MarkFailure = func(context.Context, store.PayloadObject, time.Time) error { return errors.New("retry") }
+		result, err := Sweep(context.Background(), steps)
+		if !errors.Is(err, boom) || result.Failed != 1 {
+			t.Fatalf("delete failure result=%+v err=%v", result, err)
+		}
+	})
+	t.Run("delete without a failure hook", func(t *testing.T) {
+		steps := base()
+		steps.Delete = func(context.Context, store.PayloadObject) error { return boom }
+		steps.MarkFailure = nil
+		if _, err := Sweep(context.Background(), steps); !errors.Is(err, boom) {
+			t.Fatalf("delete failure without mark hook = %v", err)
+		}
+	})
+	t.Run("mark deleted missing", func(t *testing.T) {
+		steps := base()
+		steps.MarkDeleted = nil
+		result, err := Sweep(context.Background(), steps)
+		if err == nil || result.Failed != 1 {
+			t.Fatalf("missing MarkDeleted result=%+v err=%v", result, err)
+		}
+	})
+	t.Run("mark deleted fails", func(t *testing.T) {
+		steps := base()
+		steps.MarkDeleted = func(context.Context, string, time.Time) (bool, error) { return false, boom }
+		result, err := Sweep(context.Background(), steps)
+		if !errors.Is(err, boom) || result.Failed != 1 {
+			t.Fatalf("failing MarkDeleted result=%+v err=%v", result, err)
+		}
+	})
+	t.Run("tombstones", func(t *testing.T) {
+		steps := base()
+		steps.Tombstones = func(context.Context, time.Time, int) (int64, error) { return 0, boom }
+		result, err := Sweep(context.Background(), steps)
+		if !errors.Is(err, boom) {
+			t.Fatalf("tombstone failure result=%+v err=%v", result, err)
+		}
+	})
+}

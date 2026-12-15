@@ -86,24 +86,35 @@ func TestSessionPermitVerifiesEveryScopeLocally(t *testing.T) {
 	for _, mutation := range []struct {
 		name   string
 		change func(*whalereinv1.ExternalAuthorization)
+		encode func(string) string
 	}{
-		{"authority", func(a *whalereinv1.ExternalAuthorization) { a.EnrollmentRevision = "stale" }},
-		{"environment", func(a *whalereinv1.ExternalAuthorization) { a.Precondition = "other" }},
-		{"session", func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "other id" }},
-		{"digest", func(a *whalereinv1.ExternalAuthorization) { a.Nonce = []byte("short") }},
+		{"authority", func(a *whalereinv1.ExternalAuthorization) { a.EnrollmentRevision = "stale" }, nil},
+		{"environment", func(a *whalereinv1.ExternalAuthorization) { a.Precondition = "other" }, nil},
+		{"region", func(a *whalereinv1.ExternalAuthorization) { a.RegionId = "other-region" }, nil},
+		{"audience", func(a *whalereinv1.ExternalAuthorization) { a.Audience = "https://other.fixture.test" }, nil},
+		{"purpose", func(a *whalereinv1.ExternalAuthorization) { a.Purpose = PurposeHostEnrollment }, nil},
+		{"session", func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "other id" }, nil},
+		{"digest", func(a *whalereinv1.ExternalAuthorization) { a.Nonce = []byte("short") }, nil},
 		{"duration", func(a *whalereinv1.ExternalAuthorization) {
 			a.ExpiresAtUnixMs = a.IssuedAtUnixMs + int64(MaxDeviceSessionLifetime) + 1000
-		}},
-		{"issue-time", func(a *whalereinv1.ExternalAuthorization) { a.IssuedAtUnixMs += 1000 }},
-		{"revision", func(a *whalereinv1.ExternalAuthorization) { a.ExpectedRevision = "0" }},
-		{"Device key", func(a *whalereinv1.ExternalAuthorization) { a.DevicePublicKeys = nil }},
-		{"proof key", func(a *whalereinv1.ExternalAuthorization) { a.SessionProofPublicKey = nil }},
-		{"Host scope", func(a *whalereinv1.ExternalAuthorization) { a.HostId = "host" }},
+		}, nil},
+		{"issue-time", func(a *whalereinv1.ExternalAuthorization) { a.IssuedAtUnixMs += 1000 }, nil},
+		{"revision", func(a *whalereinv1.ExternalAuthorization) { a.ExpectedRevision = "0" }, nil},
+		{"Device key", func(a *whalereinv1.ExternalAuthorization) { a.DevicePublicKeys = nil }, nil},
+		{"proof key", func(a *whalereinv1.ExternalAuthorization) { a.SessionProofPublicKey = nil }, nil},
+		{"Host scope", func(a *whalereinv1.ExternalAuthorization) { a.HostId = "host" }, nil},
+		// A lenient RawURLEncoding decoder accepts the padded spelling of the
+		// same signed bytes; Strict must reject it before any verification.
+		{"non-canonical base64", func(*whalereinv1.ExternalAuthorization) {}, func(s string) string { return s + "=" }},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			a := authorization()
 			mutation.change(a)
-			if _, err := service.VerifySessionPermit(token(a), issued); !errors.Is(err, ErrAuthorizationMismatch) {
+			token := token(a)
+			if mutation.encode != nil {
+				token = mutation.encode(token)
+			}
+			if _, err := service.VerifySessionPermit(token, issued); !errors.Is(err, ErrAuthorizationMismatch) {
 				t.Fatalf("successful or misclassified validation: %v", err)
 			}
 		})

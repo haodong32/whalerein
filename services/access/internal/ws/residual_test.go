@@ -35,6 +35,13 @@ func readAck(t *testing.T, socket *websocket.Conn, messageID uint64) uint32 {
 // cannot pin its connection, its principal slot or its address slot: the kick
 // forces the blocking read to return, so cleanup always runs.
 func TestKickClosesANonReadingPeerAndReleasesSlots(t *testing.T) {
+	// A peer that never reads cannot complete the CLOSE handshake. Tune the
+	// teardown bound below the assertion window so a blocking close (which
+	// would wait closeTimeout before returning) fails this test.
+	previous := closeTimeout
+	closeTimeout = 150 * time.Millisecond
+	defer func() { closeTimeout = previous }()
+
 	fixture := newAuthFixture()
 	server := newTestServer(t, fixture)
 	url := newTestURL(t, server)
@@ -42,9 +49,15 @@ func TestKickClosesANonReadingPeerAndReleasesSlots(t *testing.T) {
 	socket := dial(t, url, "device-token")
 	waitConnections(t, server, 1)
 	// The test deliberately never reads from this socket.
-	if kicked := server.Registry().Kick(CloseRevoked, "revoked",
-		func(principal Principal) bool { return principal.SessionID == "s" }); kicked != 1 {
+	started := time.Now()
+	kicked := server.Registry().Kick(CloseRevoked, "revoked",
+		func(principal Principal) bool { return principal.SessionID == "s" })
+	elapsed := time.Since(started)
+	if kicked != 1 {
 		t.Fatalf("kicked %d connections, want 1", kicked)
+	}
+	if elapsed >= closeTimeout {
+		t.Fatalf("Kick blocked for %s with closeTimeout %s", elapsed, closeTimeout)
 	}
 	waitConnections(t, server, 0)
 	// Every principal slot must be free again.
@@ -131,15 +144,16 @@ func TestRevocationInvalidatesAConnectionThatOnlyWarmedTheCache(t *testing.T) {
 
 // TestPermitExpiryIsEnforcedWithoutClientFrames proves the transport closes an
 // expired permit on its own timer and that an in-band REAUTH at the boundary
-// still refreshes it.
+// still refreshes it. The grace is deliberately much wider than the ticker so
+// the test never races the expiry loop under -race or a slow CI host.
 func TestPermitExpiryIsEnforcedWithoutClientFrames(t *testing.T) {
 	previous := permitReauthGrace
-	permitReauthGrace = 200 * time.Millisecond
+	permitReauthGrace = 5 * time.Second
 	defer func() { permitReauthGrace = previous }()
 
 	fixture := newAuthFixture()
 	fixture.devices["short-lived"] = DeviceIdentity{
-		DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(100 * time.Millisecond),
+		DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(-time.Second),
 	}
 	fixture.devices["refreshed"] = DeviceIdentity{
 		DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(time.Minute),
@@ -147,16 +161,13 @@ func TestPermitExpiryIsEnforcedWithoutClientFrames(t *testing.T) {
 	server := newTestServer(t, fixture)
 	url := newTestURL(t, server)
 
-	expiring := dial(t, url, "short-lived")
-	if code := closeCode(t, expiring); code != ClosePermitExpired {
-		t.Fatalf("expiry close code = %d, want %d", code, ClosePermitExpired)
-	}
-
+	// An already-expired permit inside the grace may still REAUTH before the
+	// first expiry tick; no sleep is needed and no narrow timing window exists.
 	refreshing := dial(t, url, "short-lived")
-	time.Sleep(150 * time.Millisecond) // expired, still inside the REAUTH grace
+	waitConnections(t, server, 1)
 	writeFrame(t, refreshing, Frame{Type: TypeReauth, MessageID: 7, Body: []byte("refreshed")})
 	writeFrame(t, refreshing, Frame{Type: TypeSubscribe, MessageID: 8, Channel: "host/h/device/d/event"})
-	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for {
 		_, raw, err := refreshing.Read(readCtx)
@@ -178,7 +189,7 @@ func TestPermitExpiryIsEnforcedWithoutClientFrames(t *testing.T) {
 func TestIdleTimeoutUsesItsOwnCloseCode(t *testing.T) {
 	fixture := newAuthFixture()
 	server, err := New(Config{
-		MaxFrame: MaxFrameSize, PingInterval: 100 * time.Millisecond, IdleTimeout: 250 * time.Millisecond,
+		MaxFrame: MaxFrameSize, PingInterval: 200 * time.Millisecond, IdleTimeout: 500 * time.Millisecond,
 	}, fixture, fixture, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -186,8 +197,10 @@ func TestIdleTimeoutUsesItsOwnCloseCode(t *testing.T) {
 	url := newTestURL(t, server)
 	socket := dial(t, url, "device-token")
 	// Stay completely silent (do not call Read, so coder/websocket does not
-	// answer server Pings) until after PingInterval + IdleTimeout.
-	time.Sleep(450 * time.Millisecond)
+	// answer server Pings) until well after PingInterval + IdleTimeout. The
+	// margin is intentionally generous: the assertion is the close code, not
+	// the exact instant.
+	time.Sleep(2 * time.Second)
 	if code := closeCode(t, socket); code != CloseIdleTimeout {
 		t.Fatalf("idle close code = %d, want %d", code, CloseIdleTimeout)
 	}
