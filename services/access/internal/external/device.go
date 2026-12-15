@@ -27,7 +27,7 @@ type DeviceGrantStore interface {
 }
 
 // DeviceGrantEnforcer applies one frozen grant revocation scope to live
-// clients and reports the connection instances the Broker confirmed.
+// clients and reports the connection instances Access confirmed.
 type DeviceGrantEnforcer interface {
 	EnforceRevocationScope(context.Context, store.RevocationScope) (store.EnforcementReceipt, error)
 }
@@ -123,7 +123,7 @@ func (s *Service) DeviceGrantStatus(ctx context.Context, workspaceID, hostID, de
 
 // RevokeDeviceGrant leaves a pending fence if live enforcement is unavailable.
 // The receipt freezes the grant and enrollment generations, so a retry never
-// revokes a newer grant and records enforced_at only after the Broker confirms
+// revokes a newer grant and records enforced_at only after Access confirms
 // the frozen scope. An absent or already replaced connection counts as
 // enforced for the old scope.
 func (s *Service) RevokeDeviceGrant(ctx context.Context, workspaceID, hostID, deviceID string) error {

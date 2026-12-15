@@ -247,7 +247,7 @@ impl QueryWaiters {
         true
     }
 
-    /// Fail every waiter, for example because the broker session ended. Safe
+    /// Fail every waiter, for example because the WebSocket session ended. Safe
     /// reads may reissue with their remaining caller deadline.
     fn fail_all(&self, failure: &impl Fn() -> CoreError) {
         let entries = std::mem::take(&mut *self.entries.lock().expect("query waiters"));
@@ -468,7 +468,7 @@ impl HostConnection {
         &self.device_id
     }
 
-    /// The current broker session generation. Zero means no session yet.
+    /// The current WebSocket session generation. Zero means no session yet.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
@@ -533,7 +533,7 @@ impl HostConnection {
             _ = cancellation.cancelled() => Err(CoreError::Cancelled),
             _ = tokio::time::sleep(Duration::from_millis(remaining as u64)) => Err(CoreError::Timeout),
         };
-        // The application deadline is authoritative even when the broker
+        // The application deadline is authoritative even when the relay
         // delivered the reply late.
         match result {
             Ok(_) if crate::util::now_unix_ms() > request.expires_at_unix_ms => {
@@ -750,7 +750,7 @@ impl HostConnection {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // The transport may be blocked in a broker poll. Cancel the task
+        // The transport may be blocked in a WebSocket poll. Cancel the task
         // rather than waiting for a poll or keepalive to complete.
         if let Some(task) = task.take() {
             task.abort();
@@ -919,7 +919,7 @@ fn terminal_error(code: Option<&str>) -> CoreError {
     }
 }
 
-/// Start one connection against an in-process test broker. The caller owns
+/// Start one connection against an in-process test WebSocket server. The caller owns
 /// the returned handle; dropping it stops the transport.
 #[cfg(test)]
 pub(crate) fn test_connection(

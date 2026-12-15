@@ -149,7 +149,7 @@ pub enum Outbound {
         device_id: String,
         envelope: whalerein_proto::EventEnvelope,
     },
-    /// Lossy preview frame; Access routes it on the device live topic.
+    /// Lossy preview frame; Access routes it on the device live channel.
     Live {
         device_id: String,
         envelope: whalerein_proto::EventEnvelope,
@@ -833,7 +833,7 @@ pub struct HostRouter {
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     metrics: Arc<AttachmentMetrics>,
     maintenance_started: AtomicBool,
-    /// Set on every broker connect and cleared only by the final authoritative
+    /// Set on every WebSocket connect and cleared only by the final authoritative
     /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
     revocations_pending: AtomicBool,
     /// Serializes revocation notice application and decides whether the final
@@ -890,7 +890,7 @@ impl HealthProbe for RouterHealthProbe {
 
 /// Per-broker-connection revocation replay state.
 ///
-/// A broker connect starts a new epoch. Every notice registers in flight before
+/// A WebSocket connect starts a new epoch. Every notice registers in flight before
 /// it waits for the apply lock, so a final notice that wins the lock while an
 /// earlier notice is still queued cannot open the gate. The gate opens only
 /// when the last in-flight notice leaves, the final notice succeeded, and no

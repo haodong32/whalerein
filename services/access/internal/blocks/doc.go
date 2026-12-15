@@ -2,7 +2,7 @@
 //
 // It owns exactly one concern: the blocked-principal set. It applies the
 // `workspace_block` sync command to the store, reconciles the durable rows into
-// the broker's control-line set, pushes that set to connected clients and kicks
+// the live WebSocket connection set, pushes that set to connected clients and kicks
 // Device connections in a blocked workspace. It never counts usage.
 //
 // Dependency direction: blocks depends on meter only for the shared meter

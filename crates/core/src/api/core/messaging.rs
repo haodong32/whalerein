@@ -92,7 +92,7 @@ impl Core {
             .map(str::to_owned)
     }
 
-    /// A broker can refuse a connection while its Access policy source is
+    /// Access can refuse a connection while its Access policy source is
     /// unreachable. Resolve a refusal against the authority that owns the grant.
     pub(crate) async fn wait_host_transport(
         &self,
@@ -108,15 +108,15 @@ impl Core {
                     .await
                     .map_err(CoreError::from)?;
                 Err(CoreError::Unavailable(
-                    "broker has not admitted the authorized Device".into(),
+                    "Access has not admitted the authorized Device".into(),
                 ))
             }
             result => result,
         }
     }
 
-    /// A new managed App session may reach the broker before its first
-    /// signed Host authority arrives. Retry only an explicit broker refusal
+    /// A new managed App session may reach Access before its first
+    /// signed Host authority arrives. Retry only an explicit Access refusal
     /// while Access still confirms the exact Host grant.
     pub(crate) async fn ready_host_transport<T>(
         &self,
@@ -149,7 +149,7 @@ impl Core {
                     .await?;
                 let Some(delay) = delays.next() else {
                     return Err(CoreError::Unavailable(
-                        "waiting for the Hub to receive this Device's broker authorization".into(),
+                        "waiting for the Hub to receive this Device's Access authorization".into(),
                     ));
                 };
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -174,7 +174,7 @@ impl Core {
             _ = cancellation.cancelled() => Err(CoreError::Cancelled),
             result = tokio::time::timeout(Duration::from_secs(9), pending) => {
                 result.unwrap_or_else(|_| Err(CoreError::Unavailable(
-                    "waiting for the Hub to receive this Device's broker authorization".into(),
+                    "waiting for the Hub to receive this Device's Access authorization".into(),
                 )))
             }
         }

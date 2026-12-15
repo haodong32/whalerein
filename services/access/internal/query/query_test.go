@@ -254,7 +254,7 @@ func TestQueryAdmissionBindsConnectionGrantAndDeadline(t *testing.T) {
 	}
 }
 
-func TestQueryRejectsForgedStampAndForeignReplyTopic(t *testing.T) {
+func TestQueryRejectsForgedStampAndForeignReplyChannel(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(*whalereinv1.HostRequest, *ws.ServerMessage)
@@ -262,11 +262,11 @@ func TestQueryRejectsForgedStampAndForeignReplyTopic(t *testing.T) {
 		want   error
 	}{
 		{
-			name: "wrong ingress topic",
+			name: "wrong ingress channel",
 			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
 				message.Channel = ws.HostRequestChannel(testHost)
 			},
-			want: ErrInvalidTopic,
+			want: ErrInvalidChannel,
 		},
 		{
 			name: "foreign host scope",

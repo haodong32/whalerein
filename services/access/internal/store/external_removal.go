@@ -224,7 +224,7 @@ func (s *Store) DisableEnrollmentWithTarget(
 	}, nil
 }
 
-// MarkRemovalEnforcedAt records a matching broker acknowledgement and the
+// MarkRemovalEnforcedAt records a matching WebSocket acknowledgement and the
 // exact connection instance it applied to. It only sets the columns once and
 // never changes the frozen target or revoked generations.
 func (s *Store) MarkRemovalEnforcedAt(ctx context.Context, removalOperationID string, applied *ConnectionRef, at time.Time) error {
@@ -255,7 +255,7 @@ func (s *Store) MarkRemovalEnforcedAt(ctx context.Context, removalOperationID st
 	return nil
 }
 
-// MarkRemovalEnforced records a matching broker acknowledgement. It only sets
+// MarkRemovalEnforced records a matching WebSocket acknowledgement. It only sets
 // enforced_at once and never changes the frozen target or revoked generations.
 func (s *Store) MarkRemovalEnforced(ctx context.Context, removalOperationID string, at time.Time) error {
 	if removalOperationID == "" {

@@ -442,7 +442,7 @@ func TestSubmitQueuesWhilePresenceIsUnavailableInsteadOfClosingHostOffline(t *te
 		t.Fatal("request was published or finalized while presence was unavailable")
 	}
 
-	// Once broker state is established and the host is online, the retry loop
+	// Once WebSocket state is established and the host is online, the retry loop
 	// forwards the queued request exactly once.
 	available := true
 	f.presence.available = &available
@@ -745,7 +745,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 	}{
 		{"rejects nil host result", "h1", nil, ErrInvalidResult},
 		{"rejects host result without request ID", "h1", &whalereinv1.HostResult{}, ErrInvalidResult},
-		{"rejects host result without topic host", "", result, ErrInvalidResult},
+		{"rejects host result without channel host", "", result, ErrInvalidResult},
 		{"rejects host result for a different host", "h2", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", HostId: "h2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
 		{"rejects host result when stored host differs", "h2", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
 		{"rejects host result for a different device", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", DeviceId: "d2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},

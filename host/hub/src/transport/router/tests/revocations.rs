@@ -1,4 +1,4 @@
-//! Device revocation and broker replay fences.
+//! Device revocation and Access replay fences.
 
 use super::*;
 
@@ -448,7 +448,7 @@ async fn expired_session_authorities_are_reaped() {
         "the expired authority is reaped and the live one is retained"
     );
 
-    // A replacement broker connection discards staged authorities.
+    // A replacement WebSocket connection discards staged authorities.
     router.reset_connection();
     assert_eq!(router.session_authority_count(), 0);
 
@@ -471,7 +471,7 @@ async fn a_reconnect_waits_for_the_final_revocation_replay() {
     router.reset_connection();
     assert!(
         router.revocations_pending(),
-        "a broker connect fences new channels"
+        "a WebSocket connect fences new channels"
     );
 
     device.begin(router.host_id());

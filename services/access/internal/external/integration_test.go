@@ -392,7 +392,7 @@ func TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce(t *testing.T) {
 		t.Fatalf("expected 200, got %d", status)
 	}
 	if response.GetCredential() == nil {
-		t.Fatal("the committing call must deliver the broker credential")
+		t.Fatal("the committing call must deliver the relay credential")
 	}
 	if !strings.HasPrefix(response.GetCredential().GetPassword(), "") ||
 		response.GetCredential().GetPassword() == "" {

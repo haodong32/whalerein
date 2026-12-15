@@ -23,7 +23,7 @@ const (
 	maxHostOSFamilyBytes    = 16
 )
 
-// EnsureHost inserts a host on its first broker authentication and refreshes
+// EnsureHost inserts a host on its first WebSocket authentication and refreshes
 // its last-seen timestamp afterwards. Presence still comes only from the
 // broker, never from this timestamp.
 func (s *Store) EnsureHost(ctx context.Context, hostID string) (Host, error) {
@@ -912,7 +912,7 @@ func scanAdmissionGrant(row interface{ Scan(...any) error }) (AdmissionGrant, er
 	return grant, nil
 }
 
-// ListHostGrants reads every grant revision for one Host. Host broker policy
+// ListHostGrants reads every grant revision for one Host. Host WebSocket policy
 // projection uses it to authorize direct device-scoped previews.
 func (s *Store) ListHostGrants(ctx context.Context, hostID string) ([]AdmissionGrant, error) {
 	rows, err := s.db.Query(ctx, `

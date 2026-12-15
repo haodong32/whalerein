@@ -199,7 +199,7 @@ impl HostRouter {
     }
 
     /// Drop every authenticated channel and its watches. A channel belongs to the
-    /// broker connection that carried its handshake, so a replacement
+    /// WebSocket connection that carried its handshake, so a replacement
     /// connection must never revive an old observation.
     pub(crate) fn reset_connection(&self) {
         self.fence_connection();
@@ -219,7 +219,7 @@ impl HostRouter {
     }
 
     pub(crate) fn fence_connection(&self) {
-        // A replacement broker connection must not accept a handshake until
+        // A replacement WebSocket connection must not accept a handshake until
         // Access replays the authoritative revocations for the new connection.
         self.revocation_gate.reset();
         self.set_revocations_pending(true);

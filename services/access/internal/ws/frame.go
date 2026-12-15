@@ -1,6 +1,6 @@
 // Package ws is the WhaleRein node transport: one ordered, authenticated
 // WebSocket connection per client, with explicit channels instead of WebSocket
-// topics.
+// channels.
 //
 // The package never inspects an encrypted payload. It authenticates a
 // principal from the handshake, authorizes the channels that principal may use

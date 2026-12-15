@@ -1,6 +1,6 @@
 //! Relay transport composition for the Hub runtime.
 //!
-//! The tray never prompts for broker values: Cloud enrollment or Standalone
+//! The tray never prompts for relay values: Cloud enrollment or Standalone
 //! setup writes them first. This module turns the selected service and the
 //! installation identity into a configured [`HostRouter`] plus an unstarted
 //! WebSocket task. The runtime owns the task, so the tray state has no transport
@@ -50,7 +50,7 @@ impl TransportStart {
 /// Build the relay transport for the selected service.
 ///
 /// Missing provisioning is not an error: the Host serves local windows only
-/// until Cloud enrollment or Standalone setup supplies broker values.
+/// until Cloud enrollment or Standalone setup supplies relay values.
 pub(super) fn start(
     hub: &Arc<Hub>,
     identity: &HostIdentity,
@@ -94,10 +94,10 @@ pub(super) fn start(
             )
         }
         None => {
-            let Some(broker) = standalone_relay else {
+            let Some(relay) = standalone_relay else {
                 return TransportStart::idle();
             };
-            let (host, port) = match crate::service::split_relay(broker) {
+            let (host, port) = match crate::service::split_relay(relay) {
                 Ok(endpoint) => endpoint,
                 Err(error) => return TransportStart::failed(error),
             };
@@ -293,7 +293,7 @@ mod tests {
         );
 
         let mut bad_scheme = credential();
-        bad_scheme.ws_url = "http://broker".to_string();
+        bad_scheme.ws_url = "http://relay".to_string();
         let start = fixture.start(Some(&bad_scheme), None, "transport-test");
         assert_eq!(
             start.error.as_deref(),
@@ -301,7 +301,7 @@ mod tests {
         );
 
         let mut bad_port = credential();
-        bad_port.ws_url = "ws://broker:not-a-port".to_string();
+        bad_port.ws_url = "ws://relay:not-a-port".to_string();
         let start = fixture.start(Some(&bad_port), None, "transport-test");
         assert_eq!(
             start.error.as_deref(),

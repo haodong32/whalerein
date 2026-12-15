@@ -80,7 +80,7 @@ type Transport interface {
 	PublishAndAwait(ctx context.Context, hostID string, req *whalereinv1.HostRequest, timeout time.Duration) (*whalereinv1.HostResult, error)
 }
 
-// Presence is broker-derived host connectivity.
+// Presence is WebSocket-derived host connectivity.
 type Presence interface {
 	IsHostOnline(ctx context.Context, hostID string) bool
 }
@@ -96,7 +96,7 @@ type Config struct {
 	ProtocolVersion uint32
 }
 
-// PolicySink applies a confirmed pairing to Access admission and broker policy.
+// PolicySink applies a confirmed pairing to Access admission and WebSocket policy.
 type PolicySink interface {
 	ApplyPairing(ctx context.Context, hostID, deviceID string) error
 }

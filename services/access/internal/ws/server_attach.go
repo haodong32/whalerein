@@ -37,7 +37,7 @@ func (s *Server) SetConnectionObserver(observer func(Principal, Ref, bool)) {
 }
 
 // Publish routes one message from Access into the transport. It is the only
-// outbound entry point; there is no broker client and no topic tree.
+// outbound entry point; there is no relay client and no wildcard tree.
 func (s *Server) Publish(channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
 	s.PublishWithCode(channel, body, correlation, reliable, deadline, 0)
 }

@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker = std::env::var("WHALEREIN_TEST_WebSocket_URL")?;
     let address = broker
         .split_once("://")
-        .ok_or("missing broker URL scheme")?
+        .ok_or("missing WebSocket URL scheme")?
         .1;
     let (broker_host, broker_port) = address.rsplit_once(':').ok_or("missing broker port")?;
     let config = WsConfig {

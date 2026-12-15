@@ -189,7 +189,7 @@ impl TransportBudget {
             return Err("packet overhead must be below the packet budget".into());
         }
         if u64::from(self.packet_bytes) > whalerein_proto::FRAME_LIMIT_BYTES {
-            return Err("packet budget exceeds the broker limit".into());
+            return Err("packet budget exceeds the WebSocket frame limit".into());
         }
         if self.envelope_bytes < u64::from(self.packet_bytes) {
             return Err("envelope bytes do not cover one packet".into());

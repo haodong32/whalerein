@@ -165,7 +165,7 @@ pub struct CommandService {
     connection: Option<Arc<HostConnection>>,
     /// Test-only legacy HTTP query lane. The production query path is WebSocket;
     /// this keeps the low-level commands fixtures that exercise the shared
-    /// representation/decryption code without a broker meaningful. It is never
+    /// representation/decryption code without a WebSocket server meaningful. It is never
     /// reachable from a `Core` (which injects its connection registry).
     #[cfg(test)]
     legacy_http_query: bool,
@@ -394,7 +394,7 @@ impl CommandService {
     }
 
     /// Publish one query on the shared WebSocket lane and wait on its correlated
-    /// waiter. A connection replacement or broker loss is retryable only for a
+    /// waiter. A connection replacement or WebSocket loss is retryable only for a
     /// safe read, and retries keep the original application deadline.
     async fn query_lane(
         &self,

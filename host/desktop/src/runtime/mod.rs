@@ -3,7 +3,7 @@
 //! One [`Runtime`] owns every handle that outlives a single tray command: the
 //! Hub, the relay router, the diagnostic ring, metrics, the loopback health
 //! server and the source supervisor. Tauri commands only read projections of
-//! this runtime; they never parse broker details or reconcile sources
+//! this runtime; they never parse relay details or reconcile sources
 //! themselves.
 //!
 //! [`RuntimeSnapshot`] is the single status surface. A command may project it
@@ -244,7 +244,7 @@ impl Runtime {
                             Err(_) => runtime.record_error(
                                 "transport_stopped",
                                 ErrorLayer::Transport,
-                                "the relay transport stopped; check the broker settings and credentials",
+                                "the relay transport stopped; check the relay settings and credentials",
                             ),
                             Ok(()) => (),
                         }
@@ -271,7 +271,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// Fence the previous broker connection before exposing a replacement.
+    /// Fence the previous WebSocket connection before exposing a replacement.
     /// The Hub, source supervisor and diagnostics keep their process lifetime.
     pub(crate) async fn reconfigure(
         self: &Arc<Self>,
@@ -779,7 +779,7 @@ mod tests {
         .await
     }
 
-    async fn test_cloud_runtime(state: &TempState, broker: SocketAddr) -> Arc<Runtime> {
+    async fn test_cloud_runtime(state: &TempState, relay: SocketAddr) -> Arc<Runtime> {
         let _metrics_guard = METRICS_ENV_LOCK.lock().await;
         let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
         hub.set_authority(
@@ -790,16 +790,16 @@ mod tests {
         Runtime::start_async(
             hub,
             Arc::new(HostIdentity::generate()),
-            Some(test_credential(broker)),
+            Some(test_credential(relay)),
             "runtime-test",
             None,
         )
         .await
     }
 
-    fn test_credential(broker: SocketAddr) -> RelayCredential {
+    fn test_credential(relay: SocketAddr) -> RelayCredential {
         RelayCredential {
-            ws_url: format!("ws://{broker}"),
+            ws_url: format!("ws://{relay}"),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -817,12 +817,12 @@ mod tests {
         }
     }
 
-    /// A broker that accepts the TCP connection but never answers WebSocket, so the
+    /// A WebSocket server that accepts the TCP connection but never answers WebSocket, so the
     /// transport stays in one connection attempt for the duration of a test.
-    async fn stalled_broker() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn stalled_ws() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("a loopback broker listener");
+            .expect("a loopback WebSocket listener");
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut held = Vec::new();
@@ -836,7 +836,7 @@ mod tests {
     /// A relay that completes the WebSocket upgrade and reports each binary
     /// message the Host publishes. The first publish is readiness; the first
     /// publish after the gate opens is the graceful route close.
-    async fn closing_broker() -> (
+    async fn closing_ws() -> (
         SocketAddr,
         tokio::task::JoinHandle<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -951,13 +951,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graceful_quit_is_bounded_when_the_broker_never_answers_connect() {
+    async fn graceful_quit_is_bounded_when_the_ws_never_answers_connect() {
         let state = TempState::new();
-        let (broker, server) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, server) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         tokio::time::timeout(Duration::from_secs(5), runtime.shutdown_gracefully())
             .await
-            .expect("quit must not hang on a broker that never completes CONNECT");
+            .expect("quit must not hang on a WebSocket server that never completes CONNECT");
         assert!(runtime.hub().is_closed());
         server.abort();
     }
@@ -965,12 +965,12 @@ mod tests {
     #[tokio::test]
     async fn graceful_quit_path_flushes_route_close_before_hub_close() {
         let state = TempState::new();
-        let (broker, broker_task, ready, closing, gate) = closing_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, ws_task, ready, closing, gate) = closing_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         tokio::time::timeout(Duration::from_secs(5), ready)
             .await
             .expect("the Host must publish its initial readiness")
-            .expect("the broker fixture stays alive");
+            .expect("the WebSocket fixture stays alive");
         // Let the immediate post-connect presence summary arrive while the
         // gate is still closed; the only publish after the gate is the
         // graceful route close.
@@ -981,8 +981,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), closing)
             .await
             .expect("graceful quit must flush the route close")
-            .expect("the broker fixture stays alive");
-        broker_task.abort();
+            .expect("the WebSocket fixture stays alive");
+        ws_task.abort();
     }
 
     #[tokio::test]
@@ -991,8 +991,8 @@ mod tests {
         let runtime = test_runtime(&directory).await;
         let hub = runtime.hub();
         let diagnostics = runtime.diagnostics_addr();
-        let (broker, server) = stalled_broker().await;
-        let credential = test_credential(broker);
+        let (relay, server) = stalled_ws().await;
+        let credential = test_credential(relay);
         let expected = AuthorityId::parse(credential.authority()).unwrap();
 
         runtime
@@ -1004,7 +1004,7 @@ mod tests {
         assert_eq!(hub.authority().unwrap().mode, ServiceMode::Cloud);
 
         runtime
-            .reconfigure("runtime-test", None, Some(&broker.to_string()))
+            .reconfigure("runtime-test", None, Some(&relay.to_string()))
             .await
             .unwrap();
         let standalone = runtime.router().unwrap();
@@ -1025,12 +1025,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_cloud_broker_credential_requests_recovery() {
+    async fn rejected_cloud_relay_credential_requests_recovery() {
         let directory = TempState::new();
-        let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = broker.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let fixture = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = broker.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0u8; 512];
@@ -1058,7 +1058,7 @@ mod tests {
             }
         })
         .await
-        .expect("Cloud runtime must surface the broker credential rejection");
+        .expect("Cloud runtime must surface the relay credential rejection");
         fixture.abort();
         assert_eq!(runtime.snapshot().cloud.state, CloudState::Stopped);
         runtime.shutdown();
@@ -1067,8 +1067,8 @@ mod tests {
     #[tokio::test]
     async fn runtime_installs_observability_handles_into_the_router() {
         let state = TempState::new();
-        let (broker, broker_task) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, ws_task) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         let router = runtime
             .router()
             .expect("a Cloud runtime owns a relay router");
@@ -1128,14 +1128,14 @@ mod tests {
         assert!(body.contains("whalerein_hub_operations_total{"), "{body}");
 
         runtime.shutdown();
-        broker_task.abort();
+        ws_task.abort();
     }
 
     #[tokio::test]
     async fn readiness_waits_for_the_relay_connection_not_just_credentials() {
         let state = TempState::new();
-        let (broker, broker_task) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
+        let (relay, ws_task) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
         let router = runtime
             .router()
             .expect("a Cloud runtime owns a relay router");
@@ -1166,7 +1166,7 @@ mod tests {
         assert!(body.contains("\"cloud_ready\":true"), "{body}");
 
         runtime.shutdown();
-        broker_task.abort();
+        ws_task.abort();
     }
 
     #[tokio::test]
@@ -1182,7 +1182,7 @@ mod tests {
         // scheme is unsupported, so transport composition fails before a router
         // exists.
         let credential = RelayCredential {
-            ws_url: "https://broker.invalid".to_string(),
+            ws_url: "https://relay.invalid".to_string(),
             ..test_credential(SocketAddr::from(([127, 0, 0, 1], 1)))
         };
 
@@ -1209,7 +1209,7 @@ mod tests {
         assert_eq!(error.layer, ErrorLayer::Transport);
         assert_eq!(error.code, "transport_configuration_failed");
         assert!(
-            !error.message.contains("broker.invalid"),
+            !error.message.contains("relay.invalid"),
             "the diagnostic summary is redacted and display-safe"
         );
         runtime.shutdown();
@@ -1462,9 +1462,9 @@ mod tests {
     #[tokio::test]
     async fn transport_configuration_failure_is_reported_in_the_cloud_status() {
         let state = TempState::new();
-        let (broker, server) = stalled_broker().await;
-        let runtime = test_cloud_runtime(&state, broker).await;
-        let mut credential = test_credential(broker);
+        let (relay, server) = stalled_ws().await;
+        let runtime = test_cloud_runtime(&state, relay).await;
+        let mut credential = test_credential(relay);
         credential.ws_url = "http://not-ws".to_string();
         let error = runtime
             .reconfigure("runtime-test", Some(&credential), None)

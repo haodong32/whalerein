@@ -215,7 +215,7 @@ async fn closing_a_channel_releases_its_watch_permit() {
 }
 
 #[tokio::test]
-async fn a_broker_reconnect_drops_channels_and_watches() {
+async fn a_ws_reconnect_drops_channels_and_watches() {
     let (hub, router, mut device) = fixture().await;
     attach_shared(&hub, "reg-a").await;
     establish(&router, &mut device).await;
@@ -223,12 +223,12 @@ async fn a_broker_reconnect_drops_channels_and_watches() {
     let watch_id = open_watch(&router, &mut device, "q-br-watch", &session).await;
     assert_eq!(router.active_watch_ids(), vec![watch_id]);
 
-    // The WebSocket loop calls this before every replacement broker connection.
+    // The WebSocket loop calls this before every replacement WebSocket connection.
     router.reset_connection();
     assert_eq!(router.channel_count(), 0);
     assert!(
         router.active_watch_ids().is_empty(),
-        "a broker reconnect must not revive an old watch"
+        "a WebSocket reconnect must not revive an old watch"
     );
     let stale = query_host(
         &router,

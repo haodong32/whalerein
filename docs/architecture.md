@@ -138,7 +138,7 @@ outbound connections only and exposes no inbound listener.
 
 [`whalerein.proto`](../proto/v1/whalerein.proto) is the entry point for the v1 message schemas. Messages use
 proto3 JSON over HTTPS and binary protobuf over WebSocket. The
-[wire contract](../proto/v1/WIRE.md) defines topics, framing, errors, and IDs.
+[wire contract](../proto/v1/WIRE.md) defines channels, framing, errors, and IDs.
 
 | Field | Purpose |
 |---|---|

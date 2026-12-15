@@ -572,10 +572,10 @@ mod tests {
         assert!(output.contains("safe_field=visible"));
         assert!(output.matches(REDACTED).count() >= 4);
 
-        let url = "broker wss://host-user:host-password@broker.example:443/path";
+        let url = "relay wss://host-user:host-password@relay.example:443/path";
         let output = redact_text(url);
         assert!(!output.contains("host-password"));
-        assert!(output.contains("broker.example:443"));
+        assert!(output.contains("relay.example:443"));
     }
 
     #[test]

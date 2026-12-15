@@ -262,7 +262,7 @@ async fn a_finished_watch_keeps_the_host_connection_and_a_fresh_watch_reattaches
         Err(CoreError::Timeout)
     ));
     // The watch ends; the Host connection does not. A second watch attaches
-    // over the same broker session instead of opening another one.
+    // over the same WebSocket session instead of opening another one.
     assert!(matches!(
         core.watch_session(&key, Some(Duration::from_millis(100)), |_| true)
             .await,
@@ -1350,7 +1350,7 @@ async fn a_transient_channel_path_failure_reconnects_the_watch_and_keeps_output(
         let _ = gap_rx.await;
         // A gap forces a history read; make that read fail the way a channel
         // path change does, then let the retry succeed. The Host connection is
-        // shared, so the retry reuses this broker session.
+        // shared, so the retry reuses this WebSocket session.
         let baseline = {
             let mut host = host_state.lock().unwrap();
             host.query_error = Some(whalerein_proto::ErrorCode::Internal);

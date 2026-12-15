@@ -683,8 +683,8 @@ async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
         .await
         .unwrap();
 
-    let ws_user = "bundle-broker-user-3a7";
-    let ws_secret = "bundle-broker-secret-9f2";
+    let ws_user = "bundle-ws-user-3a7";
+    let ws_secret = "bundle-ws-secret-9f2";
     let proxy_secret = "dXNlcjpwYXNz";
     let commit_secret = "bundle-commit-secret-5c8";
     let camel_secret = "bundle-camel-secret-6e1";
@@ -692,7 +692,7 @@ async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
     let mut snapshot: serde_json::Value =
         serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
     snapshot["build"]["target"] =
-        serde_json::json!(format!("wss://{ws_user}:{ws_secret}@broker.example:443"));
+        serde_json::json!(format!("wss://{ws_user}:{ws_secret}@relay.example:443"));
     snapshot["build"]["profile"] =
         serde_json::json!(format!("debug Proxy-Authorization: Basic {proxy_secret}"));
     snapshot["build"]["git_commit"] = serde_json::json!(format!("clientSecret={commit_secret}"));
@@ -733,7 +733,7 @@ async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
     let document: serde_json::Value = serde_json::from_str(&written).unwrap();
     assert_eq!(
         document["report"]["runtime"]["build"]["target"],
-        "wss://[REDACTED]@broker.example:443"
+        "wss://[REDACTED]@relay.example:443"
     );
     assert!(
         !document["report"]["runtime"]["recent_errors"][0]["message"]

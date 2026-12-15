@@ -1,7 +1,7 @@
 # WebSocket transport
 
-Access terminates the client data plane itself. There is no MQTT broker, no
-broker plugin and no control-topic channel between Access and its clients.
+Access terminates the client data plane itself over WebSocket, with channel
+routing and presence handled in-process.
 
 ## Listener and handshake
 
@@ -42,7 +42,7 @@ single cleanup path, including for a peer that stops reading.
 
 Frames are length-framed binary protobuf envelopes carrying a type, channel,
 optional correlation id, monotonic `message_id`, deadline and the existing
-payload message. Channels mirror the former topics: `host/{h}/request`,
+payload message. Canonical channels are `host/{h}/request`,
 `/result`, `/event`, `/live`, `host/{h}/device/{d}/...`, `presence/{h}` and
 `presence/device/{d}`.
 

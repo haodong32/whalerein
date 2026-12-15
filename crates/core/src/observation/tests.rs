@@ -1877,7 +1877,7 @@ fn publish_committed(core: &Core, access: &FakeAccess, index: usize) {
         }],
     };
     access
-        .broker
+        .ws
         .publish_event(&history_event(core, "session-1", "watch-1", batch));
 }
 
@@ -1975,7 +1975,7 @@ async fn paged_observation_cold_cut_keeps_questions_live_and_does_not_certify_fu
         ));
     }
     access
-        .broker
+        .ws
         .publish_event(&question_event(&core, "session-1", "watch-1", newer));
     let questions = loop {
         match next_event(&mut observation).await.payload {
@@ -2433,7 +2433,7 @@ async fn paged_observation_active_projection_rotation_replaces_and_fences_old_pa
             release: held,
         });
     }
-    access.broker.publish_event(&state_event_with_projection(
+    access.ws.publish_event(&state_event_with_projection(
         &core,
         "session-1",
         "watch-1",
@@ -2610,7 +2610,7 @@ async fn an_oversized_live_commit_does_not_wipe_the_persisted_recent_window() {
             origin: None,
         }],
     };
-    access.broker.publish_event(&history_event(
+    access.ws.publish_event(&history_event(
         &core,
         "session-1",
         "watch-1",

@@ -571,7 +571,7 @@ impl CloudEnrollment {
         let password = string_field(credential, "password")?;
         if credential["hostId"].as_str() != Some(host_id) {
             return Err(CloudError::Rejected(
-                "Access broker credential Host does not match".into(),
+                "Access relay credential Host does not match".into(),
             ));
         }
         Ok(RelayCredential {
@@ -801,7 +801,7 @@ mod tests {
                 "hostId": HOST,
                 "wsUrl": "wss://access.test/v1/ws",
                 "username": format!("host:{HOST}"),
-                "password": "broker-fixture",
+                "password": "relay-fixture",
                 "nodeId": "node-1",
                 "incarnation": "incarnation-1",
                 "authorityPublicKey": STANDARD.encode([1; 32]),
@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(credential.issuer, origin);
         assert_eq!(credential.access_origin, origin);
         assert_eq!(credential.authority_verification_key(), Some([1; 32]));
-        assert!(!format!("{credential:?}").contains("broker-fixture"));
+        assert!(!format!("{credential:?}").contains("relay-fixture"));
         client.disable_host(BEARER).await.unwrap();
         server.await.unwrap();
     }

@@ -1086,7 +1086,7 @@ async fn session_list_reuses_a_cached_catalog_for_human_output() {
 #[tokio::test]
 async fn an_interrupted_connect_reports_cancellation() {
     let f = Fixture::paired().await;
-    f.access.broker.set_admitting(false);
+    f.access.ws.set_admitting(false);
     let outcome = f
         .run_with_interrupt(&["host", "connect", "host-1"], async {
             tokio::time::sleep(Duration::from_millis(100)).await;

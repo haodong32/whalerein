@@ -174,7 +174,7 @@ Live is never used for control or query intent. Control and query are never
 carried on a `/live` channel. All classes use the same authenticated WebSocket
 connection and the same sealed body encoding.
 
-| Topic | Publisher | Subscriber | Payload |
+| Channel | Publisher | Subscriber | Payload |
 |---|---|---|---|
 | `.../request` | Access | that Host | `HostRequest`, including `REQUEST_KIND_ACCESS_READY` and admitted queries |
 | `.../result` | Host | Access | `HostResult`, including `HostReady` and query results |
@@ -189,9 +189,9 @@ connection and the same sealed body encoding.
 | `.../d/{device_id}/reply` | Access | that Device | `HostResult` for the admitted query, reliable |
 | `.../d/{device_id}/live` | Host | that Device | `EventEnvelope` (live class, best effort) |
 
-Access publishes only `request`, the Device control topics and the Device reply
-topic; a Host publishes only its own `result`, `event` and direct Device `live`
-topics; a Device publishes only its own `ready` and `query` topics. The Host
+Access publishes only `request`, the Device control channels, and the Device reply
+channel; a Host publishes only its own `result`, `event`, and direct Device `live`
+channels; a Device publishes only its own `query`, `command`, `read`, and `heartbeat` channels. The Host
 subscribes only to its own `request`. A Device subscribes only to its own event,
 notice, reply and live channels and publishes only to its own ready and query
 channels. Access publishes a control event to `.../device/{device_id}/event`
@@ -538,14 +538,14 @@ identity are unchanged, and the client reports confirmed completion with scoped
 recovery.
 
 The device transport is Host-scoped, not session-scoped. The device
-subscribes to one topic per Host (`whalerein/v1/h/<host>/d/<device>/event`);
+subscribes to its channels per Host (`host/<host>/device/<device>/event`);
 every watch reads that one subscription and filters by session. A Host
 connection is therefore opened by the client, may outlive any watch, and
 reports `connecting`, `connected`, `reconnecting` or a terminal `offline` with
 a code. A session ending never implies the Host is offline.
 
 Durable command results are read only by `request_id`. A query result instead
-returns on the correlated `.../d/{device_id}/reply` topic. The result body stays
+returns on the correlated `host/{host_id}/device/{device_id}/reply` channel. The result body stays
 encrypted for the channel that produced it; after a reconnect the client reuses
 the same `command_id` (host dedupe) or queries `GetCommandResult` to obtain the
 terminal payload over the new channel.
@@ -609,7 +609,7 @@ unconfirmed wait expires.
 The same rules apply to control observation: Access forwards a validated
 `EventEnvelope` or its reference only after the durable event copy exists, and
 a reconnecting receiver reconciles from its original watch and history cursor.
-A live preview on the live topic has no durable event copy, no reference and no
+A live preview on the live channel has no durable event copy, no reference and no
 replay; losing it leaves derived display state incomplete until the committed
 control message or an authoritative read repairs it. A stale notice never
 reopens expired content, a revoked scope or a closed execution. No new plaintext
@@ -1732,11 +1732,11 @@ has been verified.
 The cutover is one coordinated hard cut to epoch 6:
 
 - **One required epoch.** `relay_version=6` is the only accepted relay.
-  Epochs 3 and 4 are retired, their enum numbers and names are reserved, and
-  they are rejected with `protocol_version_incompatible`. There is no v2
-  acceptance, no unframed fallback, no `WRMQTT2` prefix, no dual epoch and no
-  compatibility bridge. `TransportFrame`, fragment fields, transfer receipts
-  and every acknowledgement topic are removed from the contract.
+  Older epochs are retired, their enum numbers and names are reserved, and
+  they are rejected with `protocol_version_incompatible`. There is no unframed
+  fallback, no dual epoch, and no compatibility bridge. `TransportFrame`,
+  fragment fields, transfer receipts, and separate acknowledgement channels are
+  not part of the contract.
 - **One delivery contract.** Epoch 6 keeps the reliable control channels, adds
   the `query`/`reply` request-reply pair for post-pairing SIGMA-I and session
   queries, and moves previews to direct best-effort Host-to-Device publication
@@ -1753,9 +1753,9 @@ The cutover is one coordinated hard cut to epoch 6:
   additionally requires an active grant for the receiving Device and a current
   WebSocket connection instance.
 - **Legacy artifact rejection.** An older Access, Host, Core, CLI, mobile build
-  or channel authorization that attempts v2 framing, a removed receipt/ack topic, a retired
+  or channel authorization that attempts v2 framing, a removed receipt/ack channel, a retired
   epoch-4 query or preview path, an epoch-3 or epoch-4 advertisement, or the
-  retired Host `.../live` topic fails explicitly with
+  retired Host `.../live` channel fails explicitly with
   `protocol_version_incompatible` before business delivery. A mixed artifact
   set is not a supported release.
 - **Separate application version.** The application protocol is version 1 and the relay epoch remains 6.

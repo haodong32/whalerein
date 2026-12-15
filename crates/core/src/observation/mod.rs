@@ -1101,7 +1101,7 @@ async fn run_connection(
         }
         std::future::pending().await
     };
-    // A denied grant can make the Broker drop WebSocket requests without a
+    // A denied grant can make Access drop WebSocket requests without a
     // reply. The Access answer must end the observation even in that case.
     let result = tokio::select! {
         biased;
@@ -1374,7 +1374,7 @@ async fn conversation_loop(
                 }
             }
             _ = interval.tick() => {
-                // A replacement broker session cannot carry this observation:
+                // A replacement WebSocket session cannot carry this observation:
                 // its generation, subscriptions and stream are gone.
                 if connection.generation() != connection_generation {
                     pump.finish().await;

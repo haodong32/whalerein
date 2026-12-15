@@ -1,6 +1,6 @@
 package relay
 
-// Production adapter between the complete-message broker and the
+// Production adapter between the in-process WebSocket server and the
 // deployment-selected object backend. The broker only asks for an opaque
 // reference; this file owns scope, grant revisions, exact length/digest,
 // expiry and staging through the relay Backend seam (local payload or S3). It
@@ -69,7 +69,7 @@ type StagerConfig struct {
 	Observation   *observation.Sink
 }
 
-// Stager implements broker.PayloadStager and the requests PayloadChecker.
+// Stager implements ws.PayloadStager and the requests PayloadChecker.
 type Stager struct {
 	store   StagerStore
 	backend Backend
@@ -445,7 +445,7 @@ func int64Pointer(value uint64) *int64 {
 	return &converted
 }
 
-// observeStaged emits one staged-object boundary for the broker relay, which
+// observeStaged emits one staged-object boundary for the WebSocket relay, which
 // has no HTTP object route. The route is always reference: an inline message
 // never creates a relay object and therefore has no Access object interval.
 func (s *Stager) observeStaged(scope, request, object string, stage observation.RelayStage, outcome observation.Outcome, bytes int) {

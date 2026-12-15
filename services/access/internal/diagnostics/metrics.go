@@ -387,7 +387,7 @@ func NewMetrics() *Metrics {
 		}),
 		MeterIngest: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "whalerein_meter_ingest_total",
-			Help: "Broker usage events by bounded ingestion result.",
+			Help: "Relay usage events by bounded ingestion result.",
 		}, []string{"result"}),
 		MeterUnresolvedRefs: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "whalerein_meter_unresolved_refs",
@@ -403,7 +403,7 @@ func NewMetrics() *Metrics {
 		}, []string{"result"}),
 		AccessStageDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "access_stage_duration_ms",
-			Help:    "Access-owned query, durable command, relay and broker-notice stage duration in milliseconds; version 1, population access-process-lifetime, aggregate mode.",
+			Help:    "Access-owned query, durable command, relay and notice stage duration in milliseconds; version 1, population access-process-lifetime, aggregate mode.",
 			Buckets: accessStageBuckets,
 		}, []string{"stage"}),
 		AccessStageTotal: prometheus.NewCounterVec(prometheus.CounterOpts{

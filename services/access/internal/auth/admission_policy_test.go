@@ -107,7 +107,7 @@ func TestRevokeHostGrantPropagatesEnforcerFailureAfterDurableRevocation(t *testi
 	ctx := context.Background()
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	fs.grants[grantKey("h1", "d1")] = true
-	enforcer.err = errors.New("broker policy unavailable")
+	enforcer.err = errors.New("WebSocket policy unavailable")
 	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err == nil {
 		t.Fatal("expected enforcer error")
 	}

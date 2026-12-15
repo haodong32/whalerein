@@ -238,7 +238,7 @@ type CloudDeviceRevocation struct {
 
 // Scope freezes this receipt into the one internal revocation scope. The
 // revocation generation advances by one because the durable revoke commits
-// before the Broker fence is installed.
+// before the WebSocket fence is installed.
 func (r CloudDeviceRevocation) Scope() RevocationScope {
 	enrollmentGeneration := uint64(0)
 	if r.EnrollmentGeneration > 0 {

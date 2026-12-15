@@ -235,7 +235,7 @@ CREATE INDEX IF NOT EXISTS attachment_objects_device
     ON attachment_objects(authority, device_id);
 ";
 
-/// Authoritative device revocations replayed by Access after a broker connect.
+/// Authoritative device revocations replayed by Access after a WebSocket connect.
 ///
 /// A row records the revoked Device and the exact grant generation, so a later
 /// replay at an older generation cannot roll the fence back. The record is

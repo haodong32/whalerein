@@ -320,7 +320,7 @@ pub enum WsError {
     Protocol(String),
 }
 
-/// Channels one Host uses. Channel names replace WebSocket topics one for one.
+/// Channels one Host uses. Canonical WebSocket channel names used by one Host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Channels {
     pub request: String,
@@ -1058,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn channels_replace_the_ws_topics() {
+    fn channels_match_canonical_layout() {
         let channels = Channels::new("host-1");
         assert_eq!(channels.request, "host/host-1/request");
         assert_eq!(channels.result, "host/host-1/result");

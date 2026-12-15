@@ -537,7 +537,7 @@ impl ChannelRegistry {
         cancel_watches(cancelled);
     }
 
-    /// Drop all channels and watches, as required by a broker reconnect.
+    /// Drop all channels and watches, as required by a WebSocket reconnect.
     pub(crate) fn reset(&self) {
         let mut state = self.lock();
         let channels = std::mem::take(&mut state.channels);

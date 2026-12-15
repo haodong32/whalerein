@@ -11,7 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The topic is assumed authenticated by the broker. Conflicting supplied
+// The channel is assumed authenticated by Access. Conflicting supplied
 // authority fields must not write; legacy results may omit optional fields.
 func TestRejectedHostResultsCannotMutateAnotherAuthority(t *testing.T) {
 	cases := []struct {

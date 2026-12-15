@@ -1,4 +1,4 @@
-//! Run the Host relay against a real broker for local end-to-end checks.
+//! Run the Host relay against a real Access WebSocket server for local end-to-end checks.
 
 use std::sync::Arc;
 use std::time::Duration;

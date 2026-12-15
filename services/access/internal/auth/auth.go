@@ -1,7 +1,7 @@
 // Package auth owns transport identity, database-derived authorization and
 // revocation for WhaleRein Access.
 //
-// The package never imports the broker package. Broker authentication and ACL
+// The package never imports the ws package. WebSocket authentication and ACL
 // callbacks are wired in cmd/server through the interfaces declared here.
 package auth
 
@@ -104,7 +104,7 @@ type Admission interface {
 	Allow(ctx context.Context, hostID, deviceID string) error
 }
 
-// LineEnforcer applies one frozen revocation scope to the broker policy and
+// LineEnforcer applies one frozen revocation scope to the WebSocket policy and
 // closes only the admitted connections that carried it. A revocation response
 // is only complete after this succeeds.
 type LineEnforcer interface {
@@ -113,12 +113,12 @@ type LineEnforcer interface {
 	RevokeHost(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
 }
 
-// Presence is broker-derived host connectivity. It never reads the database.
+// Presence is WebSocket-derived host connectivity. It never reads the database.
 type Presence interface {
 	IsHostOnline(ctx context.Context, hostID string) bool
 }
 
-// ConnectionPresence is the broker-derived admitted-connection registry. A
+// ConnectionPresence is the WebSocket-derived admitted-connection registry. A
 // presence source that omits it (a test double) freezes no live connection and
 // enforcement still fences by generation.
 type ConnectionPresence interface {
@@ -346,7 +346,7 @@ func (s *Service) AuthorizeHost(ctx context.Context, identity Identity, hostID s
 }
 
 // ListHosts returns one bounded page of the hosts the device may access and
-// their current broker presence. truncated reports that another page exists.
+// their current WebSocket presence. truncated reports that another page exists.
 func (s *Service) ListHosts(ctx context.Context, identity Identity, limit, offset int) ([]HostView, bool, error) {
 	if limit <= 0 {
 		return nil, false, ErrBadRequest

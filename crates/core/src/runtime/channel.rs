@@ -53,7 +53,7 @@ pub async fn ensure_channel(
 ///
 /// The caller must already have waited for the authorized subscription, so the
 /// Noise messages travel on the same WebSocket query/reply lane as session work.
-/// The resulting channel is bound to the broker connection generation that
+/// The resulting channel is bound to the WebSocket connection generation that
 /// carried the negotiation; a replacement during negotiation never installs
 /// the old channel.
 #[allow(clippy::too_many_arguments)]
@@ -822,7 +822,7 @@ mod fake_host_tests {
         assert_eq!(installed.packet_bytes, 48 * 1024);
         assert_eq!(runtime.host_receive_generation("host-1"), Some(9));
 
-        // Reconnect on the same Host broker connection: the local generation
+        // Reconnect on the same Host WebSocket connection: the local generation
         // advances while the Host channel advertisement keeps generation 9.
         let _second = ensure_channel(
             &runtime,

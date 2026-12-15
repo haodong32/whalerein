@@ -213,7 +213,7 @@ func (s *Store) ActiveWorkspaceDeviceIDs(ctx context.Context, workspaceID string
 }
 
 // ActiveWorkspaceSessionIDs lists the live managed App sessions in one
-// workspace. A managed session's broker username carries the session id, not
+// workspace. A managed session's WebSocket username carries the session id, not
 // the device id, so it needs its own principal.
 func (s *Store) ActiveWorkspaceSessionIDs(ctx context.Context, workspaceID string, now time.Time) ([]string, error) {
 	if s == nil || s.db == nil {

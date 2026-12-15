@@ -18,7 +18,7 @@ async fn execute(
 }
 
 #[tokio::test]
-async fn host_connect_waits_for_broker_and_timeout_keeps_the_pairing() {
+async fn host_connect_waits_for_ws_and_timeout_keeps_the_pairing() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config.toml");
     Core::write_config(
@@ -46,7 +46,7 @@ async fn host_connect_waits_for_broker_and_timeout_keeps_the_pairing() {
         yes: false,
         show_reasoning: false,
     };
-    access.broker.set_admitting(false);
+    access.ws.set_admitting(false);
 
     let timeout = finish_host_connect(
         &core,
@@ -67,7 +67,7 @@ async fn host_connect_waits_for_broker_and_timeout_keeps_the_pairing() {
     assert_eq!(core.default_host().unwrap().as_deref(), Some(host.as_str()));
     drop(core);
 
-    access.broker.set_admitting(true);
+    access.ws.set_admitting(true);
     let retried = execute(&config, secrets, &["host", "connect", &host]).await;
     assert_eq!(retried.exit, 0, "{retried:?}");
     assert_eq!(retried.to_json()["data"]["ws_ready"], true);

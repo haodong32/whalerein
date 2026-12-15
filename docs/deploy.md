@@ -376,8 +376,7 @@ rather than migrated in place (see the Cloud release notes).
 
 - Data plane: Access serves `/v1/ws` on the public listener (signed
   App-session permit in `Authorization`, `whalerein.v1` subprotocol); Core and
-  Host use matching clients; Mosquitto, its C plugin, `deploy/mosquitto`,
-  `broker/control`, `internal/line` and the paho/rumqttc clients are removed.
+  Host use matching WebSocket clients directly against Access.
 - Durable commands: the WS request lane (`command`/`read`/`heartbeat`, replies
   on `receipt`/`state`/`heartbeat-ack`) is the only command lane; the HTTP
   submit/read/heartbeat routes are deleted and production fails closed without

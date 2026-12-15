@@ -14,7 +14,7 @@ type businessMetrics struct {
 }
 
 // RegisterBusinessMetrics registers the hosted operational gauges alongside the
-// existing local diagnostics. The connection callback reads live broker counts.
+// existing local diagnostics. The connection callback reads live WebSocket counts.
 func (m *Metrics) RegisterBusinessMetrics(version, ring string, counts func() (hosts, connections int)) {
 	m.business = &businessMetrics{
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -28,7 +28,7 @@ func (m *Metrics) RegisterBusinessMetrics(version, ring string, counts func() (h
 	}
 	m.Registry.MustRegister(m.business.requests, m.business.duration,
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "whalerein_access_hosts_online", Help: "Broker-reported online Hosts.",
+			Name: "whalerein_access_hosts_online", Help: "Access-reported online Hosts.",
 		}, func() float64 {
 			hosts, _ := counts()
 			return float64(hosts)

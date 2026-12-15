@@ -62,7 +62,7 @@ const (
 	RelayVerify  RelayStage = "verify"
 )
 
-// NoticeStage is one broker connection/subscription boundary.
+// NoticeStage is one WebSocket connection/subscription boundary.
 type NoticeStage string
 
 const (
@@ -73,7 +73,7 @@ const (
 
 // ConnectionRole distinguishes the Host connection from a Device/App-session
 // client connection. Both connection notices and transport facts name the same
-// broker-issued side.
+// Access-issued side.
 type ConnectionRole string
 
 const (
@@ -85,7 +85,7 @@ const (
 type TransportDirection string
 
 const (
-	// DirectionHostToBroker is the Host's PUBLISH leg into the broker. Access
+	// DirectionHostToBroker is the Host's PUBLISH leg into the WebSocket layer. Access
 	// does not currently stamp it: it only observes the broker's subscriber
 	// callback, which has no accepted/dropped publish outcome to testify to.
 	DirectionHostToBroker TransportDirection = "host_to_broker"
@@ -150,7 +150,7 @@ type RelayEvent struct {
 	Outcome  Outcome
 }
 
-// NoticeEvent carries one access_notice record for a broker connection
+// NoticeEvent carries one access_notice record for a WebSocket connection
 // generation.
 type NoticeEvent struct {
 	Connection string

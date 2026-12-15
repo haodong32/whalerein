@@ -203,7 +203,7 @@ func TestSubmitIgnoresForeignTupleRepliesUntilTheBoundedDeadline(t *testing.T) {
 		if service.Complete(context.Background(), "h1", foreign) {
 			t.Error("foreign grant resolved the waiter")
 		}
-		// Correct tuple on the wrong Host topic.
+		// Correct tuple on the wrong Host channel.
 		foreign = successResult(t, request.GetRequestId(), "g1", value)
 		if service.Complete(context.Background(), "h2", foreign) {
 			t.Error("foreign host resolved the waiter")

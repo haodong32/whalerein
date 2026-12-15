@@ -59,7 +59,7 @@ const (
 	MaxChallengesPerCaller = 32
 )
 
-// Typed refusals. None of them carries a peer identity, topic or frame byte, so
+// Typed refusals. None of them carries a peer identity, channel or frame byte, so
 // a log line or HTTP error cannot disclose the claimed tuple.
 var (
 	// ErrInvalid is a malformed frame, identifier or oversize body.
@@ -82,7 +82,7 @@ var (
 
 var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
-// Presence is the Broker-derived Host directory. known=false means Access has
+// Presence is the WebSocket-derived Host directory. known=false means Access has
 // no reconciled view, never that the Host is online.
 type Presence interface {
 	HostPresence(hostID string) (online, known bool)
@@ -347,7 +347,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		Correlation: requestID,
 		Deadline:    w.deadline,
 	}); err != nil {
-		// A publish error can follow broker acceptance. Retain this challenge
+		// A publish error can follow WebSocket acceptance. Retain this challenge
 		// for the replay window and let the caller start a fresh exchange.
 		s.logger.Warn("self-status publish failed", "error", err.Error())
 		return unavailable(ErrHostUnavailable)
@@ -371,16 +371,16 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 // Complete resolves one Host reply for the exact waiter tuple. It returns true
 // only when this reply settled the exchange; a foreign, stale or malformed
 // reply returns false and the waiter stays pending until its deadline.
-func (s *Service) Complete(_ context.Context, topicHost string, result *whalereinv1.HostResult) bool {
+func (s *Service) Complete(_ context.Context, channelHost string, result *whalereinv1.HostResult) bool {
 	if result == nil || result.GetRequestId() == "" {
 		return false
 	}
-	if result.GetHostId() != "" && result.GetHostId() != topicHost {
+	if result.GetHostId() != "" && result.GetHostId() != channelHost {
 		return false
 	}
 	s.mu.Lock()
 	w := s.waiters[result.GetRequestId()]
-	if w == nil || w.completed || w.hostID != topicHost || !s.cfg.Now().Before(w.deadline) {
+	if w == nil || w.completed || w.hostID != channelHost || !s.cfg.Now().Before(w.deadline) {
 		s.mu.Unlock()
 		return false
 	}

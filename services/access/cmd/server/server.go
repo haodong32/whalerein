@@ -79,7 +79,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	errorLog := log.New(clientaddr.NewRedactor(os.Stderr, referencer), "", 0)
 
 	// Validate the packaged vocabulary and the effective budget before any
-	// listener, database or broker connection becomes ready.
+	// listener, database or WebSocket connection becomes ready.
 	transport, err := cfg.ResolveTransport()
 	if err != nil {
 		return fmt.Errorf("transport configuration: %w", err)

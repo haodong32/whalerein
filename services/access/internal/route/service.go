@@ -78,7 +78,7 @@ func readySignature(ready *whalereinv1.HostReady) []byte {
 	return identity.Signature(ready.GetRouteSignature(), ready.GetRoutePqSignature())
 }
 
-// VerifyReady verifies the readiness proof before the broker changes presence
+// VerifyReady verifies the readiness proof before Access changes presence
 // or records the identity. Managed hosts must use the enrolled identity pair.
 func (s *Service) VerifyReady(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 	if ready.GetHostId() != hostID {

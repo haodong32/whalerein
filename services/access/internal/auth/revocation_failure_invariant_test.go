@@ -89,7 +89,7 @@ func TestHostGrantEnforcementFailureKeepsTheScopedOperationRetryable(t *testing.
 		t.Fatal("Broker enforcement failure was hidden")
 	}
 	if len(transport.awaited) != 0 {
-		t.Fatal("Host notice was claimed before the Broker fence was confirmed")
+		t.Fatal("Host notice was claimed before the WebSocket fence was confirmed")
 	}
 	if fs.grants[grantKey("h1", "d1")] {
 		t.Fatal("durable revocation was rolled back by the Broker failure")

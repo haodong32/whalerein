@@ -27,23 +27,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Typed admission and completion refusals. They never carry a topic, peer
+// Typed admission and completion refusals. They never carry a channel, peer
 // identity or payload byte.
 var (
-	ErrInvalidTopic  = errors.New("query: invalid topic")
-	ErrInvalidKind   = errors.New("query: unsupported request kind")
-	ErrInvalidBody   = errors.New("query: invalid body representation")
-	ErrCorrelation   = errors.New("query: missing or mismatched correlation data")
-	ErrMessageExpiry = errors.New("query: missing or invalid message expiry")
-	ErrExpired       = errors.New("query: request deadline has passed")
-	ErrStaleConn     = errors.New("query: connection reference is not current")
-	ErrScope         = errors.New("query: request scope does not match its topic")
-	ErrGrant         = errors.New("query: grant is not active")
-	ErrDuplicate     = errors.New("query: request id is already waiting")
-	ErrCapacity      = errors.New("query: waiter bound reached")
-	ErrProtocol      = errors.New("query: unsupported protocol or relay epoch")
-	ErrNoWaiter      = errors.New("query: no matching waiter")
-	ErrObject        = errors.New("query: result reference is not authorized")
+	ErrInvalidChannel = errors.New("query: invalid channel")
+	ErrInvalidKind    = errors.New("query: unsupported request kind")
+	ErrInvalidBody    = errors.New("query: invalid body representation")
+	ErrCorrelation    = errors.New("query: missing or mismatched correlation data")
+	ErrMessageExpiry  = errors.New("query: missing or invalid message expiry")
+	ErrExpired        = errors.New("query: request deadline has passed")
+	ErrStaleConn      = errors.New("query: connection reference is not current")
+	ErrScope          = errors.New("query: request scope does not match its channel")
+	ErrGrant          = errors.New("query: grant is not active")
+	ErrDuplicate      = errors.New("query: request id is already waiting")
+	ErrCapacity       = errors.New("query: waiter bound reached")
+	ErrProtocol       = errors.New("query: unsupported protocol or relay epoch")
+	ErrNoWaiter       = errors.New("query: no matching waiter")
+	ErrObject         = errors.New("query: result reference is not authorized")
 )
 
 // reserveExpiryRoundingMs tolerates the Host's whole-second expiry rounding
@@ -176,11 +176,11 @@ func (s *Service) Admit(ctx context.Context, message ws.ServerMessage) (err erro
 	}()
 	parsed, err := ws.ParseChannel(message.Channel)
 	if err != nil || parsed.Kind != ws.ChannelDevice || parsed.Verb != ws.VerbQuery {
-		return ErrInvalidTopic
+		return ErrInvalidChannel
 	}
 	var request whalereinv1.HostRequest
 	if err := proto.Unmarshal(message.Body, &request); err != nil {
-		return ErrInvalidTopic
+		return ErrInvalidChannel
 	}
 	requestID = request.GetRequestId()
 	requestScope = operationScope(parsed.HostID, parsed.DeviceID)

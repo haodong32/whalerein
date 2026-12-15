@@ -255,7 +255,7 @@ async fn run_test_cli(
     signal: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> CliOutcome {
     // Exercise dispatch on the application's stack while the test runtime
-    // keeps driving its fake Access and broker sockets.
+    // keeps driving its fake Access and WebSocket sockets.
     let runtime = tokio::runtime::Handle::current();
     let (send, receive) = tokio::sync::oneshot::channel();
     let thread = std::thread::Builder::new()

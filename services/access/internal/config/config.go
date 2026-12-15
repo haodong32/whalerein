@@ -108,7 +108,7 @@ type ExternalConfig struct {
 	Meter ExternalMeterConfig `yaml:"meter"`
 }
 
-// ExternalMeterConfig configures broker usage ingestion, report cadence and
+// ExternalMeterConfig configures relay usage ingestion, report cadence and
 // object admission bounds.
 //
 // ReportInterval is the initial usage report cadence in External mode; Cloud

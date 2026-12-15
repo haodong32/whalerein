@@ -1227,7 +1227,7 @@ fn host_status_probes_the_local_connection_without_a_watch() {
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let access = runtime.block_on(FakeAccess::start());
-    // FakeAccess carries its own in-process WebSocket broker URL in the pairing URI.
+    // FakeAccess carries its own in-process WebSocket relay URL in the pairing URI.
     let temp = tempfile::tempdir().unwrap();
     let config = selected(temp.path(), "standalone");
     let mut pairing = invocation(&config)

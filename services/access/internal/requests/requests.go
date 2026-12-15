@@ -85,9 +85,9 @@ type PayloadChecker interface {
 	CheckPayload(ctx context.Context, reference *whalereinv1.PayloadReference, scope store.PayloadCheckScope) error
 }
 
-// Presence is broker-derived host connectivity.
+// Presence is WebSocket-derived host connectivity.
 //
-// Available distinguishes "the broker has not told us the current state yet"
+// Available distinguishes "the WebSocket layer has not reported the current state yet"
 // from "the host is known to be offline". During an Access restart or broker
 // reconnect the first answer is unavailable, not offline; treating it as
 // offline would terminally fail every in-flight request.
@@ -313,7 +313,7 @@ func (s *Service) Submit(ctx context.Context, input SubmitInput) (result store.R
 	}
 	switch {
 	case !s.presence.Available():
-		// Presence has not established broker state yet. Queue the request as
+		// Presence has not established WebSocket state yet. Queue the request as
 		// non-terminal; the forward loop will publish it once presence is
 		// known, or close it as host_offline if the host is genuinely offline.
 		req.Status = whalereinv1.OnlineStatus_received
@@ -626,7 +626,7 @@ func leaseDeadline(expiresAt *time.Time, now time.Time, lease time.Duration) *ti
 // ForwardDue leases due rows with FOR UPDATE SKIP LOCKED, publishes outside the
 // lease transaction and records the publish outcome on the same row.
 // envelopeFor builds the exact HostRequest Access forwards. Admission uses the
-// same function so the size it accepts is the size the broker later publishes.
+// same function so the size it accepts is the size Access later publishes.
 func (s *Service) envelopeFor(row store.Request) *whalereinv1.HostRequest {
 	envelope := &whalereinv1.HostRequest{
 		RequestId:       row.RequestID,

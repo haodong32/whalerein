@@ -144,7 +144,7 @@ impl std::fmt::Display for CloudState {
     }
 }
 
-/// Cloud status in the snapshot. No credential or broker URL is included.
+/// Cloud status in the snapshot. No credential or WebSocket URL is included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudStatus {
     pub state: CloudState,
@@ -236,7 +236,7 @@ pub fn source_state(connected: bool, availability: Availability) -> SourceState 
 
 /// Source label for channels and watches owned by the Host transport itself.
 ///
-/// A device channel belongs to the broker connection, not to one agent
+/// A device channel belongs to the WebSocket connection, not to one agent
 /// product, so it is attributed to this explicit pseudo-source instead of
 /// being looked up under a product key that can never match.
 pub const HOST_SOURCE: &str = "host";

@@ -2623,38 +2623,38 @@ fn error_response(status: u16, code: ErrorCode, message: &str) -> MockResponse {
     )
 }
 
-/// An in-process WebSocket broker for the fake Access/Host pair.
+/// An in-process WebSocket relay for the fake Access/Host pair.
 ///
-/// The HTTP fixture cannot serve the epoch-6 query lane. This broker accepts
+/// The HTTP fixture cannot serve the epoch-6 query lane. This WebSocket server accepts
 /// the device connection, acknowledges its subscriptions, routes each `query`
 /// PUBLISH to the same `FakeHost` used by the HTTP fixture, and publishes the
 /// correlated `HostResult` on the device reply topic with WebSocket Correlation
 /// Data, Response Topic and Message Expiry semantics. Tests can also publish
 /// control events, previews and notices into the subscribed device session.
-pub struct FakeBroker {
+pub struct FakeWs {
     url: String,
-    shared: Arc<BrokerShared>,
+    shared: Arc<WsShared>,
 }
 
-struct BrokerShared {
+struct WsShared {
     host: Arc<Mutex<FakeHost>>,
     admitting: tokio::sync::watch::Sender<bool>,
-    state: Mutex<BrokerState>,
+    state: Mutex<WsState>,
     ready: tokio::sync::Notify,
 }
 
-struct BrokerState {
+struct WsState {
     next_conn: u64,
     next_pkid: u16,
-    connections: HashMap<u64, BrokerConn>,
+    connections: HashMap<u64, WsConn>,
 }
 
-struct BrokerConn {
+struct WsConn {
     filters: Vec<String>,
     outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 }
 
-impl FakeBroker {
+impl FakeWs {
     pub async fn start(host: Arc<Mutex<FakeHost>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -2662,10 +2662,10 @@ impl FakeBroker {
             listener.local_addr().unwrap(),
             crate::access::ws::WS_PATH
         );
-        let shared = Arc::new(BrokerShared {
+        let shared = Arc::new(WsShared {
             host,
             admitting: tokio::sync::watch::channel(true).0,
-            state: Mutex::new(BrokerState {
+            state: Mutex::new(WsState {
                 next_conn: 1,
                 next_pkid: 1,
                 connections: HashMap::new(),
@@ -2680,7 +2680,7 @@ impl FakeBroker {
                 };
                 let shared = accept.clone();
                 tokio::spawn(async move {
-                    serve_broker_connection(shared, stream).await;
+                    serve_ws_connection(shared, stream).await;
                 });
             }
         });
@@ -2783,7 +2783,7 @@ fn ws_frame(
     .expect("fixture frame")
 }
 
-async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::TcpStream) {
+async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStream) {
     use futures_util::SinkExt;
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -2809,7 +2809,7 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
         state.next_conn = state.next_conn.saturating_add(1);
         state.connections.insert(
             id,
-            BrokerConn {
+            WsConn {
                 filters: Vec::new(),
                 outgoing: outgoing.clone(),
             },
@@ -2974,7 +2974,7 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                 };
                 let (result, delay_ms, history_gate) = {
                     let mut host = shared.host.lock().unwrap();
-                    let (result, delay_ms) = broker_answer(&mut host, &request);
+                    let (result, delay_ms) = ws_answer(&mut host, &request);
                     (result, delay_ms, host.pending_history_gate.take())
                 };
                 if delay_ms > 0 {
@@ -3186,18 +3186,18 @@ pub async fn close_peer(peer: &mut TestWsPeer, code: u16) {
 
 /// Answer one query-lane request through the same dispatch surface the HTTP
 /// fixture uses, then translate the recorded outcome into a `HostResult`.
-fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::HostResult, u64) {
+fn ws_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::HostResult, u64) {
     // The fake Host models one Host availability for both HTTP and the broker
     // lane. An offline Host rejects the query lane before dispatch so a client
     // reports host_offline instead of waiting for an uncertain command.
     if !host.host_online {
-        let mut result = broker_error_result(request, ErrorCode::Unavailable);
+        let mut result = ws_error_result(request, ErrorCode::Unavailable);
         result.status = OnlineStatus::HostOffline as i32;
         return (result, 0);
     }
     let body = match serde_json::to_vec(request) {
         Ok(body) => body,
-        Err(_) => return (broker_error_result(request, ErrorCode::InvalidArgument), 0),
+        Err(_) => return (ws_error_result(request, ErrorCode::InvalidArgument), 0),
     };
     let response = host.host_request(&request.host_id, &body);
     let delay_ms = response.delay_ms;
@@ -3225,7 +3225,7 @@ fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto
     };
     let Some((status, result_body, error_code, command_id, channel_id, payload_digest)) = outcome
     else {
-        return (broker_error_result(request, ErrorCode::Internal), delay_ms);
+        return (ws_error_result(request, ErrorCode::Internal), delay_ms);
     };
     (
         whalerein_proto::HostResult {
@@ -3249,7 +3249,7 @@ fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto
     )
 }
 
-fn broker_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_proto::HostResult {
+fn ws_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_proto::HostResult {
     whalerein_proto::HostResult {
         request_id: request.request_id.clone(),
         host_id: request.host_id.clone(),
@@ -3269,13 +3269,13 @@ fn broker_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_prot
 pub struct FakeAccess {
     pub host: Arc<Mutex<FakeHost>>,
     pub server: MockServer,
-    pub broker: FakeBroker,
+    pub ws: FakeWs,
 }
 
 impl FakeAccess {
     pub async fn start() -> Self {
         let host = Arc::new(Mutex::new(FakeHost::new()));
-        let broker = FakeBroker::start(host.clone()).await;
+        let ws = FakeWs::start(host.clone()).await;
         let handler_host = host.clone();
         let server = MockServer::start(Arc::new(move |request| {
             let mut host = handler_host.lock().expect("fake host");
@@ -3373,7 +3373,7 @@ impl FakeAccess {
         Self {
             host,
             server,
-            broker,
+            ws,
         }
     }
 
@@ -3381,9 +3381,9 @@ impl FakeAccess {
         self.server.url()
     }
 
-    /// The in-process WebSocket broker URL backing this fixture.
+    /// The in-process WebSocket relay URL backing this fixture.
     pub fn ws_url(&self) -> String {
-        self.broker.url()
+        self.ws.url()
     }
 
     pub fn pairing_uri(&self) -> String {
@@ -3394,7 +3394,7 @@ impl FakeAccess {
                 .collect::<String>(),
             host.host_id,
             host.token,
-            url::form_urlencoded::byte_serialize(self.broker.url().as_bytes()).collect::<String>()
+            url::form_urlencoded::byte_serialize(self.ws.url().as_bytes()).collect::<String>()
         )
     }
 

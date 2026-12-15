@@ -443,7 +443,7 @@ func (s *Service) releaseReserveSignature(ctx context.Context, req ReserveReques
 }
 
 // reservationSession derives the stored login-session scope from the verified
-// Device identity or the original Broker connection of a Host result.
+// Device identity or the original WebSocket connection of a Host result.
 func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, grant store.AdmissionGrant) (string, error) {
 	if req.RequestID == "" {
 		if req.ConnectionRef != "" || req.EnrollmentGeneration != 0 {
@@ -506,7 +506,7 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 	return sessionID, nil
 }
 
-// validConnectionRef checks the Broker-issued <epoch>:<connection> shape.
+// validConnectionRef checks the Access-issued <epoch>:<connection> shape.
 func validConnectionRef(value string) bool {
 	epoch, instance, ok := strings.Cut(value, ":")
 	if !ok || epoch == "" || instance == "" {

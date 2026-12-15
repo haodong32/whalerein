@@ -1,5 +1,5 @@
 // Package enforce applies frozen revocation scopes to the in-process WebSocket
-// transport. Access no longer projects policy onto an external broker: live
+// transport. Access no longer projects policy onto an external relay: live
 // channel authorization reads the durable grant state, so enforcement only has
 // to fence admission and close the exact connection instances that a device-
 // wide or Host-wide revocation targets.

@@ -9,7 +9,7 @@ import (
 
 // grantScope freezes one grant authorization for enforcement. The revocation
 // generation is advanced by one because the durable revoke commits before the
-// Broker fence is installed; the frozen generation still names the exact
+// WebSocket fence is installed; the frozen generation still names the exact
 // authorization that was revoked.
 func grantScope(grant store.AdmissionGrant, hostID, deviceID string) store.RevocationScope {
 	return store.RevocationScope{
@@ -29,7 +29,7 @@ func grantScope(grant store.AdmissionGrant, hostID, deviceID string) store.Revoc
 
 // freezeGrantConnections attaches the admitted device connections to every
 // frozen grant of the scope. The list is deduplicated and sorted by the line
-// manager, which drops references from a previous broker epoch.
+// manager, which drops references from a previous Access epoch.
 func (s *Service) freezeGrantConnections(scope store.RevocationScope, deviceID string) store.RevocationScope {
 	connectionPresence, ok := s.presence.(ConnectionPresence)
 	if !ok || deviceID == "" {
@@ -74,7 +74,7 @@ func (s *Service) currentEnrollmentGeneration(ctx context.Context, hostID string
 
 // enforceFrozenGrant applies one frozen grant scope. When the enrollment was
 // already replaced, the old scope owns no current connection and its grant row
-// is left alone; the Broker still receives the generation fence so a queued or
+// is left alone; Access still receives the generation fence so a queued or
 // delayed installation cannot restore the old authorization.
 func (s *Service) enforceFrozenGrant(ctx context.Context, scope store.RevocationScope, revoke bool) (store.EnforcementReceipt, error) {
 	frozen := scope.Frozen()

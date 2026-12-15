@@ -360,7 +360,7 @@ same owner.
 A query deadline covers connection readiness, publication and receipt. Dropping
 the operation releases its correlation entry. A WebSocket credential refusal is
 checked against Access before it is treated as a grant decision. Device-scoped
-event topics may carry ciphertext for a sibling connection. An observer opens
+event channels may carry ciphertext for a sibling connection. An observer opens
 only envelopes addressed to its own Host, Device and Noise channel.
 
 Session wait uses read-only Host observations with one monotonic caller

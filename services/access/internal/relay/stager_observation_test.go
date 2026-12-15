@@ -13,7 +13,7 @@ import (
 
 var errTestFinish = errors.New("finish failed")
 
-// latency/AC-04.referenced-attachment: the broker stager reports reservation,
+// latency/AC-04.referenced-attachment: the WebSocket stager reports reservation,
 // physical upload, finish and verified logical bytes for the reference route.
 func TestStagerEmitsReferencedObjectLifecycle(t *testing.T) {
 	sink, path := openRelaySink(t)

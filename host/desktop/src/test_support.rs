@@ -97,7 +97,7 @@ pub(crate) const INSTALLATION: &str = "test-installation";
 
 /// Start a real Hub runtime and attach it to `app`.
 ///
-/// The relay stays unconfigured, so no broker connection is attempted; the
+/// The relay stays unconfigured, so no WebSocket connection is attempted; the
 /// commands under test only need the Hub, the supervisor and the diagnostics
 /// server.
 pub(crate) async fn start_runtime(app: &MockApp) -> Arc<Runtime> {

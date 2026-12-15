@@ -735,7 +735,7 @@ impl HostRouter {
         ready.route_pq_signature = signature.ml_dsa65().to_vec();
     }
 
-    /// Attach this broker connection's bounded event queue.
+    /// Attach this WebSocket connection's bounded event queue.
     pub(crate) fn set_outbox(
         &self,
         sender: mpsc::Sender<Outbound>,

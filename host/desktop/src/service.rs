@@ -1,4 +1,4 @@
-//! Non-secret service settings and environment-scoped broker provisioning.
+//! Non-secret service settings and environment-scoped relay provisioning.
 
 use std::path::{Path, PathBuf};
 
@@ -119,7 +119,7 @@ pub fn split_relay(value: &str) -> Result<(&str, u16), String> {
 }
 
 fn credential_path(data_dir: &Path, environment: CloudEnvironment) -> PathBuf {
-    data_dir.join(format!("broker-credential-{}.json", environment.as_str()))
+    data_dir.join(format!("relay-credential-{}.json", environment.as_str()))
 }
 
 pub fn save_credential(
@@ -136,9 +136,9 @@ pub fn save_credential_for_env_name(
     credential: &RelayCredential,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(credential)
-        .map_err(|_| "Cloud broker credential could not be encoded.".to_string())?;
+        .map_err(|_| "Cloud relay credential could not be encoded.".to_string())?;
     write_private_atomic(
-        &data_dir.join(format!("broker-credential-{env_name}.json")),
+        &data_dir.join(format!("relay-credential-{env_name}.json")),
         &bytes,
     )
 }
@@ -376,7 +376,7 @@ mod tests {
 
     fn credential(environment: CloudEnvironment, workspace: &str) -> RelayCredential {
         RelayCredential {
-            ws_url: "wss://broker.example.test:443".to_string(),
+            ws_url: "wss://relay.example.test:443".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -551,7 +551,7 @@ mod tests {
     fn unreadable_credentials_are_discarded_instead_of_panicking() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            dir.path().join("broker-credential-production.json"),
+            dir.path().join("relay-credential-production.json"),
             b"not a credential",
         )
         .unwrap();
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn unremovable_credentials_surface_a_safe_error() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("broker-credential-production.json")).unwrap();
+        std::fs::create_dir(dir.path().join("relay-credential-production.json")).unwrap();
         assert_eq!(
             remove_credential(dir.path(), CloudEnvironment::Production),
             Err("A local Cloud credential could not be removed.".to_string())
@@ -759,7 +759,7 @@ mod tests {
             0o700
         );
         assert_eq!(
-            std::fs::metadata(nested.join("broker-credential-production.json"))
+            std::fs::metadata(nested.join("relay-credential-production.json"))
                 .unwrap()
                 .permissions()
                 .mode()

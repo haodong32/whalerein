@@ -135,7 +135,7 @@ async fn hub_local_cloud_device_journey() {
         }
     })
     .await
-    .expect("the real broker did not reject the invalid fixture credential");
+    .expect("the real Access WebSocket server did not reject the invalid fixture credential");
     state.sync_cloud(&|| {}, false, false).await.unwrap();
     wait_ready(&runtime).await;
     let restored = service::read_credential(&data_dir, environment, &workspace)

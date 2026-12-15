@@ -1691,7 +1691,7 @@ func TestPairingPolicyFailureRemainsPendingAfterDurableCommit(t *testing.T) {
 	if _, err := f.service.Claim(ctx, helloRequest(token, "policy-fail", "d1")); err != nil {
 		t.Fatal(err)
 	}
-	f.policy.err = errors.New("broker policy unavailable")
+	f.policy.err = errors.New("WebSocket policy unavailable")
 	reply, err := f.service.Claim(ctx, finishRequest(token, "policy-fail", "d1"))
 	if err != nil || reply.GetStatus() != statusApproved {
 		t.Fatalf("status = %v err = %v", reply.GetStatus(), err)

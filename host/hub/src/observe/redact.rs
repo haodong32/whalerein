@@ -587,10 +587,10 @@ mod tests {
 
     #[test]
     fn urls_and_private_keys_are_redacted() {
-        let url = "broker ws://host-user:host-password@broker.example:443/path";
+        let url = "relay ws://host-user:host-password@relay.example:443/path";
         let output = redact_text(url);
         assert!(!output.contains("host-password"));
-        assert!(output.contains("broker.example:443"));
+        assert!(output.contains("relay.example:443"));
 
         let label = "PRIVATE KEY";
         let pem = format!(

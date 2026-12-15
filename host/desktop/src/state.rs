@@ -244,7 +244,7 @@ impl AppState {
 
         let client = selection.client();
         // Erase local credentials even if the Account Service cannot be reached.
-        let local_broker =
+        let local_relay =
             service::remove_credential(&selection.data_dir, selection.config.environment);
         let local_account = client.clear().map_err(|error| error.message().to_string());
         let remote = match account {
@@ -263,7 +263,7 @@ impl AppState {
             None => true,
         };
         stopped?;
-        local_broker?;
+        local_relay?;
         local_account?;
         Ok(remote)
     }
@@ -350,7 +350,7 @@ impl AppState {
     }
 
     /// Revalidate the native App session and replace a missing or refused
-    /// broker credential without making the user repeat browser sign-in.
+    /// relay credential without making the user repeat browser sign-in.
     async fn sync_cloud(
         &self,
         notify: &(impl Fn() + Sync),
@@ -463,7 +463,7 @@ impl AppState {
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
             .await;
-        let broker = service::remove_credential(&selection.data_dir, selection.config.environment);
+        let relay = service::remove_credential(&selection.data_dir, selection.config.environment);
         let account = client.clear().map_err(|error| error.message().to_string());
         {
             let mut service = self.service();
@@ -474,7 +474,7 @@ impl AppState {
         self.sign_in().view =
             SignInView::failure(SignInState::Expired, auth::Error::Expired.message());
         notify();
-        stopped.and(broker).and(account)
+        stopped.and(relay).and(account)
     }
 
     fn set_service_error(&self, notify: &(impl Fn() + Sync), error: Option<String>) {

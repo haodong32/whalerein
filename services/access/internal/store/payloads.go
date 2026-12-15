@@ -114,7 +114,7 @@ type PayloadReservation struct {
 	RevocationGeneration       *int64
 	DeviceRevocationGeneration *int64
 	// EnrollmentGeneration and ConnectionRef are set only for query-scoped
-	// ciphertext. The connection reference is the Broker-stamped instance that
+	// ciphertext. The connection reference is the Access-stamped instance that
 	// submitted the original query.
 	EnrollmentGeneration *int64
 	ConnectionRef        string

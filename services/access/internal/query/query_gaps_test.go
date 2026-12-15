@@ -40,14 +40,14 @@ func TestQueryAdmissionRejectsMalformedEnvelopes(t *testing.T) {
 			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
 				message.Channel = "invalid/channel"
 			},
-			want: ErrInvalidTopic,
+			want: ErrInvalidChannel,
 		},
 		{
 			name: "unparseable payload",
 			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
 				message.Body = []byte{0xff, 0xff}
 			},
-			want: ErrInvalidTopic,
+			want: ErrInvalidChannel,
 		},
 		{
 			name: "wrong protocol version",

@@ -339,7 +339,7 @@ Method handling is explicit:
 
 The WebSocket data plane authorizes every connect, subscribe and publish
 in-process against the same admission and policy state. There is no separate
-internal callback listener or external broker callback.
+internal callback listener or external relay callback.
 
 ### Request bodies and version skew
 
@@ -393,7 +393,7 @@ contains `v`, `access`, optional `ws`, `host`, the one-time `token`, and `exp`
 ## WebSocket transport
 
 Access terminates the client data plane itself at `/v1/ws` (subprotocol
-`whalerein.v1`). There is no external broker and no C plugin. The listener
+`whalerein.v1`). There is no external relay and no C plugin. The listener
 verifies the signed App-session permit or the per-enrollment Host credential
 from the `Authorization` header before the upgrade, binds the principal to the
 connection, and authorizes every subscribe and publish against the live grant
@@ -401,7 +401,7 @@ and enrollment state.
 
 Frames are length-framed binary protobuf envelopes carrying a type, a channel,
 an optional correlation id, a monotonic `message_id`, a deadline and the
-existing payload message. Channels mirror the former topics
+existing payload message. Canonical channels are
 (`host/{h}/request`, `host/{h}/result`, `host/{h}/event`,
 `host/{h}/device/{d}/...`, `presence/{h}`). Reliable channels require an ACK
 within the connection's pending-ACK budget (no same-TCP retry loop or 10-minute
@@ -411,9 +411,9 @@ connection with code 4403 only after the durable fence commits, an expired
 permit with 4401, a failed reauth with 4402, a slow consumer with 4408, and an
 unanswered keepalive with 4409.
 
-In-process routing replaces the broker plugin: the authenticated handshake
+In-process routing replaces the WebSocket plugin: the authenticated handshake
 replaces deferred CONNECT validation, channel authorization replaces the plugin
-ACL projection, and the connection registry replaces control-topic presence and
+ACL projection, and the connection registry handles in-process presence and
 `op kick` disconnects. Metering reads per-connection byte counters instead of
 plugin counters.
 
@@ -430,7 +430,7 @@ ws:
 ```
 
 The edge proxies `/v1/ws` with HTTP/1.1 Upgrade to this listener. There is no
-443 listener, no ALPN `ws` branch and no broker TLS configuration.
+443 listener, no ALPN `ws` branch and no WebSocket TLS configuration.
 
 ## Pairing and recovery
 
@@ -491,7 +491,7 @@ handler:
    were published stay `received` until expiry.
 
 `HostResult` updates only its `request_id` row, is validated against the
-result topic host, and follows exactly:
+result channel host, and follows exactly:
 
 ```text
 received      -> host_offline, rejected, host_accepted, succeeded, failed, unknown
@@ -583,8 +583,8 @@ advertisements. Epoch 5 and earlier are retired and rejected with
 packet and the minimum of the local profile, `ws.max_frame` and receiver packet limits;
 an oversized durable body is staged as exact ciphertext and published only as a
 packet-sized reference after staging completes. Each connection uses ordered
-per-topic queues with bounded depth, waiting bytes and in-flight work. There are
-no fragments, reassembly buffers, transfer receipts or device ACK topics.
+per-channel queues with bounded depth, waiting bytes and in-flight work. There are
+no fragments, reassembly buffers, transfer receipts or separate ACK channels.
 
 Live previews are the second delivery class: the Host publishes directly to
 `host/{host}/device/{device}/live` and Access authorizes the grant in-process

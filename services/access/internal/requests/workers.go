@@ -16,8 +16,8 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
 	now := s.now()
 	if !s.presence.Available() {
-		// Broker state is not established yet. Leave queued rows untouched so
-		// the next tick can forward them instead of publishing into a topic
+		// WebSocket state is not established yet. Leave queued rows untouched so
+		// the next tick can forward them instead of publishing into a channel
 		// with no subscriber or closing them as host_offline.
 		return nil
 	}

@@ -5,10 +5,10 @@ import (
 	"strings"
 )
 
-// ConnectionRef is the Broker-issued identity of one accepted connection: a
-// broker-process epoch plus the connection instance within that process.
+// ConnectionRef is the Access-issued identity of one accepted connection: a
+// Access-process epoch plus the connection instance within that process.
 //
-// The broker package aliases this type so the transport registry, Access
+// The ws package aliases this type so the transport registry, Access
 // presence and the durable revocation scope share one representation.
 type ConnectionRef struct {
 	Epoch string
@@ -29,7 +29,7 @@ func (r ConnectionRef) Valid() bool {
 }
 
 // ScopeConnection is one admitted transport connection frozen into a revocation
-// scope. ClientID is the actual broker client id, which may carry a bounded
+// scope. ClientID is the actual relay client id, which may carry a bounded
 // suffix for a second device connection.
 type ScopeConnection struct {
 	Ref      ConnectionRef
@@ -56,13 +56,13 @@ type ScopeGrant struct {
 	Connections []ScopeConnection
 }
 
-// Revision is the broker policy generation for this frozen grant.
+// Revision is the WebSocket policy generation for this frozen grant.
 func (g ScopeGrant) Revision() uint64 {
 	return g.DeviceRevocationGeneration<<40 | g.RevocationGeneration<<20 | g.GrantGeneration
 }
 
 // RevocationScope is one frozen revocation operation. It captures the exact
-// authorization generations and, when live, the admitted Broker connection
+// authorization generations and, when live, the admitted WebSocket connection
 // instances observed for that scope. Enforcement never re-reads a newer
 // generation from the durable grant row.
 type RevocationScope struct {
@@ -118,7 +118,7 @@ type EnforcementReceipt struct {
 
 // Primary returns the first applied connection, the evidence persisted in a
 // durable receipt row. A scope with several frozen connections keeps the
-// remaining evidence in the receipt map and broker audit trail.
+// remaining evidence in the receipt map and Access audit trail.
 func (r EnforcementReceipt) Primary() *ConnectionRef {
 	for _, connection := range r.Applied {
 		if !connection.Ref.Valid() {

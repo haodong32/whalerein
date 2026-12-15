@@ -122,7 +122,7 @@ type accessHTTPBackend struct {
 
 // NewAccessHTTPBackend adapts the local payload service. Startup wiring and
 // relay.New use the same constructor so one backend instance serves the relay
-// and the broker stager.
+// and the WebSocket stager.
 func NewAccessHTTPBackend(payloads Payloads) *accessHTTPBackend {
 	return &accessHTTPBackend{payloads: payloads}
 }

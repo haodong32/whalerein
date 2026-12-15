@@ -28,13 +28,13 @@ type Store interface {
 }
 
 // HostEnforcer applies the realtime side of a durable Host removal: local
-// admission and the frozen Broker scope. It reports the connection instances
-// the Broker confirmed so the receipt can record the applied evidence.
+// admission and the frozen WebSocket scope. It reports the connection instances
+// Access confirmed so the receipt can record the applied evidence.
 type HostEnforcer interface {
 	DisableHostScope(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
 }
 
-// IssuedCredential is the one-time broker credential for a Host. It is never
+// IssuedCredential is the one-time relay credential for a Host. It is never
 // persisted in plaintext and is returned only by a committing call.
 type IssuedCredential struct {
 	HostID             string
@@ -85,7 +85,7 @@ type RemovalReceipt struct {
 func (r RemovalReceipt) RevocationCount() int { return len(r.Revocations) }
 
 // ErrEnforcementUnavailable reports that the durable removal committed but the
-// live broker/line enforcement could not be confirmed.
+// live live WebSocket enforcement could not be confirmed.
 var ErrEnforcementUnavailable = errors.New("host enforcement is unavailable")
 
 // Stable external refusals that are also exposed as typed wire reasons.
@@ -205,7 +205,7 @@ func New(deps Dependencies) (*Service, error) {
 // It verifies the portable authorization and the Host's proof of possession,
 // then admits the operation in its own committed transaction. A retry with the
 // same payload returns the recorded status and no credential; a changed payload
-// is a conflict. The broker credential is returned only by the committing call.
+// is a conflict. The relay credential is returned only by the committing call.
 func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrollmentRequest) (*whalereinv1.HostEnrollmentResponse, error) {
 	auth := request.GetAuthorization()
 	if err := s.trust.Verify(auth, PurposeHostEnrollment, s.now()); err != nil {

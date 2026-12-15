@@ -11,7 +11,7 @@ import (
 // Registry owns live connections, channel subscriptions and presence.
 //
 // It is the whole routing table: Access publishes into it in-process, so there
-// is no broker topic tree and no external broker to keep in sync.
+// is no channel tree and no external relay to keep in sync.
 type Registry struct {
 	mu           sync.RWMutex
 	conns        map[*Conn]struct{}
@@ -23,7 +23,7 @@ type Registry struct {
 	// waking any publishAcknowledged caller without busy-polling.
 	subChanged chan struct{}
 	// inbound receives client-origin messages directly in-process without any
-	// wildcard topic subscription table.
+	// wildcard subscription table.
 	inbound func(ServerMessage)
 	// presenceObserver receives every connectivity transition so the transport
 	// stays the one liveness source for auth, limits and control heartbeats.
@@ -76,7 +76,7 @@ func (r *Registry) add(conn *Conn) bool {
 		if conn.principal.HostID != "" {
 			// A Host is bound to one fixed HostID at handshake time; auto-subscribe
 			// its fixed inbound channels so it can receive traffic immediately
-			// without an extra MQTT-style SUBSCRIBE/ACK round trip.
+			// without an extra SUBSCRIBE/ACK round trip.
 			for _, ch := range hostFixedChannels(conn.principal.HostID) {
 				r.addChannelLocked(conn, ch)
 			}

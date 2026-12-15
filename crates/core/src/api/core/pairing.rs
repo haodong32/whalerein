@@ -529,7 +529,7 @@ impl Core {
 
     /// Open (or reuse) the Host connection and wait for its first usable state.
     ///
-    /// This is the app-level probe: it performs a real broker handshake and
+    /// This is the app-level probe: it performs a real WebSocket handshake and
     /// subscription, so a success means the Host is reachable now, not that it
     /// was reachable when the app started.
     pub async fn connect_host(&self, host_id: &str) -> CoreResult<ConnectionSnapshot> {

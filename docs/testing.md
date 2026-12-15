@@ -191,7 +191,7 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   approvals, revocation, offline retry, ambiguous publish recovery, wait
   deadline, multi-node and attachments). The investigation fixed the real
   cutover gaps these suites exposed: Core's best-effort flag, the Host device
-  lanes and event routing, Access query response-topic/connection stamping,
+  lanes and event routing, Access query reply-channel/connection stamping,
   ACK-aware request publish, per-connection presence binding, Host handshake
   idempotency, Host dispatch detaching from a lost connection, relay durable
   result binding and second-rounding tolerance, degraded `host list`, and the

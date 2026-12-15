@@ -79,7 +79,7 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	_ = response.Body.Close()
 
 	// The in-process WebSocket transport subscribes immediately, so an
-	// otherwise healthy node is ready without any external broker.
+	// otherwise healthy node is ready without any external relay.
 	if err := waitFor(t, 5*time.Second, func() bool {
 		response, err := http.Get(base + "/readyz")
 		if err != nil {

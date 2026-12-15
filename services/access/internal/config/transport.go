@@ -214,7 +214,7 @@ func ValidateTransportEffective(effective TransportEffective) error {
 	add(effective.BulkConcurrency == 0, "transport.bulk_concurrency must be positive")
 	add(effective.ReservedBytes == 0, "transport.reserved_bytes must be positive")
 	add(uint64(effective.PacketBytes) > whalereinv1.FrameLimitBytes,
-		"transport.packet_bytes must not exceed the broker packet limit")
+		"transport.packet_bytes must not exceed the packaged frame limit")
 	add(effective.PacketOverheadBytes >= effective.PacketBytes && effective.PacketBytes > 0,
 		"transport.packet_overhead_bytes must be below transport.packet_bytes")
 	add(effective.EnvelopeBytes < uint64(effective.PacketBytes),
