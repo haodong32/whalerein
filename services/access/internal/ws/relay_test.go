@@ -33,8 +33,8 @@ func (relayDeviceAuth) AuthorizeHost(_ context.Context, _ DeviceIdentity, _ stri
 
 type relayHostAuth struct{}
 
-func (relayHostAuth) AuthenticateBroker(_ context.Context, _, _, _ string) (HostIdentity, error) {
-	return HostIdentity{HostID: "h1"}, nil
+func (relayHostAuth) AuthenticateHost(_ context.Context, hostID, _ string) (HostIdentity, error) {
+	return HostIdentity{HostID: hostID}, nil
 }
 
 type stubQueryHandler struct {
@@ -198,7 +198,7 @@ func TestBlocksPushKickAndMonotonicRevision(t *testing.T) {
 	srv := newRelayTestServer(t)
 	now := time.UnixMilli(1_800_000_000_000).UTC()
 	srv.now = func() time.Time { return now }
-	if srv.BrokerEpoch() == "" {
+	if srv.Epoch() == "" {
 		t.Fatal("empty epoch")
 	}
 	until := now.Add(time.Minute).UnixMilli()

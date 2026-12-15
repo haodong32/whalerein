@@ -78,7 +78,6 @@ type relayState struct {
 
 	handlers atomic.Pointer[Handlers]
 	baseCtx  atomic.Pointer[context.Context]
-	detach   func()
 
 	transientMu sync.Mutex
 	transient   map[string]chan *whalereinv1.HostResult
@@ -143,17 +142,6 @@ func (s *Server) SetTransport(budget config.TransportEffective) {
 	s.relay.transport = budget
 }
 
-var relayInboundPatterns = []string{
-	"host/*/result",
-	"host/*/event",
-	"host/*/svc/self-status/reply",
-	"host/*/device/*/query",
-	"host/*/device/*/command",
-	"host/*/device/*/read",
-	"host/*/device/*/heartbeat",
-	"host/*/device/*/ready",
-}
-
 // BindHandlers attaches the application-layer inbound handlers directly to the
 // WebSocket server's routing table and wires connection-close cleanup.
 func (s *Server) BindHandlers(ctx context.Context, handlers Handlers) error {
@@ -166,10 +154,7 @@ func (s *Server) BindHandlers(ctx context.Context, handlers Handlers) error {
 	s.relay.baseCtx.Store(&ctx)
 	copyHandlers := handlers
 	s.relay.handlers.Store(&copyHandlers)
-	if s.relay.detach != nil {
-		s.relay.detach()
-	}
-	s.relay.detach = s.AttachServer(relayInboundPatterns, s.handleRelayMessage)
+	s.SetInboundHandler(s.handleRelayMessage)
 	s.SetConnectionObserver(func(principal Principal, ref Ref, online bool) {
 		if online {
 			return
@@ -196,10 +181,7 @@ func (s *Server) ShutdownRelay() {
 	if s == nil || s.relay == nil {
 		return
 	}
-	if s.relay.detach != nil {
-		s.relay.detach()
-		s.relay.detach = nil
-	}
+	s.SetInboundHandler(nil)
 	s.SetConnectionObserver(nil)
 	s.relay.readyWorkMu.Lock()
 	s.relay.readyWorkClosed = true
@@ -560,7 +542,7 @@ type deviceOfflineEvent struct {
 	Reason        string `json:"reason"`
 	ObservedAt    string `json:"observed_at"`
 	ConnectionRef string `json:"connection_ref,omitempty"`
-	BrokerEpoch   string `json:"broker_epoch,omitempty"`
+	RelayEpoch    string `json:"relay_epoch,omitempty"`
 }
 
 func (s *Server) handleDeviceOffline(deviceID, reason string, observedAt time.Time, ref store.ConnectionRef) {
@@ -594,7 +576,7 @@ func (s *Server) handleDeviceOffline(deviceID, reason string, observedAt time.Ti
 		Reason:        reason,
 		ObservedAt:    observedAt.UTC().Format(time.RFC3339Nano),
 		ConnectionRef: ref.String(),
-		BrokerEpoch:   ref.Epoch,
+		RelayEpoch:    ref.Epoch,
 	})
 	if err != nil {
 		s.relay.metrics.DeviceOfflinePublishFailed()

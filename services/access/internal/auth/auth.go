@@ -472,8 +472,42 @@ func (s *Service) IdentityFromCredentials(clientID, username string) (BrokerIden
 	}
 }
 
-// AuthenticateBroker validates a broker CONNECT request from the native plugin.
-// A host is inserted on first successful authentication.
+// AuthenticateHost verifies a Host's WebSocket bearer credential directly
+// without synthesizing legacy broker clientID/username strings.
+func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string) (BrokerIdentity, error) {
+	if hostID == "" || password == "" {
+		return BrokerIdentity{}, ErrUnauthorized
+	}
+	// A managed Host authenticates with the per-enrollment credential hash.
+	// A disabled or unknown enrollment never falls back to another secret.
+	credential, err := s.store.HostBrokerCredential(ctx, hostID)
+	switch {
+	case err == nil:
+		if credential.DisabledAt != nil || credential.State == "enrollment_disabled" {
+			return BrokerIdentity{}, ErrUnauthorized
+		}
+		presented := HashToken(password)
+		if len(credential.BrokerCredentialHash) != sha256.Size ||
+			subtle.ConstantTimeCompare(presented, credential.BrokerCredentialHash) != 1 {
+			return BrokerIdentity{}, ErrUnauthorized
+		}
+	case errors.Is(err, store.ErrNotFound):
+		// External account mode denies an unknown enrollment outright. A
+		// Standalone deployment keeps the deployment provisioning token;
+		// managed enrollments never accept that shared token.
+		if s.cfg.RequireHostEnrollment || !tokenEqual(password, s.cfg.HostProvisioningToken) {
+			return BrokerIdentity{}, ErrUnauthorized
+		}
+	default:
+		return BrokerIdentity{}, fmt.Errorf("authenticate host: %w", err)
+	}
+	if _, err := s.store.EnsureHost(ctx, hostID); err != nil {
+		return BrokerIdentity{}, fmt.Errorf("provision host: %w", err)
+	}
+	return BrokerIdentity{Kind: KindHost, HostID: hostID}, nil
+}
+
+// AuthenticateBroker validates a legacy credential tuple.
 func (s *Service) AuthenticateBroker(ctx context.Context, clientID, username, password string) (BrokerIdentity, error) {
 	identity, err := s.IdentityFromCredentials(clientID, username)
 	if err != nil {
@@ -493,35 +527,7 @@ func (s *Service) AuthenticateBroker(ctx context.Context, clientID, username, pa
 		}
 		return identity, nil
 	case KindHost:
-		// A managed Host authenticates with the per-enrollment broker
-		// credential. The credential hash is the only stored form, and a
-		// disabled or unknown enrollment never falls back to another secret.
-		credential, err := s.store.HostBrokerCredential(ctx, identity.HostID)
-		switch {
-		case err == nil:
-			if credential.DisabledAt != nil || credential.State == "enrollment_disabled" {
-				return BrokerIdentity{}, ErrUnauthorized
-			}
-			presented := HashToken(password)
-			if len(credential.BrokerCredentialHash) != sha256.Size ||
-				subtle.ConstantTimeCompare(presented, credential.BrokerCredentialHash) != 1 {
-				return BrokerIdentity{}, ErrUnauthorized
-			}
-		case errors.Is(err, store.ErrNotFound):
-			// External account mode denies an unknown enrollment outright. A
-			// Standalone deployment has no external enrollment table content,
-			// so it keeps the existing deployment provisioning token; managed
-			// enrollments never accept that shared token.
-			if s.cfg.RequireHostEnrollment || !tokenEqual(password, s.cfg.HostProvisioningToken) {
-				return BrokerIdentity{}, ErrUnauthorized
-			}
-		default:
-			return BrokerIdentity{}, fmt.Errorf("authenticate host broker: %w", err)
-		}
-		if _, err := s.store.EnsureHost(ctx, identity.HostID); err != nil {
-			return BrokerIdentity{}, fmt.Errorf("provision host: %w", err)
-		}
-		return identity, nil
+		return s.AuthenticateHost(ctx, identity.HostID, password)
 	case KindDevice:
 		if identity.SessionID != "" {
 			signedIn, err := s.AuthenticateDeviceToken(ctx, password)

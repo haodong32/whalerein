@@ -58,7 +58,7 @@ type DeviceAuthenticator interface {
 
 // HostAuthenticator verifies the per-enrollment Host credential.
 type HostAuthenticator interface {
-	AuthenticateBroker(ctx context.Context, clientID, username, password string) (HostIdentity, error)
+	AuthenticateHost(ctx context.Context, hostID, credential string) (HostIdentity, error)
 }
 
 // Channel kinds.

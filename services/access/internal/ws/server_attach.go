@@ -2,7 +2,6 @@ package ws
 
 import (
 	"context"
-	"strings"
 	"time"
 )
 
@@ -62,15 +61,12 @@ func (s *Server) PublishAcknowledged(ctx context.Context, channel string, body [
 	return s.registry.publishAcknowledged(ctx, channel, body, correlation, deadline, errorCode)
 }
 
-// AttachServer registers Access as a routing peer for the given channel
-// patterns. A pattern may use `*` for exactly one path segment, mirroring the
-// WebSocket wildcard the broker used to subscribe with. The returned function
-// detaches every registration.
-func (s *Server) AttachServer(patterns []string, handler func(ServerMessage)) func() {
-	if s == nil || handler == nil {
-		return func() {}
+// SetInboundHandler installs the in-process handler for client-origin messages.
+func (s *Server) SetInboundHandler(handler func(ServerMessage)) {
+	if s == nil {
+		return
 	}
-	return s.registry.attachServer(patterns, handler)
+	s.registry.setInboundHandler(handler)
 }
 
 // SetHostDeviceGrants installs the Host-to-Device grant checker used by the
@@ -101,31 +97,6 @@ func (s *Server) Counts() (hosts, devices int) { return s.registry.Counts() }
 
 // HostOnline reports whether at least one connection of the Host is live.
 func (s *Server) HostOnline(hostID string) bool { return s.registry.HostOnline(hostID) }
-
-// matchPattern matches one channel against a segment pattern where `*` matches
-// exactly one non-empty segment.
-func matchPattern(pattern, channel string) bool {
-	if pattern == channel {
-		return true
-	}
-	want := strings.Split(pattern, "/")
-	got := strings.Split(channel, "/")
-	if len(want) != len(got) {
-		return false
-	}
-	for index := range want {
-		if want[index] == "*" {
-			if got[index] == "" {
-				return false
-			}
-			continue
-		}
-		if want[index] != got[index] {
-			return false
-		}
-	}
-	return true
-}
 
 // Epoch returns this server process's connection epoch.
 func (s *Server) Epoch() string {

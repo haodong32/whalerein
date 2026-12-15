@@ -329,7 +329,6 @@ fn known_type(kind: u8) -> bool {
 pub struct WsConfig {
     pub host: String,
     pub port: u16,
-    pub client_id: String,
     pub username: String,
     pub password: String,
     pub keep_alive: Duration,
@@ -342,7 +341,6 @@ impl WsConfig {
         Self {
             host: host.into(),
             port,
-            client_id: String::new(),
             username: String::new(),
             password: String::new(),
             keep_alive: Duration::from_secs(30),
@@ -356,7 +354,6 @@ impl std::fmt::Debug for WsConfig {
         f.debug_struct("WsConfig")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("client_id", &self.client_id)
             .field("tls", &self.tls.is_some())
             .finish_non_exhaustive()
     }
@@ -563,13 +560,9 @@ pub async fn run(
             writer_signal.notify_one();
         });
         let connection_generation = super::router::next_receive_generation();
-        let mut ready = false;
+        let ready = true;
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
-        let mut last_presence: Option<tokio::time::Instant> = None;
-        let mut last_counts = (0, 0);
         let mut graceful_shutdown = false;
-        let mut confirmed_subs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         let mut next_message_id: u64 = 1;
         let mut pending: HashMap<u64, PendingPublish> = HashMap::new();
         let mut pending_bytes: usize = 0;
@@ -577,23 +570,13 @@ pub async fn run(
         let mut retry = tokio::time::interval(publish_retry_interval());
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Subscribe before any request can arrive; the ready advertisement
-        // follows the first successful subscription acknowledgement. The
-        // per-device query lanes are explicit in the WebSocket world: every
-        // staged transport peer gets one, and new pairings add theirs below.
+        // Access auto-subscribes the Host's fixed channels (request, self-status,
+        // presence) on WS handshake, so the Host is ready immediately without an
+        // extra SUBSCRIBE/ACK round trip. Only dynamic per-device presence lanes
+        // use explicit SUBSCRIBE frames.
         let mut attempted_subs: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        // The Host consumes queries on the request lane: Access admits a Device
-        // query, stamps the connection scope and forwards it there. Subscribing
-        // the Host to the Device query lane as well would deliver the raw,
-        // unstamped frame next to the forwarded one.
-        let mut initial_subs = vec![
-            channels.request.clone(),
-            channels.self_status_request.clone(),
-            channels.presence.clone(),
-        ];
-        initial_subs.extend(router.device_presence_channels());
-        for channel in initial_subs {
+        for channel in router.device_presence_channels() {
             if !attempted_subs.insert(channel.clone()) {
                 continue;
             }
@@ -606,6 +589,46 @@ pub async fn run(
             )
             .await;
         }
+        reported_connection_failure = false;
+        router.note_transport_connected();
+        router.note_cloud_ready();
+        let (mut last_counts, mut last_presence) = {
+            let ready_body = host_ready(&router, false, connection_generation);
+            let counts = (ready_body.agent_count, ready_body.connected_clients);
+            let now = Some(tokio::time::Instant::now());
+            let body = result_body(&router, ready_body);
+            let message_id = next_message_id;
+            next_message_id = next_message_id.wrapping_add(1).max(1);
+            if !remember_pending(
+                &mut pending,
+                &mut pending_bytes,
+                PendingPublish {
+                    channel: channels.result.clone(),
+                    body: body.clone(),
+                    message_id,
+                    attempts: 0,
+                },
+            ) {
+                router.note_cloud_lost();
+                let _ = writer.await;
+                continue;
+            }
+            if send_frame(
+                &writer_tx,
+                Frame {
+                    kind: TYPE_PUBLISH,
+                    message_id,
+                    body,
+                    ..Frame::new(TYPE_PUBLISH, channels.result.clone())
+                },
+            )
+            .await
+            .is_err()
+            {
+                log_ready_publish_failure(&router);
+            }
+            (counts, now)
+        };
         loop {
             tokio::select! {
                 _ = outbound_overflow.notified() => {
@@ -815,32 +838,6 @@ pub async fn run(
                                     });
                                 }
                                 TYPE_ACK => {
-                                    if frame.error_code == 0 {
-                                        confirmed_subs.insert(frame.correlation.clone());
-                                    }
-                                    if !ready
-                                        && confirmed_subs.contains(&channels.request)
-                                        && confirmed_subs.contains(&channels.self_status_request)
-                                        && confirmed_subs.contains(&channels.presence)
-                                    {
-                                        ready = true;
-                                        reported_connection_failure = false;
-                                        router.note_broker_connected();
-                                        router.note_cloud_ready();
-                                        let ready_body = host_ready(&router, false, connection_generation);
-                                        last_counts = (ready_body.agent_count, ready_body.connected_clients);
-                                        last_presence = Some(tokio::time::Instant::now());
-                                        let body = result_body(&router, ready_body);
-                                        let message_id = next_message_id;
-                                        next_message_id = next_message_id.wrapping_add(1).max(1);
-                                        if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 }) {
-                            router.note_cloud_lost();
-                            break;
-                        }
-                                        if send_frame(&writer_tx, Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channels.result.clone()) }).await.is_err() {
-                                            log_ready_publish_failure(&router);
-                                        }
-                                    }
                                     if frame.error_code == 0x97 {
                                         let total = router.record_quota_rejected_publish();
                                         logging::warn(

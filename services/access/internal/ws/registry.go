@@ -18,12 +18,14 @@ type Registry struct {
 	channels map[string]map[*Conn]struct{}
 	hosts    map[string]int
 	devices  map[string]int
-	// server holds Access's own subscriptions. Access is a routing peer, not a
-	// client: it may only receive the channel classes it explicitly attached.
-	server       map[string]map[uint64]func(ServerMessage)
-	nextServerID uint64
-	// presenceObserver receives every connectivity transition so the broker's
-	// presence registry stays the one liveness source for auth and limits.
+	// subChanged is closed and replaced whenever a channel gains a subscriber,
+	// waking any publishAcknowledged caller without busy-polling.
+	subChanged chan struct{}
+	// inbound receives client-origin messages directly in-process without any
+	// wildcard topic subscription table.
+	inbound func(ServerMessage)
+	// presenceObserver receives every connectivity transition so the transport
+	// stays the one liveness source for auth, limits and control heartbeats.
 	presenceObserver func(Principal, Ref, bool)
 	// connectionObserver receives every admitted connection and every close, so
 	// per-connection state (the query lane's connection binding) is recorded
@@ -36,12 +38,19 @@ type Registry struct {
 
 func newRegistry() *Registry {
 	return &Registry{
-		conns:    map[*Conn]struct{}{},
-		channels: map[string]map[*Conn]struct{}{},
-		hosts:    map[string]int{},
-		devices:  map[string]int{},
-		server:   map[string]map[uint64]func(ServerMessage){},
+		conns:      map[*Conn]struct{}{},
+		channels:   map[string]map[*Conn]struct{}{},
+		hosts:      map[string]int{},
+		devices:    map[string]int{},
+		subChanged: make(chan struct{}),
 	}
+}
+
+func (r *Registry) notifySubscribersLocked() {
+	if r.subChanged != nil {
+		close(r.subChanged)
+	}
+	r.subChanged = make(chan struct{})
 }
 
 func (r *Registry) add(conn *Conn) {
@@ -51,6 +60,18 @@ func (r *Registry) add(conn *Conn) {
 	switch conn.principal.Kind {
 	case KindHost:
 		r.hosts[conn.principal.HostID]++
+		if conn.principal.HostID != "" {
+			// A Host is bound to one fixed HostID at handshake time; auto-subscribe
+			// its fixed inbound channels so it can receive traffic immediately
+			// without an extra MQTT-style SUBSCRIBE/ACK round trip.
+			for _, ch := range hostFixedChannels(conn.principal.HostID) {
+				if r.channels[ch] == nil {
+					r.channels[ch] = map[*Conn]struct{}{}
+				}
+				r.channels[ch][conn] = struct{}{}
+			}
+			r.notifySubscribersLocked()
+		}
 	case KindDevice:
 		r.devices[conn.principal.DeviceID]++
 	}
@@ -63,6 +84,14 @@ func (r *Registry) add(conn *Conn) {
 	}
 	if observer != nil && becameOnline {
 		observer(conn.principal, conn.ref(), true)
+	}
+}
+
+func hostFixedChannels(hostID string) []string {
+	return []string{
+		"host/" + hostID + "/request",
+		"host/" + hostID + "/svc/self-status/request",
+		"presence/" + hostID,
 	}
 }
 
@@ -140,6 +169,7 @@ func (r *Registry) subscribe(conn *Conn, channel string) bool {
 		r.channels[channel] = map[*Conn]struct{}{}
 	}
 	r.channels[channel][conn] = struct{}{}
+	r.notifySubscribersLocked()
 	return true
 }
 
@@ -169,29 +199,22 @@ func (r *Registry) publishWithCode(channel string, body []byte, correlation stri
 // current subscriber acknowledged it before ctx ended. An empty subscriber set
 // is a failed delivery: a reliable publish without a receiver is lost.
 func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
-	r.mu.RLock()
-	subscribers := make([]*Conn, 0, len(r.channels[channel]))
-	for conn := range r.channels[channel] {
-		subscribers = append(subscribers, conn)
-	}
-	r.mu.RUnlock()
-	// A durable request published while its Host reconnects must not be
-	// dropped: QoS1 means delivered, so wait for the subscription to reappear
-	// within the caller's deadline instead of failing on a transient gap.
-	if len(subscribers) == 0 {
-		wait := time.NewTicker(10 * time.Millisecond)
-		defer wait.Stop()
-		for len(subscribers) == 0 {
-			select {
-			case <-ctx.Done():
-				return false
-			case <-wait.C:
-			}
-			r.mu.RLock()
-			for conn := range r.channels[channel] {
-				subscribers = append(subscribers, conn)
-			}
-			r.mu.RUnlock()
+	var subscribers []*Conn
+	for {
+		r.mu.RLock()
+		for conn := range r.channels[channel] {
+			subscribers = append(subscribers, conn)
+		}
+		waitCh := r.subChanged
+		r.mu.RUnlock()
+		if len(subscribers) > 0 {
+			break
+		}
+		// Wait for a subscriber to connect/subscribe instead of busy-polling.
+		select {
+		case <-ctx.Done():
+			return false
+		case <-waitCh:
 		}
 	}
 	acks := make([]<-chan struct{}, 0, len(subscribers))
@@ -230,49 +253,25 @@ func (r *Registry) publishFromWithCode(publisher Publisher, channel string, body
 	for conn := range r.channels[channel] {
 		subscribers = append(subscribers, conn)
 	}
-	serverHandlers := make([]func(ServerMessage), 0)
-	for pattern, handlers := range r.server {
-		if matchPattern(pattern, channel) {
-			for _, handler := range handlers {
-				serverHandlers = append(serverHandlers, handler)
-			}
-		}
-	}
+	inbound := r.inbound
 	r.mu.RUnlock()
 	for _, conn := range subscribers {
 		if !conn.isClosed() {
 			conn.deliver(channel, body, correlation, reliable, deadline, errorCode)
 		}
 	}
-	message := ServerMessage{Channel: channel, Body: body, Correlation: correlation, Deadline: deadline, Publisher: publisher, ErrorCode: errorCode}
-	for _, handler := range serverHandlers {
-		handler(message)
+	if inbound != nil && publisher.Kind != "" {
+		inbound(ServerMessage{
+			Channel: channel, Body: body, Correlation: correlation,
+			Deadline: deadline, Publisher: publisher, ErrorCode: errorCode,
+		})
 	}
 }
 
-// attachServer registers one Access-side subscription for a channel pattern.
-// The returned function detaches it.
-func (r *Registry) attachServer(patterns []string, handler func(ServerMessage)) func() {
+func (r *Registry) setInboundHandler(handler func(ServerMessage)) {
 	r.mu.Lock()
-	r.nextServerID++
-	id := r.nextServerID
-	for _, pattern := range patterns {
-		if r.server[pattern] == nil {
-			r.server[pattern] = map[uint64]func(ServerMessage){}
-		}
-		r.server[pattern][id] = handler
-	}
+	r.inbound = handler
 	r.mu.Unlock()
-	return func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		for pattern, handlers := range r.server {
-			delete(handlers, id)
-			if len(handlers) == 0 {
-				delete(r.server, pattern)
-			}
-		}
-	}
 }
 
 // publishPresence emits the online transition of one principal. The body is a

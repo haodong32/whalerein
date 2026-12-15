@@ -778,8 +778,8 @@ func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, h
 	return err
 }
 
-func (a wsAuth) AuthenticateBroker(ctx context.Context, clientID, username, password string) (ws.HostIdentity, error) {
-	identity, err := a.service.AuthenticateBroker(ctx, clientID, username, password)
+func (a wsAuth) AuthenticateHost(ctx context.Context, hostID, credential string) (ws.HostIdentity, error) {
+	identity, err := a.service.AuthenticateHost(ctx, hostID, credential)
 	if err != nil {
 		if errors.Is(err, auth.ErrUnavailable) {
 			return ws.HostIdentity{}, ws.ErrUnavailable

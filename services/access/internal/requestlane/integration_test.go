@@ -35,7 +35,7 @@ func (fakeDeviceAuth) AuthorizeHost(context.Context, ws.DeviceIdentity, string) 
 
 type fakeHostAuth struct{}
 
-func (fakeHostAuth) AuthenticateBroker(context.Context, string, string, string) (ws.HostIdentity, error) {
+func (fakeHostAuth) AuthenticateHost(context.Context, string, string) (ws.HostIdentity, error) {
 	return ws.HostIdentity{HostID: itHost}, nil
 }
 

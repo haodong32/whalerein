@@ -54,7 +54,7 @@ type BlockStore interface {
 type BlockBroker interface {
 	KickPrincipal(ctx context.Context, principal string) error
 	PushBlockSet(ctx context.Context, clear bool, principals []string) error
-	BrokerEpoch() string
+	Epoch() string
 }
 
 // BlockUpdate is one workspace quota block entry delivered by Central's
@@ -323,7 +323,7 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 		sort.Strings(usernames[workspace])
 	}
 
-	epoch := e.broker.BrokerEpoch()
+	epoch := e.broker.Epoch()
 	epochChanged := !e.started || epoch != e.lastEpoch
 	var setLines, setKeys, clearLines, clearKeys []string
 	for key, principal := range desired {

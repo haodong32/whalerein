@@ -1,19 +1,19 @@
 //! One device connection per Host.
 //!
-//! The device subscribes to exactly one topic per Host
-//! (`whalerein/v1/h/<host>/d/<device>/event`); every session's frames arrive
-//! there. A connection therefore belongs to the Host, not to a session:
-//! sessions attach to it, read the frames tagged with their session id, and
-//! detach without disturbing it.
+//! The device subscribes to the target Host's channels over WebSocket
+//! (`host/<host>/device/<device>/event` and control lanes); every session's
+//! frames arrive there. A connection therefore belongs to the Host, not to a
+//! session: sessions attach to it, read the frames tagged with their session
+//! id, and detach without disturbing it.
 //!
 //! ```text
-//! Connecting -> Connected (broker session and subscriptions acknowledged)
-//! Connected -> Reconnecting (broker dropped) -> Connecting ...
+//! Connecting -> Connected (WebSocket connected and host channels subscribed)
+//! Connected -> Reconnecting (WebSocket dropped) -> Connecting ...
 //! any -> Offline { code } (terminal: TLS, credentials, revocation)
 //! ```
 //!
-//! `Connected` requires the broker to acknowledge the control and live
-//! subscriptions; reaching HTTPS alone never counts.
+//! `Connected` requires the relay to acknowledge the control and live
+//! channel subscriptions; reaching HTTPS alone never counts.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -386,7 +386,7 @@ pub(crate) struct HostConnection {
     task: Mutex<Option<JoinHandle<()>>>,
     running: AtomicBool,
     queue_bytes: usize,
-    /// Broker session generation. It advances on every CONNACK and fences
+    /// WebSocket connection generation. Advances on every reconnect and fences
     /// waiters created under an older session.
     generation: AtomicU64,
     /// Generation that installed the channel currently cached in the Runtime.
@@ -814,8 +814,8 @@ impl HostConnection {
                 },
                 |event| {
                     Self::while_active(&owner, |owner| match event {
-                        // A broker session is ready only once every subscription
-                        // is acknowledged. Fail waiters from earlier generations.
+                        // A host connection is ready once its channels are
+                        // subscribed. Fail waiters from earlier generations.
                         WsConnectionEvent::Connected { generation } => {
                             owner.generation.store(generation, Ordering::SeqCst);
                             owner.queries.fail_before(generation);

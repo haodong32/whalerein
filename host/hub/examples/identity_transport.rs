@@ -56,7 +56,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = WsConfig {
         host: broker_host.into(),
         port: broker_port.parse()?,
-        client_id: format!("whalerein-host-{HOST}"),
         username: format!("host:{HOST}"),
         password: std::env::var("WHALEREIN_TEST_HOST_PASSWORD")?,
         keep_alive: Duration::from_secs(10),

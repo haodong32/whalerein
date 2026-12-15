@@ -193,7 +193,7 @@ impl HostRouter {
     /// Fence new channels until Access replays its authoritative revocations.
     /// Called on every broker connect, before the request subscription can
     /// deliver a handshake.
-    pub(crate) fn note_broker_connected(&self) {
+    pub(crate) fn note_transport_connected(&self) {
         self.revocation_gate.reset();
         self.set_revocations_pending(true);
     }

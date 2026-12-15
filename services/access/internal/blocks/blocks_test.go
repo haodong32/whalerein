@@ -108,7 +108,7 @@ func (f *fakeBlockBroker) KickPrincipal(_ context.Context, principal string) err
 	return f.kickErr
 }
 
-func (f *fakeBlockBroker) BrokerEpoch() string { return f.epoch }
+func (f *fakeBlockBroker) Epoch() string { return f.epoch }
 
 func blockCommand(workspace, meter string, blocked bool, until time.Time, revision uint64) BlockUpdate {
 	return BlockUpdate{

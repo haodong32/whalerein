@@ -492,7 +492,7 @@ pub fn validate_event_representation(envelope: &EventEnvelope) -> Result<(), Acc
     Ok(())
 }
 
-/// Validate a live-class event envelope. Live previews are QoS 0 derived
+/// Validate a live-class event envelope. Live previews are best-effort derived
 /// state and are always an inline ciphertext: they never use the HTTPS
 /// reference carrier. The class payload rule is enforced again after
 /// decryption by observation.

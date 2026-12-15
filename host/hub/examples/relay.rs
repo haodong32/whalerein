@@ -149,7 +149,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = WsConfig {
         host: relay_host.to_string(),
         port: relay_port.parse()?,
-        client_id: format!("whalerein-host-{host_id}"),
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
         keep_alive: Duration::from_secs(30),

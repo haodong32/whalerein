@@ -252,7 +252,7 @@ func (s *Server) authenticateHost(ctx context.Context, token string) (Principal,
 		return Principal{}, ErrUnauthorized
 	}
 	hostID, credential := parts[1], parts[2]
-	identity, err := s.hosts.AuthenticateBroker(ctx, "whalerein-host-"+hostID, "host:"+hostID, credential)
+	identity, err := s.hosts.AuthenticateHost(ctx, hostID, credential)
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) {
 			return Principal{}, ErrUnavailable

@@ -142,8 +142,3 @@ func (s *Server) PushBlockSet(_ context.Context, clear bool, principals []string
 	}
 	return nil
 }
-
-// BrokerEpoch returns the transport epoch of this server process.
-func (s *Server) BrokerEpoch() string {
-	return s.Epoch()
-}

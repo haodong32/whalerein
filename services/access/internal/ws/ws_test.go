@@ -132,10 +132,12 @@ func TestRequestLaneDirectionAndPublisherIdentity(t *testing.T) {
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 
 	received := make(chan ServerMessage, 4)
-	detach := server.AttachServer([]string{"host/h/device/d/command"}, func(message ServerMessage) {
-		received <- message
+	server.SetInboundHandler(func(message ServerMessage) {
+		if message.Channel == "host/h/device/d/command" {
+			received <- message
+		}
 	})
-	defer detach()
+	defer server.SetInboundHandler(nil)
 
 	device := dial(t, url, "device-token")
 	defer device.Close()
@@ -355,8 +357,8 @@ func (f *authFixture) AuthorizeHost(_ context.Context, identity DeviceIdentity, 
 	return ErrForbidden
 }
 
-func (f *authFixture) AuthenticateBroker(_ context.Context, clientID, username, password string) (HostIdentity, error) {
-	if username == "host:h" && password == "host-credential" && clientID == "whalerein-host-h" {
+func (f *authFixture) AuthenticateHost(_ context.Context, hostID, credential string) (HostIdentity, error) {
+	if hostID == "h" && credential == "host-credential" {
 		return HostIdentity{HostID: "h"}, nil
 	}
 	return HostIdentity{}, ErrUnauthorized
@@ -639,13 +641,15 @@ func TestPublishWithoutDeadlineReachesServerSubscriptions(t *testing.T) {
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 
 	received := make(chan ServerMessage, 1)
-	detach := server.AttachServer([]string{"host/*/device/*/command"}, func(message ServerMessage) {
-		select {
-		case received <- message:
-		default:
+	server.SetInboundHandler(func(message ServerMessage) {
+		if message.Channel == "host/h/device/d/command" {
+			select {
+			case received <- message:
+			default:
+			}
 		}
 	})
-	defer detach()
+	defer server.SetInboundHandler(nil)
 
 	device := dial(t, url, "device-token")
 	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 1, Channel: "host/h/device/d/command", Body: []byte("payload")})
