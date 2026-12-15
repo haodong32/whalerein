@@ -344,7 +344,7 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		             AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
 		             AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
 		             AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
-		                 WHERE rv.host_id = e.host_id AND rv.device_id = r.device_id AND rv.generation = e.generation)))),
+		                 WHERE rv.host_id = e.host_id AND rv.device_id = r.device_id AND (rv.generation = 0 OR rv.generation = e.generation))))),
 		       (COALESCE(r.grant_generation = g.grant_generation
 		           AND r.revocation_generation = g.revocation_generation
 		           AND r.device_revocation_generation = d.revocation_generation, false)

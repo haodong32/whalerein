@@ -465,6 +465,28 @@ func (s *Store) EvictEnrollments(ctx context.Context, hostIDs []string) (int64, 
 	return total, nil
 }
 
+// RecordForeignDeviceRevocation persists a generation-0 revocation tombstone
+// for a (host_id, device_id) pair when the Host is not yet enrolled on this
+// Access node. If the Host later migrates onto this node, the tombstone fences
+// the revoked device immediately at the relay layer.
+func (s *Store) RecordForeignDeviceRevocation(ctx context.Context, hostID, deviceID string, at time.Time) error {
+	if hostID == "" || deviceID == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	_, err := s.db.Exec(ctx, `
+		INSERT INTO external_device_revocations (host_id, device_id, revoked_at, generation)
+		VALUES (?1, ?2, ?3, 0)
+		ON CONFLICT (host_id, device_id, generation) DO NOTHING`,
+		hostID, deviceID, at.UTC())
+	if err != nil {
+		return fmt.Errorf("record foreign device revocation: %w", err)
+	}
+	return nil
+}
+
 func higherRevision(candidate, current string) bool {
 	candidateValue, candidateErr := strconv.ParseUint(candidate, 10, 64)
 	currentValue, currentErr := strconv.ParseUint(current, 10, 64)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 )
 
 // revocationRemovalTarget matches Central's hosts.RemovalTarget JSON encoding
@@ -69,6 +70,17 @@ func (s *Service) RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, 
 	}
 	err := s.RevokeDeviceGrant(ctx, workspaceID, hostID, deviceID)
 	if errors.Is(err, ErrNotFound) {
+		// Host is currently on another Access node; persist a generation-0
+		// tombstone so if the Host migrates to this node later, the revoked
+		// device remains fenced at the relay layer.
+		type foreignRevocationStore interface {
+			RecordForeignDeviceRevocation(ctx context.Context, hostID, deviceID string, at time.Time) error
+		}
+		if fs, ok := s.deviceGrants.(foreignRevocationStore); ok {
+			if recErr := fs.RecordForeignDeviceRevocation(ctx, hostID, deviceID, s.now()); recErr != nil {
+				return recErr
+			}
+		}
 		return nil
 	}
 	return err

@@ -106,4 +106,27 @@ func TestWorkspaceSessionAuthorizesMigratedHostWithoutLocalGrants(t *testing.T) 
 	if _, err := data.Enrollment(ctx, "host-ready"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected evicted host to be removed, got %v", err)
 	}
+
+	// A foreign device revocation tombstone recorded BEFORE a Host migrates
+	// onto this node fences the revoked device immediately once the Host enrolls.
+	if err := data.RecordForeignDeviceRevocation(ctx, "host-future", "dev-1", now); err != nil {
+		t.Fatalf("RecordForeignDeviceRevocation: %v", err)
+	}
+	if _, err := data.EnsureHost(ctx, "host-future"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.db.Exec(ctx, `
+		INSERT INTO external_enrollments
+			(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
+			 host_pq_public_key, relay_credential_hash, operation_id, state)
+		VALUES ('host-future', 'ws-1', '2', 2, X'', X'', X'', 'op-future', 'enrollment_ready')`); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err := data.DeviceSessionAllowsHost(ctx, perm, "host-future")
+	if err != nil || allowed {
+		t.Fatalf("foreign tombstone did not fence migrated host: allowed=%v err=%v", allowed, err)
+	}
+	if _, err := data.AdmissionGrantFor(ctx, "host-future", "dev-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for tombstoned migrated host, got %v", err)
+	}
 }

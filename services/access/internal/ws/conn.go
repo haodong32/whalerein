@@ -390,7 +390,9 @@ func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, r
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()
 		frame.Flags = flagReliable
-		frame.Deadline = deadline.UnixMilli()
+		if !deadline.IsZero() {
+			frame.Deadline = deadline.UnixMilli()
+		}
 		c.pendingMu.Lock()
 		c.pruneExpiredPendingLocked(time.Now().UnixMilli())
 		if len(c.pending) >= maxPending || c.pendBytes.Load()+int64(len(body)) > maxPendingBytes {
@@ -462,6 +464,7 @@ func (c *Conn) pruneExpiredPendingLocked(nowUnixMs int64) {
 		if pending.deadline > 0 && nowUnixMs >= pending.deadline {
 			c.pendBytes.Add(-pending.bytes)
 			delete(c.pending, id)
+			delete(c.ackWaiters, id)
 		}
 	}
 }

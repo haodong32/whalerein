@@ -88,7 +88,7 @@ const deviceSessionHostScope = ` FROM external_enrollments e
 		JOIN hosts h ON h.host_id=e.host_id
 		WHERE e.workspace_id=?3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
 		AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
-			WHERE r.host_id=e.host_id AND r.device_id=?1 AND r.generation=e.generation)
+			WHERE r.host_id=e.host_id AND r.device_id=?1 AND (r.generation=0 OR r.generation=e.generation))
 		AND NOT EXISTS (SELECT 1 FROM grant_authority g
 			WHERE g.host_id=e.host_id AND g.device_id=?1 AND NOT g.active)
 		AND NOT EXISTS (SELECT 1 FROM devices d
@@ -200,7 +200,7 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 			WHERE s.session_id=?1 AND e.host_id=?3
 			AND e.state='enrollment_ready' AND e.disabled_at IS NULL
 			AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
-				WHERE r.host_id=e.host_id AND r.device_id=?2 AND r.generation=e.generation)
+				WHERE r.host_id=e.host_id AND r.device_id=?2 AND (r.generation=0 OR r.generation=e.generation))
 			AND NOT EXISTS (SELECT 1 FROM grant_authority g
 				WHERE g.host_id=e.host_id AND g.device_id=?2 AND NOT g.active))`, *sessionID, deviceID, hostID).Scan(&granted)
 		if err != nil {

@@ -224,7 +224,7 @@ func (s *Store) ListAuthorizedHosts(ctx context.Context, deviceID string) ([]Hos
 			  AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
 			  AND NOT EXISTS (
 				  SELECT 1 FROM external_device_revocations r
-				  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND r.generation = e.generation
+				  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND (r.generation = 0 OR r.generation = e.generation)
 			  )
 			  AND NOT EXISTS (
 				  SELECT 1 FROM grant_authority g
@@ -884,7 +884,7 @@ func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) 
 		  AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
 		  AND NOT EXISTS (
 			  SELECT 1 FROM external_device_revocations r
-			  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND r.generation = e.generation
+			  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND (r.generation = 0 OR r.generation = e.generation)
 		  )
 		LIMIT 1`, hostID, deviceID)
 	return scanAdmissionGrant(wsRow)
