@@ -1148,8 +1148,26 @@ impl DeviceWsClient {
                             last_activity = tokio::time::Instant::now();
                             let frame = match Frame::decode(&bytes) {
                                 Ok(frame) => frame,
-                                Err(error) => {
-                                    return Outcome::Terminal(error);
+                                Err(_) => {
+                                    // A frame type or flag this build does not
+                                    // know is forward-compatible, not a contract
+                                    // failure: ACK a reliable frame so Access
+                                    // releases it, then drop only this frame.
+                                    if let Some((message_id, reliable)) =
+                                        ack_target_for_undecodable(&bytes)
+                                    {
+                                        if reliable
+                                            && self
+                                                .send_frame(&mut sink, ack_for(message_id))
+                                                .await
+                                                .is_err()
+                                        {
+                                            return disconnected_from(&AccessError::transport(
+                                                "WebSocket ack failed",
+                                            ));
+                                        }
+                                    }
+                                    continue;
                                 }
                             };
                             match self.handle_frame(
@@ -1252,11 +1270,7 @@ impl DeviceWsClient {
                             }
                             on_event(&envelope)
                         }
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket event envelope",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     }
                 } else if frame.channel == self.live_channel() {
                     match EventEnvelope::decode(frame.body.as_slice()) {
@@ -1271,11 +1285,7 @@ impl DeviceWsClient {
                             }
                             on_live(&envelope)
                         }
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket live envelope",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     }
                 } else if frame.channel == self.notice_channel() {
                     match RequestStateNotice::decode(frame.body.as_slice()) {
@@ -1286,26 +1296,16 @@ impl DeviceWsClient {
                                 ));
                             }
                             if notice.request_id.is_empty() {
-                                return FrameOutcome::Terminal(AccessError::protocol(
-                                    "invalid WebSocket result notice",
-                                ));
+                                return self.drop_frame(&frame, sink).await;
                             }
                             on_notice(&notice)
                         }
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket result notice",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     }
                 } else if frame.channel == self.reply_channel() {
                     let result = match HostResult::decode(frame.body.as_slice()) {
                         Ok(result) => result,
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket query reply",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     };
                     if let Err(error) = transport::validate_host_result_representation(&result) {
                         return FrameOutcome::Terminal(error);
@@ -1316,9 +1316,7 @@ impl DeviceWsClient {
                     if frame.correlation.is_empty()
                         || frame.correlation != result.request_id.as_bytes()
                     {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket query reply correlation does not match its request",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     }
                     if frame.deadline_unix_ms != 0
                         && frame.deadline_unix_ms <= crate::util::now_unix_ms() as u64
@@ -1337,18 +1335,12 @@ impl DeviceWsClient {
                 } else if frame.channel == self.receipt_channel() {
                     let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
                         Ok(receipt) => receipt,
-                        Err(_) => {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket request receipt",
-                            ))
-                        }
+                        Err(_) => return self.drop_frame(&frame, sink).await,
                     };
                     if frame.correlation.is_empty()
                         || frame.correlation != receipt.request_id.as_bytes()
                     {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket request receipt correlation does not match its request",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     }
                     let request_id = receipt.request_id.clone();
                     self.requests.dispatch(
@@ -1362,14 +1354,10 @@ impl DeviceWsClient {
                     if frame.error_code != 0 {
                         let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
                         else {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "WebSocket request state status correlation is not a request id",
-                            ));
+                            return self.drop_frame(&frame, sink).await;
                         };
                         if request_id.is_empty() {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "empty WebSocket request state status correlation",
-                            ));
+                            return self.drop_frame(&frame, sink).await;
                         }
                         let reply =
                             status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
@@ -1382,18 +1370,12 @@ impl DeviceWsClient {
                     } else {
                         let state = match RequestState::decode(frame.body.as_slice()) {
                             Ok(state) => state,
-                            Err(_) => {
-                                return FrameOutcome::Terminal(AccessError::protocol(
-                                    "invalid WebSocket request state",
-                                ))
-                            }
+                            Err(_) => return self.drop_frame(&frame, sink).await,
                         };
                         if frame.correlation.is_empty()
                             || frame.correlation != state.request_id.as_bytes()
                         {
-                            return FrameOutcome::Terminal(AccessError::protocol(
-                                "WebSocket request state correlation does not match its request",
-                            ));
+                            return self.drop_frame(&frame, sink).await;
                         }
                         let request_id = state.request_id.clone();
                         self.requests.dispatch(
@@ -1406,14 +1388,10 @@ impl DeviceWsClient {
                     }
                 } else if frame.channel == self.heartbeat_ack_channel() {
                     let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice()) else {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket heartbeat acknowledgement correlation is not a request id",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     };
                     if request_id.is_empty() {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "empty WebSocket heartbeat acknowledgement correlation",
-                        ));
+                        return self.drop_frame(&frame, sink).await;
                     }
                     let reply = match status_reply(frame.error_code) {
                         Some(failure) => failure,
@@ -1474,6 +1452,18 @@ impl DeviceWsClient {
     async fn send_frame(&self, sink: &mut Sink, frame: Frame) -> Result<(), AccessError> {
         let encoded = frame.encode()?;
         write_message(sink, WsMessage::Binary(encoded.into()), WRITE_TIMEOUT).await
+    }
+
+    /// Drop one delivery frame without killing the session. A reliable frame is
+    /// acknowledged first so Access never waits out its pending-slot timeout for
+    /// a frame this client chose to ignore.
+    async fn drop_frame(&self, frame: &Frame, sink: &mut Sink) -> FrameOutcome {
+        if frame.flags & FLAG_RELIABLE != 0 {
+            if let Err(error) = self.send_frame(sink, ack_for(frame.message_id)).await {
+                return FrameOutcome::Disconnected(error);
+            }
+        }
+        FrameOutcome::Continue
     }
 
     fn authenticated_request(
@@ -1592,6 +1582,24 @@ enum FrameOutcome {
     Stop,
     Disconnected(AccessError),
     Terminal(AccessError),
+}
+
+/// One bare acknowledgement for a received delivery.
+fn ack_for(message_id: u64) -> Frame {
+    Frame {
+        kind: Some(FrameType::Ack),
+        message_id,
+        ..Frame::default()
+    }
+}
+
+/// Best-effort acknowledgement facts for a frame whose type or flags this build
+/// does not accept. The canonical protobuf still decodes, so the reliable flag
+/// and message identity are trustworthy even when the frame type is unknown; a
+/// frame that does not decode at all carries no identity to acknowledge.
+fn ack_target_for_undecodable(bytes: &[u8]) -> Option<(u64, bool)> {
+    let wire = <whalerein_proto::WsFrame as prost::Message>::decode(bytes).ok()?;
+    Some((wire.message_id, wire.flags & u32::from(FLAG_RELIABLE) != 0))
 }
 
 fn event_representation_error(error: AccessError, detail: &'static str) -> AccessError {
@@ -2268,5 +2276,87 @@ mod tests {
 
         let acked = server.await.expect("server");
         assert_eq!(acked, vec![41, 42]);
+    }
+
+    #[test]
+    fn an_unknown_frame_type_keeps_the_identity_needed_to_acknowledge_it() {
+        let unknown_type = whalerein_proto::WsFrame {
+            r#type: 99,
+            flags: u32::from(FLAG_RELIABLE),
+            message_id: 7,
+            ..whalerein_proto::WsFrame::default()
+        };
+        let bytes = unknown_type.encode_to_vec();
+        assert!(Frame::decode(&bytes).is_err());
+        assert_eq!(ack_target_for_undecodable(&bytes), Some((7, true)));
+
+        // An unknown flag bit with no reliable bit needs no acknowledgement.
+        let unknown_flag = whalerein_proto::WsFrame {
+            r#type: FrameType::Deliver as i32,
+            flags: 0x2,
+            message_id: 8,
+            ..whalerein_proto::WsFrame::default()
+        };
+        let bytes = unknown_flag.encode_to_vec();
+        assert!(Frame::decode(&bytes).is_err());
+        assert_eq!(ack_target_for_undecodable(&bytes), Some((8, false)));
+
+        // A frame that is not a canonical WsFrame carries no identity.
+        assert_eq!(ack_target_for_undecodable(&[0xff, 0x00, 0xff]), None);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_reliable_delivery_is_acknowledged_and_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            let msg = ws.next().await.expect("ack msg").expect("ws ok");
+            let WsMessage::Binary(bytes) = msg else {
+                panic!("expected a binary acknowledgement")
+            };
+            Frame::decode(&bytes).expect("decode ack").message_id
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        );
+        let corrupt = Frame {
+            kind: Some(FrameType::Deliver),
+            flags: FLAG_RELIABLE,
+            message_id: 43,
+            channel: client.event_channel(),
+            body: b"not a protobuf envelope".to_vec(),
+            ..Frame::default()
+        };
+        let out = client
+            .handle_frame(
+                corrupt,
+                1,
+                &mut |_| panic!("a corrupt envelope must not reach the observer"),
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(
+            matches!(out, FrameOutcome::Continue),
+            "one corrupt frame must not terminate the session"
+        );
+        assert_eq!(server.await.expect("server"), 43);
     }
 }
