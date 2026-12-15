@@ -2163,6 +2163,41 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_end_clears_the_active_turn_guard() {
+        let mut store = opened();
+        let first = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &first,
+            &CommandHandle {
+                request_id: "req-first".into(),
+                command_id: "cmd-first".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-first".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "attempt-first".into(),
+            },
+            outcome: crate::conversation::AttemptOutcome::Committed,
+        }));
+        assert!(!store.snapshot().running);
+
+        let next = store.begin_send("next", 4, AppDeliveryChoice::Steer);
+        store.fail_send(&next, &AppError::from_code("conflict"));
+        assert!(
+            !store.snapshot().running,
+            "an ended turn must not protect a later failed send"
+        );
+    }
+
+    #[test]
     fn an_earlier_send_failure_still_marks_its_bubble_failed_after_a_newer_send_settles() {
         let mut store = opened();
         let first = store.begin_send("first", 3, AppDeliveryChoice::Queue);
