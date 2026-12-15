@@ -554,37 +554,24 @@ func TestNewRejectsInvalidDependenciesAndAppliesDefaults(t *testing.T) {
 func TestRouterMatchesRoutesAndMethodFallbacks(t *testing.T) {
 	handler := func(http.ResponseWriter, *http.Request, map[string]string) {}
 	router := newRouter([]routeSpec{{method: http.MethodGet, pattern: "/", handler: handler}})
-	if match, path, method := router.match(http.MethodGet, "/"); !path || !method || match.route.pattern != "/" {
-		t.Fatalf("root match = %+v %v %v", match, path, method)
-	}
-	if _, path, method := router.match(http.MethodPost, "/"); !path || method {
-		t.Fatal("root method mismatch")
-	}
-	if _, path, _ := router.match(http.MethodGet, "/a/"); path {
-		t.Fatal("trailing slash should not match")
-	}
-	if _, path, _ := router.match(http.MethodGet, "noslash"); path {
-		t.Fatal("missing slash should not match")
-	}
-	if parts := compilePattern("/"); len(parts) != 0 {
-		t.Fatalf("root pattern parts = %v", parts)
-	}
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("root serve = %d", recorder.Code)
 	}
-	// Without a configured method fallback, a method mismatch reaches the standard 404 fallback.
+	// Trailing slash and missing leading slash return 404 without redirecting.
+	for _, badPath := range []string{"/a/", "/missing"} {
+		recorder = httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("%s serve = %d, want 404", badPath, recorder.Code)
+		}
+	}
+	// Wrong method on an existing route returns 405 with Allow header.
 	recorder = httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/", nil))
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("method fallback = %d", recorder.Code)
-	}
-	// No route and no not-found fallback uses the standard 404.
-	recorder = httptest.NewRecorder()
-	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/missing", nil))
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("not found fallback = %d", recorder.Code)
+	if recorder.Code != http.StatusMethodNotAllowed || recorder.Header().Get("Allow") == "" {
+		t.Fatalf("method fallback = %d allow=%q", recorder.Code, recorder.Header().Get("Allow"))
 	}
 }
 

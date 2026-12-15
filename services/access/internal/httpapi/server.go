@@ -25,7 +25,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 )
 
-// Header names fixed by the internal broker callback contract.
+// Header names fixed by the HTTP tracing and internal listener contracts.
 const (
 	TraceHeader    = "X-Whalerein-Trace-Id"
 	InternalHeader = "X-Whalerein-Internal-Token"
