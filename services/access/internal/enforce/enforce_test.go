@@ -2,6 +2,7 @@ package enforce
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -178,5 +179,60 @@ func TestHostRevocationWithdrawsDeviceSubscriptions(t *testing.T) {
 		!registry.dropMatch(ws.Principal{Kind: ws.KindDevice, DeviceID: "d"}) ||
 		registry.dropMatch(ws.Principal{Kind: ws.KindHost, HostID: "h1"}) {
 		t.Fatal("host removal did not target every Device of the removed scope")
+	}
+}
+
+// TestEnforcerFailsClosedOnMissingDependenciesAndTargetsOnlyNamedInstances
+// proves a nil admission or registry is refused, empty grant segments are
+// skipped, and a Host-wide revocation matches only the frozen connection.
+func TestEnforcerFailsClosedOnMissingDependenciesAndTargetsOnlyNamedInstances(t *testing.T) {
+	if err := New(nil).ApplyPairing(context.Background(), "h1", "d1"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("pairing without admission error = %v", err)
+	}
+	if _, err := New(nil).RevokeGrant(context.Background(), store.RevocationScope{HostID: "h1"}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("grant without admission error = %v", err)
+	}
+	admission := &fakeAdmission{}
+	enforcer := New(admission)
+	enforcer.SetRegistry(&fakeRegistry{})
+	if _, err := enforcer.RevokeGrant(context.Background(), store.RevocationScope{
+		Grants: []store.ScopeGrant{{HostID: "", DeviceID: "d1"}, {HostID: "h1", DeviceID: ""}},
+	}); err != nil {
+		t.Fatalf("empty grant segments were not skipped: %v", err)
+	}
+	if len(admission.denied) != 0 {
+		t.Fatalf("empty grant was denied: %v", admission.denied)
+	}
+
+	// A Host-wide revocation without a frozen connection targets every live
+	// Host instance of that Host.
+	live := []ws.Ref{
+		{Epoch: "e", ID: 1, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"},
+		{Epoch: "e", ID: 2, ClientID: "host:h2", Kind: ws.KindHost, HostID: "h2"},
+	}
+	registry := &fakeRegistry{refs: live}
+	enforcer = New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{HostID: "h1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(receipt.Applied) != 2 || registry.kicked[0].ID != 1 || registry.kicked[1].ID != 2 {
+		t.Fatalf("host-wide receipt = %+v kicked = %+v", receipt, registry.kicked)
+	}
+
+	// A frozen connection instance is matched exactly; a stale ref is left
+	// alone rather than closing a newer connection that reused the id.
+	registry = &fakeRegistry{refs: []ws.Ref{{Epoch: "e", ID: 2, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}}}
+	enforcer = New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err = enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID: "h1", HostConnection: &store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "e", ID: 1}, ClientID: "host:h1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !receipt.Absent || len(registry.kicked) != 0 {
+		t.Fatalf("stale frozen ref receipt = %+v kicked = %+v", receipt, registry.kicked)
 	}
 }

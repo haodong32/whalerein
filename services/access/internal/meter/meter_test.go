@@ -432,3 +432,29 @@ func TestAnUnresolvedReferenceWithNothingBufferedIsDropped(t *testing.T) {
 		t.Fatalf("idle unresolved reference leaked: %+v", m.refs)
 	}
 }
+
+// TestResolvedBaselineEvictionIsBoundedAndOldestFirst proves the retained
+// baseline map is evicted down to MaxRefs without dropping the newest ones.
+func TestResolvedBaselineEvictionIsBoundedAndOldestFirst(t *testing.T) {
+	resolver := &fakeResolver{hosts: map[string]string{
+		"host-1": "workspace-1", "host-2": "workspace-2", "host-3": "workspace-3",
+	}}
+	m, _ := testMeter(t, Config{MaxRefs: 2}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	for index, host := range []string{"host-1", "host-2", "host-3"} {
+		now = now.Add(time.Second)
+		m.now = func() time.Time { return now }
+		m.handle(context.Background(), usageEvent("0123456789abcdef", uint64(index+1), hostSample(host, uint64(index+1), 100, 200, 1)))
+	}
+	if len(m.refs) != 3 {
+		t.Fatalf("refs before eviction = %d", len(m.refs))
+	}
+	m.expire(now)
+	if len(m.refs) != 2 {
+		t.Fatalf("refs after eviction = %d", len(m.refs))
+	}
+	if _, ok := m.refs["0123456789abcdef:1"]; ok {
+		t.Fatal("the oldest resolved baseline was not evicted")
+	}
+}

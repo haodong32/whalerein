@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -1495,5 +1496,46 @@ func TestPairingEvidenceAckRejectsInvalidShape(t *testing.T) {
 		if len(f.store.pairingApplied) != 0 {
 			t.Fatalf("%s: invalid ack mutated the evidence row", name)
 		}
+	}
+}
+
+// TestNewDefaultsTheClockAndObservabilitySinks proves a valid wiring without
+// explicit test seams still constructs a usable service.
+func TestNewDefaultsTheClockAndObservabilitySinks(t *testing.T) {
+	service, err := New(Dependencies{
+		Store: newFakeStore(), Transport: &fakeRelay{},
+		Presence: &fakePresence{online: map[string]bool{}}, Grants: &fakeGrantAuthority{},
+	})
+	if err != nil {
+		t.Fatalf("defaulted service: %v", err)
+	}
+	if service.now().IsZero() || service.logger == nil || service.metrics == nil || service.masker == nil {
+		t.Fatal("defaulted service has a nil seam")
+	}
+}
+
+// TestSubmitRejectsAnEnvelopeOverTheConfiguredBudget proves the forwarding
+// size gate refuses a request before it reaches the Host, and a missing payload
+// reference is an explicit validation error.
+func TestSubmitRejectsAnEnvelopeOverTheConfiguredBudget(t *testing.T) {
+	f := newFixture(t)
+	f.service.cfg.EnvelopeBytes = 1
+	_, _, err := f.service.Submit(context.Background(), input(validRequest(f.now, "cmd-1")))
+	if !errors.Is(err, ErrRequestTooLarge) {
+		t.Fatalf("oversize envelope error = %v", err)
+	}
+	if err := f.service.validateReference(nil, whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, nil, 0); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("missing reference error = %v", err)
+	}
+}
+
+// TestResultLimitsBoundTheEncodedAndRawBudget covers the overflow guard and the
+// zero-allowance floor used when a peer advertises an extreme envelope.
+func TestResultLimitsBoundTheEncodedAndRawBudget(t *testing.T) {
+	if got := EncodedResultLimit(math.MaxInt64); got != math.MaxInt64 {
+		t.Fatalf("overflow bound = %d", got)
+	}
+	if got := ResultValueLimit(0); got != 0 {
+		t.Fatalf("empty result budget = %d", got)
 	}
 }

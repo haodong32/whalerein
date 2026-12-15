@@ -490,3 +490,16 @@ func TestSyncRefusesAnUnenforcedCommandWithoutACommandApplier(t *testing.T) {
 		})
 	}
 }
+
+// TestFreshAndRunAreSafeOnNilAndCancelledState covers the disabled-client
+// guards used at startup and during shutdown.
+func TestFreshAndRunAreSafeOnNilAndCancelledState(t *testing.T) {
+	var nilClient *Client
+	if nilClient.Fresh(time.Now()) {
+		t.Fatal("nil client reported a fresh cursor")
+	}
+	client := newTestClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), &fakeFence{}, &fakeApplier{}, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client.Run(ctx)
+}

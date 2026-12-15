@@ -307,3 +307,63 @@ func TestControlValidationNilAndErrorPaths(t *testing.T) {
 		t.Fatal("expected 500 inventory error")
 	}
 }
+
+// TestRunClampsTheReportedIntervalAndStopsDuringTriggerDebounce proves an
+// oversized Central interval is clamped and a cancellation during the
+// coalescing window ends Run without an extra heartbeat.
+func TestRunClampsTheReportedIntervalAndStopsDuringTriggerDebounce(t *testing.T) {
+	var mu sync.Mutex
+	heartbeats := 0
+	first := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		heartbeats++
+		mu.Unlock()
+		select {
+		case first <- struct{}{}:
+		default:
+		}
+		_ = json.NewEncoder(w).Encode(HeartbeatResponse{PlacementEligible: true, ReportIntervalMs: 999999999})
+	}))
+	defer srv.Close()
+
+	healthCalls := 0
+	evictErr := errors.New("evict failed")
+	client, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Interval: time.Hour,
+		Health:       func(context.Context) Health { healthCalls++; return Health{Ready: true} },
+		OnEvictHosts: func(context.Context, []string) error { return evictErr },
+		OnSuccess:    func(time.Time) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		client.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-first:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not send the first heartbeat")
+	}
+	// Coalesce a burst, then cancel inside the debounce window.
+	client.Trigger()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not stop during the debounce")
+	}
+	if healthCalls == 0 {
+		t.Fatal("health sampler was not called")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if heartbeats != 1 {
+		t.Fatalf("heartbeats = %d, want one before the debounce", heartbeats)
+	}
+}

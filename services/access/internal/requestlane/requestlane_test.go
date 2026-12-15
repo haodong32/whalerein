@@ -3,6 +3,8 @@ package requestlane
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -390,5 +392,152 @@ func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
 				t.Fatalf("heartbeat status = %+v, want %d", pub.ackStatuses, tc.want)
 			}
 		})
+	}
+}
+
+// TestRequestLaneValidationQuotaAndPublishFailures exercises every refusal and
+// logging branch without bypassing the authenticated publisher.
+func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
+	if _, err := New(Dependencies{}); err == nil {
+		t.Fatal("lane without dependencies was built")
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	newLane := func(authn Auth, reqs Requests, quota QuotaChecker, pub Publisher) *Service {
+		t.Helper()
+		service, err := New(Dependencies{Auth: authn, Requests: reqs, Quota: quota, Publisher: pub, MaxBodyBytes: 1 << 20, Logger: logger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+
+	// A publisher whose bound Host disagrees with the channel is not admitted.
+	reqs := &fakeRequests{}
+	pub := &fakePublisher{}
+	lane := newLane(&fakeAuth{}, reqs, nil, pub)
+	message := commandMessage(t, testDevice, validCommand())
+	message.Publisher.HostID = "other-host"
+	lane.Submit(context.Background(), message)
+	if reqs.submits != 0 {
+		t.Fatal("foreign bound Host reached the request store")
+	}
+
+	for name, mutate := range map[string]func(*whalereinv1.HostRequest){
+		"foreign host":    func(r *whalereinv1.HostRequest) { r.HostId = "other-host" },
+		"foreign device":  func(r *whalereinv1.HostRequest) { r.DeviceId = "other-device" },
+		"invalid channel": func(r *whalereinv1.HostRequest) { r.ChannelId = "bad|id" },
+		"invalid command": func(r *whalereinv1.HostRequest) { r.CommandId = "bad id" },
+	} {
+		t.Run("submit/"+name, func(t *testing.T) {
+			reqs := &fakeRequests{}
+			pub := &fakePublisher{}
+			lane := newLane(&fakeAuth{}, reqs, nil, pub)
+			request := validCommand()
+			mutate(request)
+			lane.Submit(context.Background(), commandMessage(t, testDevice, request))
+			if reqs.submits != 0 {
+				t.Fatal("invalid request reached the store")
+			}
+			if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+				t.Fatalf("rejection receipt = %+v", pub.receipts)
+			}
+		})
+	}
+
+	// A quota read error logs and fails open, while a blocked workspace rejects.
+	quotaErr := &fakeQuota{err: errors.New("db down")}
+	pub = &fakePublisher{}
+	lane = newLane(&fakeAuth{}, &fakeRequests{receipt: &whalereinv1.RequestReceipt{RequestId: testReq, Status: whalereinv1.OnlineStatus_received}}, quotaErr, pub)
+	lane.Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+	if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_received {
+		t.Fatalf("quota read error rejected the request: %+v", pub.receipts)
+	}
+	// A publish failure is logged without panicking.
+	pub = &fakePublisher{err: errors.New("peer gone")}
+	lane = newLane(&fakeAuth{}, &fakeRequests{receipt: &whalereinv1.RequestReceipt{RequestId: testReq}}, nil, pub)
+	lane.Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+	if len(pub.receipts) != 1 {
+		t.Fatalf("failed receipt publish = %+v", pub.receipts)
+	}
+
+	// Read: a malformed correlation is dropped, a blocked workspace is refused,
+	// and a failed publisher is logged.
+	lane = newLane(&fakeAuth{}, &fakeRequests{}, nil, &fakePublisher{})
+	lane.State(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceReadChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+		Correlation: "",
+	})
+	pub = &fakePublisher{}
+	lane = newLane(&fakeAuth{}, &fakeRequests{host: testHost}, &fakeQuota{blocked: true}, pub)
+	lane.State(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceReadChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+		Correlation: testReq,
+	})
+	if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyForbidden {
+		t.Fatalf("blocked read status = %+v", pub.stateErrors)
+	}
+	pub = &fakePublisher{err: errors.New("peer gone")}
+	lane = newLane(&fakeAuth{}, &fakeRequests{host: testHost, state: &whalereinv1.RequestState{RequestId: testReq}}, &fakeQuota{err: errors.New("db down")}, pub)
+	lane.State(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceReadChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+		Correlation: testReq,
+	})
+	if len(pub.states) != 1 {
+		t.Fatalf("quota-error read state = %+v", pub.states)
+	}
+
+	// Heartbeat: a malformed correlation is dropped and a blocked workspace is
+	// refused before the lease is renewed.
+	lane = newLane(&fakeAuth{}, &fakeRequests{}, nil, &fakePublisher{})
+	lane.Renew(context.Background(), ws.ServerMessage{
+		Channel:   ws.DeviceHeartbeatChannel(testHost, testDevice),
+		Publisher: ws.Publisher{Kind: "device", DeviceID: testDevice},
+	})
+	reqs = &fakeRequests{host: testHost}
+	pub = &fakePublisher{}
+	lane = newLane(&fakeAuth{}, reqs, &fakeQuota{blocked: true}, pub)
+	lane.Renew(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceHeartbeatChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+		Correlation: testReq,
+	})
+	if reqs.renewed != 0 || len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
+		t.Fatalf("blocked heartbeat renewed=%d status=%+v", reqs.renewed, pub.ackStatuses)
+	}
+	pub = &fakePublisher{err: errors.New("peer gone")}
+	lane = newLane(&fakeAuth{}, &fakeRequests{host: testHost}, &fakeQuota{err: errors.New("db down")}, pub)
+	lane.Renew(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceHeartbeatChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+		Correlation: testReq,
+	})
+	if len(pub.acks) != 1 {
+		t.Fatalf("failed heartbeat publish = %+v", pub.acks)
+	}
+
+	// Every stable request error maps to a terminal reply; only infrastructure
+	// errors are retryable.
+	for _, tc := range []struct {
+		err  error
+		want uint32
+	}{
+		{requests.ErrForbidden, ReplyForbidden},
+		{requests.ErrExpired, ReplyConflict},
+		{errors.New("db down"), ReplyUnavailable},
+	} {
+		reqs := &fakeRequests{host: testHost, releaseErr: tc.err}
+		pub := &fakePublisher{}
+		lane := newLane(&fakeAuth{}, reqs, nil, pub)
+		lane.State(context.Background(), ws.ServerMessage{
+			Channel:     ws.DeviceReadChannel(testHost, testDevice),
+			Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+			Correlation: testReq,
+		})
+		if len(pub.stateErrors) != 1 || pub.stateErrors[0] != tc.want {
+			t.Fatalf("status for %v = %+v, want %d", tc.err, pub.stateErrors, tc.want)
+		}
 	}
 }
