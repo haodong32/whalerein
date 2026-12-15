@@ -461,9 +461,11 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
     let root = tempfile::tempdir().unwrap();
     let (instance, secrets, _) = native_test_instance(root.path());
     let client = native_test_client(&instance, &secrets, &server, true).await;
+    let seeded = seed_session(&client, "fixture-session");
+    let expected_digest = token_digest(&seeded.credential);
     client
         .save(&AccountState {
-            active: Some(seed_session(&client, "fixture-session")),
+            active: Some(seeded),
             ..AccountState::default()
         })
         .unwrap();
@@ -473,11 +475,11 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
     // without issuing a second challenge/permission round-trip.
     let cached = client.regional_session(&device).await.unwrap();
     assert_eq!(first.id, cached.id);
-    assert!(first.token == cached.token);
+    assert_eq!(first.permit(), cached.permit());
     assert_eq!(digests.lock().unwrap().len(), 1);
 
     // Advance past renew_after and verify renewal presents the signed permit
-    // as the Access credential.
+    // as the Access credential while still binding the Cloud session credential.
     let mut state = load_state(&secrets).unwrap();
     let permit = state
         .active
@@ -494,13 +496,14 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
 
     let renewed = client.regional_session(&device).await.unwrap();
     assert_eq!(first.id, renewed.id);
-    assert_eq!(renewed.token, "fixture-permit");
+    assert_eq!(renewed.permit(), Some("fixture-permit"));
     {
         let seen = digests.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        // The first challenge binds the pre-permit regional token; the renewal
-        // binds the permit the client is currently presenting to Access.
-        assert_eq!(seen[1], token_digest(&first.token));
+        // Both initial issuance and subsequent renewals bind the Cloud session
+        // credential (`s.id_hash`), never a separate regional token or prior permit.
+        assert_eq!(seen[0], expected_digest);
+        assert_eq!(seen[1], expected_digest);
     }
     assert!(!client.logout().await.unwrap());
     assert!(
@@ -545,6 +548,18 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
         match request.path.as_str() {
             "/api/v1/client/session/permission/challenge" if kind == 0 => MockResponse::empty(503),
             "/api/v1/client/session/permission/challenge" => {
+                let bearer = request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .expect("session bearer");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("challenge json");
+                assert_eq!(
+                    body["credentialDigest"].as_str(),
+                    Some(token_digest(bearer).as_str()),
+                    "challenge credentialDigest must bind the Cloud session credential"
+                );
                 let nonce = if kind == 3 { vec![0; 31] } else { vec![62; 32] };
                 MockResponse::json(200, &json!({
                     "challengeId":"fixture-challenge",
@@ -572,7 +587,6 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
     let mut active = seed_session(&client, "fixture-session");
     let mut regional = RegionalSession {
         id: active.id.clone(),
-        token: new_token(),
         device_id: identity.device_id.clone(),
         permission: Some(RegionalPermission {
             region: "current-region".into(),

@@ -245,9 +245,18 @@ pub(crate) struct LocalCloudSession {
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub(crate) struct RegionalSession {
     pub id: String,
-    pub token: String,
     pub(crate) device_id: String,
     pub permission: Option<RegionalPermission>,
+}
+
+impl RegionalSession {
+    /// Return the currently cached signed Access permit, if any.
+    pub(crate) fn permit(&self) -> Option<&str> {
+        self.permission
+            .as_ref()
+            .map(|p| p.permit.as_str())
+            .filter(|p| !p.is_empty())
+    }
 }
 
 /// One short-lived Cloud permit. The cached permit string is a bearer
@@ -574,7 +583,6 @@ impl AccountClient {
             let created = active.regional.is_none();
             let regional = active.regional.get_or_insert_with(|| RegionalSession {
                 id: active.id.clone(),
-                token: new_token(),
                 device_id: identity.device_id.clone(),
                 permission: None,
             });
@@ -605,12 +613,7 @@ impl AccountClient {
 
         self.retry_remote_signout().await?;
         let renewed = self
-            .renew_region(
-                identity,
-                &regional.token,
-                &session.credential,
-                target_origin,
-            )
+            .renew_region(identity, &session.credential, target_origin)
             .await;
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
@@ -623,7 +626,7 @@ impl AccountClient {
         let regional = active
             .regional
             .as_mut()
-            .filter(|current| current.token == regional.token)
+            .filter(|current| current.device_id == regional.device_id)
             .ok_or(CoreError::AuthenticationRequired)?;
         let mut permission = match renewed {
             Ok(permission) => permission,
@@ -655,9 +658,6 @@ impl AccountClient {
             return Err(CoreError::ProtocolIncompatible);
         }
         permission.renew_after = renewal::compute_renew_after(now, permission.expires_at);
-        // Access admits the signed permit exactly like the previous regional
-        // token: as the HTTP bearer and the WebSocket credential.
-        regional.token = permission.permit.clone();
         if regional.permission.as_ref().is_none_or(|installed| {
             if installed.revision != 0 || permission.revision != 0 {
                 installed.revision <= permission.revision
@@ -675,7 +675,6 @@ impl AccountClient {
     async fn renew_region(
         &self,
         identity: &DeviceIdentity,
-        regional_token: &str,
         credential: &str,
         target_origin: Option<&str>,
     ) -> CoreResult<RegionalPermission> {
@@ -700,7 +699,7 @@ impl AccountClient {
             .json(&Device {
                 device_id: &identity.device_id,
                 device_identity_key: URL_SAFE_NO_PAD.encode(identity.key.public_key()),
-                credential_digest: token_digest(regional_token),
+                credential_digest: token_digest(credential),
             })
             .send()
             .await
@@ -720,7 +719,7 @@ impl AccountClient {
             challenge.challenge_id,
             identity.device_id,
             hex::encode(nonce),
-            hex::encode(Sha256::digest(regional_token.as_bytes())),
+            hex::encode(Sha256::digest(credential.as_bytes())),
         );
         let proof =
             URL_SAFE_NO_PAD.encode(identity.key.signing().sign(signed.as_bytes()).as_bytes());
@@ -1617,6 +1616,9 @@ async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T>
         _ if status == StatusCode::UPGRADE_REQUIRED => CoreError::ProtocolIncompatible,
         Some("authorization_expired") => CoreError::AuthorizationExpired,
         Some("step_up_required") => CoreError::AuthenticationRequired,
+        Some("device_conflict") => {
+            CoreError::Conflict("session Device or credential differs".into())
+        }
         Some("intent_conflict") => {
             CoreError::Conflict("the operation belongs to a different pairing intent".into())
         }

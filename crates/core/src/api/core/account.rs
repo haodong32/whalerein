@@ -214,10 +214,14 @@ impl Core {
         base: Url,
         mut region: crate::account::native::RegionalSession,
     ) -> CoreResult<AccessClient> {
+        let permit = region
+            .permit()
+            .ok_or(CoreError::AuthenticationRequired)?
+            .to_owned();
         let (_, access_http, provider_http) = self.http_clients()?;
         Ok(AccessClient::with_clients(
             base,
-            Some(std::mem::take(&mut region.token)),
+            Some(permit),
             access_http,
             provider_http,
             self.diagnostics.clone(),

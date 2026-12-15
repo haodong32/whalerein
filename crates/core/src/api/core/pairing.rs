@@ -644,7 +644,10 @@ impl Core {
     ) -> CoreResult<crate::connection::ConnectionInput> {
         let config = self.require_config()?;
         let token = match &regional {
-            Some(session) => session.token.clone(),
+            Some(session) => session
+                .permit()
+                .ok_or(CoreError::AuthenticationRequired)?
+                .to_owned(),
             None => load_device_token(&self.options.secrets, &config.device_id)?
                 .ok_or(CoreError::NotPaired)?,
         };
@@ -663,9 +666,9 @@ impl Core {
                 Box::pin(async move {
                     match core.cloud_transport().await {
                         Ok(Some(session)) => match session.permission.as_ref() {
-                            Some(permit) if !session.token.is_empty() => {
+                            Some(permit) if !permit.permit.is_empty() => {
                                 crate::access::ws::PermitRefresh::Fresh {
-                                    token: session.token.clone(),
+                                    token: permit.permit.clone(),
                                     expires_at: permit.expires_at,
                                 }
                             }
