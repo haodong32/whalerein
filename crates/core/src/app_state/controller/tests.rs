@@ -1518,6 +1518,49 @@ async fn forgetting_a_device_clears_attachment_projections() {
 }
 
 #[tokio::test]
+async fn a_late_attachment_description_cannot_outlive_a_forgotten_identity() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.describe_entered = Some(Arc::clone(&entered));
+    backend.describe_release = Some(Arc::clone(&release));
+    backend.describe = Some(crate::app_state::backend::AttachmentDescriptor {
+        name: "old.txt".into(),
+        media_type: "text/plain".into(),
+        size: 3,
+        available: true,
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let describe = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::DescribeAttachment {
+                    session: SessionRef::new("host-old", "session-old"),
+                    attachment_ref: "att-old".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    describe
+        .await
+        .expect("describe task")
+        .expect("describe result");
+
+    assert!(
+        all(&controller).attachments.descriptors.is_empty(),
+        "a late metadata read must not restore the old identity's attachment"
+    );
+}
+
+#[tokio::test]
 async fn forgetting_a_device_stops_the_backend_host_monitor() {
     let backend = Arc::new(BarrierBackend::new());
     let controller = AppController::new(backend.clone());
@@ -2233,6 +2276,9 @@ struct BarrierBackend {
     sessions_entered: Option<Arc<tokio::sync::Notify>>,
     sessions_release: Option<Arc<tokio::sync::Notify>>,
     sessions: Option<crate::api::SessionList>,
+    describe_entered: Option<Arc<tokio::sync::Notify>>,
+    describe_release: Option<Arc<tokio::sync::Notify>>,
+    describe: Option<crate::app_state::backend::AttachmentDescriptor>,
     stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
     diagnostics_release: Option<Arc<tokio::sync::Notify>>,
@@ -2260,6 +2306,9 @@ impl BarrierBackend {
             sessions_entered: None,
             sessions_release: None,
             sessions: None,
+            describe_entered: None,
+            describe_release: None,
+            describe: None,
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
             diagnostics_release: None,
@@ -2343,6 +2392,25 @@ impl CoreBackend for BarrierBackend {
         self.stop_host_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })
+    }
+    fn describe_attachment(
+        &self,
+        _key: &crate::api::SessionKey,
+        _reference: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::AttachmentDescriptor>,
+    > {
+        let entered = self.describe_entered.clone();
+        let release = self.describe_release.clone();
+        let descriptor = self.describe.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            descriptor.ok_or(crate::api::CoreError::Unsupported)
+        })
     }
     fn load_session_capabilities(
         &self,

@@ -153,6 +153,7 @@ impl AppController {
         if known {
             return Ok(());
         }
+        let identity = self.shared.identity_child_token();
         match self
             .shared
             .backend
@@ -168,8 +169,11 @@ impl AppController {
                     size: descriptor.size,
                     available: descriptor.available,
                 };
-                self.shared
-                    .update(|state| state.attachments.remember_descriptor(view));
+                self.shared.update(|state| {
+                    if !identity.is_cancelled() {
+                        state.attachments.remember_descriptor(view);
+                    }
+                });
                 Ok(())
             }
             Err(error) => Err(AppError::from(error)),
@@ -177,10 +181,14 @@ impl AppController {
     }
 
     pub(super) async fn load_retained_operations(&self) -> AppResult<()> {
+        let identity = self.shared.identity_child_token();
         match self.shared.backend.load_retained_operations().await {
             Ok(operations) => {
-                self.shared
-                    .update(|state| state.shell.apply_retained_operations(operations));
+                self.shared.update(|state| {
+                    if !identity.is_cancelled() {
+                        state.shell.apply_retained_operations(operations);
+                    }
+                });
                 Ok(())
             }
             Err(error) => Err(AppError::from(error)),
@@ -191,6 +199,7 @@ impl AppController {
         if operation_id.is_empty() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        let identity = self.shared.identity_child_token();
         match self
             .shared
             .backend
@@ -198,8 +207,11 @@ impl AppController {
             .await
         {
             Ok(operation) => {
-                self.shared
-                    .update(|state| state.shell.apply_recovered_operation(operation));
+                self.shared.update(|state| {
+                    if !identity.is_cancelled() {
+                        state.shell.apply_recovered_operation(operation);
+                    }
+                });
                 Ok(())
             }
             Err(error) => Err(AppError::from(error)),
@@ -260,6 +272,7 @@ impl AppController {
     }
 
     pub(super) async fn load_cached_message_count(&self, session: &SessionRef) -> AppResult<()> {
+        let identity = self.shared.identity_child_token();
         let count = self
             .shared
             .backend
@@ -267,10 +280,12 @@ impl AppController {
             .await
             .map_err(AppError::from)?;
         self.shared.update(|state| {
-            state.shell.apply_cached_message(AppCachedMessageEvidence {
-                session: session.clone(),
-                count,
-            })
+            if !identity.is_cancelled() {
+                state.shell.apply_cached_message(AppCachedMessageEvidence {
+                    session: session.clone(),
+                    count,
+                })
+            }
         });
         Ok(())
     }
