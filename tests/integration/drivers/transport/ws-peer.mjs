@@ -2,13 +2,13 @@
 //
 // Modes:
 //   roundtrip <deviceId> <token> <hostId>
-//     Two Device connections: B subscribes its own device event lane, A
-//     publishes one opaque body, B receives the DELIVER, acknowledges it and
-//     verifies the body and correlation. Prints `ws-roundtrip-ok`.
+//     The granted Host publishes one sealed event to the Device event lane; the
+//     Device receives the DELIVER, acknowledges it and verifies the body.
+//     Prints `ws-roundtrip-ok`.
 //   deny <deviceId> <token> <hostId>
-//     A Device may not subscribe another principal's lanes: the subscribe ACK
-//     carries the forbidden status and the connection stays open, while a
-//     publish to that lane closes it.
+//     A Device may not subscribe another principal's lanes and may not publish
+//     its own event lane; a Host may not publish query/reply/notice lanes. Each
+//     refusal carries the forbidden status and the connection stays usable.
 //   probe <deviceId> <token> <hostId>
 //     A Host connection and a Device connection subscribe and publish on their
 //     own lanes, then both close cleanly.
@@ -17,7 +17,7 @@
 //
 // Only routing facts and stable status codes are printed; bodies are synthetic.
 
-import { connect, Type } from '../support/ws.mjs'
+import { connect, encodeEventEnvelope, Type } from '../support/ws.mjs'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 
@@ -35,9 +35,22 @@ function fail(message, code = 2) {
 async function roundtrip(deviceId, token, hostId) {
   const channel = `host/${hostId}/device/${deviceId}/event`
   const observer = await connect({ url, kind: 'device', id: deviceId, credential: token })
-  const publisher = await connect({ url, kind: 'device', id: deviceId, credential: token })
+  const publisher = await connect({
+    url,
+    kind: 'host',
+    id: hostId,
+    credential: process.env.WHALEREIN_TEST_HOST_CREDENTIAL,
+  })
   await observer.subscribe(channel)
-  const body = randomBytes(32)
+  // The Host may write the Host-to-Device data lanes only for a granted Device;
+  // the case seeds that grant. A Device may no longer publish its own event
+  // lane, so the round trip is Host-origin.
+  const body = encodeEventEnvelope({
+    hostId,
+    deviceId,
+    nonce: randomBytes(12),
+    ciphertext: randomBytes(32),
+  })
   await publisher.publish(channel, body)
   const delivered = await observer.waitFor((frame) => frame.type === Type.Deliver)
   if (delivered.channel !== channel || !delivered.body.equals(body)) {
@@ -72,7 +85,44 @@ async function deny(deviceId, token, hostId) {
     (frame) => frame.type === Type.Ack && frame.messageId === publishId,
   )
   if (refused.errorCode !== 1) fail(`foreign publish status ${refused.errorCode}`)
+
+  // A Device may subscribe its own event lane but may never publish it.
+  const eventId = client.nextMessageId()
+  client.send({
+    type: Type.Publish,
+    messageId: eventId,
+    channel: `host/${hostId}/device/${deviceId}/event`,
+    body: randomBytes(8),
+    deadlineMs: Date.now() + 10000,
+  })
+  const eventAck = await client.waitFor(
+    (frame) => frame.type === Type.Ack && frame.messageId === eventId,
+  )
+  if (eventAck.errorCode !== 1) fail(`device event publish status ${eventAck.errorCode}`)
   client.close()
+
+  // A Host may not publish the server-origin and device-origin lanes.
+  const host = await connect({
+    url,
+    kind: 'host',
+    id: hostId,
+    credential: process.env.WHALEREIN_TEST_HOST_CREDENTIAL,
+  })
+  for (const lane of ['query', 'reply', 'notice']) {
+    const messageId = host.nextMessageId()
+    host.send({
+      type: Type.Publish,
+      messageId,
+      channel: `host/${hostId}/device/${deviceId}/${lane}`,
+      body: randomBytes(8),
+      deadlineMs: Date.now() + 10000,
+    })
+    const ack = await host.waitFor(
+      (frame) => frame.type === Type.Ack && frame.messageId === messageId,
+    )
+    if (ack.errorCode !== 1) fail(`host ${lane} publish status ${ack.errorCode}`)
+  }
+  host.close()
   console.log('ws-deny-ok')
 }
 

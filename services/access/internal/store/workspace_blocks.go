@@ -184,7 +184,10 @@ func (s *Store) DropExpiredWorkspaceBlocks(ctx context.Context, now time.Time) (
 }
 
 // ActiveWorkspaceDeviceIDs lists the device principals with a live grant in one
-// workspace. Hosts are deliberately absent: a relay block never cuts a Host.
+// workspace, plus devices that hold an unexpired, unrevoked permit session in
+// it. Migrated Hosts have no local grant row, so the session fallback is what
+// lets a workspace block kick those Devices. Hosts are deliberately absent: a
+// relay block never cuts a Host.
 func (s *Store) ActiveWorkspaceDeviceIDs(ctx context.Context, workspaceID string) ([]string, error) {
 	if s == nil || s.db == nil {
 		return nil, ErrUnavailable
@@ -193,10 +196,17 @@ func (s *Store) ActiveWorkspaceDeviceIDs(ctx context.Context, workspaceID string
 		return nil, nil
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT DISTINCT g.device_id
-		FROM grant_authority g JOIN external_enrollments e ON e.host_id = g.host_id
-		WHERE e.workspace_id=?1 AND g.active
-		ORDER BY g.device_id`, workspaceID)
+		SELECT device_id FROM (
+			SELECT g.device_id
+			FROM grant_authority g JOIN external_enrollments e ON e.host_id = g.host_id
+			WHERE e.workspace_id=?1 AND g.active
+			UNION
+			SELECT s.device_id
+			FROM device_sessions s
+			WHERE s.workspace_id=?1 AND NOT s.revoked AND s.expires_at>(unixepoch()*1000)
+				AND s.device_id IS NOT NULL AND s.device_id<>''
+		)
+		ORDER BY device_id`, workspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("list workspace devices: %w", err)
 	}

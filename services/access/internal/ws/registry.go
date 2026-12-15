@@ -2,11 +2,14 @@ package ws
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
+
+const devicePresencePrefix = "presence/device/"
 
 // Registry owns live connections, channel subscriptions and presence.
 //
@@ -28,6 +31,13 @@ type Registry struct {
 	// presenceObserver receives every connectivity transition so the transport
 	// stays the one liveness source for auth, limits and control heartbeats.
 	presenceObserver func(Principal, Ref, bool)
+	// presenceGrant gates a bound Host's direct presence push on a live Device
+	// grant. A nil checker fails closed: no grant means no push.
+	presenceGrant func(hostID, deviceID string) bool
+	// fences advances whenever a durable grant scope is dropped. A subscription
+	// that was authorized from a cached allow fails when the fence moved, so a
+	// revocation cannot race a cached subscribe.
+	fences map[string]uint64
 	// connectionObserver receives every admitted connection and every close, so
 	// per-connection state (the query lane's connection binding) is recorded
 	// even when the principal already had another live connection.
@@ -44,6 +54,7 @@ func newRegistry() *Registry {
 		connChannels: map[*Conn]map[string]struct{}{},
 		hosts:        map[string]int{},
 		devices:      map[string]int{},
+		fences:       map[string]uint64{},
 		subChanged:   make(chan struct{}),
 	}
 }
@@ -70,6 +81,7 @@ func (r *Registry) add(conn *Conn) bool {
 	r.mu.Lock()
 	wasOnline := r.onlineLocked(conn.principal)
 	r.conns[conn] = struct{}{}
+	conn.fence = r.fences[principalKey(conn.principal)]
 	switch conn.principal.Kind {
 	case KindHost:
 		r.hosts[conn.principal.HostID]++
@@ -188,16 +200,53 @@ func (r *Registry) remove(conn *Conn) bool {
 }
 
 // subscribe adds one connection to a channel. It reports false when the
-// per-connection subscription bound would be exceeded.
-func (r *Registry) subscribe(conn *Conn, channel string) bool {
+// per-connection subscription bound would be exceeded, and reports fenced when
+// a durable revocation advanced the principal's fence after the caller's
+// authorization decision. The fence check runs under the registry lock that
+// DropHostScope holds, so a cached allow cannot install a subscription across
+// the revocation.
+func (r *Registry) subscribe(conn *Conn, channel string) (ok bool, fenced bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if conn.fence != r.fences[principalKey(conn.principal)] {
+		return false, true
+	}
 	if len(r.connChannels[conn]) >= maxSubscriptions {
-		return false
+		return false, false
 	}
 	r.addChannelLocked(conn, channel)
 	r.notifySubscribersLocked()
+	return true, false
+}
+
+// fenceEpoch snapshots the current fence for one principal. A durable
+// authorization check captures it before the check and commits only when the
+// fence did not move, so a revocation during the check cannot be hidden by a
+// later cached allow.
+func (r *Registry) fenceEpoch(principal Principal) uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.fences[principalKey(principal)]
+}
+
+// commitFence marks the connection as authorized at one fence epoch. It reports
+// false when a revocation advanced the fence while the durable check ran.
+func (r *Registry) commitFence(conn *Conn, expected uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := principalKey(conn.principal)
+	if r.fences[key] != expected {
+		return false
+	}
+	conn.fence = expected
 	return true
+}
+
+// setPresenceGrant installs the bound-Host presence grant gate.
+func (r *Registry) setPresenceGrant(check func(hostID, deviceID string) bool) {
+	r.mu.Lock()
+	r.presenceGrant = check
+	r.mu.Unlock()
 }
 
 func (r *Registry) unsubscribe(conn *Conn, channel string) {
@@ -225,13 +274,19 @@ func (r *Registry) publishWithCode(channel string, body []byte, correlation stri
 	r.publishFromWithCode(Publisher{}, channel, body, correlation, reliable, deadline, errorCode)
 }
 
-// publishAcknowledged publishes one reliable message and reports whether every
-// current subscriber acknowledged it before ctx ended. An empty subscriber set
-// is a failed delivery: a reliable publish without a receiver is lost.
+// publishAcknowledged publishes one reliable message and reports whether the
+// target peer acknowledged it before ctx ended. An empty subscriber set is a
+// failed delivery: a reliable publish without a receiver is lost.
+//
+// A Host may briefly hold two sockets during a reconnect, and both
+// auto-subscribe to host/<id>/request. Waiting for every duplicate would turn a
+// healthy ACK into a timeout, so host delivery targets the single
+// newest-generation connection and returns on its first ACK.
 func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
 	var subscribers []*Conn
 	for {
 		r.mu.RLock()
+		subscribers = subscribers[:0]
 		for conn := range r.channels[channel] {
 			subscribers = append(subscribers, conn)
 		}
@@ -247,8 +302,9 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 		case <-waitCh:
 		}
 	}
+	subscribers = newestHostSubset(subscribers)
 	type ackWait struct {
-		ack    <-chan struct{}
+		ack    <-chan bool
 		closed <-chan struct{}
 	}
 	acks := make([]ackWait, 0, len(subscribers))
@@ -265,16 +321,39 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 	if len(subscribers) > 0 && len(acks) == 0 {
 		return false
 	}
+	// Return on the first valid ACK; the target set is one connection for a
+	// Host lane and the documented fan-out otherwise.
 	for _, wait := range acks {
 		select {
-		case <-wait.ack:
+		case acknowledged := <-wait.ack:
+			return acknowledged
 		case <-wait.closed:
 			return false
 		case <-ctx.Done():
 			return false
 		}
 	}
-	return true
+	return false
+}
+
+// newestHostSubset keeps only the highest-generation Host connection when the
+// subscriber set contains Hosts. Other principals keep the documented fan-out.
+func newestHostSubset(subscribers []*Conn) []*Conn {
+	var newest *Conn
+	hasHost := false
+	for _, conn := range subscribers {
+		if conn.principal.Kind != KindHost {
+			continue
+		}
+		hasHost = true
+		if newest == nil || conn.id > newest.id {
+			newest = conn
+		}
+	}
+	if !hasHost || newest == nil {
+		return subscribers
+	}
+	return []*Conn{newest}
 }
 
 // publishFrom is publish with the authenticated publisher of an inbound
@@ -330,6 +409,9 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 		body = []byte{1}
 	}
 	deadline := time.Now().Add(30 * time.Second)
+	// Presence is best effort: a reliable frame is dropped, not retried, when a
+	// slow peer's queue is full. A reconnecting subscriber learns the current
+	// state from its next handshake rather than from a snapshot replay.
 	for _, channel := range channels {
 		r.publish(channel, body, "", true, deadline)
 	}
@@ -337,6 +419,7 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 		channel := DevicePresenceChannel(principal.DeviceID)
 		r.mu.RLock()
 		subscribed := r.channels[channel]
+		grantCheck := r.presenceGrant
 		var targets []*Conn
 		for conn := range r.conns {
 			if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
@@ -348,6 +431,15 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 			targets = append(targets, conn)
 		}
 		r.mu.RUnlock()
+		if len(targets) == 0 {
+			return
+		}
+		// A bound Host may observe a Device's presence only while it still holds
+		// an active grant. The subscription path applies the same gate; this
+		// direct push needs it too.
+		if grantCheck == nil || !grantCheck(principal.HostID, principal.DeviceID) {
+			return
+		}
 		for _, conn := range targets {
 			conn.deliver(channel, body, "", true, deadline, 0)
 		}
@@ -382,7 +474,8 @@ func (r *Registry) PrincipalConnections(principal Principal) int {
 }
 
 // DropHostScope removes every subscription to one Host's channels for the
-// matching principals. A revoked grant must stop deliveries immediately even
+// matching principals, including a Host's per-Device presence subscription for
+// a revoked Device grant. A revoked grant must stop deliveries immediately even
 // though the socket stays open for other Hosts.
 func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int {
 	prefix := "host/" + hostID + "/"
@@ -390,18 +483,39 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 	defer r.mu.Unlock()
 	// A connection that only warmed the publish-authorization cache is not a
 	// subscriber, but its cached allow must still die with the durable fence.
+	// The Host that owns the dropped scope also loses its cached decisions:
+	// otherwise a Host could publish on a revoked Device's data lane from its
+	// five-second cache, and every connection bound to that Host could reuse a
+	// cached decision about the dropped scope.
 	for conn := range r.conns {
-		if match(conn.principal) {
-			conn.invalidateAuth()
+		scoped := hostID != "" && conn.principal.HostID == hostID
+		if !match(conn.principal) && !scoped {
+			continue
 		}
+		if match(conn.principal) {
+			// Advancing the principal fence invalidates any in-flight cached
+			// allow; subscribe compares the fence under this same lock.
+			r.fences[principalKey(conn.principal)]++
+		}
+		conn.invalidateAuth()
 	}
 	dropped := 0
 	for channel, subscribers := range r.channels {
-		if len(channel) <= len(prefix) || channel[:len(prefix)] != prefix {
+		hostScope := len(channel) > len(prefix) && channel[:len(prefix)] == prefix
+		// Presence subscriptions are keyed by Device, not by Host, so the Host
+		// scope prefix does not see them. Synthesize the Device principal from
+		// the channel name and ask the same revocation predicate.
+		presenceDevice := strings.TrimPrefix(channel, devicePresencePrefix)
+		presenceScope := presenceDevice != "" && presenceDevice != channel
+		if !hostScope && !presenceScope {
 			continue
 		}
 		for conn := range subscribers {
-			if !match(conn.principal) {
+			drop := hostScope && match(conn.principal)
+			if !drop && presenceScope && conn.principal.Kind == KindHost && conn.principal.HostID == hostID {
+				drop = match(Principal{Kind: KindDevice, DeviceID: presenceDevice})
+			}
+			if !drop {
 				continue
 			}
 			delete(subscribers, conn)
@@ -439,16 +553,25 @@ func (r *Registry) ConnectedDeviceIDs() map[string]bool {
 	return out
 }
 
-// HostConnection returns one live connection ref for a Host.
+// HostConnection returns the live connection ref for a Host. When a duplicate
+// exists during a reconnect overlap, the highest connection generation wins so
+// readiness and budget advertisements cannot regress.
 func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	var newest *Conn
 	for conn := range r.conns {
-		if conn.principal.Kind == KindHost && conn.principal.HostID == hostID {
-			return conn.ref(), true
+		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID {
+			continue
+		}
+		if newest == nil || conn.id > newest.id {
+			newest = conn
 		}
 	}
-	return Ref{}, false
+	if newest == nil {
+		return Ref{}, false
+	}
+	return newest.ref(), true
 }
 
 // HostScopeConnection returns the admitted Host connection identity so

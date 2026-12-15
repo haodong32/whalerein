@@ -230,8 +230,6 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 		Transport:      config.DefaultTransportEffective(),
 		PublishTimeout: 200 * time.Millisecond,
 	})
-	srv.SetTransport(config.DefaultTransportEffective())
-
 	q := &stubQueryHandler{}
 	ss := &stubSelfStatusHandler{}
 	rl := &stubRequestLaneHandler{}

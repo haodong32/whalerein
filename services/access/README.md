@@ -38,19 +38,14 @@ SQLite or the WebSocket data plane directly. No other Access node shares its sto
 
 ## Local SQLite schema
 
-All Access replicas must run the same version during a schema upgrade. Stop old
-replicas before applying migration 008 and start only versions that enforce its
-pairing fences; older binaries do not honor those fences. The migration invalidates
-unfinished pre-upgrade pairing intents whose ordering cannot be proven; clients
-must use a fresh invitation after receiving the explicit invalidation response.
-Already committed pairing receipts keep their existing recovery rules.
-
-Before migration 010, stop all older Access processes; older code does not
-verify the durable COMMIT binding before trusting Host confirmation. Do not
-run old and new Access binaries together. The migration ledger prevents an
-older binary from starting against the newer schema. There is no lossless
-downgrade procedure for the new proof state; do not remove the migration or
-proof columns to bypass that check.
+Access applies one squashed, checksummed, apply-once schema
+(`internal/store/migrations_sqlite/001_schema.sql`). This is a hard cutover: a
+node database created before the WebSocket cutover has a different checksum and
+is refused at startup with an explicit rebuild instruction. Stop the node,
+delete the SQLite file, let Access create the new schema, then let every paired
+Device re-authenticate. A node database is never migrated or downgraded in
+place, and old and new Access binaries must not run against the same file. See
+[the database rebuild section](../../docs/deploy.md#node-database-rebuild-for-the-websocket-cutover).
 
 Pairing admission checks the original invitation, pending intent and COMMIT
 deadlines again after Host replies and database lock waits. Its final transaction
@@ -59,7 +54,7 @@ preserves its earlier Access observation. A clock that runs ahead can cause earl
 the check does not promise that the physical database commit finishes before the
 deadline.
 
-Migration 010 also records whether request/result bodies have been cleared.
+The schema also records whether request/result bodies have been cleared.
 New rows start uncleared; expiry cleanup marks every eligible row even when both
 bodies were already empty. Older rows have unknown retention history. A legacy
 row with a nonempty request body can still accept an in-deadline result; when

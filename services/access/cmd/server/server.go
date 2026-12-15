@@ -141,7 +141,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		PublishTimeout: cfg.WS.PublishTimeout.D(),
 		Metrics:        metrics,
 		Masker:         masker,
-		Observation:    sink,
 	})
 	readiness := diagnostics.NewReadiness()
 
