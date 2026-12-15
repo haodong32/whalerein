@@ -1456,7 +1456,8 @@ impl DeviceWsClient {
                     match update {
                         Some(PermitRefresh::Fresh { token, expires_at }) => {
                             self.set_permit_expiry(expires_at);
-                            if !token.is_empty() && token != self.current_token() {
+                            let changed = !token.is_empty() && token != self.current_token();
+                            if changed {
                                 self.replace_token(token.clone());
                                 if self.send_reauth(&mut sink, &token).await.is_err() {
                                     return disconnected_from(
@@ -1465,10 +1466,17 @@ impl DeviceWsClient {
                                     );
                                 }
                             }
-                            let now = crate::util::now_unix_ms() as u64 / 1_000;
+                            // An unchanged permit means the shared policy has
+                            // not minted yet: keep the bounded retry cadence.
+                            // A new permit arms the next TTL/3 schedule.
                             renew_at = Some(
                                 tokio::time::Instant::now()
-                                    + permit_renew_delay(expires_at, now),
+                                    + if changed {
+                                        let now = crate::util::now_unix_ms() as u64 / 1_000;
+                                        permit_renew_delay(expires_at, now)
+                                    } else {
+                                        PERMIT_RENEW_RETRY
+                                    },
                             );
                         }
                         Some(PermitRefresh::Rejected) => {
