@@ -74,7 +74,7 @@ type Store interface {
 
 // Broker publishes one HostRequest after the transaction commits, the exact
 // cancellation notice and one packet-sized RequestStateNotice.
-type Broker interface {
+type Transport interface {
 	PublishRequest(ctx context.Context, hostID string, request *whalereinv1.HostRequest) error
 	PublishPresence(ctx context.Context, hostID string, payload []byte) error
 	PublishDeviceNotice(ctx context.Context, hostID, deviceID string, notice *whalereinv1.RequestStateNotice) error
@@ -145,7 +145,7 @@ type DeviceSessionStore interface {
 type Dependencies struct {
 	Sessions    DeviceSessionStore
 	Store       Store
-	Broker      Broker
+	Transport   Transport
 	Presence    Presence
 	Grants      GrantAuthority
 	Payloads    PayloadChecker
@@ -161,7 +161,7 @@ type Dependencies struct {
 type Service struct {
 	sessions    DeviceSessionStore
 	store       Store
-	broker      Broker
+	transport   Transport
 	presence    Presence
 	grants      GrantAuthority
 	payloads    PayloadChecker
@@ -195,8 +195,8 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Store == nil {
 		return nil, errors.New("requests: store is required")
 	}
-	if deps.Broker == nil {
-		return nil, errors.New("requests: broker is required")
+	if deps.Transport == nil {
+		return nil, errors.New("requests: transport is required")
 	}
 	if deps.Presence == nil {
 		return nil, errors.New("requests: presence is required")
@@ -237,7 +237,7 @@ func New(deps Dependencies) (*Service, error) {
 	return &Service{
 		store:       deps.Store,
 		sessions:    deps.Sessions,
-		broker:      deps.Broker,
+		transport:   deps.Transport,
 		presence:    deps.Presence,
 		grants:      deps.Grants,
 		payloads:    deps.Payloads,

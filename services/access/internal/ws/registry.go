@@ -74,6 +74,18 @@ func (r *Registry) add(conn *Conn) {
 		}
 	case KindDevice:
 		r.devices[conn.principal.DeviceID]++
+		if conn.principal.HostID != "" && conn.principal.DeviceID != "" {
+			// A Device bound to one Host via ?host_id=<id> at handshake time
+			// auto-subscribes all of its fixed inbound channels immediately,
+			// avoiding 7 SUBSCRIBE frames and an extra confirmation RTT.
+			for _, ch := range deviceFixedChannels(conn.principal.HostID, conn.principal.DeviceID) {
+				if r.channels[ch] == nil {
+					r.channels[ch] = map[*Conn]struct{}{}
+				}
+				r.channels[ch][conn] = struct{}{}
+			}
+			r.notifySubscribersLocked()
+		}
 	}
 	observer := r.presenceObserver
 	connectionObserver := r.connectionObserver
@@ -92,6 +104,18 @@ func hostFixedChannels(hostID string) []string {
 		"host/" + hostID + "/request",
 		"host/" + hostID + "/svc/self-status/request",
 		"presence/" + hostID,
+	}
+}
+
+func deviceFixedChannels(hostID, deviceID string) []string {
+	return []string{
+		DeviceEventChannel(hostID, deviceID),
+		DeviceNoticeChannel(hostID, deviceID),
+		DeviceReplyChannel(hostID, deviceID),
+		DeviceReceiptChannel(hostID, deviceID),
+		DeviceStateChannel(hostID, deviceID),
+		DeviceHeartbeatAckChannel(hostID, deviceID),
+		"host/" + hostID + "/device/" + deviceID + "/live",
 	}
 }
 

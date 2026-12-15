@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use whalerein_hub::cloud::BrokerCredential;
+use whalerein_hub::cloud::RelayCredential;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::Diagnostics;
 use whalerein_hub::transport::crypto::HostIdentity;
@@ -54,7 +54,7 @@ impl TransportStart {
 pub(super) fn start(
     hub: &Arc<Hub>,
     identity: &HostIdentity,
-    cloud: Option<&BrokerCredential>,
+    cloud: Option<&RelayCredential>,
     standalone_relay: Option<&str>,
     installation_id: &str,
     diagnostics: &Arc<Diagnostics>,
@@ -201,7 +201,7 @@ mod tests {
     use super::{resolve_host_id, TransportStart};
     use std::sync::Arc;
 
-    use whalerein_hub::cloud::BrokerCredential;
+    use whalerein_hub::cloud::RelayCredential;
     use whalerein_hub::observe::metrics::HubMetrics;
     use whalerein_hub::observe::Diagnostics;
     use whalerein_hub::transport::crypto::HostIdentity;
@@ -231,7 +231,7 @@ mod tests {
 
         fn start(
             &self,
-            cloud: Option<&BrokerCredential>,
+            cloud: Option<&RelayCredential>,
             relay: Option<&str>,
             installation: &str,
         ) -> TransportStart {
@@ -250,8 +250,8 @@ mod tests {
     /// Thirty-two zero bytes in standard base64.
     const VALID_AUTHORITY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
-    fn credential() -> BrokerCredential {
-        BrokerCredential {
+    fn credential() -> RelayCredential {
+        RelayCredential {
             ws_url: "ws://127.0.0.1:8443".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),

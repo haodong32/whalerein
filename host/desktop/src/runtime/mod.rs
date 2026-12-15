@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use whalerein_hub::cloud::BrokerCredential;
+use whalerein_hub::cloud::RelayCredential;
 use whalerein_hub::observe::health::{HealthProbe, HealthServer};
 use whalerein_hub::observe::logging::{self, LogFields, LoggingConfig, LoggingGuard};
 use whalerein_hub::observe::metrics::HubMetrics;
@@ -105,7 +105,7 @@ impl Runtime {
     pub(crate) fn start(
         hub: Arc<Hub>,
         identity: Arc<HostIdentity>,
-        cloud: Option<BrokerCredential>,
+        cloud: Option<RelayCredential>,
         installation_id: &str,
         standalone_relay: Option<&str>,
     ) -> Arc<Self> {
@@ -127,7 +127,7 @@ impl Runtime {
     pub(crate) async fn start_async(
         hub: Arc<Hub>,
         identity: Arc<HostIdentity>,
-        cloud: Option<BrokerCredential>,
+        cloud: Option<RelayCredential>,
         installation_id: &str,
         standalone_relay: Option<&str>,
     ) -> Arc<Self> {
@@ -178,7 +178,7 @@ impl Runtime {
 
     fn start_relay(
         self: &Arc<Self>,
-        cloud: Option<&BrokerCredential>,
+        cloud: Option<&RelayCredential>,
         standalone_relay: Option<&str>,
         installation_id: &str,
     ) -> Result<(), String> {
@@ -260,7 +260,7 @@ impl Runtime {
     pub(crate) async fn reconfigure(
         self: &Arc<Self>,
         installation_id: &str,
-        cloud: Option<&BrokerCredential>,
+        cloud: Option<&RelayCredential>,
         standalone_relay: Option<&str>,
     ) -> Result<(), String> {
         let (authority, mode) = match cloud {
@@ -646,8 +646,8 @@ mod tests {
         .await
     }
 
-    fn test_credential(broker: SocketAddr) -> BrokerCredential {
-        BrokerCredential {
+    fn test_credential(broker: SocketAddr) -> RelayCredential {
+        RelayCredential {
             ws_url: format!("ws://{broker}"),
             username: "host".to_string(),
             password: "secret".to_string(),
@@ -1030,7 +1030,7 @@ mod tests {
         // A Cloud credential that cannot be turned into a relay route: the URL
         // scheme is unsupported, so transport composition fails before a router
         // exists.
-        let credential = BrokerCredential {
+        let credential = RelayCredential {
             ws_url: "https://broker.invalid".to_string(),
             ..test_credential(SocketAddr::from(([127, 0, 0, 1], 1)))
         };

@@ -73,7 +73,7 @@ type Store interface {
 	RevokeGrantGeneration(ctx context.Context, hostID, deviceID string, grantGeneration uint64, at time.Time) (bool, error)
 	SetHostAuthorizationKey(ctx context.Context, hostID string, publicKey []byte) error
 	HostAuthorizationKey(ctx context.Context, hostID string) ([]byte, error)
-	HostBrokerCredential(ctx context.Context, hostID string) (store.EnrollmentCredential, error)
+	HostRelayCredential(ctx context.Context, hostID string) (store.EnrollmentCredential, error)
 	PendingRevocations(ctx context.Context, hostID string) ([]store.Revocation, error)
 	MarkRevocationsReplayed(ctx context.Context, hostID string, deviceIDs []string, revokedBefore, at time.Time, generations map[string]uint64) error
 	// Enrollment reads the managed Host enrollment generation used to decide
@@ -395,15 +395,15 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 	}
 	// A managed Host authenticates with the per-enrollment credential hash.
 	// A disabled or unknown enrollment never falls back to another secret.
-	credential, err := s.store.HostBrokerCredential(ctx, hostID)
+	credential, err := s.store.HostRelayCredential(ctx, hostID)
 	switch {
 	case err == nil:
 		if credential.DisabledAt != nil || credential.State == "enrollment_disabled" {
 			return ErrUnauthorized
 		}
 		presented := HashToken(password)
-		if len(credential.BrokerCredentialHash) != sha256.Size ||
-			subtle.ConstantTimeCompare(presented, credential.BrokerCredentialHash) != 1 {
+		if len(credential.RelayCredentialHash) != sha256.Size ||
+			subtle.ConstantTimeCompare(presented, credential.RelayCredentialHash) != 1 {
 			return ErrUnauthorized
 		}
 	case errors.Is(err, store.ErrNotFound):

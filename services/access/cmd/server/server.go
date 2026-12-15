@@ -361,11 +361,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 
 	requestDeps := requests.Dependencies{
-		Store:    db,
-		Broker:   wsServer,
-		Presence: wsServer,
-		Grants:   db,
-		Payloads: stager,
+		Store:     db,
+		Transport: wsServer,
+		Presence:  wsServer,
+		Grants:    db,
+		Payloads:  stager,
 		Config: requests.Config{
 			SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
 			ProtocolVersion:          cfg.Protocol.Version,

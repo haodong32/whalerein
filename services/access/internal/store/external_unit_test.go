@@ -447,7 +447,7 @@ func TestNewOperationIDIsUniqueAndPrefixed(t *testing.T) {
 	}
 }
 
-func TestHostBrokerCredentialLoadsOnlyTheHashAndLifecycle(t *testing.T) {
+func TestHostRelayCredentialLoadsOnlyTheHashAndLifecycle(t *testing.T) {
 	disabled := time.Now().UTC()
 	db := &fakeDB{t: t, queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
 		if !strings.Contains(sql, "FROM external_enrollments") || args[0] != "host-1" {
@@ -455,17 +455,17 @@ func TestHostBrokerCredentialLoadsOnlyTheHashAndLifecycle(t *testing.T) {
 		}
 		return externalRow{values: []any{"host-1", []byte("hash"), "enrollment_disabled", &disabled}}
 	}}
-	credential, err := newStore(db).HostBrokerCredential(context.Background(), "host-1")
+	credential, err := newStore(db).HostRelayCredential(context.Background(), "host-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if credential.HostID != "host-1" || string(credential.BrokerCredentialHash) != "hash" ||
+	if credential.HostID != "host-1" || string(credential.RelayCredentialHash) != "hash" ||
 		credential.State != "enrollment_disabled" || credential.DisabledAt == nil {
 		t.Fatalf("unexpected credential %+v", credential)
 	}
 	if _, err := newStore(&fakeDB{t: t, queryRowFn: func(context.Context, string, ...any) pgx.Row {
 		return externalRow{err: pgx.ErrNoRows}
-	}}).HostBrokerCredential(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+	}}).HostRelayCredential(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 }

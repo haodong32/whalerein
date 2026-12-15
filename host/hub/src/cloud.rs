@@ -25,7 +25,7 @@ pub struct CloudEnrollmentConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct BrokerCredential {
+pub struct RelayCredential {
     pub ws_url: String,
     pub username: String,
     pub password: String,
@@ -43,9 +43,9 @@ pub struct BrokerCredential {
     pub operation_id: String,
 }
 
-impl std::fmt::Debug for BrokerCredential {
+impl std::fmt::Debug for RelayCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BrokerCredential")
+        f.debug_struct("RelayCredential")
             .field("username", &self.username)
             .field("region", &self.region)
             .field("operation_id", &self.operation_id)
@@ -114,7 +114,7 @@ pub struct CloudEnrollment {
     identity: HostIdentity,
 }
 
-impl BrokerCredential {
+impl RelayCredential {
     pub fn authority(&self) -> String {
         format!("cloud:{}:{}", self.workspace_id, self.region)
     }
@@ -175,7 +175,7 @@ impl CloudEnrollment {
         &self,
         bearer: &str,
         expected_workspace: &str,
-    ) -> Result<BrokerCredential, CloudError> {
+    ) -> Result<RelayCredential, CloudError> {
         let signing_key = self.identity.authorization_public_key();
         let pq_key = self.identity.pq_public_key();
         let subject = format!("{}:{}", self.config.host_id, URL_SAFE_NO_PAD.encode(pq_key));
@@ -267,7 +267,7 @@ impl CloudEnrollment {
         &self,
         payload: &Value,
         expected_workspace: &str,
-    ) -> Result<BrokerCredential, CloudError> {
+    ) -> Result<RelayCredential, CloudError> {
         let authorization = &payload["authorization"];
         let route = &payload["route"];
         let access_origin = string_field(route, "accessOrigin")?;
@@ -379,7 +379,7 @@ impl CloudEnrollment {
                 "Access broker credential Host does not match".into(),
             ));
         }
-        Ok(BrokerCredential {
+        Ok(RelayCredential {
             ws_url: string_field(credential, "wsUrl")?.into(),
             username: string_field(credential, "username")?.into(),
             password: password.into(),

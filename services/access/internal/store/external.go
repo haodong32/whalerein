@@ -96,10 +96,10 @@ type ExternalEnrollment struct {
 // EnrollmentCredential is the broker admission record for one enrolled Host.
 // Only the hash is stored; plaintext never enters this row.
 type EnrollmentCredential struct {
-	HostID               string
-	BrokerCredentialHash []byte
-	State                string
-	DisabledAt           *time.Time
+	HostID              string
+	RelayCredentialHash []byte
+	State               string
+	DisabledAt          *time.Time
 }
 
 // EnrollHost records one Host enrollment.
@@ -447,21 +447,21 @@ func loadEnrollment(ctx context.Context, q querier, hostID string) (ExternalEnro
 	return enrollment, nil
 }
 
-// HostBrokerCredential loads the credential hash and lifecycle state for
-// broker admission. It never loads plaintext and returns ErrNotFound when no
+// HostRelayCredential loads the credential hash and lifecycle state for
+// WebSocket admission. It never loads plaintext and returns ErrNotFound when no
 // external enrollment exists for the Host.
-func (s *Store) HostBrokerCredential(ctx context.Context, hostID string) (EnrollmentCredential, error) {
+func (s *Store) HostRelayCredential(ctx context.Context, hostID string) (EnrollmentCredential, error) {
 	var credential EnrollmentCredential
 	err := s.db.QueryRow(ctx, `
 		SELECT host_id, broker_credential_hash, state, disabled_at
 		FROM external_enrollments WHERE host_id = ?1`, hostID).Scan(
-		&credential.HostID, &credential.BrokerCredentialHash,
+		&credential.HostID, &credential.RelayCredentialHash,
 		&credential.State, &credential.DisabledAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EnrollmentCredential{}, ErrNotFound
 	}
 	if err != nil {
-		return EnrollmentCredential{}, fmt.Errorf("load host broker credential: %w", err)
+		return EnrollmentCredential{}, fmt.Errorf("load host relay credential: %w", err)
 	}
 	return credential, nil
 }

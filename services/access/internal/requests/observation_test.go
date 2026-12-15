@@ -34,7 +34,7 @@ func newObservedFixture(t *testing.T, sink *observation.Sink) *fixture {
 	t.Helper()
 	f := newFixture(t)
 	service, err := New(Dependencies{
-		Store: f.store, Broker: f.broker, Presence: f.presence, Grants: f.grants, Payloads: f.payloads,
+		Store: f.store, Transport: f.broker, Presence: f.presence, Grants: f.grants, Payloads: f.payloads,
 		Config: Config{
 			ProtocolVersion: 1, MaxTTL: time.Hour, ForwardInterval: time.Second,
 			Lease: 30 * time.Second, RetryInterval: 5 * time.Second, MaxAttempts: 3, BatchSize: 10,

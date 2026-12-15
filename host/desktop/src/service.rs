@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use whalerein_hub::cloud::{BrokerCredential, CloudEnrollment, CloudEnrollmentConfig};
+use whalerein_hub::cloud::{CloudEnrollment, CloudEnrollmentConfig, RelayCredential};
 use whalerein_hub::transport::crypto::HostIdentity;
 
 pub use crate::auth::SignInView;
@@ -125,7 +125,7 @@ fn credential_path(data_dir: &Path, environment: CloudEnvironment) -> PathBuf {
 pub fn save_credential(
     data_dir: &Path,
     environment: CloudEnvironment,
-    credential: &BrokerCredential,
+    credential: &RelayCredential,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(credential)
         .map_err(|_| "Cloud broker credential could not be encoded.".to_string())?;
@@ -136,9 +136,9 @@ pub fn read_credential(
     data_dir: &Path,
     environment: CloudEnvironment,
     workspace: &str,
-) -> Option<BrokerCredential> {
+) -> Option<RelayCredential> {
     let bytes = std::fs::read(credential_path(data_dir, environment)).ok()?;
-    let credential: BrokerCredential = serde_json::from_slice(&bytes).ok()?;
+    let credential: RelayCredential = serde_json::from_slice(&bytes).ok()?;
     (credential.environment == environment.as_str()
         && credential.service == environment.catalog().service
         && credential.workspace_id == workspace)
@@ -363,8 +363,8 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
 mod tests {
     use super::*;
 
-    fn credential(environment: CloudEnvironment, workspace: &str) -> BrokerCredential {
-        BrokerCredential {
+    fn credential(environment: CloudEnvironment, workspace: &str) -> RelayCredential {
+        RelayCredential {
             ws_url: "wss://broker.example.test:443".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),

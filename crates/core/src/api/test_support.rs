@@ -2840,6 +2840,30 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                 shared.ready.notify_waiters();
             }
             Some(crate::access::ws::FrameType::Publish) => {
+                if let Some(rest) = frame.channel.strip_prefix("host/") {
+                    if let Some((host_id, device_part)) = rest.split_once("/device/") {
+                        if let Some(device_id) = device_part.strip_suffix("/ready") {
+                            let mut state = shared.state.lock().unwrap();
+                            if let Some(conn) = state.connections.get_mut(&id) {
+                                for ch in [
+                                    crate::access::device_event_channel(host_id, device_id),
+                                    crate::access::device_notice_channel(host_id, device_id),
+                                    crate::access::device_reply_channel(host_id, device_id),
+                                    crate::access::device_receipt_channel(host_id, device_id),
+                                    crate::access::device_state_channel(host_id, device_id),
+                                    crate::access::device_heartbeat_ack_channel(host_id, device_id),
+                                    crate::access::device_live_channel(host_id, device_id),
+                                ] {
+                                    if !conn.filters.contains(&ch) {
+                                        conn.filters.push(ch);
+                                    }
+                                }
+                            }
+                            shared.ready.notify_waiters();
+                            continue;
+                        }
+                    }
+                }
                 if frame.channel.ends_with("/read") {
                     let Ok(request_id) = String::from_utf8(frame.correlation.clone()) else {
                         continue;
@@ -3152,34 +3176,16 @@ pub async fn next_frame_or_closed(peer: &mut TestWsPeer) -> Option<crate::access
     peer.frames.recv().await
 }
 
-/// Complete the device handshake: receive the ready advertisement and every
-/// subscription, then answer the subscription-confirming ping.
-pub async fn complete_device_handshake(peer: &mut TestWsPeer) -> Vec<(String, u16)> {
-    use tokio_tungstenite::tungstenite::Message as WsMessage;
-    let mut subscriptions = Vec::new();
+/// Complete the device handshake: wait for the ready advertisement. Access
+/// auto-subscribes all fixed device channels during the `?host_id=<id>` HTTP
+/// upgrade, so no SUBSCRIBE frames or confirming PING are sent.
+pub async fn complete_device_handshake(peer: &mut TestWsPeer) {
     loop {
         let frame = next_frame(peer).await;
-        match frame.kind {
-            Some(crate::access::ws::FrameType::Publish) if frame.channel.ends_with("/ready") => {}
-            Some(crate::access::ws::FrameType::Subscribe) => {
-                subscriptions.push((frame.channel, frame.flags));
-            }
-            Some(crate::access::ws::FrameType::Ping) => {
-                let pong = crate::access::ws::Frame {
-                    kind: Some(crate::access::ws::FrameType::Pong),
-                    ..Default::default()
-                }
-                .encode()
-                .expect("pong frame");
-                peer.out
-                    .send(WsMessage::Binary(pong.into()))
-                    .expect("pong send");
-                // The client sends every SUBSCRIBE before its confirming ping
-                // on one ordered connection, so the ping proves the full set
-                // is installed. The set is transport-owned and may grow.
-                return subscriptions;
-            }
-            _ => {}
+        if matches!(frame.kind, Some(crate::access::ws::FrameType::Publish))
+            && frame.channel.ends_with("/ready")
+        {
+            return;
         }
     }
 }

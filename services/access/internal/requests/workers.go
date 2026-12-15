@@ -95,7 +95,7 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				}
 			}
 		}
-		publish := func() error { return s.broker.PublishRequest(ctx, row.HostID, envelope) }
+		publish := func() error { return s.transport.PublishRequest(ctx, row.HostID, envelope) }
 		var err error
 		if s.sessions != nil {
 			err = s.sessions.PublishDuringDeviceSession(ctx, row.RequestID, publish)
@@ -317,7 +317,7 @@ func (s *Service) PublishDueNotices(ctx context.Context) error {
 		if reference := s.readableResultReference(ctx, row); reference != nil {
 			notice.ResultReference = reference
 		}
-		if err := s.broker.PublishDeviceNotice(ctx, row.HostID, row.DeviceID, notice); err != nil {
+		if err := s.transport.PublishDeviceNotice(ctx, row.HostID, row.DeviceID, notice); err != nil {
 			if s.metrics != nil {
 				s.metrics.NoticePublishRetry()
 			}
@@ -439,7 +439,7 @@ func (s *Service) ForwardDuePairingEvidence(ctx context.Context) error {
 			RelayVersion:    RelayEpoch,
 			DeviceSessionId: ev.SessionID,
 		}
-		publish := func() error { return s.broker.PublishRequest(ctx, ev.HostID, request) }
+		publish := func() error { return s.transport.PublishRequest(ctx, ev.HostID, request) }
 		if err := s.store.PublishDuringPairingEvidence(ctx, ev.RequestID, publish); err != nil {
 			if errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
 				continue

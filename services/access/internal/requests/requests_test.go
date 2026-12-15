@@ -310,7 +310,7 @@ func newFixture(t *testing.T) *fixture {
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 	ref := &fixture{store: fs, broker: broker, presence: presence, grants: grants, payloads: payloads, now: now}
 	service, err := New(Dependencies{
-		Store: fs, Broker: broker, Presence: presence, Grants: grants, Payloads: payloads,
+		Store: fs, Transport: broker, Presence: presence, Grants: grants, Payloads: payloads,
 		Config: Config{
 			ProtocolVersion: 1, MaxTTL: time.Hour, ForwardInterval: time.Second,
 			Lease: 30 * time.Second, RetryInterval: 5 * time.Second, MaxAttempts: 3, BatchSize: 10,
@@ -355,10 +355,10 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 	if _, err := New(Dependencies{Store: newFakeStore()}); err == nil {
 		t.Fatal("expected broker error")
 	}
-	if _, err := New(Dependencies{Store: newFakeStore(), Broker: &fakeBroker{}}); err == nil {
+	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeBroker{}}); err == nil {
 		t.Fatal("expected presence error")
 	}
-	if _, err := New(Dependencies{Store: newFakeStore(), Broker: &fakeBroker{}, Presence: &fakePresence{online: map[string]bool{}}}); err == nil {
+	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeBroker{}, Presence: &fakePresence{online: map[string]bool{}}}); err == nil {
 		t.Fatal("expected grant authority error")
 	}
 }
@@ -790,7 +790,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 
 func TestSubmitWithoutOptionalMetricsRecordsOfflineAcceptanceAndInvalidRequestFailure(t *testing.T) {
 	f := newFixture(t)
-	service, err := New(Dependencies{Store: f.store, Broker: f.broker, Presence: f.presence, Grants: f.grants, Config: f.service.cfg, Logger: f.service.logger, Masker: f.service.masker, Now: func() time.Time { return f.now }})
+	service, err := New(Dependencies{Store: f.store, Transport: f.broker, Presence: f.presence, Grants: f.grants, Config: f.service.cfg, Logger: f.service.logger, Masker: f.service.masker, Now: func() time.Time { return f.now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1097,9 +1097,9 @@ func TestNewRejectsMissingDependencies(t *testing.T) {
 		name string
 		deps Dependencies
 	}{
-		{"store", Dependencies{Broker: broker, Presence: presence}},
+		{"store", Dependencies{Transport: broker, Presence: presence}},
 		{"broker", Dependencies{Store: newFakeStore(), Presence: presence}},
-		{"presence", Dependencies{Store: newFakeStore(), Broker: broker}},
+		{"presence", Dependencies{Store: newFakeStore(), Transport: broker}},
 	} {
 		if _, err := New(tc.deps); err == nil {
 			t.Fatalf("missing %s accepted", tc.name)

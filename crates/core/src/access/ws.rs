@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
@@ -69,9 +69,6 @@ pub const FLAG_RELIABLE: u16 = 1;
 // Best-effort is the absence of the reliable bit; Access accepts only zero and
 // FLAG_RELIABLE in the frame header.
 pub const FLAG_BEST_EFFORT: u16 = 0;
-/// Repeated reliable deliveries are ignored for this long.
-const DEDUPE_WINDOW: Duration = Duration::from_secs(600);
-const DEDUPE_CAPACITY: usize = 4096;
 
 /// Frame types carried by the binary envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,25 +873,6 @@ impl DeviceWsClient {
         device_heartbeat_ack_channel(&self.host_id, &self.device_id)
     }
 
-    /// Every channel this connection subscribes to before it is usable. The
-    /// request reply lanes are installed before any durable call can be
-    /// published, so a receipt can never race its subscription.
-    ///
-    /// The frame flags are part of the wire contract: Access accepts only
-    /// `FLAG_RELIABLE` or `FLAG_BEST_EFFORT` (zero). Reliability is a property
-    /// of the channel name, so the live lane subscribes without the bit.
-    fn subscription_channels(&self) -> Vec<(String, u16)> {
-        vec![
-            (self.event_channel(), FLAG_RELIABLE),
-            (self.notice_channel(), FLAG_RELIABLE),
-            (self.reply_channel(), FLAG_RELIABLE),
-            (self.receipt_channel(), FLAG_RELIABLE),
-            (self.state_channel(), FLAG_RELIABLE),
-            (self.heartbeat_ack_channel(), FLAG_RELIABLE),
-            (self.live_channel(), FLAG_BEST_EFFORT),
-        ]
-    }
-
     fn request_handle(&self) -> Result<Arc<RequestHandle>, AccessError> {
         self.request_slot
             .get()
@@ -1237,28 +1215,13 @@ impl DeviceWsClient {
         if let Err(_error) = self.send_frame(&mut sink, ready).await {
             return disconnected_from(&AccessError::transport("WebSocket ready publish failed"));
         }
-        for (channel, flags) in self.subscription_channels() {
-            let subscribe = Frame {
-                kind: Some(FrameType::Subscribe),
-                flags,
-                message_id: next_message_id(),
-                channel,
-                ..Frame::default()
-            };
-            if self.send_frame(&mut sink, subscribe).await.is_err() {
-                return disconnected_from(&AccessError::transport("WebSocket subscribe failed"));
-            }
-        }
-        // Confirm the subscriptions with one immediate round trip. A PONG
-        // proves Access processed every preceding SUBSCRIBE on the same
-        // ordered connection, so a query can never race its reply channel.
-        if self
-            .send_frame(&mut sink, Frame::new(FrameType::Ping))
-            .await
-            .is_err()
-        {
-            return disconnected_from(&AccessError::transport("WebSocket ping failed"));
-        }
+        // Access auto-subscribes all fixed inbound device channels during the
+        // `?host_id=<id>` handshake, so the connection is usable immediately
+        // without sending 7 SUBSCRIBE frames or waiting an extra PING/PONG RTT.
+        self.diagnostics.record(DiagnosticKind::WsSubscribed);
+        on_state(WsConnectionEvent::Subscribed {
+            generation: *generation,
+        });
         let mut ping = tokio::time::interval_at(
             tokio::time::Instant::now() + self.settings.ping_interval,
             self.settings.ping_interval,
@@ -1270,8 +1233,6 @@ impl DeviceWsClient {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             timer
         });
-        let mut subscribed = false;
-        let mut dedupe = Deliveries::default();
         loop {
             if should_stop() {
                 let close = Frame::new(FrameType::Close);
@@ -1312,9 +1273,6 @@ impl DeviceWsClient {
                                 on_notice,
                                 on_reply,
                                 &mut sink,
-                                &mut dedupe,
-                                &mut subscribed,
-                                on_state,
                             ).await {
                                 FrameOutcome::Continue => {}
                                 FrameOutcome::Stop => {
@@ -1370,7 +1328,7 @@ impl DeviceWsClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn handle_frame<E, L, N, R, G>(
+    async fn handle_frame<E, L, N, R>(
         &self,
         frame: Frame,
         generation: u64,
@@ -1379,29 +1337,16 @@ impl DeviceWsClient {
         on_notice: &mut N,
         on_reply: &mut R,
         sink: &mut Sink,
-        dedupe: &mut Deliveries,
-        subscribed: &mut bool,
-        on_state: &mut G,
     ) -> FrameOutcome
     where
         E: FnMut(&EventEnvelope) -> bool,
         L: FnMut(&EventEnvelope) -> bool,
         N: FnMut(&RequestStateNotice) -> bool,
         R: FnMut(QueryReply) -> bool,
-        G: FnMut(WsConnectionEvent),
     {
         match frame.kind {
             Some(FrameType::Deliver) => {
                 let reliable = frame.flags & FLAG_RELIABLE != 0;
-                if reliable && !dedupe.first_delivery(frame.message_id) {
-                    let ack = Frame {
-                        kind: Some(FrameType::Ack),
-                        message_id: frame.message_id,
-                        ..Frame::default()
-                    };
-                    let _ = self.send_frame(sink, ack).await;
-                    return FrameOutcome::Continue;
-                }
                 let keep = if frame.channel == self.event_channel() {
                     match EventEnvelope::decode(frame.body.as_slice()) {
                         Ok(envelope) => {
@@ -1608,14 +1553,7 @@ impl DeviceWsClient {
                     FrameOutcome::Stop
                 }
             }
-            Some(FrameType::Pong) => {
-                if !*subscribed {
-                    *subscribed = true;
-                    self.diagnostics.record(DiagnosticKind::WsSubscribed);
-                    on_state(WsConnectionEvent::Subscribed { generation });
-                }
-                FrameOutcome::Continue
-            }
+            Some(FrameType::Pong) => FrameOutcome::Continue,
             Some(FrameType::Close) => match frame.error_code {
                 4403 => FrameOutcome::Terminal(AccessError {
                     reason: "session_revoked".to_owned(),
@@ -1660,9 +1598,11 @@ impl DeviceWsClient {
                 ..AccessError::protocol("the Device credential is missing")
             });
         }
-        let mut request = self
-            .settings
-            .endpoint
+        let mut endpoint = self.settings.endpoint.clone();
+        endpoint
+            .query_pairs_mut()
+            .append_pair("host_id", &self.host_id);
+        let mut request = endpoint
             .as_str()
             .into_client_request()
             .map_err(|_| AccessError::protocol("invalid WebSocket endpoint"))?;
@@ -1764,42 +1704,6 @@ enum FrameOutcome {
     Stop,
     Disconnected(AccessError),
     Terminal(AccessError),
-}
-
-/// Reliable-delivery de-duplication with a bounded window.
-#[derive(Default)]
-struct Deliveries {
-    seen: Mutex<HashMap<u64, Instant>>,
-}
-
-impl Deliveries {
-    /// Record a delivery. Repeated message ids inside the window are ignored.
-    fn first_delivery(&self, message_id: u64) -> bool {
-        if message_id == 0 {
-            return true;
-        }
-        let mut seen = self.seen.lock().expect("ws delivery registry");
-        let now = Instant::now();
-        seen.retain(|_, at| now.duration_since(*at) <= DEDUPE_WINDOW);
-        if seen.contains_key(&message_id) {
-            return false;
-        }
-        if seen.len() >= DEDUPE_CAPACITY {
-            // Evict the oldest entry, never the whole window: clearing it
-            // would let an already handled id execute again under load.
-            if let Some(oldest) = seen.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id) {
-                seen.remove(&oldest);
-            }
-        }
-        seen.insert(message_id, now);
-        true
-    }
-}
-
-fn next_message_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn event_representation_error(error: AccessError, detail: &'static str) -> AccessError {
@@ -2085,64 +1989,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deliveries_never_clear_the_whole_window() {
-        let deliveries = Deliveries::default();
-        for id in 1..=(DEDUPE_CAPACITY as u64 + 8) {
-            assert!(deliveries.first_delivery(id));
-        }
-        assert!(!deliveries.first_delivery(DEDUPE_CAPACITY as u64 + 8));
-        assert!(!deliveries.seen.lock().expect("seen").is_empty());
-        assert!(deliveries.seen.lock().expect("seen").len() <= DEDUPE_CAPACITY);
-        // The oldest ids may be evicted, but the newest stay remembered.
-        assert!(deliveries.first_delivery(1));
-    }
-
     fn test_settings() -> WsSettings {
         WsSettings::parse("wss://access.test/v1/ws").expect("settings")
     }
 
-    // The frame header is part of the wire contract: Access accepts only the
-    // reliable bit and zero, so a subscription must never carry another flag.
     #[test]
-    fn subscriptions_use_only_contract_frame_flags() {
+    fn handshake_binds_host_id_for_server_auto_subscription() {
         let client = DeviceWsClient::with_diagnostics(
             test_settings(),
-            "host",
-            "device",
+            "host-1",
+            "device-1",
             "token",
             Arc::default(),
         );
-        for (channel, flags) in client.subscription_channels() {
-            assert!(
-                flags & !FLAG_RELIABLE == 0,
-                "{channel} subscribed with reserved flags {flags:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn request_reply_lanes_are_subscribed_before_any_call() {
-        let client = DeviceWsClient::with_diagnostics(
-            test_settings(),
-            "host",
-            "device",
-            "token",
-            Arc::default(),
-        );
-        let channels = client.subscription_channels();
-        for channel in [
-            device_receipt_channel("host", "device"),
-            device_state_channel("host", "device"),
-            device_heartbeat_ack_channel("host", "device"),
-        ] {
-            assert!(
-                channels
-                    .iter()
-                    .any(|(name, flags)| name == &channel && *flags == FLAG_RELIABLE),
-                "reply lane {channel} is not subscribed reliably"
-            );
-        }
+        let request = client.authenticated_request("token").expect("request");
+        assert_eq!(request.uri().path(), "/v1/ws");
+        assert_eq!(request.uri().query(), Some("host_id=host-1"));
     }
 
     #[tokio::test]

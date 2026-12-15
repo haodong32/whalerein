@@ -183,7 +183,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	principal, permitExpiry, err := s.authenticate(r)
 	if err != nil {
 		status := http.StatusUnauthorized
-		if errors.Is(err, ErrUnavailable) {
+		switch {
+		case errors.Is(err, ErrForbidden):
+			status = http.StatusForbidden
+		case errors.Is(err, ErrUnavailable):
 			status = http.StatusServiceUnavailable
 		}
 		http.Error(w, http.StatusText(status), status)
@@ -242,8 +245,14 @@ func (s *Server) authenticate(r *http.Request) (Principal, time.Time, error) {
 	if err != nil {
 		return Principal{}, time.Time{}, err
 	}
+	hostID := strings.TrimSpace(r.URL.Query().Get("host_id"))
+	if hostID != "" {
+		if err := s.authenticator.AuthorizeHost(r.Context(), identity, hostID); err != nil {
+			return Principal{}, time.Time{}, err
+		}
+	}
 	return Principal{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID,
-		ExpiresAt: identity.ExpiresAt}, identity.ExpiresAt, nil
+		HostID: hostID, ExpiresAt: identity.ExpiresAt}, identity.ExpiresAt, nil
 }
 
 func (s *Server) authenticateHost(ctx context.Context, token string) (Principal, error) {

@@ -229,7 +229,7 @@ func (f *fakeStore) HostAuthorizationKey(_ context.Context, hostID string) ([]by
 	return append([]byte(nil), key...), nil
 }
 
-func (f *fakeStore) HostBrokerCredential(_ context.Context, hostID string) (store.EnrollmentCredential, error) {
+func (f *fakeStore) HostRelayCredential(_ context.Context, hostID string) (store.EnrollmentCredential, error) {
 	if f.credentialErr != nil {
 		return store.EnrollmentCredential{}, f.credentialErr
 	}
@@ -942,9 +942,9 @@ func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T)
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
 	fs.credentials["h1"] = store.EnrollmentCredential{
-		HostID:               "h1",
-		BrokerCredentialHash: HashToken("enrollment-secret"),
-		State:                "enrollment_pending",
+		HostID:              "h1",
+		RelayCredentialHash: HashToken("enrollment-secret"),
+		State:               "enrollment_pending",
 	}
 
 	if err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); err != nil {
@@ -959,9 +959,9 @@ func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T)
 	}
 	// A credential issued for another Host is cross-profile and must fail.
 	fs.credentials["h2"] = store.EnrollmentCredential{
-		HostID:               "h2",
-		BrokerCredentialHash: HashToken("h2-secret"),
-		State:                "enrollment_ready",
+		HostID:              "h2",
+		RelayCredentialHash: HashToken("h2-secret"),
+		State:               "enrollment_ready",
 	}
 	if err := service.AuthenticateHost(ctx, "h1", "h2-secret"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a cross-profile credential was accepted: %v", err)
@@ -970,10 +970,10 @@ func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T)
 	// credential and even when the shared token is configured.
 	disabled := time.Now().UTC()
 	fs.credentials["h1"] = store.EnrollmentCredential{
-		HostID:               "h1",
-		BrokerCredentialHash: HashToken("enrollment-secret"),
-		State:                "enrollment_disabled",
-		DisabledAt:           &disabled,
+		HostID:              "h1",
+		RelayCredentialHash: HashToken("enrollment-secret"),
+		State:               "enrollment_disabled",
+		DisabledAt:          &disabled,
 	}
 	if err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a disabled enrollment was accepted: %v", err)

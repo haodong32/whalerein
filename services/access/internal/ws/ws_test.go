@@ -707,3 +707,31 @@ func TestHostDevicePresenceRequiresAnActiveGrant(t *testing.T) {
 		t.Fatalf("store failure did not surface as unavailable: %v", err)
 	}
 }
+
+func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+	// Unauthorized host_id is rejected at handshake with 403.
+	header := http.Header{
+		"Sec-WebSocket-Protocol": []string{Subprotocol},
+		"Authorization":          []string{"Bearer device-token"},
+	}
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL+"?host_id=other", header)
+	if err == nil {
+		t.Fatal("expected unauthorized host_id handshake failure")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %v, want 403", resp)
+	}
+	// Authorized host_id auto-subscribes all 7 fixed channels immediately without SUBSCRIBE frames.
+	conn := dial(t, wsURL+"?host_id=h", "device-token")
+	waitConnections(t, server, 1)
+	server.Registry().publish(DeviceEventChannel("h", "d"), []byte("hello"), "", true, time.Time{})
+	delivered := readFrame(t, conn, TypeDeliver)
+	if delivered.Channel != DeviceEventChannel("h", "d") || string(delivered.Body) != "hello" {
+		t.Fatalf("delivered = %+v", delivered)
+	}
+}

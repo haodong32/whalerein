@@ -45,44 +45,10 @@ async fn setup(sync_history: bool) -> (tempfile::TempDir, Core, FakeAccess, TcpL
 async fn subscribe(listener: &TcpListener) -> TestWsPeer {
     let (stream, _) = listener.accept().await.unwrap();
     let mut peer = crate::api::test_support::accept_ws_peer(stream).await;
-    let subscriptions = crate::api::test_support::complete_device_handshake(&mut peer).await;
+    crate::api::test_support::complete_device_handshake(&mut peer).await;
     // Give the client's owner one scheduling window to attach its watch before
     // the fixture publishes, so a delivery is never lost to the attach race.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let lane = |suffix: &str| {
-        subscriptions
-            .iter()
-            .find(|(channel, _)| channel.ends_with(suffix))
-            .unwrap_or_else(|| panic!("missing {suffix} subscription"))
-    };
-    assert_eq!(
-        lane("/event").1,
-        crate::access::ws::FLAG_RELIABLE,
-        "control events subscribe reliably"
-    );
-    assert_eq!(
-        lane("/notice").1,
-        crate::access::ws::FLAG_RELIABLE,
-        "control notices subscribe reliably"
-    );
-    assert_eq!(
-        lane("/reply").1,
-        crate::access::ws::FLAG_RELIABLE,
-        "query replies subscribe reliably"
-    );
-    assert_eq!(
-        lane("/live").1,
-        crate::access::ws::FLAG_BEST_EFFORT,
-        "live previews subscribe best-effort"
-    );
-    let prefix = lane("/live").0.trim_end_matches("/live").to_owned();
-    assert_eq!(
-        lane("/event").0,
-        format!("{prefix}/event"),
-        "live and control channels share the device scope"
-    );
-    assert_eq!(lane("/notice").0, format!("{prefix}/notice"));
-    assert_eq!(lane("/reply").0, format!("{prefix}/reply"));
     peer
 }
 
