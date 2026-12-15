@@ -376,3 +376,117 @@ func TestRunAndCommandErrors(t *testing.T) {
 		t.Fatalf("cursor after Run = %d, want 3", seq)
 	}
 }
+
+func gapPageHandler(t *testing.T, body map[string]any) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestSyncRefusesAPageCompactedPastTheCursor covers B1: a Central watermark at
+// or above the durable cursor proves a permanent revocation was purged before
+// this node applied it. The page must not advance the cursor or freshness, so
+// Fresh expires and the node fails closed instead of admitting a removed Host.
+func TestSyncRefusesAPageCompactedPastTheCursor(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	server := gapPageHandler(t, map[string]any{
+		"entries": []map[string]any{
+			{"seq": 15, "kind": "host_removed", "targetId": "host-1", "payload": map[string]any{"operationId": "op-1"}},
+		},
+		"next": 15, "compactedThrough": 12,
+	})
+	fence := &fakeFence{seq: 10, syncedAt: now}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCommandApplier(&fakeCommandApplier{}, nil)
+	if err := client.Sync(context.Background()); !errors.Is(err, ErrRevocationGap) {
+		t.Fatalf("compacted page error = %v, want %v", err, ErrRevocationGap)
+	}
+	fence.mu.Lock()
+	seq, syncedAt, advances := fence.seq, fence.syncedAt, len(fence.advances)
+	fence.mu.Unlock()
+	if seq != 10 || !syncedAt.Equal(now) || advances != 0 {
+		t.Fatalf("refused page advanced state: seq=%d syncedAt=%s advances=%d", seq, syncedAt, advances)
+	}
+	if client.Fresh(now.Add(DefaultFreshWindow + time.Second)) {
+		t.Fatal("a refused compaction gap still reported a fresh fence")
+	}
+}
+
+// TestSyncRefusesAPageThatStartsAfterTheNextSequence covers the second half of
+// the gap rule when Central reports no watermark.
+func TestSyncRefusesAPageThatStartsAfterTheNextSequence(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	server := gapPageHandler(t, map[string]any{
+		"entries": []map[string]any{
+			{"seq": 15, "kind": "session_revoked", "targetId": "session-a", "minRevision": 1},
+		},
+		"next": 15,
+	})
+	fence := &fakeFence{seq: 10, syncedAt: now}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Sync(context.Background()); !errors.Is(err, ErrRevocationGap) {
+		t.Fatalf("gapped page error = %v, want %v", err, ErrRevocationGap)
+	}
+	fence.mu.Lock()
+	seq, advances := fence.seq, len(fence.advances)
+	fence.mu.Unlock()
+	if seq != 10 || advances != 0 {
+		t.Fatalf("gapped page advanced state: seq=%d advances=%d", seq, advances)
+	}
+	if client.Fresh(now.Add(DefaultFreshWindow + time.Second)) {
+		t.Fatal("a refused sequence gap still reported a fresh fence")
+	}
+}
+
+// TestSyncRefusesAnUnenforcedCommandWithoutACommandApplier covers M4: no
+// applier means the removal or revocation can never be enforced, so the page
+// must fail instead of advancing the cursor past it.
+func TestSyncRefusesAnUnenforcedCommandWithoutACommandApplier(t *testing.T) {
+	for _, test := range []struct {
+		kind    string
+		payload map[string]any
+	}{
+		{"host_removed", map[string]any{"operationId": "op-1"}},
+		{"device_revoked", map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "device-1"}},
+	} {
+		t.Run(test.kind, func(t *testing.T) {
+			server := gapPageHandler(t, map[string]any{
+				"entries": []map[string]any{
+					{"seq": 1, "kind": test.kind, "targetId": "target", "payload": test.payload},
+				},
+				"next": 1,
+			})
+			fence := &fakeFence{}
+			client, err := New(context.Background(), Config{
+				BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+			}, fence, &fakeApplier{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Sync(context.Background()); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("missing command applier error = %v, want %v", err, ErrUnavailable)
+			}
+			fence.mu.Lock()
+			seq, advances := fence.seq, len(fence.advances)
+			fence.mu.Unlock()
+			if seq != 0 || advances != 0 {
+				t.Fatalf("unenforced command advanced the cursor: seq=%d advances=%d", seq, advances)
+			}
+		})
+	}
+}

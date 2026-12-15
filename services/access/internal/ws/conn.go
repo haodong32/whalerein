@@ -2,7 +2,6 @@ package ws
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -177,13 +176,11 @@ func (c *Conn) readLoop() {
 		c.bytesIn.Add(uint64(len(raw)))
 		frame, err := Decode(raw, c.server.config.MaxFrame)
 		if err != nil {
-			head := raw
-			if len(head) > 48 {
-				head = head[:48]
-			}
+			// Never log frame bytes: a malformed REAUTH frame can carry the head
+			// of the bearer permit. Length and decode error are enough to debug.
 			c.server.logger.Debug("ws frame rejected",
 				"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
-				"error", err.Error(), "length", len(raw), "head", hex.EncodeToString(head))
+				"error", err.Error(), "length", len(raw))
 			c.closeWith(int(websocket.StatusProtocolError), "invalid frame")
 			return
 		}

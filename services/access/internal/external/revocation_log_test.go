@@ -3,6 +3,7 @@ package external
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -33,5 +34,20 @@ func TestRemoveHostFromLogAndRevokeDeviceFromLogIgnoreForeignNodes(t *testing.T)
 	// RevokeDeviceFromLog must return nil so the revocation cursor advances.
 	if err := service.RevokeDeviceFromLog(ctx, "ws-other", "host-other", "dev-other"); err != nil {
 		t.Fatalf("RevokeDeviceFromLog on foreign host returned error: %v", err)
+	}
+}
+
+// TestRemoveHostFromLogSurfacesATargetMismatch proves a real divergence is not
+// reported as applied: a mismatch must fail the page so the cursor stays put
+// and the node stops admitting instead of silently skipping the removal.
+func TestRemoveHostFromLogSurfacesATargetMismatch(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	if _, err := h.service.EnrollHost(ctx, h.data.request); err != nil {
+		t.Fatal(err)
+	}
+	target := json.RawMessage(`{"workspace_id":"ws-foreign","enrollment_operation_id":"op-1","enrollment_revision":"1"}`)
+	if err := h.service.RemoveHostFromLog(ctx, "host-1", "rm-op", target); !errors.Is(err, ErrOperationConflict) {
+		t.Fatalf("target mismatch = %v, want %v", err, ErrOperationConflict)
 	}
 }

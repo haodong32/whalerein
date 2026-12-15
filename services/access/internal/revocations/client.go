@@ -52,6 +52,13 @@ const (
 // ErrUnavailable reports an incompletely configured client.
 var ErrUnavailable = errors.New("revocations: client is not configured")
 
+// ErrRevocationGap reports that Central compacted the revocation log past this
+// node's durable cursor, so at least one permanent revocation was deleted
+// before the node observed it. The page is refused without advancing the cursor
+// or the freshness timestamp; the node fails closed until it is rebuilt or
+// re-enrolled and can no longer admit the removed Host or revoked Device.
+var ErrRevocationGap = errors.New("revocations: log was compacted past the local cursor")
+
 // Fence is the durable local state the client owns.
 type Fence interface {
 	RevocationCursor(ctx context.Context) (int64, time.Time, error)
@@ -188,11 +195,27 @@ func (c *Client) Sync(ctx context.Context) error {
 	}
 	const maxPagesPerSync = 16
 	appliedNew := false
-	for page := 0; page < maxPagesPerSync; page++ {
-		rawEntries, next, err := c.fetch(ctx, readFrom)
+	for attempt := 0; attempt < maxPagesPerSync; attempt++ {
+		page, err := c.fetch(ctx, readFrom)
 		if err != nil {
 			return err
 		}
+		// A page that starts after the cursor's next sequence, or a compaction
+		// watermark at or above the cursor, proves an entry was permanently
+		// deleted before this node applied it. Refuse the page: advancing the
+		// cursor or syncedAt here would report a fresh, complete fence while the
+		// removed Host or revoked Device stays admitted.
+		if since > 0 && (page.CompactedThrough > since ||
+			(len(page.Entries) > 0 && page.Entries[0].Seq > since+1)) {
+			firstSeq := int64(0)
+			if len(page.Entries) > 0 {
+				firstSeq = page.Entries[0].Seq
+			}
+			return fmt.Errorf("%w: cursor=%d compactedThrough=%d firstRetainedSeq=%d",
+				ErrRevocationGap, since, page.CompactedThrough, firstSeq)
+		}
+		rawEntries := page.Entries
+		next := page.Next
 		var sessionEntries []store.RevocationEntry
 		for _, entry := range rawEntries {
 			switch entry.Kind {
@@ -205,7 +228,10 @@ func (c *Client) Sync(ctx context.Context) error {
 				}
 			case hostRemovedKind:
 				if c.commandApplier == nil {
-					continue
+					// Without an applier the removal can never be enforced. Refuse
+					// the page instead of advancing the cursor past it.
+					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
+						ErrUnavailable, entry.Kind, entry.Seq)
 				}
 				var payload struct {
 					OperationID string          `json:"operationId"`
@@ -223,7 +249,8 @@ func (c *Client) Sync(ctx context.Context) error {
 				}
 			case deviceRevokedKind:
 				if c.commandApplier == nil {
-					continue
+					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
+						ErrUnavailable, entry.Kind, entry.Seq)
 				}
 				var payload struct {
 					WorkspaceID string `json:"workspaceId"`
@@ -284,10 +311,19 @@ type logEntry struct {
 	Payload     json.RawMessage `json:"payload"`
 }
 
-func (c *Client) fetch(ctx context.Context, since int64) ([]logEntry, int64, error) {
+// revocationPage is one decoded Central page. CompactedThrough is additive:
+// an older Central omits it and the decoder leaves it zero, which keeps first
+// syncs and test fixtures tolerant without weakening the gap rule above.
+type revocationPage struct {
+	Entries          []logEntry `json:"entries"`
+	Next             int64      `json:"next"`
+	CompactedThrough int64      `json:"compactedThrough"`
+}
+
+func (c *Client) fetch(ctx context.Context, since int64) (revocationPage, error) {
 	endpoint, err := url.Parse(strings.TrimRight(c.cfg.BaseURL, "/") + "/api/v1/nodes/revocations")
 	if err != nil {
-		return nil, since, err
+		return revocationPage{}, err
 	}
 	query := endpoint.Query()
 	query.Set("nodeId", c.cfg.NodeID)
@@ -296,32 +332,31 @@ func (c *Client) fetch(ctx context.Context, since int64) ([]logEntry, int64, err
 	endpoint.RawQuery = query.Encode()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, since, err
+		return revocationPage{}, err
 	}
 	request.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, since, fmt.Errorf("revocations: request: %w", err)
+		return revocationPage{}, fmt.Errorf("revocations: request: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return nil, since, fmt.Errorf("revocations: endpoint returned %d", response.StatusCode)
+		return revocationPage{}, fmt.Errorf("revocations: endpoint returned %d", response.StatusCode)
 	}
-	var page struct {
-		Entries []logEntry `json:"entries"`
-		Next    int64      `json:"next"`
-	}
+	var page revocationPage
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
-		return nil, since, err
+		return revocationPage{}, err
 	}
 	if err := json.Unmarshal(raw, &page); err != nil {
-		return nil, since, fmt.Errorf("revocations: decode page: %w", err)
+		return revocationPage{}, fmt.Errorf("revocations: decode page: %w", err)
 	}
-	next := page.Next
-	if next < since {
-		return nil, since, errors.New("revocations: cursor moved backwards")
+	if page.CompactedThrough < 0 {
+		return revocationPage{}, errors.New("revocations: invalid compaction watermark")
 	}
-	return page.Entries, next, nil
+	if page.Next < since {
+		return revocationPage{}, errors.New("revocations: cursor moved backwards")
+	}
+	return page, nil
 }

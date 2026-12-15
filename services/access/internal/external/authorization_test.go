@@ -147,6 +147,19 @@ func TestVerifyAcceptsKeyAtTheNotBeforeSkewBoundary(t *testing.T) {
 	}
 }
 
+func TestVerifyRejectsAKeyIdChangedAfterSigning(t *testing.T) {
+	first := newIssuer(t, "issuer-1", issued.Add(-time.Hour), issued.Add(time.Hour))
+	second := newIssuer(t, "issuer-2", issued.Add(-time.Hour), issued.Add(time.Hour))
+	auth := first.authorize(t, baseAuth("fixture://issuer/a"))
+	// Both keys are trusted, so only the signature can catch the relabelling.
+	auth.KeyId = second.trusted.ID
+	trust := trustFor(first)
+	trust.Keys = append(trust.Keys, second.trusted)
+	if err := trust.Verify(auth, PurposeHostEnrollment, issued); !errors.Is(err, ErrAuthorizationSignature) {
+		t.Fatalf("a changed key id verified: %v", err)
+	}
+}
+
 func TestVerifyRejectsAnUnknownKeyId(t *testing.T) {
 	signer := newIssuer(t, "issuer-1", issued.Add(-time.Hour), issued.Add(time.Hour))
 	auth := baseAuth("fixture://issuer/a")
@@ -323,6 +336,7 @@ func TestCanonicalInputMatchesTheCloudVector(t *testing.T) {
 		"|1700000900000",
 		"|AQIDBA",
 		"|",
+		"|issuer-1",
 	}, "\n")
 	if got := CanonicalInput(auth); got != want {
 		t.Fatalf("canonical authorization drifted from Cloud:\n got %q\nwant %q", got, want)
@@ -337,6 +351,7 @@ func TestCanonicalInputBindsEveryScopeField(t *testing.T) {
 		"operation":    func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "op-2" },
 		"host":         func(a *whalereinv1.ExternalAuthorization) { a.HostId = "host-2" },
 		"nonce":        func(a *whalereinv1.ExternalAuthorization) { a.Nonce = []byte("another-nonce") },
+		"key id":       func(a *whalereinv1.ExternalAuthorization) { a.KeyId = "issuer-2" },
 		"precondition": func(a *whalereinv1.ExternalAuthorization) { a.Precondition = "" },
 		"expected":     func(a *whalereinv1.ExternalAuthorization) { a.ExpectedRevision = "4" },
 	} {

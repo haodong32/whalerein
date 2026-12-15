@@ -253,16 +253,19 @@ pub(crate) struct RegionalSession {
     pub id: String,
     pub token: String,
     pub(crate) device_id: String,
-    #[zeroize(skip)]
     pub permission: Option<RegionalPermission>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+/// One short-lived Cloud permit. The cached permit string is a bearer
+/// credential, so the whole value is wiped on drop; only the public origin URL
+/// is skipped because the URL type has no zeroizing accessor.
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RegionalPermission {
     pub region: String,
     #[serde(default)]
     pub revision: u64,
+    #[zeroize(skip)]
     pub access_origin: Url,
     pub expires_at: u64,
     /// The signed permit Cloud issued for this session. It is the bearer

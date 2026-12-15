@@ -44,7 +44,7 @@ type DeviceSessionEnforcer interface {
 // clock skew are all checked locally with the pinned Cloud key; nothing is
 // fetched from Cloud and no state is written here.
 func (s *Service) VerifySessionPermit(token string, now time.Time) (store.DeviceSession, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(token)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || len(raw) == 0 || len(raw) > MaxSessionPermitBytes {
 		return store.DeviceSession{}, ErrAuthorizationMismatch
 	}
@@ -82,9 +82,11 @@ func (s *Service) VerifySessionPermit(token string, now time.Time) (store.Device
 		ID: id, WorkspaceID: a.WorkspaceId, RegionID: a.RegionId, DeviceID: a.DeviceId,
 		KeyFingerprint:    identity.Fingerprint(a.DevicePublicKeys[0]),
 		AuthorityRevision: a.EnrollmentRevision,
-		// The presented permit token is the bearer credential. Its digest is
-		// the only form Access stores, exactly as for pairing and Host reads.
-		CredentialHash: HashBytes([]byte(token)),
+		// The presented permit token is the bearer credential. Access stores the
+		// digest of the canonical decoded protobuf, not of one base64 spelling:
+		// the token is the only credential form, so two encodings of the same
+		// permit must never produce two digests and fence each other.
+		CredentialHash: HashBytes(raw),
 		ProofPublicKey: a.SessionProofPublicKey,
 		Revision:       revision, ExpiresAt: expiresAt,
 	}, nil
@@ -124,16 +126,36 @@ func (s *Service) EndRevokedSession(ctx context.Context, sessionID string, revis
 
 type deviceSessionCredentialKey struct{}
 
-// WithDeviceSessionCredential passes the bearer digest to portable pairing.
+// PermitDigest returns the canonical digest Access stores for one presented
+// permit. The strict decoder rejects non-canonical raw-URL spellings (padding,
+// trailing bits), so a single accepted permit has exactly one digest.
+func PermitDigest(token string) ([]byte, error) {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) == 0 || len(raw) > MaxSessionPermitBytes {
+		return nil, ErrAuthorizationMismatch
+	}
+	return HashBytes(raw), nil
+}
+
+// WithDeviceSessionCredential passes the canonical bearer digest to portable
+// pairing. A malformed credential is passed as nil so pairing refuses it.
 func WithDeviceSessionCredential(ctx context.Context, credential string) context.Context {
-	return context.WithValue(ctx, deviceSessionCredentialKey{}, HashBytes([]byte(credential)))
+	digest, err := PermitDigest(credential)
+	if err != nil {
+		digest = nil
+	}
+	return context.WithValue(ctx, deviceSessionCredentialKey{}, digest)
 }
 
 func (s *Service) DeviceSessionPairingStatus(ctx context.Context, credential, hostID, claimID string) (string, error) {
 	if s.deviceSessions == nil {
 		return "", ErrEnforcementUnavailable
 	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, HashBytes([]byte(credential)), s.now())
+	digest, err := PermitDigest(credential)
+	if err != nil {
+		return "", ErrAuthorizationMismatch
+	}
+	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, s.now())
 	if errors.Is(err, store.ErrNotFound) {
 		return "", ErrAuthorizationMismatch
 	}

@@ -38,6 +38,7 @@ type Fields struct {
 	IssuedAtUnixMS     int64
 	ExpiresAtUnixMS    int64
 	Nonce              []byte
+	KeyID              string
 }
 
 // Input renders the canonical signing input. It is deterministic: the same
@@ -66,6 +67,9 @@ func Input(fields Fields) string {
 		"|" + formatInt(fields.IssuedAtUnixMS),
 		"|" + formatInt(fields.ExpiresAtUnixMS),
 		"|" + base64.RawURLEncoding.EncodeToString(fields.Nonce),
+		// The key id selects the verification key and its validity window; it is
+		// signed last so a relabelled authorization cannot reuse a signature.
+		"|" + fields.KeyID,
 	}
 	return strings.Join(lines, "\n")
 }

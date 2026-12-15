@@ -2047,3 +2047,13 @@ async fn logout_without_a_session_leaves_no_pending_local_state() {
         .unwrap()
         .is_none());
 }
+
+/// The cached regional permit is a bearer credential for up to its full TTL, so
+/// it must be wiped with its session. Re-adding `#[zeroize(skip)]` on the
+/// permission field would break this bound at compile time.
+#[test]
+fn regional_permission_and_session_zeroize_on_drop() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<RegionalPermission>();
+    assert_zeroize_on_drop::<RegionalSession>();
+}

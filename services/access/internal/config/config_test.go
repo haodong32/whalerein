@@ -360,6 +360,46 @@ func TestFullyConfiguredExternalModeIsAccepted(t *testing.T) {
 	}
 }
 
+func TestExternalClockSkewIsBounded(t *testing.T) {
+	base := func() Config {
+		c := validConfig(t)
+		c.Mode = "external"
+		c.External = ExternalConfig{
+			ServiceIdentity:          "https://access.fixture.test",
+			Issuer:                   "fixture://issuer/a",
+			Region:                   "fixture-a",
+			WSURL:                    "wss://access.fixture.test/v1/ws",
+			RequireDeviceSession:     true,
+			SessionEnvironment:       "local",
+			SessionAuthorityRevision: "revision-1",
+			VerificationKeys: []ExternalVerificationKey{{
+				ID:        "issuer-1",
+				PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+			}},
+		}
+		return c
+	}
+	for name, skew := range map[string]time.Duration{
+		"negative":      -time.Second,
+		"over a minute": 61 * time.Second,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := base()
+			c.External.ClockSkew = Duration(skew)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "external.clock_skew") {
+				t.Fatalf("clock skew %s accepted: %v", skew, err)
+			}
+		})
+	}
+	for _, skew := range []time.Duration{0, 60 * time.Second} {
+		c := base()
+		c.External.ClockSkew = Duration(skew)
+		if err := c.Validate(); err != nil {
+			t.Fatalf("valid clock skew %s refused: %v", skew, err)
+		}
+	}
+}
+
 func TestExternalVerificationKeysAreValidated(t *testing.T) {
 	base := func() Config {
 		c := validConfig(t)

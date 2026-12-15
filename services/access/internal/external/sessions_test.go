@@ -135,9 +135,13 @@ func TestSessionPermitVerifiesEveryScopeLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	expectedDigest, err := PermitDigest(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if permission.ID != sessionID || permission.Revision != 2 || permission.DeviceID != "device-a" ||
 		permission.WorkspaceID == "" || !permission.ExpiresAt.Equal(expires) ||
-		string(permission.CredentialHash) != string(HashBytes([]byte(valid))) ||
+		string(permission.CredentialHash) != string(expectedDigest) ||
 		len(permission.ProofPublicKey) != ed25519.PublicKeySize ||
 		permission.KeyFingerprint != identity.Fingerprint(make([]byte, identity.PublicKeySize)) {
 		t.Fatalf("verified permission = %+v", permission)
@@ -167,5 +171,53 @@ func TestDeviceSessionRevocationPersistsBeforeRelayAcknowledgment(t *testing.T) 
 	relay.refusal = nil
 	if err := service.RevokeDeviceSession(ctx, "session-a", 3); err != nil {
 		t.Fatalf("retry could not confirm enforcement: %v", err)
+	}
+}
+
+// TestSessionPermitDigestIsCanonical covers M2: the stored digest covers the
+// decoded protobuf bytes and the strict decoder rejects a second spelling that
+// only a lenient decoder would map to the same permit.
+func TestSessionPermitDigestIsCanonical(t *testing.T) {
+	canonical, err := PermitDigest("AQ")
+	if err != nil || string(canonical) != string(HashBytes([]byte{1})) {
+		t.Fatalf("canonical digest = %x, %v", canonical, err)
+	}
+	// "AR" carries non-zero trailing bits: only a lenient decoder accepts it.
+	if _, err := PermitDigest("AR"); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatalf("non-canonical encoding accepted: %v", err)
+	}
+	if _, err := PermitDigest("AQ=="); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatalf("padded encoding accepted: %v", err)
+	}
+}
+
+// TestNonCanonicalPermitIsRejectedAtVerification proves the strict decode runs
+// before signature verification, so an alternate spelling never reaches the
+// trusted path.
+func TestNonCanonicalPermitIsRejectedAtVerification(t *testing.T) {
+	const sessionID, env, authority = "session-a", "local", "rev-1"
+	signer := newIssuer(t, "region-key", issued.Add(-time.Hour), issued.Add(time.Hour))
+	trust := trustFor(signer)
+	trust.SessionEnvironment, trust.SessionAuthorityRevision = env, authority
+	service := &Service{trust: trust, now: func() time.Time { return issued }}
+	a := baseAuth(trust.Issuer)
+	a.Purpose, a.OperationId = PurposeDeviceSession, sessionID
+	a.HostId, a.Precondition = "", env
+	a.EnrollmentRevision, a.ExpectedRevision = authority, "2"
+	a.DeviceId, a.DevicePublicKeys = "device-a", [][]byte{make([]byte, identity.PublicKeySize)}
+	a.SessionProofPublicKey = make([]byte, ed25519.PublicKeySize)
+	digest := sha256.Sum256([]byte("fixture credentials"))
+	a.Nonce = digest[:]
+	signer.authorize(t, a)
+	raw, err := proto.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := base64.RawURLEncoding.EncodeToString(raw)
+	if _, err := service.VerifySessionPermit(valid, issued); err != nil {
+		t.Fatalf("canonical permit refused: %v", err)
+	}
+	if _, err := service.VerifySessionPermit(valid+"=", issued); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatalf("padded permit accepted: %v", err)
 	}
 }
