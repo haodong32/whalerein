@@ -40,7 +40,7 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | `conversation` | Bounded provisional Attempts, typed blocks, one tool activity per call, order, resets and final-message precedence. |
 | `history` | Independent bounded committed-history pages, exact message references, source/cache selection and projection fencing. |
 | `cache` | Encrypted Host-scoped messages, summaries, snapshot staging and command metadata. |
-| `access` | HTTPS for the durable command lane, plus the single device WebSocket connection with the WebSocket query lane, the complete-message inline/reference control relay and direct QoS 0 live preview reception. |
+| `access` | HTTPS for the durable command lane, plus the single device WebSocket connection with the WebSocket query lane, the complete-message inline/reference control relay and direct best-effort live preview reception. |
 | `diagnostics` | Redacted live events, bounded operation history and exports. |
 | `account` | Cloud App sessions, verified account scope, regional permission renewal, and durable sign-out retries. |
 | `api/instance.rs` | Explicit client TOML, instance manifests, scoped trust, and SecretStore namespaces. |
@@ -227,7 +227,7 @@ position belongs to the observation, while the older-page continuation belongs
 to the reader. Recent cache coverage is persisted separately from the full
 history synchronization position.
 
-The observation is bound to the authenticated Broker connection
+The observation is bound to the authenticated WebSocket connection
 reference and observation generation, not to a renewable lease. Every five
 seconds Core issues one read-only `CheckVersions{session_id}` query per actively
 observed Host, with at most one check in flight; Host coalesces overlapping
@@ -320,8 +320,8 @@ Changes take effect on restart. The relay uses one coordinated epoch
 (`relay_version = 6`): every received `EventEnvelope`, direct live preview,
 query reply and `RequestStateNotice` must advertise it, and a peer with any
 other epoch is rejected with `protocol_version_incompatible`. Core subscribes to
-its control event and notice topics at QoS 1 and to its own Device live topic
-`.../d/{device_id}/live` at QoS 0. A live preview must carry inline ciphertext
+its control event and notice channels (reliable/ACKed) and to its own Device live channel
+`.../d/{device_id}/live` (best-effort). A live preview must carry inline ciphertext
 at epoch 6; a reference, missing nonce or foreign epoch is rejected. Live
 frames feed the same observation pipeline and sequence/duplicate path as control
 events, with no acknowledgement, retransmission or control blocking: a gap or

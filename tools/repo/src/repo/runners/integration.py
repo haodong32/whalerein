@@ -567,8 +567,6 @@ def _create_pytest(
             "/tmp:rw,exec,size=1024m,mode=1777",
             "--env",
             "WHALEREIN_PROGRESS=events",
-            "--env",
-            "WHALEREIN_INTEGRATION_SHARED_BROKER",
             *_mount(workspace, "/workspace", readonly=True),
             *_mount(export, "/reports"),
         ],

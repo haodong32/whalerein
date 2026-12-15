@@ -111,7 +111,7 @@ pub const APPLICATION_PROTOCOL: u32 = whalerein_proto::PROTOCOL_VERSION;
 pub const ROUTING_VERSION: u32 = 1;
 
 /// Relay link state derived from the WebSocket lifecycle, never from credential or
-/// route presence. A Host with a route but no CONNACK is still connecting.
+/// route presence. A Host with a route but no live WebSocket handshake is still connecting.
 const LINK_CONNECTING: u8 = 0;
 const LINK_READY: u8 = 1;
 const LINK_DEGRADED: u8 = 2;

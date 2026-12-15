@@ -5801,10 +5801,10 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     assert_eq!(
         metrics.cloud_last_ready_unix_ms(),
         None,
-        "installing a route is not a broker connection"
+        "installing a route is not a WebSocket connection"
     );
     assert_eq!(metrics.cloud_state(), CloudState::Connecting);
-    // The WebSocket transport calls this only after a CONNACK.
+    // The WebSocket transport calls this only after the handshake completes.
     router.note_cloud_ready();
     assert!(metrics.cloud_last_ready_unix_ms().is_some());
     assert_eq!(metrics.cloud_state(), CloudState::Ready);
@@ -5812,7 +5812,7 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     router.reset_connection();
     router.reset_connection();
     assert_eq!(metrics.cloud_reconnects(), 2);
-    // The real broker connection is followed by Access's authoritative final
+    // The real WebSocket connection is followed by Access's authoritative final
     // replay; settle it before the test opens a new channel.
     replay_final_revocation(&router, &device).await;
 
@@ -5958,12 +5958,12 @@ async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
     assert_eq!(
         snapshot.cloud.state,
         CloudState::Connecting,
-        "a route without a CONNACK is not ready"
+        "a route without a live WebSocket handshake is not ready"
     );
     assert_eq!(snapshot.cloud.reconnects, 0);
     assert_eq!(
         snapshot.cloud.last_ready_unix_ms, None,
-        "no CONNACK must not fabricate a ready timestamp"
+        "no live handshake must not fabricate a ready timestamp"
     );
     assert!(snapshot.recent_errors.is_empty());
     assert!(snapshot.channels.is_empty());

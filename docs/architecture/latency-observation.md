@@ -91,7 +91,7 @@ ambiguous edges stay explicit in `unresolved`; they are never replaced by a
 zero. Edge coverage is complete only when every eligible increment matched every
 required edge.
 
-`access_transport` records client-bound broker forwarding facts (connection,
+`access_transport` records client-bound WebSocket forwarding facts (connection,
 generation, role, direction, bytes, outcome). It carries no stream/sequence
 identity, so it describes transport cost without pretending to join a preview to
 one increment; previews bypass Access application forwarding entirely.
@@ -102,7 +102,7 @@ one increment; previews bypass Access application forwarding entirely.
 preview rejected by the Host's connected check, bounded queue or local publish
 call emits one `host_publish` with `outcome=dropped`; the model reports the
 `publish -> receipt` edge as `dropped` rather than `missing`. Core cannot confirm
-a QoS 0 delivery, so an accepted publish with no receipt stays
+a best-effort delivery, so an accepted publish with no receipt stays
 `missing_boundary` (transport-unconfirmed) and is never relabelled as dropped.
 
 The adapter records `dsh_callback`/`dsh_handoff.disposition` as

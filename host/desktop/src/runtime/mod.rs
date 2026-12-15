@@ -1060,11 +1060,11 @@ mod tests {
             .router()
             .expect("a Cloud runtime owns a relay router");
 
-        // Credentials and a route alone do not prove a broker connection.
+        // Credentials and a route alone do not prove a live WebSocket connection.
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Connecting);
         assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
-        // The WebSocket loop calls this only after a CONNACK.
+        // The WebSocket loop calls this only after the upgrade and readiness handshake.
         router.note_cloud_ready();
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Ready);
@@ -1129,7 +1129,7 @@ mod tests {
         let address = runtime.diagnostics_addr().expect("diagnostics listener");
 
         // A valid Cloud credential selected an authority and installed a route
-        // proof, but the broker never sent CONNACK.
+        // proof, but the WebSocket handshake never completed.
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Connecting);
         assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
@@ -1141,7 +1141,7 @@ mod tests {
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("\"cloud_ready\":false"), "{body}");
 
-        // Only the transport's post-CONNACK transition makes it ready.
+        // Only the transport's post-handshake transition makes it ready.
         router.note_cloud_ready();
         assert_eq!(runtime.snapshot().cloud.state, CloudState::Ready);
         let (status, body) = fetch(

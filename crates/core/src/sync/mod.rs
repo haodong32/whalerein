@@ -102,7 +102,7 @@ impl SyncService {
 pub(crate) enum OpenedEvent {
     Update(SessionUpdate),
     Closed(whalerein_proto::WatchClosed),
-    /// The AEAD counter was already accepted (e.g. WebSocket QoS 1 redelivery).
+    /// The AEAD counter was already accepted (e.g. reconnect or outbox redelivery).
     Duplicate,
     /// The AEAD counter fell behind the channel's 128-frame receive window.
     StaleCounter,

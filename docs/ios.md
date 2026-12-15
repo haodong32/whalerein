@@ -139,7 +139,7 @@ deployment baseline.
 `tools/ios-stack/` starts the disposable backend and writes a state contract
 (invitation URI, Host, session) for the `Integration` plan. It exposes a
 token-protected loopback control API for fresh invitations, fixture events,
-Access restarts, and separate broker stop/start so transport loss can be tested
+Access restarts, and WebSocket transport fault injection so transport loss can be tested
 while HTTPS stays reachable. See [tools/ios-stack/README.md](../tools/ios-stack/README.md)
 for variables and lifecycle, and [CI test tiers](testing.md#ci-test-tiers) for
 self-hosted runner configuration (`WHALEREIN_IOS_STACK_RUNNER`). Live contract

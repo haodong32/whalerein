@@ -311,7 +311,7 @@ pub(super) async fn handle_envelope(
             });
         }
         Ok(crate::sync::OpenedEvent::Duplicate) => {
-            // WebSocket QoS 1 can legitimately redeliver an already-opened frame;
+            // A reconnect or outbox replay can legitimately redeliver an already-opened frame;
             // drop it without tearing down the live observation.
             emit_receipt(
                 core,

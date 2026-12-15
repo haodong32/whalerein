@@ -127,7 +127,6 @@ PROVENANCE revision=<40-hex> branch=<branch> dirty=<0|1> started_at=<UTC>
 PROVENANCE binary=access sha256=<64-hex> path=...
 PROVENANCE binary=cli sha256=... path=...
 PROVENANCE binary=relay sha256=... path=...
-PROVENANCE binary=broker_plugin sha256=... path=...
 ```
 
 The same data is written to `$WORK_DIR/run/provenance.json`. A dirty tree is
@@ -358,7 +357,7 @@ Linux CI evidence, and the ENOSPC scenario above used the macOS `hdiutil` path
   DSH upload HTTP route; see the manual UI drill.
 - AWS S3 and MinIO provider runs (E2). The same script accepts their endpoint
   and credentials; MinIO is documented in the drill page.
-- Production ingress, TLS, multi-node owner paths and broker HA.
+- Production ingress, TLS, multi-node owner paths and multi-node HA.
 - Destructive provider policy changes (bucket lifecycle, IAM).
 
 See [`docs/operations/attachment-drills.md`](../../../docs/operations/attachment-drills.md)

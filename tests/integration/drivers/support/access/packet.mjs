@@ -39,7 +39,7 @@ export function publishPacketBytes(topic, payloadBytes, { qos = 1, propertiesByt
     throw new PluginError('invalid_argument', 'WebSocket properties length invalid')
   }
   const topicBytes = Buffer.byteLength(topic, 'utf8')
-  // topic length prefix + packet identifier (QoS 1) + property length + payload
+  // channel length prefix + frame identifier (reliable) + property length + payload
   const remaining = 2 + topicBytes + (qos > 0 ? 2 : 0) + varintBytes(propertiesBytes)
     + propertiesBytes + payloadBytes
   return 1 + varintBytes(remaining) + remaining
@@ -47,7 +47,7 @@ export function publishPacketBytes(topic, payloadBytes, { qos = 1, propertiesByt
 
 /**
  * The effective packet limit for one outgoing hop: the smallest of the local
- * send budget, the broker ceiling this Host knows, and the receiver's
+ * send budget, the Access ws.max_frame ceiling this Host knows, and the receiver's
  * authenticated advertisement. Nothing raises another peer's limit.
  */
 export function effectivePacketBytes(...limits) {

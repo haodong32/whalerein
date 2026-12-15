@@ -813,8 +813,8 @@ async fn session_observation_cancellation_interrupts_a_stalled_referenced_fetch(
         .unwrap()
         .relay_objects
         .insert(object_id, (ciphertext, 5_000));
-    // Wait until the observation acknowledged its subscriptions; a QoS 0
-    // control publication before that would be dropped by the raw peer.
+    // Wait until the observation acknowledged its subscriptions; an unsubscribed
+    // publication before that would be dropped by the raw peer.
     let connected = tokio::time::Instant::now() + Duration::from_secs(5);
     while core
         .connection_snapshot(&key.host_id)

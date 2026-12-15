@@ -586,7 +586,7 @@ impl HostRouter {
     }
 
     /// Install the route proof. This is provisioning, not connectivity: it
-    /// must never make the Host report Cloud ready before a CONNACK.
+    /// must never make the Host report Cloud ready before the WebSocket handshake completes.
     pub fn set_cloud_route(&self, route: CloudRoute) {
         *self
             .cloud_route
