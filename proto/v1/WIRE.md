@@ -148,16 +148,24 @@ host/{host_id}/svc/self-status/reply
 host/{host_id}/device/{device_id}/event
 host/{host_id}/device/{device_id}/notice
 host/{host_id}/device/{device_id}/ready
+host/{host_id}/device/{device_id}/command
+host/{host_id}/device/{device_id}/read
+host/{host_id}/device/{device_id}/heartbeat
+host/{host_id}/device/{device_id}/receipt
+host/{host_id}/device/{device_id}/state
+host/{host_id}/device/{device_id}/heartbeat-ack
 host/{host_id}/device/{device_id}/query
 host/{host_id}/device/{device_id}/reply
 host/{host_id}/device/{device_id}/live
 ```
 
 Every channel carries exactly one complete message per WebSocket binary frame.
-There is no device acknowledgement channel, receipt channel or fragment channel.
-Clients subscribe explicitly after the handshake; wildcards are not accepted and
-the server authorizes every subscription and publish against the verified
-principal and its live grants.
+There is no device ACK channel and no fragment channel: the durable command lane
+answers on the server-only `receipt`, `state` and `heartbeat-ack` channels, and
+a `WsFrame` ACK acknowledges one transport frame only. Clients subscribe
+explicitly after the handshake; wildcards are not accepted and the server
+authorizes every subscription and publish against the verified principal and
+its live grants.
 
 The relay has three logical uses of the same authenticated WebSocket connection.
 The class is selected by channel and the operation that admitted the message,
@@ -166,7 +174,7 @@ never by a second connection or a second publish path:
 | Class | Channels | Delivery | Semantics |
 |---|---|---|---|
 | envelope | Every `WsFrame` protobuf defines one `reliable` flag bit; other flag bits are protocol errors. | - | - |
-| control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/ready` | reliable | Ordered, acknowledged and durable intent. Every control message is submitted in order, carries a unique `message_id`, is retried until acknowledged and is deduplicated by the receiver for ten minutes. |
+| control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/ready`, `.../device/{device_id}/command`, `.../device/{device_id}/read`, `.../device/{device_id}/heartbeat`, `.../device/{device_id}/receipt`, `.../device/{device_id}/state`, `.../device/{device_id}/heartbeat-ack` | reliable | Ordered and acknowledged at most once. Every delivery frame carries `FLAG_RELIABLE` and a per-connection `message_id`; the receiver ACKs it and Access drops its pending accounting entry. Access keeps no payload copy, so a lost frame is not retransmitted: recovery uses the durable application identity. A `command` submission is durably admitted before its `receipt` reply; `read` and `heartbeat` are answered on `state` and `heartbeat-ack`. |
 | query | `.../device/{device_id}/query`, `.../device/{device_id}/reply`, and the existing `.../request` / `.../result` channels while a query is admitted | reliable | Deadline-bound request/reply (`correlation` + `deadline_unix_ms` frame fields) for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
 | live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
 
@@ -179,22 +187,31 @@ connection and the same sealed body encoding.
 | `.../request` | Access | that Host | `HostRequest`, including `REQUEST_KIND_ACCESS_READY` and admitted queries |
 | `.../result` | Host | Access | `HostResult`, including `HostReady` and query results |
 | `.../event` | Host | Access | `EventEnvelope` (control class) |
-| `.../presence` | Access | that Host | JSON `connection_closed` with `device_id` and `connection_ref`, reliable |
+| `.../presence` | Access | that Host | one byte, `0x01` on connect and `0x00` on close, reliable |
 | `.../svc/self-status/request` | Access | that Host | `HostRequest` (`SELF_STATUS` bootstrap), reliable |
 | `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, reliable |
 | `.../d/{device_id}/event` | Access | that Device | `EventEnvelope` (control class) |
 | `.../d/{device_id}/notice` | Access | that Device | `RequestStateNotice` |
 | `.../d/{device_id}/ready` | that Device | Access | `ReceiveAdvertisement` |
+| `.../d/{device_id}/command` | that Device | Access | `HostRequest` with `kind=REQUEST_KIND_COMMAND` for the durable command lane, reliable |
+| `.../d/{device_id}/read` | that Device | Access | no body; `correlation` is the request id, reliable |
+| `.../d/{device_id}/heartbeat` | that Device | Access | no body; `correlation` is the request id, reliable |
+| `.../d/{device_id}/receipt` | Access | that Device | `RequestReceipt`, reliable |
+| `.../d/{device_id}/state` | Access | that Device | `RequestState`, or an empty body carrying an `error_code`, reliable |
+| `.../d/{device_id}/heartbeat-ack` | Access | that Device | empty body carrying the status `error_code`, reliable |
 | `.../d/{device_id}/query` | that Device | Access | `HostRequest` (`HANDSHAKE` or `QUERY`) on the query lane, reliable |
 | `.../d/{device_id}/reply` | Access | that Device | `HostResult` for the admitted query, reliable |
 | `.../d/{device_id}/live` | Host | that Device | `EventEnvelope` (live class, best effort) |
 
-Access publishes only `request`, the Device control channels, and the Device reply
-channel; a Host publishes only its own `result`, `event`, and direct Device `live`
-channels; a Device publishes only its own `query`, `command`, `read`, and `heartbeat` channels. The Host
-subscribes only to its own `request`. A Device subscribes only to its own event,
-notice, reply and live channels and publishes only to its own ready and query
-channels. Access publishes a control event to `.../device/{device_id}/event`
+Access publishes only `request`, the Device control channels (including
+`receipt`, `state` and `heartbeat-ack`), and the Device reply channel; a Host
+publishes only its own `result`, `event`, and direct Device `live` channels; a
+Device publishes only its own `query`, `command`, `read`, and `heartbeat`
+channels. The Host subscribes only to its own `request`. A Device subscribes
+only to its own event, notice, reply, receipt, state, heartbeat-ack and live
+channels and publishes only to its own ready, query, command, read and heartbeat
+channels. A Device may subscribe to its own server-only reply lanes but never
+publish on them. Access publishes a control event to `.../device/{device_id}/event`
 using only the authenticated outer `device_id`. It does not subscribe to or
 republish previews. Cross-host subscriptions are denied by the server's
 authorization check. The Host publishes a preview directly to the granted
@@ -667,8 +684,8 @@ forwarded as the native guard.
 Post-pairing SIGMA-I establishment and session queries use one WebSocket
 request/reply lane. It reuses the existing Host `request`/`result` channels and
 adds one Device ingress and one Device reply channel. The command lane is
-unchanged: durable command admission, exact heartbeat and authoritative result
-read stay on HTTPS.
+separate: durable command admission, exact heartbeat and authoritative result
+read use the WebSocket `command`, `heartbeat` and `read` channels.
 
 1. **Device to Access.** The Device sends one binary `HostRequest` with
    `kind=QUERY` or `kind=HANDSHAKE` and a non-zero `expires_at_unix_ms` on the
@@ -793,6 +810,8 @@ mode, Access admits an enrollment only after two independent checks:
    |{host_id}|{sha256(host_pubkeys, sorted, length-prefixed)}
    |{device_id}|{sha256(device_pubkeys, sorted, length-prefixed)}
    |{issued_at_unix_ms}|{expires_at_unix_ms}|{base64url(nonce)}
+   |{base64url(session_proof_public_key)}
+   |{key_id}
    ```
 
    Field order is fixed. Empty values stay empty. Key sets hash as sorted,
@@ -801,6 +820,16 @@ mode, Access admits an enrollment only after two independent checks:
    purpose, the region, the expiry, and that the signing key was valid at
    `issued_at_unix_ms`. An untrusted issuer, an unknown key id, a failed
    signature or a key outside its window refuses the request.
+
+   The final `key_id` line is inside the signed bytes, not a transport
+   envelope: it selects the pinned verification key and its validity window,
+   so pinning one key under two ids cannot reuse a signature and audit
+   attribution cannot be rewritten. `session_proof_public_key` is the reserved
+   App-session proof key bound at session creation (32 raw bytes, raw-URL
+   base64); it is empty for a host enrollment authorization. For a device
+   session permit, `nonce` is a stable binding to the Device credential the
+   authorization was minted for, not a per-request replay nonce; a host
+   enrollment also carries the nonce into its proof-of-possession input.
 
 2. **The Host's proof of possession.** The Host signs the enrollment proof
    input with the approved Host **signing** key:
@@ -835,6 +864,24 @@ Host directory summaries (`HostReady`) carry `agent_count` and
 `connected_clients` counts signed by the Host; full per-client identities stay
 local to the Hub. Device request submission cannot invoke internal control
 request kinds.
+
+### App-session permit
+
+A Device session permit is the same
+`ExternalAuthorization` message with `purpose=device_session`, carried as one
+unpadded base64url token (`base64.RawURLEncoding`) in
+`Authorization: Bearer <permit>`. The token is a short-lived bearer credential
+whose issue-to-expiry lifetime is at most five minutes; Access verifies the
+signature, issuer, audience, region, environment, authority revision, device
+key, proof key and time window locally against the pinned keys and never calls
+Cloud for admission. Presenting the token within its window is the admission
+proof, so `nonce` is not a per-request challenge.
+
+Access strict-decodes the token before touching the credential digest. A padded
+spelling, a non-zero trailing bit or any other non-canonical base64 form is
+refused, and `credential_hash` is `SHA-256` of the decoded protobuf bytes, never
+of the base64 text. One permit therefore has exactly one accepted spelling and
+one digest; two encodings cannot fence each other out as separate credentials.
 
 ### Typed send follow-up
 
@@ -1489,6 +1536,79 @@ HostResult      result_body              | result_reference
 EventEnvelope    nonce + ciphertext      | nonce + payload_reference
 ```
 
+### WsFrame envelope
+
+Every WebSocket message on `/v1/ws` (subprotocol `whalerein.v1`) is one
+serialized `whalerein.v1.WsFrame` in a binary message. The listener requires the
+subprotocol and the `Authorization: Bearer <permit>` header at the handshake.
+The contract is binary-only: a text message has no alternate encoding and its
+bytes are decoded as the same protobuf frame. One frame is at most
+`MaxFrameSize` (1 MiB) or the lower configured `ws.max_frame`, and an oversize
+binary message closes the connection with `1009`.
+
+| `WsFrame` field | Meaning |
+|---|---|
+| `type` | `WsFrameType`: `1 SUBSCRIBE`, `2 UNSUBSCRIBE`, `3 PUBLISH`, `4 DELIVER`, `5 ACK`, `8 REAUTH`. `0 UNSPECIFIED` and every other value are protocol errors. |
+| `flags` | Bit `0x1` is `FLAG_RELIABLE`. Every other bit is a protocol error; a frame with an unknown flag is rejected rather than ignored. |
+| `message_id` | Publisher-assigned delivery identity, unique and increasing within one connection. `0` means absent. An ACK echoes the id it acknowledges. |
+| `deadline_unix_ms` | Absolute application deadline. `0` means no deadline; a nonzero value is not the Unix epoch. The receiver drops an expired frame instead of sending it. |
+| `error_code` | Status carried by an ACK, or by a server-authored DELIVER on the `receipt`, `state` and `heartbeat-ack` channels. Zero means success. See the vocabularies below. |
+| `channel` | One canonical channel from the Channels table. It is never a wildcard or a pattern. |
+| `correlation` | UTF-8 request id. Command-lane `read` and `heartbeat` carry the request id here with an empty body; query and reply frames carry the admitted request id. |
+| `body` | One complete serialized protobuf message, opaque to the transport, or empty for the server-only status lanes. |
+
+| Type | Direction | Body | Purpose |
+|---|---|---|---|
+| `SUBSCRIBE` | client to Access | empty | Subscribe to one exact channel; ACK `0`, `1` or `2`. |
+| `UNSUBSCRIBE` | client to Access | empty | Remove one subscription; always ACK `0`. |
+| `PUBLISH` | client to Access | complete message | Publish on one authorized channel; ACK the admission status. Presence is server-published only and is refused with ACK `1`. |
+| `DELIVER` | Access to client | complete message or empty | One routed message. Server-to-client only; a client DELIVER is a protocol error. |
+| `ACK` | client to Access, Access to client | empty | Acknowledge one delivery, or answer one client request, by `message_id`. |
+| `REAUTH` | Device to Access | fresh permit | Replace the permit deadline for the same authenticated device and session; a mismatched or expired permit closes `4402`. |
+
+`FLAG_RELIABLE = 0x1` marks an ordered delivery that the receiver acknowledges.
+Access assigns a fresh nonzero `message_id`, keeps bounded accounting for the
+unacknowledged entry and clears it on ACK, deadline or close. The bit never
+promises retransmission: Access retains no payload copy, so a reliable DELIVER
+is delivered zero or one time (at most once). `SUBSCRIBE`, `UNSUBSCRIBE` and
+`PUBLISH` may carry the same bit; Access answers them with an ACK that echoes
+`message_id`, and that ACK reports admission rather than end-to-end delivery.
+A frame without the bit is best effort and is used for `/live` previews.
+
+An ACK frame uses this `error_code` vocabulary:
+
+| Code | Name | Meaning |
+|---|---|---|
+| `0` | success | The subscription, publish or delivery was accepted. |
+| `1` | forbidden | The principal may not use that channel or direction. The connection stays open; this is not a revocation. |
+| `2` | too many subscriptions | The connection already holds the maximum subscription set. |
+
+Server-authored DELIVER frames on `receipt`, `state` and `heartbeat-ack` carry
+a different `error_code` vocabulary: `0` success, `403` forbidden, `404` not
+found or not owned by this device, `409` conflict or expired, and `503`
+temporarily unavailable and retryable. These codes are application replies, not
+ACK statuses; a client must not read ACK code `1` as "unauthorized" or a
+`403` reply as a transport-level rejection.
+
+Access closes the connection with an RFC 6455 close frame in the application
+range. A peer that reconnects after a transient code presents a fresh permit;
+`4403` is terminal until the device is paired again.
+
+| Close code | Meaning | Client action |
+|---|---|---|
+| `4400` | Policy violation by the connection principal (for example a REAUTH from a blocked principal). | Correct the request before reconnecting. |
+| `4401` | Permit expired without a valid in-band REAUTH, or the peer tried to REAUTH without a Device permit. | Reconnect with a fresh permit. |
+| `4402` | REAUTH failed: the permit was invalid, expired, or belonged to another device or session. | Reconnect with a fresh permit for the same session. |
+| `4403` | The device session or Host grant was revoked. | Stop; re-pair or obtain a new grant. Core treats this as terminal. |
+| `4404`–`4407` | Reserved; never emitted by this build. | Treat as a generic server disconnect. |
+| `4408` | Slow consumer: the outbound queue or unacknowledged budget is exhausted. | Reconnect with backoff and reduce in-flight work. |
+| `4409` | Idle timeout: the peer stopped answering keepalive pings. | Reconnect; this is not a permit or revocation failure. |
+
+Standard WebSocket codes also apply: `1002` for an unknown frame type, unknown
+flag bit or client-sent DELIVER, `1009` for an oversize frame, and `1011` when
+the authority store is unavailable. A handshake without a valid permit is
+refused with HTTP `401` before the upgrade, so no close code is sent.
+
 ### Per-hop frame fit
 
 `TransportBudget.packet_bytes` is the largest complete WebSocket binary frame a
@@ -1551,15 +1671,28 @@ body, and the Host always dispatches the same complete message once.
 
 ### Ordered control delivery
 
-The control class is reliable: each frame carries a unique `message_id` and is
-retried until acknowledged, bounded by a per-connection outbound queue and
-ordered submission. Each publisher keeps bounded native in-flight work; Access
-uses a flow-preserving forwarding queue. There are no application fragment,
-transfer or receipt acknowledgements, and no device ACK channel. A failed send
-is retried only at the same complete-message identity, and the receiver
-deduplicates `message_id` for ten minutes, so duplicate delivery is handled by
-the existing `request_id`, `command_id`/digest and typed event-sequence rules. A
-blocked bulk HTTPS transfer cannot stall an eligible small frame.
+The control class is ordered and acknowledged at most once. Every delivered
+frame carries `FLAG_RELIABLE` and a unique per-connection `message_id`; the
+receiver ACKs it, and Access clears the matching pending entry. Reliability here
+means the sender observes the ACK and keeps bounded backpressure accounting, not
+that the transport retransmits: Access retains no payload copy after the write,
+and a frame lost in flight or discarded when the connection closes is delivered
+zero times, never twice. `message_id` is unique within one connection, so a
+duplicate id can only come from a buggy peer.
+
+At-most-once is sufficient because the application identity is durable. A
+reconnecting sender re-submits under the same `request_id` and
+`command_id`/digest, the same event sequence or the same query correlation and
+deadline. Receivers deduplicate by that application identity and never by the
+transport `message_id`. The command lane additionally persists admission before
+the `receipt` reply, so a missing receipt is retried as the same submission
+rather than as a new command.
+
+Each connection has a bounded outbound queue (256 frames and 8 MiB) and a bounded
+unacknowledged budget (1024 deliveries and 8 MiB). Queue or pending exhaustion
+closes with `4408`; an unacknowledged entry is dropped when its deadline elapses
+or the connection closes. A blocked bulk HTTPS transfer cannot stall an
+eligible small frame, and a slow consumer cannot pin memory without bound.
 
 ### Live delivery class
 
@@ -1599,7 +1732,7 @@ the complete state and repairs the derived preview.
 
 `proto/v1/transport_profiles.json` is the single packaged profile vocabulary
 shared by Access, Host and Core. `default` preserves the measured operating
-profile: a 64 KiB complete WebSocket frame and a 16 MiB logical envelope.
+profile: a 512 KiB complete WebSocket frame and a 16 MiB logical envelope.
 `compact` and `roomy` are valid alternate profiles.
 
 `TransportBudget` is packet-based:
@@ -1619,13 +1752,13 @@ budget: the actual encoded frame is authoritative.
 
 | Limit | Default | Compact | Roomy | Validation |
 |---|---|---|---|---|
-| Complete WebSocket frame | 64 KiB | 32 KiB | 128 KiB | Positive, representable, and `<= MaxFrameSize` (1 MiB). |
+| Complete WebSocket frame | 512 KiB | 256 KiB | 1024 KiB | Positive, representable, and `<= MaxFrameSize` (1 MiB). |
 | Logical envelope | 16 MiB | 8 MiB | 32 MiB | Positive, representable, and `>= packet_bytes`. |
 | Concurrent HTTPS transfers | 4 | 2 | 8 | Positive. |
 | Reserved bytes | 32 MiB | 8 MiB | 64 MiB | `>= envelope_bytes`. |
 | Transfer timeout | 120 s | 120 s | 300 s | Positive and representable in `uint32`. |
 
-The default profile must retain the 64 KiB frame / 16 MiB envelope semantic.
+The default profile must retain the 512 KiB frame / 16 MiB envelope semantic.
 A budget may carry validated operator overrides instead of matching a packaged
 profile exactly. Values are never clamped: a sender takes the minimum of its
 local limit and every advertised receiver limit. Invalid or
@@ -1923,6 +2056,16 @@ digest/snapshot repair.
   Conflict` with the protobuf receipt.
 - **`GET /api/v1/nodes/revocations`**: monotonic cursor-paged revocation log
   (`session_revoked`, `host_removed`, `device_revoked`) polled by Access nodes.
+  Each page carries `entries`, the next cursor as `next`, and the additive
+  `compactedThrough` int64 watermark: the highest sequence a purge has
+  permanently deleted. A node whose durable cursor is below
+  `compactedThrough`, or whose first retained entry skips past `cursor + 1`,
+  has lost a permanent revocation. It must fail closed with
+  `ErrRevocationGap`, advance neither its cursor nor its freshness timestamp,
+  and remain unavailable until it is rebuilt or re-enrolled. The page and the
+  watermark are read in one transaction, so a concurrent purge cannot hide an
+  entry without reporting the gap; a Central that predates the field omits it
+  and the node reads zero.
 - **`POST /api/v1/nodes/usage`**: per-workspace usage reporting. The JSON body
   carries `nodeId`, a durable random `incarnation`, a monotonic `seq`, and
   per-workspace `samples` (`workspaceId`, `meter`, `bytesIn`, `bytesOut`,

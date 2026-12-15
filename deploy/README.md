@@ -143,41 +143,52 @@ hard-cut failure, not a silent downgrade.
 
 | Limit | Default profile | Owner and behavior |
 |---|---|---|
-| Complete encoded frame | 64 KiB | Access, Host and Core. The whole frame counts, not only ciphertext. |
+| Complete encoded frame | 512 KiB | Access, Host and Core. The whole frame counts, not only ciphertext. |
 | Logical envelope | 16 MiB | Access, Host, Core and clients. Independent of packet size. |
 | Bulk HTTPS transfers / reserved ciphertext | 4 / 32 MiB | Access admission and HTTP. |
 | Upload or fetch timeout | 120 s | Access transport and relay directory. |
-| Reliable in-flight / send queue | 16 / 1024 frames | Access per-connection ordered delivery. Live channels are best-effort and are not queued. |
-| Per-connection pending / queue bytes | 1024 / 32 MiB | Access ordered delivery. Exhaustion is a typed error or a slow-consumer close, never a blocked sibling flow. |
+| Reliable in-flight / send queue | 1024 / 256 frames | Access per-connection ordered delivery. Live channels are best-effort and are not queued. |
+| Per-connection pending / queue bytes | 8 MiB / 8 MiB | Access ordered delivery. Exhaustion is a typed error or a slow-consumer close, never a blocked sibling flow. |
 | Retained encrypted result | 16 MiB | Access HTTP/storage; derived from the profile envelope. |
 | HTTP result body | 24 MiB | Access HTTP and ingress; base64 expansion plus JSON framing. |
 
 Both delivery classes use the same authenticated WebSocket connection and carry
-exactly one complete message per frame. Reliable channels are ordered,
-acknowledged and durable, with the inline-or-HTTPS-reference representation.
-Live channels are fire-and-forget, lossy and coalescible, never a reference,
-never durable, and superseded by the final committed message.
+exactly one complete message per frame. Reliable channels are ordered and
+acknowledged at most once: Access retains no payload copy for retransmission and
+a lost frame is recovered through the durable application identity, with the
+inline-or-HTTPS-reference representation. Live channels are fire-and-forget,
+lossy and coalescible, never a reference, never durable, and superseded by the
+final committed message.
 
 ```text
-whalerein/v1/h/{host_id}/request        control
-whalerein/v1/h/{host_id}/result         control
-whalerein/v1/h/{host_id}/event          control
-whalerein/v1/h/{host_id}/d/{device_id}/query   control
-whalerein/v1/h/{host_id}/d/{device_id}/reply   control
-whalerein/v1/h/{host_id}/d/{device_id}/event   control
-whalerein/v1/h/{host_id}/d/{device_id}/notice  control
-whalerein/v1/h/{host_id}/d/{device_id}/ready   control
-whalerein/v1/h/{host_id}/d/{device_id}/live    live
+host/{host_id}/request                         control
+host/{host_id}/result                          control
+host/{host_id}/event                           control
+host/{host_id}/device/{device_id}/query        control
+host/{host_id}/device/{device_id}/reply        control
+host/{host_id}/device/{device_id}/event        control
+host/{host_id}/device/{device_id}/notice       control
+host/{host_id}/device/{device_id}/ready        control
+host/{host_id}/device/{device_id}/command      control
+host/{host_id}/device/{device_id}/read         control
+host/{host_id}/device/{device_id}/heartbeat    control
+host/{host_id}/device/{device_id}/receipt      control
+host/{host_id}/device/{device_id}/state        control
+host/{host_id}/device/{device_id}/heartbeat-ack control
+host/{host_id}/device/{device_id}/live         live
 ```
 
 Access publishes `request` and the Device control channels (`event`, `notice`,
-`reply`); a Host publishes its own `result`, `event`, and direct best-effort previews
-to `.../d/{device_id}/live` (the retired `h/{host_id}/live` relay channel is not
-used); a Device publishes `query` and its own `ready` `ReceiveAdvertisement`
-after each authenticated connect and budget change. Access registers each
-advertisement against the WebSocket registry's connection generation. There is no
-acknowledgement channel. Live previews are best-effort, non-durable, and superseded by
-the final committed control message.
+`reply`, `receipt`, `state`, `heartbeat-ack`); a Host publishes its own `result`,
+`event`, and direct best-effort previews to `.../device/{device_id}/live` (the
+retired `h/{host_id}/live` relay channel is not used); a Device publishes
+`query`, its own `ready` `ReceiveAdvertisement` after each authenticated connect
+and budget change, and the durable `command`, `read` and `heartbeat`
+submissions. Access registers each advertisement against the WebSocket
+registry's connection generation. There is no separate application
+acknowledgement channel; a `WsFrame` ACK acknowledges one transport frame.
+Live previews are best-effort, non-durable, and superseded by the final
+committed control message.
 
 Run `whalerein-access --check-config --config <file>` to print the resolved
 `transport:` and `storage:` lines. It fails before any listener opens for an
