@@ -23,8 +23,6 @@ const (
 	// writeTimeout bounds one socket write. A peer that stops reading must not
 	// wedge the writer, its kick or its per-IP slot.
 	writeTimeout = 10 * time.Second
-	// closeTimeout bounds the best-effort CLOSE exchange during teardown.
-	closeTimeout = time.Second
 	// maxQueuedBytes bounds the outbound queue by bytes, not only by frames, so
 	// a full queue cannot pin gigabytes of 1 MiB frames.
 	maxQueuedBytes = 8 << 20
@@ -34,6 +32,11 @@ const (
 	// invalidates the cache directly instead of waiting for it to expire.
 	authCacheTTL = 5 * time.Second
 )
+
+// closeTimeout bounds the best-effort CLOSE exchange during teardown so a peer
+// that stopped reading cannot stall kick or disconnect cleanup for coder/websocket's
+// 5-second default close handshake.
+var closeTimeout = time.Second
 
 // permitReauthGrace lets a peer refresh an expired permit in band before the
 // transport closes it, while non-REAUTH frames are refused immediately. It is a
@@ -163,7 +166,6 @@ func (c *Conn) run() {
 	}
 	c.server.releaseIP(c.remote)
 	c.server.releasePrincipal(c.principal)
-	_ = c.socket.CloseNow()
 }
 
 func (c *Conn) readLoop() {
@@ -480,8 +482,22 @@ func (c *Conn) closeWith(code int, reason string) {
 			"kind", c.principal.Kind, "device", pseudonym(c.principal.DeviceID),
 			"host", pseudonym(c.principal.HostID), "code", code, "reason", reason)
 		close(c.closed)
-		_ = c.socket.Close(websocket.StatusCode(code), reason)
-		c.cancel()
+		go func() {
+			closeDone := make(chan struct{})
+			go func() {
+				defer close(closeDone)
+				_ = c.socket.Close(websocket.StatusCode(code), reason)
+			}()
+			timer := time.NewTimer(closeTimeout)
+			select {
+			case <-closeDone:
+				timer.Stop()
+				c.cancel()
+			case <-timer.C:
+				c.cancel()
+				_ = c.socket.CloseNow()
+			}
+		}()
 	})
 }
 

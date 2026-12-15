@@ -28,7 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 libcjso
 FROM node AS node-dependencies
 RUN npm install --global pnpm@12.21.0
 WORKDIR /opt/whalerein-node
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY --chmod=0644 package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=locked \
     pnpm install --prod --frozen-lockfile --store-dir /cache/pnpm
 

@@ -21,15 +21,28 @@ fn selected(dir: &Path, service: &str) -> PathBuf {
     config
 }
 
-fn invocation(config: &Path) -> Command {
+fn bare_invocation(config: &Path) -> Command {
     let mut command = binary();
     command.arg("--config").arg(config).arg("--json");
+    command
+}
+
+fn invocation(config: &Path) -> Command {
+    let mut command = bare_invocation(config);
+    #[cfg(unix)]
+    if let Some(dir) = config.parent() {
+        command.arg("--secrets-dir").arg(dir.join("test-secrets"));
+    }
     command
 }
 
 fn human_invocation(config: &Path) -> Command {
     let mut command = binary();
     command.arg("--config").arg(config);
+    #[cfg(unix)]
+    if let Some(dir) = config.parent() {
+        command.arg("--secrets-dir").arg(dir.join("test-secrets"));
+    }
     command
 }
 
@@ -673,9 +686,7 @@ fn human_download_keeps_progress_on_stderr_and_success_on_stdout() {
     let destination = temp.path().join("downloads");
     let (_runtime, _fixture, config, _access) = attachment_fixture(&destination);
     let args = download_args(&destination);
-    let result = binary()
-        .arg("--config")
-        .arg(config)
+    let result = human_invocation(&config)
         .args(&args)
         .output()
         .unwrap();
@@ -1097,7 +1108,11 @@ fn paired_binary() -> (
     PathBuf,
     whalerein_core::api::test_support::FakeAccess,
 ) {
-    paired_binary_with(|_, _| {})
+    paired_binary_with(|command, root| {
+        #[cfg(unix)]
+        command.arg("--secrets-dir").arg(root.join("test-secrets"));
+        let _ = (command, root);
+    })
 }
 
 fn paired_binary_with(
@@ -1114,7 +1129,7 @@ fn paired_binary_with(
     let access = runtime.block_on(FakeAccess::start());
     let temp = tempfile::tempdir().unwrap();
     let config = selected(temp.path(), "standalone");
-    let mut command = invocation(&config);
+    let mut command = bare_invocation(&config);
     configure(&mut command, temp.path());
     let mut pairing = command
         .args(["--yes", "host", "connect", "--invite-stdin"])
@@ -1143,7 +1158,7 @@ fn question_answers_consume_structured_stdin_before_submission() {
     let directory = temp.path().join("credentials");
 
     let answer = |input: &[u8]| {
-        let mut child = invocation(&config)
+        let mut child = bare_invocation(&config)
             .arg("--secrets-dir")
             .arg(&directory)
             .args([
@@ -1198,7 +1213,7 @@ fn secrets_dir_persists_credentials_across_cli_processes() {
         command.arg("--secrets-dir").arg(root.join("credentials"));
     });
     let directory = temp.path().join("credentials");
-    let result = invocation(&config)
+    let result = bare_invocation(&config)
         .args(["session", "history", "session-1", "--secrets-dir"])
         .arg(&directory)
         .output()

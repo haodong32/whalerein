@@ -492,6 +492,9 @@ func TestSQLiteBusyWriterReturnsRetryableUnavailable(t *testing.T) {
 	if err := data.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := data.db.Exec(ctx, `PRAGMA busy_timeout = 100`); err != nil {
+		t.Fatal(err)
+	}
 	blocker, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(100)")
 	if err != nil {
 		t.Fatal(err)
