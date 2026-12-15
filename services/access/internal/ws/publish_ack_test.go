@@ -157,6 +157,28 @@ func TestNewestHostSubsetFallsBackFromAClosedNewestConnection(t *testing.T) {
 	}
 }
 
+func TestHostConnectionFallsBackFromAClosedNewestConnection(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+	}
+	ref, ok := registry.HostConnection("h")
+	if !ok || ref.ID != live.id {
+		t.Fatalf("HostConnection selected %+v, want the live older connection", ref)
+	}
+}
+
 // One authenticated Device session owns one concurrency bucket regardless of
 // how many Hosts it binds to. The bound Host is not part of the principal id.
 func TestPrincipalCapIsKeyedByTheAuthenticatedIdentity(t *testing.T) {

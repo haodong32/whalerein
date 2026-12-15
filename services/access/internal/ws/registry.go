@@ -563,7 +563,7 @@ func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 	defer r.mu.RUnlock()
 	var newest *Conn
 	for conn := range r.conns {
-		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID {
+		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID || conn.isClosed() {
 			continue
 		}
 		if newest == nil || conn.id > newest.id {
