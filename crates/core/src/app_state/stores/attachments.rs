@@ -53,6 +53,15 @@ impl AttachmentStore {
         })
     }
 
+    /// Drop every identity-scoped transfer and descriptor while keeping the
+    /// generation counter monotonic so cancelled tasks stay fenced.
+    pub(crate) fn reset_identity(&mut self) {
+        self.transfers.clear();
+        self.descriptors.clear();
+        self.current_generation.clear();
+        self.bump();
+    }
+
     /// Insert a queued download unless the same `(session, attachment_ref)` is
     /// already running.
     ///

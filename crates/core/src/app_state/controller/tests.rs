@@ -1482,6 +1482,42 @@ async fn forgetting_a_device_clears_session_management_projections() {
 }
 
 #[tokio::test]
+async fn forgetting_a_device_clears_attachment_projections() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: SessionRef::new("host-local", "session-idle"),
+            attachment_ref: "attachment-1".to_owned(),
+            destination: "/tmp".to_owned(),
+            file_name: Some("image.png".to_owned()),
+            overwrite: false,
+            media_type: "image/png".to_owned(),
+            name: "image.png".to_owned(),
+        })
+        .await
+        .expect("download");
+    wait_until(&controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .first()
+            .is_some_and(|transfer| transfer.state == TransferState::Completed)
+    })
+    .await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+
+    let attachments = all(&controller).attachments;
+    assert!(
+        attachments.transfers.is_empty(),
+        "forgetting the device must drop the previous identity's transfers"
+    );
+}
+
+#[tokio::test]
 async fn diagnostics_clear_drops_the_capture() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
