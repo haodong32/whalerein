@@ -8,13 +8,9 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 )
 
-type session bool
+type transportReady bool
 
-func (s session) Ready() bool { return bool(s) }
-
-type presence bool
-
-func (p presence) Available() bool { return bool(p) }
+func (r transportReady) Ready() bool { return bool(r) }
 
 type storage struct {
 	enabled bool
@@ -24,30 +20,25 @@ type storage struct {
 func (s storage) Enabled() bool               { return s.enabled }
 func (s storage) Ready(context.Context) error { return s.err }
 
-func TestAddChecksReportsBrokerAndStorage(t *testing.T) {
+func TestAddChecksReportsTransportAndStorage(t *testing.T) {
 	registry := diagnostics.NewReadiness()
-	addReadinessChecks(registry, session(true), presence(true), storage{})
+	addReadinessChecks(registry, transportReady(true), storage{})
 	if failures := registry.Check(context.Background()); len(failures) != 0 {
 		t.Fatalf("ready checks: %v", failures)
 	}
 	registry = diagnostics.NewReadiness()
-	addReadinessChecks(registry, session(false), presence(true), storage{})
+	addReadinessChecks(registry, transportReady(false), storage{})
 	if failures := registry.Check(context.Background()); len(failures) == 0 {
-		t.Fatal("unready session accepted")
+		t.Fatal("unready transport accepted")
 	}
 	registry = diagnostics.NewReadiness()
-	addReadinessChecks(registry, session(true), presence(false), storage{})
-	if failures := registry.Check(context.Background()); len(failures) == 0 {
-		t.Fatal("unreconciled presence accepted")
-	}
-	registry = diagnostics.NewReadiness()
-	addReadinessChecks(registry, session(true), presence(true), storage{enabled: true, err: context.DeadlineExceeded})
+	addReadinessChecks(registry, transportReady(true), storage{enabled: true, err: context.DeadlineExceeded})
 	if failures := registry.Check(context.Background()); len(failures) == 0 {
 		t.Fatal("unready storage accepted")
 	}
 	// A nil storage seam never registers the check.
 	registry = diagnostics.NewReadiness()
-	addReadinessChecks(registry, session(true), presence(true), nil)
+	addReadinessChecks(registry, transportReady(true), nil)
 	if failures := registry.Check(context.Background()); len(failures) != 0 {
 		t.Fatalf("nil storage: %v", failures)
 	}

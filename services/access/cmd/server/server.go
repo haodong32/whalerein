@@ -427,7 +427,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// A ping-only check would keep a read-only replica or an exhausted pool in
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
-	addReadinessChecks(readiness, wsServer, wsServer, storage.readiness)
+	addReadinessChecks(readiness, wsServer, storage.readiness)
 	if blockEnforcer != nil {
 		readiness.Add("workspace_blocks", blockSetReadiness(blockEnforcer.Ready))
 	}

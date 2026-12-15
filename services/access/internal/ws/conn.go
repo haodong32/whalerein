@@ -20,9 +20,6 @@ const (
 	maxSubscriptions = 256
 	// dedupeTTL is how long a received message id stays known.
 	dedupeTTL = 10 * time.Minute
-	// retryInterval is the minimum delay before an unacknowledged reliable
-	// message is sent again.
-	retryInterval = 500 * time.Millisecond
 	// maxPending bounds unacknowledged reliable messages.
 	maxPending = 1024
 	// writeTimeout bounds one socket write. A peer that stops reading must not
@@ -47,11 +44,12 @@ const (
 // variable so tests can shorten it.
 var permitReauthGrace = 10 * time.Second
 
-// pendingMessage is one reliable delivery awaiting its ACK.
+// pendingMessage tracks one unacknowledged reliable delivery for slow-consumer
+// backpressure and deadline pruning. TCP already delivers bytes reliably on a
+// live WebSocket, so the server never retains or resends payload copies.
 type pendingMessage struct {
-	frame   Frame
-	nextTry time.Time
-	body    []byte
+	bytes    int64
+	deadline int64
 }
 
 // Conn is one authenticated WebSocket connection.
@@ -332,8 +330,6 @@ func (c *Conn) sendAck(frame Frame) {
 func (c *Conn) writeLoop() {
 	ping := time.NewTicker(c.server.config.PingInterval)
 	defer ping.Stop()
-	retry := time.NewTicker(retryInterval)
-	defer retry.Stop()
 	expiry := time.NewTicker(time.Second)
 	defer expiry.Stop()
 	for {
@@ -348,11 +344,13 @@ func (c *Conn) writeLoop() {
 		case <-expiry.C:
 			// A permit that passed its deadline without a successful REAUTH
 			// ends the connection even when the peer sends nothing.
+			now := time.Now()
 			deadline := c.permitExpiry.Load()
-			if deadline > 0 && time.Now().UnixMilli() >= deadline+permitReauthGrace.Milliseconds() {
+			if deadline > 0 && now.UnixMilli() >= deadline+permitReauthGrace.Milliseconds() {
 				c.closeWith(ClosePermitExpired, "permit expired")
 				return
 			}
+			c.pruneExpiredPending(now)
 		case <-ping.C:
 			if time.Since(time.Unix(0, c.lastPong.Load())) > c.server.config.IdleTimeout {
 				c.closeWith(CloseIdleTimeout, "idle timeout")
@@ -361,8 +359,6 @@ func (c *Conn) writeLoop() {
 			if !c.writeFrame(Frame{Type: TypePing}) {
 				return
 			}
-		case <-retry.C:
-			c.retryPending()
 		}
 	}
 }
@@ -404,13 +400,14 @@ func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, r
 		frame.Flags = flagReliable
 		frame.Deadline = deadline.UnixMilli()
 		c.pendingMu.Lock()
+		c.pruneExpiredPendingLocked(time.Now().UnixMilli())
 		if len(c.pending) >= maxPending || c.pendBytes.Load()+int64(len(body)) > maxPendingBytes {
 			c.pendingMu.Unlock()
 			c.closeWith(CloseSlowConsumer, "too many unacknowledged messages")
 			return nil, false
 		}
 		c.pendBytes.Add(int64(len(body)))
-		c.pending[frame.MessageID] = &pendingMessage{frame: frame, nextTry: time.Now(), body: body}
+		c.pending[frame.MessageID] = &pendingMessage{bytes: int64(len(body)), deadline: frame.Deadline}
 		if wantAck {
 			ack = make(chan struct{})
 			c.ackWaiters[frame.MessageID] = ack
@@ -452,7 +449,7 @@ const frameHeaderSize = 2 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4
 func (c *Conn) acknowledge(messageID uint64) {
 	c.pendingMu.Lock()
 	if pending, ok := c.pending[messageID]; ok {
-		c.pendBytes.Add(-int64(len(pending.body)))
+		c.pendBytes.Add(-pending.bytes)
 		delete(c.pending, messageID)
 	}
 	if waiter, ok := c.ackWaiters[messageID]; ok {
@@ -462,31 +459,18 @@ func (c *Conn) acknowledge(messageID uint64) {
 	c.pendingMu.Unlock()
 }
 
-func (c *Conn) retryPending() {
-	now := time.Now()
+func (c *Conn) pruneExpiredPending(now time.Time) {
 	c.pendingMu.Lock()
-	expired := make([]uint64, 0)
-	resend := make([]Frame, 0)
+	c.pruneExpiredPendingLocked(now.UnixMilli())
+	c.pendingMu.Unlock()
+}
+
+func (c *Conn) pruneExpiredPendingLocked(nowUnixMs int64) {
 	for id, pending := range c.pending {
-		if pending.frame.Deadline > 0 && now.UnixMilli() >= pending.frame.Deadline {
-			expired = append(expired, id)
-			continue
-		}
-		if now.Before(pending.nextTry) {
-			continue
-		}
-		pending.nextTry = now.Add(retryInterval)
-		resend = append(resend, pending.frame)
-	}
-	for _, id := range expired {
-		if pending, ok := c.pending[id]; ok {
-			c.pendBytes.Add(-int64(len(pending.body)))
+		if pending.deadline > 0 && nowUnixMs >= pending.deadline {
+			c.pendBytes.Add(-pending.bytes)
 			delete(c.pending, id)
 		}
-	}
-	c.pendingMu.Unlock()
-	for _, frame := range resend {
-		c.enqueue(frame)
 	}
 }
 

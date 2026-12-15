@@ -129,18 +129,20 @@ impl Deliveries {
 }
 
 /// Remember one outbound reliable publish until its ACK. Refuses when the
-/// pending byte budget would be exceeded.
+/// pending byte budget would be exceeded. TCP already guarantees ordered
+/// delivery on a live WebSocket, so only the byte count and ACK deadline check
+/// counter are retained (never a duplicate copy of the payload).
 fn remember_pending(
-    pending: &mut HashMap<u64, PendingPublish>,
+    pending: &mut HashMap<u64, PendingAck>,
     pending_bytes: &mut usize,
-    publish: PendingPublish,
+    message_id: u64,
+    bytes: usize,
 ) -> bool {
-    let bytes = publish.body.len();
     if pending_bytes.saturating_add(bytes) > MAX_PENDING_BYTES {
         return false;
     }
     *pending_bytes = pending_bytes.saturating_add(bytes);
-    pending.insert(publish.message_id, publish);
+    pending.insert(message_id, PendingAck { bytes, checks: 0 });
     true
 }
 
@@ -564,11 +566,11 @@ pub async fn run(
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
         let mut graceful_shutdown = false;
         let mut next_message_id: u64 = 1;
-        let mut pending: HashMap<u64, PendingPublish> = HashMap::new();
+        let mut pending: HashMap<u64, PendingAck> = HashMap::new();
         let mut pending_bytes: usize = 0;
         let mut deliveries = Deliveries::default();
-        let mut retry = tokio::time::interval(publish_retry_interval());
-        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ack_check = tokio::time::interval(publish_retry_interval());
+        ack_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Access auto-subscribes the Host's fixed channels (request, self-status,
         // presence) on WS handshake, so the Host is ready immediately without an
@@ -599,16 +601,7 @@ pub async fn run(
             let body = result_body(&router, ready_body);
             let message_id = next_message_id;
             next_message_id = next_message_id.wrapping_add(1).max(1);
-            if !remember_pending(
-                &mut pending,
-                &mut pending_bytes,
-                PendingPublish {
-                    channel: channels.result.clone(),
-                    body: body.clone(),
-                    message_id,
-                    attempts: 0,
-                },
-            ) {
+            if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
                 router.note_cloud_lost();
                 let _ = writer.await;
                 continue;
@@ -640,9 +633,7 @@ pub async fn run(
                     let message_id = if reliable { next_message_id } else { 0 };
                     if reliable {
                         next_message_id = next_message_id.wrapping_add(1).max(1);
-                        if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish {
-                            channel: channel.clone(), body: body.clone(), message_id, attempts: 0,
-                        }) {
+                        if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
                             router.note_cloud_lost();
                             break;
                         }
@@ -656,7 +647,7 @@ pub async fn run(
                 Some((channel, body)) = result_rx.recv(), if ready => {
                     let message_id = next_message_id;
                     next_message_id = next_message_id.wrapping_add(1).max(1);
-                    if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channel.clone(), body: body.clone(), message_id, attempts: 0 }) {
+                    if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
                         router.note_cloud_lost();
                         break;
                     }
@@ -666,36 +657,30 @@ pub async fn run(
                         break;
                     }
                 }
-                _ = retry.tick(), if ready && !pending.is_empty() => {
-                    let mut exhausted = 0usize;
-                    pending.retain(|_, publish| {
-                        publish.attempts += 1;
-                        if publish.attempts > MAX_PUBLISH_ATTEMPTS {
-                            exhausted += 1;
+                _ = ack_check.tick(), if ready && !pending.is_empty() => {
+                    let mut timed_out = 0usize;
+                    pending.retain(|_, entry| {
+                        entry.checks += 1;
+                        if entry.checks > MAX_PUBLISH_ATTEMPTS {
+                            pending_bytes = pending_bytes.saturating_sub(entry.bytes);
+                            timed_out += 1;
                             false
                         } else {
                             true
                         }
                     });
-                    if exhausted > 0 {
+                    if timed_out > 0 {
                         logging::warn(
                             LogFields::new("transport", "publish_retry_exhausted")
                                 .with_error_code("transport_publish_retry_exhausted"),
-                            "a reliable publish exhausted its retries; recycling the connection",
+                            "a reliable publish was not acknowledged in time; recycling the connection",
                         );
                         router.record_transport_error(
                             "transport_publish_retry_exhausted",
-                            "a reliable publish exhausted its retries; recycling the connection",
+                            "a reliable publish was not acknowledged in time; recycling the connection",
                         );
                         router.note_cloud_lost();
                         break;
-                    }
-                    let retries: Vec<PendingPublish> = pending.values().cloned().collect();
-                    for publish in retries {
-                        let frame = Frame { kind: TYPE_PUBLISH, message_id: publish.message_id, body: publish.body, ..Frame::new(TYPE_PUBLISH, publish.channel) };
-                        if send_frame(&writer_tx, frame).await.is_err() {
-                            break;
-                        }
                     }
                 }
                 _ = shutdown.changed() => {
@@ -728,7 +713,7 @@ pub async fn run(
                         let body = result_body(&router, ready_body);
                         let message_id = next_message_id;
                         next_message_id = next_message_id.wrapping_add(1).max(1);
-                        if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 }) {
+                        if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
                             router.note_cloud_lost();
                             break;
                         }
@@ -807,10 +792,10 @@ pub async fn run(
                                             let body = result.encode_to_vec();
                                             let message_id = next_message_id;
                                             next_message_id = next_message_id.wrapping_add(1).max(1);
-                                            if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 }) {
-                            router.note_cloud_lost();
-                            break;
-                        }
+                                            if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
+                                                router.note_cloud_lost();
+                                                break;
+                                            }
                                             let _ = send_frame(&writer_tx, Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channels.result.clone()) }).await;
                                         }
                                         continue;
@@ -838,8 +823,8 @@ pub async fn run(
                                     });
                                 }
                                 TYPE_ACK => {
-                                    if let Some(publish) = pending.remove(&frame.message_id) {
-                                        pending_bytes = pending_bytes.saturating_sub(publish.body.len());
+                                    if let Some(entry) = pending.remove(&frame.message_id) {
+                                        pending_bytes = pending_bytes.saturating_sub(entry.bytes);
                                     }
                                 }
                                 TYPE_PING => {
@@ -904,12 +889,9 @@ pub async fn run(
     }
 }
 
-#[derive(Clone)]
-struct PendingPublish {
-    channel: String,
-    body: Vec<u8>,
-    message_id: u64,
-    attempts: u32,
+struct PendingAck {
+    bytes: usize,
+    checks: u32,
 }
 
 /// Write one message with a hard deadline. A peer that stops reading must not
@@ -1243,18 +1225,8 @@ mod tests {
     fn pending_publishes_are_bounded_by_bytes() {
         let mut pending = HashMap::new();
         let mut bytes = 0usize;
-        let body = vec![0u8; 1024 * 1024];
         let mut id = 1u64;
-        while remember_pending(
-            &mut pending,
-            &mut bytes,
-            PendingPublish {
-                channel: "host/h/result".into(),
-                body: body.clone(),
-                message_id: id,
-                attempts: 0,
-            },
-        ) {
+        while remember_pending(&mut pending, &mut bytes, id, 1024 * 1024) {
             id += 1;
             assert!(id < 64, "the pending byte budget never refused a publish");
         }

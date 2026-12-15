@@ -123,8 +123,13 @@ async fn exhausted_publish_recycles_the_connection() {
         .expect("the Host must reconnect after recycling")
         .expect("reconnect signal");
 
-    // initial publish + MAX_PUBLISH_ATTEMPTS retries
-    assert_eq!(publishes, 1 + 5, "publishes for the exhausted message");
+    // Over a live TCP WebSocket, a reliable publish is transmitted once (never
+    // duplicated on the wire); failing to receive an ACK within the budget
+    // recycles the connection instead of leaking pending bytes.
+    assert_eq!(
+        publishes, 1,
+        "reliable publish must be sent once on a live TCP stream"
+    );
     assert_eq!(
         router.cloud_status().state,
         CloudState::Degraded,

@@ -358,7 +358,7 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	if err := srv.PublishMessage(ctx, ServerMessage{Channel: DeviceReplyChannel("h1", "d1"), Body: []byte("ok")}); err != nil {
 		t.Fatalf("PublishMessage reply: %v", err)
 	}
-	if !srv.Available() || !srv.Ready() || !srv.SupportsPairing("h1") {
+	if !srv.Ready() || !srv.SupportsPairing("h1") {
 		t.Fatal("server availability flags false")
 	}
 	if err := srv.EndDeviceSession(ctx, "s1"); err != nil {
