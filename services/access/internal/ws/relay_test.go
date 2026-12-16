@@ -334,19 +334,19 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	if err := srv.PublishRequestReceipt(ctx, "h1", "d1", &whalereinv1.RequestReceipt{RequestId: "r1"}); err != nil {
 		t.Fatalf("PublishRequestReceipt: %v", err)
 	}
-	if err := srv.PublishRequestReceiptError(ctx, "h1", "d1", "r1", 503); err != nil {
+	if err := srv.PublishRequestReceiptError(ctx, "h1", "d1", "r1", 503, ReplyHint{}); err != nil {
 		t.Fatalf("PublishRequestReceiptError: %v", err)
 	}
 	if err := srv.PublishRequestState(ctx, "h1", "d1", &whalereinv1.RequestState{RequestId: "r1"}); err != nil {
 		t.Fatalf("PublishRequestState: %v", err)
 	}
-	if err := srv.PublishRequestStateError(ctx, "h1", "d1", "r1", 404); err != nil {
+	if err := srv.PublishRequestStateError(ctx, "h1", "d1", "r1", 404, ReplyHint{}); err != nil {
 		t.Fatalf("PublishRequestStateError: %v", err)
 	}
 	if err := srv.PublishHeartbeatAck(ctx, "h1", "d1", "r1"); err != nil {
 		t.Fatalf("PublishHeartbeatAck: %v", err)
 	}
-	if err := srv.PublishHeartbeatAckStatus(ctx, "h1", "d1", "r1", 403); err != nil {
+	if err := srv.PublishHeartbeatAckStatus(ctx, "h1", "d1", "r1", 403, ReplyHint{}); err != nil {
 		t.Fatalf("PublishHeartbeatAckStatus: %v", err)
 	}
 	if err := srv.PublishMessage(ctx, ServerMessage{Channel: DeviceReplyChannel("h1", "d1"), Body: []byte("ok")}); err != nil {

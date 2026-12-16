@@ -32,6 +32,14 @@ type ServerMessage struct {
 	ErrorCode uint32
 }
 
+// ReplyHint is the optional detail of a retryable server reply: the shared
+// ErrorCode that explains the status and the backoff hint in milliseconds.
+// The zero value means none.
+type ReplyHint struct {
+	Reason       uint32
+	RetryAfterMs uint32
+}
+
 // SetConnectionObserver installs a per-connection sink: it fires for every
 // admitted connection and every close, not only for online transitions.
 func (s *Server) SetConnectionObserver(observer func(Principal, Ref, bool)) {
@@ -53,6 +61,14 @@ func (s *Server) PublishWithCode(channel string, body []byte, correlation string
 		return
 	}
 	s.registry.publishWithCode(channel, body, correlation, reliable, deadline, errorCode)
+}
+
+// publishWithHint is PublishWithCode plus a retryable-reply hint.
+func (s *Server) publishWithHint(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
+	if s == nil {
+		return
+	}
+	s.registry.publishFromWithHint(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode, hint)
 }
 
 // PublishAcknowledged publishes one reliable message and reports whether the

@@ -403,6 +403,10 @@ func (r *Registry) publishFrom(publisher Publisher, connectionID uint64, channel
 }
 
 func (r *Registry) publishFromWithCode(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+	r.publishFromWithHint(publisher, connectionID, channel, body, correlation, reliable, deadline, errorCode, ReplyHint{})
+}
+
+func (r *Registry) publishFromWithHint(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
 	r.mu.RLock()
 	subscribers := make([]*Conn, 0, len(r.channels[channel]))
 	for conn := range r.channels[channel] {
@@ -412,7 +416,7 @@ func (r *Registry) publishFromWithCode(publisher Publisher, connectionID uint64,
 	r.mu.RUnlock()
 	for _, conn := range subscribers {
 		if !conn.isClosed() {
-			conn.deliver(channel, body, correlation, reliable, deadline, errorCode)
+			conn.deliverHinted(channel, body, correlation, reliable, deadline, errorCode, hint)
 		}
 	}
 	if inbound != nil && publisher.Kind != "" {

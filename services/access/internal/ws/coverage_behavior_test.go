@@ -183,10 +183,10 @@ func TestPublisherArgumentValidation(t *testing.T) {
 	if err := server.PublishRequestState(ctx, "h", "d", &whalereinv1.RequestState{RequestId: "r"}); err != nil {
 		t.Fatalf("valid state error = %v", err)
 	}
-	if err := server.PublishRequestStateError(ctx, "h", "d", "r", 0); !errors.Is(err, ErrInvalidChannel) {
+	if err := server.PublishRequestStateError(ctx, "h", "d", "r", 0, ReplyHint{}); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("zero state error code accepted: %v", err)
 	}
-	if err := server.PublishRequestStateError(ctx, "h", "d", "r", 404); err != nil {
+	if err := server.PublishRequestStateError(ctx, "h", "d", "r", 404, ReplyHint{}); err != nil {
 		t.Fatalf("state error reply = %v", err)
 	}
 	if err := server.PublishHeartbeatAck(ctx, "h", "d", "bad/id"); !errors.Is(err, ErrInvalidChannel) {
@@ -195,10 +195,10 @@ func TestPublisherArgumentValidation(t *testing.T) {
 	if err := server.PublishHeartbeatAck(ctx, "h", "d", "r"); err != nil {
 		t.Fatalf("heartbeat ack = %v", err)
 	}
-	if err := server.PublishHeartbeatAckStatus(ctx, "h", "d", "r", 0); !errors.Is(err, ErrInvalidChannel) {
+	if err := server.PublishHeartbeatAckStatus(ctx, "h", "d", "r", 0, ReplyHint{}); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("zero heartbeat status accepted: %v", err)
 	}
-	if err := server.PublishHeartbeatAckStatus(ctx, "h", "d", "r", 503); err != nil {
+	if err := server.PublishHeartbeatAckStatus(ctx, "h", "d", "r", 503, ReplyHint{}); err != nil {
 		t.Fatalf("heartbeat status = %v", err)
 	}
 }

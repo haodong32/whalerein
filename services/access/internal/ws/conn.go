@@ -460,14 +460,23 @@ func (c *Conn) writeFrame(frame Frame) bool {
 // deliver enqueues one routed message. Reliable messages carry a fresh message
 // id and stay pending until the peer acknowledges them.
 func (c *Conn) deliver(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
-	_, _ = c.deliverWithAck(channel, body, correlation, reliable, deadline, errorCode, false)
+	c.deliverHinted(channel, body, correlation, reliable, deadline, errorCode, ReplyHint{})
+}
+
+// deliverHinted is deliver with the optional retryable-reply hint.
+func (c *Conn) deliverHinted(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
+	_, _ = c.deliverFrame(channel, body, correlation, reliable, deadline, errorCode, hint, false)
 }
 
 // deliverWithAck delivers one reliable message and returns a channel reporting
 // whether the peer acknowledged it. An expired waiter reports false so the
 // caller fails fast instead of waiting out the full publish timeout.
 func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, wantAck bool) (<-chan bool, bool) {
-	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation, ErrorCode: errorCode}
+	return c.deliverFrame(channel, body, correlation, reliable, deadline, errorCode, ReplyHint{}, wantAck)
+}
+
+func (c *Conn) deliverFrame(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint, wantAck bool) (<-chan bool, bool) {
+	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation, ErrorCode: errorCode, Reason: hint.Reason, RetryAfterMs: hint.RetryAfterMs}
 	var ack chan bool
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()

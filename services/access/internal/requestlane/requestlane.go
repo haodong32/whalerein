@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"time"
 
@@ -61,11 +62,11 @@ type QuotaChecker interface {
 // Publisher writes the authoritative replies on the server-only lanes.
 type Publisher interface {
 	PublishRequestReceipt(ctx context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error
-	PublishRequestReceiptError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
+	PublishRequestReceiptError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ws.ReplyHint) error
 	PublishRequestState(ctx context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error
-	PublishRequestStateError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
+	PublishRequestStateError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ws.ReplyHint) error
 	PublishHeartbeatAck(ctx context.Context, hostID, deviceID, requestID string) error
-	PublishHeartbeatAckStatus(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
+	PublishHeartbeatAckStatus(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ws.ReplyHint) error
 }
 
 // Dependencies are the request lane's collaborators.
@@ -76,6 +77,9 @@ type Dependencies struct {
 	Publisher    Publisher
 	MaxBodyBytes int64
 	Logger       *slog.Logger
+	// Now is the clock used to turn a quota reset time into a retry hint.
+	// Nil means time.Now.
+	Now func() time.Time
 }
 
 // Service serves the durable request lane calls.
@@ -132,11 +136,11 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		s.rejectSubmit(ctx, parsed.HostID, parsed.DeviceID, requestID, authorizationErrorCode(err))
 		return
 	}
-	if s.blocked(ctx, publisher.DeviceID, parsed.HostID) {
+	if hint, blocked := s.blocked(ctx, publisher.DeviceID, parsed.HostID); blocked {
 		// A quota block rejects this submission but never the Device's
 		// authority, so it answers with the retryable receipt status instead
 		// of a rejected receipt (which Core maps to a terminal forbidden).
-		s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable)
+		s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, hint)
 		return
 	}
 	receipt, err := s.deps.Requests.SubmitReceipt(ctx, requests.SubmitInput{
@@ -147,7 +151,7 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 	})
 	if err != nil {
 		if errors.Is(err, requests.ErrUnavailable) {
-			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable)
+			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, ws.ReplyHint{})
 		} else {
 			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
 		}
@@ -171,7 +175,7 @@ func (s *Service) State(ctx context.Context, message ws.ServerMessage) {
 	}
 	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
 	if err := s.deps.Auth.AuthorizeHost(ctx, identity, parsed.HostID); err != nil {
-		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, authorizationErrorCode(err))
+		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, authorizationErrorCode(err), ws.ReplyHint{})
 		return
 	}
 	hostID, err := s.deps.Requests.HostForRequest(ctx, publisher.DeviceID, requestID)
@@ -183,20 +187,20 @@ func (s *Service) State(ctx context.Context, message ws.ServerMessage) {
 		if errors.Is(err, requests.ErrNotFound) {
 			code = ReplyNotFound
 		}
-		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, code)
+		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, code, ws.ReplyHint{})
 		return
 	}
 	if hostID != parsed.HostID {
-		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound)
+		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound, ws.ReplyHint{})
 		return
 	}
-	if s.blocked(ctx, publisher.DeviceID, hostID) {
-		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, ReplyUnavailable)
+	if hint, blocked := s.blocked(ctx, publisher.DeviceID, hostID); blocked {
+		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, ReplyUnavailable, hint)
 		return
 	}
 	state, err := s.deps.Requests.ReleaseState(ctx, publisher.DeviceID, publisher.SessionID, requestID, s.deps.MaxBodyBytes)
 	if err != nil {
-		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, requestErrorCode(err))
+		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, requestErrorCode(err), ws.ReplyHint{})
 		return
 	}
 	if err := s.deps.Publisher.PublishRequestState(ctx, hostID, publisher.DeviceID, state); err != nil {
@@ -227,13 +231,15 @@ func (s *Service) Renew(ctx context.Context, message ws.ServerMessage) {
 		s.publishHeartbeatStatus(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound)
 		return
 	}
-	if s.blocked(ctx, publisher.DeviceID, hostID) {
-		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, ReplyUnavailable)
-		return
-	}
 	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
 	if err := s.deps.Auth.AuthorizeHost(ctx, identity, hostID); err != nil {
 		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, authorizationErrorCode(err))
+		return
+	}
+	// Lost authority wins over a quota block, so a revoked Device sees 403 and
+	// no quota detail.
+	if hint, blocked := s.blocked(ctx, publisher.DeviceID, hostID); blocked {
+		s.publishHeartbeatStatusHint(ctx, hostID, publisher.DeviceID, requestID, ReplyUnavailable, hint)
 		return
 	}
 	if err := s.deps.Requests.RenewLease(ctx, publisher.DeviceID, publisher.SessionID, requestID); err != nil {
@@ -245,31 +251,35 @@ func (s *Service) Renew(ctx context.Context, message ws.ServerMessage) {
 	}
 }
 
-func (s *Service) publishStateError(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
-	if err := s.deps.Publisher.PublishRequestStateError(ctx, hostID, deviceID, requestID, code); err != nil {
+func (s *Service) publishStateError(ctx context.Context, hostID, deviceID, requestID string, code uint32, hint ws.ReplyHint) {
+	if err := s.deps.Publisher.PublishRequestStateError(ctx, hostID, deviceID, requestID, code, hint); err != nil {
 		s.logf("request lane state error publish failed", err)
 	}
 }
 
 func (s *Service) rejectSubmit(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
 	if code == ReplyUnavailable {
-		s.publishReceiptError(ctx, hostID, deviceID, requestID, code)
+		s.publishReceiptError(ctx, hostID, deviceID, requestID, code, ws.ReplyHint{})
 		return
 	}
 	s.rejectReceipt(ctx, hostID, deviceID, requestID)
 }
 
-func (s *Service) publishReceiptError(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
+func (s *Service) publishReceiptError(ctx context.Context, hostID, deviceID, requestID string, code uint32, hint ws.ReplyHint) {
 	if !validResourceID(requestID) {
 		return
 	}
-	if err := s.deps.Publisher.PublishRequestReceiptError(ctx, hostID, deviceID, requestID, code); err != nil {
+	if err := s.deps.Publisher.PublishRequestReceiptError(ctx, hostID, deviceID, requestID, code, hint); err != nil {
 		s.logf("request lane receipt status publish failed", err)
 	}
 }
 
 func (s *Service) publishHeartbeatStatus(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
-	if err := s.deps.Publisher.PublishHeartbeatAckStatus(ctx, hostID, deviceID, requestID, code); err != nil {
+	s.publishHeartbeatStatusHint(ctx, hostID, deviceID, requestID, code, ws.ReplyHint{})
+}
+
+func (s *Service) publishHeartbeatStatusHint(ctx context.Context, hostID, deviceID, requestID string, code uint32, hint ws.ReplyHint) {
+	if err := s.deps.Publisher.PublishHeartbeatAckStatus(ctx, hostID, deviceID, requestID, code, hint); err != nil {
 		s.logf("request lane heartbeat status publish failed", err)
 	}
 }
@@ -325,21 +335,49 @@ func (s *Service) admit(message ws.ServerMessage, verb string) (ws.ParsedChannel
 // a local read error is not an authorization denial.
 //
 // A block is cost protection, not a credential or grant decision, so the lanes
-// report it as retryable infrastructure (ReplyUnavailable, 503). This mirrors
+// report it as retryable infrastructure (ReplyUnavailable, 503) with
+// reason=quota_exhausted and the meter reset as the retry hint. This mirrors
 // the HTTP lane, where an exhausted workspace answers 429 quota_exhausted and
 // keeps its pairing, while only lost authority answers 403. Reusing
 // ReplyForbidden here would make a quota-blocked read or heartbeat look like a
 // revoked Device to Core.
-func (s *Service) blocked(ctx context.Context, deviceID, hostID string) bool {
+func (s *Service) blocked(ctx context.Context, deviceID, hostID string) (ws.ReplyHint, bool) {
 	if s.deps.Quota == nil {
-		return false
+		return ws.ReplyHint{}, false
 	}
-	_, blocked, err := s.deps.Quota.RelayBlock(ctx, deviceID, hostID)
+	resetAt, blocked, err := s.deps.Quota.RelayBlock(ctx, deviceID, hostID)
 	if err != nil {
 		s.logf("request lane quota check failed", err)
-		return false
+		return ws.ReplyHint{}, false
 	}
-	return blocked
+	if !blocked {
+		return ws.ReplyHint{}, false
+	}
+	return ws.ReplyHint{
+		Reason:       uint32(whalereinv1.ErrorCode_quota_exhausted),
+		RetryAfterMs: s.retryAfterMs(resetAt),
+	}, true
+}
+
+// retryAfterMs converts the quota meter reset into the retry hint. An unknown
+// or already elapsed reset is zero (no hint); an oversized delta is clamped.
+func (s *Service) retryAfterMs(resetAt time.Time) uint32 {
+	if resetAt.IsZero() {
+		return 0
+	}
+	now := time.Now
+	if s.deps.Now != nil {
+		now = s.deps.Now
+	}
+	delta := resetAt.Sub(now()).Milliseconds()
+	switch {
+	case delta <= 0:
+		return 0
+	case delta > math.MaxUint32:
+		return math.MaxUint32
+	default:
+		return uint32(delta)
+	}
 }
 
 // rejectReceipt publishes a typed rejected receipt when the request id is
