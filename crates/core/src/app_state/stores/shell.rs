@@ -194,6 +194,20 @@ impl ShellStore {
         self.fail(error);
     }
 
+    /// Clear the pending indicator for a load whose result was fenced out.
+    ///
+    /// The result is neither applied nor reported as an error: a newer load or
+    /// a concurrent account transition already owns the shell projection.
+    pub(crate) fn abandon_load(&mut self, token: OpToken) {
+        if !self.load.accepts(token) {
+            return;
+        }
+        if self.identity.loading {
+            self.identity.loading = false;
+            self.bump();
+        }
+    }
+
     pub(crate) fn apply(&mut self, status: ShellStatus) {
         let id = &mut self.identity;
         id.loading = false;

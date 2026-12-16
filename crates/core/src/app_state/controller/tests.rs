@@ -1600,6 +1600,248 @@ async fn a_shell_refresh_does_not_apply_a_stale_same_account_status_after_an_aba
     );
 }
 
+fn shell_cloud_status(
+    account: Option<&crate::app_state::snapshot::CloudAccountProfile>,
+    signed_in: bool,
+) -> crate::app_state::backend::ShellStatus {
+    crate::app_state::backend::ShellStatus {
+        signed_in,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: account.cloned(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn shell_load_drops_a_stale_status_after_an_account_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    // The first two loads still return the status captured under A. The third
+    // is a correct B status, so the old unbounded retry stops on one extra
+    // call instead of running forever.
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(Some(&account_a), true),
+        shell_cloud_status(Some(&account_a), true),
+        shell_cloud_status(Some(&account_b), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    let result = refresh.await.expect("refresh task");
+
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a moved account fence allows one retry and then stops"
+    );
+    result.expect("refresh result");
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.cloud.account.expect("account b").account_id,
+        "account-b",
+        "a load captured under A must not be applied after the switch to B"
+    );
+    assert!(
+        !snapshot.loading,
+        "an exhausted refresh must settle loading"
+    );
+}
+
+#[tokio::test]
+async fn shell_load_started_signed_out_does_not_adopt_a_signed_in_status() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(Some(&account_a), true),
+        shell_cloud_status(Some(&account_a), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    // No session yet: the load starts with no Cloud account.
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    // The shell signs in to B and then signs out while the stale load is
+    // pending; both transitions move the account fence.
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account b");
+    release.notify_one();
+    let result = refresh.await.expect("refresh task");
+
+    let snapshot = shell(&controller);
+    assert!(
+        snapshot.cloud.account.is_none(),
+        "a signed-in status captured when the load started signed out must not resurrect an account"
+    );
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the stale signed-in status is retried once and then dropped"
+    );
+    result.expect("refresh result");
+    assert!(
+        !snapshot.loading,
+        "an exhausted refresh must settle loading"
+    );
+}
+
+#[tokio::test]
+async fn shell_load_keeps_a_same_account_signed_out_status() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    // The backend ended the Cloud session but still reports the account it was
+    // signed in to. That is a legitimate sign-out, not an account switch.
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(Some(&account), false),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.auth,
+        crate::app_state::snapshot::AuthState::SignedOut,
+        "a signed-out status for the same account must still apply"
+    );
+    assert_eq!(
+        snapshot.cloud.account.expect("retained account").account_id,
+        account.account_id
+    );
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the same-account signed-out status applies on the first load"
+    );
+}
+
+#[tokio::test]
+async fn shell_load_drops_a_signed_out_status_captured_under_another_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(None, false),
+        shell_cloud_status(Some(&account), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.cloud.account.expect("account a").account_id,
+        account.account_id,
+        "a signed-out capture must not erase the signed-in account"
+    );
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the signed-out capture is retried once for the signed-in account"
+    );
+    assert!(
+        !snapshot.loading,
+        "an exhausted refresh must settle loading"
+    );
+}
+
 #[tokio::test]
 async fn a_late_cloud_account_refresh_cannot_apply_an_intermediate_account_after_an_aba_switch() {
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1990,12 +2232,6 @@ async fn shell_driven_aba_switch_fences_a_pending_account_read() {
         pairing_eligible: false,
         device_access: "granted".into(),
     }]);
-    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
-        status(None, false),
-        status(Some(account_b), true),
-        status(None, false),
-        status(Some(account_a.clone()), true),
-    ])));
     *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
     let backend = Arc::new(backend);
     let controller = AppController::new(backend.clone());
@@ -2011,11 +2247,17 @@ async fn shell_driven_aba_switch_fences_a_pending_account_read() {
     };
     entered.notified().await;
 
-    for _ in 0..4 {
-        controller
-            .dispatch(AppAction::RefreshShell)
-            .await
-            .expect("refresh observed shell status");
+    // `refresh_shell` now applies only a status whose account matches the one
+    // current when the load started, so a cross-account ABA can no longer be
+    // driven through the controller. Apply the same shell-observed statuses
+    // directly to keep the pending-read fence covered.
+    for status in [
+        status(None, false),
+        status(Some(account_b), true),
+        status(None, false),
+        status(Some(account_a.clone()), true),
+    ] {
+        controller.shared.update(|state| state.shell.apply(status));
     }
     release.notify_one();
     directory

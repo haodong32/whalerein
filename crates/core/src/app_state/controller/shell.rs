@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// A refresh loads the shell at most twice: once, plus one retry when the Cloud
+/// account fence moved while the first load was pending.
+const SHELL_LOAD_ATTEMPTS: usize = 2;
+
 impl AppController {
     fn cloud_account_fence(&self) -> (Option<(String, String)>, u64) {
         let state = self.shared.state.lock().expect("app state");
@@ -12,7 +16,7 @@ impl AppController {
     }
 
     pub(super) async fn refresh_shell(&self) -> AppResult<()> {
-        loop {
+        for attempt in 1..=SHELL_LOAD_ATTEMPTS {
             let (expected, expected_generation) = self.cloud_account_fence();
             let token = self.shared.mutate_mut(|state| state.shell.begin_load());
             match self.shared.backend.load_shell().await {
@@ -22,52 +26,64 @@ impl AppController {
                         .account
                         .as_ref()
                         .map(|account| (account.account_id.clone(), account.issuer.clone()));
-                    let mut retry = false;
+                    let mut applied = false;
+                    let mut superseded = false;
                     self.shared.update(|state| {
-                        if state.shell.load_accepts(token) {
-                            let current = state.shell.cloud_account_key();
-                            let current_generation = state.shell.cloud_account_generation();
-                            // A load that started under A can return a status
-                            // captured under B after an A -> B -> A switch.
-                            let status_matches = expected.is_none()
-                                || status_account.is_none()
-                                || status_account.as_ref() == expected.as_ref();
-                            let generation_matches =
-                                expected.is_none() || current_generation == expected_generation;
-                            if current == expected && status_matches && generation_matches {
-                                state.shell.apply_load(token, status);
-                            } else {
-                                retry = true;
-                            }
+                        if !state.shell.load_accepts(token) {
+                            superseded = true;
+                            return;
+                        }
+                        let current = state.shell.cloud_account_key();
+                        let current_generation = state.shell.cloud_account_generation();
+                        if shell_status_applies(
+                            &expected,
+                            expected_generation,
+                            &status_account,
+                            &current,
+                            current_generation,
+                        ) {
+                            state.shell.apply_load(token, status);
+                            applied = true;
                         }
                     });
-                    if retry {
-                        continue;
+                    if applied {
+                        return Ok(());
                     }
-                    return Ok(());
+                    if superseded || attempt == SHELL_LOAD_ATTEMPTS {
+                        // Drop a stale result instead of reporting an error: a
+                        // newer load or a concurrent account transition owns
+                        // the shell, and its own outcome is authoritative.
+                        self.shared.update(|state| state.shell.abandon_load(token));
+                        return Ok(());
+                    }
                 }
                 Err(error) => {
                     let error = AppError::from(error);
-                    let mut retry = false;
+                    let mut applied = false;
+                    let mut superseded = false;
                     self.shared.update(|state| {
-                        if state.shell.load_accepts(token) {
-                            let current = state.shell.cloud_account_key();
-                            let generation_matches = expected.is_none()
-                                || state.shell.cloud_account_generation() == expected_generation;
-                            if current == expected && generation_matches {
-                                state.shell.fail_load(token, error.clone());
-                            } else {
-                                retry = true;
-                            }
+                        if !state.shell.load_accepts(token) {
+                            superseded = true;
+                            return;
+                        }
+                        if state.shell.cloud_account_key() == expected
+                            && state.shell.cloud_account_generation() == expected_generation
+                        {
+                            state.shell.fail_load(token, error.clone());
+                            applied = true;
                         }
                     });
-                    if retry {
-                        continue;
+                    if applied {
+                        return Err(error);
                     }
-                    return Err(error);
+                    if superseded || attempt == SHELL_LOAD_ATTEMPTS {
+                        self.shared.update(|state| state.shell.abandon_load(token));
+                        return Ok(());
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) async fn connect_host(&self, host_id: &str) -> AppResult<()> {
@@ -851,6 +867,20 @@ impl AppController {
             state.shell.cloud_mutate(|cloud| cloud.fail(scope, error));
         });
     }
+}
+
+/// A shell status belongs only to the account that was current when the load
+/// started. A status that reports an account while none was expected (or the
+/// reverse) may have been captured across an account transition, so it is
+/// dropped instead of overwriting the current shell.
+fn shell_status_applies(
+    expected: &Option<(String, String)>,
+    expected_generation: u64,
+    observed: &Option<(String, String)>,
+    current: &Option<(String, String)>,
+    current_generation: u64,
+) -> bool {
+    observed == expected && current == expected && current_generation == expected_generation
 }
 
 /// A per-account read may still settle into the retained signed-out review
