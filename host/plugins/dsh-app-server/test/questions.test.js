@@ -322,3 +322,77 @@ test('aborting an open answer releases its claim and leaves the original questio
   assert.deepEqual(await question, answer)
   close()
 })
+
+test('DSH 0.3 AgentRegistry without roots() captures root questions and skips subagents', async () => {
+  const { createSessions } = await import('../src/sessions.js')
+  const rootAgent = {
+    id: 'root-session',
+    session: { id: 'root-session', header: { origin: 'user' } },
+    inbox: { nextTurn: [], nextStep: [] },
+  }
+  const childAgent = {
+    id: 'child-session',
+    session: { id: 'child-session', header: { origin: 'subagent' } },
+    inbox: { nextTurn: [], nextStep: [] },
+  }
+  const live = new Map([
+    [rootAgent.id, rootAgent],
+    [childAgent.id, childAgent],
+  ])
+  const listeners = new Map()
+  const services = {
+    sessionController: {
+      async projections({ sessionId }) {
+        if (!live.has(sessionId)) return null
+        return { kind: 'sequenced', values: { userQuestions: { active: [], settled: [] } } }
+      },
+    },
+    userQuestions: {
+      answer() { return true },
+      async * attachWait() { yield { remainingMs: 1000 } },
+    },
+    // DSH 0.3 AgentRegistry exposes get() and list(), without roots().
+    agents: {
+      get: id => live.get(id),
+      list: () => [...live.values()],
+    },
+  }
+  const ctx = {
+    get: name => services[name],
+    on(event, listener) {
+      listeners.set(event, listener)
+      return () => listeners.delete(event)
+    },
+  }
+  const app = createSessions(ctx)
+  assert.ok(app.capabilities.includes('question'))
+  assert.ok(app.capabilities.includes('question.list_stamp'))
+  const handler = listeners.get('user-questions/request')
+  assert.equal(typeof handler, 'function')
+
+  const questions = [{ id: 'q1', question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] }]
+  const answer = { answers: [{ id: 'q1', selected: ['A'] }] }
+  const client = { signal: new AbortController().signal }
+
+  // Subagent requests pass straight through to next() and are never listed.
+  let subagentPassedThrough = false
+  const subagentResult = await handler(
+    { agent: childAgent, questions, signal: new AbortController().signal },
+    async () => { subagentPassedThrough = true; return answer },
+  )
+  assert.equal(subagentPassedThrough, true)
+  assert.deepEqual(subagentResult, answer)
+
+  // Root agent requests are captured and visible in both session-scoped and aggregate lists.
+  const pending = handler(
+    { agent: rootAgent, questions, signal: new AbortController().signal },
+    async () => { const err = new Error('no provider'); err.code = 'NO_PROVIDER'; throw err },
+  )
+  const aggregate = await app.methods['question.list']({}, client)
+  assert.equal(aggregate.items.length, 1)
+  assert.equal(aggregate.items[0].session_id, 'root-session')
+  const [item] = aggregate.items
+  assert.deepEqual(await app.methods['question.answer']({ ...item, answer }, client), { outcome: 'confirmed' })
+  assert.deepEqual(await pending, answer)
+  app.close()
+})
