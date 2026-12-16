@@ -5,6 +5,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::http_url::{validate_http_endpoint, LoopbackHttp};
 use crate::transport::crypto::HostIdentity;
 use crate::util::now_unix_ms;
 
@@ -598,19 +599,17 @@ impl CloudEnrollment {
 }
 
 fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError> {
-    let url = reqwest::Url::parse(origin)
-        .map_err(|_| CloudError::Invalid("Cloud service origin is invalid".into()))?;
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    let tls = url.scheme() == "https" || (allow_loopback && loopback && url.scheme() == "http");
-    if !tls
-        || url.host().is_none()
-        || url.port() == Some(0)
-        || url.path() != "/"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    let loopback = if allow_loopback {
+        LoopbackHttp::Aliases
+    } else {
+        LoopbackHttp::Forbidden
+    };
+    let Ok(url) = validate_http_endpoint(origin, loopback) else {
+        return Err(CloudError::Invalid(
+            "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
+        ));
+    };
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
         return Err(CloudError::Invalid(
             "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
         ));
@@ -1234,6 +1233,51 @@ mod tests {
         assert!(validate_origin("https://user:pass@account.test", true).is_err());
         assert!(validate_origin("https://account.test/#fragment", true).is_err());
         assert!(validate_origin("not a URL", true).is_err());
+    }
+
+    #[test]
+    fn origins_use_the_shared_endpoint_vectors() {
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            hub_origin: Section,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Section {
+            accepted: Vec<String>,
+            loopback_http: Vec<String>,
+            rejected: Vec<String>,
+        }
+
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
+                .unwrap();
+        for value in &vectors.hub_origin.accepted {
+            assert!(
+                validate_origin(value, false).is_ok(),
+                "shared origin vector was rejected without loopback: {value:?}"
+            );
+            assert!(
+                validate_origin(value, true).is_ok(),
+                "shared origin vector was rejected with loopback: {value:?}"
+            );
+        }
+        for value in &vectors.hub_origin.loopback_http {
+            assert!(
+                validate_origin(value, true).is_ok(),
+                "shared loopback origin vector was rejected: {value:?}"
+            );
+            assert!(
+                validate_origin(value, false).is_err(),
+                "loopback origin vector was accepted without the fixture: {value:?}"
+            );
+        }
+        for value in &vectors.hub_origin.rejected {
+            assert!(
+                validate_origin(value, true).is_err(),
+                "shared rejected origin vector was accepted: {value:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use whalerein_hub::cloud::{CloudEnrollment, CloudEnrollmentConfig, RelayCredential};
+use whalerein_hub::http_url::{validate_http_endpoint, HttpUrlError, LoopbackHttp};
 use whalerein_hub::transport::crypto::HostIdentity;
 
 pub use crate::auth::SignInView;
@@ -278,43 +279,19 @@ pub fn validate_external_url(value: &str) -> Result<String, String> {
     {
         return Err("the URL contains whitespace or control characters".to_string());
     }
-    if let Ok(parsed) = reqwest::Url::parse(value) {
-        if parsed.port() == Some(0) {
-            return Err("the URL port is invalid".to_string());
-        }
-        if parsed.scheme() == "https"
-            && (!parsed.username().is_empty() || parsed.password().is_some())
-        {
-            return Err("the URL contains credentials".to_string());
-        }
+    let lower = value.to_ascii_lowercase();
+    match validate_http_endpoint(value, LoopbackHttp::AddressOnly) {
+        Ok(_) => Ok(value.to_string()),
+        Err(HttpUrlError::MissingHost) => Err("the URL has no host".to_string()),
+        Err(HttpUrlError::Invalid) => Err("the URL is invalid".to_string()),
+        Err(HttpUrlError::Insecure) => Err(if lower.starts_with("http://") {
+            "plain HTTP is only allowed for 127.0.0.1".to_string()
+        } else {
+            "only HTTPS URLs can be opened".to_string()
+        }),
+        Err(HttpUrlError::Credentials) => Err("the URL contains credentials".to_string()),
+        Err(HttpUrlError::ZeroPort) => Err("the URL port is invalid".to_string()),
     }
-    if let Some(rest) = value.strip_prefix("https://") {
-        validate_authority(rest)?;
-        return Ok(value.to_string());
-    }
-    if let Some(rest) = value.strip_prefix("http://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        // Reject URL userinfo outright: `127.0.0.1:80@evil.example` would pass
-        // a naive host split while the browser connects to evil.example.
-        if authority.contains('@') {
-            return Err("plain HTTP is only allowed for 127.0.0.1".to_string());
-        }
-        let host = authority.split(':').next().unwrap_or_default();
-        if host != "127.0.0.1" {
-            return Err("plain HTTP is only allowed for 127.0.0.1".to_string());
-        }
-        validate_authority(rest)?;
-        return Ok(value.to_string());
-    }
-    Err("only HTTPS URLs can be opened".to_string())
-}
-
-fn validate_authority(rest: &str) -> Result<(), String> {
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.starts_with(':') {
-        return Err("the URL has no host".to_string());
-    }
-    Ok(())
 }
 
 /// Create (or tighten) the private state directory.
@@ -823,6 +800,36 @@ mod tests {
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("https://").is_err());
         assert!(validate_external_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn external_urls_use_the_shared_endpoint_vectors() {
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            openable: Section,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Section {
+            accepted: Vec<String>,
+            rejected: Vec<String>,
+        }
+
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
+                .unwrap();
+        for value in &vectors.openable.accepted {
+            assert!(
+                validate_external_url(value).is_ok(),
+                "shared openable vector was rejected: {value:?}"
+            );
+        }
+        for value in &vectors.openable.rejected {
+            assert!(
+                validate_external_url(value).is_err(),
+                "shared openable vector was accepted: {value:?}"
+            );
+        }
     }
 
     #[cfg(not(debug_assertions))]

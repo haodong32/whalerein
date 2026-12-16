@@ -783,6 +783,37 @@ mod tests {
 
     type SeenCloudRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+    #[test]
+    fn relay_addresses_use_the_shared_endpoint_vectors() {
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            relay: Section,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Section {
+            accepted: Vec<String>,
+            rejected: Vec<String>,
+        }
+
+        let vectors: Vectors = serde_json::from_str(include_str!(
+            "../../../../proto/v1/endpoint_url_vectors.json"
+        ))
+        .unwrap();
+        for value in &vectors.relay.accepted {
+            assert!(
+                validate_relay(value).is_ok(),
+                "shared relay vector was rejected: {value:?}"
+            );
+        }
+        for value in &vectors.relay.rejected {
+            assert!(
+                validate_relay(value).is_err(),
+                "shared relay vector was accepted: {value:?}"
+            );
+        }
+    }
+
     struct TempState(PathBuf);
 
     impl TempState {

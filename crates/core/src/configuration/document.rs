@@ -152,21 +152,11 @@ pub(crate) fn validate_url(value: &str, field: &'static str) -> Result<String, C
         return Err(ConfigurationError::InvalidUrl { field });
     }
     let url = Url::parse(value).map_err(|_| ConfigurationError::InvalidUrl { field })?;
+    whalerein_cloud_account::validate_api_origin(&url)
+        .map_err(|_| ConfigurationError::InvalidUrl { field })?;
     let host = url
         .host_str()
         .ok_or(ConfigurationError::InvalidUrl { field })?;
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
-        return Err(ConfigurationError::InvalidUrl { field });
-    }
-    if !url.username().is_empty()
-        || url.port() == Some(0)
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ConfigurationError::InvalidUrl { field });
-    }
     let port = url
         .port()
         .map(|port| format!(":{port}"))

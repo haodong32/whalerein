@@ -1,0 +1,149 @@
+{
+  "schema": "whalerein/v1/endpoint-url-vectors",
+  "description": "Accepted and rejected endpoint strings shared by the Rust Host/Core validators and the desktop UI. Rust tests read this file with include_str!; the desktop UI test reads the same file and drives the shipped TypeScript projection so the two sides cannot drift silently.",
+  "origin": {
+    "description": "Cloud service origins validated by crates/cloud-account and the Core catalog. HTTPS is required outside loopback; paths are accepted here because both validators normalize to scheme://host[:port].",
+    "accepted": [
+      "https://app.whalerein.com",
+      "https://app.whalerein.com/",
+      "https://app.whalerein.com:443",
+      "https://app.whalerein.com:8443",
+      "https://app.whalerein.com/base",
+      "https://app.whalerein.com:8443/base"
+    ],
+    "loopback_http": [
+      "http://127.0.0.1",
+      "http://127.0.0.1:8080",
+      "http://localhost:8080",
+      "http://[::1]:8080",
+      "http://[0:0:0:0:0:0:0:1]:8080"
+    ],
+    "rejected": [
+      "",
+      "not a url",
+      "ftp://app.whalerein.com",
+      "mailto:ops@whalerein.com",
+      "https://",
+      "https://user@app.whalerein.com",
+      "https://user:pass@app.whalerein.com",
+      "https://app.whalerein.com:0",
+      "https://app.whalerein.com?x=1",
+      "https://app.whalerein.com/?x=1",
+      "https://app.whalerein.com#frag",
+      "http://app.whalerein.com",
+      "http://user@127.0.0.1:8080",
+      "http://127.0.0.1:8080?x=1",
+      "http://[::1]:8080/#frag",
+      "https://[::1]:0"
+    ]
+  },
+  "hub_origin": {
+    "description": "Hub Cloud configuration origins validated by host/hub. The value must be an origin only: a root path, no query and no fragment. Plain HTTP is accepted only for a loopback host when the local fixture enables it.",
+    "accepted": [
+      "https://account.test",
+      "https://account.test/",
+      "https://account.test:443",
+      "https://account.test:8443"
+    ],
+    "loopback_http": [
+      "http://127.0.0.1",
+      "http://127.0.0.1:8080",
+      "http://localhost:8080",
+      "http://[::1]:8080",
+      "http://[0:0:0:0:0:0:0:1]:8080"
+    ],
+    "rejected": [
+      "",
+      "not a URL",
+      "https://",
+      "https:///path",
+      "https://:443/path",
+      "https:/example.test",
+      "ftp://account.test",
+      "mailto:ops@account.test",
+      "http://account.test",
+      "https://user@account.test",
+      "https://user:pass@account.test",
+      "https://account.test:0",
+      "https://account.test:65536",
+      "https://account.test/path",
+      "https://account.test/?bad=path",
+      "https://account.test?x=1",
+      "https://account.test/#fragment"
+    ]
+  },
+  "openable": {
+    "description": "HTTP(S) URLs handed to the OS opener by host/desktop and projected as a sign-in link by the desktop UI. Paths, queries and fragments are allowed; plain HTTP is limited to 127.0.0.1 for the opener.",
+    "accepted": [
+      "https://example.test",
+      "https://example.test/",
+      "https://example.test/path",
+      "https://example.test/path?x=1#frag",
+      "https://example.test:443/path",
+      "https://example.test:8443/path",
+      "https://example.test:65535/",
+      "https://example.test/%20",
+      "HTTPS://Example.Test/path",
+      " https://example.test/path ",
+      "http://127.0.0.1",
+      "http://127.0.0.1/",
+      "http://127.0.0.1:80/status?x=1#f",
+      "http://127.0.0.1:18090/status",
+      "http://127.0.0.1:65535/"
+    ],
+    "rejected": [
+      "",
+      "   ",
+      "not a url",
+      "ftp://example.test",
+      "file:///etc/passwd",
+      "https://",
+      "https:///path",
+      "https://:443/path",
+      "https:/example.test",
+      "https://user@example.test/",
+      "https://user:pass@example.test/",
+      "https://example.test:0/",
+      "https://example.test:65536/",
+      "http://example.test",
+      "http://localhost:8080",
+      "http://[::1]:8080",
+      "http:///127.0.0.1:8080",
+      "http://127.0.0.1.evil.com",
+      "http://127.0.0.1:80@evil.example/",
+      "http://user@127.0.0.1/",
+      "https://example.test/a b",
+      "https://example.test/a\tb",
+      "https://example.test/\u0000"
+    ]
+  },
+  "relay": {
+    "description": "Standalone relay addresses accepted by the desktop Host and the desktop UI. A bare host:port or a ws:// and wss:// URL is valid; credentials and port 0 are not.",
+    "accepted": [
+      "relay.example.test:8443",
+      "localhost:8443",
+      "relay.example:443",
+      "[::1]:8443",
+      " relay.example.test:8443 ",
+      "ws://relay.example.test:8443/v1/ws",
+      "wss://relay.example.test",
+      "wss://relay.example.test:8443/v1/ws"
+    ],
+    "rejected": [
+      "",
+      "not-an-address",
+      "relay.example.test",
+      ":8443",
+      "relay.example.test:0",
+      "relay.example.test:65536",
+      "relay.example.test:66000",
+      "a_b:8443",
+      "[bad]:8443",
+      "http://relay.example.test:8443",
+      "wss://relay.example.test:0/v1/ws",
+      "wss://relay.example.test:65536/v1/ws",
+      "wss://user@relay.example.test/v1/ws",
+      "wss://user:pass@relay.example.test/v1/ws"
+    ]
+  }
+}

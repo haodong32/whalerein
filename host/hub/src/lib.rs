@@ -15,6 +15,7 @@ pub mod authority;
 pub mod cloud;
 pub mod error;
 pub mod grants;
+pub mod http_url;
 pub mod inventory;
 pub mod isolation;
 pub mod lock;
