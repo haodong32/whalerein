@@ -53,6 +53,14 @@ impl SessionListStore {
         }
     }
 
+    /// Resolve one row from the Host-scoped inventory regardless of the
+    /// switcher's current search or archived visibility filters.
+    pub(crate) fn row(&self, host_id: &str, session_id: &str) -> Option<&SessionRow> {
+        self.rows
+            .iter()
+            .find(|row| row.host_id == host_id && row.session_id == session_id)
+    }
+
     pub(crate) fn begin_load(&mut self, host_id: &str) -> OpToken {
         let token = self.load.begin();
         if self.host_id != host_id {
@@ -67,6 +75,38 @@ impl SessionListStore {
         self.error = None;
         self.bump();
         token
+    }
+
+    /// Drop every identity-scoped row and fence in-flight loads so a result
+    /// from the previous account cannot populate the next account's list.
+    pub(crate) fn reset_identity(&mut self) {
+        self.load.invalidate();
+        self.host_id.clear();
+        self.status = LoadStatus::Idle;
+        self.error = None;
+        self.rows.clear();
+        self.seen_at.clear();
+        self.showing_cached = false;
+        self.complete = false;
+        self.bump();
+    }
+
+    /// Clear projections for Hosts that were removed by a Cloud account change,
+    /// keeping locally paired Hosts' session lists and load fences intact.
+    pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) {
+        if removed_hosts.is_empty() {
+            return;
+        }
+        if !self.host_id.is_empty() && removed_hosts.iter().any(|host| host == &self.host_id) {
+            self.reset_identity();
+            return;
+        }
+        let before = self.rows.len();
+        self.rows
+            .retain(|row| !removed_hosts.iter().any(|host| host == &row.host_id));
+        if self.rows.len() != before {
+            self.bump();
+        }
     }
 
     pub(crate) fn apply(
@@ -89,7 +129,7 @@ impl SessionListStore {
                 *entry = (*entry).max(seen_at);
             }
         }
-        self.rows = list
+        let incoming: Vec<SessionRow> = list
             .sessions
             .iter()
             .map(|summary| {
@@ -103,6 +143,22 @@ impl SessionListStore {
                 SessionRow::from_summary(host_id, summary, seen_at)
             })
             .collect();
+        if list.complete || self.rows.is_empty() {
+            // Only a complete listing proves that rows absent from it were
+            // deleted. An incomplete aggregate must retain the inventory from
+            // unavailable sources so offline Agents do not make sessions vanish.
+            self.rows = incoming;
+        } else {
+            for row in incoming {
+                if let Some(existing) = self.rows.iter_mut().find(|current| {
+                    current.host_id == row.host_id && current.session_id == row.session_id
+                }) {
+                    *existing = row;
+                } else {
+                    self.rows.push(row);
+                }
+            }
+        }
         self.showing_cached = matches!(list.source.as_str(), "cache" | "mixed");
         self.complete = list.complete;
         self.error = None;
@@ -273,6 +329,57 @@ mod tests {
         assert_eq!(snapshot.status, LoadStatus::Failed);
         assert_eq!(snapshot.rows.len(), 1);
         assert!(snapshot.showing_cached);
+    }
+
+    #[test]
+    fn an_incomplete_listing_keeps_rows_from_missing_sources() {
+        let mut store = SessionListStore::default();
+        let complete = store.begin_load("host");
+        store.apply(
+            complete,
+            "host",
+            &list(
+                vec![
+                    summary("a", "/work/one", 10, false),
+                    summary("b", "/work/two", 20, false),
+                ],
+                "remote",
+            ),
+            &HashMap::new(),
+        );
+
+        // Another Agent is unavailable, so this Host listing contains only
+        // one source and is explicitly incomplete.
+        let partial = store.begin_load("host");
+        let mut incomplete = list(vec![summary("a", "/work/one", 30, false)], "remote");
+        incomplete.complete = false;
+        store.apply(partial, "host", &incomplete, &HashMap::new());
+
+        let snapshot = store.snapshot();
+        assert!(!snapshot.complete);
+        assert_eq!(snapshot.rows.len(), 2);
+        assert_eq!(
+            snapshot
+                .rows
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(snapshot.rows[0].updated_at_unix_ms, 30);
+
+        // Only a complete listing may prove that the absent row was deleted.
+        let complete = store.begin_load("host");
+        store.apply(
+            complete,
+            "host",
+            &list(vec![summary("a", "/work/one", 30, false)], "remote"),
+            &HashMap::new(),
+        );
+        let snapshot = store.snapshot();
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].session_id, "a");
     }
 
     #[test]

@@ -56,14 +56,18 @@ var (
 // Frame is one transport envelope backed by whalerein.v1.WsFrame. Body is
 // opaque to this package.
 type Frame struct {
-	Type        uint8
-	Flags       uint16
-	MessageID   uint64
-	Deadline    int64
-	ErrorCode   uint32
-	Channel     string
-	Correlation string
-	Body        []byte
+	Type      uint8
+	Flags     uint16
+	MessageID uint64
+	Deadline  int64
+	ErrorCode uint32
+	// Reason is the optional shared ErrorCode explaining a retryable status;
+	// RetryAfterMs is the optional server backoff hint. Zero means absent.
+	Reason       uint32
+	RetryAfterMs uint32
+	Channel      string
+	Correlation  string
+	Body         []byte
 }
 
 // Encode renders the frame as a canonical protobuf whalerein.v1.WsFrame.
@@ -83,6 +87,8 @@ func Encode(frame Frame) ([]byte, error) {
 		MessageId:      frame.MessageID,
 		DeadlineUnixMs: frame.Deadline,
 		ErrorCode:      frame.ErrorCode,
+		Reason:         whalereinv1.ErrorCode(frame.Reason),
+		RetryAfterMs:   frame.RetryAfterMs,
 		Channel:        frame.Channel,
 		Body:           frame.Body,
 	}
@@ -119,14 +125,16 @@ func Decode(raw []byte, max int) (Frame, error) {
 		return Frame{}, ErrFrameFlags
 	}
 	return Frame{
-		Type:        uint8(wire.Type),
-		Flags:       uint16(wire.Flags),
-		MessageID:   wire.MessageId,
-		Deadline:    wire.DeadlineUnixMs,
-		ErrorCode:   wire.ErrorCode,
-		Channel:     wire.Channel,
-		Correlation: string(wire.Correlation),
-		Body:        wire.Body,
+		Type:         uint8(wire.Type),
+		Flags:        uint16(wire.Flags),
+		MessageID:    wire.MessageId,
+		Deadline:     wire.DeadlineUnixMs,
+		ErrorCode:    wire.ErrorCode,
+		Reason:       uint32(wire.Reason),
+		RetryAfterMs: wire.RetryAfterMs,
+		Channel:      wire.Channel,
+		Correlation:  string(wire.Correlation),
+		Body:         wire.Body,
 	}, nil
 }
 

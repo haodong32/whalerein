@@ -759,6 +759,15 @@ async fn run_idle_route_monitor_with<I>(
     }
 }
 
+pub(crate) fn validate_relay(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.contains("://") {
+        transport::parse_websocket_endpoint(value, "Standalone").map(|_| ())
+    } else {
+        crate::service::split_relay(value).map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -771,6 +780,39 @@ mod tests {
     use whalerein_hub::{AuthorityId, HubConfig};
 
     use super::*;
+
+    type SeenCloudRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    #[test]
+    fn relay_addresses_use_the_shared_endpoint_vectors() {
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            relay: Section,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Section {
+            accepted: Vec<String>,
+            rejected: Vec<String>,
+        }
+
+        let vectors: Vectors = serde_json::from_str(include_str!(
+            "../../../../proto/v1/endpoint_url_vectors.json"
+        ))
+        .unwrap();
+        for value in &vectors.relay.accepted {
+            assert!(
+                validate_relay(value).is_ok(),
+                "shared relay vector was rejected: {value:?}"
+            );
+        }
+        for value in &vectors.relay.rejected {
+            assert!(
+                validate_relay(value).is_err(),
+                "shared relay vector was accepted: {value:?}"
+            );
+        }
+    }
 
     struct TempState(PathBuf);
 
@@ -1573,7 +1615,7 @@ mod tests {
     /// ordinal, the exact path, and the body, and returns status plus JSON.
     async fn serve_cloud_http<F>(
         listener: tokio::net::TcpListener,
-        seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        seen: SeenCloudRequests,
         reply: F,
     ) where
         F: Fn(usize, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,

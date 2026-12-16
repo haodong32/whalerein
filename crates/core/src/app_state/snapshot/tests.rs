@@ -81,6 +81,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             approvals: Vec::new(),
             questions: AppQuestionsView::default(),
             command: AppCommandView::default(),
+            quota: None,
             history: HistoryView::default(),
             watch: WatchView::default(),
             wait: WaitView::default(),

@@ -212,6 +212,13 @@ test('AC-07/14/15/20/24 Advanced hot-applies Standalone mode and focuses the uns
   await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:8443' });
   await expect(relay).toHaveValue('relay.example.test:8443');
   await expect(page.getByText('Relay address unset')).toHaveCount(0);
+  await relay.fill('wss://relay.example.test/v1/ws');
+  await button(page, 'Apply').click();
+  await waitForCall(page, 'set_standalone_relay', {
+    address: 'wss://relay.example.test/v1/ws'
+  });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(relay).toHaveValue('wss://relay.example.test/v1/ws');
   await button(page, 'Use Cloud').click();
   await waitForCall(page, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' });
   await expect(relay).toHaveCount(0);
@@ -479,7 +486,10 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       },
       owner_agent_incarnation: { current_instance_id: 'instance-1', started_at_unix_ms: 42 },
       diagnostics_endpoint: { endpoint: '[::1]:31234' },
-      service_settings: { mode: 'standalone', standaloneRelay: 'relay.example.invalid:8080' },
+      service_settings: {
+        mode: 'standalone',
+        standaloneRelay: 'wss://relay.example.invalid/v1/ws'
+      },
       sign_in_status: { state: 'waiting', url: 'https://example.invalid/login' },
       list_sources: [null, {}, source],
       apply_dsh_app_server: { sources: [source], restartRequired: true },
@@ -517,6 +527,8 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     const diagnostics = await bridge.diagnosticsEndpoint();
     const settings = await bridge.serviceSettings();
     const signIn = await bridge.signInStatus();
+    replies.sign_in_status = { state: 'waiting', url: 'https://example.invalid:0/login' };
+    const zeroPortSignIn = await bridge.signInStatus();
     const sources = await bridge.listSources();
     const setup = await bridge.applyDshAppServer('source-1');
     const codex = await bridge.connectCodex('source-1');
@@ -527,7 +539,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     await bridge.revokeDevice('device-1');
     await bridge.decidePairing('claim-1', true);
     await bridge.switchServiceMode('cloud', 'production');
-    await bridge.setStandaloneRelay('relay.example.invalid:8080');
+    await bridge.setStandaloneRelay('wss://relay.example.invalid/v1/ws');
     await bridge.beginCloudSignIn();
     await bridge.cancelCloudSignIn();
     await bridge.signOutCloud();
@@ -547,6 +559,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       diagnostics,
       settings,
       signIn,
+      zeroPortSignIn,
       sources,
       setup,
       codex,
@@ -593,8 +606,9 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   );
   assert.equal(result.incarnation.currentInstanceId, 'instance-1');
   assert.equal(result.diagnostics.endpoint, '[::1]:31234');
-  assert.equal(result.settings.standaloneRelay, 'relay.example.invalid:8080');
+  assert.equal(result.settings.standaloneRelay, 'wss://relay.example.invalid/v1/ws');
   assert.equal(result.signIn.url, 'https://example.invalid/login');
+  assert.equal(result.zeroPortSignIn.url, null);
   assert.deepEqual(
     result.sources.map((item) => item.appServer.state),
     ['ready']
@@ -613,7 +627,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     ['revoke_device', { deviceId: 'device-1' }],
     ['decide_pairing', { claimId: 'claim-1', approve: true }],
     ['switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' }],
-    ['set_standalone_relay', { address: 'relay.example.invalid:8080' }],
+    ['set_standalone_relay', { address: 'wss://relay.example.invalid/v1/ws' }],
     ['begin_cloud_sign_in', {}],
     ['cancel_cloud_sign_in', {}],
     ['sign_out_cloud', {}],
@@ -626,6 +640,57 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     ['cancel_standalone_pairing', {}],
     ['open_pairing_window', {}],
     ['close_window', { label: 'settings' }]
+  ]);
+});
+
+test('Endpoint URL projections use the shared Rust vector table', async (t) => {
+  const vectors = JSON.parse(
+    await readFile(
+      new URL('../../../../proto/v1/endpoint_url_vectors.json', import.meta.url),
+      'utf8'
+    )
+  );
+  const page = await fixturePage(t);
+  await page.route('**/endpoint-vectors', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/endpoint-vectors');
+  const result = await page.evaluate(
+    async ({ moduleUrl, openable, relay }) => {
+      const replies = {
+        sign_in_status: { state: 'waiting', url: '' },
+        service_settings: { mode: 'standalone', standaloneRelay: '' }
+      };
+      window.__TAURI_INTERNALS__ = {
+        transformCallback() {
+          return 1;
+        },
+        async invoke(command) {
+          return replies[command];
+        }
+      };
+      const { bridge } = await import(moduleUrl);
+      const signIn = [];
+      for (const value of [...openable.accepted, ...openable.rejected]) {
+        replies.sign_in_status = { state: 'waiting', url: value };
+        signIn.push((await bridge.signInStatus()).url !== null);
+      }
+      const relays = [];
+      for (const value of [...relay.accepted, ...relay.rejected]) {
+        replies.service_settings = { mode: 'standalone', standaloneRelay: value };
+        relays.push((await bridge.serviceSettings()).standaloneRelay !== null);
+      }
+      return { signIn, relays };
+    },
+    { moduleUrl: '/' + harness.bridgeModule, openable: vectors.openable, relay: vectors.relay }
+  );
+  assert.deepEqual(result.signIn, [
+    ...vectors.openable.accepted.map(() => true),
+    ...vectors.openable.rejected.map(() => false)
+  ]);
+  assert.deepEqual(result.relays, [
+    ...vectors.relay.accepted.map(() => true),
+    ...vectors.relay.rejected.map(() => false)
   ]);
 });
 
@@ -689,6 +754,40 @@ test('test_native_browser_bad_draft_is_read_only', async (t) => {
   await button(page, 'Advanced').click();
   await expect(relay).toHaveValue('relay.example.test:8443');
   assert.equal((await calls(page, 'revoke_device')).length, 0);
+});
+
+test('test_native_browser_relay_url_credentials_are_rejected', async (t) => {
+  const page = await windowTest(t, {
+    route: '/advanced',
+    scenario: 'standalone',
+    owner: 'devices'
+  });
+  const relay = page.getByLabel('Relay address');
+  await relay.fill('wss://fixture-user:fixture-password@relay.example.test/v1/ws');
+  await button(page, 'Apply').click();
+  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:8443');
+});
+
+test('test_native_browser_relay_zero_port_is_rejected', async (t) => {
+  const page = await windowTest(t, {
+    route: '/advanced',
+    scenario: 'standalone',
+    owner: 'devices'
+  });
+  const relay = page.getByLabel('Relay address');
+  await relay.fill('wss://relay.example.test:0/v1/ws');
+  await button(page, 'Apply').click();
+  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:8443');
 });
 
 test('test_native_settings_advanced_fields_and_network_failure_copy', async (t) => {

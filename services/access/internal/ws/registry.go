@@ -45,6 +45,19 @@ type Registry struct {
 	// closedUsage keeps the final counters of connections that closed since
 	// the last drain, so a short-lived connection is still accounted.
 	closedUsage []UsageSample
+	// seqMu guards seqs only; it is never held while a presence frame is
+	// built or enqueued.
+	seqMu sync.Mutex
+	seqs  map[string]*presenceSeq
+}
+
+// presenceSeq orders the presence transitions of one principal. Its mutex is
+// held for one liveness re-read and the non-blocking enqueue that follows, so a
+// stale frame can never be delivered after a newer one.
+type presenceSeq struct {
+	mu     sync.Mutex
+	refs   int  // transitions holding or waiting for mu; guarded by Registry.seqMu
+	online bool // last published state; guarded by mu
 }
 
 func newRegistry() *Registry {
@@ -55,6 +68,7 @@ func newRegistry() *Registry {
 		hosts:        map[string]int{},
 		devices:      map[string]int{},
 		fences:       map[string]uint64{},
+		seqs:         map[string]*presenceSeq{},
 		subChanged:   make(chan struct{}),
 	}
 }
@@ -148,6 +162,32 @@ func (r *Registry) onlineLocked(principal Principal) bool {
 		return r.devices[principal.DeviceID] > 0
 	}
 	return false
+}
+
+// liveConnsLocked returns the tracked connections whose socket is still open.
+// A closed socket can linger in r.conns until its read loop finishes teardown,
+// so liveness queries must filter here instead of trusting the count maps. The
+// caller must hold r.mu.
+func (r *Registry) liveConnsLocked() []*Conn {
+	out := make([]*Conn, 0, len(r.conns))
+	for conn := range r.conns {
+		if !conn.isClosed() {
+			out = append(out, conn)
+		}
+	}
+	return out
+}
+
+// liveConnsOfKindLocked narrows liveConnsLocked to one principal kind.
+func (r *Registry) liveConnsOfKindLocked(kind string) []*Conn {
+	live := r.liveConnsLocked()
+	out := live[:0]
+	for _, conn := range live {
+		if conn.principal.Kind == kind {
+			out = append(out, conn)
+		}
+	}
+	return out
 }
 
 func (r *Registry) remove(conn *Conn) bool {
@@ -271,7 +311,7 @@ func (r *Registry) publish(channel string, body []byte, correlation string, reli
 }
 
 func (r *Registry) publishWithCode(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
-	r.publishFromWithCode(Publisher{}, channel, body, correlation, reliable, deadline, errorCode)
+	r.publishFromWithCode(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode)
 }
 
 // publishAcknowledged publishes one reliable message and reports whether the
@@ -342,7 +382,7 @@ func newestHostSubset(subscribers []*Conn) []*Conn {
 	var newest *Conn
 	hasHost := false
 	for _, conn := range subscribers {
-		if conn.principal.Kind != KindHost {
+		if conn.principal.Kind != KindHost || conn.isClosed() {
 			continue
 		}
 		hasHost = true
@@ -358,11 +398,15 @@ func newestHostSubset(subscribers []*Conn) []*Conn {
 
 // publishFrom is publish with the authenticated publisher of an inbound
 // client message. Server-origin publications pass a zero Publisher.
-func (r *Registry) publishFrom(publisher Publisher, channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
-	r.publishFromWithCode(publisher, channel, body, correlation, reliable, deadline, 0)
+func (r *Registry) publishFrom(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
+	r.publishFromWithCode(publisher, connectionID, channel, body, correlation, reliable, deadline, 0)
 }
 
-func (r *Registry) publishFromWithCode(publisher Publisher, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+func (r *Registry) publishFromWithCode(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+	r.publishFromWithHint(publisher, connectionID, channel, body, correlation, reliable, deadline, errorCode, ReplyHint{})
+}
+
+func (r *Registry) publishFromWithHint(publisher Publisher, connectionID uint64, channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
 	r.mu.RLock()
 	subscribers := make([]*Conn, 0, len(r.channels[channel]))
 	for conn := range r.channels[channel] {
@@ -372,12 +416,12 @@ func (r *Registry) publishFromWithCode(publisher Publisher, channel string, body
 	r.mu.RUnlock()
 	for _, conn := range subscribers {
 		if !conn.isClosed() {
-			conn.deliver(channel, body, correlation, reliable, deadline, errorCode)
+			conn.deliverHinted(channel, body, correlation, reliable, deadline, errorCode, hint)
 		}
 	}
 	if inbound != nil && publisher.Kind != "" {
 		inbound(ServerMessage{
-			Channel: channel, Body: body, Correlation: correlation,
+			Channel: channel, Body: body, Correlation: correlation, ConnectionID: connectionID,
 			Deadline: deadline, Publisher: publisher, ErrorCode: errorCode,
 		})
 	}
@@ -389,21 +433,98 @@ func (r *Registry) setInboundHandler(handler func(ServerMessage)) {
 	r.mu.Unlock()
 }
 
-// publishPresence emits the online transition of one principal. The body is a
-// single byte so the presence channel stays content-free. When a Device was
+// presenceKey identifies the principal whose connections drive one presence
+// state. It matches onlineLocked: a Host by HostID, a Device by DeviceID.
+func presenceKey(principal Principal) string {
+	switch principal.Kind {
+	case KindHost:
+		return string(KindHost) + "\x00" + principal.HostID
+	case KindDevice:
+		return string(KindDevice) + "\x00" + principal.DeviceID
+	}
+	return string(principal.Kind)
+}
+
+// liveLocked reports whether the principal has a connection whose socket is
+// still open. The caller must hold r.mu.
+func (r *Registry) liveLocked(principal Principal) bool {
+	for _, conn := range r.liveConnsOfKindLocked(principal.Kind) {
+		switch principal.Kind {
+		case KindHost:
+			if conn.principal.HostID == principal.HostID {
+				return true
+			}
+		case KindDevice:
+			if conn.principal.DeviceID == principal.DeviceID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// acquirePresenceSeq returns the locked sequencer of one principal.
+func (r *Registry) acquirePresenceSeq(principal Principal) (*presenceSeq, string) {
+	key := presenceKey(principal)
+	r.seqMu.Lock()
+	seq := r.seqs[key]
+	if seq == nil {
+		seq = &presenceSeq{}
+		r.seqs[key] = seq
+	}
+	seq.refs++
+	r.seqMu.Unlock()
+	seq.mu.Lock()
+	return seq, key
+}
+
+func (r *Registry) releasePresenceSeq(seq *presenceSeq, key string) {
+	online := seq.online
+	seq.mu.Unlock()
+	r.seqMu.Lock()
+	seq.refs--
+	if seq.refs == 0 && !online {
+		delete(r.seqs, key)
+	}
+	r.seqMu.Unlock()
+}
+
+// publishPresence emits one connectivity transition of a principal. The body is
+// a single byte so the presence channel stays content-free. When a Device was
 // bound to a Host via ?host_id=<id> at handshake time, its transition is also
 // delivered directly to that Host's live connections without requiring the Host
 // to send per-device SUBSCRIBE frames.
+//
+// Ordering: the transition re-reads the live-connection count and enqueues its
+// frames under the principal's sequencer, so a reconnect between a removal and
+// its delivery cannot produce an online frame followed by a stale offline one.
+// A principal is offline only when no live connection remains; removing one of
+// several publishes nothing. The registry lock is never held while publishing.
 func (r *Registry) publishPresence(principal Principal, online bool) {
-	if !online {
+	// The grant check reads the durable store, so it runs before the sequencer
+	// is taken. A transition that turns out to publish nothing wastes one check.
+	var grantOK bool
+	bound := principal.Kind == KindDevice && principal.HostID != "" && principal.DeviceID != ""
+	if bound {
 		r.mu.RLock()
-		stillOnline := r.onlineLocked(principal)
+		grantCheck := r.presenceGrant
 		r.mu.RUnlock()
-		if stillOnline {
-			return
-		}
+		grantOK = grantCheck != nil && grantCheck(principal.HostID, principal.DeviceID)
 	}
-	channels := presenceChannels(principal)
+
+	seq, key := r.acquirePresenceSeq(principal)
+	defer r.releasePresenceSeq(seq, key)
+
+	r.mu.RLock()
+	live := r.liveLocked(principal)
+	r.mu.RUnlock()
+	if live != online || seq.online == online {
+		// Either the state moved since the caller decided (the newer transition
+		// publishes it), or this state is already published.
+		return
+	}
+	seq.online = online
+
 	body := []byte{0}
 	if online {
 		body = []byte{1}
@@ -412,42 +533,34 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 	// Presence is best effort: a reliable frame is dropped, not retried, when a
 	// slow peer's queue is full. A reconnecting subscriber learns the current
 	// state from its next handshake rather than from a snapshot replay.
-	for _, channel := range channels {
+	for _, channel := range presenceChannels(principal) {
 		r.publish(channel, body, "", true, deadline)
 	}
-	if principal.Kind == KindDevice && principal.HostID != "" && principal.DeviceID != "" {
-		channel := DevicePresenceChannel(principal.DeviceID)
-		r.mu.RLock()
-		subscribed := r.channels[channel]
-		grantCheck := r.presenceGrant
-		var targets []*Conn
-		for conn := range r.conns {
-			if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
-				continue
-			}
-			if _, already := subscribed[conn]; already {
-				continue
-			}
-			targets = append(targets, conn)
+	if !bound || !grantOK {
+		return
+	}
+	channel := DevicePresenceChannel(principal.DeviceID)
+	r.mu.RLock()
+	subscribed := r.channels[channel]
+	var targets []*Conn
+	for conn := range r.conns {
+		if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
+			continue
 		}
-		r.mu.RUnlock()
-		if len(targets) == 0 {
-			return
+		if _, already := subscribed[conn]; already {
+			continue
 		}
-		// A bound Host may observe a Device's presence only while it still holds
-		// an active grant. The subscription path applies the same gate; this
-		// direct push needs it too.
-		if grantCheck == nil || !grantCheck(principal.HostID, principal.DeviceID) {
-			return
-		}
-		for _, conn := range targets {
-			conn.deliver(channel, body, "", true, deadline, 0)
-		}
+		targets = append(targets, conn)
+	}
+	r.mu.RUnlock()
+	for _, conn := range targets {
+		conn.deliver(channel, body, "", true, deadline, 0)
 	}
 }
 
-// Counts returns the live host and device connection counts for readiness and
-// tests.
+// Counts returns the admitted host and device connection counts for readiness
+// and tests. It is accounting, not a liveness check: a socket that already
+// closed still counts until its registry entry is removed.
 func (r *Registry) Counts() (hosts, devices int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -460,7 +573,9 @@ func (r *Registry) Counts() (hosts, devices int) {
 	return hosts, devices
 }
 
-// PrincipalConnections reports the live connection count for one principal.
+// PrincipalConnections reports the admitted connection count for one principal.
+// Like Counts it includes a closed socket until removal and must not be used as
+// a liveness check; the lookup queries apply liveConnsOfKindLocked instead.
 func (r *Registry) PrincipalConnections(principal Principal) int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -492,9 +607,11 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 		if !match(conn.principal) && !scoped {
 			continue
 		}
-		if match(conn.principal) {
+		if match(conn.principal) || (scoped && conn.principal.Kind == KindHost) {
 			// Advancing the principal fence invalidates any in-flight cached
-			// allow; subscribe compares the fence under this same lock.
+			// allow; subscribe compares the fence under this same lock. The Host
+			// that owns the dropped scope must be fenced too, because its
+			// durable grant check can outlive the cache invalidation.
 			r.fences[principalKey(conn.principal)]++
 		}
 		conn.invalidateAuth()
@@ -532,7 +649,9 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 	return dropped
 }
 
-// ServingCounts returns the unique live host and device principal counts.
+// ServingCounts returns the unique admitted host and device principal counts.
+// Like Counts it includes principals whose only socket already closed until the
+// registry entry is removed, so it is accounting rather than a liveness check.
 func (r *Registry) ServingCounts() (hosts, devices int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -544,10 +663,11 @@ func (r *Registry) ServingCounts() (hosts, devices int) {
 func (r *Registry) ConnectedDeviceIDs() map[string]bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string]bool, len(r.devices))
-	for id, count := range r.devices {
-		if count > 0 {
-			out[id] = true
+	live := r.liveConnsOfKindLocked(KindDevice)
+	out := make(map[string]bool, len(live))
+	for _, conn := range live {
+		if conn.principal.DeviceID != "" {
+			out[conn.principal.DeviceID] = true
 		}
 	}
 	return out
@@ -560,8 +680,8 @@ func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var newest *Conn
-	for conn := range r.conns {
-		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID {
+	for _, conn := range r.liveConnsOfKindLocked(KindHost) {
+		if conn.principal.HostID != hostID {
 			continue
 		}
 		if newest == nil || conn.id > newest.id {
@@ -591,9 +711,10 @@ func (r *Registry) HostScopeConnection(hostID string) (store.ScopeConnection, bo
 func (r *Registry) DeviceConnections(deviceID string) []store.ScopeConnection {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]store.ScopeConnection, 0)
-	for conn := range r.conns {
-		if conn.principal.Kind == KindDevice && conn.principal.DeviceID == deviceID {
+	live := r.liveConnsOfKindLocked(KindDevice)
+	out := make([]store.ScopeConnection, 0, len(live))
+	for _, conn := range live {
+		if conn.principal.DeviceID == deviceID {
 			ref := conn.ref()
 			out = append(out, store.ScopeConnection{
 				Ref:      store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID},
@@ -612,9 +733,8 @@ func (r *Registry) DeviceConnectionSession(deviceID string, ref store.Connection
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for conn := range r.conns {
-		if conn.principal.Kind == KindDevice &&
-			conn.principal.DeviceID == deviceID &&
+	for _, conn := range r.liveConnsOfKindLocked(KindDevice) {
+		if conn.principal.DeviceID == deviceID &&
 			conn.epoch == ref.Epoch &&
 			conn.id == ref.ID {
 			return conn.principal.SessionID, true
@@ -627,7 +747,12 @@ func (r *Registry) DeviceConnectionSession(deviceID string, ref store.Connection
 func (r *Registry) HostOnline(hostID string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.hosts[hostID] > 0
+	for _, conn := range r.liveConnsOfKindLocked(KindHost) {
+		if conn.principal.HostID == hostID {
+			return true
+		}
+	}
+	return false
 }
 
 // Kick closes every connection of one session, device or Host with the given

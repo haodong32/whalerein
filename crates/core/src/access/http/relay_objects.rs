@@ -550,6 +550,7 @@ fn protocol_with_code(message: impl Into<String>, code: ErrorCode) -> AccessErro
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
 }
 
@@ -649,6 +650,7 @@ fn relay_object_part_intents(body: &[u8]) -> Result<Vec<RelayObjectPartIntent>, 
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         });
     }
     let mut parts = Vec::with_capacity(count);

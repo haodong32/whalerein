@@ -77,6 +77,31 @@ mod tests {
     }
 
     #[test]
+    fn lead_clamp_edges_and_expired_permits_are_saturating() {
+        // ttl / 3 == 10.0 hits the minimum lead exactly.
+        assert_eq!(compute_renew_after(1_000, 1_030), 1_030 - 10);
+        // ttl / 3 == 9 rounds down and then clamps up to the minimum lead.
+        assert_eq!(compute_renew_after(1_000, 1_029), 1_029 - 10);
+        // ttl / 3 == 60.0 and 59.0 bracket the maximum lead.
+        assert_eq!(compute_renew_after(1_000, 1_181), 1_181 - 60);
+        assert_eq!(compute_renew_after(1_000, 1_179), 1_179 - 59);
+        // An already-expired permit never proposes an instant after the current
+        // time, and it is not usable for foreground calls.
+        let renew = compute_renew_after(1_000, 500);
+        assert_eq!(renew, 490);
+        assert!(renew < 1_000);
+        assert!(!is_usable(500, 496, 900));
+    }
+
+    #[test]
+    fn effective_renew_after_falls_back_only_for_legacy_entries() {
+        assert_eq!(effective_renew_after(1, 1_000), 1);
+        assert_eq!(effective_renew_after(0, 1_000), 990);
+        // An expiry shorter than the fallback lead saturates instead of wrapping.
+        assert_eq!(effective_renew_after(0, 4), 0);
+    }
+
+    #[test]
     fn a_stored_renew_after_wins_over_the_fallback() {
         assert_eq!(effective_renew_after(500, 1_000), 500);
         assert_eq!(effective_renew_after(0, 1_000), 990);

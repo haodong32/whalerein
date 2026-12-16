@@ -492,6 +492,8 @@ impl AppController {
             stream_text: spec.stream_text.clone(),
             send_uncertain: spec.send_uncertain,
             send_rejected: spec.send_rejected,
+            send_quota_blocked: false,
+            quota_retry_after_ms: None,
             short_history: spec.short_history,
             paged_history: spec.paged_history,
             approval_changed_once: spec.approval_changed_once,
@@ -506,6 +508,7 @@ impl AppController {
             host_connection_code: spec.host_connection_code.clone(),
             cloud_failure: false,
             cloud_unauthorized: false,
+            cloud_auth_complete_timeout: false,
             pairing_fails: spec.pairing_fails,
             pairing_silent: spec.pairing_silent,
             pairing_prompt: spec

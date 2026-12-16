@@ -53,6 +53,44 @@ impl AttachmentStore {
         })
     }
 
+    /// Drop every identity-scoped transfer and descriptor while keeping the
+    /// generation counter monotonic so cancelled tasks stay fenced.
+    pub(crate) fn reset_identity(&mut self) {
+        self.transfers.clear();
+        self.descriptors.clear();
+        self.current_generation.clear();
+        self.bump();
+    }
+
+    /// Drop transfers, descriptors and task fences for Hosts removed by a Cloud
+    /// account change while leaving locally paired Hosts untouched.
+    pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) {
+        if removed_hosts.is_empty() {
+            return;
+        }
+        let transfers_before = self.transfers.len();
+        let descriptors_before = self.descriptors.len();
+        let generations_before = self.current_generation.len();
+        self.transfers.retain(|transfer| {
+            !removed_hosts
+                .iter()
+                .any(|host| host == &transfer.session.host_id)
+        });
+        self.descriptors.retain(|descriptor| {
+            !removed_hosts
+                .iter()
+                .any(|host| host == &descriptor.session.host_id)
+        });
+        self.current_generation
+            .retain(|(session, _), _| !removed_hosts.iter().any(|host| host == &session.host_id));
+        if self.transfers.len() != transfers_before
+            || self.descriptors.len() != descriptors_before
+            || self.current_generation.len() != generations_before
+        {
+            self.bump();
+        }
+    }
+
     /// Insert a queued download unless the same `(session, attachment_ref)` is
     /// already running.
     ///

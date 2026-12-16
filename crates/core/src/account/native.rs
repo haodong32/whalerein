@@ -1,5 +1,6 @@
 //! Native App sessions owned by the configured Cloud account authority.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -242,20 +243,141 @@ pub(crate) struct LocalCloudSession {
     pub regional: Option<RegionalSession>,
 }
 
+/// Upper bound on the permits cached per Cloud session. A client only talks to
+/// a couple of regional Access origins at once; the bound stops a stale route
+/// list or a misbehaving authority from growing the SecretStore value without
+/// limit. Eviction is deterministic; see `RegionalSession::insert_permission`.
+pub(crate) const MAX_REGIONAL_PERMITS: usize = 4;
+
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub(crate) struct RegionalSession {
     pub id: String,
     pub(crate) device_id: String,
-    pub permission: Option<RegionalPermission>,
+    /// Short-lived permits keyed by normalized Access origin
+    /// (`scheme://host[:port]`). Keying by origin makes "serve this request
+    /// the credential for this origin" a lookup instead of a comparison every
+    /// caller has to remember. The container is skipped by the drop derive
+    /// because each `RegionalPermission` value already wipes its bearer string
+    /// on drop; a collection type has no zeroizing accessor.
+    #[zeroize(skip)]
+    #[serde(default)]
+    permissions: BTreeMap<String, RegionalPermission>,
 }
 
 impl RegionalSession {
-    /// Return the currently cached signed Access permit, if any.
+    /// The resolved permit of a session snapshot.
+    ///
+    /// Callers receive a snapshot narrowed to one origin by `resolve`, so this
+    /// accessor is unambiguous; state read straight from the SecretStore is
+    /// queried through `permission_for`.
+    pub(crate) fn permission(&self) -> Option<&RegionalPermission> {
+        self.permissions.values().next()
+    }
+
+    /// The resolved permit string, if the snapshot holds a non-empty permit.
     pub(crate) fn permit(&self) -> Option<&str> {
-        self.permission
-            .as_ref()
-            .map(|p| p.permit.as_str())
-            .filter(|p| !p.is_empty())
+        self.permission()
+            .map(|permit| permit.permit.as_str())
+            .filter(|permit| !permit.is_empty())
+    }
+
+    /// The Access origin of the resolved permit.
+    pub(crate) fn origin(&self) -> Option<&Url> {
+        self.permission().map(|permit| &permit.access_origin)
+    }
+
+    /// The cached permit for exactly this Access origin, if any.
+    pub(crate) fn permission_for(&self, origin: &str) -> Option<&RegionalPermission> {
+        self.permissions.get(&origin_key(origin)?)
+    }
+
+    /// Resolve the cached permit for one Access origin.
+    ///
+    /// The returned snapshot contains only that permit, so downstream
+    /// transport code cannot hand another origin's credential to Access.
+    /// `None` resolves the stored permit that stays valid longest (ties broken
+    /// by the smaller origin key) for callers that only need the session's
+    /// current route.
+    pub(crate) fn resolve(&self, origin: Option<&str>) -> Option<Self> {
+        let key = match origin.filter(|origin| !origin.is_empty()) {
+            Some(origin) => origin_key(origin)?,
+            None => self
+                .permissions
+                .iter()
+                .max_by(|(left_key, left), (right_key, right)| {
+                    left.expires_at
+                        .cmp(&right.expires_at)
+                        .then_with(|| right_key.cmp(left_key))
+                })
+                .map(|(key, _)| key.clone())?,
+        };
+        Some(Self {
+            id: self.id.clone(),
+            device_id: self.device_id.clone(),
+            permissions: BTreeMap::from([(key.clone(), self.permissions.get(&key)?.clone())]),
+        })
+    }
+
+    /// Store one renewed permit under its normalized origin and keep the cache
+    /// bounded.
+    ///
+    /// Eviction policy: expired entries go first, then the live entry closest
+    /// to expiry, with ties broken by the smaller origin key. The permit being
+    /// stored is never the victim, and the order is independent of insertion
+    /// order, so the surviving set is deterministic.
+    fn insert_permission(&mut self, permission: RegionalPermission, now: u64) {
+        if permission.expires_at <= now {
+            return;
+        }
+        let Some(key) = origin_key(permission.access_origin.as_str()) else {
+            return;
+        };
+        self.permissions.insert(key.clone(), permission);
+        self.permissions.retain(|_, permit| permit.expires_at > now);
+        while self.permissions.len() > MAX_REGIONAL_PERMITS {
+            let victim = self
+                .permissions
+                .iter()
+                .filter(|(origin, _)| origin.as_str() != key.as_str())
+                .min_by(|(left_origin, left), (right_origin, right)| {
+                    left.expires_at
+                        .cmp(&right.expires_at)
+                        .then_with(|| left_origin.cmp(right_origin))
+                })
+                .map(|(origin, _)| origin.clone());
+            let Some(victim) = victim else { break };
+            self.permissions.remove(&victim);
+        }
+    }
+}
+
+/// Normalized cache key for an Access origin: `scheme://host[:port]`.
+///
+/// `Url` lowercases the scheme and host and elides the scheme's default port,
+/// so equivalent spellings of one Access origin share a cache entry. Userinfo
+/// is rejected instead of being silently folded into a key.
+fn origin_key(value: &str) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
+    })
+}
+
+impl RegionalPermission {
+    /// True while the cached permit does not yet need renewal.
+    pub(crate) fn is_fresh(&self, now: u64, session_expires: u64) -> bool {
+        renewal::is_fresh(self.expires_at, self.renew_after, now, session_expires)
+    }
+
+    /// True while the cached permit can safely serve foreground calls while a
+    /// background renewal refreshes it.
+    pub(crate) fn is_usable(&self, now: u64, session_expires: u64) -> bool {
+        renewal::is_usable(self.expires_at, now, session_expires)
     }
 }
 
@@ -280,19 +402,6 @@ pub(crate) struct RegionalPermission {
     /// hardcodes a fixed lead time larger than the server's `PermissionTTL`.
     #[serde(default)]
     pub renew_after: u64,
-}
-
-impl RegionalPermission {
-    /// True while the cached permit does not yet need renewal.
-    pub(crate) fn is_fresh(&self, now: u64, session_expires: u64) -> bool {
-        renewal::is_fresh(self.expires_at, self.renew_after, now, session_expires)
-    }
-
-    /// True while the cached permit can safely serve foreground calls while a
-    /// background renewal refreshes it.
-    pub(crate) fn is_usable(&self, now: u64, session_expires: u64) -> bool {
-        renewal::is_usable(self.expires_at, now, session_expires)
-    }
 }
 
 #[derive(Deserialize)]
@@ -504,7 +613,7 @@ impl AccountClient {
         }
         Ok(load_state(secrets)?
             .active
-            .filter(|session| session.expires > unix_now())
+            .filter(|session| session.expires > unix_now() && !session.proof_key.is_empty())
             .map(|mut session| std::mem::take(&mut session.id)))
     }
 
@@ -584,24 +693,23 @@ impl AccountClient {
             let regional = active.regional.get_or_insert_with(|| RegionalSession {
                 id: active.id.clone(),
                 device_id: identity.device_id.clone(),
-                permission: None,
+                permissions: BTreeMap::new(),
             });
             if regional.device_id != identity.device_id {
                 return Err(CoreError::Conflict(
                     "Cloud session belongs to a different Device".into(),
                 ));
             }
+            // Serving a fresh permit is a cache lookup keyed by origin, so a
+            // permit cached for another origin can never answer this request.
             let now = unix_now();
-            let origin_matches = |permit: &RegionalPermission| {
-                target_origin.is_none_or(|want| {
-                    permit.access_origin.as_str().trim_end_matches('/')
-                        == want.trim_end_matches('/')
-                })
-            };
-            if regional.permission.as_ref().is_some_and(|permit| {
-                permit.is_fresh(now, active.expires) && origin_matches(permit)
-            }) {
-                return Ok(regional.clone());
+            if let Some(ready) = regional.resolve(target_origin) {
+                if ready
+                    .permission()
+                    .is_some_and(|permit| permit.is_fresh(now, active.expires))
+                {
+                    return Ok(ready);
+                }
             }
             let regional = regional.clone();
             let session = active.clone();
@@ -631,12 +739,16 @@ impl AccountClient {
         let mut permission = match renewed {
             Ok(permission) => permission,
             Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
-                if regional
-                    .permission
-                    .as_ref()
-                    .is_some_and(|permit| permit.expires_at > unix_now())
-                {
-                    return Ok(regional.clone());
+                // Keep serving an unexpired permit for the requested origin
+                // only; a permit cached for another origin is never a
+                // substitute for a failed renewal.
+                if let Some(cached) = regional.resolve(target_origin) {
+                    if cached
+                        .permission()
+                        .is_some_and(|permit| permit.expires_at > unix_now())
+                    {
+                        return Ok(cached);
+                    }
                 }
                 return Err(error);
             }
@@ -658,16 +770,25 @@ impl AccountClient {
             return Err(CoreError::ProtocolIncompatible);
         }
         permission.renew_after = renewal::compute_renew_after(now, permission.expires_at);
-        if regional.permission.as_ref().is_none_or(|installed| {
+        // A keyed cache makes "another origin's permit" a different entry: it
+        // is neither replaced nor allowed to replace this one. Within one
+        // origin the server still orders revisions (or expiry, for permits
+        // without revisions).
+        let key =
+            origin_key(permission.access_origin.as_str()).ok_or(CoreError::ProtocolIncompatible)?;
+        let newer = regional.permissions.get(&key).is_none_or(|installed| {
             if installed.revision != 0 || permission.revision != 0 {
                 installed.revision <= permission.revision
             } else {
                 installed.expires_at <= permission.expires_at
             }
-        }) {
-            regional.permission = Some(permission);
+        });
+        if newer {
+            regional.insert_permission(permission, now);
         }
-        let ready = regional.clone();
+        let ready = regional
+            .resolve(Some(&key))
+            .ok_or(CoreError::ProtocolIncompatible)?;
         self.save(&state)?;
         Ok(ready)
     }

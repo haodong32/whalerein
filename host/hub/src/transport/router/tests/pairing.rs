@@ -356,3 +356,116 @@ async fn a_standalone_invitation_binds_only_one_proved_claim() {
         2
     );
 }
+
+#[tokio::test]
+async fn pairing_rejects_malformed_expired_and_out_of_phase_claims() {
+    use whalerein_proto::{ErrorCode, PairingClaim, PairingPhase};
+
+    let (_hub, router, device) = fixture().await;
+    let claim = |phase: PairingPhase, token: &str| PairingClaim {
+        claim_id: "claim-1".into(),
+        token_hash: token.into(),
+        phase: phase as i32,
+        handshake_message: Vec::new(),
+        device_id: PHONE.into(),
+        ..Default::default()
+    };
+
+    let malformed = router
+        .handle(request(
+            "pairing-malformed",
+            RequestKind::PairingClaim,
+            &device,
+            vec![9, 9, 9],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(malformed.error_code, ErrorCode::InvalidArgument as i32);
+
+    router.set_revocations_pending(true);
+    let gated = router
+        .handle(request(
+            "pairing-gated",
+            RequestKind::PairingClaim,
+            &device,
+            claim(PairingPhase::Hello, "token-hash").encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(gated.error_code, ErrorCode::RevocationsPending as i32);
+    router.set_revocations_pending(false);
+
+    let mut expired = claim(PairingPhase::Hello, "token-hash");
+    expired.expires_at_unix_ms = 1;
+    let response = router
+        .handle(request(
+            "pairing-expired",
+            RequestKind::PairingClaim,
+            &device,
+            expired.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, ErrorCode::Expired as i32);
+
+    let separated = claim(PairingPhase::Hello, "token|hash");
+    let response = router
+        .handle(request(
+            "pairing-separator",
+            RequestKind::PairingClaim,
+            &device,
+            separated.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, ErrorCode::InvalidArgument as i32);
+
+    let mut no_claim = claim(PairingPhase::Hello, "token-hash");
+    no_claim.claim_id.clear();
+    let response = router
+        .handle(request(
+            "pairing-no-claim",
+            RequestKind::PairingClaim,
+            &device,
+            no_claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, ErrorCode::InvalidArgument as i32);
+
+    let response = router
+        .handle(request(
+            "pairing-no-hello",
+            RequestKind::PairingClaim,
+            &device,
+            claim(PairingPhase::Hello, "token-hash").encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, ErrorCode::InvalidArgument as i32);
+
+    let response = router
+        .handle(request(
+            "pairing-unspecified",
+            RequestKind::PairingClaim,
+            &device,
+            claim(PairingPhase::Unspecified, "token-hash").encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, ErrorCode::UnsupportedCapability as i32);
+
+    let mut finish = claim(PairingPhase::Finish, "token-hash");
+    finish.handshake_message = vec![1, 2, 3];
+    let response = router
+        .handle(request(
+            "pairing-no-pending",
+            RequestKind::PairingClaim,
+            &device,
+            finish.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, ErrorCode::Unauthorized as i32);
+    assert_eq!(response.error_message, "pairing claim is not pending");
+}

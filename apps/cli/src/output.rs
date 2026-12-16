@@ -890,9 +890,10 @@ impl CliOutcome {
             return self.human.clone();
         }
         if let Some(error) = &self.error {
-            let mut text = format!("error: {} ({})\n", error.message, error.code);
+            let message = sanitize_field(&error.message);
+            let mut text = format!("error: {message} ({})\n", error.code);
             if let Some(id) = &error.diagnostic_id {
-                text.push_str(&format!("Diagnostic ID: {id}\n"));
+                text.push_str(&format!("Diagnostic ID: {}\n", sanitize_field(id)));
             }
             return text;
         }

@@ -731,6 +731,16 @@ async fn resolve_cloud_connect_host(
     Ok(first.host_id)
 }
 
+/// Human label for the selected default Host.
+fn default_host_label(host: &str) -> String {
+    format!("Default Host: {}", sanitize_field(host))
+}
+
+/// Human label for a completed Cloud Host revocation.
+fn revoke_cloud_label(host: &str) -> String {
+    format!("Device revocation for Host {}.", sanitize_field(host))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     core: &Core,
@@ -774,7 +784,7 @@ async fn dispatch(
             Ok(CliOutcome::success(
                 command,
                 json!({"host_id": host}),
-                format!("Default Host: {host}"),
+                default_host_label(host),
             ))
         }
         Command::Connect {
@@ -1605,7 +1615,7 @@ async fn dispatch(
             }
             let host = core.resolve_operation_host(cli.host.as_deref()).await?;
             let result = core.revoke_cloud(&host).await?;
-            let text = format!("Device revocation for Host {host}.");
+            let text = revoke_cloud_label(&host);
             Ok(CliOutcome::success(
                 command,
                 json!({"host_id": host, "revocation": result}),
@@ -3008,3 +3018,6 @@ mod download_cli_tests;
 
 #[cfg(test)]
 mod pairing_prompt_cli_tests;
+
+#[cfg(test)]
+mod label_tests;

@@ -152,23 +152,25 @@ pub(crate) fn validate_url(value: &str, field: &'static str) -> Result<String, C
         return Err(ConfigurationError::InvalidUrl { field });
     }
     let url = Url::parse(value).map_err(|_| ConfigurationError::InvalidUrl { field })?;
+    whalerein_cloud_account::validate_api_origin(&url)
+        .map_err(|_| ConfigurationError::InvalidUrl { field })?;
     let host = url
         .host_str()
         .ok_or(ConfigurationError::InvalidUrl { field })?;
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
-        return Err(ConfigurationError::InvalidUrl { field });
-    }
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ConfigurationError::InvalidUrl { field });
-    }
     let port = url
         .port()
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
     Ok(format!("{}://{}{}", url.scheme(), host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_origins_with_zero_port() {
+        assert!(validate_url("https://cloud.example.test:0", "issuer").is_err());
+        assert!(validate_url("https://cloud.example.test", "issuer").is_ok());
+    }
 }

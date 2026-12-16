@@ -32,6 +32,7 @@ export const ERROR_CODES = Object.freeze([
   'selection_required',
   'instance_unavailable',
   'approval_rejected',
+  'quota_exhausted',
 ])
 
 /**
@@ -71,6 +72,7 @@ export const ERROR_EXIT_CODES = Object.freeze({
   'selection_required': 2,
   'instance_unavailable': 8,
   'approval_rejected': 4,
+  'quota_exhausted': 8,
 })
 
 export const ERROR_ACTIONS = Object.freeze({
@@ -104,6 +106,7 @@ export const ERROR_ACTIONS = Object.freeze({
   'selection_required': 'fix_input',
   'instance_unavailable': 'resync',
   'approval_rejected': 'restart_pairing',
+  'quota_exhausted': 'retry',
 })
 
 /** Stable exit code for a wire code; an unknown code degrades to internal. */
@@ -232,6 +235,8 @@ export function publicMessage(code) {
       return 'the Host owner rejected pairing'
     case 'instance_unavailable':
       return 'source instance unavailable'
+    case 'quota_exhausted':
+      return 'workspace quota is used up'
     default:
       return 'internal error'
   }

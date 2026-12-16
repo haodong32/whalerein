@@ -16,6 +16,7 @@ pub(crate) mod session_list;
 pub(crate) mod session_management;
 pub(crate) mod shell;
 
+use crate::app_state::scope::{AccountEpoch, AccountScope, IdentityEpoch, ScopeToken};
 use crate::app_state::snapshot::{
     AllStoresSnapshot, AttachmentsSnapshot, ConversationSnapshot, DiagnosticsSnapshot,
     SessionListSnapshot, SessionManagementSnapshot, ShellSnapshot, StoreScope, StoreSnapshot,
@@ -30,9 +31,130 @@ pub(crate) struct AppState {
     pub session_management: session_management::SessionManagementStore,
     pub attachments: attachments::AttachmentStore,
     pub diagnostics: diagnostics::DiagnosticsStore,
+    /// Monotonic identity fence, advanced by [`AppState::reset_identity`].
+    identity_epoch: IdentityEpoch,
 }
 
 impl AppState {
+    /// Capture a result token for the current identity and Cloud account.
+    pub(crate) fn scope(&self, account: AccountScope) -> ScopeToken {
+        ScopeToken::account(
+            self.identity_epoch,
+            AccountEpoch::new(
+                self.shell.cloud_account_key(),
+                self.shell.cloud_account_generation(),
+                account,
+            ),
+        )
+    }
+
+    /// Capture a result token for the current Cloud account only. Use it for
+    /// operations that belong to the account rather than to the paired device.
+    pub(crate) fn account_scope(&self, account: AccountScope) -> ScopeToken {
+        ScopeToken::account_only(AccountEpoch::new(
+            self.shell.cloud_account_key(),
+            self.shell.cloud_account_generation(),
+            account,
+        ))
+    }
+
+    /// Capture a result token that is scoped to the current identity only.
+    pub(crate) fn identity_scope(&self) -> ScopeToken {
+        ScopeToken::identity(self.identity_epoch)
+    }
+
+    /// True when a result captured with `token` still belongs to this state.
+    pub(crate) fn scope_accepts(&self, token: &ScopeToken) -> bool {
+        token.accepts(
+            self.identity_epoch,
+            self.shell.cloud_account_key().as_ref(),
+            self.shell.cloud_account_generation(),
+        )
+    }
+
+    /// Advance the identity epoch and drop every identity-scoped projection in
+    /// one transition.
+    ///
+    /// The exhaustive destructuring makes classifying a newly added store a
+    /// compile error instead of a silently missed reset hook.
+    pub(crate) fn reset_identity(&mut self) {
+        self.identity_epoch = self.identity_epoch.advance();
+        let AppState {
+            shell,
+            session_list,
+            conversation,
+            session_management,
+            attachments,
+            diagnostics,
+            identity_epoch: _,
+        } = self;
+        shell.reset_identity();
+        session_list.reset_identity();
+        conversation.close();
+        session_management.reset_identity();
+        attachments.reset_identity();
+        // Diagnostics holds one redacted capture chosen by the user, not a
+        // signed-in projection, so an identity reset leaves it intact.
+        let _ = diagnostics;
+    }
+
+    /// Mutate the Cloud store and, whenever the Cloud account epoch advances,
+    /// clear Cloud-derived Host projections across every store while keeping
+    /// locally paired Hosts untouched.
+    pub(crate) fn mutate_cloud<T>(
+        &mut self,
+        change: impl FnOnce(&mut cloud::CloudStore) -> T,
+    ) -> T {
+        let before = self.shell.cloud_account_generation();
+        let out = self.shell.cloud_mutate(change);
+        if self.shell.cloud_account_generation() != before {
+            let removed = self.shell.clear_account_derived_hosts();
+            self.clear_hosts_from_stores(&removed);
+        }
+        out
+    }
+
+    /// Apply a fenced shell status and, if the status changed the Cloud
+    /// account, drop projections for the previous account's Cloud-only Hosts.
+    pub(crate) fn apply_shell_load(
+        &mut self,
+        token: op_fence::OpToken,
+        status: crate::app_state::backend::ShellStatus,
+    ) {
+        let before = self.shell.cloud_account_generation();
+        let prior_cloud_only = self.shell.cloud_only_host_ids();
+        self.shell.apply_load(token, status);
+        if self.shell.cloud_account_generation() != before {
+            self.clear_hosts_from_stores(&prior_cloud_only);
+        }
+    }
+
+    /// Drop projections belonging to `removed_hosts` from every store.
+    ///
+    /// Uses exhaustive destructuring so adding a new store is a compile error
+    /// until its account-switch rule is decided.
+    fn clear_hosts_from_stores(&mut self, removed_hosts: &[String]) {
+        if removed_hosts.is_empty() {
+            return;
+        }
+        let AppState {
+            shell: _,
+            session_list,
+            conversation,
+            session_management,
+            attachments,
+            diagnostics,
+            identity_epoch: _,
+        } = self;
+        session_list.clear_hosts(removed_hosts);
+        conversation.close_if_host_in(removed_hosts);
+        session_management.clear_hosts(removed_hosts);
+        attachments.clear_hosts(removed_hosts);
+        // Diagnostics holds one redacted capture chosen by the user, not a
+        // Host-scoped projection.
+        let _ = diagnostics;
+    }
+
     pub(crate) fn shell_snapshot(&self) -> ShellSnapshot {
         self.shell.snapshot()
     }
@@ -94,5 +216,299 @@ pub(crate) fn revision_of(state: &AppState, scope: StoreScope) -> u64 {
         StoreScope::Attachments => state.attachments.revision(),
         StoreScope::Diagnostics => state.diagnostics.revision(),
         StoreScope::All => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{HostInfo, SessionList, SessionSummary};
+    use crate::app_state::backend::ShellStatus;
+    use crate::app_state::snapshot::SessionRef;
+
+    fn summary(id: &str) -> SessionSummary {
+        SessionSummary {
+            session_id: id.to_owned(),
+            title: format!("session {id}"),
+            cwd: "/work".to_owned(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: false,
+            parent_session_id: String::new(),
+            origin: "local".to_owned(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: "agent".to_owned(),
+            needs_confirmation: false,
+        }
+    }
+
+    #[test]
+    fn identity_reset_registers_every_identity_scoped_store() {
+        let mut state = AppState::default();
+        let before = state.identity_scope();
+        // Explicit registry: adding a store without classifying its identity
+        // scope is a compile error here as well as in `reset_identity`.
+        let AppState {
+            shell: _,
+            session_list: _,
+            conversation: _,
+            session_management: _,
+            attachments: _,
+            diagnostics: _,
+            identity_epoch: _,
+        } = &state;
+
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        let load = state.session_list.begin_load("host");
+        state.session_list.apply(
+            load,
+            "host",
+            &SessionList {
+                sessions: vec![summary("session")],
+                source: "remote".to_owned(),
+                complete: true,
+            },
+            &std::collections::HashMap::new(),
+        );
+        let session = SessionRef::new("host", "session");
+        state.conversation.open(&session);
+        state.session_management.set_scope("host", Some("session"));
+        state.session_management.begin_catalog();
+        state
+            .attachments
+            .begin_download(&session, "attachment", "file.txt", "text/plain");
+        state.diagnostics.apply(&crate::api::DiagnosticsSnapshot {
+            schema: "whalerein/diagnostics/v1".to_owned(),
+            capture_id: "capture".to_owned(),
+            capture_time_unix_ms: 1,
+            bytes: Vec::new(),
+            text: String::new(),
+            summary: String::new(),
+            redaction_fields: Vec::new(),
+            last_failure_code: None,
+            hosts: Vec::new(),
+        });
+
+        assert!(!state.shell.snapshot().hosts.is_empty());
+        assert!(!state.session_list.snapshot().rows.is_empty());
+        assert!(state.conversation.snapshot().session.is_some());
+        assert_eq!(state.session_management.snapshot().host_id, "host");
+        assert!(!state.attachments.snapshot().transfers.is_empty());
+        assert!(state.scope_accepts(&before));
+
+        state.reset_identity();
+
+        // Every identity-scoped store registered above must be empty, and the
+        // epoch must reject work captured before the reset.
+        assert!(!state.scope_accepts(&before));
+        assert!(state.scope_accepts(&state.identity_scope()));
+        assert!(state.shell.snapshot().hosts.is_empty());
+        assert!(state.session_list.snapshot().rows.is_empty());
+        assert!(state.conversation.snapshot().session.is_none());
+        assert!(state.session_management.snapshot().host_id.is_empty());
+        assert!(state.attachments.snapshot().transfers.is_empty());
+        // Diagnostics is intentionally identity-independent redacted evidence.
+        assert_eq!(
+            state.diagnostics.snapshot().capture_id.as_deref(),
+            Some("capture")
+        );
+    }
+
+    fn cloud_account(id: &str) -> crate::app_state::snapshot::CloudAccountProfile {
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = id.to_owned();
+        account.workspace_id = format!("workspace-{id}");
+        account
+    }
+
+    #[test]
+    fn account_switch_clears_cloud_derived_hosts_and_projections_with_reset_notice() {
+        use crate::app_state::snapshot::CloudSnapshot;
+
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "whalerein_cloud".to_owned(),
+            default_host: Some("host-cloud".to_owned()),
+            hosts: vec![HostInfo {
+                host_id: "host-cloud".to_owned(),
+                display_name: "Cloud Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            cloud: CloudSnapshot {
+                account: Some(cloud_account("a")),
+                ..CloudSnapshot::default()
+            },
+            ..ShellStatus::default()
+        });
+        let snap = state.shell.snapshot();
+        assert_eq!(snap.hosts.len(), 1);
+        assert!(!snap.hosts[0].paired_locally);
+        assert!(snap.hosts[0].in_cloud_directory);
+
+        let load = state.session_list.begin_load("host-cloud");
+        state.session_list.apply(
+            load,
+            "host-cloud",
+            &SessionList {
+                sessions: vec![summary("session-a")],
+                source: "remote".to_owned(),
+                complete: true,
+            },
+            &std::collections::HashMap::new(),
+        );
+        let session = SessionRef::new("host-cloud", "session-a");
+        state.conversation.open(&session);
+        state
+            .session_management
+            .set_scope("host-cloud", Some("session-a"));
+        let agents_load = state.session_management.begin_agents("host-cloud");
+        state
+            .session_management
+            .apply_agents(agents_load, "host-cloud", Vec::new());
+        state
+            .attachments
+            .begin_download(&session, "att-1", "file.txt", "text/plain");
+        // An in-flight session load started under account A must be fenced by
+        // the switch.
+        let late_load = state.session_list.begin_load("host-cloud");
+
+        // Switch A -> B.
+        state.mutate_cloud(|cloud| cloud.account(cloud_account("b")));
+
+        let after_b = state.shell.snapshot();
+        assert!(after_b.hosts.is_empty());
+        assert!(after_b.default_host.is_none());
+        assert_eq!(
+            after_b.default_host_reset_reason.as_deref(),
+            Some("account_changed")
+        );
+        assert!(state.session_list.snapshot().rows.is_empty());
+        assert!(state.conversation.snapshot().session.is_none());
+        assert!(state.session_management.snapshot().host_id.is_empty());
+        assert!(state
+            .session_management
+            .snapshot()
+            .agents_host_id
+            .is_empty());
+        assert!(state.attachments.snapshot().transfers.is_empty());
+
+        // Late session load from account A cannot repopulate account B.
+        state.session_list.apply(
+            late_load,
+            "host-cloud",
+            &SessionList {
+                sessions: vec![summary("stale-a")],
+                source: "remote".to_owned(),
+                complete: true,
+            },
+            &std::collections::HashMap::new(),
+        );
+        assert!(state.session_list.snapshot().rows.is_empty());
+
+        // Switch B -> A does not resurrect A's cached rows before a fresh load.
+        state.mutate_cloud(|cloud| cloud.account(cloud_account("a")));
+        assert!(state.shell.snapshot().hosts.is_empty());
+        assert!(state.session_list.snapshot().rows.is_empty());
+
+        // Selecting a new default Host clears the reset notice.
+        state.shell.set_default_host(Some("host-new".to_owned()));
+        assert!(state.shell.snapshot().default_host_reset_reason.is_none());
+    }
+
+    #[test]
+    fn local_only_hosts_survive_cloud_sign_in_switch_and_sign_out() {
+        use crate::app_state::snapshot::{CloudDirectoryHostEntry, CloudSnapshot};
+
+        let mut state = AppState::default();
+        // Standalone instance with a locally paired Host that also appears in
+        // the Cloud directory.
+        state.shell.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "standalone".to_owned(),
+            default_host: Some("host-local".to_owned()),
+            hosts: vec![HostInfo {
+                host_id: "host-local".to_owned(),
+                display_name: "Local Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            cloud: CloudSnapshot {
+                account: Some(cloud_account("a")),
+                directory: vec![CloudDirectoryHostEntry {
+                    host_id: "host-local".to_owned(),
+                    ..CloudDirectoryHostEntry::default()
+                }],
+                ..CloudSnapshot::default()
+            },
+            ..ShellStatus::default()
+        });
+        let before = state.shell.snapshot();
+        assert!(before.hosts[0].paired_locally);
+        assert!(before.hosts[0].in_cloud_directory);
+
+        let load = state.session_list.begin_load("host-local");
+        state.session_list.apply(
+            load,
+            "host-local",
+            &SessionList {
+                sessions: vec![summary("session-local")],
+                source: "remote".to_owned(),
+                complete: true,
+            },
+            &std::collections::HashMap::new(),
+        );
+        let session = SessionRef::new("host-local", "session-local");
+        state.conversation.open(&session);
+        state
+            .session_management
+            .set_scope("host-local", Some("session-local"));
+        state
+            .attachments
+            .begin_download(&session, "att-local", "a.txt", "text/plain");
+
+        // Switch account A -> B, then sign out.
+        state.mutate_cloud(|cloud| cloud.account(cloud_account("b")));
+        let after_switch = state.shell.snapshot();
+        assert_eq!(after_switch.hosts.len(), 1);
+        assert!(after_switch.hosts[0].paired_locally);
+        assert!(!after_switch.hosts[0].in_cloud_directory);
+        assert_eq!(after_switch.default_host.as_deref(), Some("host-local"));
+        assert!(after_switch.default_host_reset_reason.is_none());
+        assert_eq!(state.session_list.snapshot().rows.len(), 1);
+        assert_eq!(
+            state.conversation.snapshot().session.as_ref(),
+            Some(&session)
+        );
+        assert_eq!(state.session_management.snapshot().host_id, "host-local");
+        assert_eq!(state.attachments.snapshot().transfers.len(), 1);
+
+        state.mutate_cloud(|cloud| cloud.signed_out(false));
+        let after_signout = state.shell.snapshot();
+        assert_eq!(after_signout.hosts.len(), 1);
+        assert_eq!(after_signout.default_host.as_deref(), Some("host-local"));
+        assert!(after_signout.default_host_reset_reason.is_none());
+        assert_eq!(state.session_list.snapshot().rows.len(), 1);
+        assert_eq!(
+            state.conversation.snapshot().session.as_ref(),
+            Some(&session)
+        );
     }
 }

@@ -112,6 +112,13 @@ type SnapshotStore interface {
 	ListCloudDeviceGrantSnapshots(ctx context.Context) ([]store.CloudDeviceGrantSnapshot, error)
 }
 
+// nodeSequenceStore is the durable Central report sequence capability.
+// Stores that provide it keep the sequence across restarts; stores that do not
+// fall back to the in-memory clock-seeded sequence.
+type nodeSequenceStore interface {
+	NextNodeSequenceAt(ctx context.Context, at time.Time) (uint64, error)
+}
+
 // PresenceReader reports live Host and Device connectivity from the WebSocket
 // server.
 type PresenceReader interface {
@@ -282,7 +289,7 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	if c.cfg.Health != nil {
 		req.Health = c.cfg.Health(ctx)
 	}
-	req.Health.Sequence = c.nextSequence()
+	req.Health.Sequence = c.nextSequence(ctx)
 	if err := c.populateState(ctx, &req); err != nil {
 		return HeartbeatResponse{}, err
 	}
@@ -306,17 +313,44 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	return resp, nil
 }
 
-// nextSequence returns a strictly increasing heartbeat sequence seeded from
-// wall-clock milliseconds so a restarted Access process with the same
-// incarnation never falls behind Central's stored sequence high-water mark.
-func (c *Client) nextSequence() uint64 {
+// nextSequence prefers the store's durable sequence, which is seeded from
+// wall-clock milliseconds on first use and advances across restarts. When that
+// read fails the heartbeat still goes out with an in-process monotonic value
+// above the last sequence sent, so store jitter cannot take availability down.
+// The fallback is monotonic only within this process: after a restart it starts
+// from the wall clock, so Central can observe a regression until the durable
+// read recovers. A successful durable read therefore stays the primary source
+// and seeds the in-process value, so a later failure never falls back below it.
+func (c *Client) nextSequence(ctx context.Context) uint64 {
+	now := c.cfg.Now()
 	var nowMs uint64
-	if ms := c.cfg.Now().UnixMilli(); ms > 0 {
+	if ms := now.UnixMilli(); ms > 0 {
 		nowMs = uint64(ms)
 	}
+	if store, ok := c.cfg.Store.(nodeSequenceStore); ok {
+		next, err := store.NextNodeSequenceAt(ctx, now)
+		switch {
+		case err != nil:
+			c.logger.Warn("control heartbeat sequence store failed; using in-process sequence", "error", err.Error())
+		case next == 0:
+			c.logger.Warn("control heartbeat sequence store returned zero; using in-process sequence")
+		default:
+			return c.advanceSequence(next, 0)
+		}
+	}
+	return c.advanceSequence(0, nowMs)
+}
+
+// advanceSequence returns the next in-process sequence, strictly above both the
+// previously sent value and any supplied floor. The durable read uses the same
+// path so the two sources cannot interleave into a regression.
+func (c *Client) advanceSequence(durable, nowMs uint64) uint64 {
 	for {
 		prev := c.seq.Load()
 		next := prev + 1
+		if durable > next {
+			next = durable
+		}
 		if nowMs > next {
 			next = nowMs
 		}

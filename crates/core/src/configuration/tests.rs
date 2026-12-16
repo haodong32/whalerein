@@ -126,6 +126,43 @@ fn config_env_ac_05_catalog_validation_rejects_each_malformed_shape() {
 }
 
 #[test]
+fn catalog_urls_use_the_shared_origin_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vectors {
+        origin: Section,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Section {
+        accepted: Vec<String>,
+        loopback_http: Vec<String>,
+        rejected: Vec<String>,
+    }
+
+    let vectors: Vectors = serde_json::from_str(include_str!(
+        "../../../../proto/v1/endpoint_url_vectors.json"
+    ))
+    .unwrap();
+    for value in vectors
+        .origin
+        .accepted
+        .iter()
+        .chain(&vectors.origin.loopback_http)
+    {
+        assert!(
+            document::validate_url(value, "issuer").is_ok(),
+            "shared origin vector was rejected: {value:?}"
+        );
+    }
+    for value in &vectors.origin.rejected {
+        assert!(
+            document::validate_url(value, "issuer").is_err(),
+            "shared origin vector was accepted: {value:?}"
+        );
+    }
+}
+
+#[test]
 fn config_env_ac_10_trust_definition_errors_are_typed() {
     let definition = EnvironmentDefinition {
         id: "custom".into(),

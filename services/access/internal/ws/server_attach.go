@@ -23,9 +23,21 @@ type ServerMessage struct {
 	Correlation string
 	Deadline    time.Time
 	Publisher   Publisher
+	// ConnectionID identifies the admitted WebSocket connection that published
+	// this message. Zero means the message did not originate from a client
+	// connection.
+	ConnectionID uint64
 	// ErrorCode carries an application-level reply status for server-authored
 	// frames. Zero means success.
 	ErrorCode uint32
+}
+
+// ReplyHint is the optional detail of a retryable server reply: the shared
+// ErrorCode that explains the status and the backoff hint in milliseconds.
+// The zero value means none.
+type ReplyHint struct {
+	Reason       uint32
+	RetryAfterMs uint32
 }
 
 // SetConnectionObserver installs a per-connection sink: it fires for every
@@ -49,6 +61,14 @@ func (s *Server) PublishWithCode(channel string, body []byte, correlation string
 		return
 	}
 	s.registry.publishWithCode(channel, body, correlation, reliable, deadline, errorCode)
+}
+
+// publishWithHint is PublishWithCode plus a retryable-reply hint.
+func (s *Server) publishWithHint(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, hint ReplyHint) {
+	if s == nil {
+		return
+	}
+	s.registry.publishFromWithHint(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode, hint)
 }
 
 // PublishAcknowledged publishes one reliable message and reports whether the

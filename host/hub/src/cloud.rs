@@ -5,6 +5,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::http_url::{validate_http_endpoint, LoopbackHttp};
 use crate::transport::crypto::HostIdentity;
 use crate::util::now_unix_ms;
 
@@ -574,13 +575,17 @@ impl CloudEnrollment {
                 "Access relay credential Host does not match".into(),
             ));
         }
+        let ws_url = string_field(credential, "wsUrl")?;
+        validate_websocket_url(ws_url)?;
+        let authority_public_key = string_field(credential, "authorityPublicKey")?;
+        validate_authority_key(authority_public_key)?;
         Ok(RelayCredential {
-            ws_url: string_field(credential, "wsUrl")?.into(),
+            ws_url: ws_url.into(),
             username: string_field(credential, "username")?.into(),
             password: password.into(),
             node_id: string_field(credential, "nodeId")?.into(),
             incarnation: string_field(credential, "incarnation")?.into(),
-            authority_public_key: string_field(credential, "authorityPublicKey")?.into(),
+            authority_public_key: authority_public_key.into(),
             access_origin: access_origin.into(),
             issuer: self.config.api_origin.clone(),
             workspace_id: workspace_id.into(),
@@ -594,23 +599,48 @@ impl CloudEnrollment {
 }
 
 fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError> {
-    let url = reqwest::Url::parse(origin)
-        .map_err(|_| CloudError::Invalid("Cloud service origin is invalid".into()))?;
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    let tls = url.scheme() == "https" || (allow_loopback && loopback && url.scheme() == "http");
-    if !tls
-        || url.host().is_none()
-        || url.path() != "/"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    let loopback = if allow_loopback {
+        LoopbackHttp::Aliases
+    } else {
+        LoopbackHttp::Forbidden
+    };
+    let Ok(url) = validate_http_endpoint(origin, loopback) else {
+        return Err(CloudError::Invalid(
+            "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
+        ));
+    };
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
         return Err(CloudError::Invalid(
             "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
         ));
     }
     Ok(())
+}
+
+fn validate_websocket_url(value: &str) -> Result<(), CloudError> {
+    let url = reqwest::Url::parse(value)
+        .map_err(|_| CloudError::Protocol("Access relay WebSocket URL is invalid".into()))?;
+    if !matches!(url.scheme(), "ws" | "wss")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(CloudError::Protocol(
+            "Access relay WebSocket URL is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_authority_key(value: &str) -> Result<(), CloudError> {
+    STANDARD
+        .decode(value.as_bytes())
+        .or_else(|_| URL_SAFE_NO_PAD.decode(value.as_bytes()))
+        .ok()
+        .filter(|bytes| bytes.len() == 32)
+        .map(|_| ())
+        .ok_or_else(|| CloudError::Protocol("Access relay authority key is invalid".into()))
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, CloudError> {
@@ -941,6 +971,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_exchange_rejects_a_websocket_url_with_credentials() {
+        let (client, listener, origin, identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+            let mut authorization = authorization(&origin, &identity);
+            authorization["authorization"]["purpose"] = json!("host_credential_recovery");
+            respond(socket, "200 OK", &authorization).await;
+
+            let (request, socket) = receive(&listener).await;
+            assert!(request
+                .line
+                .starts_with(&format!("POST /v1/enrollments/hosts/{HOST}/credential ")));
+            let mut credential = access_response()["credential"].clone();
+            credential["wsUrl"] = json!("wss://fixture-user:fixture-password@access.test/v1/ws");
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": credential,
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
+        });
+
+        let error = client
+            .enroll_with_bearer(BEARER, "workspace-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CloudError::Protocol(_)),
+            "credential WebSocket URL must be rejected: {error:?}"
+        );
+        assert!(!error.to_string().contains("fixture-password"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_exchange_rejects_an_invalid_authority_key() {
+        let (client, listener, origin, identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+            let mut authorization = authorization(&origin, &identity);
+            authorization["authorization"]["purpose"] = json!("host_credential_recovery");
+            respond(socket, "200 OK", &authorization).await;
+
+            let (request, socket) = receive(&listener).await;
+            assert!(request
+                .line
+                .starts_with(&format!("POST /v1/enrollments/hosts/{HOST}/credential ")));
+            let mut credential = access_response()["credential"].clone();
+            credential["authorityPublicKey"] = json!(STANDARD.encode([1; 31]));
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": credential,
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
+        });
+
+        let error = client
+            .enroll_with_bearer(BEARER, "workspace-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CloudError::Protocol(_)),
+            "the authority key must be rejected: {error:?}"
+        );
+        assert!(!error.to_string().contains("AQEBAQ"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn websocket_url_validation_rejects_zero_port() {
+        assert!(validate_websocket_url("wss://access.test:0/v1/ws").is_err());
+        assert!(validate_websocket_url("ws://access.test:0").is_err());
+        assert!(validate_websocket_url("wss://access.test:443/v1/ws").is_ok());
+    }
+
+    #[tokio::test]
     async fn account_refusals_are_typed_and_do_not_expose_response_secrets() {
         let (client, listener, _, _) = fixture().await;
         let server = tokio::spawn(async move {
@@ -1106,6 +1223,7 @@ mod tests {
     #[test]
     fn origins_require_https_except_in_enabled_local_fixtures() {
         assert!(validate_origin("https://account.test", false).is_ok());
+        assert!(validate_origin("https://account.test:0", false).is_err());
         assert!(validate_origin("http://127.0.0.1:8080", true).is_ok());
         assert!(validate_origin("http://[::1]:8080", true).is_ok());
         assert!(validate_origin("http://127.0.0.1:8080", false).is_err());
@@ -1115,6 +1233,51 @@ mod tests {
         assert!(validate_origin("https://user:pass@account.test", true).is_err());
         assert!(validate_origin("https://account.test/#fragment", true).is_err());
         assert!(validate_origin("not a URL", true).is_err());
+    }
+
+    #[test]
+    fn origins_use_the_shared_endpoint_vectors() {
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            hub_origin: Section,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Section {
+            accepted: Vec<String>,
+            loopback_http: Vec<String>,
+            rejected: Vec<String>,
+        }
+
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
+                .unwrap();
+        for value in &vectors.hub_origin.accepted {
+            assert!(
+                validate_origin(value, false).is_ok(),
+                "shared origin vector was rejected without loopback: {value:?}"
+            );
+            assert!(
+                validate_origin(value, true).is_ok(),
+                "shared origin vector was rejected with loopback: {value:?}"
+            );
+        }
+        for value in &vectors.hub_origin.loopback_http {
+            assert!(
+                validate_origin(value, true).is_ok(),
+                "shared loopback origin vector was rejected: {value:?}"
+            );
+            assert!(
+                validate_origin(value, false).is_err(),
+                "loopback origin vector was accepted without the fixture: {value:?}"
+            );
+        }
+        for value in &vectors.hub_origin.rejected {
+            assert!(
+                validate_origin(value, true).is_err(),
+                "shared rejected origin vector was accepted: {value:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1189,6 +1352,138 @@ mod tests {
                 if reason == "better_node" && credential.node_id == "node-1"
         ));
 
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn websocket_relay_urls_accept_only_credential_free_ws_endpoints() {
+        assert!(validate_websocket_url("ws://relay.test:8080/relay").is_ok());
+        assert!(validate_websocket_url("wss://relay.test").is_ok());
+        for invalid in [
+            "not a url",
+            "https://relay.test",
+            "ws://host.test:0/relay",
+            "ws://user@relay.test/relay",
+            "ws://user:secret@relay.test/relay",
+        ] {
+            assert!(
+                matches!(
+                    validate_websocket_url(invalid),
+                    Err(CloudError::Protocol(message))
+                        if message == "Access relay WebSocket URL is invalid"
+                ),
+                "relay URL was accepted: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_keys_must_decode_to_exactly_thirty_two_bytes() {
+        let key = [7u8; 32];
+        assert!(validate_authority_key(&STANDARD.encode(key)).is_ok());
+        assert!(validate_authority_key(&URL_SAFE_NO_PAD.encode(key)).is_ok());
+        for invalid in [
+            String::new(),
+            "not base64".to_string(),
+            STANDARD.encode([7u8; 31]),
+            STANDARD.encode([7u8; 33]),
+        ] {
+            assert!(
+                matches!(
+                    validate_authority_key(&invalid),
+                    Err(CloudError::Protocol(message))
+                        if message == "Access relay authority key is invalid"
+                ),
+                "authority key was accepted: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_response_fields_must_be_non_empty_strings() {
+        let payload = json!({"origin": "https://access.test", "empty": "", "count": 3});
+        assert_eq!(
+            string_field(&payload, "origin").unwrap(),
+            "https://access.test"
+        );
+        for missing in ["empty", "count", "absent"] {
+            assert!(matches!(
+                string_field(&payload, missing),
+                Err(CloudError::Protocol(message))
+                    if message == format!("Cloud response field {missing} is missing")
+            ));
+        }
+    }
+
+    #[test]
+    fn http_errors_keep_unauthorized_apart_from_generic_refusals() {
+        assert!(matches!(
+            http_error(reqwest::StatusCode::UNAUTHORIZED, "enrollment", true),
+            CloudError::Unauthorized
+        ));
+        assert!(matches!(
+            http_error(reqwest::StatusCode::UNAUTHORIZED, "enrollment", false),
+            CloudError::Rejected(_)
+        ));
+        assert!(matches!(
+            http_error(reqwest::StatusCode::FORBIDDEN, "enrollment", true),
+            CloudError::Rejected(_)
+        ));
+        assert!(matches!(
+            http_error(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "enrollment",
+                true
+            ),
+            CloudError::Http("enrollment", 500)
+        ));
+        assert!(check_response(reqwest::StatusCode::NO_CONTENT, "enrollment", true).is_ok());
+    }
+
+    #[test]
+    fn enrollment_configuration_rejects_unsafe_origins_ids_and_ca_material() {
+        let identity = HostIdentity::generate();
+        let mut invalid_origin = config("http://account.test");
+        invalid_origin.allow_loopback = false;
+        assert!(matches!(
+            CloudEnrollment::new(invalid_origin, identity.clone()),
+            Err(CloudError::Invalid(_))
+        ));
+        for host_id in ["", ".", "..", "bad host"] {
+            let mut invalid = config("https://account.test");
+            invalid.host_id = host_id.to_string();
+            assert!(
+                matches!(
+                    CloudEnrollment::new(invalid, identity.clone()),
+                    Err(CloudError::Invalid(_))
+                ),
+                "Host id was accepted: {host_id:?}"
+            );
+        }
+        let mut invalid_ca = config("https://account.test");
+        invalid_ca.ca_pem =
+            Some(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec());
+        assert!(matches!(
+            CloudEnrollment::new(invalid_ca, identity),
+            Err(CloudError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn candidates_responses_require_a_well_formed_list() {
+        let (client, listener, _origin, _identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            for payload in [json!({}), json!({"candidates": "not-a-list"})] {
+                let (_, socket) = receive(&listener).await;
+                respond(socket, "200 OK", &payload).await;
+            }
+        });
+        for _ in 0..2 {
+            assert!(matches!(
+                client.fetch_candidates_with_bearer(BEARER).await,
+                Err(CloudError::Protocol(_))
+            ));
+        }
         server.await.unwrap();
     }
 }

@@ -40,6 +40,10 @@ pub struct ScenarioBehavior {
     pub send_uncertain: bool,
     /// Report the send as rejected.
     pub send_rejected: bool,
+    /// Refuse the send with a workspace quota block.
+    pub send_quota_blocked: bool,
+    /// Retry hint carried by the scripted quota block, in milliseconds.
+    pub quota_retry_after_ms: Option<u32>,
     /// Serve one short history page, fail the first older read, then continue
     /// one message per page.
     pub short_history: bool,
@@ -70,6 +74,8 @@ pub struct ScenarioBehavior {
     pub cloud_failure: bool,
     /// Report a revoked account session from the Cloud refresh.
     pub cloud_unauthorized: bool,
+    /// Lose the native callback-exchange response without a definitive result.
+    pub cloud_auth_complete_timeout: bool,
     /// Fail the Standalone pairing attempt before any prompt is published.
     pub pairing_fails: bool,
     /// Never publish a pairing prompt, exercising the prompt window.
@@ -430,6 +436,9 @@ impl CoreBackend for ScenarioBackend {
         &self,
         _callback_url: &str,
     ) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
+        if self.behavior.cloud_auth_complete_timeout {
+            return Box::pin(async { Err(CoreError::Timeout) });
+        }
         if self.behavior.cloud_failure {
             return Box::pin(async { Err(CoreError::HostOffline) });
         }
@@ -955,6 +964,16 @@ impl CoreBackend for ScenarioBackend {
         text: &str,
         _delivery: DeliveryMode,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        if self.behavior.send_quota_blocked {
+            let retry_after_ms = self.behavior.quota_retry_after_ms;
+            return Box::pin(async move {
+                Err(crate::api::CoreError::QuotaExhausted {
+                    meter: None,
+                    reset_at: None,
+                    retry_after_ms,
+                })
+            });
+        }
         let status = if self.behavior.send_rejected {
             OnlineStatus::Rejected
         } else if self.behavior.send_uncertain {

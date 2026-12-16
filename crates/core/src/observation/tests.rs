@@ -1550,6 +1550,7 @@ fn a_scope_denial_ends_a_watch_instead_of_reconnecting() {
     assert!(watch_fatal(&CoreError::QuotaExhausted {
         meter: Some("relay".into()),
         reset_at: Some("2030-01-02T03:04:05Z".into()),
+        retry_after_ms: None,
     }));
     // A transport-shaped failure remains reconnectable.
     assert!(!watch_fatal(&CoreError::Unavailable("ws down".into())));

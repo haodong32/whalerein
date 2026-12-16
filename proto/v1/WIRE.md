@@ -173,7 +173,7 @@ never by a second connection or a second publish path:
 | Class | Channels | Delivery | Semantics |
 |---|---|---|---|
 | envelope | Every `WsFrame` protobuf defines one `reliable` flag bit; other flag bits are protocol errors. | - | - |
-| control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/ready`, `.../device/{device_id}/command`, `.../device/{device_id}/read`, `.../device/{device_id}/heartbeat`, `.../device/{device_id}/receipt`, `.../device/{device_id}/state`, `.../device/{device_id}/heartbeat-ack` | reliable | Ordered and acknowledged at most once. Every delivery frame carries `FLAG_RELIABLE` and a per-connection `message_id`; the receiver ACKs it and Access drops its pending accounting entry. Access keeps no payload copy, so a lost frame is not retransmitted: recovery uses the durable application identity. A `command` submission is durably admitted before its `receipt` reply; `read` and `heartbeat` are answered on `state` and `heartbeat-ack`. |
+| control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/command`, `.../device/{device_id}/read`, `.../device/{device_id}/heartbeat`, `.../device/{device_id}/receipt`, `.../device/{device_id}/state`, `.../device/{device_id}/heartbeat-ack` | reliable | Ordered and acknowledged at most once. Every delivery frame carries `FLAG_RELIABLE` and a per-connection `message_id`; the receiver ACKs it and Access drops its pending accounting entry. Access keeps no payload copy, so a lost frame is not retransmitted: recovery uses the durable application identity. A `command` submission is durably admitted before its `receipt` reply; `read` and `heartbeat` are answered on `state` and `heartbeat-ack`. |
 | query | `.../device/{device_id}/query`, `.../device/{device_id}/reply`, and the existing `.../request` / `.../result` channels while a query is admitted | reliable | Deadline-bound request/reply (`correlation` + `deadline_unix_ms` frame fields) for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
 | live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
 
@@ -191,7 +191,6 @@ connection and the same sealed body encoding.
 | `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, reliable |
 | `.../d/{device_id}/event` | Access | that Device | `EventEnvelope` (control class) |
 | `.../d/{device_id}/notice` | Access | that Device | `RequestStateNotice` |
-| `.../d/{device_id}/ready` | that Device | Access | `ReceiveAdvertisement` |
 | `.../d/{device_id}/command` | that Device | Access | `HostRequest` with `kind=REQUEST_KIND_COMMAND` for the durable command lane, reliable |
 | `.../d/{device_id}/read` | that Device | Access | no body; `correlation` is the request id, reliable |
 | `.../d/{device_id}/heartbeat` | that Device | Access | no body; `correlation` is the request id, reliable |
@@ -208,7 +207,7 @@ publishes only its own `result`, `event`, and direct Device `live` channels; a
 Device publishes only its own `query`, `command`, `read`, and `heartbeat`
 channels. The Host subscribes only to its own `request`. A Device subscribes
 only to its own event, notice, reply, receipt, state, heartbeat-ack and live
-channels and publishes only to its own ready, query, command, read and heartbeat
+channels and publishes only to its own query, command, read and heartbeat
 channels. A Device may subscribe to its own server-only reply lanes but never
 publish on them. Access publishes a control event to `.../device/{device_id}/event`
 using only the authenticated outer `device_id`. It does not subscribe to or
@@ -225,15 +224,10 @@ authority or committed content. The final committed message travels on the
 control path (or is read over authoritative HTTPS) and repairs or replaces the
 preview.
 
-`.../device/{device_id}/ready` is the Device receive-advertisement path. The
-Device publishes its own `ReceiveAdvertisement` after each successful WebSocket
-connect and whenever its effective budget changes. Access registers it against
-the connection-instance generation for that authenticated Device connection.
-An old generation never refreshes a newer one, and Access never treats a
-Device-supplied value as authority to raise a limit. The Host learns the Device
-receive budget through the authenticated SIGMA-I `ChannelHello.receive`, and
-learns Access's own Host-to-Access budget through the Access
-`REQUEST_KIND_ACCESS_READY` reply described below.
+The Host learns the Device receive budget through the authenticated SIGMA-I
+`ChannelHello.receive`, and learns Access's own Host-to-Access budget through
+the Access `REQUEST_KIND_ACCESS_READY` reply described below. There is no
+Device-side receive advertisement.
 
 Client IDs and usernames:
 
@@ -1181,6 +1175,7 @@ and Host mappings and must stay identical to it.
 | `selection_required` | 2 | `fix_input` | Several eligible source instances exist and the request did not name one. |
 | `instance_unavailable` | 8 | `resync` | The named source instance is unknown, unchecked, offline or stale. |
 | `approval_rejected` | 4 | `restart_pairing` | The local Host owner rejected this standalone pairing request. |
+| `quota_exhausted` | 8 | `retry` | The workspace relay quota is used up. The pairing and grants are intact; retry after the meter resets. |
 | `channel_replaced` | 8 | `retry` | The Host replaced the channel that owned the observation. |
 
 `upgrade` is terminal for the current attempt: a client must surface an upgrade
@@ -1566,6 +1561,8 @@ with `1009`.
 | `channel` | One canonical channel from the Channels table. It is never a wildcard or a pattern. |
 | `correlation` | UTF-8 request id. Command-lane `read` and `heartbeat` carry the request id here with an empty body; query and reply frames carry the admitted request id. |
 | `body` | One complete serialized protobuf message, opaque to the transport, or empty for the server-only status lanes. |
+| `reason` | Optional `ErrorCode` explaining a retryable status on the `receipt`, `state` and `heartbeat-ack` channels. Zero means none. A workspace quota block is `error_code` `503` with `reason` `quota_exhausted`. Readers that do not know the field ignore it and treat `503` as retryable. |
+| `retry_after_ms` | Optional server hint in milliseconds before a retryable status can succeed, taken from the quota meter reset. Zero means unknown; the client keeps its normal backoff. |
 
 | Type | Direction | Body | Purpose |
 |---|---|---|---|
@@ -1596,7 +1593,11 @@ An ACK frame uses this `error_code` vocabulary:
 Server-authored DELIVER frames on `receipt`, `state` and `heartbeat-ack` carry
 a different `error_code` vocabulary: `0` success, `403` forbidden, `404` not
 found or not owned by this device, `409` conflict or expired, and `503`
-temporarily unavailable and retryable. These codes are application replies, not
+temporarily unavailable and retryable. `403` means the principal lost its
+authority and nothing else; a workspace quota block is `503` with
+`reason=quota_exhausted` and a `retry_after_ms` hint, so it never looks like a
+revocation. A client must not automatically retry a quota-blocked command
+submission, and backs off reads and heartbeats by `retry_after_ms`. These codes are application replies, not
 ACK statuses; a client must not read ACK code `1` as "unauthorized" or a
 `403` reply as a transport-level rejection.
 
@@ -1801,8 +1802,10 @@ newer connection, and a peer cannot raise another peer's limit.
 |---|---|---|
 | Access -> Host request hop | `HostReady.receive` | Host's authenticated WebSocket connection generation |
 | Host -> Access result/event hop | `REQUEST_KIND_ACCESS_READY` body | Access's advertised generation for that Host connection |
-| Access -> Device event/notice hop | Device `ReceiveAdvertisement` on `.../device/{device_id}/ready` | Device's authenticated WebSocket connection generation |
 | Host <-> Device end-to-end | `ChannelHello.receive` / `ChannelReady.receive` | That authenticated SIGMA-I channel generation |
+
+Access has no advertised receiver budget for the Access-to-Device hop, so it
+bounds those frames with its local profile and `ws.max_frame` only.
 
 A shared event route uses the minimum eligible receiver budget for its hop. For
 preview splitting, the Host uses the smallest usable payload budget across:
@@ -1889,7 +1892,7 @@ The cutover is one coordinated hard cut to epoch 6:
   reader, no feature flag and no dual publish path.
 - **Readiness gate.** Access marks a Host ready only after a valid
   `HostReady` with `relay_version=6` and a valid advertisement. Access rejects
-  a Device or Host advertisement with any other epoch, including epochs 3 and
+  a Host advertisement with any other epoch, including epochs 3 and
   4. Admission of a `HostRequest`, `HostResult`, `EventEnvelope`,
   `RequestStateNotice`, query-lane message or relay object request requires the
   matching epoch and application `protocol_version=1`; direct live delivery

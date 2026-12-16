@@ -168,7 +168,6 @@ host/{host_id}/device/{device_id}/query        control
 host/{host_id}/device/{device_id}/reply        control
 host/{host_id}/device/{device_id}/event        control
 host/{host_id}/device/{device_id}/notice       control
-host/{host_id}/device/{device_id}/ready        control
 host/{host_id}/device/{device_id}/command      control
 host/{host_id}/device/{device_id}/read         control
 host/{host_id}/device/{device_id}/heartbeat    control
@@ -182,10 +181,9 @@ Access publishes `request` and the Device control channels (`event`, `notice`,
 `reply`, `receipt`, `state`, `heartbeat-ack`); a Host publishes its own `result`,
 `event`, and direct best-effort previews to `.../device/{device_id}/live` (the
 retired `h/{host_id}/live` relay channel is not used); a Device publishes
-`query`, its own `ready` `ReceiveAdvertisement` after each authenticated connect
-and budget change, and the durable `command`, `read` and `heartbeat`
-submissions. Access registers each advertisement against the WebSocket
-registry's connection generation. There is no separate application
+`query` and the durable `command`, `read` and `heartbeat` submissions. Only the
+Host learns the Device receiver budget, through the SIGMA-I channel; there is
+no Device receive-advertisement channel. There is no separate application
 acknowledgement channel; a `WsFrame` ACK acknowledges one transport frame.
 Live previews are best-effort, non-durable, and superseded by the final
 committed control message.
@@ -437,7 +435,7 @@ direct previews, not those application identities.
 3. Set the same transport profile (or the same explicit overrides) on Access,
    Host and clients. Keep every packet budget at or below `ws.max_frame`.
 4. Confirm the in-process WebSocket channel matrix: `request`, `result`, `event`,
-   device `event`, `notice`, `ready`, `query`, `reply` and `live`, with no Host
+   device `event`, `notice`, `query`, `reply` and `live`, with no Host
    `live` channel and no acknowledgement channel. Clients use reliable control/query
    and direct best-effort previews; channel authorization is enforced in-process
    by the WebSocket registry from the verified principal and live grants.
@@ -498,13 +496,13 @@ All of these must hold before reopening traffic:
   `ReceiveAdvertisement`;
 - each client connected with epoch 6, subscribed its own `event`, `notice`,
   `reply` and `live` channels (or used 0-RTT auto-subscribe via
-  `/v1/ws?host_id=<id>`), and published `ready`; Access registered the new
-  connection generation and registry connection reference;
+  `/v1/ws?host_id=<id>`); Access registered the new connection generation and
+  registry connection reference;
 - an epoch-5 or earlier client or other old artifact is rejected at admission with
   `protocol_version_incompatible` and no business delivery;
-- the in-process channel authorization enforces the nine channels, deployed peers
-  use reliable control/query and direct best-effort previews, and no
-  acknowledgement or Host live channel is accepted;
+- the in-process channel authorization enforces the documented channels,
+  deployed peers use reliable control/query and direct best-effort previews,
+  and no acknowledgement or Host live channel is accepted;
 - a session query reaches Host over the query lane and its reply only reaches the
   admitted device connection; the retired post-pairing HTTPS handshake and query
   polling routes fail before dispatch;
@@ -519,10 +517,9 @@ loss only and never indicate control loss.
 
 ### 5. Reattach notifications and recover
 
-Reconnect Host and clients, let each Device publish a fresh `ready`
-advertisement, and rerun the original watch/history reads. A foreground command
-that was interrupted is recovered by its original identity with
-`whalerein operation recover <request-id>` (or the equivalent Core
+Reconnect Host and clients and rerun the original watch/history reads. A
+foreground command that was interrupted is recovered by its original identity
+with `whalerein operation recover <request-id>` (or the equivalent Core
 `GetCommandResult` path); do not resend it with a new ID. Reconcile notifications
 from authoritative state and treat missing bodies as `unknown`/`payload_too_large`
 according to the terminal status, not as success.

@@ -148,13 +148,22 @@ export function timestamp(value: unknown): number | null {
 function safeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const value = raw.trim();
-  if (!value) return '';
+  if (!value || value.length > 2048) return '';
+  // Reject literal whitespace and control characters before WHATWG parsing
+  // can drop or percent-encode them. Rust's external-URL validator does the
+  // same, so both sides accept the same endpoint strings.
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return '';
+  // `new URL('https:///path')` treats `path` as the host; require the raw
+  // authority to be present before parsing so both runtimes agree.
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
+  if (!authority || authority.startsWith(':')) return '';
   try {
     const url = new URL(value);
     if (
       (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) &&
       !url.username &&
-      !url.password
+      !url.password &&
+      (url.port === '' || isRelayPort(url.port))
     )
       return url.toString();
   } catch {
@@ -163,7 +172,46 @@ function safeHttpUrl(raw: unknown): string {
   return '';
 }
 
-export const RELAY_ADDRESS = /^[a-z0-9.:[\]_-]+:\d{1,5}$/i;
+const RELAY_ADDRESS = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/;
+
+function isRelayHost(host: string): boolean {
+  if (/^[a-z0-9.-]+$/i.test(host)) return true;
+  if (!/^\[[0-9a-f:.]+\]$/i.test(host)) return false;
+  try {
+    new URL(`http://${host}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRelayPort(port: string): boolean {
+  if (!/^\d{1,5}$/.test(port)) return false;
+  const value = Number(port);
+  return value >= 1 && value <= 65535;
+}
+
+export function isRelayAddress(value: string): boolean {
+  const text = value.trim();
+  if (!text) return false;
+  if (text.includes('://')) {
+    try {
+      const url = new URL(text);
+      return (
+        (url.protocol === 'ws:' || url.protocol === 'wss:') &&
+        url.hostname.length > 0 &&
+        url.username === '' &&
+        url.password === '' &&
+        (url.port === '' || isRelayPort(url.port))
+      );
+    } catch {
+      return false;
+    }
+  }
+  const match = RELAY_ADDRESS.exec(text);
+  if (!match) return false;
+  return isRelayHost(match[1]) && isRelayPort(match[2]);
+}
 
 export function projectServiceSettings(raw: unknown): ServiceSettings {
   const value = (raw ?? {}) as Record<string, unknown>;
@@ -178,7 +226,7 @@ export function projectServiceSettings(raw: unknown): ServiceSettings {
         : 'production',
     allowEnvironmentSelection,
     accountEmail: safeText(value.accountEmail, 254) || null,
-    standaloneRelay: typeof relay === 'string' && RELAY_ADDRESS.test(relay) ? relay : null,
+    standaloneRelay: typeof relay === 'string' && isRelayAddress(relay) ? relay.trim() : null,
     hostName: safeText(value.hostName, 255) || null,
     hostId: ownerId(value.hostId),
     fingerprint: safeText(value.fingerprint, 128) || null,

@@ -2600,7 +2600,13 @@ type WsFrame struct {
 	// UTF-8 request id, or the request id for command-lane read/heartbeat.
 	Correlation []byte `protobuf:"bytes,7,opt,name=correlation,proto3" json:"correlation,omitempty"`
 	// One complete serialized message; empty on the server-only status lanes.
-	Body          []byte `protobuf:"bytes,8,opt,name=body,proto3" json:"body,omitempty"`
+	Body []byte `protobuf:"bytes,8,opt,name=body,proto3" json:"body,omitempty"`
+	// Why a retryable status was returned (for example quota_exhausted on a 503
+	// receipt, state or heartbeat-ack). Zero when the status is enough.
+	Reason ErrorCode `protobuf:"varint,9,opt,name=reason,proto3,enum=whalerein.v1.ErrorCode" json:"reason,omitempty"`
+	// Server hint in milliseconds before a retryable status can succeed. Zero
+	// when unknown.
+	RetryAfterMs  uint32 `protobuf:"varint,10,opt,name=retry_after_ms,json=retryAfterMs,proto3" json:"retry_after_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2689,6 +2695,20 @@ func (x *WsFrame) GetBody() []byte {
 		return x.Body
 	}
 	return nil
+}
+
+func (x *WsFrame) GetReason() ErrorCode {
+	if x != nil {
+		return x.Reason
+	}
+	return ErrorCode_error_code_unspecified
+}
+
+func (x *WsFrame) GetRetryAfterMs() uint32 {
+	if x != nil {
+		return x.RetryAfterMs
+	}
+	return 0
 }
 
 var File_envelope_proto protoreflect.FileDescriptor
@@ -2918,7 +2938,7 @@ const file_envelope_proto_rawDesc = "" +
 	"\x12created_at_unix_ms\x18\x06 \x01(\x03R\x0fcreatedAtUnixMs\x12\x19\n" +
 	"\btrace_id\x18\a \x01(\tR\atraceId\x12#\n" +
 	"\rrelay_version\x18\b \x01(\rR\frelayVersion\x12K\n" +
-	"\x11payload_reference\x18\t \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x10payloadReference\"\x86\x02\n" +
+	"\x11payload_reference\x18\t \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x10payloadReference\"\xdd\x02\n" +
 	"\aWsFrame\x12-\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x19.whalerein.v1.WsFrameTypeR\x04type\x12\x14\n" +
 	"\x05flags\x18\x02 \x01(\rR\x05flags\x12\x1d\n" +
@@ -2929,7 +2949,10 @@ const file_envelope_proto_rawDesc = "" +
 	"error_code\x18\x05 \x01(\rR\terrorCode\x12\x18\n" +
 	"\achannel\x18\x06 \x01(\tR\achannel\x12 \n" +
 	"\vcorrelation\x18\a \x01(\fR\vcorrelation\x12\x12\n" +
-	"\x04body\x18\b \x01(\fR\x04body*}\n" +
+	"\x04body\x18\b \x01(\fR\x04body\x12/\n" +
+	"\x06reason\x18\t \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\x06reason\x12$\n" +
+	"\x0eretry_after_ms\x18\n" +
+	" \x01(\rR\fretryAfterMs*}\n" +
 	"\n" +
 	"RelayEpoch\x12\x1b\n" +
 	"\x17RELAY_EPOCH_UNSPECIFIED\x10\x00\x12\x12\n" +
@@ -3033,11 +3056,12 @@ var file_envelope_proto_depIdxs = []int32{
 	25, // 24: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
 	6,  // 25: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
 	3,  // 26: whalerein.v1.WsFrame.type:type_name -> whalerein.v1.WsFrameType
-	27, // [27:27] is the sub-list for method output_type
-	27, // [27:27] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	32, // 27: whalerein.v1.WsFrame.reason:type_name -> whalerein.v1.ErrorCode
+	28, // [28:28] is the sub-list for method output_type
+	28, // [28:28] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_envelope_proto_init() }

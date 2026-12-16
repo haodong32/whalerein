@@ -165,7 +165,7 @@ def test_error_code_golden_table():
     assert table["schema"] == "whalerein/error-codes/v1"
     documented = _wire_error_table()
     names = [entry["name"] for entry in table["codes"]]
-    assert len(names) == 30 and len(set(names)) == 30
+    assert len(names) == 31 and len(set(names)) == 31
     assert set(documented) == set(names)
     for entry in table["codes"]:
         assert documented[entry["name"]] == (entry["exitCode"], entry["action"])

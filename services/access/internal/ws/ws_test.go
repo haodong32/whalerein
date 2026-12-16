@@ -20,7 +20,7 @@ func TestFrameRoundTripCoversEveryType(t *testing.T) {
 	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypeReauth} {
 		frame := Frame{
 			Type: kind, Flags: flagReliable, MessageID: 42, Deadline: 1_700_000_000_000,
-			ErrorCode: 4403, Channel: "host/h/request", Correlation: "corr", Body: []byte{1, 2, 3},
+			ErrorCode: 4403, Reason: 29, RetryAfterMs: 90_000, Channel: "host/h/request", Correlation: "corr", Body: []byte{1, 2, 3},
 		}
 		raw, err := Encode(frame)
 		if err != nil {
@@ -32,6 +32,7 @@ func TestFrameRoundTripCoversEveryType(t *testing.T) {
 		}
 		if decoded.Type != frame.Type || decoded.Flags != frame.Flags || decoded.MessageID != frame.MessageID ||
 			decoded.Deadline != frame.Deadline || decoded.ErrorCode != frame.ErrorCode ||
+			decoded.Reason != frame.Reason || decoded.RetryAfterMs != frame.RetryAfterMs ||
 			decoded.Channel != frame.Channel || decoded.Correlation != frame.Correlation ||
 			!bytes.Equal(decoded.Body, frame.Body) {
 			t.Fatalf("type %d round trip = %+v", kind, decoded)
@@ -710,6 +711,45 @@ func TestServerReplyCarriesTheStatusOnTheFrame(t *testing.T) {
 	frame := readFrame(t, device, TypeDeliver)
 	if frame.ErrorCode != 404 || string(frame.Correlation) != "req-1" || len(frame.Body) != 0 {
 		t.Fatalf("reply frame = %+v", frame)
+	}
+}
+
+// TestRetryableRepliesCarryTheReasonAndRetryHint proves the receipt, state and
+// heartbeat-ack status replies put the optional reason and retry hint on the
+// frame, and that a reply without a hint leaves both fields zero.
+func TestRetryableRepliesCarryTheReasonAndRetryHint(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	device := dial(t, url, "device-token")
+	for i, channel := range []string{"host/h/device/d/receipt", "host/h/device/d/state", "host/h/device/d/heartbeat-ack"} {
+		writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: uint64(i + 1), Channel: channel})
+		_ = readFrame(t, device, TypeAck)
+	}
+	ctx := context.Background()
+	hint := ReplyHint{Reason: 29, RetryAfterMs: 1500}
+	publishers := map[string]func(ReplyHint) error{
+		"host/h/device/d/receipt":       func(h ReplyHint) error { return server.PublishRequestReceiptError(ctx, "h", "d", "req-1", 503, h) },
+		"host/h/device/d/state":         func(h ReplyHint) error { return server.PublishRequestStateError(ctx, "h", "d", "req-1", 503, h) },
+		"host/h/device/d/heartbeat-ack": func(h ReplyHint) error { return server.PublishHeartbeatAckStatus(ctx, "h", "d", "req-1", 503, h) },
+	}
+	for channel, publish := range publishers {
+		if err := publish(hint); err != nil {
+			t.Fatalf("%s publish: %v", channel, err)
+		}
+		frame := readFrame(t, device, TypeDeliver)
+		if frame.Channel != channel || frame.ErrorCode != 503 || frame.Reason != 29 || frame.RetryAfterMs != 1500 {
+			t.Fatalf("%s hinted frame = %+v", channel, frame)
+		}
+		if err := publish(ReplyHint{}); err != nil {
+			t.Fatalf("%s publish: %v", channel, err)
+		}
+		frame = readFrame(t, device, TypeDeliver)
+		if frame.ErrorCode != 503 || frame.Reason != 0 || frame.RetryAfterMs != 0 {
+			t.Fatalf("%s unhinted frame = %+v", channel, frame)
+		}
 	}
 }
 

@@ -173,6 +173,7 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
         return Err(PairingError::InvalidUri);
     }
     if access_url.host_str().is_none()
+        || access_url.port() == Some(0)
         || !access_url.username().is_empty()
         || access_url.password().is_some()
         || access_url.query().is_some()
@@ -897,6 +898,15 @@ mod tests {
         for case in cases {
             assert!(parse_pairing_uri(case).is_err(), "expected reject: {case}");
         }
+    }
+
+    #[test]
+    fn rejects_pairing_access_url_with_zero_port() {
+        let uri = format!(
+            "whalerein://pair?v=1&access={}&host=h&token=t",
+            urlencoding("https://access.example.test:0")
+        );
+        assert!(parse_pairing_uri(&uri).is_err());
     }
 
     #[test]

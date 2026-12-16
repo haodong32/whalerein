@@ -28,6 +28,7 @@ use whalerein_proto::{
     EventEnvelope, HostRequest, HostResult, RequestReceipt, RequestState, RequestStateNotice,
 };
 
+use super::http::QUOTA_EXHAUSTED_REASON;
 use super::transport::{self, TransportBudget};
 use super::AccessError;
 use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
@@ -63,6 +64,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Access reply status meaning "try again": every other non-zero status is a
 /// terminal outcome for the addressed request.
 const REPLY_RETRYABLE: u32 = 503;
+/// `ErrorCode.quota_exhausted`: the only reason that changes how a retryable
+/// status is handled.
+const QUOTA_REASON_CODE: u32 = whalerein_proto::ErrorCode::QuotaExhausted as u32;
 /// Client-lease heartbeats are short and idempotent.
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -107,6 +111,11 @@ pub struct Frame {
     pub message_id: u64,
     pub deadline_unix_ms: u64,
     pub error_code: u32,
+    /// Optional shared `ErrorCode` that explains a retryable status; zero
+    /// means none.
+    pub reason: u32,
+    /// Optional server backoff hint in milliseconds; zero means unknown.
+    pub retry_after_ms: u32,
     pub channel: String,
     pub correlation: Vec<u8>,
     pub body: Vec<u8>,
@@ -133,6 +142,8 @@ impl Frame {
             message_id: self.message_id,
             deadline_unix_ms: i64::try_from(self.deadline_unix_ms).unwrap_or(i64::MAX),
             error_code: self.error_code,
+            reason: i32::try_from(self.reason).unwrap_or(0),
+            retry_after_ms: self.retry_after_ms,
             channel: self.channel.clone(),
             correlation: self.correlation.clone(),
             body: self.body.clone(),
@@ -164,6 +175,8 @@ impl Frame {
             // must never turn into a near-infinite u64 through a cast.
             deadline_unix_ms: u64::try_from(wire.deadline_unix_ms).unwrap_or(0),
             error_code: wire.error_code,
+            reason: u32::try_from(wire.reason).unwrap_or(0),
+            retry_after_ms: wire.retry_after_ms,
             channel: wire.channel,
             correlation: wire.correlation,
             body: wire.body,
@@ -201,6 +214,9 @@ impl WsSettings {
                 "Access URL must not carry credentials",
             ));
         }
+        if access.port() == Some(0) {
+            return Err(AccessError::protocol("Access URL port must not be zero"));
+        }
         let scheme = match access.scheme() {
             "https" => "wss",
             "http" => "ws",
@@ -235,6 +251,9 @@ impl WsSettings {
             return Err(AccessError::protocol(
                 "WebSocket URL must not carry credentials",
             ));
+        }
+        if url.port() == Some(0) {
+            return Err(AccessError::protocol("WebSocket URL port must not be zero"));
         }
         let scheme = match url.scheme() {
             "wss" | "https" => "wss",
@@ -466,8 +485,19 @@ enum RequestLaneReply {
     /// addressed request.
     Failure {
         terminal: bool,
+        status: Option<u16>,
         detail: &'static str,
+        /// Optional reason and backoff hint carried next to the status.
+        hint: LaneHint,
     },
+}
+
+/// The optional `reason` and `retry_after_ms` of a lane status frame. Both are
+/// zero when Access sent neither, and old peers never set them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LaneHint {
+    reason: u32,
+    retry_after_ms: u32,
 }
 
 /// The lane a reply arrived on. It must match the kind of waiter it completes.
@@ -635,6 +665,11 @@ impl RequestSlot {
 
 /// Consecutive 4401/4402 disconnects tolerated before the client fails closed.
 const MAX_PERMIT_REJECTIONS: u32 = 3;
+/// Consecutive HTTP 404/405/426 upgrades tolerated before the client stops
+/// retrying. A rolling deploy can briefly route to an old Access node or an
+/// ingress that does not serve `/v1/ws` yet, so one refused upgrade is not
+/// evidence that this build speaks the wrong protocol; three in a row are.
+const MAX_ENDPOINT_REFUSALS: u32 = 3;
 /// The WebSocket layer starts a renewal when one third of the permit TTL is
 /// left. The shared account policy may still consider the permit fresh at that
 /// instant (its lead is capped), so the WS layer retries on this cadence until
@@ -688,6 +723,15 @@ fn next_permit_rejection(rejections: u32, refreshed: bool) -> Option<u32> {
     } else {
         Some(next)
     }
+}
+
+/// Count one consecutive "the endpoint is not here" upgrade refusal. Returns
+/// the new count while the endpoint may still appear, or `None` once the bound
+/// is reached and the refusal is positive evidence of an incompatible
+/// deployment.
+fn next_endpoint_refusal(refusals: u32) -> Option<u32> {
+    let next = refusals.saturating_add(1);
+    (next < MAX_ENDPOINT_REFUSALS).then_some(next)
 }
 
 /// Live device event connection. `run` reconnects with backoff until the stop
@@ -973,10 +1017,19 @@ impl DeviceWsClient {
                 REQUEST_RPC_TIMEOUT,
             )
             .await?;
-        let RequestLaneReply::Receipt(receipt) = reply else {
-            return Err(AccessError::protocol(
-                "request lane returned the wrong reply kind for a submission",
-            ));
+        let receipt = match reply {
+            RequestLaneReply::Receipt(receipt) => receipt,
+            RequestLaneReply::Failure {
+                terminal,
+                status,
+                detail,
+                hint,
+            } => return Err(reply_failure(terminal, status, detail, hint)),
+            _ => {
+                return Err(AccessError::protocol(
+                    "request lane returned the wrong reply kind for a submission",
+                ))
+            }
         };
         if receipt.request_id != request.request_id {
             return Err(AccessError::protocol("request receipt identity mismatch"));
@@ -1009,9 +1062,12 @@ impl DeviceWsClient {
             .await?;
         let state = match reply {
             RequestLaneReply::State(state) => state,
-            RequestLaneReply::Failure { terminal, detail } => {
-                return Err(reply_failure(terminal, detail))
-            }
+            RequestLaneReply::Failure {
+                terminal,
+                status,
+                detail,
+                hint,
+            } => return Err(reply_failure(terminal, status, detail, hint)),
             _ => {
                 return Err(AccessError::protocol(
                     "request lane returned the wrong reply kind for a read",
@@ -1041,7 +1097,12 @@ impl DeviceWsClient {
             .await?;
         match reply {
             RequestLaneReply::HeartbeatAck => Ok(()),
-            RequestLaneReply::Failure { terminal, detail } => Err(reply_failure(terminal, detail)),
+            RequestLaneReply::Failure {
+                terminal,
+                status,
+                detail,
+                hint,
+            } => Err(reply_failure(terminal, status, detail, hint)),
             _ => Err(AccessError::protocol(
                 "request lane returned the wrong reply kind for a heartbeat",
             )),
@@ -1078,6 +1139,9 @@ impl DeviceWsClient {
     {
         let mut attempt = 0u32;
         let mut generation = 0u64;
+        // A rolling deploy can briefly serve 404/405/426 before the new
+        // endpoint exists, so those refusals are retried until they repeat.
+        let mut endpoint_refusals = 0u32;
         // A permit that Access keeps rejecting must not refresh forever. After
         // this many consecutive 4401/4402 disconnects the client fails closed
         // with an authentication error instead of reconnecting with backoff.
@@ -1096,6 +1160,7 @@ impl DeviceWsClient {
                     &mut on_state,
                     publisher,
                     &mut generation,
+                    &mut endpoint_refusals,
                 )
                 .await;
             match outcome {
@@ -1210,6 +1275,7 @@ impl DeviceWsClient {
         on_state: &mut G,
         publisher: Option<&Arc<PublisherSlot>>,
         generation: &mut u64,
+        endpoint_refusals: &mut u32,
     ) -> Outcome
     where
         S: FnMut() -> bool,
@@ -1224,12 +1290,25 @@ impl DeviceWsClient {
             Err(error) => return Outcome::Terminal(error),
         };
         let socket = match self.connect(request).await {
-            Ok(socket) => socket,
+            Ok(socket) => {
+                // The endpoint exists, so earlier refusals were not
+                // consecutive evidence of an incompatible deployment.
+                *endpoint_refusals = 0;
+                socket
+            }
+            Err(error) if is_endpoint_refusal(&error) => {
+                let Some(next) = next_endpoint_refusal(*endpoint_refusals) else {
+                    return Outcome::Terminal(endpoint_incompatible(&error));
+                };
+                *endpoint_refusals = next;
+                return disconnected_from(&error, false);
+            }
             Err(error)
                 if self.permit_refresh.is_some()
                     && error.status == Some(401)
                     && is_credential_rejection(&error) =>
             {
+                *endpoint_refusals = 0;
                 return Outcome::Disconnected {
                     reason: "permit_expired",
                     reason_code: 401,
@@ -1240,6 +1319,7 @@ impl DeviceWsClient {
             }
             Err(error) if is_terminal_handshake(&error) => return Outcome::Terminal(error),
             Err(error) => {
+                *endpoint_refusals = 0;
                 return disconnected_from(&error, false);
             }
         };
@@ -1622,23 +1702,44 @@ impl DeviceWsClient {
                         on_reply(reply)
                     }
                 } else if frame.channel == self.receipt_channel() {
-                    let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
-                        Ok(receipt) => receipt,
-                        Err(_) => return self.drop_frame(&frame, sink).await,
-                    };
-                    if frame.correlation.is_empty()
-                        || frame.correlation != receipt.request_id.as_bytes()
-                    {
-                        return self.drop_frame(&frame, sink).await;
+                    if frame.error_code != 0 {
+                        let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
+                        else {
+                            return self.drop_frame(&frame, sink).await;
+                        };
+                        if request_id.is_empty() {
+                            return self.drop_frame(&frame, sink).await;
+                        }
+                        let reply =
+                            status_reply_with(frame.error_code, frame.reason, frame.retry_after_ms)
+                                .unwrap_or(RequestLaneReply::Failure {
+                                    terminal: true,
+                                    status: u16::try_from(frame.error_code).ok(),
+                                    detail: "Access reported a request receipt status",
+                                    hint: LaneHint::default(),
+                                });
+                        self.requests
+                            .dispatch(generation, RequestLane::Receipt, request_id, reply);
+                        true
+                    } else {
+                        let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
+                            Ok(receipt) => receipt,
+                            Err(_) => return self.drop_frame(&frame, sink).await,
+                        };
+                        if frame.correlation.is_empty()
+                            || frame.correlation != receipt.request_id.as_bytes()
+                        {
+                            return self.drop_frame(&frame, sink).await;
+                        }
+                        let request_id = receipt.request_id.clone();
+                        self.requests.dispatch(
+                            generation,
+                            RequestLane::Receipt,
+                            &request_id,
+                            RequestLaneReply::Receipt(receipt),
+                        );
+                        true
                     }
-                    let request_id = receipt.request_id.clone();
-                    self.requests.dispatch(
-                        generation,
-                        RequestLane::Receipt,
-                        &request_id,
-                        RequestLaneReply::Receipt(receipt),
-                    );
-                    true
                 } else if frame.channel == self.state_channel() {
                     if frame.error_code != 0 {
                         let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
@@ -1649,10 +1750,13 @@ impl DeviceWsClient {
                             return self.drop_frame(&frame, sink).await;
                         }
                         let reply =
-                            status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
-                                terminal: true,
-                                detail: "Access reported a request state status",
-                            });
+                            status_reply_with(frame.error_code, frame.reason, frame.retry_after_ms)
+                                .unwrap_or(RequestLaneReply::Failure {
+                                    terminal: true,
+                                    status: u16::try_from(frame.error_code).ok(),
+                                    detail: "Access reported a request state status",
+                                    hint: LaneHint::default(),
+                                });
                         self.requests
                             .dispatch(generation, RequestLane::State, request_id, reply);
                         true
@@ -1682,7 +1786,11 @@ impl DeviceWsClient {
                     if request_id.is_empty() {
                         return self.drop_frame(&frame, sink).await;
                     }
-                    let reply = match status_reply(frame.error_code) {
+                    let reply = match status_reply_with(
+                        frame.error_code,
+                        frame.reason,
+                        frame.retry_after_ms,
+                    ) {
                         Some(failure) => failure,
                         None => RequestLaneReply::HeartbeatAck,
                     };
@@ -1823,9 +1931,34 @@ impl DeviceWsClient {
 
 /// Map an Access reply status to the client error taxonomy: retryable statuses
 /// stay transport errors, every other status is terminal for that request.
-fn reply_failure(terminal: bool, detail: &'static str) -> AccessError {
+///
+/// A `503` that names `quota_exhausted` is the one retryable status that is
+/// not a transport error. It is a cost-control block, not an outage: callers
+/// must not retry it immediately, and it never reads as lost authority.
+fn reply_failure(
+    terminal: bool,
+    status: Option<u16>,
+    detail: &'static str,
+    hint: LaneHint,
+) -> AccessError {
+    if !terminal && status == Some(503) && hint.reason == QUOTA_REASON_CODE {
+        let mut error = AccessError::protocol(detail);
+        error.status = status;
+        error.code = Some(whalerein_proto::ErrorCode::QuotaExhausted);
+        error.reason = QUOTA_EXHAUSTED_REASON.to_owned();
+        error.retry_after_ms = (hint.retry_after_ms != 0).then_some(hint.retry_after_ms);
+        return error;
+    }
     if terminal {
-        AccessError::protocol(detail)
+        let mut error = AccessError::protocol(detail);
+        error.status = status;
+        error.code = match status {
+            Some(403) => Some(whalerein_proto::ErrorCode::Forbidden),
+            Some(404) => Some(whalerein_proto::ErrorCode::NotFound),
+            Some(409) => Some(whalerein_proto::ErrorCode::Conflict),
+            _ => None,
+        };
+        error
     } else {
         AccessError::transport("the WebSocket request lane is temporarily unavailable")
     }
@@ -1833,10 +1966,25 @@ fn reply_failure(terminal: bool, detail: &'static str) -> AccessError {
 
 /// Turn a non-zero Access reply status into a lane failure. Zero means the
 /// frame carries a payload instead.
+#[cfg(test)]
 fn status_reply(error_code: u32) -> Option<RequestLaneReply> {
+    status_reply_with(error_code, 0, 0)
+}
+
+/// Like `status_reply`, keeping the optional reason and retry hint.
+fn status_reply_with(
+    error_code: u32,
+    reason: u32,
+    retry_after_ms: u32,
+) -> Option<RequestLaneReply> {
     (error_code != 0).then_some(RequestLaneReply::Failure {
         terminal: error_code != REPLY_RETRYABLE,
+        status: u16::try_from(error_code).ok(),
         detail: "Access reported a request lane status",
+        hint: LaneHint {
+            reason,
+            retry_after_ms,
+        },
     })
 }
 
@@ -1930,6 +2078,23 @@ fn is_terminal_handshake(error: &AccessError) -> bool {
         || error.code == Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
 }
 
+/// An upgrade refused because the endpoint is absent: an Access node too old to
+/// serve `/v1/ws`, or an ingress in front of one during a rolling deploy.
+fn is_endpoint_refusal(error: &AccessError) -> bool {
+    matches!(error.status, Some(404 | 405 | 426))
+}
+
+/// Promote a repeated endpoint refusal into the terminal protocol upgrade
+/// error. The message stays actionable for the user instead of surfacing a
+/// bare handshake failure.
+fn endpoint_incompatible(error: &AccessError) -> AccessError {
+    AccessError {
+        status: error.status,
+        code: Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+        ..AccessError::protocol("Access does not serve this WebSocket endpoint; upgrade Access")
+    }
+}
+
 /// The server must echo the single accepted subprotocol. A missing or different
 /// value means this is not a `whalerein.v1` Access endpoint.
 fn verify_subprotocol<B>(
@@ -1959,6 +2124,14 @@ fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError
                 status: Some(status),
                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
                 ..AccessError::protocol("Access rejected the Device credential")
+            },
+            // The endpoint is absent rather than incompatible: an old Access
+            // node or an ingress may briefly refuse the upgrade during a
+            // rolling deploy. Stay retryable; the run loop promotes repeated
+            // refusals into the terminal protocol upgrade error.
+            status @ (404 | 405 | 426) => AccessError {
+                status: Some(status),
+                ..AccessError::transport("Access refused the WebSocket upgrade")
             },
             status => AccessError {
                 status: Some(status),
@@ -2094,6 +2267,20 @@ pub fn device_heartbeat_ack_channel(host_id: &str, device_id: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ws_settings_reject_zero_port_urls() {
+        assert!(WsSettings::parse("wss://access.example.test:0/v1/ws").is_err());
+        assert!(
+            WsSettings::from_access_url(&Url::parse("https://access.example.test:0").unwrap())
+                .is_err()
+        );
+        assert!(WsSettings::parse("wss://access.example.test/v1/ws").is_ok());
+        assert!(
+            WsSettings::from_access_url(&Url::parse("https://access.example.test").unwrap())
+                .is_ok()
+        );
+    }
+
     /// A sink that never becomes ready, standing in for a peer that stopped
     /// reading while the socket buffer is full.
     struct StalledSink;
@@ -2145,8 +2332,14 @@ mod tests {
 
     #[test]
     fn reply_statuses_split_terminal_from_retryable() {
-        assert!(!reply_failure(true, "terminal").is_retryable_transport());
-        assert!(reply_failure(false, "retryable").is_retryable_transport());
+        assert!(
+            !reply_failure(true, Some(403), "terminal", LaneHint::default())
+                .is_retryable_transport()
+        );
+        assert!(
+            reply_failure(false, Some(503), "retryable", LaneHint::default())
+                .is_retryable_transport()
+        );
         assert!(status_reply(0).is_none());
         match status_reply(503) {
             Some(RequestLaneReply::Failure { terminal, .. }) => assert!(!terminal),
@@ -2419,6 +2612,165 @@ mod tests {
             .await
             .expect_err("rejected ack must fail fast");
         assert_eq!(error.code, Some(whalerein_proto::ErrorCode::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_publish_ack_maps_wire_code_one_to_forbidden() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+
+        let (client, _outbound) = request_client();
+        let (guard, mut waiter) = client
+            .requests
+            .register(3, "req-ack-wire", RequestLane::Receipt)
+            .expect("register waiter");
+        let ack = Frame {
+            kind: Some(FrameType::Ack),
+            error_code: 1,
+            correlation: b"req-ack-wire".to_vec(),
+            ..Frame::default()
+        };
+        let outcome = client
+            .handle_frame(
+                ack,
+                3,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(matches!(outcome, FrameOutcome::Continue));
+        match waiter.try_recv() {
+            Ok(Err(error)) => assert_eq!(
+                error.code,
+                Some(whalerein_proto::ErrorCode::Forbidden),
+                "Access ACK code 1 is forbidden"
+            ),
+            other => panic!("expected a forbidden ACK failure, got {other:?}"),
+        }
+        drop(guard);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn submit_request_ws_preserves_a_retryable_receipt_failure() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        tokio::spawn(async move {
+            let _ = outbound.recv().await.expect("command frame");
+            requests.dispatch(
+                3,
+                RequestLane::Receipt,
+                "req-1",
+                RequestLaneReply::Failure {
+                    terminal: false,
+                    status: Some(503),
+                    detail: "temporarily unavailable",
+                    hint: LaneHint::default(),
+                },
+            );
+        });
+        let error = client
+            .submit_request_ws(&command_request("req-1"))
+            .await
+            .expect_err("retryable receipt failure must fail the submission");
+        assert!(
+            error.is_retryable_transport(),
+            "a 503 receipt reply must stay retryable, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_request_ws_preserves_terminal_application_statuses() {
+        for (wire, expected) in [
+            (403u32, whalerein_proto::ErrorCode::Forbidden),
+            (404, whalerein_proto::ErrorCode::NotFound),
+            (409, whalerein_proto::ErrorCode::Conflict),
+        ] {
+            let (client, mut outbound) = request_client();
+            let requests = client.requests.clone();
+            let task = tokio::spawn(async move {
+                let _ = outbound.recv().await.expect("read frame");
+                let failure = status_reply(wire).expect("terminal lane status");
+                requests.dispatch(3, RequestLane::State, "req-1", failure);
+            });
+            let error = client
+                .read_request_ws("req-1")
+                .await
+                .expect_err("an application status must fail the read");
+            assert_eq!(error.status, Some(wire as u16), "wire status {wire}");
+            assert_eq!(error.code, Some(expected), "wire status {wire}");
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_receipt_error_frame_fails_the_pending_submission_retryably() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+
+        let (client, _outbound) = request_client();
+        let (guard, mut waiter) = client
+            .requests
+            .register(3, "req-receipt-503", RequestLane::Receipt)
+            .expect("register waiter");
+        let frame = Frame {
+            kind: Some(FrameType::Deliver),
+            flags: FLAG_RELIABLE,
+            message_id: 7,
+            error_code: 503,
+            channel: client.receipt_channel(),
+            correlation: b"req-receipt-503".to_vec(),
+            ..Frame::default()
+        };
+        let outcome = client
+            .handle_frame(
+                frame,
+                3,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(matches!(outcome, FrameOutcome::Continue));
+        match waiter.try_recv() {
+            Ok(Ok(RequestLaneReply::Failure { terminal, .. })) => {
+                assert!(!terminal, "a 503 receipt status must be retryable")
+            }
+            other => panic!("expected a retryable receipt failure, got {other:?}"),
+        }
+        drop(guard);
+        server.abort();
     }
 
     #[tokio::test]
@@ -2970,6 +3322,208 @@ mod tests {
     }
 
     #[test]
+    fn missing_websocket_endpoint_refusals_stay_retryable_until_repeated() {
+        let http_error = |status: u16| {
+            let response: tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>> =
+                tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(status)
+                    .body(None)
+                    .expect("response");
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(response))
+        };
+        for status in [404u16, 405, 426] {
+            let error = handshake_error(&http_error(status));
+            assert_eq!(error.status, Some(status));
+            assert!(
+                !is_terminal_handshake(&error),
+                "HTTP {status} must stay retryable while a rolling deploy replaces the endpoint"
+            );
+            assert!(
+                is_endpoint_refusal(&error),
+                "HTTP {status} must count as an endpoint refusal"
+            );
+        }
+        for refusals in 1..MAX_ENDPOINT_REFUSALS {
+            assert_eq!(
+                next_endpoint_refusal(refusals - 1),
+                Some(refusals),
+                "refusal {refusals} of {MAX_ENDPOINT_REFUSALS} must stay retryable"
+            );
+        }
+        assert_eq!(
+            next_endpoint_refusal(MAX_ENDPOINT_REFUSALS - 1),
+            None,
+            "the bound must end the reconnect loop"
+        );
+        let incompatible = endpoint_incompatible(&handshake_error(&http_error(426)));
+        assert_eq!(
+            incompatible.code,
+            Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
+        );
+        assert!(
+            is_terminal_handshake(&incompatible),
+            "a repeated refusal must be terminal for Core"
+        );
+        assert!(
+            incompatible.message.contains("upgrade Access"),
+            "the terminal refusal must stay actionable: {}",
+            incompatible.message
+        );
+        let transient = handshake_error(&http_error(503));
+        assert!(
+            !is_terminal_handshake(&transient),
+            "a temporary Access outage stays retryable"
+        );
+        assert!(!is_endpoint_refusal(&transient));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn endpoint_refusals_reconnect_until_the_access_endpoint_appears() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepted = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            // The old Access node still answers the upgrade path with 404.
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("old node accept");
+                server_accepted.fetch_add(1, Ordering::SeqCst);
+                let refused = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |_request: &Request, _response: Response| {
+                        let refusal = tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(404)
+                            .body(Some("no such endpoint".to_owned()))
+                            .expect("refusal");
+                        Err(refusal)
+                    },
+                )
+                .await;
+                assert!(refused.is_err(), "the old node must refuse the upgrade");
+            }
+
+            // The rolling deploy finishes and the new endpoint accepts.
+            let (stream, _) = listener.accept().await.expect("new node accept");
+            server_accepted.fetch_add(1, Ordering::SeqCst);
+            let stream = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        WS_SUBPROTOCOL.parse().expect("subprotocol"),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .expect("the new endpoint must accept");
+            let (_tx, mut rx) = stream.split();
+            let _ = rx.next().await;
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let subscribed_check = Arc::clone(&subscribed);
+        let result = client
+            .run(
+                || subscribed_check.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |event| {
+                    if matches!(event, WsConnectionEvent::Subscribed { .. }) {
+                        subscribed.store(true, Ordering::SeqCst);
+                    }
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "two endpoint refusals must not stop the reconnect loop: {result:?}"
+        );
+        assert!(
+            subscribed.load(Ordering::SeqCst),
+            "the client must connect once the deployed endpoint appears"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn repeated_endpoint_refusals_become_a_terminal_upgrade_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepted = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            for status in [404u16, 405, 426] {
+                let (stream, _) = listener.accept().await.expect("accept");
+                server_accepted.fetch_add(1, Ordering::SeqCst);
+                let refused = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |_request: &Request, _response: Response| {
+                        let refusal = tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(status)
+                            .body(Some("no such endpoint".to_owned()))
+                            .expect("refusal");
+                        Err(refusal)
+                    },
+                )
+                .await;
+                assert!(refused.is_err(), "the endpoint must stay refused");
+            }
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let error = client
+            .run(
+                || false,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| {},
+                None,
+            )
+            .await
+            .expect_err("repeated refusals must stop the reconnect loop");
+        assert_eq!(
+            error.code,
+            Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+            "the bound must surface the protocol upgrade error"
+        );
+        assert!(
+            error.message.contains("upgrade Access"),
+            "the user-visible message must name the upgrade: {}",
+            error.message
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            MAX_ENDPOINT_REFUSALS as usize,
+            "the client must stop after the documented retry bound"
+        );
+        server.await.expect("server task");
+    }
+
+    #[test]
     fn a_negative_wire_deadline_decodes_as_no_deadline() {
         let wire = whalerein_proto::WsFrame {
             r#type: FrameType::Deliver as i32,
@@ -3510,5 +4064,198 @@ mod tests {
         assert!(subscribed.load(Ordering::SeqCst));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.await.expect("server task");
+    }
+
+    use crate::CoreError;
+
+    const QUOTA_REASON: u32 = whalerein_proto::ErrorCode::QuotaExhausted as u32;
+
+    #[test]
+    fn frame_round_trips_the_reason_and_retry_hint() {
+        let frame = Frame {
+            kind: Some(FrameType::Deliver),
+            error_code: 503,
+            reason: QUOTA_REASON,
+            retry_after_ms: 90_000,
+            channel: "host/h/device/d/state".to_owned(),
+            ..Frame::default()
+        };
+        let decoded = Frame::decode(&frame.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded, frame);
+        let plain = Frame {
+            kind: Some(FrameType::Deliver),
+            ..Frame::default()
+        };
+        let decoded = Frame::decode(&plain.encode().expect("encode")).expect("decode");
+        assert_eq!((decoded.reason, decoded.retry_after_ms), (0, 0));
+    }
+
+    /// A quota-blocked lane reply is retryable by status but must never be
+    /// retried as a transport failure: it names the quota and its retry hint.
+    #[test]
+    fn a_quota_status_becomes_a_typed_quota_error_with_the_retry_hint() {
+        let reply = status_reply_with(503, QUOTA_REASON, 1_500).expect("status reply");
+        let RequestLaneReply::Failure {
+            terminal,
+            status,
+            detail,
+            hint,
+        } = reply
+        else {
+            panic!("a status reply is a failure");
+        };
+        assert!(!terminal, "quota stays retryable after the reset");
+        let error = reply_failure(terminal, status, detail, hint);
+        assert!(error.quota_exhausted());
+        assert!(!error.is_retryable_transport(), "{error:?}");
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.retry_after_ms, Some(1_500));
+        assert!(matches!(
+            CoreError::from(error),
+            CoreError::QuotaExhausted {
+                retry_after_ms: Some(1_500),
+                ..
+            }
+        ));
+        // An unknown reset keeps the typed error without a hint.
+        let unknown = reply_failure(
+            false,
+            Some(503),
+            "d",
+            LaneHint {
+                reason: QUOTA_REASON,
+                retry_after_ms: 0,
+            },
+        );
+        assert!(unknown.quota_exhausted());
+        assert_eq!(unknown.retry_after_ms, None);
+    }
+
+    /// A plain 503, a reason on a non-503 status, and lost authority never turn
+    /// into a quota error. Only 403 is authority lost.
+    #[test]
+    fn only_a_503_with_the_quota_reason_is_a_quota_error() {
+        let plain = reply_failure(false, Some(503), "d", LaneHint::default());
+        assert!(plain.is_retryable_transport());
+        assert!(!plain.quota_exhausted());
+        for status in [403u16, 404, 409] {
+            let error = reply_failure(
+                true,
+                Some(status),
+                "d",
+                LaneHint {
+                    reason: QUOTA_REASON,
+                    retry_after_ms: 5,
+                },
+            );
+            assert!(!error.quota_exhausted(), "status {status}");
+            assert_eq!(error.retry_after_ms, None, "status {status}");
+        }
+        let lost = CoreError::from(reply_failure(true, Some(403), "d", LaneHint::default()));
+        assert!(lost.device_authorization_lost());
+        let quota = CoreError::from(reply_failure(
+            false,
+            Some(503),
+            "d",
+            LaneHint {
+                reason: QUOTA_REASON,
+                retry_after_ms: 1,
+            },
+        ));
+        assert!(!quota.device_authorization_lost());
+        let outage = CoreError::from(plain);
+        assert!(!outage.device_authorization_lost());
+    }
+
+    #[tokio::test]
+    async fn quota_statuses_reach_every_lane_call_as_quota_errors() {
+        for lane in [
+            RequestLane::Receipt,
+            RequestLane::State,
+            RequestLane::HeartbeatAck,
+        ] {
+            let (client, mut outbound) = request_client();
+            let requests = client.requests.clone();
+            tokio::spawn(async move {
+                let _ = outbound.recv().await.expect("lane frame");
+                let failure = status_reply_with(503, QUOTA_REASON, 2_000).expect("quota status");
+                requests.dispatch(3, lane, "req-1", failure);
+            });
+            let error = match lane {
+                RequestLane::Receipt => client
+                    .submit_request_ws(&command_request("req-1"))
+                    .await
+                    .map(|_| ()),
+                RequestLane::State => client.read_request_ws("req-1").await.map(|_| ()),
+                RequestLane::HeartbeatAck => client.heartbeat_request_ws("req-1").await,
+            }
+            .expect_err("a quota status fails the call");
+            assert!(error.quota_exhausted(), "{lane:?}: {error:?}");
+            assert_eq!(error.retry_after_ms, Some(2_000), "{lane:?}");
+            assert!(!error.is_retryable_transport(), "{lane:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deliver_frame_with_a_quota_reason_dispatches_the_hint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+        let (client, _outbound) = request_client();
+        for (lane, channel) in [
+            (RequestLane::Receipt, client.receipt_channel()),
+            (RequestLane::State, client.state_channel()),
+            (RequestLane::HeartbeatAck, client.heartbeat_ack_channel()),
+        ] {
+            let (guard, mut waiter) = client
+                .requests
+                .register(3, "req-q", lane)
+                .expect("register waiter");
+            let frame = Frame {
+                kind: Some(FrameType::Deliver),
+                flags: FLAG_RELIABLE,
+                message_id: 7,
+                error_code: 503,
+                reason: QUOTA_REASON,
+                retry_after_ms: 4_000,
+                channel,
+                correlation: b"req-q".to_vec(),
+                ..Frame::default()
+            };
+            let outcome = client
+                .handle_frame(
+                    frame,
+                    3,
+                    &mut |_| true,
+                    &mut |_| true,
+                    &mut |_| true,
+                    &mut |_| true,
+                    &mut sink,
+                )
+                .await;
+            assert!(matches!(outcome, FrameOutcome::Continue));
+            match waiter.try_recv() {
+                Ok(Ok(RequestLaneReply::Failure { terminal, hint, .. })) => {
+                    assert!(!terminal, "{lane:?}");
+                    assert_eq!(hint.reason, QUOTA_REASON, "{lane:?}");
+                    assert_eq!(hint.retry_after_ms, 4_000, "{lane:?}");
+                }
+                other => panic!("expected a quota failure on {lane:?}, got {other:?}"),
+            }
+            drop(guard);
+        }
+        server.abort();
     }
 }

@@ -227,6 +227,9 @@ const (
 	// The named instance is not checked, offline, stale or unknown.
 	ErrorCode_instance_unavailable ErrorCode = 27
 	ErrorCode_approval_rejected    ErrorCode = 28
+	// The workspace's relay quota is used up. Retryable after the meter resets;
+	// it never revokes a pairing or a grant.
+	ErrorCode_quota_exhausted ErrorCode = 29
 	// The authenticated Host replaced the channel that owned this observation.
 	ErrorCode_channel_replaced ErrorCode = 220
 )
@@ -263,6 +266,7 @@ var (
 		26:  "selection_required",
 		27:  "instance_unavailable",
 		28:  "approval_rejected",
+		29:  "quota_exhausted",
 		220: "channel_replaced",
 	}
 	ErrorCode_value = map[string]int32{
@@ -295,6 +299,7 @@ var (
 		"selection_required":            26,
 		"instance_unavailable":          27,
 		"approval_rejected":             28,
+		"quota_exhausted":               29,
 		"channel_replaced":              220,
 	}
 )
@@ -755,7 +760,7 @@ const file_common_proto_rawDesc = "" +
 	"\x16REQUEST_KIND_AUTHORITY\x10\t\x12\x1e\n" +
 	"\x1aREQUEST_KIND_SESSION_PROOF\x10\n" +
 	"\x12\x1c\n" +
-	"\x18REQUEST_KIND_SELF_STATUS\x10\v*\xbe\x05\n" +
+	"\x18REQUEST_KIND_SELF_STATUS\x10\v*\xd3\x05\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16error_code_unspecified\x10\x00\x12\x14\n" +
 	"\x10invalid_argument\x10\x01\x12\x10\n" +
@@ -786,7 +791,8 @@ const file_common_proto_rawDesc = "" +
 	"\x10node_unavailable\x10\x19\x12\x16\n" +
 	"\x12selection_required\x10\x1a\x12\x18\n" +
 	"\x14instance_unavailable\x10\x1b\x12\x15\n" +
-	"\x11approval_rejected\x10\x1c\x12\x15\n" +
+	"\x11approval_rejected\x10\x1c\x12\x13\n" +
+	"\x0fquota_exhausted\x10\x1d\x12\x15\n" +
 	"\x10channel_replaced\x10\xdc\x01*\x86\x01\n" +
 	"\n" +
 	"Capability\x12\x1a\n" +

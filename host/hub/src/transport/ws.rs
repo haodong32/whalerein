@@ -182,6 +182,8 @@ impl Frame {
             channel: self.channel.clone(),
             correlation: self.correlation.as_bytes().to_vec(),
             body: self.body.clone(),
+            reason: 0,
+            retry_after_ms: 0,
         };
         let raw = wire.encode_to_vec();
         if raw.len() > MAX_FRAME {
@@ -708,13 +710,7 @@ pub async fn run(
                                     });
                                 }
                                 TYPE_ACK => {
-                                    if frame.error_code != 0 {
-                                        logging::warn(
-                                            LogFields::new("transport", "publish_rejected")
-                                                .with_error_code("transport_publish_rejected"),
-                                            "Access rejected a Host publish frame",
-                                        );
-                                    }
+                                    note_publish_rejected(&router, frame.error_code);
                                     if let Some(entry) = pending.remove(&frame.message_id) {
                                         pending_bytes = pending_bytes.saturating_sub(entry.bytes);
                                     }
@@ -956,6 +952,29 @@ async fn connect(
     }
 }
 
+/// Record a non-zero ACK for a Host publish.
+///
+/// Access answers `1` for a publish it refuses on policy grounds (foreign
+/// channel, malformed body). The frame is at most once and recovery uses the
+/// journaled application identity, so the pending entry is still removed and
+/// the connection is not recycled; the rejection is made visible in the Host
+/// diagnostics instead of only the log. Returns whether it was a rejection.
+pub(crate) fn note_publish_rejected(router: &HostRouter, error_code: u32) -> bool {
+    if error_code == 0 {
+        return false;
+    }
+    logging::warn(
+        LogFields::new("transport", "publish_rejected")
+            .with_error_code("transport_publish_rejected"),
+        "Access rejected a Host publish frame",
+    );
+    router.record_transport_error(
+        "transport_publish_rejected",
+        "Access rejected a Host publish frame",
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -1112,5 +1131,146 @@ mod tests {
         assert_eq!(presence_transition(br#"{"event":"request_stale"}"#), None);
         assert_eq!(presence_transition(&[1, 0]), None);
         assert_eq!(presence_transition(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_config_uses_the_documented_default_endpoint() {
+        let config = WsConfig::new("relay.example", 443);
+        assert_eq!(config.path, DEFAULT_PATH);
+        assert_eq!(config.username, "");
+        assert_eq!(config.password, "");
+        assert!(config.tls.is_none());
+        assert_eq!(
+            config.endpoint_url(),
+            format!("ws://relay.example:443{DEFAULT_PATH}")
+        );
+    }
+
+    #[test]
+    fn endpoint_url_keeps_an_explicit_path_and_switches_scheme_with_tls() {
+        let config = WsConfig {
+            tls: Some(std::sync::Arc::new(hybrid_tls(
+                rustls::RootCertStore::empty(),
+                vec![b"http/1.1".to_vec()],
+            ))),
+            path: "/relay/v1".into(),
+            ..WsConfig::new("relay.example", 9443)
+        };
+        assert_eq!(config.endpoint_url(), "wss://relay.example:9443/relay/v1");
+        let debug = format!("{config:?}");
+        assert!(debug.contains("relay.example"));
+        assert!(!debug.contains("password"));
+    }
+
+    #[test]
+    fn ca_and_native_root_builders_return_usable_tls_configs() {
+        assert!(tls_with_ca(Vec::new()).alpn_protocols.is_empty());
+        let with_alpn = tls_with_ca_alpn(b"not a certificate".to_vec(), Some(vec![b"h2".to_vec()]));
+        assert_eq!(with_alpn.alpn_protocols, vec![b"h2".to_vec()]);
+        // The platform store is either present with HTTP/1.1 ALPN or reported
+        // as unavailable; both are supported outcomes, never a panic.
+        match tls_with_native_roots_alpn() {
+            Ok(config) => assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]),
+            Err(message) => assert!(message.contains("root certificates")),
+        }
+    }
+
+    #[test]
+    fn channels_helper_matches_the_canonical_layout() {
+        let channels = channels("host-1");
+        assert_eq!(channels.request, "host/host-1/request");
+        assert_eq!(channels.result, "host/host-1/result");
+    }
+
+    #[test]
+    fn live_outbound_uses_the_unreliable_device_lane() {
+        let outbound = outbound_message(
+            crate::transport::router::Outbound::Live {
+                device_id: "device-1".into(),
+                envelope: whalerein_proto::EventEnvelope::default(),
+            },
+            "host-1",
+        );
+        assert_eq!(outbound.channel, "host/host-1/device/device-1/live");
+        assert!(!outbound.reliable);
+    }
+
+    #[test]
+    fn frame_encode_rejects_unaddressable_input() {
+        assert!(matches!(
+            Frame::new(0, "host/h/result").encode(),
+            Err(WsError::Client(_))
+        ));
+        let mut frame = Frame::new(TYPE_PUBLISH, "host/h/result");
+        frame.flags = FLAG_RELIABLE << 1;
+        assert!(matches!(frame.encode(), Err(WsError::Protocol(_))));
+        let mut frame = Frame::new(TYPE_PUBLISH, "host/h/result");
+        frame.channel = "x".repeat(usize::from(u16::MAX) + 1);
+        assert!(matches!(frame.encode(), Err(WsError::Client(_))));
+        let mut frame = Frame::new(TYPE_PUBLISH, "host/h/result");
+        frame.body = vec![0u8; MAX_FRAME];
+        assert!(matches!(frame.encode(), Err(WsError::Client(_))));
+        // A body just inside the plaintext cap still overflows the encoded
+        // envelope budget once the protobuf framing is included.
+        let mut frame = Frame::new(TYPE_PUBLISH, "host/h/result");
+        frame.body = vec![0u8; MAX_FRAME - 4];
+        assert!(matches!(frame.encode(), Err(WsError::Client(_))));
+    }
+
+    #[test]
+    fn frame_decode_rejects_unknown_types_and_non_utf8_correlation() {
+        let unknown = whalerein_proto::WsFrame {
+            r#type: 0,
+            channel: "host/h/result".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            Frame::decode(&unknown),
+            Err(WsError::Client(message)) if message == "unknown frame type"
+        ));
+        let bad_correlation = whalerein_proto::WsFrame {
+            r#type: i32::from(TYPE_PUBLISH),
+            correlation: vec![0xff, 0xfe],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            Frame::decode(&bad_correlation),
+            Err(WsError::Client(message)) if message == "frame correlation is not utf-8"
+        ));
+        let bad_flags = whalerein_proto::WsFrame {
+            r#type: i32::from(TYPE_PUBLISH),
+            flags: 2,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            Frame::decode(&bad_flags),
+            Err(WsError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn request_concurrency_defaults_and_rejects_zero_or_garbage() {
+        assert_eq!(parse_request_concurrency(None), DEFAULT_REQUEST_CONCURRENCY);
+        assert_eq!(
+            parse_request_concurrency(Some("  ")),
+            DEFAULT_REQUEST_CONCURRENCY
+        );
+        assert_eq!(
+            parse_request_concurrency(Some("0")),
+            DEFAULT_REQUEST_CONCURRENCY
+        );
+        assert_eq!(
+            parse_request_concurrency(Some("nope")),
+            DEFAULT_REQUEST_CONCURRENCY
+        );
+        assert_eq!(parse_request_concurrency(Some("3")), 3);
     }
 }

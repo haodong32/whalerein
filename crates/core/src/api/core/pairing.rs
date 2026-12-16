@@ -32,6 +32,10 @@ impl Core {
         if access.cloud_session_current(Some(&expected.device_id))? != Some(true) {
             return Err(CoreError::AuthenticationRequired);
         }
+        // Load, compare, save and publish under the same config lock that
+        // `refresh_cloud_host_route` holds, so a concurrent route patch is never
+        // overwritten by this stale whole-config copy.
+        let mut guard = self.config.write().expect("config lock");
         let mut latest = self.config_store().load()?.ok_or(CoreError::NotPaired)?;
         let origin = access.base_url().as_str();
         if latest == *expected {
@@ -43,7 +47,8 @@ impl Core {
                 "the active regional route changed".into(),
             ));
         }
-        *self.config.write().expect("config lock") = Some(latest);
+        *guard = Some(latest);
+        drop(guard);
         self.runtime.disconnect_cloud_session();
         Ok(())
     }
@@ -657,7 +662,7 @@ impl Core {
         // callback from a background task, never from its read loop.
         let permit_expires_at = regional
             .as_ref()
-            .and_then(|session| session.permission.as_ref())
+            .and_then(|session| session.permission())
             .map(|permit| permit.expires_at);
         let permit_refresh = regional.is_some().then(|| {
             let core = self.clone();
@@ -665,7 +670,7 @@ impl Core {
                 let core = core.clone();
                 Box::pin(async move {
                     match core.cloud_transport().await {
-                        Ok(Some(session)) => match session.permission.as_ref() {
+                        Ok(Some(session)) => match session.permission() {
                             Some(permit) if !permit.permit.is_empty() => {
                                 crate::access::ws::PermitRefresh::Fresh {
                                     token: permit.permit.clone(),

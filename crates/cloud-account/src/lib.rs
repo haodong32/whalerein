@@ -185,10 +185,27 @@ pub fn validate_session(session_id: &str, expires_at: u64, now: u64) -> Result<(
 }
 
 /// Validate the configured Cloud API origin before any request is made.
+///
+/// The origin is HTTPS except for a loopback HTTP deployment, and it never
+/// carries credentials, an explicit port 0, a query or a fragment. This
+/// mirrors Core's catalog validator so a configured environment cannot
+/// disagree with the shared account client.
 pub fn validate_api_origin(api: &Url) -> Result<(), AccountError> {
-    if api.cannot_be_a_base() || api.scheme() != "https" && api.host_str() != Some("127.0.0.1") {
+    let loopback = matches!(
+        api.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    );
+    let secure = api.scheme() == "https" || (api.scheme() == "http" && loopback);
+    if api.cannot_be_a_base()
+        || !secure
+        || api.port() == Some(0)
+        || !api.username().is_empty()
+        || api.password().is_some()
+        || api.query().is_some()
+        || api.fragment().is_some()
+    {
         return Err(AccountError::InvalidInput(
-            "account API origin must be an https origin".into(),
+            "account API origin must be a secure origin".into(),
         ));
     }
     Ok(())
@@ -355,13 +372,44 @@ mod tests {
         assert!(!valid_session_id(""));
     }
 
+    #[derive(serde::Deserialize)]
+    struct UrlVectors {
+        origin: UrlSection,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UrlSection {
+        accepted: Vec<String>,
+        loopback_http: Vec<String>,
+        rejected: Vec<String>,
+    }
+
     #[test]
-    fn api_requires_https_outside_loopback() {
-        assert!(matches!(
-            validate_api_origin(&Url::parse("http://example.test").unwrap()),
-            Err(AccountError::InvalidInput(_))
-        ));
-        assert!(validate_api_origin(&Url::parse("http://127.0.0.1:8080").unwrap()).is_ok());
-        assert!(validate_api_origin(&Url::parse("https://app.whalerein.com").unwrap()).is_ok());
+    fn api_origin_vectors_match_the_shared_table() {
+        let vectors: UrlVectors =
+            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
+                .unwrap();
+        for value in vectors
+            .origin
+            .accepted
+            .iter()
+            .chain(&vectors.origin.loopback_http)
+        {
+            let url = Url::parse(value)
+                .unwrap_or_else(|error| panic!("vector {value:?} does not parse: {error}"));
+            assert!(
+                validate_api_origin(&url).is_ok(),
+                "shared origin vector was rejected: {value:?}"
+            );
+        }
+        for value in &vectors.origin.rejected {
+            let result = Url::parse(value)
+                .map_err(|_| AccountError::InvalidInput(String::new()))
+                .and_then(|url| validate_api_origin(&url));
+            assert!(
+                matches!(result, Err(AccountError::InvalidInput(_))),
+                "shared origin vector was accepted: {value:?}"
+            );
+        }
     }
 }

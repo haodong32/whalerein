@@ -1,5 +1,16 @@
 # Protocol compatibility baseline changes
 
+## Compatible additions (WebSocket quota reason)
+
+Rationale: a workspace quota block on the `receipt`, `state` and `heartbeat-ack`
+lanes answers `503` and must be distinguishable from a retryable outage without
+borrowing `403`, which only means lost authority. Old peers ignore both new
+fields and keep treating `503` as retryable.
+
+- added enum value `ErrorCode.quota_exhausted` (29), action `retry`
+- added field `WsFrame.reason` (tag 9, `ErrorCode`), zero means none
+- added field `WsFrame.retry_after_ms` (tag 10, `uint32`), zero means unknown
+
 ## Compatible additions (attachment object profile v4)
 
 Rationale: the attachment object has one documented wire profile. STREAM frames

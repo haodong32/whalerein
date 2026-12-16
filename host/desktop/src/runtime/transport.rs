@@ -69,30 +69,13 @@ pub(super) fn start(
     };
     let (host, port, path, username, password, access, secure) = match cloud {
         Some(credential) => {
-            let parsed = match reqwest::Url::parse(&credential.ws_url) {
-                Ok(url) => url,
-                Err(error) if error.to_string().contains("invalid port") => {
-                    return TransportStart::failed("Cloud WebSocket port is invalid");
-                }
-                Err(_) => return TransportStart::failed("Cloud WebSocket URL is invalid"),
-            };
-            let secure = match parsed.scheme() {
-                "wss" => true,
-                "ws" => false,
-                _ => return TransportStart::failed("Cloud WebSocket URL must be ws:// or wss://"),
-            };
-            let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
-                return TransportStart::failed("Cloud WebSocket URL is missing a host");
-            };
-            let port = parsed
-                .port_or_known_default()
-                .unwrap_or(if secure { 443 } else { 80 });
-            let path = match parsed.path() {
-                "" | "/" => "/v1/ws".to_string(),
-                other => other.to_string(),
-            };
+            let (host, port, path, secure) =
+                match parse_websocket_endpoint(&credential.ws_url, "Cloud") {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return TransportStart::failed(error),
+                };
             (
-                host.to_string(),
+                host,
                 port,
                 path,
                 credential.username.clone(),
@@ -105,19 +88,28 @@ pub(super) fn start(
             let Some(relay) = standalone_relay else {
                 return TransportStart::idle();
             };
-            let (host, port) = match crate::service::split_relay(relay) {
-                Ok(endpoint) => endpoint,
-                Err(error) => return TransportStart::failed(error),
+            let relay = relay.trim();
+            let (host, port, path, secure) = if relay.contains("://") {
+                match parse_websocket_endpoint(relay, "Standalone") {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return TransportStart::failed(error),
+                }
+            } else {
+                let (host, port) = match crate::service::split_relay(relay) {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return TransportStart::failed(error),
+                };
+                (host.to_string(), port, "/v1/ws".to_string(), false)
             };
             (
-                host.to_string(),
+                host,
                 port,
-                "/v1/ws".to_string(),
+                path,
                 std::env::var("WHALEREIN_HUB_WS_USER")
                     .unwrap_or_else(|_| format!("host:{host_id}")),
                 std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
                 std::env::var("WHALEREIN_HUB_ACCESS").ok(),
-                false,
+                secure,
             )
         }
     };
@@ -150,7 +142,7 @@ pub(super) fn start(
         let generation = match state::next_route_generation(&hub.config().state_dir) {
             Ok(generation) => generation,
             Err(error) => {
-                return TransportStart::failed(format!("Cloud route generation failed: {error}"))
+                return TransportStart::failed(format!("Cloud route generation failed: {error}"));
             }
         };
         router.set_cloud_route(whalerein_hub::transport::router::CloudRoute {
@@ -185,6 +177,45 @@ pub(super) fn start(
     }
 }
 
+/// Parse one `ws://` or `wss://` endpoint. A missing path uses the canonical
+/// `/v1/ws`; a missing port uses the scheme default.
+pub(super) fn parse_websocket_endpoint(
+    value: &str,
+    label: &str,
+) -> Result<(String, u16, String, bool), String> {
+    let parsed = match reqwest::Url::parse(value) {
+        Ok(url) => url,
+        Err(error) if error.to_string().contains("invalid port") => {
+            return Err(format!("{label} WebSocket port is invalid"));
+        }
+        Err(_) => return Err(format!("{label} WebSocket URL is invalid")),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{label} WebSocket URL must not contain credentials"
+        ));
+    }
+    let secure = match parsed.scheme() {
+        "wss" => true,
+        "ws" => false,
+        _ => return Err(format!("{label} WebSocket URL must be ws:// or wss://")),
+    };
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return Err(format!("{label} WebSocket URL is missing a host"));
+    };
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if secure { 443 } else { 80 });
+    if port == 0 {
+        return Err(format!("{label} WebSocket port is invalid"));
+    }
+    let path = match parsed.path() {
+        "" | "/" => "/v1/ws".to_string(),
+        other => other.to_string(),
+    };
+    Ok((host.to_string(), port, path, secure))
+}
+
 /// Resolve the WebSocket Host id: an explicit environment override wins, otherwise
 /// the installation id used by Cloud enrollment is the Host id.
 pub(crate) fn resolve_host_id(
@@ -208,7 +239,7 @@ pub(super) fn transport_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_host_id, TransportStart};
+    use super::{parse_websocket_endpoint, resolve_host_id, TransportStart};
     use std::sync::Arc;
 
     use whalerein_hub::cloud::RelayCredential;
@@ -259,6 +290,112 @@ mod tests {
 
     /// Thirty-two zero bytes in standard base64.
     const VALID_AUTHORITY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn websocket_endpoint_rejects_embedded_credentials() {
+        for value in [
+            "ws://fixture-user:fixture-password@relay.example.test/v1/ws",
+            "wss://fixture-user@relay.example.test/v1/ws",
+        ] {
+            assert!(
+                parse_websocket_endpoint(value, "Cloud").is_err(),
+                "embedded credentials must be rejected: {value}"
+            );
+        }
+        let (host, port, path, secure) =
+            parse_websocket_endpoint("wss://relay.example.test/v1/ws", "Cloud").unwrap();
+        assert_eq!(
+            (host.as_str(), port, path.as_str(), secure),
+            ("relay.example.test", 443, "/v1/ws", true)
+        );
+    }
+
+    #[test]
+    fn websocket_endpoint_rejects_unusable_urls_and_defaults_ports() {
+        assert_eq!(
+            parse_websocket_endpoint("not a url", "Cloud").unwrap_err(),
+            "Cloud WebSocket URL is invalid"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("https://relay.example.test", "Cloud").unwrap_err(),
+            "Cloud WebSocket URL must be ws:// or wss://"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("wss://relay.example.test:65536", "Cloud").unwrap_err(),
+            "Cloud WebSocket port is invalid"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("ws://relay.example.test", "Standalone").unwrap(),
+            (
+                "relay.example.test".to_string(),
+                80,
+                "/v1/ws".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            parse_websocket_endpoint("wss://relay.example.test", "Standalone").unwrap(),
+            (
+                "relay.example.test".to_string(),
+                443,
+                "/v1/ws".to_string(),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn transport_start_reports_cloud_and_relay_configuration_failures() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let mut invalid = credential();
+        invalid.ws_url = "not a url".to_string();
+        let start = fixture.start(Some(&invalid), None, "install");
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Cloud WebSocket URL is invalid")
+        );
+
+        std::env::set_var("WHALEREIN_HUB_WS_CA", "/nonexistent/whalerein-ca.pem");
+        let missing = fixture.start(None, Some("wss://relay.example.test"), "install");
+        std::env::remove_var("WHALEREIN_HUB_WS_CA");
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("Could not read the configured relay CA")
+        );
+    }
+
+    #[test]
+    fn transport_start_accepts_a_configured_ca_bundle() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let ca = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            ca.path(),
+            b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_HUB_WS_CA", ca.path());
+        let secure = fixture.start(None, Some("wss://relay.example.test"), "install");
+        let plain = fixture.start(None, Some("ws://relay.example.test"), "install");
+        std::env::remove_var("WHALEREIN_HUB_WS_CA");
+        assert!(secure.error.is_none(), "{:?}", secure.error);
+        assert!(secure.config.unwrap().tls.is_some());
+        assert!(plain.error.is_none(), "{:?}", plain.error);
+        assert!(plain.config.unwrap().tls.is_some());
+    }
+
+    #[test]
+    fn websocket_endpoint_rejects_zero_port() {
+        assert_eq!(
+            parse_websocket_endpoint("wss://relay.example.test:0/v1/ws", "Cloud").unwrap_err(),
+            "Cloud WebSocket port is invalid"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("ws://relay.example.test:0", "Standalone").unwrap_err(),
+            "Standalone WebSocket port is invalid"
+        );
+    }
 
     fn credential() -> RelayCredential {
         RelayCredential {
@@ -347,6 +484,25 @@ mod tests {
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 8443);
         assert!(config.tls.is_none());
+    }
+
+    #[test]
+    fn standalone_transport_accepts_a_full_websocket_url() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let start = fixture.start(
+            None,
+            Some("wss://access.example.test/v1/ws"),
+            "transport-test",
+        );
+        let config = start.config.expect("configured standalone relay");
+        assert_eq!(config.host, "access.example.test");
+        assert_eq!(config.port, 443);
+        assert_eq!(config.path, "/v1/ws");
+        assert!(
+            config.tls.is_some(),
+            "wss must enable TLS with the platform roots"
+        );
     }
 
     #[test]

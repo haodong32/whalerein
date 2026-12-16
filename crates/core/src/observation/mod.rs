@@ -873,9 +873,7 @@ async fn run_connection(
                 let active = match core.cloud_transport().await {
                     Ok(Some(active))
                         if active.id == expected
-                            && active.permission.as_ref().is_some_and(|permit| {
-                                permit.access_origin.as_str() == access_url
-                            }) =>
+                            && active.permission_for(&access_url).is_some() =>
                     {
                         active
                     }

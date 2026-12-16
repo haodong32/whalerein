@@ -553,7 +553,7 @@ and sent only as an exact reference after staging completes; a reference that
 cannot itself fit fails explicitly with no send.
 
 Reliable channels (`/request`, `/result`, `/event`, `/query`, `/reply`, `/ack`,
-`/ready`, `/notice` and `svc/self-status/*`) carry a `message_id` and require an
+`/notice` and `svc/self-status/*`) carry a `message_id` and require an
 ACK. Because WebSocket runs over one ordered TCP stream, Access does not run a
 same-connection retry loop or a 10-minute receiver dedupe cache: it delivers
 each frame once per connection, tracks in-flight ACKs under a byte-bounded
@@ -584,16 +584,16 @@ logged. `/metrics` exposes only the pending count, oldest intent age and retry
 count.
 
 Channel authorization follows the principal: a Device publishes only its own
-`device/{device_id}/ready` advertisement and its own `device/{device_id}/query`
-requests; it subscribes to its own event, notice, reply and live lanes and never
-publishes an acknowledgement. A Host publishes its own result and event lanes
-and the direct `device/{device_id}/live` preview for granted Devices. Access
-publishes the request, device event, device notice and device reply lanes and
-subscribes to results, events, device queries and device advertisements. Device
-previews travel only on `/live` and are best-effort; control and query lanes are
-reliable and require an ACK. The channel name decides the delivery class, so
-Access, Host and Core select it by channel. The service-only self-status subtree
-is never projected to a Device: only Access publishes its request and only the
+`device/{device_id}/query` requests; it subscribes to its own event, notice,
+reply and live lanes and never publishes an acknowledgement. A Host publishes
+its own result and event lanes and the direct `device/{device_id}/live` preview
+for granted Devices. Access publishes the request, device event, device notice
+and device reply lanes and subscribes to results, events and device queries.
+Device previews travel only on `/live` and are best-effort; control and query
+lanes are reliable and require an ACK. The channel name decides the delivery
+class, so Access, Host and Core select it by channel. The service-only
+self-status subtree is never projected to a Device: only Access publishes its
+request and only the
 addressed Host publishes its reply. Per-connection receive advertisements are
 keyed by the registry connection instance, so a sibling reconnect never clears
 another receiver's budget; a grant or App-session revocation fences all of

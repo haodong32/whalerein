@@ -3,7 +3,7 @@ use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
     AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState, LoadStatus,
-    MutationStatus, QueueItemAction, ShellSnapshot, TransferState,
+    MutationStatus, QueueItemAction, QuotaState, ShellSnapshot, TransferState,
 };
 use crate::conversation::ViewUpdate;
 use std::time::Duration;
@@ -286,6 +286,64 @@ async fn opening_a_conversation_streams_history_and_state() {
     assert_eq!(snapshot.questions.batches.len(), 1);
     assert!(snapshot.watch.live);
     assert!(!snapshot.composer.can_interrupt);
+}
+
+#[tokio::test]
+async fn opening_a_known_running_session_does_not_offer_start_if_idle() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-running"),
+        })
+        .await
+        .expect("open");
+
+    // The source list already says this session is running. Until the live
+    // observation delivers its first State update, the composer must not
+    // advertise start-if-idle as an available delivery.
+    let snapshot = conversation(&controller);
+    assert!(snapshot.running);
+    assert!(
+        !snapshot.delivery.choices.contains(&AppDeliveryChoice::Send),
+        "start-if-idle must not be offered for a known running session"
+    );
+    assert!(snapshot.composer.can_interrupt);
+}
+
+#[tokio::test]
+async fn opening_a_filtered_out_session_still_uses_its_inventory_row() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::SearchSessions {
+            query: "no matching session".to_owned(),
+        })
+        .await
+        .expect("filter");
+    assert!(all(&controller).session_list.rows.is_empty());
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-running"),
+        })
+        .await
+        .expect("open");
+
+    // Search and archive filters change the visible switcher rows, not the
+    // Host-scoped inventory. Opening by identity must still find the title and
+    // run state that the hidden row already holds.
+    let snapshot = conversation(&controller);
+    assert!(snapshot.running);
+    assert_eq!(
+        shell(&controller).last_session.expect("last session").title,
+        "Migrate the transcript"
+    );
 }
 
 #[tokio::test]
@@ -1299,6 +1357,1179 @@ async fn device_lifecycle_and_default_host_are_applied() {
 }
 
 #[tokio::test]
+async fn a_stale_shell_refresh_cannot_resurrect_a_forgotten_identity() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-old".into(),
+            display_name: "Old Host".into(),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.auth,
+        crate::app_state::snapshot::AuthState::SignedOut
+    );
+    assert!(snapshot.hosts.is_empty());
+    assert!(!snapshot.loading);
+}
+
+#[tokio::test]
+async fn a_late_shell_refresh_cannot_restore_a_previous_cloud_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let shell_status = |account: &crate::app_state::snapshot::CloudAccountProfile| {
+        crate::app_state::backend::ShellStatus {
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            cloud: crate::app_state::snapshot::CloudSnapshot {
+                account: Some(account.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(shell_status(&account_a));
+    backend.shell_after = Some(shell_status(&account_b));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account b").account_id,
+        "account-b",
+        "a late shell refresh must not restore the previous Cloud account"
+    );
+}
+
+#[tokio::test]
+async fn a_shell_refresh_does_not_apply_a_superseded_account_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let shell_status = |account: &crate::app_state::snapshot::CloudAccountProfile| {
+        crate::app_state::backend::ShellStatus {
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            cloud: crate::app_state::snapshot::CloudSnapshot {
+                account: Some(account.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(shell_status(&account_b));
+    backend.shell_after = Some(shell_status(&account_a));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id,
+        "a shell refresh must not apply a status captured for the intermediate account"
+    );
+}
+
+#[tokio::test]
+async fn a_shell_refresh_does_not_apply_a_stale_same_account_status_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let shell_status = |host_id: &str| crate::app_state::backend::ShellStatus {
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account_a.clone()),
+            ..Default::default()
+        },
+        hosts: vec![crate::api::HostInfo {
+            host_id: host_id.into(),
+            display_name: host_id.into(),
+            online: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(shell_status("host-old"));
+    backend.shell_after = Some(shell_status("host-new"));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let hosts = shell(&controller).hosts;
+    assert!(
+        hosts.iter().any(|host| host.host_id == "host-new"),
+        "the refreshed shell must show the status loaded after the ABA switch"
+    );
+    assert!(
+        !hosts.iter().any(|host| host.host_id == "host-old"),
+        "a shell status captured before the ABA switch must not overwrite current hosts"
+    );
+}
+
+fn shell_cloud_status(
+    account: Option<&crate::app_state::snapshot::CloudAccountProfile>,
+    signed_in: bool,
+) -> crate::app_state::backend::ShellStatus {
+    crate::app_state::backend::ShellStatus {
+        signed_in,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: account.cloned(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn shell_load_drops_a_stale_status_after_an_account_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    // The first two loads still return the status captured under A. The third
+    // is a correct B status, so the old unbounded retry stops on one extra
+    // call instead of running forever.
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(Some(&account_a), true),
+        shell_cloud_status(Some(&account_a), true),
+        shell_cloud_status(Some(&account_b), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    let result = refresh.await.expect("refresh task");
+
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a moved account fence allows one retry and then stops"
+    );
+    result.expect("refresh result");
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.cloud.account.expect("account b").account_id,
+        "account-b",
+        "a load captured under A must not be applied after the switch to B"
+    );
+    assert!(
+        !snapshot.loading,
+        "an exhausted refresh must settle loading"
+    );
+}
+
+#[tokio::test]
+async fn shell_load_started_signed_out_does_not_adopt_a_signed_in_status() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(Some(&account_a), true),
+        shell_cloud_status(Some(&account_a), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    // No session yet: the load starts with no Cloud account.
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    // The shell signs in to B and then signs out while the stale load is
+    // pending; both transitions move the account fence.
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account b");
+    release.notify_one();
+    let result = refresh.await.expect("refresh task");
+
+    let snapshot = shell(&controller);
+    assert!(
+        snapshot.cloud.account.is_none(),
+        "a signed-in status captured when the load started signed out must not resurrect an account"
+    );
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the stale signed-in status is retried once and then dropped"
+    );
+    result.expect("refresh result");
+    assert!(
+        !snapshot.loading,
+        "an exhausted refresh must settle loading"
+    );
+}
+
+#[tokio::test]
+async fn shell_load_keeps_a_same_account_signed_out_status() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    // The backend ended the Cloud session but still reports the account it was
+    // signed in to. That is a legitimate sign-out, not an account switch.
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(Some(&account), false),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.auth,
+        crate::app_state::snapshot::AuthState::SignedOut,
+        "a signed-out status for the same account must still apply"
+    );
+    assert_eq!(
+        snapshot.cloud.account.expect("retained account").account_id,
+        account.account_id
+    );
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the same-account signed-out status applies on the first load"
+    );
+}
+
+#[tokio::test]
+async fn shell_load_drops_a_signed_out_status_captured_under_another_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        shell_cloud_status(None, false),
+        shell_cloud_status(Some(&account), true),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.cloud.account.expect("account a").account_id,
+        account.account_id,
+        "a signed-out capture must not erase the signed-in account"
+    );
+    assert_eq!(
+        backend
+            .shell_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the signed-out capture is retried once for the signed-in account"
+    );
+    assert!(
+        !snapshot.loading,
+        "an exhausted refresh must settle loading"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_account_refresh_cannot_apply_an_intermediate_account_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.cloud_refresh_entered = Some(Arc::clone(&entered));
+    backend.cloud_refresh_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshCloudAccount).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id,
+        "a late account refresh must not install the intermediate account"
+    );
+}
+
+#[tokio::test]
+async fn a_late_session_load_cannot_resurrect_a_forgotten_identity() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    backend.sessions = Some(crate::api::SessionList {
+        sessions: vec![crate::api::SessionSummary {
+            session_id: "session-old".into(),
+            title: "Old session".into(),
+            cwd: "/old".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: true,
+            parent_session_id: String::new(),
+            origin: "local".into(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: "agent".into(),
+            needs_confirmation: false,
+        }],
+        source: "remote".into(),
+        complete: true,
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let load = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: "host-old".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    load.await.expect("load task").expect("load result");
+
+    let list = all(&controller).session_list;
+    assert!(
+        list.rows.is_empty(),
+        "a late load must not restore sessions from the forgotten identity"
+    );
+}
+
+#[tokio::test]
+async fn forgetting_a_device_clears_session_management_projections() {
+    let (controller, _) = scenario_controller("management.model-picker");
+    controller
+        .dispatch(AppAction::LoadSessionAgents {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("agents");
+    assert_eq!(all(&controller).session_management.agents.len(), 1);
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+
+    let management = all(&controller).session_management;
+    assert!(
+        management.agents.is_empty(),
+        "forgetting the device must drop the previous identity's Agent rows"
+    );
+}
+
+#[tokio::test]
+async fn forgetting_a_device_clears_attachment_projections() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: SessionRef::new("host-local", "session-idle"),
+            attachment_ref: "attachment-1".to_owned(),
+            destination: "/tmp".to_owned(),
+            file_name: Some("image.png".to_owned()),
+            overwrite: false,
+            media_type: "image/png".to_owned(),
+            name: "image.png".to_owned(),
+        })
+        .await
+        .expect("download");
+    wait_until(&controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .first()
+            .is_some_and(|transfer| transfer.state == TransferState::Completed)
+    })
+    .await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+
+    let attachments = all(&controller).attachments;
+    assert!(
+        attachments.transfers.is_empty(),
+        "forgetting the device must drop the previous identity's transfers"
+    );
+}
+
+#[tokio::test]
+async fn a_late_attachment_description_cannot_outlive_a_forgotten_identity() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.describe_entered = Some(Arc::clone(&entered));
+    backend.describe_release = Some(Arc::clone(&release));
+    backend.describe = Some(crate::app_state::backend::AttachmentDescriptor {
+        name: "old.txt".into(),
+        media_type: "text/plain".into(),
+        size: 3,
+        available: true,
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let describe = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::DescribeAttachment {
+                    session: SessionRef::new("host-old", "session-old"),
+                    attachment_ref: "att-old".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    describe
+        .await
+        .expect("describe task")
+        .expect("describe result");
+
+    assert!(
+        all(&controller).attachments.descriptors.is_empty(),
+        "a late metadata read must not restore the old identity's attachment"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-old".into(),
+        display_name: "Old Host".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account a");
+    {
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-b".into();
+        account.workspace_id = "workspace-b".into();
+        *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    }
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.account.expect("account b").account_id, "account-b");
+    assert!(
+        cloud.directory.is_empty(),
+        "a late directory read from account A must not populate account B"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_cannot_apply_an_intermediate_account_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-b".into(),
+        display_name: "Host B".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id
+    );
+    assert!(
+        cloud.directory.is_empty(),
+        "a directory read captured for the intermediate account must not populate A"
+    );
+}
+
+#[tokio::test]
+async fn shell_driven_aba_switch_fences_a_pending_account_read() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let status = |account: Option<crate::app_state::snapshot::CloudAccountProfile>,
+                  signed_in: bool| {
+        crate::app_state::backend::ShellStatus {
+            signed_in,
+            service: "whalerein_cloud".into(),
+            cloud: crate::app_state::snapshot::CloudSnapshot {
+                account,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-b".into(),
+        display_name: "Host B".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    // `refresh_shell` now applies only a status whose account matches the one
+    // current when the load started, so a cross-account ABA can no longer be
+    // driven through the controller. Apply the same shell-observed statuses
+    // directly to keep the pending-read fence covered.
+    for status in [
+        status(None, false),
+        status(Some(account_b), true),
+        status(None, false),
+        status(Some(account_a.clone()), true),
+    ] {
+        controller.shared.update(|state| state.shell.apply(status));
+    }
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id
+    );
+    assert!(
+        cloud.directory.is_empty(),
+        "a read started before shell-driven account changes must not populate A"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_error_does_not_outlive_sign_out() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    release.notify_one();
+    let _ = directory.await.expect("directory task");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.error.is_none(),
+        "a late directory failure must not be shown after sign-out"
+    );
+    assert!(cloud.account.is_none());
+}
+
+#[tokio::test]
+async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_refresh_entered = Some(Arc::clone(&entered));
+    backend.cloud_refresh_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshCloudAccount).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_none(),
+        "a late account refresh must not sign the user back in after sign-out"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_auth_completion_does_not_sign_in_after_cancel() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_auth_entered = Some(Arc::clone(&entered));
+    backend.cloud_auth_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    let complete = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::CloudAuthComplete {
+                    callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudAuthCancel)
+        .await
+        .expect("cancel sign-in");
+    release.notify_one();
+    complete
+        .await
+        .expect("completion task")
+        .expect("completion result");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_none(),
+        "a late auth completion must not sign the user in after cancel"
+    );
+    assert!(cloud.auth_attempt.is_none());
+}
+
+#[tokio::test]
+async fn a_late_cloud_connect_does_not_cross_into_a_new_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_connect_entered = Some(Arc::clone(&entered));
+    backend.cloud_connect_release = Some(Arc::clone(&release));
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: Some("connect-a".into()),
+        host_id: "host-a".into(),
+        device_id: "device-a".into(),
+        fingerprint: "ab".repeat(32),
+    });
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let connect = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::ConnectCloud {
+                    host_id: "host-a".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account a");
+    {
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-b".into();
+        account.workspace_id = "workspace-b".into();
+        *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    }
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    connect
+        .await
+        .expect("connect task")
+        .expect("connect result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.account.expect("account b").account_id, "account-b");
+    assert!(
+        cloud.last_connect.is_none(),
+        "a late Cloud connect from account A must not be shown under account B"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_sign_out_does_not_sign_out_a_new_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_signout_entered = Some(Arc::clone(&entered));
+    backend.cloud_signout_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let signout = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudSignOut).await })
+    };
+    entered.notified().await;
+
+    {
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-b".into();
+        account.workspace_id = "workspace-b".into();
+        *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    }
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    signout
+        .await
+        .expect("sign-out task")
+        .expect("sign-out result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account b").account_id,
+        "account-b",
+        "a late sign-out of account A must not sign out account B"
+    );
+}
+
+#[tokio::test]
+async fn forgetting_a_device_stops_the_backend_host_monitor() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-old".into()],
+        })
+        .await
+        .expect("monitor");
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    assert_eq!(
+        backend
+            .stop_host_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "forgetting the device must stop the backend Host monitor"
+    );
+}
+
+#[tokio::test]
 async fn diagnostics_clear_drops_the_capture() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -1310,6 +2541,46 @@ async fn diagnostics_clear_drops_the_capture() {
         .dispatch(AppAction::ClearDiagnostics)
         .await
         .expect("clear diagnostics");
+    let diagnostics = all(&controller).diagnostics;
+    assert!(diagnostics.capture_id.is_none());
+    assert!(diagnostics.summary.is_none());
+    assert_eq!(diagnostics.document_bytes, 0);
+}
+
+#[tokio::test]
+async fn a_clear_diagnostics_drops_an_inflight_refresh_result() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.diagnostics_entered = Some(Arc::clone(&entered));
+    backend.diagnostics_release = Some(Arc::clone(&release));
+    backend.diagnostics_capture = Some(crate::api::DiagnosticsSnapshot {
+        schema: "whalerein/diagnostics/v1".into(),
+        capture_id: "stale-capture".into(),
+        capture_time_unix_ms: 1,
+        bytes: b"stale report".to_vec(),
+        text: "stale report".into(),
+        summary: "stale".into(),
+        redaction_fields: Vec::new(),
+        last_failure_code: None,
+        hosts: Vec::new(),
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshDiagnostics).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::ClearDiagnostics)
+        .await
+        .expect("clear diagnostics");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
     let diagnostics = all(&controller).diagnostics;
     assert!(diagnostics.capture_id.is_none());
     assert!(diagnostics.summary.is_none());
@@ -1466,14 +2737,28 @@ async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
         .dispatch(AppAction::CloudSignOut)
         .await
         .expect("sign out");
-    let host_after_sign_out = shell(&controller)
+    // Signing out drops Cloud-derived Hosts and their stale connections.
+    assert!(shell(&controller).hosts.is_empty());
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("relogin");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh after relogin");
+    let host_after_relogin = shell(&controller)
         .hosts
         .into_iter()
         .find(|row| row.host_id == "host-local")
-        .expect("host present");
-    assert!(host_after_sign_out.connection_state.is_none());
-    assert!(host_after_sign_out.connection_code.is_none());
+        .expect("host present after refresh");
+    assert!(host_after_relogin.connection_code.is_none());
 
+    // A stale connection recorded before a same-account relogin is also
+    // cleared without dropping the Host.
     controller.shared.update(|state| {
         state
             .shell
@@ -1486,17 +2771,17 @@ async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
     });
     controller
         .dispatch(AppAction::CloudAuthComplete {
-            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+            callback_url: "whalerein://auth/callback?code=x2&state=y2".to_owned(),
         })
         .await
-        .expect("relogin");
-    let host_after_relogin = shell(&controller)
+        .expect("same-account relogin");
+    let host_after_same_relogin = shell(&controller)
         .hosts
         .into_iter()
         .find(|row| row.host_id == "host-local")
-        .expect("host present");
-    assert!(host_after_relogin.connection_state.is_none());
-    assert!(host_after_relogin.connection_code.is_none());
+        .expect("host present after same-account relogin");
+    assert!(host_after_same_relogin.connection_state.is_none());
+    assert!(host_after_same_relogin.connection_code.is_none());
 }
 
 #[tokio::test]
@@ -1565,11 +2850,55 @@ async fn a_revoked_cloud_refresh_clears_the_local_account() {
     assert_eq!(error.code, ErrorCode::Unauthorized);
     let cloud = shell(&controller).cloud;
     assert!(cloud.account.is_none());
-    assert!(cloud.logout_pending);
+    assert!(
+        !cloud.logout_pending,
+        "a revoked or expired session has nothing left to sign out remotely"
+    );
     assert_eq!(
         cloud.error_scope,
         crate::app_state::stores::cloud::SCOPE_ACCOUNT
     );
+}
+
+#[tokio::test]
+async fn a_lost_cloud_completion_keeps_the_pending_attempt_for_recovery() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            cloud_auth_complete_timeout: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::CloudAuthStart {
+            environment: "production".to_owned(),
+        })
+        .await
+        .expect("auth start");
+    let error = controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect_err("lost response");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_AUTH
+    );
+    assert!(
+        cloud.auth_attempt.is_some(),
+        "Core kept the pending exchange after an uncertain response; the shell must expose its recovery path"
+    );
+
+    controller
+        .dispatch(AppAction::CloudAuthRecover)
+        .await
+        .expect("recover");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.auth_attempt.is_none());
+    assert!(cloud.account.is_some());
 }
 
 #[tokio::test]
@@ -1900,6 +3229,37 @@ async fn fixed_clock_and_scenario_backend_are_exposed() {
 }
 
 struct BarrierBackend {
+    shell_entered: Option<Arc<tokio::sync::Notify>>,
+    shell_release: Option<Arc<tokio::sync::Notify>>,
+    shell_first: Option<crate::app_state::backend::ShellStatus>,
+    shell_after: Option<crate::app_state::backend::ShellStatus>,
+    shell_sequence: Option<
+        std::sync::Mutex<std::collections::VecDeque<crate::app_state::backend::ShellStatus>>,
+    >,
+    shell_calls: std::sync::atomic::AtomicUsize,
+    sessions_entered: Option<Arc<tokio::sync::Notify>>,
+    sessions_release: Option<Arc<tokio::sync::Notify>>,
+    sessions: Option<crate::api::SessionList>,
+    describe_entered: Option<Arc<tokio::sync::Notify>>,
+    describe_release: Option<Arc<tokio::sync::Notify>>,
+    describe: Option<crate::app_state::backend::AttachmentDescriptor>,
+    cloud_dir_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_dir_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_directory: Option<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+    cloud_refresh_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_refresh_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_connect_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_connect_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_connect: Option<crate::app_state::snapshot::CloudConnectOutcome>,
+    cloud_auth_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_signout_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_signout_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
+    stop_host_calls: std::sync::atomic::AtomicUsize,
+    diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
+    diagnostics_release: Option<Arc<tokio::sync::Notify>>,
+    diagnostics_capture: Option<crate::api::DiagnosticsSnapshot>,
     history_entered: Arc<tokio::sync::Notify>,
     history_release: Arc<tokio::sync::Notify>,
     send_entered: Arc<tokio::sync::Notify>,
@@ -1916,6 +3276,35 @@ struct BarrierBackend {
 impl BarrierBackend {
     fn new() -> Self {
         Self {
+            shell_entered: None,
+            shell_release: None,
+            shell_first: None,
+            shell_after: None,
+            shell_sequence: None,
+            shell_calls: std::sync::atomic::AtomicUsize::new(0),
+            sessions_entered: None,
+            sessions_release: None,
+            sessions: None,
+            describe_entered: None,
+            describe_release: None,
+            describe: None,
+            cloud_dir_entered: None,
+            cloud_dir_release: None,
+            cloud_directory: None,
+            cloud_refresh_entered: None,
+            cloud_refresh_release: None,
+            cloud_connect_entered: None,
+            cloud_connect_release: None,
+            cloud_connect: None,
+            cloud_auth_entered: None,
+            cloud_auth_release: None,
+            cloud_signout_entered: None,
+            cloud_signout_release: None,
+            cloud_account: std::sync::Mutex::new(None),
+            stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
+            diagnostics_entered: None,
+            diagnostics_release: None,
+            diagnostics_capture: None,
             history_entered: Arc::new(tokio::sync::Notify::new()),
             history_release: Arc::new(tokio::sync::Notify::new()),
             send_entered: Arc::new(tokio::sync::Notify::new()),
@@ -1938,7 +3327,28 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
     > {
-        Box::pin(async { Ok(crate::app_state::backend::ShellStatus::default()) })
+        let call = self
+            .shell_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 0 {
+                if let (Some(entered), Some(release)) = (&self.shell_entered, &self.shell_release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            if let Some(sequence) = &self.shell_sequence {
+                if let Some(status) = sequence.lock().expect("shell sequence").pop_front() {
+                    return Ok(status);
+                }
+            }
+            let status = if call == 0 {
+                self.shell_first.clone().unwrap_or_default()
+            } else {
+                self.shell_after.clone().unwrap_or_default()
+            };
+            Ok(status)
+        })
     }
     fn forget_device(
         &self,
@@ -1960,7 +3370,125 @@ impl CoreBackend for BarrierBackend {
         _host_id: &str,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionList>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let list = self.sessions.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (&self.sessions_entered, &self.sessions_release)
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
+            list.map(Ok)
+                .unwrap_or_else(|| Err(crate::api::CoreError::Unsupported))
+        })
+    }
+    fn stop_host_monitor(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.stop_host_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn describe_attachment(
+        &self,
+        _key: &crate::api::SessionKey,
+        _reference: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::AttachmentDescriptor>,
+    > {
+        let entered = self.describe_entered.clone();
+        let release = self.describe_release.clone();
+        let descriptor = self.describe.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            descriptor.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn cloud_auth_complete(
+        &self,
+        _callback_url: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudAccountProfile>,
+    > {
+        let entered = self.cloud_auth_entered.clone();
+        let release = self.cloud_auth_release.clone();
+        let account = self.cloud_account.lock().expect("cloud account").clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            account.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn cloud_sign_out(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<bool>> {
+        let entered = self.cloud_signout_entered.clone();
+        let release = self.cloud_signout_release.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(true)
+        })
+    }
+    fn refresh_cloud_account(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudAccountProfile>,
+    > {
+        let entered = self.cloud_refresh_entered.clone();
+        let release = self.cloud_refresh_release.clone();
+        let account = self.cloud_account.lock().expect("cloud account").clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            account.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn connect_cloud(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudConnectOutcome>,
+    > {
+        let entered = self.cloud_connect_entered.clone();
+        let release = self.cloud_connect_release.clone();
+        let outcome = self.cloud_connect.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            outcome.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn cloud_directory(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+    > {
+        let entered = self.cloud_dir_entered.clone();
+        let release = self.cloud_dir_release.clone();
+        let directory = self.cloud_directory.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            directory.ok_or(crate::api::CoreError::Unsupported)
+        })
     }
     fn load_session_capabilities(
         &self,
@@ -2253,7 +3781,16 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::api::DiagnosticsSnapshot>,
     > {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let entered = self.diagnostics_entered.clone();
+        let release = self.diagnostics_release.clone();
+        let capture = self.diagnostics_capture.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            capture.ok_or(crate::api::CoreError::Unsupported)
+        })
     }
     fn export_diagnostics(
         &self,
@@ -2672,24 +4209,17 @@ async fn forget_device_cancels_in_flight_attachment_downloads() {
         .expect("forget device");
 
     backend.download_release.notify_waiters();
-    controller
-        .dispatch(AppAction::AttachmentTransfer {
-            session: session.clone(),
-            attachment_ref: "att-1".into(),
-            timeout_ms: 500,
-        })
-        .await
-        .expect("wait cancelled transfer");
+    tokio::task::yield_now().await;
 
-    let transfer = all(&controller)
-        .attachments
-        .transfers
-        .into_iter()
-        .find(|t| t.session == session && t.attachment_ref == "att-1")
-        .expect("transfer present");
-    assert_eq!(
-        transfer.state,
-        crate::app_state::snapshot::TransferState::Cancelled
+    // Identity reset clears the cancelled transfer projection rather than
+    // leaving the previous identity's attachment metadata visible.
+    assert!(
+        all(&controller)
+            .attachments
+            .transfers
+            .iter()
+            .all(|transfer| transfer.session != session || transfer.attachment_ref != "att-1"),
+        "forget must clear the cancelled transfer projection"
     );
 }
 
@@ -2735,4 +4265,307 @@ async fn send_message_still_settles_after_pause_of_same_session() {
         .find(|item| item.item_id == "msg-session-1")
         .expect("in-flight send must settle to committed message even after PauseConversation");
     assert_eq!(item.state, ItemState::Committed);
+}
+
+#[tokio::test]
+async fn forgetting_a_device_keeps_the_signed_in_cloud_account() {
+    let mut backend = BarrierBackend::new();
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    assert!(shell(&controller).cloud.account.is_some());
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+
+    assert!(
+        shell(&controller).cloud.account.is_some(),
+        "forgetting the device must not sign the Cloud account out"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_still_applies_after_a_device_forget() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-cloud".into(),
+        ..Default::default()
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    assert_eq!(
+        shell(&controller).cloud.directory.len(),
+        1,
+        "the account did not change, so its in-flight read must apply"
+    );
+}
+
+fn quota_blocked_controller(retry_after_ms: Option<u32>) -> (AppController, i64) {
+    let now = crate::app_state::scenario::scenario_by_id("conversation.idle-ready")
+        .expect("scenario")
+        .now_unix_ms;
+    let behavior = crate::app_state::scenario::ScenarioBehavior {
+        send_quota_blocked: true,
+        quota_retry_after_ms: retry_after_ms,
+        ..Default::default()
+    };
+    (
+        scenario_controller_with_behavior("conversation.idle-ready", behavior),
+        now,
+    )
+}
+
+#[tokio::test]
+async fn a_quota_blocked_send_fails_typed_keeps_the_draft_and_exposes_the_retry_time() {
+    let (controller, now) = quota_blocked_controller(Some(90_000));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "hello world".to_owned(),
+        })
+        .await
+        .expect("save draft");
+
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello world".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("a quota block fails the submission");
+
+    assert_eq!(error.code, ErrorCode::QuotaExhausted);
+    assert!(error.retryable);
+    let snapshot = conversation(&controller);
+    assert_eq!(snapshot.draft.as_deref(), Some("hello world"));
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("hello world".to_owned()),
+        "the persisted draft survives so reopening does not lose the text"
+    );
+    assert_eq!(
+        snapshot.quota,
+        Some(QuotaState {
+            retry_at_unix_ms: Some(u64::try_from(now).unwrap() + 90_000),
+        })
+    );
+    assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
+    assert_eq!(
+        snapshot.command.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::QuotaExhausted)
+    );
+}
+
+#[tokio::test]
+async fn a_quota_block_without_a_hint_exposes_an_unknown_retry_time() {
+    let (controller, _) = quota_blocked_controller(None);
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("quota block");
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.quota,
+        Some(QuotaState {
+            retry_at_unix_ms: None
+        })
+    );
+    assert_eq!(snapshot.draft.as_deref(), Some("hello"));
+}
+
+#[tokio::test]
+async fn a_quota_block_never_overwrites_a_newer_draft_and_other_failures_set_no_quota() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "fine".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect("send");
+    assert_eq!(conversation(&controller).quota, None);
+
+    let (controller, _) = quota_blocked_controller(Some(1_000));
+    let session = SessionRef::new("host-local", "session-idle");
+    let sending = controller.dispatch(AppAction::SendMessage {
+        text: "first".to_owned(),
+        delivery: AppDeliveryChoice::Send,
+    });
+    let error = sending.await.expect_err("quota block");
+    assert_eq!(error.code, ErrorCode::QuotaExhausted);
+    // The user edits the restored draft, then the block repeats: the newer
+    // text must survive the second failure.
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "newer text".to_owned(),
+        })
+        .await
+        .expect("save newer draft");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "newer text".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("quota block again");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("newer text")
+    );
+}
+
+#[tokio::test]
+async fn cloud_sign_out_clears_cloud_hosts_and_reports_default_host_reset() {
+    let mut backend = BarrierBackend::new();
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "whalerein_cloud".to_owned(),
+        default_host: Some("host-cloud".to_owned()),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".to_owned(),
+            display_name: "Cloud Host".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    let before = shell(&controller);
+    assert_eq!(before.hosts.len(), 1);
+    assert!(!before.hosts[0].paired_locally);
+    assert!(before.hosts[0].in_cloud_directory);
+    assert_eq!(before.default_host.as_deref(), Some("host-cloud"));
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+
+    let after = shell(&controller);
+    assert!(after.hosts.is_empty());
+    assert!(after.default_host.is_none());
+    assert_eq!(
+        after.default_host_reset_reason.as_deref(),
+        Some("account_changed")
+    );
+}
+
+#[tokio::test]
+async fn cloud_sign_out_keeps_local_host_connection_and_last_session() {
+    let mut backend = BarrierBackend::new();
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "standalone".to_owned(),
+        default_host: Some("host-local".to_owned()),
+        last_session: Some(crate::app_state::snapshot::LastSessionRef {
+            host_id: "host-local".to_owned(),
+            session_id: "session-local".to_owned(),
+            title: "Local".to_owned(),
+        }),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-local".to_owned(),
+            display_name: "Local Host".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        connections: vec![crate::api::ConnectionSnapshot {
+            host_id: "host-local".to_owned(),
+            state: crate::api::ConnectionState::Connected,
+            code: None,
+            since_unix_ms: 1_700_000_000_000,
+        }],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+
+    let after = shell(&controller);
+    assert_eq!(after.hosts.len(), 1);
+    assert_eq!(
+        after.hosts[0].connection_state.as_deref(),
+        Some("connected")
+    );
+    assert_eq!(
+        after.last_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("session-local")
+    );
+    assert!(after.default_host_reset_reason.is_none());
 }

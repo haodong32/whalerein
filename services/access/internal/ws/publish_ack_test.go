@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 func publishAckServer(t *testing.T) (*Server, string) {
@@ -110,21 +111,170 @@ func TestPublishAcknowledgedTargetsTheNewestHostConnection(t *testing.T) {
 func TestHostConnectionSelectsTheHighestGeneration(t *testing.T) {
 	server, url := publishAckServer(t)
 	_ = dial(t, url, "host:h:host-credential")
-	_ = dial(t, url, "host:h:host-credential")
-	waitConnections(t, server, 2)
-
-	var highest uint64
+	waitConnections(t, server, 1)
+	var firstID uint64
 	for conn := range server.registry.conns {
-		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" && conn.id > highest {
-			highest = conn.id
+		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" {
+			firstID = conn.id
 		}
 	}
-	if highest == 0 {
+	if firstID == 0 {
 		t.Fatal("no Host connection was registered")
 	}
+
+	_ = dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 2)
+	var secondID uint64
+	for conn := range server.registry.conns {
+		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" && conn.id != firstID {
+			secondID = conn.id
+		}
+	}
+	if secondID == 0 {
+		t.Fatal("the second Host connection was not registered")
+	}
 	ref, ok := server.Registry().HostConnection("h")
-	if !ok || ref.ID != highest {
-		t.Fatalf("HostConnection = %+v, want generation %d", ref, highest)
+	if !ok || ref.ID != secondID {
+		t.Fatalf("HostConnection = %+v, want the second connection %d", ref, secondID)
+	}
+}
+
+func TestNewestHostSubsetFallsBackFromAClosedNewestConnection(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	selected := newestHostSubset([]*Conn{live, dead})
+	if len(selected) != 1 || selected[0] != live {
+		t.Fatalf("newestHostSubset selected %+v, want the live older connection", selected)
+	}
+}
+
+func TestHostConnectionFallsBackFromAClosedNewestConnection(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+	}
+	ref, ok := registry.HostConnection("h")
+	if !ok || ref.ID != live.id {
+		t.Fatalf("HostConnection selected %+v, want the live older connection", ref)
+	}
+}
+
+func TestDeviceConnectionsExcludeClosedConnections(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindDevice, DeviceID: "d"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindDevice, DeviceID: "d"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+	}
+	connections := registry.DeviceConnections("d")
+	if len(connections) != 1 || connections[0].Ref.ID != live.id {
+		t.Fatalf("DeviceConnections returned %+v, want only the live connection", connections)
+	}
+}
+
+func TestDeviceConnectionSessionRejectsClosedConnection(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		epoch:     "e",
+		principal: Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s1"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		epoch:     "e",
+		principal: Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s2"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+	}
+	if session, ok := registry.DeviceConnectionSession("d", store.ConnectionRef{Epoch: "e", ID: dead.id}); ok || session != "" {
+		t.Fatalf("DeviceConnectionSession returned %q for the closed connection", session)
+	}
+	if session, ok := registry.DeviceConnectionSession("d", store.ConnectionRef{Epoch: "e", ID: live.id}); !ok || session != "s1" {
+		t.Fatalf("DeviceConnectionSession returned %q, %v for the live connection", session, ok)
+	}
+}
+
+func TestHostOnlineIgnoresClosedConnections(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+		hosts: map[string]int{"h": 2},
+	}
+	if !registry.HostOnline("h") {
+		t.Fatal("HostOnline reported a Host with a live connection offline")
+	}
+	registry.conns = map[*Conn]struct{}{dead: {}}
+	registry.hosts["h"] = 1
+	if registry.HostOnline("h") {
+		t.Fatal("HostOnline reported a Host with only a closed connection online")
+	}
+}
+
+func TestConnectedDeviceIDsIgnoreClosedConnections(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindDevice, DeviceID: "d1"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindDevice, DeviceID: "d2"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns:   map[*Conn]struct{}{live: {}, dead: {}},
+		devices: map[string]int{"d1": 1, "d2": 1},
+	}
+	ids := registry.ConnectedDeviceIDs()
+	if !ids["d1"] || ids["d2"] {
+		t.Fatalf("ConnectedDeviceIDs returned %+v, want only the live device", ids)
 	}
 }
 

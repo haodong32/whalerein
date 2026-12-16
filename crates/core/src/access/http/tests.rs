@@ -155,9 +155,8 @@ fn a_quota_refusal_keeps_its_meter_and_reset_instant() {
     assert_eq!(error.kind, AccessErrorKind::Http);
     assert_eq!(error.status, Some(429));
     assert!(error.quota_exhausted());
-    // `quota_exhausted` is a reason, not a v1 ErrorCode; it must not collapse
-    // to the generic 429 rate limit.
-    assert_eq!(error.code, None);
+    // The shared `quota_exhausted` code, not the generic 429 rate limit.
+    assert_eq!(error.code, Some(ErrorCode::QuotaExhausted));
     assert_eq!(error.meter.as_deref(), Some("relay"));
     assert_eq!(error.reset_at.as_deref(), Some("2030-01-02T03:04:05Z"));
     assert!(error.terminal_authority_reason().is_none());
@@ -169,6 +168,7 @@ fn a_quota_refusal_keeps_its_meter_and_reset_instant() {
         CoreError::QuotaExhausted {
             meter: Some(meter),
             reset_at: Some(reset_at),
+            ..
         } if meter == "relay" && reset_at == "2030-01-02T03:04:05Z"
     ));
     assert_eq!(mapped.code(), "quota_exhausted");
@@ -189,6 +189,7 @@ fn a_quota_refusal_without_a_reset_is_still_a_quota_state() {
         CoreError::QuotaExhausted {
             meter: Some(_),
             reset_at: None,
+            retry_after_ms: None,
         }
     ));
 }
@@ -353,6 +354,7 @@ async fn authority_check_accepts_a_live_grant_and_surfaces_a_quota_block() {
         CoreError::QuotaExhausted {
             meter: Some(meter),
             reset_at: Some(reset_at),
+            ..
         } if meter == "relay" && reset_at == "2030-01-02T03:04:05Z"
     ));
     assert!(!mapped.device_authorization_lost());

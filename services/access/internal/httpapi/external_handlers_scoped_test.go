@@ -116,35 +116,42 @@ func TestWriteJSONReportsAnEncodingFailure(t *testing.T) {
 
 func TestClassifyMapsTheRemainingExternalRefusals(t *testing.T) {
 	for name, testCase := range map[string]struct {
-		err    error
-		status int
-		code   whalereinv1.ErrorCode
+		err     error
+		status  int
+		code    whalereinv1.ErrorCode
+		message string
 	}{
 		"authority unavailable": {
-			err:    &auth.AuthorityDenial{Reason: "rolled back", StatusCode: http.StatusServiceUnavailable},
-			status: http.StatusServiceUnavailable,
-			code:   whalereinv1.ErrorCode_unavailable,
+			err:     &auth.AuthorityDenial{Reason: "rolled back", StatusCode: http.StatusServiceUnavailable},
+			status:  http.StatusServiceUnavailable,
+			code:    whalereinv1.ErrorCode_unavailable,
+			message: "service unavailable",
 		},
 		"claim busy": {
-			err:    pairing.ErrClaimBusy,
-			status: http.StatusConflict,
-			code:   whalereinv1.ErrorCode_conflict,
+			err:     pairing.ErrClaimBusy,
+			status:  http.StatusConflict,
+			code:    whalereinv1.ErrorCode_conflict,
+			message: "another claim on this invitation is in progress",
 		},
 		"result too large": {
-			err:    requests.ErrResultTooLarge,
-			status: http.StatusRequestEntityTooLarge,
-			code:   whalereinv1.ErrorCode_payload_too_large,
+			err:     requests.ErrResultTooLarge,
+			status:  http.StatusRequestEntityTooLarge,
+			code:    whalereinv1.ErrorCode_payload_too_large,
+			message: "result body too large",
 		},
 		"request too large": {
-			err:    requests.ErrRequestTooLarge,
-			status: http.StatusRequestEntityTooLarge,
-			code:   whalereinv1.ErrorCode_payload_too_large,
+			err:     requests.ErrRequestTooLarge,
+			status:  http.StatusRequestEntityTooLarge,
+			code:    whalereinv1.ErrorCode_payload_too_large,
+			message: "request body too large",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			info := classify(testCase.err)
-			if info.status != testCase.status || info.code != testCase.code {
-				t.Fatalf("classify = %+v, want status %d code %v", info, testCase.status, testCase.code)
+			if info.status != testCase.status || info.code != testCase.code ||
+				info.message != testCase.message {
+				t.Fatalf("classify = %+v, want status %d code %v message %q",
+					info, testCase.status, testCase.code, testCase.message)
 			}
 		})
 	}

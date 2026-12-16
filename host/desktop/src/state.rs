@@ -59,6 +59,14 @@ impl Selection {
     }
 }
 
+fn cloud_account_is_current(current: Option<&Account>, expected: &Account) -> bool {
+    current.is_some_and(|current| {
+        current.workspace() == expected.workspace()
+            && current.email() == expected.email()
+            && current.bearer() == expected.bearer()
+    })
+}
+
 impl AppState {
     pub fn new() -> Self {
         Self {
@@ -321,7 +329,7 @@ impl AppState {
     ) -> Result<(), String> {
         let address = address.trim();
         if !address.is_empty() {
-            service::split_relay(address)?;
+            crate::runtime::validate_relay(address)?;
         }
         let _guard = self.service_ops.lock().await;
         let mut selection = self.selection()?;
@@ -357,21 +365,38 @@ impl AppState {
         refresh: bool,
         force: bool,
     ) -> Result<(), String> {
+        let selection = self.selection()?;
+        let client = selection.client();
+        self.sync_cloud_with_client(notify, refresh, force, &client)
+            .await
+    }
+
+    async fn sync_cloud_with_client(
+        &self,
+        notify: &(impl Fn() + Sync),
+        refresh: bool,
+        force: bool,
+        client: &AccountClient,
+    ) -> Result<(), String> {
         let runtime = self.runtime()?;
         let selection = self.selection()?;
         let Some(mut account) = self.service().account.clone() else {
             return Ok(());
         };
+        let expected = account.clone();
         let rejected = runtime.credential_rejected();
         let repair = rejected || !self.service().enrolled;
         if !refresh && !repair && !account.expired() {
             return Ok(());
         }
 
-        let client = selection.client();
-        if let Err(error) = client.revalidate(&mut account).await {
+        let revalidated = client.revalidate(&mut account).await;
+        if !cloud_account_is_current(self.service().account.as_ref(), &expected) {
+            return Ok(());
+        }
+        if let Err(error) = revalidated {
             if error == auth::Error::Expired {
-                return self.expire(notify, &selection, &runtime, &client).await;
+                return self.expire(notify, &selection, &runtime, client).await;
             }
             if repair || force {
                 self.set_service_error(notify, Some(error.message().to_string()));
@@ -382,7 +407,7 @@ impl AppState {
             .service()
             .account
             .as_ref()
-            .is_none_or(|current| current.changed(&account))
+            .is_some_and(|current| current.changed(&account))
         {
             if let Err(error) = client.save(&account) {
                 self.set_service_error(notify, Some(error.message().to_string()));
@@ -425,7 +450,7 @@ impl AppState {
                 {
                     Ok(credential) => credential,
                     Err(CloudError::Unauthorized) => {
-                        return self.expire(notify, &selection, &runtime, &client).await;
+                        return self.expire(notify, &selection, &runtime, client).await;
                     }
                     Err(error) => {
                         let error = enrollment_error_message(&error).to_string();
@@ -543,7 +568,33 @@ async fn complete_login<R: tauri::Runtime>(
             Ok(())
         })
         .await;
+    finish_login(
+        &app,
+        state.inner(),
+        &client,
+        generation,
+        focus_on_completion,
+        result,
+    )
+    .await;
+}
 
+/// Commit one resolved browser sign-in and run the post-login Cloud sync.
+///
+/// The commit and the sync run under a single service-operation guard, so a
+/// concurrent sign-out, mode switch or relay change can never interleave
+/// between them. The guard is acquired exactly once: `tokio::sync::Mutex` is
+/// not reentrant, and shadowing a guard does not drop it before the end of the
+/// scope, so re-acquiring it for the sync would deadlock this worker while
+/// holding the lock.
+async fn finish_login<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    client: &AccountClient,
+    generation: u64,
+    focus_on_completion: bool,
+    result: Result<Account, auth::Error>,
+) {
     let _guard = state.service_ops.lock().await;
     {
         let mut pending = state.sign_in();
@@ -555,25 +606,28 @@ async fn complete_login<R: tauri::Runtime>(
             Ok(success) => success,
             Err(error) => {
                 pending.view = SignInView::failure(SignInState::Error, error.message());
-                changed(&app);
+                changed(app);
                 return;
             }
         };
         if let Err(error) = client.save(&account) {
             pending.view = SignInView::failure(SignInState::Error, error.message());
-            changed(&app);
+            changed(app);
             return;
         }
         state.service().account = Some(account);
         pending.view = SignInView::new(SignInState::SignedIn);
     }
-    changed(&app);
+    changed(app);
     if focus_on_completion {
         if let Some(window) = app.get_webview_window("settings") {
             let _ = window.set_focus();
         }
     }
-    let _ = state.sync_cloud(&|| changed(&app), false, false).await;
+    // The guard taken above already covers this sync. Re-acquiring would
+    // deadlock: `tokio::sync::Mutex` is not reentrant and shadowing a guard
+    // does not drop it before the end of the scope.
+    let _ = state.sync_cloud(&|| changed(app), false, false).await;
 }
 
 fn load_account(selection: &Selection) -> (Option<Account>, SignInView) {
@@ -1535,6 +1589,138 @@ mod harness_tests {
     }
 
     #[tokio::test]
+    async fn a_late_cloud_sync_does_not_apply_an_error_after_sign_out() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                drop(reader);
+                entered.notify_one();
+                release.notified().await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            })
+        };
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            ..ServiceRuntime::default()
+        });
+        let client = crate::auth::AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin);
+        let app_state: &AppState = &state;
+        let sync = app_state.sync_cloud_with_client(&|| {}, false, false, &client);
+        let clear = async {
+            entered.notified().await;
+            app_state.service().account = None;
+            app_state.service().enrolled = false;
+            app_state.service().error = None;
+            app_state.sign_in().view = SignInView::default();
+            release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(sync, clear)
+        })
+        .await
+        .expect("account revalidation did not finish");
+        server.await.unwrap();
+
+        assert_eq!(
+            result,
+            Ok(()),
+            "a stale sync failure must not be returned after sign-out"
+        );
+        assert!(
+            state.service_settings().error.is_none(),
+            "a stale sync failure must not be shown after sign-out"
+        );
+        assert!(state.service().account.is_none());
+    }
+
+    /// A completed browser sign-in must apply the account and run the
+    /// post-login sync under one service-operation guard, then return.
+    ///
+    /// The #27 follow-up re-acquired that same guard before the sync. That
+    /// deadlocks `finish_login` forever (Tokio mutexes are not reentrant), so
+    /// this test fails by timeout when the second acquisition comes back.
+    #[tokio::test]
+    async fn login_completion_runs_the_sync_under_one_service_operation_guard() {
+        let app = MockApp::new();
+        // No Hub runtime: `sync_cloud` fails fast on the missing service, so the
+        // test needs neither a Hub nor a network server to finish the sync.
+        app.configure(Mode::Cloud, None);
+        let state = app.state();
+        state.set_sign_in_view(SignInView::new(SignInState::Waiting), 7);
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_secret_store(std::sync::Arc::new(
+            whalerein_cloud_account::secrets::MemorySecretStore::new(),
+        ));
+        let handle = app.handle();
+
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            finish_login(
+                &handle,
+                state.inner(),
+                &client,
+                7,
+                false,
+                Ok(crate::auth::test_account("owner@example.test")),
+            ),
+        )
+        .await;
+
+        assert!(
+            completed.is_ok(),
+            "finish_login did not return: the service-operation guard was re-acquired"
+        );
+        assert_eq!(state.sign_in_status().state, SignInState::SignedIn);
+        assert_eq!(
+            state.service_settings().account_email.as_deref(),
+            Some("owner@example.test")
+        );
+        assert!(
+            state.service_ops.try_lock().is_ok(),
+            "finish_login returned while still holding the service-operation guard"
+        );
+    }
+
+    #[tokio::test]
     async fn switching_modes_persists_and_reconfigures_the_runtime() {
         let (app, _runtime) = standalone_app().await;
         let state = app.state();
@@ -1604,6 +1790,14 @@ mod harness_tests {
             state.service_settings().standalone_relay.as_deref(),
             Some("relay.example:8443")
         );
+        state
+            .set_standalone_relay(app.handle(), "wss://relay.example/v1/ws")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.service_settings().standalone_relay.as_deref(),
+            Some("wss://relay.example/v1/ws")
+        );
         state.set_standalone_relay(app.handle(), "").await.unwrap();
         assert_eq!(state.service_settings().standalone_relay, None);
     }
@@ -1666,6 +1860,95 @@ mod harness_tests {
         state.shutdown();
         assert!(state.runtime().is_err());
         state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cloud_repair_reuses_a_cached_credential_after_revalidation() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let session = serde_json::to_value(crate::auth::test_account("owner@example.test"))
+                .unwrap()["session"]
+                .clone()
+                .to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{session}",
+                        session.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            request_line
+        });
+
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        service::save_credential(
+            &app.state_dir(),
+            CloudEnvironment::Production,
+            &whalerein_hub::cloud::RelayCredential {
+                ws_url: "ws://127.0.0.1:1".to_string(),
+                username: "host".to_string(),
+                password: "fixture".to_string(),
+                node_id: "node".to_string(),
+                incarnation: "1".to_string(),
+                authority_public_key: "A".repeat(43),
+                access_origin: "https://access.example".to_string(),
+                issuer: "https://cloud.example".to_string(),
+                workspace_id: "workspace-test".to_string(),
+                region: "test".to_string(),
+                service: "official-production".to_string(),
+                environment: "production".to_string(),
+                enrollment_revision: "1".to_string(),
+                operation_id: "op".to_string(),
+            },
+        )
+        .unwrap();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: false,
+            ..ServiceRuntime::default()
+        });
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin)
+        .with_secret_store(std::sync::Arc::new(
+            whalerein_cloud_account::secrets::MemorySecretStore::new(),
+        ));
+        let result = state
+            .sync_cloud_with_client(&|| {}, false, true, &client)
+            .await;
+        assert_eq!(result, Ok(()), "cached credential repair");
+        assert!(state.service_settings().enrolled);
+        assert!(state.service_settings().error.is_none());
+        assert!(server.await.unwrap().starts_with("GET /api/v1/client/me "));
     }
 
     #[test]

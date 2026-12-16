@@ -115,6 +115,7 @@ impl Core {
     /// Access node and the local config was updated so the next reconnect uses
     /// the new node.
     pub async fn refresh_cloud_host_route(&self, host_id: &str) -> CoreResult<bool> {
+        let expected_session = self.current_cloud_session_id()?;
         let hosts = self.account_hosts().await?;
         let Some(route) = hosts
             .into_iter()
@@ -128,6 +129,9 @@ impl Core {
         // never replaced by a stale whole-config copy, and a route generation
         // that is older than the persisted fence can never regress it.
         let mut guard = self.config.write().expect("config lock");
+        if expected_session.is_some() && self.current_cloud_session_id()? != expected_session {
+            return Ok(false);
+        }
         let Some(mut latest) = guard.clone().or(self.config_store().load()?) else {
             return Ok(false);
         };

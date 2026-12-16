@@ -611,7 +611,7 @@ async fn cloud_transport_deduplicates_concurrent_renewals_and_revalidates_soft_e
     }
     for task in tasks {
         let region = task.await.unwrap().unwrap().unwrap();
-        assert_eq!(region.permission.as_ref().unwrap().revision, 1);
+        assert_eq!(region.permission().unwrap().revision, 1);
     }
     assert_eq!(
         permission_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -620,7 +620,7 @@ async fn cloud_transport_deduplicates_concurrent_renewals_and_revalidates_soft_e
 
     // Subsequent call hits the fresh cache without touching the server.
     let cached = core.cloud_transport().await.unwrap().unwrap();
-    assert_eq!(cached.permission.as_ref().unwrap().revision, 1);
+    assert_eq!(cached.permission().unwrap().revision, 1);
     assert_eq!(
         permission_calls.load(std::sync::atomic::Ordering::SeqCst),
         1
@@ -630,13 +630,14 @@ async fn cloud_transport_deduplicates_concurrent_renewals_and_revalidates_soft_e
     // foreground returns the cached revision immediately and triggers 1 background renewal.
     let raw = secrets.load("cloud-app-session").unwrap().unwrap();
     let mut state: Value = serde_json::from_slice(&raw).unwrap();
-    state["active"]["regional"]["permission"]["renewAfter"] = json!(now_seconds() - 1);
+    state["active"]["regional"]["permissions"]["https://access.fixture.test"]["renewAfter"] =
+        json!(now_seconds() - 1);
     secrets
         .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
         .unwrap();
 
     let fast = core.cloud_transport().await.unwrap().unwrap();
-    assert_eq!(fast.permission.as_ref().unwrap().revision, 1);
+    assert_eq!(fast.permission().unwrap().revision, 1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         if permission_calls.load(std::sync::atomic::Ordering::SeqCst) == 2 {

@@ -119,3 +119,36 @@ pub(crate) fn open_with_system(target: &std::ffi::OsStr) -> Result<(), String> {
         .map_err(|_| "The system could not open the requested item.".to_string())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::standalone_app;
+
+    #[tokio::test]
+    async fn quit_without_devices_releases_the_runtime_without_a_prompt() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let mut exited = false;
+        quit_hub_with(app.handle(), state.clone(), |_| exited = true)
+            .await
+            .expect("quit");
+        assert!(exited, "the injectable exit step runs after shutdown");
+        assert!(state.runtime().is_err(), "the runtime was released");
+    }
+
+    #[test]
+    fn external_url_open_rejects_unsafe_targets_before_spawning() {
+        for unsafe_url in [
+            "file:///etc/passwd",
+            "http://localhost:8080/status",
+            "https://user:pass@example.test/",
+            "https://example.test:0/",
+        ] {
+            assert!(
+                open_external_url(unsafe_url.to_string()).is_err(),
+                "unsafe URL was accepted: {unsafe_url:?}"
+            );
+        }
+    }
+}

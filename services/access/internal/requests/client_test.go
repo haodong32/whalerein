@@ -54,6 +54,8 @@ func TestClientRequestRefusalsAreTyped(t *testing.T) {
 	}{
 		{store.ErrConflict, ErrConflict},
 		{store.ErrNotFound, ErrNotFound},
+		{store.ErrUnavailable, ErrUnavailable},
+		{store.ErrStorageFull, ErrUnavailable},
 	} {
 		f.store.heartbeatErr = failure.storage
 		if err := f.service.RenewLease(ctx, "d1", "", "request"); !errors.Is(err, failure.want) {

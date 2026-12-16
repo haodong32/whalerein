@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -86,26 +87,36 @@ func (f *fakeRequests) RenewLease(_ context.Context, _, _, _ string) error {
 type fakeQuota struct {
 	blocked bool
 	err     error
+	resetAt time.Time
 }
 
 func (f *fakeQuota) RelayBlock(context.Context, string, string) (time.Time, bool, error) {
-	return time.Time{}, f.blocked, f.err
+	return f.resetAt, f.blocked, f.err
 }
 
 type fakePublisher struct {
-	receipts    []*whalereinv1.RequestReceipt
-	states      []*whalereinv1.RequestState
-	acks        []string
-	stateErrors []uint32
-	ackStatuses []uint32
-	err         error
-	lastHost    string
-	lastDevice  string
+	receipts      []*whalereinv1.RequestReceipt
+	receiptErrors []uint32
+	states        []*whalereinv1.RequestState
+	acks          []string
+	stateErrors   []uint32
+	ackStatuses   []uint32
+	hints         []ws.ReplyHint
+	err           error
+	lastHost      string
+	lastDevice    string
 }
 
 func (f *fakePublisher) PublishRequestReceipt(_ context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error {
 	f.lastHost, f.lastDevice = hostID, deviceID
 	f.receipts = append(f.receipts, receipt)
+	return f.err
+}
+
+func (f *fakePublisher) PublishRequestReceiptError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ws.ReplyHint) error {
+	f.lastHost, f.lastDevice = hostID, deviceID
+	f.hints = append(f.hints, hint)
+	f.receiptErrors = append(f.receiptErrors, errorCode)
 	return f.err
 }
 
@@ -121,14 +132,16 @@ func (f *fakePublisher) PublishHeartbeatAck(_ context.Context, hostID, deviceID,
 	return f.err
 }
 
-func (f *fakePublisher) PublishRequestStateError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+func (f *fakePublisher) PublishRequestStateError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ws.ReplyHint) error {
 	f.lastHost, f.lastDevice = hostID, deviceID
+	f.hints = append(f.hints, hint)
 	f.stateErrors = append(f.stateErrors, errorCode)
 	return f.err
 }
 
-func (f *fakePublisher) PublishHeartbeatAckStatus(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+func (f *fakePublisher) PublishHeartbeatAckStatus(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ws.ReplyHint) error {
 	f.lastHost, f.lastDevice = hostID, deviceID
+	f.hints = append(f.hints, hint)
 	f.ackStatuses = append(f.ackStatuses, errorCode)
 	return f.err
 }
@@ -229,13 +242,19 @@ func TestSubmitRejectsNonCommandKind(t *testing.T) {
 	}
 }
 
-func TestSubmitRejectsDeniedAuthorityAndQuota(t *testing.T) {
+func TestSubmitSeparatesDeniedAuthorityFromQuota(t *testing.T) {
+	// A lost Host authority stays a terminal rejected receipt, which Core maps
+	// to a forbidden error. An active quota block is cost protection and must
+	// answer with the retryable receipt status instead, so the client keeps its
+	// Device authorization and retries after the block lifts.
 	for name, test := range map[string]struct {
-		authn *fakeAuth
-		quota *fakeQuota
+		authn       *fakeAuth
+		quota       *fakeQuota
+		wantReceipt bool
+		wantStatus  uint32
 	}{
-		"authority": {authn: &fakeAuth{err: errors.New("revoked")}},
-		"quota":     {authn: &fakeAuth{}, quota: &fakeQuota{blocked: true}},
+		"authority": {authn: &fakeAuth{err: errors.New("revoked")}, wantReceipt: true},
+		"quota":     {authn: &fakeAuth{}, quota: &fakeQuota{blocked: true}, wantStatus: ReplyUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reqs := &fakeRequests{}
@@ -245,8 +264,54 @@ func TestSubmitRejectsDeniedAuthorityAndQuota(t *testing.T) {
 			if reqs.submits != 0 {
 				t.Fatalf("submits = %d", reqs.submits)
 			}
-			if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
-				t.Fatalf("receipts = %+v", pub.receipts)
+			if test.wantReceipt {
+				if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+					t.Fatalf("receipts = %+v", pub.receipts)
+				}
+				if len(pub.receiptErrors) != 0 {
+					t.Fatalf("authority denial published a retryable status: %v", pub.receiptErrors)
+				}
+				return
+			}
+			if len(pub.receipts) != 0 {
+				t.Fatalf("quota block published a rejected receipt: %+v", pub.receipts)
+			}
+			if len(pub.receiptErrors) != 1 || pub.receiptErrors[0] != test.wantStatus {
+				t.Fatalf("quota receipt status = %v, want [%d]", pub.receiptErrors, test.wantStatus)
+			}
+		})
+	}
+}
+
+func TestSubmitPreservesRetryableAuthorityAndStoreFailures(t *testing.T) {
+	for name, test := range map[string]struct {
+		authn      *fakeAuth
+		reqs       *fakeRequests
+		wantSubmit int
+	}{
+		"authority unavailable": {
+			authn:      &fakeAuth{err: &auth.AuthorityDenial{StatusCode: 503}},
+			reqs:       &fakeRequests{},
+			wantSubmit: 0,
+		},
+		"request store unavailable": {
+			authn:      &fakeAuth{},
+			reqs:       &fakeRequests{err: requests.ErrUnavailable},
+			wantSubmit: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pub := &fakePublisher{}
+			service := newService(t, test.authn, test.reqs, nil, pub)
+			service.Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+			if test.reqs.submits != test.wantSubmit {
+				t.Fatalf("submits = %d, want %d", test.reqs.submits, test.wantSubmit)
+			}
+			if len(pub.receipts) != 0 {
+				t.Fatalf("retryable failure published a rejected receipt: %+v", pub.receipts)
+			}
+			if len(pub.receiptErrors) != 1 || pub.receiptErrors[0] != ReplyUnavailable {
+				t.Fatalf("receipt errors = %v, want [%d]", pub.receiptErrors, ReplyUnavailable)
 			}
 		})
 	}
@@ -303,6 +368,44 @@ func TestStatePublishesOnlyForTheRequestsOwnHost(t *testing.T) {
 	}
 }
 
+func TestStateRejectsARequestReadAfterHostAuthorityIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want uint32
+	}{
+		{name: "revoked host", err: errors.New("revoked"), want: ReplyForbidden},
+		{name: "authority unavailable", err: auth.ErrUnavailable, want: ReplyUnavailable},
+		{name: "authority store unavailable", err: &auth.AuthorityDenial{
+			StatusCode: 503,
+			Cause:      errors.New("db down"),
+		}, want: ReplyUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authn := &fakeAuth{err: tc.err}
+			reqs := &fakeRequests{host: testHost, state: &whalereinv1.RequestState{RequestId: testReq}}
+			pub := &fakePublisher{}
+			service := newService(t, authn, reqs, nil, pub)
+
+			service.State(context.Background(), ws.ServerMessage{
+				Channel:     ws.DeviceReadChannel(testHost, testDevice),
+				Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+				Correlation: testReq,
+			})
+
+			if len(pub.states) != 0 {
+				t.Fatalf("unauthorized read leaked state: %+v", pub.states)
+			}
+			if len(pub.stateErrors) != 1 || pub.stateErrors[0] != tc.want {
+				t.Fatalf("read status = %+v, want %d", pub.stateErrors, tc.want)
+			}
+			if reqs.released != 0 {
+				t.Fatalf("unauthorized read released state %d times", reqs.released)
+			}
+		})
+	}
+}
+
 func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
 	authn := &fakeAuth{}
 	reqs := &fakeRequests{host: testHost}
@@ -325,6 +428,29 @@ func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
 	}
 	if len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
 		t.Fatalf("denied renewal status = %+v", pub.ackStatuses)
+	}
+}
+
+func TestRenewRequiresAuthorityWithoutADeviceSession(t *testing.T) {
+	authn := &fakeAuth{err: errors.New("revoked")}
+	reqs := &fakeRequests{host: testHost}
+	pub := &fakePublisher{}
+	service := newService(t, authn, reqs, nil, pub)
+
+	service.Renew(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceHeartbeatChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+		Correlation: testReq,
+	})
+
+	if reqs.renewed != 0 {
+		t.Fatalf("unauthorized heartbeat renewed the lease %d times", reqs.renewed)
+	}
+	if len(pub.acks) != 0 {
+		t.Fatalf("unauthorized heartbeat was acknowledged: %+v", pub.acks)
+	}
+	if len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
+		t.Fatalf("heartbeat status = %+v, want forbidden", pub.ackStatuses)
 	}
 }
 
@@ -375,6 +501,10 @@ func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
 		{name: "transient renew", host: testHost, renewErr: errors.New("db down"), want: ReplyUnavailable},
 		{name: "authority unavailable", host: testHost, authErr: auth.ErrUnavailable, want: ReplyUnavailable},
 		{name: "authority denied", host: testHost, authErr: auth.ErrForbidden, want: ReplyForbidden},
+		{name: "authority store unavailable", host: testHost, authErr: &auth.AuthorityDenial{
+			StatusCode: 503,
+			Cause:      errors.New("db down"),
+		}, want: ReplyUnavailable},
 	} {
 		t.Run("heartbeat/"+tc.name, func(t *testing.T) {
 			reqs := &fakeRequests{host: tc.host, hostErr: tc.hostErr, renewErr: tc.renewErr}
@@ -444,7 +574,8 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		})
 	}
 
-	// A quota read error logs and fails open, while a blocked workspace rejects.
+	// A quota read error logs and fails open, while a blocked workspace keeps
+	// the request lane retryable instead of denying authority.
 	quotaErr := &fakeQuota{err: errors.New("db down")}
 	pub = &fakePublisher{}
 	lane = newLane(&fakeAuth{}, &fakeRequests{receipt: &whalereinv1.RequestReceipt{RequestId: testReq, Status: whalereinv1.OnlineStatus_received}}, quotaErr, pub)
@@ -460,8 +591,8 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		t.Fatalf("failed receipt publish = %+v", pub.receipts)
 	}
 
-	// Read: a malformed correlation is dropped, a blocked workspace is refused,
-	// and a failed publisher is logged.
+	// Read: a malformed correlation is dropped, a blocked workspace is refused
+	// retryably, and a failed publisher is logged.
 	lane = newLane(&fakeAuth{}, &fakeRequests{}, nil, &fakePublisher{})
 	lane.State(context.Background(), ws.ServerMessage{
 		Channel:     ws.DeviceReadChannel(testHost, testDevice),
@@ -475,7 +606,7 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
 		Correlation: testReq,
 	})
-	if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyForbidden {
+	if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyUnavailable {
 		t.Fatalf("blocked read status = %+v", pub.stateErrors)
 	}
 	pub = &fakePublisher{err: errors.New("peer gone")}
@@ -490,7 +621,7 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 	}
 
 	// Heartbeat: a malformed correlation is dropped and a blocked workspace is
-	// refused before the lease is renewed.
+	// refused retryably before the lease is renewed.
 	lane = newLane(&fakeAuth{}, &fakeRequests{}, nil, &fakePublisher{})
 	lane.Renew(context.Background(), ws.ServerMessage{
 		Channel:   ws.DeviceHeartbeatChannel(testHost, testDevice),
@@ -504,7 +635,7 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
 		Correlation: testReq,
 	})
-	if reqs.renewed != 0 || len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
+	if reqs.renewed != 0 || len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyUnavailable {
 		t.Fatalf("blocked heartbeat renewed=%d status=%+v", reqs.renewed, pub.ackStatuses)
 	}
 	pub = &fakePublisher{err: errors.New("peer gone")}
@@ -540,4 +671,104 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 			t.Fatalf("status for %v = %+v, want %d", tc.err, pub.stateErrors, tc.want)
 		}
 	}
+}
+
+// TestQuotaBlockCarriesReasonAndRetryHintOnEveryLane proves that a quota block
+// answers 503 with reason=quota_exhausted and the meter reset delta on the
+// receipt, state and heartbeat-ack lanes, while lost authority stays a plain
+// 403 without any reason.
+func TestQuotaBlockCarriesReasonAndRetryHintOnEveryLane(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	quota := &fakeQuota{blocked: true, resetAt: now.Add(90 * time.Second)}
+	want := ws.ReplyHint{Reason: uint32(whalereinv1.ErrorCode_quota_exhausted), RetryAfterMs: 90_000}
+	newLane := func(authn Auth, reqs Requests, q QuotaChecker, pub Publisher) *Service {
+		service, err := New(Dependencies{Auth: authn, Requests: reqs, Quota: q, Publisher: pub, MaxBodyBytes: 1 << 20, Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return service
+	}
+	stateMessage := ws.ServerMessage{Channel: ws.DeviceReadChannel(testHost, testDevice), Publisher: ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"}, Correlation: testReq}
+	beatMessage := ws.ServerMessage{Channel: ws.DeviceHeartbeatChannel(testHost, testDevice), Publisher: ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"}, Correlation: testReq}
+
+	lanes := map[string]func(*Service, *fakePublisher) (uint32, ws.ReplyHint){
+		"receipt": func(s *Service, pub *fakePublisher) (uint32, ws.ReplyHint) {
+			s.Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+			if len(pub.receiptErrors) != 1 {
+				t.Fatalf("receipt errors = %v", pub.receiptErrors)
+			}
+			return pub.receiptErrors[0], pub.hints[0]
+		},
+		"state": func(s *Service, pub *fakePublisher) (uint32, ws.ReplyHint) {
+			s.State(context.Background(), stateMessage)
+			if len(pub.stateErrors) != 1 {
+				t.Fatalf("state errors = %v", pub.stateErrors)
+			}
+			return pub.stateErrors[0], pub.hints[0]
+		},
+		"heartbeat-ack": func(s *Service, pub *fakePublisher) (uint32, ws.ReplyHint) {
+			s.Renew(context.Background(), beatMessage)
+			if len(pub.ackStatuses) != 1 {
+				t.Fatalf("ack statuses = %v", pub.ackStatuses)
+			}
+			return pub.ackStatuses[0], pub.hints[0]
+		},
+	}
+	for name, run := range lanes {
+		t.Run(name+" quota", func(t *testing.T) {
+			pub := &fakePublisher{}
+			code, hint := run(newLane(&fakeAuth{}, &fakeRequests{host: testHost}, quota, pub), pub)
+			if code != ReplyUnavailable || hint != want {
+				t.Fatalf("quota reply = %d %+v, want %d %+v", code, hint, ReplyUnavailable, want)
+			}
+		})
+		t.Run(name+" unknown reset", func(t *testing.T) {
+			pub := &fakePublisher{}
+			code, hint := run(newLane(&fakeAuth{}, &fakeRequests{host: testHost}, &fakeQuota{blocked: true}, pub), pub)
+			if code != ReplyUnavailable || hint.Reason != want.Reason || hint.RetryAfterMs != 0 {
+				t.Fatalf("unknown-reset reply = %d %+v", code, hint)
+			}
+		})
+	}
+	for name, run := range map[string]func(*Service, *fakePublisher){
+		"state": func(s *Service, pub *fakePublisher) {
+			s.State(context.Background(), stateMessage)
+			if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyForbidden || pub.hints[0] != (ws.ReplyHint{}) {
+				t.Fatalf("lost authority state = %v %+v", pub.stateErrors, pub.hints)
+			}
+		},
+		"heartbeat-ack": func(s *Service, pub *fakePublisher) {
+			s.Renew(context.Background(), beatMessage)
+			if len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden || pub.hints[0] != (ws.ReplyHint{}) {
+				t.Fatalf("lost authority ack = %v %+v", pub.ackStatuses, pub.hints)
+			}
+		},
+	} {
+		t.Run(name+" lost authority", func(t *testing.T) {
+			pub := &fakePublisher{}
+			// Quota is also blocked: authority loss must win and carry no reason.
+			run(newLane(&fakeAuth{err: errors.New("revoked")}, &fakeRequests{host: testHost}, quota, pub), pub)
+		})
+	}
+	t.Run("receipt lost authority", func(t *testing.T) {
+		pub := &fakePublisher{}
+		newLane(&fakeAuth{err: errors.New("revoked")}, &fakeRequests{}, quota, pub).Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+		if len(pub.receiptErrors) != 0 || len(pub.receipts) != 1 || len(pub.hints) != 0 {
+			t.Fatalf("lost authority receipt = %+v errors=%v hints=%v", pub.receipts, pub.receiptErrors, pub.hints)
+		}
+	})
+	t.Run("clamps oversized and past resets", func(t *testing.T) {
+		huge := &fakeQuota{blocked: true, resetAt: now.Add(100 * 24 * 365 * time.Hour)}
+		pub := &fakePublisher{}
+		newLane(&fakeAuth{}, &fakeRequests{host: testHost}, huge, pub).State(context.Background(), stateMessage)
+		if pub.hints[0].RetryAfterMs != math.MaxUint32 {
+			t.Fatalf("oversized hint = %d", pub.hints[0].RetryAfterMs)
+		}
+		past := &fakeQuota{blocked: true, resetAt: now.Add(-time.Minute)}
+		pub = &fakePublisher{}
+		newLane(&fakeAuth{}, &fakeRequests{host: testHost}, past, pub).State(context.Background(), stateMessage)
+		if pub.hints[0].RetryAfterMs != 0 {
+			t.Fatalf("past hint = %d", pub.hints[0].RetryAfterMs)
+		}
+	})
 }

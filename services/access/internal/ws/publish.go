@@ -187,7 +187,16 @@ func (s *Server) PublishRequestReceipt(_ context.Context, hostID, deviceID strin
 	if err != nil {
 		return fmt.Errorf("marshal request receipt: %w", err)
 	}
-	return s.publishDeviceReply(DeviceReceiptChannel(hostID, deviceID), receipt.GetRequestId(), payload, 0)
+	return s.publishDeviceReply(DeviceReceiptChannel(hostID, deviceID), receipt.GetRequestId(), payload, 0, ReplyHint{})
+}
+
+// PublishRequestReceiptError answers a submission with a status code and no
+// payload, preserving the retryability of temporary failures.
+func (s *Server) PublishRequestReceiptError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ReplyHint) error {
+	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
+		return ErrInvalidChannel
+	}
+	return s.publishDeviceReply(DeviceReceiptChannel(hostID, deviceID), requestID, nil, errorCode, hint)
 }
 
 // PublishRequestState sends an authoritative request state on the Device's
@@ -200,15 +209,15 @@ func (s *Server) PublishRequestState(_ context.Context, hostID, deviceID string,
 	if err != nil {
 		return fmt.Errorf("marshal request state: %w", err)
 	}
-	return s.publishDeviceReply(DeviceStateChannel(hostID, deviceID), state.GetRequestId(), payload, 0)
+	return s.publishDeviceReply(DeviceStateChannel(hostID, deviceID), state.GetRequestId(), payload, 0, ReplyHint{})
 }
 
 // PublishRequestStateError answers a read with a status code and no payload.
-func (s *Server) PublishRequestStateError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+func (s *Server) PublishRequestStateError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ReplyHint) error {
 	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
 		return ErrInvalidChannel
 	}
-	return s.publishDeviceReply(DeviceStateChannel(hostID, deviceID), requestID, nil, errorCode)
+	return s.publishDeviceReply(DeviceStateChannel(hostID, deviceID), requestID, nil, errorCode, hint)
 }
 
 // PublishHeartbeatAck confirms one renewed client lease on the Device's
@@ -217,25 +226,25 @@ func (s *Server) PublishHeartbeatAck(_ context.Context, hostID, deviceID, reques
 	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) {
 		return ErrInvalidChannel
 	}
-	return s.publishDeviceReply(DeviceHeartbeatAckChannel(hostID, deviceID), requestID, nil, 0)
+	return s.publishDeviceReply(DeviceHeartbeatAckChannel(hostID, deviceID), requestID, nil, 0, ReplyHint{})
 }
 
 // PublishHeartbeatAckStatus answers a heartbeat with a status code and no payload.
-func (s *Server) PublishHeartbeatAckStatus(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+func (s *Server) PublishHeartbeatAckStatus(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ReplyHint) error {
 	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
 		return ErrInvalidChannel
 	}
-	return s.publishDeviceReply(DeviceHeartbeatAckChannel(hostID, deviceID), requestID, nil, errorCode)
+	return s.publishDeviceReply(DeviceHeartbeatAckChannel(hostID, deviceID), requestID, nil, errorCode, hint)
 }
 
-func (s *Server) publishDeviceReply(channel, requestID string, payload []byte, errorCode uint32) error {
+func (s *Server) publishDeviceReply(channel, requestID string, payload []byte, errorCode uint32, hint ReplyHint) error {
 	if s == nil {
 		return ErrUnavailable
 	}
 	if uint64(len(payload)) > s.relay.transport.EnvelopeBytes {
 		return transportReject(transportCodeEnvelope, ErrMessageBudget)
 	}
-	s.PublishWithCode(channel, payload, requestID, true, time.Time{}, errorCode)
+	s.publishWithHint(channel, payload, requestID, true, time.Time{}, errorCode, hint)
 	return nil
 }
 

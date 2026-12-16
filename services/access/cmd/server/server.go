@@ -772,10 +772,7 @@ type wsAuthService interface {
 func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
 	identity, err := a.service.AuthenticateDeviceToken(ctx, token)
 	if err != nil {
-		if errors.Is(err, auth.ErrUnavailable) {
-			return ws.DeviceIdentity{}, ws.ErrUnavailable
-		}
-		return ws.DeviceIdentity{}, err
+		return ws.DeviceIdentity{}, wsAuthError(err)
 	}
 	return ws.DeviceIdentity{DeviceID: identity.DeviceID, SessionID: identity.SessionID,
 		ExpiresAt: identity.ExpiresAt}, nil
@@ -783,18 +780,26 @@ func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.D
 
 func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, hostID string) error {
 	err := a.service.AuthorizeHost(ctx, auth.Identity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, hostID)
-	if errors.Is(err, auth.ErrUnavailable) {
-		return ws.ErrUnavailable
-	}
-	return err
+	return wsAuthError(err)
 }
 
 func (a wsAuth) AuthenticateHost(ctx context.Context, hostID, credential string) (ws.HostIdentity, error) {
 	if err := a.service.AuthenticateHost(ctx, hostID, credential); err != nil {
-		if errors.Is(err, auth.ErrUnavailable) {
-			return ws.HostIdentity{}, ws.ErrUnavailable
-		}
-		return ws.HostIdentity{}, err
+		return ws.HostIdentity{}, wsAuthError(err)
 	}
 	return ws.HostIdentity{HostID: hostID}, nil
+}
+
+func wsAuthError(err error) error {
+	var denial *auth.AuthorityDenial
+	if errors.As(err, &denial) {
+		if denial.StatusCode == 503 {
+			return ws.ErrUnavailable
+		}
+		return err
+	}
+	if errors.Is(err, auth.ErrUnavailable) {
+		return ws.ErrUnavailable
+	}
+	return err
 }

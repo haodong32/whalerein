@@ -68,7 +68,8 @@
     "node_unavailable",
     "selection_required",
     "instance_unavailable",
-    "approval_rejected"
+    "approval_rejected",
+    "quota_exhausted"
   ],
   "harnessTypes": {
     "ApprovalState": "Approval",
@@ -289,7 +290,6 @@
     "host/{host_id}/svc/self-status/reply",
     "host/{host_id}/device/{device_id}/event",
     "host/{host_id}/device/{device_id}/notice",
-    "host/{host_id}/device/{device_id}/ready",
     "host/{host_id}/device/{device_id}/command",
     "host/{host_id}/device/{device_id}/read",
     "host/{host_id}/device/{device_id}/heartbeat",

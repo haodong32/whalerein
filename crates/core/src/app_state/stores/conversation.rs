@@ -17,19 +17,57 @@ use crate::app_state::snapshot::{
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
     ApprovalItem, AttachmentSummary, ComposerCapabilities, ConversationAvailability,
     ConversationSnapshot, HistoryView, ItemState, LivePreview, LoadStatus, PreviewKind,
-    QueueItemAction, QueueItemView, QueueView, SessionRef, TimelineItem, WaitPhase, WaitView,
-    WatchView,
+    QueueItemAction, QueueItemView, QueueView, QuotaState, SessionRef, TimelineItem, WaitPhase,
+    WaitView, WatchView,
 };
 use crate::app_state::timeline::{
     apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
     prepend_history, reconcile_optimistic, replace_history, text_of,
 };
 
+/// One submission from this client, identified before the Host answers.
+type SendId = String;
+
+/// Lifecycle of one submission. Terminal entries stay in `sends` so an event
+/// that arrives late can still be attributed to the submission it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendState {
+    /// Submitted locally; no Host receipt has been applied yet. A retryable
+    /// failure stays here because the Host may still apply it.
+    Queued,
+    /// The Host accepted the submission.
+    Accepted,
+    /// The Host reported the submission settled. Its turn may keep running.
+    Settled,
+    /// A terminal local failure ended the submission.
+    Failed,
+    /// The Host rejected the submission.
+    Rejected,
+}
+
 #[derive(Debug, Clone)]
-struct InFlightSend {
+struct Send {
+    id: SendId,
+    /// Submission order. A later submission always wins the current turn.
+    sequence: u64,
     operation_id: Option<String>,
     delivery: AppDeliveryChoice,
     interrupt_after_send: bool,
+    state: SendState,
+    /// This submission alone projects a running turn until the Host answers.
+    optimistic: bool,
+    /// This submission already owned a turn; one submission starts at most one.
+    owns_turn: bool,
+}
+
+/// The session's executing turn, as far as this client can attribute it.
+#[derive(Debug, Clone, Default)]
+struct Turn {
+    /// The submission that started the current turn, when attributable. An
+    /// unset owner is a Host turn this client did not start.
+    owner: Option<SendId>,
+    /// The Host reports a turn in progress.
+    host_running: bool,
 }
 
 pub(crate) struct ConversationStore {
@@ -41,7 +79,10 @@ pub(crate) struct ConversationStore {
     availability: ConversationAvailability,
     agent_name: Option<String>,
     capabilities: Option<SessionCapabilities>,
-    running: bool,
+    turn: Turn,
+    /// Submissions for the open conversation, in submission order. Terminal
+    /// entries stay until `open`/`close` so a late event can be attributed.
+    sends: Vec<Send>,
     interrupting: bool,
     selected_delivery: Option<AppDeliveryChoice>,
     timeline: Vec<TimelineItem>,
@@ -53,7 +94,7 @@ pub(crate) struct ConversationStore {
     approvals: Vec<ApprovalInfo>,
     questions: QuestionView,
     command: AppCommandView,
-    in_flight_sends: std::collections::HashMap<String, InFlightSend>,
+    quota: Option<QuotaState>,
     history: HistoryView,
     history_continuation: Option<String>,
     watch: WatchView,
@@ -72,7 +113,8 @@ impl Default for ConversationStore {
             availability: ConversationAvailability::Live,
             agent_name: None,
             capabilities: None,
-            running: false,
+            turn: Turn::default(),
+            sends: Vec::new(),
             interrupting: false,
             selected_delivery: None,
             timeline: Vec::new(),
@@ -84,7 +126,7 @@ impl Default for ConversationStore {
             approvals: Vec::new(),
             questions: QuestionView::loading(),
             command: AppCommandView::default(),
-            in_flight_sends: std::collections::HashMap::new(),
+            quota: None,
             history: HistoryView::default(),
             history_continuation: None,
             watch: WatchView::default(),
@@ -103,10 +145,101 @@ impl ConversationStore {
         self.revision += 1;
     }
 
+    /// Derive the running state from the submissions this client owns and the
+    /// Host's latest report. Nothing assigns this flag directly.
+    pub(crate) fn running(&self) -> bool {
+        self.turn.host_running
+            || self.turn.owner.as_ref().is_some_and(|owner| {
+                self.sends.iter().any(|send| {
+                    &send.id == owner
+                        && !send.interrupt_after_send
+                        && matches!(send.state, SendState::Accepted | SendState::Settled)
+                })
+            })
+            || self.sends.iter().any(|send| send.optimistic)
+    }
+
+    fn send_index(&self, id: &str) -> Option<usize> {
+        self.sends.iter().position(|send| send.id == id)
+    }
+
+    fn newest_send(&self) -> Option<&Send> {
+        self.sends.iter().max_by_key(|send| send.sequence)
+    }
+
+    /// Only the newest submission may revise the session-wide banner.
+    fn is_newest_submission(&self, id: &str) -> bool {
+        self.newest_send().is_some_and(|send| send.id == id)
+    }
+
+    /// Only the newest turn-starting submission may own the turn.
+    fn is_newest_turn_send(&self, id: &str) -> bool {
+        self.sends
+            .iter()
+            .filter(|send| send.delivery != AppDeliveryChoice::Queue)
+            .max_by_key(|send| send.sequence)
+            .is_some_and(|send| send.id == id)
+    }
+
+    /// Give the running turn to one submission. An older submission never
+    /// takes the turn from a newer one, and a submission starts at most one.
+    fn claim_turn(&mut self, index: usize) {
+        let send = &self.sends[index];
+        if send.owns_turn
+            || send.delivery == AppDeliveryChoice::Queue
+            || send.interrupt_after_send
+            || !matches!(send.state, SendState::Accepted | SendState::Settled)
+        {
+            return;
+        }
+        let id = send.id.clone();
+        if !self.is_newest_turn_send(&id) {
+            return;
+        }
+        self.sends[index].owns_turn = true;
+        self.turn.owner = Some(id);
+    }
+
+    /// The Host reports no turn. The attributed turn is over, but a pending
+    /// optimistic submission may still start the next one.
+    fn clear_turn(&mut self) {
+        self.turn = Turn::default();
+    }
+
+    /// End the executing turn together with every local anticipation of it.
+    fn end_turn(&mut self) {
+        self.clear_turn();
+        for send in &mut self.sends {
+            send.optimistic = false;
+        }
+        if let Some(queue) = self.queue.as_mut() {
+            queue.running = false;
+        }
+    }
+
+    /// The Host committed this submission's user message. The submission left
+    /// the in-flight set even though its control receipt may still arrive.
+    fn settle_send(&mut self, client_id: &str) {
+        let Some(index) = self.send_index(client_id) else {
+            return;
+        };
+        let terminal = matches!(
+            self.sends[index].state,
+            SendState::Failed | SendState::Rejected
+        );
+        if self.sends[index].state == SendState::Queued {
+            self.sends[index].state = SendState::Settled;
+        }
+        self.sends[index].optimistic = false;
+        if !terminal {
+            self.claim_turn(index);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let is_live = self.availability == ConversationAvailability::Live;
-        let running = is_live && self.running;
+        let running = is_live && self.running();
         let mut composer: ComposerCapabilities = projection.composer(running);
         composer.interrupting = self.interrupting;
         composer.can_reconnect =
@@ -140,6 +273,7 @@ impl ConversationStore {
             approvals: self.approvals.iter().map(approval_item).collect(),
             questions: questions_view(&self.questions),
             command: self.command.clone(),
+            quota: self.quota,
             history,
             watch: self.watch.clone(),
             wait: self.wait.clone(),
@@ -162,12 +296,9 @@ impl ConversationStore {
         self.capabilities.as_ref()
     }
 
-    pub(crate) fn running(&self) -> bool {
-        self.running
-    }
-
     pub(crate) fn has_in_flight_send(&self, client_id: &str) -> bool {
-        self.in_flight_sends.contains_key(client_id)
+        self.send_index(client_id)
+            .is_some_and(|index| self.sends[index].state == SendState::Queued)
     }
 
     pub(crate) fn open(&mut self, session: &SessionRef) {
@@ -178,7 +309,8 @@ impl ConversationStore {
         self.availability = ConversationAvailability::Live;
         self.agent_name = None;
         self.capabilities = None;
-        self.running = false;
+        self.turn = Turn::default();
+        self.sends.clear();
         self.interrupting = false;
         self.selected_delivery = None;
         self.timeline.clear();
@@ -190,7 +322,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
-        self.in_flight_sends.clear();
+        self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView {
@@ -205,11 +337,8 @@ impl ConversationStore {
     fn stop_live_execution(&mut self) {
         self.watch.live = false;
         self.watch.reconnecting = false;
-        self.running = false;
+        self.end_turn();
         self.interrupting = false;
-        if let Some(queue) = self.queue.as_mut() {
-            queue.running = false;
-        }
     }
 
     pub(crate) fn open_failed(&mut self, error: AppError) {
@@ -264,9 +393,13 @@ impl ConversationStore {
         capabilities: Option<SessionCapabilities>,
         running: bool,
     ) {
-        let changed = self.capabilities != capabilities || self.running != running;
+        let changed = self.capabilities != capabilities || self.running() != running;
         self.capabilities = capabilities;
-        self.running = running;
+        if running {
+            self.turn.host_running = true;
+        } else {
+            self.clear_turn();
+        }
         if changed {
             self.bump();
         }
@@ -298,7 +431,7 @@ impl ConversationStore {
             ended: false,
             reconnecting: true,
         };
-        self.running = false;
+        self.end_turn();
         self.interrupting = false;
         self.preview = LivePreview::default();
         self.bump();
@@ -319,7 +452,7 @@ impl ConversationStore {
             ended: false,
             reconnecting: true,
         };
-        self.running = false;
+        self.end_turn();
         self.interrupting = false;
         self.preview = LivePreview::default();
         self.bump();
@@ -344,7 +477,10 @@ impl ConversationStore {
 
     pub(crate) fn set_delivery(&mut self, choice: AppDeliveryChoice) -> bool {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
-        if !projection.delivery_choices(self.running).contains(&choice) {
+        if !projection
+            .delivery_choices(self.running())
+            .contains(&choice)
+        {
             return false;
         }
         if self.selected_delivery != Some(choice) {
@@ -418,26 +554,30 @@ impl ConversationStore {
     fn apply_view_update(&mut self, session: &SessionRef, update: &ViewUpdate) -> Vec<LiveDelta> {
         match update {
             ViewUpdate::State(state) => {
-                let running = !matches!(
+                let host_running = !matches!(
                     state.run_phase,
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
-                let has_in_flight_turn_send = self.in_flight_sends.values().any(|send| {
-                    send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
-                });
-                let effective_running = running || has_in_flight_turn_send;
                 let approvals: Vec<ApprovalInfo> =
                     state.approvals.iter().map(approval_info).collect();
                 let recovered_live = self.restore_live_on_event();
+                let before_running = self.running();
+                if host_running {
+                    self.turn.host_running = true;
+                } else {
+                    // An idle Host ends the attributed turn, but a pending
+                    // optimistic submission may still start the next one.
+                    self.clear_turn();
+                }
+                let effective_running = self.running();
                 let cleared_preview = !effective_running && self.preview != LivePreview::default();
                 if cleared_preview {
                     self.preview = LivePreview::default();
                 }
-                let changed = self.running != effective_running
+                let changed = before_running != effective_running
                     || self.approvals != approvals
                     || recovered_live
                     || cleared_preview;
-                self.running = effective_running;
                 if let Some(queue) = self.queue.as_mut() {
                     queue.running = effective_running;
                 }
@@ -466,11 +606,14 @@ impl ConversationStore {
             } => {
                 let first = self.preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str());
                 let recovered_live = self.restore_live_on_event();
-                let started_running = !*incomplete && !self.running;
-                if started_running {
-                    self.running = true;
+                let before_running = self.running();
+                if !*incomplete {
+                    // Live output is an observed turn start even when an
+                    // accepted submission already claims the turn.
+                    self.turn.host_running = true;
                 }
                 let changed = apply_preview(&mut self.preview, update);
+                let started_running = !before_running && self.running();
                 if first || started_running || recovered_live {
                     self.bump();
                 }
@@ -505,12 +648,12 @@ impl ConversationStore {
                     .iter()
                     .any(|tool| tool.call_id == activity.id.call_id);
                 let recovered_live = self.restore_live_on_event();
-                let started_running =
-                    activity.state == crate::conversation::ToolState::Running && !self.running;
-                if started_running {
-                    self.running = true;
+                let before_running = self.running();
+                if activity.state == crate::conversation::ToolState::Running {
+                    self.turn.host_running = true;
                 }
                 apply_preview(&mut self.preview, update);
+                let started_running = !before_running && self.running();
                 if first || started_running || recovered_live {
                     self.bump();
                 }
@@ -562,7 +705,7 @@ impl ConversationStore {
                 if let Some(client_id) =
                     reconcile_optimistic(&mut self.timeline, item.clone(), delivery_id)
                 {
-                    self.in_flight_sends.remove(&client_id);
+                    self.settle_send(&client_id);
                 } else {
                     insert_committed(&mut self.timeline, item.clone());
                 }
@@ -576,16 +719,22 @@ impl ConversationStore {
                 deltas
             }
             ViewUpdate::AttemptEnded { attempt, outcome } => {
+                // Previews travel on the best-effort lane while end events use
+                // the reliable lane. A delayed end for an older attempt must
+                // not clear the preview or running state of a newer one.
+                if self
+                    .preview
+                    .attempt_id
+                    .as_deref()
+                    .is_some_and(|current| current != attempt.attempt_id)
+                {
+                    return Vec::new();
+                }
+                let was_running = self.running();
+                self.end_turn();
                 let preview_changed = apply_preview(&mut self.preview, update);
                 let had_preview = !self.preview.is_empty();
                 self.preview = LivePreview::default();
-                let was_running = self.running;
-                if was_running {
-                    self.running = false;
-                    if let Some(queue) = self.queue.as_mut() {
-                        queue.running = false;
-                    }
-                }
                 if !preview_changed && !had_preview && !was_running {
                     return Vec::new();
                 }
@@ -683,12 +832,15 @@ impl ConversationStore {
 
     pub(crate) fn apply_queue(&mut self, queue: &PendingQueue) {
         if queue.available {
-            let has_in_flight_turn_send = self.in_flight_sends.values().any(|send| {
-                send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
-            });
-            self.running = queue.running || has_in_flight_turn_send;
+            if queue.running {
+                self.turn.host_running = true;
+            } else {
+                // The queue snapshot reports no turn, so the attributed turn
+                // is over; a pending optimistic submission still projects one.
+                self.clear_turn();
+            }
         } else if queue.running {
-            self.running = true;
+            self.turn.host_running = true;
         }
         self.queue = Some(queue_view(queue));
         self.queue_status = LoadStatus::Ready;
@@ -790,7 +942,7 @@ impl ConversationStore {
     ) -> String {
         self.client_counter += 1;
         let new_id = format!("local-{}", self.client_counter);
-        let queues_behind_running_turn = delivery == AppDeliveryChoice::Queue && self.running;
+        let queues_behind_running_turn = delivery == AppDeliveryChoice::Queue && self.running();
         let client_id = if queues_behind_running_turn {
             // Messages queued behind an active turn live in PendingQueueStrip;
             // never insert a transient optimistic bubble into the transcript.
@@ -822,16 +974,25 @@ impl ConversationStore {
             error: None,
             reply_error: None,
         };
-        self.in_flight_sends.insert(
-            client_id.clone(),
-            InFlightSend {
-                operation_id: None,
-                delivery,
-                interrupt_after_send: false,
-            },
-        );
-        if delivery != AppDeliveryChoice::Queue {
-            self.running = true;
+        // A new attempt supersedes the previous quota block; it is set again
+        // only if Access refuses this submission as well.
+        self.quota = None;
+        let sequence = self.client_counter;
+        let send = Send {
+            id: client_id.clone(),
+            sequence,
+            operation_id: None,
+            delivery,
+            interrupt_after_send: false,
+            state: SendState::Queued,
+            optimistic: delivery != AppDeliveryChoice::Queue,
+            owns_turn: false,
+        };
+        match self.send_index(&client_id) {
+            // Retrying a failed text reuses its bubble, so it also replaces the
+            // old submission under the same identity with a newer sequence.
+            Some(index) => self.sends[index] = send,
+            None => self.sends.push(send),
         }
         self.bump();
         client_id
@@ -843,7 +1004,10 @@ impl ConversationStore {
         let before = self.timeline.len();
         self.timeline
             .retain(|item| item.item_id != item_id || item.state == ItemState::Committed);
-        self.in_flight_sends.remove(item_id);
+        if let Some(index) = self.send_index(item_id) {
+            self.sends[index].state = SendState::Failed;
+            self.sends[index].optimistic = false;
+        }
         if self.timeline.len() != before {
             self.bump();
         }
@@ -866,17 +1030,14 @@ impl ConversationStore {
             return false;
         }
         let mut deferred = false;
-        for send in self.in_flight_sends.values_mut() {
-            if send.delivery != AppDeliveryChoice::Queue {
+        for send in &mut self.sends {
+            if send.state == SendState::Queued && send.delivery != AppDeliveryChoice::Queue {
                 send.interrupt_after_send = true;
                 deferred = true;
             }
         }
         if deferred {
-            self.running = false;
-            if let Some(queue) = self.queue.as_mut() {
-                queue.running = false;
-            }
+            self.end_turn();
             self.bump();
             return false;
         }
@@ -890,33 +1051,41 @@ impl ConversationStore {
         if matches!(
             command_status(handle.status),
             AppCommandStatus::Accepted | AppCommandStatus::Settled
-        ) && self.running
+        ) && self.running()
         {
-            self.running = false;
-            if let Some(queue) = self.queue.as_mut() {
-                queue.running = false;
-            }
+            self.end_turn();
             self.bump();
         }
     }
 
     pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) -> bool {
         let status = command_status(handle.status);
-        let in_flight = if matches!(
+        let Some(index) = self.send_index(client_id) else {
+            // A submission this store no longer tracks owns no row and no turn.
+            return false;
+        };
+        let delivery = Some(self.sends[index].delivery);
+        let should_interrupt = self.sends[index].interrupt_after_send;
+        let newest = self.is_newest_submission(client_id);
+        let terminal = matches!(
             status,
             AppCommandStatus::Accepted | AppCommandStatus::Settled | AppCommandStatus::Rejected
-        ) {
-            self.in_flight_sends.remove(client_id)
-        } else {
-            self.in_flight_sends.get(client_id).cloned()
-        };
-        let delivery = in_flight
-            .as_ref()
-            .map(|send| send.delivery)
-            .or(self.command.delivery);
-        let should_interrupt = in_flight
-            .as_ref()
-            .is_some_and(|send| send.interrupt_after_send);
+        );
+        // A terminal submission never becomes live again; a late receipt may
+        // still reconcile its row, but it cannot revive the submission or its
+        // claim on the turn.
+        let failed = matches!(
+            self.sends[index].state,
+            SendState::Failed | SendState::Rejected
+        );
+        if terminal && !failed {
+            self.sends[index].state = match status {
+                AppCommandStatus::Accepted => SendState::Accepted,
+                AppCommandStatus::Settled => SendState::Settled,
+                _ => SendState::Rejected,
+            };
+            self.sends[index].optimistic = false;
+        }
         if let Some(message_id) = handle.message_id.as_deref().filter(|id| !id.is_empty()) {
             // A history page may already contain the committed message while
             // the optimistic bubble is still pending. Renaming the bubble in
@@ -969,23 +1138,24 @@ impl ConversationStore {
             status,
             AppCommandStatus::Accepted | AppCommandStatus::Settled
         ) && delivery != Some(AppDeliveryChoice::Queue);
-        if accepted_turn {
-            self.running = !should_interrupt;
-        } else if status == AppCommandStatus::Rejected && delivery != Some(AppDeliveryChoice::Queue)
-        {
-            self.running = self.in_flight_sends.values().any(|send| {
-                send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
-            });
+        if accepted_turn && !failed {
+            self.claim_turn(index);
         }
-        self.command = AppCommandView {
-            status,
-            command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
-            request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
-            message_id: handle.message_id.clone(),
-            delivery,
-            error: None,
-            reply_error: None,
-        };
+        // A settled command is already the newest submission's outcome. Any
+        // receipt that arrives later belongs to an older concurrent send (a
+        // newer send resets the banner in begin_send), so only the newest
+        // submission may revise it.
+        if newest && self.command.status != AppCommandStatus::Settled {
+            self.command = AppCommandView {
+                status,
+                command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+                request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+                message_id: handle.message_id.clone(),
+                delivery,
+                error: None,
+                reply_error: None,
+            };
+        }
         self.bump();
         accepted_turn && should_interrupt
     }
@@ -997,8 +1167,8 @@ impl ConversationStore {
         if self.command.request_id.is_none() {
             self.command.request_id = Some(operation_id.clone());
         }
-        if let Some(send) = self.in_flight_sends.get_mut(client_id) {
-            send.operation_id = Some(operation_id.clone());
+        if let Some(index) = self.send_index(client_id) {
+            self.sends[index].operation_id = Some(operation_id.clone());
         }
         if let Some(item) = self
             .timeline
@@ -1018,10 +1188,11 @@ impl ConversationStore {
             None
         };
         let client_id = target_op.and_then(|op| {
-            self.in_flight_sends
+            self.sends
                 .iter()
-                .find(|(_, send)| send.operation_id.as_deref() == Some(op))
-                .map(|(id, _)| id.clone())
+                .filter(|send| send.state == SendState::Queued)
+                .find(|send| send.operation_id.as_deref() == Some(op))
+                .map(|send| send.id.clone())
                 .or_else(|| {
                     self.timeline
                         .iter()
@@ -1071,12 +1242,20 @@ impl ConversationStore {
 
     pub(crate) fn fail_send(&mut self, client_id: &str, error: &AppError) {
         let terminal = !matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout);
-        let in_flight = if terminal {
-            self.in_flight_sends.remove(client_id)
-        } else {
-            self.in_flight_sends.get(client_id).cloned()
+        // Only a submission still awaiting its receipt may fail. An older
+        // failure that arrives after the Host accepted the submission owns a
+        // finished entry, so it changes neither the row nor the banner.
+        let Some(index) = self.send_index(client_id) else {
+            return;
         };
-        let mut changed = false;
+        if self.sends[index].state != SendState::Queued {
+            return;
+        }
+        if terminal {
+            self.sends[index].state = SendState::Failed;
+            self.sends[index].optimistic = false;
+        }
+        let newest = self.is_newest_submission(client_id);
         if let Some(item) = self
             .timeline
             .iter_mut()
@@ -1088,30 +1267,37 @@ impl ConversationStore {
                 } else {
                     ItemState::Uncertain
                 };
-                changed = true;
             }
         }
-        if let Some(send) = in_flight {
-            if terminal && send.delivery != AppDeliveryChoice::Queue {
-                self.running = self.in_flight_sends.values().any(|other| {
-                    other.delivery != AppDeliveryChoice::Queue && !other.interrupt_after_send
-                });
-            }
-            // Only overwrite the global command banner if no newer send has
-            // already settled it.
-            if self.command.status != AppCommandStatus::Settled {
-                self.command.status = if terminal {
-                    AppCommandStatus::Rejected
-                } else {
-                    AppCommandStatus::Uncertain
-                };
-                self.command.error = Some(error.clone());
-            }
-            changed = true;
+        // Only the newest submission and an unsettled banner may take the
+        // failure; an older concurrent send must not replace them.
+        if newest && self.command.status != AppCommandStatus::Settled {
+            self.command.status = if terminal {
+                AppCommandStatus::Rejected
+            } else {
+                AppCommandStatus::Uncertain
+            };
+            self.command.error = Some(error.clone());
         }
-        if changed {
-            self.bump();
+        self.bump();
+    }
+
+    /// A quota block stopped this submission. The attempt fails with the typed
+    /// quota error, the composer text returns as the draft (unless the user has
+    /// already typed something newer) and the retry time is exposed.
+    pub(crate) fn fail_send_quota(
+        &mut self,
+        client_id: &str,
+        error: &AppError,
+        retry_at_unix_ms: Option<u64>,
+        text: &str,
+    ) {
+        self.fail_send(client_id, error);
+        if self.draft.is_none() {
+            self.set_draft(Some(text.to_owned()));
         }
+        self.quota = Some(QuotaState { retry_at_unix_ms });
+        self.bump();
     }
 
     pub(crate) fn fail_command(&mut self, error: &AppError) {
@@ -1199,7 +1385,8 @@ impl ConversationStore {
         self.availability = ConversationAvailability::Live;
         self.agent_name = None;
         self.capabilities = None;
-        self.running = false;
+        self.turn = Turn::default();
+        self.sends.clear();
         self.interrupting = false;
         self.selected_delivery = None;
         self.timeline.clear();
@@ -1211,12 +1398,24 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
-        self.in_flight_sends.clear();
+        self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView::default();
         self.wait = WaitView::default();
         self.bump();
+    }
+
+    /// Close the open conversation only when its Host was removed by a Cloud
+    /// account change. Locally paired Hosts stay open.
+    pub(crate) fn close_if_host_in(&mut self, removed_hosts: &[String]) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| removed_hosts.iter().any(|host| host == &session.host_id))
+        {
+            self.close();
+        }
     }
 
     /// Mark one native wait active; the wait id is informational.
@@ -1982,6 +2181,307 @@ mod tests {
     }
 
     #[test]
+    fn a_late_acceptance_does_not_overwrite_a_settled_command() {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert_eq!(store.command_status(), AppCommandStatus::Settled);
+
+        // An older concurrent send can report HostAccepted after the newer
+        // one has already settled. That receipt belongs to the older bubble
+        // and must not replace the settled command banner.
+        store.apply_send_receipt(
+            &older,
+            &CommandHandle {
+                request_id: "req-old".into(),
+                command_id: "cmd-old".into(),
+                status: OnlineStatus::HostAccepted,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert_eq!(snapshot.command.command_id.as_deref(), Some("cmd-new"));
+        assert_eq!(snapshot.command.message_id.as_deref(), Some("m-new"));
+    }
+
+    fn settled_newer_turn() -> (ConversationStore, String) {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+        (store, older)
+    }
+
+    #[test]
+    fn a_late_failure_does_not_end_a_newer_settled_turn() {
+        let (mut store, older) = settled_newer_turn();
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert!(
+            snapshot.running,
+            "a failure for an older send must not clear the newer settled turn"
+        );
+    }
+
+    #[test]
+    fn a_late_rejection_does_not_end_a_newer_settled_turn() {
+        let (mut store, older) = settled_newer_turn();
+        store.apply_send_receipt(
+            &older,
+            &CommandHandle {
+                request_id: "req-old".into(),
+                command_id: "cmd-old".into(),
+                status: OnlineStatus::Rejected,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert!(
+            snapshot.running,
+            "a rejection for an older send must not clear the newer settled turn"
+        );
+    }
+
+    #[test]
+    fn an_older_failure_still_clears_after_a_queued_send_settles() {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Queue);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        assert!(
+            !store.snapshot().running,
+            "a queued newer send must not keep a failed running send active"
+        );
+    }
+
+    #[test]
+    fn a_queued_send_does_not_disable_the_settled_turn_guard() {
+        let (mut store, older) = settled_newer_turn();
+        let _queued = store.begin_send("third", 5, AppDeliveryChoice::Queue);
+        assert!(store.snapshot().running);
+
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        assert!(
+            store.snapshot().running,
+            "a queued send must not let an older failure clear the settled turn"
+        );
+    }
+
+    #[test]
+    fn an_attempt_end_clears_the_active_turn_guard() {
+        let mut store = opened();
+        let first = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &first,
+            &CommandHandle {
+                request_id: "req-first".into(),
+                command_id: "cmd-first".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-first".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "attempt-first".into(),
+            },
+            outcome: crate::conversation::AttemptOutcome::Committed,
+        }));
+        assert!(!store.snapshot().running);
+
+        let next = store.begin_send("next", 4, AppDeliveryChoice::Steer);
+        store.fail_send(&next, &AppError::from_code("conflict"));
+        assert!(
+            !store.snapshot().running,
+            "an ended turn must not protect a later failed send"
+        );
+    }
+
+    #[test]
+    fn a_late_receipt_for_an_older_send_cannot_restart_a_newer_ended_turn() {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "attempt-new".into(),
+            },
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "new output".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        assert!(store.snapshot().running);
+
+        // A delayed end for an older attempt belongs to that attempt, not to
+        // the newer turn that is streaming now.
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "attempt-old".into(),
+            },
+            outcome: crate::conversation::AttemptOutcome::Committed,
+        }));
+        assert!(
+            store.snapshot().running,
+            "a stale attempt end must not stop the newer turn"
+        );
+
+        // The newer turn then ends for real.
+        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "attempt-new".into(),
+            },
+            outcome: crate::conversation::AttemptOutcome::Committed,
+        }));
+        assert!(!store.snapshot().running, "the newer turn ended");
+
+        // Delayed control receipts for the older concurrent send arrive after
+        // the newer turn ended. They may update only that older submission;
+        // they must not restart the session or move the command banner back.
+        for status in [OnlineStatus::HostAccepted, OnlineStatus::Succeeded] {
+            store.apply_send_receipt(
+                &older,
+                &CommandHandle {
+                    request_id: "req-old".into(),
+                    command_id: "cmd-old".into(),
+                    status,
+                    message_id: (status == OnlineStatus::Succeeded).then(|| "m-old".into()),
+                    delivery_id: None,
+                    model_selection: None,
+                    lifecycle_receipt: None,
+                    question_receipt: None,
+                },
+            );
+            let snapshot = store.snapshot();
+            assert!(
+                !snapshot.running,
+                "a late {status:?} for an older send must not restart the newer ended turn"
+            );
+            assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+            assert_eq!(snapshot.command.command_id.as_deref(), Some("cmd-new"));
+            assert_eq!(snapshot.command.message_id.as_deref(), Some("m-new"));
+        }
+    }
+
+    #[test]
+    fn an_older_send_outcome_cannot_replace_a_newer_pending_command_banner() {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let _newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
+
+        // The newer submission owns the banner while it is still pending.
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.command.status,
+            AppCommandStatus::Submitted,
+            "an older send's failure must not replace the newer submission's banner"
+        );
+        assert!(snapshot.command.error.is_none());
+        assert_eq!(
+            snapshot.timeline[0].state,
+            ItemState::Failed,
+            "the older submission still owns its own row"
+        );
+
+        // A late settlement for that older submission cannot take the banner
+        // from the newer pending submission either.
+        store.apply_send_receipt(
+            &older,
+            &CommandHandle {
+                request_id: "req-old".into(),
+                command_id: "cmd-old".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-old".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Submitted);
+        assert!(snapshot.command.command_id.is_none());
+        assert!(snapshot.command.message_id.is_none());
+        assert!(snapshot.running);
+    }
+
+    #[test]
     fn an_earlier_send_failure_still_marks_its_bubble_failed_after_a_newer_send_settles() {
         let mut store = opened();
         let first = store.begin_send("first", 3, AppDeliveryChoice::Queue);
@@ -2293,6 +2793,45 @@ mod tests {
         let deltas = store.apply_event(&conversation(ViewUpdate::Reset));
         assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
         assert!(store.snapshot().preview.is_empty());
+    }
+
+    #[test]
+    fn stale_attempt_end_does_not_clear_a_newer_preview() {
+        let mut store = opened();
+        let old = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "attempt-old".into(),
+        };
+        let current = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "attempt-new".into(),
+        };
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: current,
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "new output".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        assert!(store.snapshot().running);
+
+        // Previews are best-effort while control updates are reliable, so an
+        // end for an older attempt can arrive after a newer attempt starts.
+        let deltas = store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: old,
+            outcome: crate::conversation::AttemptOutcome::Interrupted,
+        }));
+
+        assert!(
+            deltas.is_empty(),
+            "a stale attempt end must not be projected to the shell"
+        );
+        let snapshot = store.snapshot();
+        assert!(snapshot.running);
+        assert_eq!(snapshot.preview.attempt_id.as_deref(), Some("attempt-new"));
+        assert_eq!(snapshot.preview.blocks.len(), 1);
+        assert!(!snapshot.preview.incomplete);
     }
 
     #[test]

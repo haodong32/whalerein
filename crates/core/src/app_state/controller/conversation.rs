@@ -60,9 +60,10 @@ impl AppController {
     }
 
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
-        let generation = self
-            .shared
-            .mutate_mut(|state| state.session_list.begin_load(host_id));
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
+            (token, state.session_list.begin_load(host_id))
+        });
         match self.shared.backend.load_sessions(host_id).await {
             Ok(list) => {
                 let mut seen_marks = self
@@ -100,7 +101,7 @@ impl AppController {
                         }
                     }
                 }
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_list
                         .apply(generation, host_id, &list, &seen_marks);
@@ -109,8 +110,9 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_list.fail(generation, error.clone()));
+                self.shared.commit(&token, |state| {
+                    state.session_list.fail(generation, error.clone());
+                });
                 Err(error)
             }
         }
@@ -124,13 +126,13 @@ impl AppController {
             state.conversation.generation()
         });
         let key = session.key();
-        let (title, agent_name, seen_at) = {
+        let (title, agent_name, seen_at, running) = {
             let state = self.shared.state.lock().expect("app state");
-            let row =
-                state.session_list.snapshot().rows.into_iter().find(|row| {
-                    row.host_id == session.host_id && row.session_id == session.session_id
-                });
+            let row = state
+                .session_list
+                .row(&session.host_id, &session.session_id);
             let seen_at = row.as_ref().map_or(0, |row| row.updated_at_unix_ms);
+            let running = row.as_ref().is_some_and(|row| row.running);
             let title = row
                 .as_ref()
                 .map(|row| row.title.clone())
@@ -147,7 +149,7 @@ impl AppController {
                     })
                 })
                 .map(|agent| agent.name);
-            (title, agent_name, seen_at)
+            (title, agent_name, seen_at, running)
         };
         if seen_at > 0 {
             self.shared.update(|state| {
@@ -180,7 +182,10 @@ impl AppController {
             if !state.conversation.is_current(generation, session) {
                 return false;
             }
-            state.conversation.apply_capabilities(capabilities, false);
+            // The session list already knows whether this session is running.
+            // Keep that guard until the live State event arrives so a running
+            // session never briefly offers start-if-idle.
+            state.conversation.apply_capabilities(capabilities, running);
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
@@ -604,14 +609,42 @@ impl AppController {
                 Ok(())
             }
             Err(error) => {
+                // A quota block is the one submission failure that carries a
+                // retry time and keeps the composer text: Core never retries
+                // it by itself, and the user loses nothing they typed.
+                let quota_retry_at = match &error {
+                    crate::api::CoreError::QuotaExhausted { retry_after_ms, .. } => {
+                        Some(retry_after_ms.map(|ms| {
+                            u64::try_from(now.max(0))
+                                .unwrap_or(0)
+                                .saturating_add(u64::from(ms))
+                        }))
+                    }
+                    _ => None,
+                };
                 let error = AppError::from(error);
-                self.shared.update(|state| {
-                    if state.conversation.session() == Some(&session)
-                        && state.conversation.has_in_flight_send(&client_id)
+                let kept_draft = self.shared.mutate_mut(|state| {
+                    if state.conversation.session() != Some(&session)
+                        || !state.conversation.has_in_flight_send(&client_id)
                     {
-                        state.conversation.fail_send(&client_id, &error);
+                        return false;
+                    }
+                    match quota_retry_at {
+                        Some(retry_at) => {
+                            state
+                                .conversation
+                                .fail_send_quota(&client_id, &error, retry_at, text);
+                            true
+                        }
+                        None => {
+                            state.conversation.fail_send(&client_id, &error);
+                            false
+                        }
                     }
                 });
+                if kept_draft {
+                    let _ = self.shared.backend.save_draft(&session.key(), text).await;
+                }
                 Err(error)
             }
         }

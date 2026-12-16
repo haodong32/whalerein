@@ -26,6 +26,7 @@ use crate::app_state::observer::{
     AppEvent, AppEventReceiver, AppObserver, ObserverHub, SubscriptionHandle,
 };
 use crate::app_state::policy::resolve_delivery;
+use crate::app_state::scope::ScopeToken;
 use crate::app_state::snapshot::{
     AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus, AppDeliveryChoice,
     AppMessageRead, AppMessageReference, AppRetainedOperation, AppSendReply, AppSessionDetail,
@@ -314,6 +315,30 @@ impl Shared {
 
     fn identity_child_token(&self) -> CancellationToken {
         self.scopes.lock().expect("scope tokens").identity_child()
+    }
+
+    /// Capture a result token scoped to the current identity only.
+    fn identity_scope(&self) -> ScopeToken {
+        let state = self.state.lock().expect("app state");
+        state.identity_scope()
+    }
+
+    /// Apply one asynchronous result after validating its scope token.
+    ///
+    /// This is the single commit entry point for scoped results: a result
+    /// started before an identity reset or a Cloud account change is dropped
+    /// without mutating a store or publishing a snapshot.
+    fn commit<T>(&self, token: &ScopeToken, change: impl FnOnce(&mut AppState) -> T) -> Option<T> {
+        let (value, snapshots) = self.mutate(|state| {
+            if !state.scope_accepts(token) {
+                return None;
+            }
+            Some(change(state))
+        });
+        if value.is_some() {
+            self.publish(snapshots, Vec::new());
+        }
+        value
     }
 
     /// Cancel every identity-scoped background task (observation, host
@@ -888,32 +913,35 @@ impl Shared {
 
     fn apply_attachment_progress(
         &self,
+        token: &ScopeToken,
         session: &SessionRef,
         attachment_ref: &str,
         generation: u64,
         progress: DownloadProgress,
     ) {
-        let (transfer, snapshots) = self.mutate(|state| {
-            if !state.attachments.is_active(session, attachment_ref)
-                || !state
-                    .attachments
-                    .is_current_generation(session, attachment_ref, generation)
-            {
-                return None;
-            }
-            state.attachments.progress(
-                session,
-                attachment_ref,
-                generation,
-                progress.received,
-                progress.total,
-            );
-            state.attachments.get(session, attachment_ref).cloned()
-        });
+        let transfer = self
+            .commit(token, |state| {
+                if !state.attachments.is_active(session, attachment_ref)
+                    || !state
+                        .attachments
+                        .is_current_generation(session, attachment_ref, generation)
+                {
+                    return None;
+                }
+                state.attachments.progress(
+                    session,
+                    attachment_ref,
+                    generation,
+                    progress.received,
+                    progress.total,
+                );
+                state.attachments.get(session, attachment_ref).cloned()
+            })
+            .flatten();
         if let Some(transfer) = transfer {
             self.attachment_changed.notify_waiters();
             self.publish(
-                snapshots,
+                Vec::new(),
                 vec![LiveDelta::TransferProgress {
                     session: session.clone(),
                     attachment_ref: attachment_ref.to_owned(),
@@ -927,6 +955,7 @@ impl Shared {
 
     fn finish_download(
         &self,
+        token: &ScopeToken,
         session: &SessionRef,
         attachment_ref: &str,
         generation: u64,
@@ -943,36 +972,38 @@ impl Shared {
                 _ => return,
             }
         }
-        let (state_after, snapshots) = self.mutate(|state| match result {
-            Ok(outcome) => {
-                if !state
-                    .attachments
-                    .complete(session, attachment_ref, generation, &outcome)
-                {
-                    return None;
+        let state_after = self
+            .commit(token, |state| match result {
+                Ok(outcome) => {
+                    if !state
+                        .attachments
+                        .complete(session, attachment_ref, generation, &outcome)
+                    {
+                        return None;
+                    }
+                    state.attachments.get(session, attachment_ref).cloned()
                 }
-                state.attachments.get(session, attachment_ref).cloned()
-            }
-            Err(error) => {
-                let app_error = AppError::from(error);
-                let applied = if app_error.code == ErrorCode::Cancelled {
-                    state
-                        .attachments
-                        .cancel_generation(session, attachment_ref, generation)
-                } else {
-                    state
-                        .attachments
-                        .fail(session, attachment_ref, generation, app_error)
-                };
-                applied
-                    .then(|| state.attachments.get(session, attachment_ref).cloned())
-                    .flatten()
-            }
-        });
+                Err(error) => {
+                    let app_error = AppError::from(error);
+                    let applied = if app_error.code == ErrorCode::Cancelled {
+                        state
+                            .attachments
+                            .cancel_generation(session, attachment_ref, generation)
+                    } else {
+                        state
+                            .attachments
+                            .fail(session, attachment_ref, generation, app_error)
+                    };
+                    applied
+                        .then(|| state.attachments.get(session, attachment_ref).cloned())
+                        .flatten()
+                }
+            })
+            .flatten();
         if let Some(transfer) = state_after {
             self.attachment_changed.notify_waiters();
             self.publish(
-                snapshots,
+                Vec::new(),
                 vec![LiveDelta::TransferProgress {
                     session: session.clone(),
                     attachment_ref: attachment_ref.to_owned(),

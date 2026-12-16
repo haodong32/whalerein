@@ -68,6 +68,8 @@ func clientError(err error) error {
 		return errors.Join(ErrNotFound, err)
 	case errors.Is(err, store.ErrConflict):
 		return errors.Join(ErrConflict, err)
+	case errors.Is(err, store.ErrUnavailable), errors.Is(err, store.ErrStorageFull):
+		return errors.Join(ErrUnavailable, err)
 	default:
 		return err
 	}

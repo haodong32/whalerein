@@ -128,6 +128,23 @@ fn emits_stable_json_error_shape_for_failed_outcomes() {
 }
 
 #[test]
+fn rendered_error_messages_sanitize_control_sequences() {
+    let message = "bad\u{1b}[31mvalue\nnext";
+    let outcome = CliOutcome::local_failure(&command(), "invalid_argument", message, 2);
+    let rendered = outcome.render();
+    assert!(
+        !rendered.contains('\u{1b}'),
+        "ANSI sequence leaked into rendered error: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("\\n"),
+        "newline was not escaped: {rendered:?}"
+    );
+    assert!(rendered.ends_with("(invalid_argument)\n"), "{rendered:?}");
+    assert_eq!(outcome.to_json()["error"]["message"], message);
+}
+
+#[test]
 fn maps_core_error_to_cli_error_outcome() {
     let outcome = core_error_outcome(&command(), whalerein_core::CoreError::HostOffline);
     assert_eq!(outcome.command, "host.list");

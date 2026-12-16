@@ -730,4 +730,131 @@ mod tests {
         assert!(channel_counts_by_source(&[]).is_empty());
         assert!(watch_counts_by_source(&[]).is_empty());
     }
+
+    #[test]
+    fn snapshot_wire_names_are_stable_for_every_display_enum() {
+        for (layer, wire) in [
+            (ErrorLayer::Runtime, "runtime"),
+            (ErrorLayer::Store, "store"),
+            (ErrorLayer::Cloud, "cloud"),
+            (ErrorLayer::Adapter, "adapter"),
+            (ErrorLayer::Router, "router"),
+            (ErrorLayer::Transport, "transport"),
+            (ErrorLayer::Health, "health"),
+            (ErrorLayer::Observe, "observe"),
+            (ErrorLayer::Other, "other"),
+        ] {
+            assert_eq!(layer.as_str(), wire);
+            assert_eq!(layer.to_string(), wire);
+            assert_eq!(serde_json::to_value(layer).unwrap(), wire);
+        }
+        for (state, wire) in [
+            (CloudState::Disabled, "disabled"),
+            (CloudState::Connecting, "connecting"),
+            (CloudState::Ready, "ready"),
+            (CloudState::Degraded, "degraded"),
+            (CloudState::Stopped, "stopped"),
+        ] {
+            assert_eq!(state.as_str(), wire);
+            assert_eq!(state.to_string(), wire);
+            assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        }
+        for (state, wire) in [
+            (SourceState::Attached, "attached"),
+            (SourceState::Connecting, "connecting"),
+            (SourceState::Offline, "offline"),
+            (SourceState::Failed, "failed"),
+            (SourceState::Stale, "stale"),
+        ] {
+            assert_eq!(state.as_str(), wire);
+            assert_eq!(state.to_string(), wire);
+            assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        }
+        for (state, wire) in [
+            (ChannelState::Open, "open"),
+            (ChannelState::Closing, "closing"),
+            (ChannelState::Closed, "closed"),
+            (ChannelState::Failed, "failed"),
+        ] {
+            assert_eq!(state.as_str(), wire);
+            assert_eq!(state.to_string(), wire);
+            assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        }
+        for (state, wire) in [
+            (WatchState::Active, "active"),
+            (WatchState::Replaced, "replaced"),
+            (WatchState::Closed, "closed"),
+            (WatchState::Failed, "failed"),
+        ] {
+            assert_eq!(state.as_str(), wire);
+            assert_eq!(state.to_string(), wire);
+            assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn a_new_snapshot_starts_at_schema_two_with_no_sampled_start() {
+        let snapshot = RuntimeSnapshot::new(
+            BuildInfo::current(),
+            CloudStatus::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_connected_clients(2);
+        assert_eq!(snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION);
+        assert!(snapshot.generated_at_unix_ms > 0);
+        assert_eq!(snapshot.started_at_unix_ms, 0);
+        assert_eq!(snapshot.connected_clients, 2);
+        assert_eq!(BuildInfo::default(), BuildInfo::current());
+    }
+
+    #[test]
+    fn conflicting_and_unstable_availability_project_as_failed() {
+        assert_eq!(
+            source_state(false, Availability::Conflict),
+            SourceState::Failed
+        );
+        assert_eq!(
+            source_state(false, Availability::IdentityUnstable),
+            SourceState::Failed
+        );
+    }
+
+    #[test]
+    fn only_open_channels_and_active_watches_form_the_host_source_row() {
+        let channel = ChannelSummary {
+            id: "channel-1".into(),
+            source: HOST_SOURCE.into(),
+            state: ChannelState::Open,
+            watches: 1,
+            opened_unix_ms: 1,
+            last_activity_unix_ms: None,
+        };
+        let watch = WatchSummary {
+            id: "watch-1".into(),
+            channel: "channel-1".into(),
+            source: HOST_SOURCE.into(),
+            state: WatchState::Active,
+            replacements: 0,
+            started_unix_ms: 1,
+        };
+        let row = host_source_status(std::slice::from_ref(&channel), std::slice::from_ref(&watch))
+            .expect("the host owns one live channel and watch");
+        assert_eq!(row.product, HOST_SOURCE);
+        assert_eq!(row.channels, 1);
+        assert_eq!(row.watches, 1);
+        assert_eq!(row.sessions, 0);
+        assert!(host_source_status(&[], &[]).is_none());
+        let closed = ChannelSummary {
+            state: ChannelState::Closed,
+            ..channel
+        };
+        let replaced = WatchSummary {
+            state: WatchState::Replaced,
+            ..watch
+        };
+        assert!(host_source_status(&[closed], &[replaced]).is_none());
+    }
 }

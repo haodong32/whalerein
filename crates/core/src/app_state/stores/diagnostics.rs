@@ -4,10 +4,13 @@ use crate::api::{DiagnosticsSnapshot as CoreDiagnostics, ExportManifest};
 
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{AppDiagnosticsHost, DiagnosticsSnapshot};
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
 #[derive(Default)]
 pub(crate) struct DiagnosticsStore {
     revision: u64,
+    /// Fences captured reports against newer reads and explicit clears.
+    read: OpFence,
     loading: bool,
     error: Option<AppError>,
     capture_id: Option<String>,
@@ -53,10 +56,30 @@ impl DiagnosticsStore {
         }
     }
 
-    pub(crate) fn begin_refresh(&mut self) {
+    pub(crate) fn begin_read(&mut self) -> OpToken {
+        self.read.begin()
+    }
+
+    pub(crate) fn begin_refresh(&mut self) -> OpToken {
+        let token = self.read.begin();
         self.loading = true;
         self.error = None;
         self.bump();
+        token
+    }
+
+    pub(crate) fn apply_read(&mut self, token: OpToken, capture: &CoreDiagnostics) {
+        if !self.read.accepts(token) {
+            return;
+        }
+        self.apply(capture);
+    }
+
+    pub(crate) fn fail_read(&mut self, token: OpToken, error: AppError) {
+        if !self.read.accepts(token) {
+            return;
+        }
+        self.fail(error);
     }
 
     pub(crate) fn apply(&mut self, capture: &CoreDiagnostics) {
@@ -107,6 +130,7 @@ impl DiagnosticsStore {
 
     /// Drop the retained capture after Core cleared its journal.
     pub(crate) fn clear(&mut self) {
+        self.read.invalidate();
         self.loading = false;
         self.error = None;
         self.capture_id = None;

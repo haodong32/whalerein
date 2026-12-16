@@ -418,6 +418,44 @@ func TestNextNodeSequenceIsDurableAndMonotonic(t *testing.T) {
 	}
 }
 
+func TestNextNodeSequenceAtUsesWallClockFloorAndPersists(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/access.db"
+	data, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	floor := time.UnixMilli(1_700_000_000_000)
+	cases := []struct {
+		at   time.Time
+		want uint64
+	}{
+		{floor, uint64(floor.UnixMilli())},
+		{floor.Add(-time.Minute), uint64(floor.UnixMilli() + 1)},
+	}
+	for _, tc := range cases {
+		got, err := data.NextNodeSequenceAt(ctx, tc.at)
+		if err != nil || got != tc.want {
+			t.Fatalf("sequence at %v = %d %v, want %d", tc.at, got, err, tc.want)
+		}
+	}
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reopened.NextNodeSequenceAt(ctx, floor.Add(-time.Minute)); err != nil || got != uint64(floor.UnixMilli()+2) {
+		t.Fatalf("reopened sequence = %d %v, want %d", got, err, floor.UnixMilli()+2)
+	}
+}
+
 func TestCorruptStorageFailsBeforeServing(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir() + "/access.db"

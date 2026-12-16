@@ -281,6 +281,61 @@ async fn a_retransmitted_hello_restarts_the_pending_handshake() {
     );
 }
 
+#[tokio::test]
+async fn offline_presence_fences_a_pending_device_handshake() {
+    let (_hub, router, mut device) = fixture().await;
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let opening = router
+        .handle(request(
+            "offline-open",
+            RequestKind::Handshake,
+            &device,
+            hello,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        opening.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{opening:?}"
+    );
+
+    router.release_device(&device.id);
+
+    device.finish(&opening.result_body);
+    let finish = {
+        let mut message = vec![0u8; 12288];
+        let len = device.handshake.write_message(&[], &mut message).unwrap();
+        message.truncate(len);
+        message
+    };
+    device.complete();
+    let done = router
+        .handle(request(
+            "offline-finish",
+            RequestKind::Handshake,
+            &device,
+            finish,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        whalerein_proto::OnlineStatus::Rejected as i32,
+        "{done:?}"
+    );
+    assert_eq!(
+        done.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+    assert_eq!(router.channel_registry.connected_client_count(), 0);
+
+    // A fresh handshake after the Device reconnects is still accepted.
+    establish(&router, &mut device).await;
+    assert_eq!(router.channel_registry.connected_client_count(), 1);
+}
+
 fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostRequest {
     HostRequest {
         request_id: id.into(),
@@ -8126,4 +8181,259 @@ fn result_object_expires_at_never_outlives_parent_request_deadline() {
         super::result_object_expires_at(0, now),
         now + super::RESULT_OBJECT_FALLBACK_TTL_MS
     );
+}
+
+#[tokio::test]
+async fn encrypted_requests_reject_missing_body_device_and_proof_context() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+
+    // A non-referenced request must carry an encrypted body.
+    let empty = router
+        .handle(request(
+            "enc-empty",
+            RequestKind::Query,
+            &device,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        empty.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
+    // The scope check allows an empty device id, but the encrypted lane needs
+    // a real Device identity.
+    let mut no_device = request("enc-no-device", RequestKind::Query, &device, vec![1, 2, 3]);
+    no_device.device_id.clear();
+    let rejected = router.handle(no_device).await.unwrap();
+    assert_eq!(
+        rejected.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
+    // A managed session that expects a proof needs a staged authority.
+    let mut proof = request(
+        "enc-proof-empty",
+        RequestKind::Query,
+        &device,
+        vec![1, 2, 3],
+    );
+    proof.proof_expected = true;
+    let denied = router.handle(proof).await.unwrap();
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+
+    let mut unknown = request(
+        "enc-proof-unknown",
+        RequestKind::Query,
+        &device,
+        vec![1, 2, 3],
+    );
+    unknown.proof_expected = true;
+    unknown.device_session_id = "missing-session".into();
+    let denied = router.handle(unknown).await.unwrap();
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn session_proofs_require_an_unexpired_matching_authority() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let now = crate::util::now_unix_ms();
+
+    let mut expired = request("proof-expired", RequestKind::Query, &device, vec![1, 2, 3]);
+    expired.proof_expected = true;
+    expired.device_session_id = "expired-session".into();
+    router.session_authorities.lock().unwrap().insert(
+        "expired-session".into(),
+        scoped_authority("expired-session", PHONE, now - 1),
+    );
+    let denied = router.handle(expired).await.unwrap();
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+
+    let mut unrouted = request("proof-no-route", RequestKind::Query, &device, vec![1, 2, 3]);
+    unrouted.proof_expected = true;
+    unrouted.device_session_id = "live-session".into();
+    router.session_authorities.lock().unwrap().insert(
+        "live-session".into(),
+        scoped_authority("live-session", PHONE, now + 60_000),
+    );
+    let denied = router.handle(unrouted).await.unwrap();
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+
+    // A route exists, but the staged authority was issued for another
+    // workspace/issuer/audience, so it can never authorize this session.
+    router.set_cloud_route(super::CloudRoute {
+        service: "service".into(),
+        environment: "production".into(),
+        node_id: "node".into(),
+        incarnation: "1".into(),
+        generation: 1,
+        workspace_id: "ws".into(),
+        issuer: "https://cloud.example".into(),
+        audience: "https://access.example".into(),
+    });
+    let mut mismatched = request("proof-scope", RequestKind::Query, &device, vec![1, 2, 3]);
+    mismatched.proof_expected = true;
+    mismatched.device_session_id = "live-session".into();
+    let denied = router.handle(mismatched).await.unwrap();
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_replayed_encrypted_frames_are_rejected() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+
+    let malformed = router
+        .handle(request(
+            "enc-malformed",
+            RequestKind::Query,
+            &device,
+            vec![9, 9, 9],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        malformed.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad(&device, "enc-replay", expires);
+    let frame = device.seal(
+        &aad,
+        &RequestPayload {
+            payload: Some(request_payload::Payload::Ping(Ping {
+                client_time_unix_ms: 1,
+            })),
+        },
+    );
+    let body = frame.encode_to_vec();
+    let mut first = request("enc-replay", RequestKind::Query, &device, body.clone());
+    first.expires_at_unix_ms = expires;
+    let result = router.handle(first).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let mut replay = request("enc-replay", RequestKind::Query, &device, body);
+    replay.expires_at_unix_ms = expires;
+    let result = router.handle(replay).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    assert_eq!(result.error_message, "duplicate or stale frame");
+}
+
+#[tokio::test]
+async fn runtime_snapshot_projects_sources_channels_and_connected_clients() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let response = query(
+        &router,
+        &mut device,
+        "q-runtime-snapshot",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetRuntimeSnapshot(
+                Default::default(),
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::RuntimeSnapshot(view) = response.payload.unwrap() else {
+        panic!("runtime snapshot response expected");
+    };
+    let snapshot = crate::runtime::RuntimeSnapshot::from_json(&view.snapshot).unwrap();
+    assert_eq!(snapshot.connected_clients, 1);
+    assert!(snapshot.started_at_unix_ms > 0);
+    assert!(snapshot
+        .sources
+        .iter()
+        .any(|source| source.product == "synthetic"));
+    // Channel ids are Host-local and projected anonymously on the wire.
+    assert!(snapshot
+        .channels
+        .iter()
+        .all(|channel| channel.id.starts_with("channel-")));
+    assert!(snapshot
+        .watches
+        .iter()
+        .all(|watch| watch.id.starts_with("watch-")));
+}
+
+#[tokio::test]
+async fn cloud_disconnect_history_records_urgent_and_stable_windows() {
+    let (_hub, router, _device) = fixture().await;
+    // The very first loss happens while the link is still connecting, so it
+    // records history without degrading a link that was never ready.
+    router.note_cloud_lost();
+    assert_eq!(router.recent_disconnect_count(), 1);
+
+    router.note_cloud_ready();
+    router.note_cloud_lost();
+    assert_eq!(router.recent_disconnect_count(), 2);
+
+    let notifier = router.disconnect_notifier();
+    let waiter = tokio::spawn(async move { notifier.notified().await });
+    tokio::task::yield_now().await;
+    router.note_cloud_lost();
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("three rapid disconnects wake the urgent route check")
+        .unwrap();
+
+    // A link that stays ready for a minute clears the stale history so a
+    // sleep/wake cycle never triggers a later urgent migration.
+    router.note_cloud_ready();
+    *router
+        .ready_since
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(std::time::Instant::now() - Duration::from_secs(61));
+    assert_eq!(router.recent_disconnect_count(), 0);
+    assert_eq!(router.connected_client_count(), 0);
+}
+
+#[tokio::test]
+async fn a_rejected_publish_ack_is_recorded_as_a_transport_diagnostic() {
+    use crate::observe::Diagnostics;
+
+    let (_hub, router, _device) = fixture().await;
+    let diagnostics = Arc::new(Diagnostics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
+
+    assert!(
+        !crate::transport::ws::note_publish_rejected(&router, 0),
+        "a success ACK is not a rejection"
+    );
+    assert_eq!(diagnostics.len(), 0);
+
+    assert!(crate::transport::ws::note_publish_rejected(&router, 1));
+    let recent = diagnostics.recent();
+    assert_eq!(
+        recent.len(),
+        1,
+        "the rejection must be visible, not only logged"
+    );
+    assert_eq!(recent[0].code, "transport_publish_rejected");
 }

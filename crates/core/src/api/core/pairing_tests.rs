@@ -555,7 +555,8 @@ async fn old_async_cleanup_does_not_fence_recreated_identity() {
         .unwrap();
     assert_ne!(first.device_id, next.device_id);
     let marker = "pending:revoke:0123456789abcdef0123456789abcdef";
-    let admission = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let admission =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     revoked_commands::write_marker_in(admission.directory(), marker).unwrap();
     drop(admission);
     let result = old

@@ -319,6 +319,7 @@ pub fn protocol_incompatible(detail: &'static str) -> AccessError {
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
 }
 
@@ -331,6 +332,7 @@ fn invalid(detail: &'static str) -> AccessError {
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
 }
 
@@ -343,6 +345,7 @@ fn payload_too_large(detail: &'static str) -> AccessError {
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
 }
 

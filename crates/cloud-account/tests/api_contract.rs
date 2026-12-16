@@ -1,0 +1,497 @@
+//! Wire-contract tests for the shared read-only Cloud account client.
+//!
+//! The client is driven against a loopback listener that answers exactly one
+//! request, so every case pins a real HTTP contract (method, path, bearer
+//! credential, status and body handling) without touching the network.
+
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
+use whalerein_cloud_account::{
+    valid_session_id, validate_api_origin, validate_session, AccountApi, AccountError,
+    AccountSessionState, CloudEnvironment, MAX_BODY,
+};
+
+/// Install the crypto provider the workspace's no-provider rustls backend
+/// expects before any client is built. Later installs are harmless.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+fn api(origin: Url) -> AccountApi {
+    install_crypto_provider();
+    AccountApi::new(reqwest::Client::new(), origin).expect("loopback test origin is valid")
+}
+
+fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 512];
+    loop {
+        let read = stream.read(&mut chunk).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(buffer).unwrap()
+}
+
+/// Serve one request with a fixed response and report the request head back to
+/// the test. The listener uses port 0, so cases never collide.
+async fn respond_once(
+    status_line: &str,
+    headers: &str,
+    body: Vec<u8>,
+) -> (Url, std::sync::mpsc::Receiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let status_line = status_line.to_owned();
+    let headers = headers.to_owned();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        let _ = sender.send(request);
+        let head = format!(
+            "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+    });
+    (Url::parse(&format!("http://{address}")).unwrap(), receiver)
+}
+
+fn error_kind(error: &AccountError) -> &'static str {
+    match error {
+        AccountError::Unauthorized => "unauthorized",
+        AccountError::Protocol => "protocol",
+        AccountError::Timeout => "timeout",
+        AccountError::Unavailable => "unavailable",
+        AccountError::InvalidInput(_) => "invalid_input",
+    }
+}
+
+#[test]
+fn environment_parse_and_as_str_share_the_lowercase_tokens() {
+    for (environment, token) in [
+        (CloudEnvironment::Local, "local"),
+        (CloudEnvironment::Staging, "staging"),
+        (CloudEnvironment::Production, "production"),
+    ] {
+        assert_eq!(environment.as_str(), token);
+        assert_eq!(CloudEnvironment::parse(token), Ok(environment));
+        assert_eq!(
+            serde_json::from_str::<CloudEnvironment>(&format!("\"{token}\"")).unwrap(),
+            environment
+        );
+    }
+    assert_eq!(
+        CloudEnvironment::parse("Production"),
+        Err("unknown Cloud environment: Production".to_owned())
+    );
+}
+
+#[test]
+fn session_states_render_and_decode_as_snake_case() {
+    for (state, token) in [
+        (AccountSessionState::Active, "active"),
+        (AccountSessionState::Pending, "pending"),
+        (AccountSessionState::Revoked, "revoked"),
+    ] {
+        assert_eq!(state.as_str(), token);
+        assert_eq!(
+            serde_json::from_str::<AccountSessionState>(&format!("\"{token}\"")).unwrap(),
+            state
+        );
+    }
+    assert!(serde_json::from_str::<AccountSessionState>("\"expired\"").is_err());
+}
+
+#[test]
+fn only_timeout_and_unavailable_are_retryable() {
+    for error in [AccountError::Timeout, AccountError::Unavailable] {
+        assert!(error.is_retryable(), "{error} should be retryable");
+    }
+    for error in [
+        AccountError::Unauthorized,
+        AccountError::Protocol,
+        AccountError::InvalidInput("bad".to_owned()),
+    ] {
+        assert!(!error.is_retryable(), "{error} must not be retryable");
+    }
+}
+
+#[test]
+fn origin_validation_pins_secure_and_loopback_rules() {
+    let accepted = [
+        "https://app.whalerein.com",
+        "https://app.whalerein.com:8443/base",
+        "http://127.0.0.1",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+        "http://[0:0:0:0:0:0:0:1]:8080",
+    ];
+    let rejected = [
+        "http://app.whalerein.com",
+        "http://user@127.0.0.1:8080",
+        "https://user@app.whalerein.com",
+        "https://user:pass@app.whalerein.com",
+        "https://app.whalerein.com:0",
+        "https://app.whalerein.com?x=1",
+        "https://app.whalerein.com#frag",
+        "ftp://app.whalerein.com",
+        "mailto:ops@whalerein.com",
+    ];
+    for value in accepted {
+        let url = Url::parse(value).unwrap();
+        assert!(validate_api_origin(&url).is_ok(), "rejected {value}");
+    }
+    for value in rejected {
+        let url = Url::parse(value).unwrap();
+        assert!(
+            matches!(
+                validate_api_origin(&url),
+                Err(AccountError::InvalidInput(_))
+            ),
+            "accepted {value}"
+        );
+    }
+}
+
+#[test]
+fn account_api_construction_applies_origin_validation() {
+    install_crypto_provider();
+    let loopback = Url::parse("http://127.0.0.1:8080").unwrap();
+    assert!(AccountApi::new(reqwest::Client::new(), loopback).is_ok());
+    let insecure = Url::parse("http://app.whalerein.com").unwrap();
+    assert!(matches!(
+        AccountApi::new(reqwest::Client::new(), insecure),
+        Err(AccountError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn session_identifier_validation_bounds_the_url_path_segment() {
+    for value in ["a", "A0-_", &"a".repeat(128)] {
+        assert!(valid_session_id(value), "rejected {value:?}");
+    }
+    let too_long = "a".repeat(129);
+    for value in [
+        "",
+        too_long.as_str(),
+        "a/b",
+        "a.b",
+        "a b",
+        "a%2f",
+        "séance",
+        "a:b",
+        "a\n",
+    ] {
+        assert!(!valid_session_id(value), "accepted {value:?}");
+    }
+}
+
+#[test]
+fn session_validation_rejects_expiry_boundary_and_bad_ids() {
+    assert!(validate_session("session_1", 10, 5).is_ok());
+    assert!(validate_session("session_1", 6, 5).is_ok());
+    // Expiring exactly now is already unusable.
+    assert!(matches!(
+        validate_session("session_1", 5, 5),
+        Err(AccountError::Protocol)
+    ));
+    assert!(matches!(
+        validate_session("session_1", 4, 5),
+        Err(AccountError::Protocol)
+    ));
+    assert!(matches!(
+        validate_session("../escape", 10, 5),
+        Err(AccountError::Protocol)
+    ));
+    assert!(matches!(
+        validate_session("", 10, 5),
+        Err(AccountError::Protocol)
+    ));
+    let long_id = "a".repeat(128);
+    assert!(validate_session(&long_id, 10, 5).is_ok());
+    let too_long = "a".repeat(129);
+    assert!(matches!(
+        validate_session(&too_long, 10, 5),
+        Err(AccountError::Protocol)
+    ));
+}
+
+#[tokio::test]
+async fn me_decodes_a_session_and_sends_the_bearer_credential() {
+    let body = br#"{"sessionId":"session_1","expiresAt":1700000000,"account":{"id":"account_1","email":"owner@example.test"},"workspace":{"id":"workspace_1"}}"#
+        .to_vec();
+    let (origin, request) = respond_once("200 OK", "", body).await;
+
+    let session = api(origin).me("token-value").await.unwrap();
+    assert_eq!(session.session_id, "session_1");
+    assert_eq!(session.expires_at, 1_700_000_000);
+    assert_eq!(session.account.account.id, "account_1");
+    assert_eq!(session.account.account.email, "owner@example.test");
+    // Optional identity claims default to empty rather than failing the call.
+    assert_eq!(session.account.account.issuer, "");
+    assert_eq!(session.account.account.subject, "");
+    assert_eq!(session.account.workspace.id, "workspace_1");
+
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "GET /api/v1/client/me HTTP/1.1"
+    );
+    assert_eq!(
+        header_value(&request, "authorization"),
+        Some("Bearer token-value")
+    );
+}
+
+#[tokio::test]
+async fn sessions_decodes_the_listing() {
+    let body = br#"{"sessions":[
+        {"sessionId":"session_1","instanceId":"instance_1","expiresAt":1700000001,"state":"active"},
+        {"sessionId":"session_2","instanceId":"instance_2","expiresAt":1700000002,"state":"revoked"}
+    ]}"#
+    .to_vec();
+    let (origin, request) = respond_once("200 OK", "", body).await;
+
+    let sessions = api(origin).sessions("token-value").await.unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].session_id, "session_1");
+    assert_eq!(sessions[0].instance_id, "instance_1");
+    assert_eq!(sessions[0].expires_at, 1_700_000_001);
+    assert_eq!(sessions[0].state, AccountSessionState::Active);
+    assert_eq!(sessions[1].session_id, "session_2");
+    assert_eq!(sessions[1].state, AccountSessionState::Revoked);
+
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "GET /api/v1/client/sessions HTTP/1.1"
+    );
+    assert_eq!(
+        header_value(&request, "authorization"),
+        Some("Bearer token-value")
+    );
+}
+
+#[tokio::test]
+async fn revoke_session_posts_the_scoped_path_and_decodes_202() {
+    let (origin, request) =
+        respond_once("202 Accepted", "", br#"{"state":"revoked"}"#.to_vec()).await;
+
+    let state = api(origin)
+        .revoke_session("token-value", "session_1")
+        .await
+        .unwrap();
+    assert_eq!(state, AccountSessionState::Revoked);
+
+    let request = request.recv().unwrap();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "POST /api/v1/client/sessions/session_1/revoke HTTP/1.1"
+    );
+    assert_eq!(
+        header_value(&request, "authorization"),
+        Some("Bearer token-value")
+    );
+}
+
+#[tokio::test]
+async fn revoke_session_rejects_an_invalid_identifier_before_connecting() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let api = api(origin);
+    let too_long = "a".repeat(129);
+    for session_id in ["", "../escape", "session/1", too_long.as_str()] {
+        let error = api
+            .revoke_session("token-value", session_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AccountError::InvalidInput(_)),
+            "unexpected error for {session_id:?}: {error}"
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err(),
+        "an invalid session identifier must not open a connection"
+    );
+}
+
+#[tokio::test]
+async fn non_success_statuses_map_to_the_scoped_error_taxonomy() {
+    let session = br#"{"sessionId":"session_1","expiresAt":1,"account":{"id":"a","email":"e"},"workspace":{"id":"w"}}"#
+        .to_vec();
+    let cases: &[(&str, Vec<u8>, &str)] = &[
+        // The body code wins over the status.
+        (
+            "403 Forbidden",
+            br#"{"code":"client_upgrade_required"}"#.to_vec(),
+            "protocol",
+        ),
+        // A 426 is a protocol break even without the sentinel code.
+        (
+            "426 Upgrade Required",
+            br#"{"code":"other"}"#.to_vec(),
+            "protocol",
+        ),
+        (
+            "401 Unauthorized",
+            br#"{"code":"unauthenticated"}"#.to_vec(),
+            "unauthorized",
+        ),
+        (
+            "403 Forbidden",
+            br#"{"code":"forbidden"}"#.to_vec(),
+            "unauthorized",
+        ),
+        (
+            "408 Request Timeout",
+            br#"{"code":"timeout"}"#.to_vec(),
+            "timeout",
+        ),
+        ("504 Gateway Timeout", b"{}".to_vec(), "timeout"),
+        (
+            "500 Internal Server Error",
+            br#"{"code":"internal"}"#.to_vec(),
+            "unavailable",
+        ),
+        // An undecodable error body falls back to the status mapping.
+        (
+            "503 Service Unavailable",
+            b"<html>not json</html>".to_vec(),
+            "unavailable",
+        ),
+        // Only 200 and 202 are success, so another 2xx is an unusable answer.
+        ("201 Created", session, "unavailable"),
+    ];
+
+    for (status_line, body, expected) in cases {
+        let (origin, _request) = respond_once(status_line, "", body.clone()).await;
+        let error = api(origin)
+            .me("token-value")
+            .await
+            .err()
+            .expect("request must fail");
+        assert_eq!(
+            error_kind(&error),
+            *expected,
+            "status {status_line} mapped to {error}"
+        );
+        assert_eq!(
+            error.is_retryable(),
+            matches!(*expected, "timeout" | "unavailable"),
+            "retryability drifted for status {status_line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn success_status_with_malformed_payload_maps_to_protocol() {
+    let payloads: &[Vec<u8>] = &[
+        Vec::new(),
+        b"{not json".to_vec(),
+        br#"{"sessionId":"session_1"}"#.to_vec(),
+    ];
+    for payload in payloads {
+        let (origin, _request) = respond_once("200 OK", "", payload.clone()).await;
+        let error = api(origin)
+            .me("token-value")
+            .await
+            .err()
+            .expect("request must fail");
+        assert!(
+            matches!(error, AccountError::Protocol),
+            "payload {payload:?} mapped to {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn body_limit_is_enforced_exactly_at_max_body() {
+    // Valid JSON padded with whitespace: only the body limit can reject it.
+    let mut at_limit = br#"{"sessions":[]}"#.to_vec();
+    at_limit.resize(MAX_BODY, b' ');
+    let (origin, _request) = respond_once("200 OK", "", at_limit).await;
+    assert!(api(origin)
+        .sessions("token-value")
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut over_limit = br#"{"sessions":[]}"#.to_vec();
+    over_limit.resize(MAX_BODY + 1, b' ');
+    let (origin, _request) = respond_once("200 OK", "", over_limit).await;
+    let error = api(origin).sessions("token-value").await.unwrap_err();
+    assert!(
+        matches!(error, AccountError::Protocol),
+        "a body over MAX_BODY must not decode: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_response_maps_to_timeout() {
+    install_crypto_provider();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut stream).await;
+        // Hold the response past the client deadline.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let api = AccountApi::new(client, origin).unwrap();
+
+    let error = api
+        .me("token-value")
+        .await
+        .err()
+        .expect("request must fail");
+    assert!(
+        matches!(error, AccountError::Timeout),
+        "slow response mapped to {error}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_refused_connection_maps_to_unavailable() {
+    install_crypto_provider();
+    // Bind then drop so the port is closed for the duration of the test.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let origin = Url::parse(&format!("http://{address}")).unwrap();
+    let api = AccountApi::new(reqwest::Client::new(), origin).unwrap();
+
+    let error = api
+        .me("token-value")
+        .await
+        .err()
+        .expect("request must fail");
+    assert!(
+        matches!(error, AccountError::Unavailable),
+        "refused connection mapped to {error}"
+    );
+}

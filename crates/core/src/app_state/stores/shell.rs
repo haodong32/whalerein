@@ -1,6 +1,6 @@
 //! Shell store: pairing/account state, Host list, active Host and recovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::api::{ConnectionSnapshot, HostInfo};
 
@@ -12,6 +12,7 @@ use crate::app_state::snapshot::{
 };
 use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::stores::pairing::PairingStore;
 
 /// Non-identity environment and config metadata that survives forget/revoke.
@@ -31,6 +32,7 @@ struct ShellIdentity {
     hosts: Vec<HostRow>,
     active_host: Option<String>,
     default_host: Option<String>,
+    default_host_reset_reason: Option<String>,
     last_session: Option<LastSessionRef>,
     connections: HashMap<String, ConnectionSnapshot>,
     loading: bool,
@@ -51,6 +53,8 @@ struct ShellIdentity {
 #[derive(Default)]
 pub(crate) struct ShellStore {
     revision: u64,
+    /// Fences asynchronous shell reads against newer reads and identity resets.
+    load: OpFence,
     env: ShellEnv,
     identity: ShellIdentity,
 }
@@ -58,6 +62,14 @@ pub(crate) struct ShellStore {
 impl ShellStore {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn cloud_account_key(&self) -> Option<(String, String)> {
+        self.identity.cloud.account_key()
+    }
+
+    pub(crate) fn cloud_account_generation(&self) -> u64 {
+        self.identity.cloud.account_generation()
     }
 
     fn bump(&mut self) {
@@ -84,6 +96,7 @@ impl ShellStore {
                 .collect(),
             active_host: id.active_host.clone(),
             default_host: id.default_host.clone(),
+            default_host_reset_reason: id.default_host_reset_reason.clone(),
             last_session: id.last_session.clone(),
             loading: id.loading,
             error: id.error.clone(),
@@ -157,10 +170,44 @@ impl ShellStore {
         self.apply_operation(retained_operation(&operation));
     }
 
-    pub(crate) fn begin_load(&mut self) {
+    pub(crate) fn begin_load(&mut self) -> OpToken {
+        let token = self.load.begin();
         self.identity.loading = true;
         self.identity.error = None;
         self.bump();
+        token
+    }
+
+    pub(crate) fn apply_load(&mut self, token: OpToken, status: ShellStatus) {
+        if !self.load.accepts(token) {
+            return;
+        }
+        self.apply(status);
+    }
+
+    pub(crate) fn load_accepts(&self, token: OpToken) -> bool {
+        self.load.accepts(token)
+    }
+
+    pub(crate) fn fail_load(&mut self, token: OpToken, error: AppError) {
+        if !self.load.accepts(token) {
+            return;
+        }
+        self.fail(error);
+    }
+
+    /// Clear the pending indicator for a load whose result was fenced out.
+    ///
+    /// The result is neither applied nor reported as an error: a newer load or
+    /// a concurrent account transition already owns the shell projection.
+    pub(crate) fn abandon_load(&mut self, token: OpToken) {
+        if !self.load.accepts(token) {
+            return;
+        }
+        if self.identity.loading {
+            self.identity.loading = false;
+            self.bump();
+        }
     }
 
     pub(crate) fn apply(&mut self, status: ShellStatus) {
@@ -184,15 +231,37 @@ impl ShellStore {
             })
             .map(|host| (host.host_id.clone(), host.display_name.clone()))
             .collect();
-        let prev_directory = id.cloud.snapshot().directory;
-        let directory_names: HashMap<&str, &str> = status
-            .cloud
-            .directory
+        let previous_provenance: HashMap<String, (bool, bool)> = id
+            .hosts
             .iter()
-            .chain(prev_directory.iter())
-            .filter(|entry| !entry.display_name.trim().is_empty())
-            .map(|entry| (entry.host_id.as_str(), entry.display_name.as_str()))
+            .map(|host| {
+                (
+                    host.host_id.clone(),
+                    (host.paired_locally, host.in_cloud_directory),
+                )
+            })
             .collect();
+        let prev_generation = id.cloud.account_generation();
+        let prev_directory = id.cloud.snapshot().directory;
+        let incoming_directory = status.cloud.directory.clone();
+        id.cloud.apply_shell(status.cloud);
+        let account_changed = id.cloud.account_generation() != prev_generation;
+        let retained_prev = if account_changed {
+            &[][..]
+        } else {
+            prev_directory.as_slice()
+        };
+        let mut directory_names: HashMap<&str, &str> = HashMap::new();
+        let mut directory_ids: HashSet<&str> = HashSet::new();
+        for entry in incoming_directory.iter().chain(retained_prev.iter()) {
+            directory_ids.insert(entry.host_id.as_str());
+            if !entry.display_name.trim().is_empty() {
+                directory_names
+                    .entry(entry.host_id.as_str())
+                    .or_insert(entry.display_name.as_str());
+            }
+        }
+        let is_cloud_service = status.service == "whalerein_cloud";
         id.hosts = status
             .hosts
             .iter()
@@ -201,7 +270,17 @@ impl ShellStore {
                     .get(&host.host_id)
                     .map(String::as_str)
                     .or_else(|| directory_names.get(host.host_id.as_str()).copied());
-                host_row(host, fallback)
+                let prev = previous_provenance.get(&host.host_id).copied();
+                let (paired_locally, in_cloud_directory) = if is_cloud_service {
+                    (prev.is_some_and(|p| p.0), true)
+                } else {
+                    (
+                        true,
+                        directory_ids.contains(host.host_id.as_str())
+                            || (!account_changed && prev.is_some_and(|p| p.1)),
+                    )
+                };
+                host_row(host, fallback, paired_locally, in_cloud_directory)
             })
             .collect::<Vec<HostRow>>();
         id.connections = status
@@ -209,6 +288,9 @@ impl ShellStore {
             .into_iter()
             .map(|connection| (connection.host_id.clone(), connection))
             .collect();
+        if status.default_host.is_some() {
+            id.default_host_reset_reason = None;
+        }
         id.default_host = status.default_host;
         id.last_session = status.last_session;
         let still_present = id
@@ -216,24 +298,12 @@ impl ShellStore {
             .as_deref()
             .is_some_and(|active| id.hosts.iter().any(|host| host.host_id == active));
         if !still_present {
-            id.active_host = id
-                .default_host
-                .as_deref()
-                .filter(|host| id.hosts.iter().any(|row| row.host_id == *host))
-                .map(str::to_owned)
-                .or_else(|| {
-                    id.hosts
-                        .iter()
-                        .find(|host| host.online)
-                        .or_else(|| id.hosts.first())
-                        .map(|host| host.host_id.clone())
-                });
+            id.active_host = select_active_host(&id.hosts, id.default_host.as_deref());
         }
         id.recovery = status.recovery;
         id.account_state = status.account_state;
         id.remote_signout_pending = status.remote_signout_pending;
         id.device_access = status.device_access;
-        id.cloud.apply_shell(status.cloud);
         self.env.service = status.service;
         self.env.config_path = status.config_path;
         self.env.data_dir = status.data_dir;
@@ -278,7 +348,12 @@ impl ShellStore {
     }
 
     pub(crate) fn set_default_host(&mut self, host_id: Option<String>) {
-        if host_id != self.identity.default_host {
+        if host_id != self.identity.default_host
+            || (host_id.is_some() && self.identity.default_host_reset_reason.is_some())
+        {
+            if host_id.is_some() {
+                self.identity.default_host_reset_reason = None;
+            }
             self.identity.default_host = host_id;
             self.bump();
         }
@@ -320,9 +395,96 @@ impl ShellStore {
     ///
     /// Cloud is a section of the shell snapshot, so every Cloud transition
     /// bumps the shell revision the observers compare.
-    pub(crate) fn cloud_mutate(&mut self, change: impl FnOnce(&mut CloudStore)) {
-        change(&mut self.identity.cloud);
+    pub(crate) fn cloud_mutate<T>(&mut self, change: impl FnOnce(&mut CloudStore) -> T) -> T {
+        let out = change(&mut self.identity.cloud);
+        let dir_ids: HashSet<String> = self
+            .identity
+            .cloud
+            .directory_host_ids()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !dir_ids.is_empty() {
+            for row in &mut self.identity.hosts {
+                if dir_ids.contains(&row.host_id) {
+                    row.in_cloud_directory = true;
+                }
+            }
+        }
         self.bump();
+        out
+    }
+
+    /// Return the Host IDs currently known only through the Cloud account
+    /// (not locally paired). Used when a shell status replaces the account.
+    pub(crate) fn cloud_only_host_ids(&self) -> Vec<String> {
+        self.identity
+            .hosts
+            .iter()
+            .filter(|host| !host.paired_locally)
+            .map(|host| host.host_id.clone())
+            .collect()
+    }
+
+    /// Drop Cloud-derived provenance on every Host after an account change or
+    /// sign-out, removing Hosts that are not paired locally.
+    ///
+    /// Returns the Host IDs removed so the sibling stores can clear only those
+    /// Hosts' projections while keeping locally paired Hosts intact.
+    pub(crate) fn clear_account_derived_hosts(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        let mut changed = false;
+        self.identity.hosts.retain_mut(|host| {
+            if host.in_cloud_directory {
+                host.in_cloud_directory = false;
+                changed = true;
+            }
+            if host.paired_locally {
+                true
+            } else {
+                removed.push(host.host_id.clone());
+                changed = true;
+                false
+            }
+        });
+        for host_id in &removed {
+            if self.identity.connections.remove(host_id).is_some() {
+                changed = true;
+            }
+        }
+        if self
+            .identity
+            .default_host
+            .as_ref()
+            .is_some_and(|host| removed.contains(host))
+        {
+            self.identity.default_host = None;
+            self.identity.default_host_reset_reason = Some("account_changed".to_owned());
+            changed = true;
+        }
+        if self
+            .identity
+            .last_session
+            .as_ref()
+            .is_some_and(|session| removed.contains(&session.host_id))
+        {
+            self.identity.last_session = None;
+            changed = true;
+        }
+        if self
+            .identity
+            .active_host
+            .as_ref()
+            .is_some_and(|host| removed.contains(host))
+        {
+            self.identity.active_host =
+                select_active_host(&self.identity.hosts, self.identity.default_host.as_deref());
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
+        removed
     }
 
     /// Start one pairing attempt and clear the previous terminal result.
@@ -343,22 +505,69 @@ impl ShellStore {
         self.bump();
     }
 
-    /// Clear cached per-Host connection snapshots across account session boundaries.
-    pub(crate) fn clear_connections(&mut self) {
-        if !self.identity.connections.is_empty() {
-            self.identity.connections.clear();
+    /// Clear cached connection snapshots for Hosts that are not paired locally,
+    /// leaving locally paired Hosts untouched across Cloud session boundaries.
+    pub(crate) fn clear_non_local_connections(&mut self) {
+        let local_ids: HashSet<&str> = self
+            .identity
+            .hosts
+            .iter()
+            .filter(|host| host.paired_locally)
+            .map(|host| host.host_id.as_str())
+            .collect();
+        let before = self.identity.connections.len();
+        self.identity
+            .connections
+            .retain(|host_id, _| local_ids.contains(host_id.as_str()));
+        if self.identity.connections.len() != before {
             self.bump();
         }
     }
 
-    /// Reset identity-scoped view after forget/revoke succeeded.
+    /// True when `last_session` belongs to a locally paired Host that survives
+    /// Cloud sign-out.
+    pub(crate) fn last_session_is_local(&self) -> bool {
+        self.identity.last_session.as_ref().is_some_and(|session| {
+            self.identity
+                .hosts
+                .iter()
+                .any(|host| host.paired_locally && host.host_id == session.host_id)
+        })
+    }
+
+    /// Reset the paired-Host view after forget/revoke succeeded.
+    ///
+    /// Forgetting or revoking a device retires its Host pairing, not the Cloud
+    /// account: the account, its directory, app sessions and sign-in attempt
+    /// are kept, with their generations, so the UI never reports a signed-out
+    /// account that Core still holds and in-flight account reads still apply.
     pub(crate) fn reset_identity(&mut self) {
+        self.load.invalidate();
+        let previous = std::mem::take(&mut self.identity);
+        let mut cloud = previous.cloud;
+        cloud.reset_host_state();
         self.identity = ShellIdentity {
             auth: AuthState::SignedOut,
+            account_state: previous.account_state,
+            remote_signout_pending: previous.remote_signout_pending,
+            cloud,
             ..ShellIdentity::default()
         };
         self.bump();
     }
+}
+
+fn select_active_host(hosts: &[HostRow], default_host: Option<&str>) -> Option<String> {
+    default_host
+        .filter(|host| hosts.iter().any(|row| row.host_id == *host))
+        .map(str::to_owned)
+        .or_else(|| {
+            hosts
+                .iter()
+                .find(|host| host.online)
+                .or_else(|| hosts.first())
+                .map(|host| host.host_id.clone())
+        })
 }
 
 fn retained_operation(operation: &RetainedOperation) -> AppRetainedOperation {
@@ -375,7 +584,12 @@ fn retained_operation(operation: &RetainedOperation) -> AppRetainedOperation {
     }
 }
 
-fn host_row(host: &HostInfo, fallback_name: Option<&str>) -> HostRow {
+fn host_row(
+    host: &HostInfo,
+    fallback_name: Option<&str>,
+    paired_locally: bool,
+    in_cloud_directory: bool,
+) -> HostRow {
     let display_name = if !host.display_name.trim().is_empty() {
         host.display_name.clone()
     } else if let Some(name) = fallback_name.filter(|name| !name.trim().is_empty()) {
@@ -393,6 +607,8 @@ fn host_row(host: &HostInfo, fallback_name: Option<&str>) -> HostRow {
         connection_state: None,
         connection_code: None,
         connection_since_unix_ms: 0,
+        paired_locally,
+        in_cloud_directory,
     }
 }
 
@@ -409,6 +625,40 @@ mod tests {
             status: "submitted".to_owned(),
             receipt: None,
         }
+    }
+
+    #[test]
+    fn resetting_the_identity_keeps_the_cloud_account_and_its_reads() {
+        use crate::app_state::snapshot::{CloudDirectoryHostEntry, CloudSnapshot};
+
+        let mut store = ShellStore::default();
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-a".into();
+        store.cloud_mutate(|cloud| {
+            cloud.replace(CloudSnapshot {
+                account: Some(account),
+                directory: vec![CloudDirectoryHostEntry {
+                    host_id: "host-cloud".into(),
+                    ..CloudDirectoryHostEntry::default()
+                }],
+                ..CloudSnapshot::default()
+            });
+        });
+        let key = store.cloud_account_key();
+        let generation = store.cloud_account_generation();
+        assert!(key.is_some());
+
+        store.reset_identity();
+
+        assert_eq!(store.cloud_account_key(), key, "the account is not rebuilt");
+        assert_eq!(
+            store.cloud_account_generation(),
+            generation,
+            "a device reset is not an account identity change"
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.cloud.directory.len(), 1);
+        assert!(snapshot.hosts.is_empty() && snapshot.default_host.is_none());
     }
 
     #[test]
@@ -666,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_reset_clears_operation_journals_and_access_state() {
+    fn identity_reset_clears_device_state_and_keeps_account_state() {
         let mut store = ShellStore::default();
         store.apply_retained_operations(RetainedOperations {
             retained: vec![operation("send-a", "send")],
@@ -683,9 +933,11 @@ mod tests {
         assert!(snapshot.retained_operations.is_empty());
         assert!(snapshot.pending_operations.is_empty());
         assert!(snapshot.last_revocation_state.is_none());
-        assert!(!snapshot.remote_signout_pending);
         assert!(snapshot.device_access.is_empty());
-        assert!(snapshot.account_state.is_empty());
+        // A pending remote sign-out and the account state belong to the Cloud
+        // account, which a device forget or revoke does not touch.
+        assert!(snapshot.remote_signout_pending);
+        assert_eq!(snapshot.account_state, "signed_in");
     }
 
     #[test]

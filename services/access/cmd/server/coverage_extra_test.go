@@ -69,6 +69,13 @@ func TestWSAuthAdapterMapsTransportErrors(t *testing.T) {
 	if err := adapter.AuthorizeHost(context.Background(), ws.DeviceIdentity{DeviceID: "d"}, "h"); !errors.Is(err, ws.ErrUnavailable) {
 		t.Fatalf("unavailable authority error = %v", err)
 	}
+	service.authorizeErr = &auth.AuthorityDenial{
+		StatusCode: 503,
+		Cause:      errors.New("db down"),
+	}
+	if err := adapter.AuthorizeHost(context.Background(), ws.DeviceIdentity{DeviceID: "d"}, "h"); !errors.Is(err, ws.ErrUnavailable) {
+		t.Fatalf("unavailable authority denial = %v", err)
+	}
 	service.authorizeErr = auth.ErrForbidden
 	if err := adapter.AuthorizeHost(context.Background(), ws.DeviceIdentity{DeviceID: "d"}, "h"); !errors.Is(err, auth.ErrForbidden) {
 		t.Fatalf("terminal authority error = %v", err)

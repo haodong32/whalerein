@@ -83,6 +83,8 @@ pub(crate) struct CloudStore {
     loading: bool,
     error: Option<AppError>,
     error_scope: String,
+    auth_generation: u64,
+    account_generation: u64,
 }
 
 impl CloudStore {
@@ -118,8 +120,20 @@ impl CloudStore {
         out
     }
 
+    /// Stable identity of the currently signed-in account, when one exists.
+    pub(crate) fn account_key(&self) -> Option<(String, String)> {
+        match &self.identity {
+            CloudIdentity::SignedIn(active) => Some((
+                active.account.account_id.clone(),
+                active.account.issuer.clone(),
+            )),
+            CloudIdentity::Ending(_) | CloudIdentity::SignedOut => None,
+        }
+    }
+
     /// Replace the whole projection, used only by deterministic seeding.
     pub(crate) fn replace(&mut self, snapshot: CloudSnapshot) {
+        self.account_generation = self.account_generation.wrapping_add(1);
         self.platform = snapshot.platform;
         self.environment = snapshot.environment;
         self.auth_attempt = snapshot.auth_attempt;
@@ -156,6 +170,17 @@ impl CloudStore {
     /// Merge the account fields read with the shell, keeping per-screen reads
     /// (sessions, directory, attempt) intact for the same account identity.
     pub(crate) fn apply_shell(&mut self, cloud: CloudSnapshot) {
+        let changes_account = match (&self.identity, cloud.account.as_ref()) {
+            (CloudIdentity::SignedIn(active), Some(account)) => !active.same_identity(account),
+            (CloudIdentity::SignedIn(_), None) => true,
+            (CloudIdentity::Ending(_), Some(_)) => true,
+            (CloudIdentity::Ending(_), None) => false,
+            (CloudIdentity::SignedOut, Some(_)) => true,
+            (CloudIdentity::SignedOut, None) => false,
+        };
+        if changes_account {
+            self.account_generation = self.account_generation.wrapping_add(1);
+        }
         match cloud.account {
             Some(account) => match &mut self.identity {
                 CloudIdentity::SignedIn(active) if active.same_identity(&account) => {
@@ -198,6 +223,39 @@ impl CloudStore {
         self.error_scope.clear();
     }
 
+    /// Start an auth read or transition and return the fence for its result.
+    /// A newer auth action, cancellation, identity reset or account transition
+    /// invalidates earlier in-flight results.
+    pub(crate) fn begin_auth(&mut self, scope: &str) -> u64 {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.begin(scope);
+        self.auth_generation
+    }
+
+    pub(crate) fn auth_result_applies(&self, generation: u64) -> bool {
+        self.auth_generation == generation
+    }
+
+    pub(crate) fn account_generation(&self) -> u64 {
+        self.account_generation
+    }
+
+    pub(crate) fn directory_host_ids(&self) -> Vec<&str> {
+        match &self.identity {
+            CloudIdentity::SignedIn(active) => active
+                .directory
+                .iter()
+                .map(|entry| entry.host_id.as_str())
+                .collect(),
+            CloudIdentity::Ending(ending) => ending
+                .directory
+                .iter()
+                .map(|entry| entry.host_id.as_str())
+                .collect(),
+            CloudIdentity::SignedOut => Vec::new(),
+        }
+    }
+
     pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
         self.loading = false;
         self.error = Some(error);
@@ -210,6 +268,7 @@ impl CloudStore {
         environment: &str,
         attempt: CloudAuthAttemptInfo,
     ) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.platform = platform.to_owned();
         self.environment = environment.to_owned();
@@ -224,6 +283,14 @@ impl CloudStore {
     }
 
     pub(crate) fn account(&mut self, account: CloudAccountProfile) {
+        let changes_account = !matches!(
+            &self.identity,
+            CloudIdentity::SignedIn(active) if active.same_identity(&account)
+        );
+        if changes_account {
+            self.account_generation = self.account_generation.wrapping_add(1);
+        }
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
         self.error_scope.clear();
@@ -248,6 +315,8 @@ impl CloudStore {
     }
 
     pub(crate) fn signed_out(&mut self, pending: bool) {
+        self.account_generation = self.account_generation.wrapping_add(1);
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
         self.error_scope.clear();
@@ -268,18 +337,15 @@ impl CloudStore {
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.sessions = sessions,
             CloudIdentity::Ending(ending) => ending.sessions = sessions,
-            CloudIdentity::SignedOut if !sessions.is_empty() => {
-                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
-                    sessions,
-                    ..CloudEnding::default()
-                }));
-            }
+            // A confirmed sign-out has no account to read from. Ignore a
+            // response that was already in flight when the account ended.
             CloudIdentity::SignedOut => {}
         }
     }
 
     /// Apply one scoped revocation. `session_id` of `None` applies account-wide.
     pub(crate) fn revoked(&mut self, state: &str, session_id: Option<&str>) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
         self.error_scope.clear();
@@ -315,6 +381,7 @@ impl CloudStore {
             CloudIdentity::SignedOut => false,
         };
         if end_current {
+            self.account_generation = self.account_generation.wrapping_add(1);
             if let CloudIdentity::SignedIn(active) = std::mem::take(&mut self.identity) {
                 // Keep the session listing visible so a settings screen can
                 // render the revocation that just happened.
@@ -335,12 +402,23 @@ impl CloudStore {
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.directory = hosts,
             CloudIdentity::Ending(ending) => ending.directory = hosts,
-            CloudIdentity::SignedOut if !hosts.is_empty() => {
-                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
-                    directory: hosts,
-                    ..CloudEnding::default()
-                }));
+            // A confirmed sign-out has no account to read from. Ignore a
+            // response that was already in flight when the account ended.
+            CloudIdentity::SignedOut => {}
+        }
+    }
+
+    /// Drop what a Cloud connect left about a paired Host. A device forget or
+    /// revoke retires the Host connection but not the account, its directory or
+    /// its app sessions.
+    pub(crate) fn reset_host_state(&mut self) {
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => {
+                active.connecting_host_id = None;
+                active.last_connect = None;
+                active.last_revocation_state = None;
             }
+            CloudIdentity::Ending(ending) => ending.last_revocation_state = None,
             CloudIdentity::SignedOut => {}
         }
     }
@@ -471,6 +549,38 @@ mod tests {
         assert!(snapshot.current_session_id.is_none());
         assert!(snapshot.last_connect.is_none());
         assert!(snapshot.last_revocation_state.is_none());
+    }
+
+    #[test]
+    fn a_late_account_read_does_not_resurrect_signed_out_data() {
+        let mut store = CloudStore::default();
+        store.signed_out(false);
+
+        // Sign-out is confirmed, but an account read that was already in
+        // flight may still return. It must not recreate a signed-out review
+        // state that shows the previous account's sessions or computers.
+        store.sessions(vec![session("one")]);
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.account.is_none());
+        assert!(!snapshot.logout_pending);
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
     }
 
     #[test]

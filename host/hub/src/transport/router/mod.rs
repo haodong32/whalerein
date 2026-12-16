@@ -202,6 +202,7 @@ struct Pending {
     device_key: [u8; HYBRID_PUBLIC_KEY_LEN],
     handshake: Responder,
     expires_at_unix_ms: i64,
+    offline_epoch: u64,
 }
 
 struct PairingPending {

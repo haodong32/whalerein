@@ -582,6 +582,11 @@ pub struct FakeHost {
     pub omit_channel_receive: bool,
     pub revoke_after_command: bool,
     pub drop_command_receipts: bool,
+    /// When set, the fake Access answers every WebSocket command, read and
+    /// heartbeat with `503` plus `reason=quota_exhausted` and this hint.
+    pub quota_block_retry_after_ms: Option<u32>,
+    /// Lane frames answered with the quota status, including any retry.
+    pub quota_blocked_frames: usize,
     pub omit_next_command_response_body: bool,
     pub command_receipt_status_override: Option<OnlineStatus>,
     pub commands_seen: usize,
@@ -962,6 +967,8 @@ impl FakeHost {
             omit_channel_receive: false,
             revoke_after_command: false,
             drop_command_receipts: false,
+            quota_block_retry_after_ms: None,
+            quota_blocked_frames: 0,
             omit_next_command_response_body: false,
             command_receipt_status_override: None,
             commands_seen: 0,
@@ -2856,6 +2863,42 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                 shared.ready.notify_waiters();
             }
             Some(crate::access::ws::FrameType::Publish) => {
+                let quota_reply = [
+                    ("/command", "/receipt"),
+                    ("/read", "/state"),
+                    ("/heartbeat", "/heartbeat-ack"),
+                ]
+                .into_iter()
+                .find_map(|(from, to)| {
+                    frame
+                        .channel
+                        .strip_suffix(from)
+                        .map(|prefix| format!("{prefix}{to}"))
+                });
+                let quota_hint = shared.host.lock().unwrap().quota_block_retry_after_ms;
+                if let (Some(reply_channel), Some(retry_after_ms)) = (quota_reply, quota_hint) {
+                    shared.host.lock().unwrap().quota_blocked_frames += 1;
+                    let message_id = {
+                        let mut inner = shared.state.lock().unwrap();
+                        inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                        inner.next_pkid
+                    };
+                    let bytes = crate::access::ws::Frame {
+                        kind: Some(crate::access::ws::FrameType::Deliver),
+                        flags: crate::access::ws::FLAG_RELIABLE,
+                        message_id: u64::from(message_id),
+                        error_code: 503,
+                        reason: whalerein_proto::ErrorCode::QuotaExhausted as u32,
+                        retry_after_ms,
+                        channel: reply_channel,
+                        correlation: frame.correlation.clone(),
+                        ..Default::default()
+                    }
+                    .encode()
+                    .expect("quota status frame");
+                    let _ = outgoing.send(bytes);
+                    continue;
+                }
                 if frame.channel.ends_with("/read") {
                     let Ok(request_id) = String::from_utf8(frame.correlation.clone()) else {
                         continue;
