@@ -182,6 +182,8 @@ impl Frame {
             channel: self.channel.clone(),
             correlation: self.correlation.as_bytes().to_vec(),
             body: self.body.clone(),
+            reason: 0,
+            retry_after_ms: 0,
         };
         let raw = wire.encode_to_vec();
         if raw.len() > MAX_FRAME {
