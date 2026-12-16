@@ -642,6 +642,11 @@ impl RequestSlot {
 
 /// Consecutive 4401/4402 disconnects tolerated before the client fails closed.
 const MAX_PERMIT_REJECTIONS: u32 = 3;
+/// Consecutive HTTP 404/405/426 upgrades tolerated before the client stops
+/// retrying. A rolling deploy can briefly route to an old Access node or an
+/// ingress that does not serve `/v1/ws` yet, so one refused upgrade is not
+/// evidence that this build speaks the wrong protocol; three in a row are.
+const MAX_ENDPOINT_REFUSALS: u32 = 3;
 /// The WebSocket layer starts a renewal when one third of the permit TTL is
 /// left. The shared account policy may still consider the permit fresh at that
 /// instant (its lead is capped), so the WS layer retries on this cadence until
@@ -695,6 +700,15 @@ fn next_permit_rejection(rejections: u32, refreshed: bool) -> Option<u32> {
     } else {
         Some(next)
     }
+}
+
+/// Count one consecutive "the endpoint is not here" upgrade refusal. Returns
+/// the new count while the endpoint may still appear, or `None` once the bound
+/// is reached and the refusal is positive evidence of an incompatible
+/// deployment.
+fn next_endpoint_refusal(refusals: u32) -> Option<u32> {
+    let next = refusals.saturating_add(1);
+    (next < MAX_ENDPOINT_REFUSALS).then_some(next)
 }
 
 /// Live device event connection. `run` reconnects with backoff until the stop
@@ -1099,6 +1113,9 @@ impl DeviceWsClient {
     {
         let mut attempt = 0u32;
         let mut generation = 0u64;
+        // A rolling deploy can briefly serve 404/405/426 before the new
+        // endpoint exists, so those refusals are retried until they repeat.
+        let mut endpoint_refusals = 0u32;
         // A permit that Access keeps rejecting must not refresh forever. After
         // this many consecutive 4401/4402 disconnects the client fails closed
         // with an authentication error instead of reconnecting with backoff.
@@ -1117,6 +1134,7 @@ impl DeviceWsClient {
                     &mut on_state,
                     publisher,
                     &mut generation,
+                    &mut endpoint_refusals,
                 )
                 .await;
             match outcome {
@@ -1231,6 +1249,7 @@ impl DeviceWsClient {
         on_state: &mut G,
         publisher: Option<&Arc<PublisherSlot>>,
         generation: &mut u64,
+        endpoint_refusals: &mut u32,
     ) -> Outcome
     where
         S: FnMut() -> bool,
@@ -1245,12 +1264,25 @@ impl DeviceWsClient {
             Err(error) => return Outcome::Terminal(error),
         };
         let socket = match self.connect(request).await {
-            Ok(socket) => socket,
+            Ok(socket) => {
+                // The endpoint exists, so earlier refusals were not
+                // consecutive evidence of an incompatible deployment.
+                *endpoint_refusals = 0;
+                socket
+            }
+            Err(error) if is_endpoint_refusal(&error) => {
+                let Some(next) = next_endpoint_refusal(*endpoint_refusals) else {
+                    return Outcome::Terminal(endpoint_incompatible(&error));
+                };
+                *endpoint_refusals = next;
+                return disconnected_from(&error, false);
+            }
             Err(error)
                 if self.permit_refresh.is_some()
                     && error.status == Some(401)
                     && is_credential_rejection(&error) =>
             {
+                *endpoint_refusals = 0;
                 return Outcome::Disconnected {
                     reason: "permit_expired",
                     reason_code: 401,
@@ -1261,6 +1293,7 @@ impl DeviceWsClient {
             }
             Err(error) if is_terminal_handshake(&error) => return Outcome::Terminal(error),
             Err(error) => {
+                *endpoint_refusals = 0;
                 return disconnected_from(&error, false);
             }
         };
@@ -1980,6 +2013,23 @@ fn is_terminal_handshake(error: &AccessError) -> bool {
         || error.code == Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
 }
 
+/// An upgrade refused because the endpoint is absent: an Access node too old to
+/// serve `/v1/ws`, or an ingress in front of one during a rolling deploy.
+fn is_endpoint_refusal(error: &AccessError) -> bool {
+    matches!(error.status, Some(404 | 405 | 426))
+}
+
+/// Promote a repeated endpoint refusal into the terminal protocol upgrade
+/// error. The message stays actionable for the user instead of surfacing a
+/// bare handshake failure.
+fn endpoint_incompatible(error: &AccessError) -> AccessError {
+    AccessError {
+        status: error.status,
+        code: Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+        ..AccessError::protocol("Access does not serve this WebSocket endpoint; upgrade Access")
+    }
+}
+
 /// The server must echo the single accepted subprotocol. A missing or different
 /// value means this is not a `whalerein.v1` Access endpoint.
 fn verify_subprotocol<B>(
@@ -2010,12 +2060,13 @@ fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError
                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
                 ..AccessError::protocol("Access rejected the Device credential")
             },
+            // The endpoint is absent rather than incompatible: an old Access
+            // node or an ingress may briefly refuse the upgrade during a
+            // rolling deploy. Stay retryable; the run loop promotes repeated
+            // refusals into the terminal protocol upgrade error.
             status @ (404 | 405 | 426) => AccessError {
                 status: Some(status),
-                code: Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
-                ..AccessError::protocol(
-                    "Access does not serve this WebSocket endpoint; upgrade Access",
-                )
+                ..AccessError::transport("Access refused the WebSocket upgrade")
             },
             status => AccessError {
                 status: Some(status),
@@ -3199,7 +3250,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_or_missing_websocket_endpoints_are_terminal() {
+    fn missing_websocket_endpoint_refusals_stay_retryable_until_repeated() {
         let http_error = |status: u16| {
             let response: tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>> =
                 tokio_tungstenite::tungstenite::http::Response::builder()
@@ -3211,21 +3262,193 @@ mod tests {
         for status in [404u16, 405, 426] {
             let error = handshake_error(&http_error(status));
             assert_eq!(error.status, Some(status));
-            assert_eq!(
-                error.code,
-                Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
-                "HTTP {status} must name the incompatible Access deployment"
+            assert!(
+                !is_terminal_handshake(&error),
+                "HTTP {status} must stay retryable while a rolling deploy replaces the endpoint"
             );
             assert!(
-                is_terminal_handshake(&error),
-                "HTTP {status} must not reconnect forever"
+                is_endpoint_refusal(&error),
+                "HTTP {status} must count as an endpoint refusal"
             );
         }
+        for refusals in 1..MAX_ENDPOINT_REFUSALS {
+            assert_eq!(
+                next_endpoint_refusal(refusals - 1),
+                Some(refusals),
+                "refusal {refusals} of {MAX_ENDPOINT_REFUSALS} must stay retryable"
+            );
+        }
+        assert_eq!(
+            next_endpoint_refusal(MAX_ENDPOINT_REFUSALS - 1),
+            None,
+            "the bound must end the reconnect loop"
+        );
+        let incompatible = endpoint_incompatible(&handshake_error(&http_error(426)));
+        assert_eq!(
+            incompatible.code,
+            Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
+        );
+        assert!(
+            is_terminal_handshake(&incompatible),
+            "a repeated refusal must be terminal for Core"
+        );
+        assert!(
+            incompatible.message.contains("upgrade Access"),
+            "the terminal refusal must stay actionable: {}",
+            incompatible.message
+        );
         let transient = handshake_error(&http_error(503));
         assert!(
             !is_terminal_handshake(&transient),
             "a temporary Access outage stays retryable"
         );
+        assert!(!is_endpoint_refusal(&transient));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn endpoint_refusals_reconnect_until_the_access_endpoint_appears() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepted = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            // The old Access node still answers the upgrade path with 404.
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("old node accept");
+                server_accepted.fetch_add(1, Ordering::SeqCst);
+                let refused = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |_request: &Request, _response: Response| {
+                        let refusal = tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(404)
+                            .body(Some("no such endpoint".to_owned()))
+                            .expect("refusal");
+                        Err(refusal)
+                    },
+                )
+                .await;
+                assert!(refused.is_err(), "the old node must refuse the upgrade");
+            }
+
+            // The rolling deploy finishes and the new endpoint accepts.
+            let (stream, _) = listener.accept().await.expect("new node accept");
+            server_accepted.fetch_add(1, Ordering::SeqCst);
+            let stream = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        WS_SUBPROTOCOL.parse().expect("subprotocol"),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .expect("the new endpoint must accept");
+            let (_tx, mut rx) = stream.split();
+            let _ = rx.next().await;
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let subscribed_check = Arc::clone(&subscribed);
+        let result = client
+            .run(
+                || subscribed_check.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |event| {
+                    if matches!(event, WsConnectionEvent::Subscribed { .. }) {
+                        subscribed.store(true, Ordering::SeqCst);
+                    }
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "two endpoint refusals must not stop the reconnect loop: {result:?}"
+        );
+        assert!(
+            subscribed.load(Ordering::SeqCst),
+            "the client must connect once the deployed endpoint appears"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn repeated_endpoint_refusals_become_a_terminal_upgrade_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepted = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            for status in [404u16, 405, 426] {
+                let (stream, _) = listener.accept().await.expect("accept");
+                server_accepted.fetch_add(1, Ordering::SeqCst);
+                let refused = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |_request: &Request, _response: Response| {
+                        let refusal = tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(status)
+                            .body(Some("no such endpoint".to_owned()))
+                            .expect("refusal");
+                        Err(refusal)
+                    },
+                )
+                .await;
+                assert!(refused.is_err(), "the endpoint must stay refused");
+            }
+        });
+
+        let mut settings = test_settings();
+        settings.endpoint = Url::parse(&format!("ws://{addr}/v1/ws")).expect("url");
+        let client =
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "token", Arc::default());
+        let error = client
+            .run(
+                || false,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| {},
+                None,
+            )
+            .await
+            .expect_err("repeated refusals must stop the reconnect loop");
+        assert_eq!(
+            error.code,
+            Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+            "the bound must surface the protocol upgrade error"
+        );
+        assert!(
+            error.message.contains("upgrade Access"),
+            "the user-visible message must name the upgrade: {}",
+            error.message
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            MAX_ENDPOINT_REFUSALS as usize,
+            "the client must stop after the documented retry bound"
+        );
+        server.await.expect("server task");
     }
 
     #[test]
