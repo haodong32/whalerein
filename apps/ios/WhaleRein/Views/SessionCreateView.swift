@@ -4,40 +4,6 @@
 import SwiftUI
 import WhaleReinMobile
 
-/// Remembers the last Agent and working directory chosen per host so creating a
-/// new task from mobile takes one tap. Cleared on sign-out / device reset.
-enum SessionCreateMemory {
-    struct Entry: Codable, Equatable {
-        let agentId: String?
-        let cwd: String?
-    }
-
-    private static let storageKey = "whalerein.sessionCreateMemory.v1"
-
-    static func load(hostId: String) -> Entry? {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let map = try? JSONDecoder().decode([String: Entry].self, from: data)
-        else { return nil }
-        return map[hostId]
-    }
-
-    static func save(hostId: String, agentId: String?, cwd: String?) {
-        var map: [String: Entry] = [:]
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let existing = try? JSONDecoder().decode([String: Entry].self, from: data) {
-            map = existing
-        }
-        map[hostId] = Entry(agentId: agentId, cwd: cwd)
-        if let encoded = try? JSONEncoder().encode(map) {
-            UserDefaults.standard.set(encoded, forKey: storageKey)
-        }
-    }
-
-    static func clearAll() {
-        UserDefaults.standard.removeObject(forKey: storageKey)
-    }
-}
-
 struct SessionCreateView: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -247,12 +213,7 @@ struct SessionCreateView: View {
         }
     }
 
-    private func projectChip(
-        title: String,
-        systemImage: String,
-        selected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func projectChip(title: String, systemImage: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .font(.subheadline.weight(selected ? .semibold : .regular))
@@ -260,10 +221,7 @@ struct SessionCreateView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .foregroundStyle(selected ? Color.white : Color.primary)
-                .background(
-                    selected ? Color.accentColor : Color(.secondarySystemFill),
-                    in: Capsule()
-                )
+                .background(selected ? Color.accentColor : Color(.secondarySystemFill), in: Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -304,17 +262,10 @@ struct SessionCreateView: View {
         }
         SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: cwd)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let title: String = {
-            if let cwd, !cwd.isEmpty {
-                let last = URL(fileURLWithPath: cwd).lastPathComponent
-                if !last.isEmpty && last != "/" { return last }
-            }
-            return L10n.sessionsCreateTitle.string
-        }()
         let row = SessionRow(
             hostId: hostId,
             sessionId: sessionId,
-            title: title,
+            title: SessionCreateMemory.initialTitle(forCwd: cwd),
             cwd: cwd ?? "",
             createdAtUnixMs: now,
             updatedAtUnixMs: now,
