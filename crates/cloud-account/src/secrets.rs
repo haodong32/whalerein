@@ -448,6 +448,65 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_directory_path_is_not_a_usable_store() {
+        let store = FileSecretStore::new("");
+        // Nothing exists yet, so reading reports absence without creating it.
+        assert_eq!(store.load("key").unwrap(), None);
+        assert_eq!(store.save("key", b"value"), Err(SecretError::Unavailable));
+        store.delete("key").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_secret_store_fails_closed_when_directory_permissions_deny_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses directory permissions; the non-root job runs this.
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("secrets");
+        let store = FileSecretStore::new(&directory);
+        store.save("key", b"fixture").unwrap();
+
+        // Write+execute but no read: the unlink succeeds, so the durability
+        // sync that re-opens the directory is what must fail.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert_eq!(store.delete("key"), Err(SecretError::Failed));
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(store.load("key").unwrap(), None);
+
+        store.save("key", b"fixture").unwrap();
+        // Read+execute but no write: the unlink itself fails.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(store.delete("key"), Err(SecretError::Failed));
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(store.load("key").unwrap().as_deref(), Some(&b"fixture"[..]));
+    }
+
+    #[test]
+    fn a_failed_atomic_replace_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSecretStore::new(dir.path().join("secrets"));
+        // Seed the store so the directory is created with its private mode.
+        store.save("other", b"seed").unwrap();
+        // A directory at the destination makes the final rename fail after the
+        // temporary document was written.
+        std::fs::create_dir_all(store.path("key")).unwrap();
+        assert_eq!(store.save("key", b"value"), Err(SecretError::Failed));
+        let entries: Vec<String> = std::fs::read_dir(dir.path().join("secrets"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        // The seeded secret and the destination directory remain; no temp file
+        // from the failed replace leaks into the store.
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&sha256_hex(b"key")));
+        assert!(entries.contains(&sha256_hex(b"other")));
+    }
+
+    #[test]
     fn secret_key_names_are_derived_from_device_id() {
         assert_eq!(
             keys::device_private_key("dev"),
@@ -455,6 +514,14 @@ mod tests {
         );
         assert_eq!(keys::device_token("dev"), "whalerein:v1:device-token:dev");
         assert_eq!(keys::cache_key("dev"), "whalerein:v1:cache-key:dev");
+        assert_eq!(
+            keys::pairing_history("dev"),
+            "whalerein:v1:pairing-history:dev"
+        );
+        assert_eq!(
+            keys::pending_pairing("dev"),
+            "whalerein:pq-v1:pending-pairing:dev"
+        );
         assert!(keys::diagnostic_salt("dev").contains("diagnostic-salt"));
     }
 }

@@ -36,4 +36,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"], optional = true }
 
 [dev-dependencies]
+# Contract tests drive the async AccountApi against a loopback listener, so they
+# need a runtime and an async socket.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+# The workspace reqwest uses the no-provider rustls backend; a test that builds
+# a client must first install the workspace crypto provider. Both are already
+# workspace dependencies, so this adds no external crate.
+rustls = { workspace = true }
 tempfile = { workspace = true }
