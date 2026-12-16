@@ -332,12 +332,12 @@ the Access HTTPS directory and its exact reserved length and SHA-256 are
 verified before AEAD or business handling; a failed, truncated, longer or
 corrupt fetch is terminal for that message and never a completed result.
 `ChannelHello` advertises the device
-receive budget with its own monotonic channel generation, and the Device
-publishes the same advertisement on its `.../ready` channel after every successful
-WebSocket connect. `ChannelReady` must name a known packaged profile and carry a
-relation-valid budget; a valid override of that profile is accepted without
-clamping, and the profile remains the base label. Outbound requests use the
-lower of the local and peer envelope budgets; a sealed command body above the
+receive budget with its own monotonic channel generation, and Core does not
+republish it on a separate receive-advertisement channel. `ChannelReady` must
+name a known packaged profile and carry a relation-valid budget; a valid
+override of that profile is accepted without clamping, and the profile remains
+the base label. Outbound requests use the lower of the local and peer envelope
+budgets; a sealed command body above the
 effective inline request budget is reserved, uploaded and finished on Access
 before the same request identity is submitted with `body_reference` and a
 matching `payload_digest`. `result_max_bytes` is bound to the request and every

@@ -18,6 +18,7 @@ examples; cross-language test vectors live in `tests/fixtures/`.
 | `v1/compat/baseline.json` | Frozen schema baseline. Additions are compatible; removals, tag reuse, type/JSON-name changes and oneof membership changes fail. |
 | `v1/compat/vectors.json` | Portable old/new reader vectors for unknown fields, unknown enums, a missing oneof and 64-bit integers near 2^53. |
 | `v1/compat/surface.json` | Route, channel, type and error-code snapshot checked against WIRE.md, the generated descriptor and the Harness contract. |
+| `v1/endpoint_url_vectors.json` | Shared accepted/rejected endpoint strings asserted by the Rust origin/openable/relay validators and the desktop UI projection tests. |
 | `v1/bindings/swift/ios-surface.json` | Swift-visible classification of every wire error code, including recorded mobile follow-ups. |
 | `v1/bindings/swift/check_swift_surface.py` | Script-level drift check for the generated UniFFI Swift module and the flat mobile error surface. |
 

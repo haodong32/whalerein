@@ -289,7 +289,6 @@
     "host/{host_id}/svc/self-status/reply",
     "host/{host_id}/device/{device_id}/event",
     "host/{host_id}/device/{device_id}/notice",
-    "host/{host_id}/device/{device_id}/ready",
     "host/{host_id}/device/{device_id}/command",
     "host/{host_id}/device/{device_id}/read",
     "host/{host_id}/device/{device_id}/heartbeat",

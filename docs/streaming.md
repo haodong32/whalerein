@@ -38,10 +38,9 @@ dropped; a gap or loss only marks the preview incomplete, and the committed
 control message or an authoritative HTTPS read repairs the final view. Live
 previews never use the reference carrier and never wait for an acknowledgement.
 Control messages remain reliable (ACKed) and may inline a complete body or publish a
-reference to complete HTTPS ciphertext. A Device publishes its `ready`
-`ReceiveAdvertisement` after each authenticated connect and budget change, and
-subscribes to its own best-effort `.../d/{device_id}/live` channel beside its control
-event and notice channels. Access publishes a packet-sized `RequestStateNotice` on
+reference to complete HTTPS ciphertext. A Device subscribes to its own
+best-effort `.../d/{device_id}/live` channel beside its control event and
+notice channels. Access publishes a packet-sized `RequestStateNotice` on
 the Device `notice` channel only from durably committed state. A lost notice is
 repaired from authoritative state and the next read-only `CheckVersions` query,
 and a notice is never proof that native execution completed.
