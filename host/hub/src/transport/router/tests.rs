@@ -8413,3 +8413,23 @@ async fn cloud_disconnect_history_records_urgent_and_stable_windows() {
     assert_eq!(router.recent_disconnect_count(), 0);
     assert_eq!(router.connected_client_count(), 0);
 }
+
+#[tokio::test]
+async fn a_rejected_publish_ack_is_recorded_as_a_transport_diagnostic() {
+    use crate::observe::Diagnostics;
+
+    let (_hub, router, _device) = fixture().await;
+    let diagnostics = Arc::new(Diagnostics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
+
+    assert!(
+        !crate::transport::ws::note_publish_rejected(&router, 0),
+        "a success ACK is not a rejection"
+    );
+    assert_eq!(diagnostics.len(), 0);
+
+    assert!(crate::transport::ws::note_publish_rejected(&router, 1));
+    let recent = diagnostics.recent();
+    assert_eq!(recent.len(), 1, "the rejection must be visible, not only logged");
+    assert_eq!(recent[0].code, "transport_publish_rejected");
+}

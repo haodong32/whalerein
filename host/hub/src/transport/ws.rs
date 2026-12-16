@@ -708,13 +708,7 @@ pub async fn run(
                                     });
                                 }
                                 TYPE_ACK => {
-                                    if frame.error_code != 0 {
-                                        logging::warn(
-                                            LogFields::new("transport", "publish_rejected")
-                                                .with_error_code("transport_publish_rejected"),
-                                            "Access rejected a Host publish frame",
-                                        );
-                                    }
+                                    note_publish_rejected(&router, frame.error_code);
                                     if let Some(entry) = pending.remove(&frame.message_id) {
                                         pending_bytes = pending_bytes.saturating_sub(entry.bytes);
                                     }
@@ -954,6 +948,29 @@ async fn connect(
         }
         Ok(Err(_)) | Err(_) => None,
     }
+}
+
+/// Record a non-zero ACK for a Host publish.
+///
+/// Access answers `1` for a publish it refuses on policy grounds (foreign
+/// channel, malformed body). The frame is at most once and recovery uses the
+/// journaled application identity, so the pending entry is still removed and
+/// the connection is not recycled; the rejection is made visible in the Host
+/// diagnostics instead of only the log. Returns whether it was a rejection.
+pub(crate) fn note_publish_rejected(router: &HostRouter, error_code: u32) -> bool {
+    if error_code == 0 {
+        return false;
+    }
+    logging::warn(
+        LogFields::new("transport", "publish_rejected")
+            .with_error_code("transport_publish_rejected"),
+        "Access rejected a Host publish frame",
+    );
+    router.record_transport_error(
+        "transport_publish_rejected",
+        "Access rejected a Host publish frame",
+    );
+    true
 }
 
 #[cfg(test)]
