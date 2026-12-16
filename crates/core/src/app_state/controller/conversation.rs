@@ -60,9 +60,10 @@ impl AppController {
     }
 
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
-        let generation = self
-            .shared
-            .mutate_mut(|state| state.session_list.begin_load(host_id));
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
+            (token, state.session_list.begin_load(host_id))
+        });
         match self.shared.backend.load_sessions(host_id).await {
             Ok(list) => {
                 let mut seen_marks = self
@@ -100,7 +101,7 @@ impl AppController {
                         }
                     }
                 }
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_list
                         .apply(generation, host_id, &list, &seen_marks);
@@ -109,8 +110,9 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_list.fail(generation, error.clone()));
+                self.shared.commit(&token, |state| {
+                    state.session_list.fail(generation, error.clone());
+                });
                 Err(error)
             }
         }

@@ -14,12 +14,14 @@ impl AppController {
         media_type: &str,
         name: &str,
     ) -> AppResult<()> {
-        let started = self.shared.mutate(|state| {
-            state
-                .attachments
-                .begin_download(session, attachment_ref, name, media_type)
+        let ((token, generation), snapshots) = self.shared.mutate(|state| {
+            let token = state.identity_scope();
+            let generation =
+                state
+                    .attachments
+                    .begin_download(session, attachment_ref, name, media_type);
+            (token, generation)
         });
-        let (generation, snapshots) = started;
         self.shared.publish(snapshots, Vec::new());
         let Some(generation) = generation else {
             return Ok(());
@@ -38,6 +40,8 @@ impl AppController {
         };
         let shared = Arc::clone(&self.shared);
         let scope_token = self.shared.identity_child_token();
+        let result_token = token;
+        let forward_token = result_token.clone();
         let session = session.clone();
         let attachment_ref = attachment_ref.to_owned();
         tokio::spawn(async move {
@@ -48,6 +52,7 @@ impl AppController {
             let forwarder = tokio::spawn(async move {
                 while let Some(progress) = receiver.recv().await {
                     forward_shared.apply_attachment_progress(
+                        &forward_token,
                         &forward_session,
                         &forward_ref,
                         generation,
@@ -68,6 +73,7 @@ impl AppController {
             scope_watcher.abort();
             forwarder.await.ok();
             shared.finish_download(
+                &result_token,
                 &session,
                 &attachment_ref,
                 generation,
@@ -153,7 +159,7 @@ impl AppController {
         if known {
             return Ok(());
         }
-        let identity = self.shared.identity_child_token();
+        let token = self.shared.identity_scope();
         match self
             .shared
             .backend
@@ -169,10 +175,8 @@ impl AppController {
                     size: descriptor.size,
                     available: descriptor.available,
                 };
-                self.shared.update(|state| {
-                    if !identity.is_cancelled() {
-                        state.attachments.remember_descriptor(view);
-                    }
+                self.shared.commit(&token, |state| {
+                    state.attachments.remember_descriptor(view);
                 });
                 Ok(())
             }
@@ -181,13 +185,11 @@ impl AppController {
     }
 
     pub(super) async fn load_retained_operations(&self) -> AppResult<()> {
-        let identity = self.shared.identity_child_token();
+        let token = self.shared.identity_scope();
         match self.shared.backend.load_retained_operations().await {
             Ok(operations) => {
-                self.shared.update(|state| {
-                    if !identity.is_cancelled() {
-                        state.shell.apply_retained_operations(operations);
-                    }
+                self.shared.commit(&token, |state| {
+                    state.shell.apply_retained_operations(operations);
                 });
                 Ok(())
             }
@@ -199,7 +201,7 @@ impl AppController {
         if operation_id.is_empty() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let identity = self.shared.identity_child_token();
+        let token = self.shared.identity_scope();
         match self
             .shared
             .backend
@@ -207,10 +209,8 @@ impl AppController {
             .await
         {
             Ok(operation) => {
-                self.shared.update(|state| {
-                    if !identity.is_cancelled() {
-                        state.shell.apply_recovered_operation(operation);
-                    }
+                self.shared.commit(&token, |state| {
+                    state.shell.apply_recovered_operation(operation);
                 });
                 Ok(())
             }
@@ -274,20 +274,18 @@ impl AppController {
     }
 
     pub(super) async fn load_cached_message_count(&self, session: &SessionRef) -> AppResult<()> {
-        let identity = self.shared.identity_child_token();
+        let token = self.shared.identity_scope();
         let count = self
             .shared
             .backend
             .load_cached_message_count(&session.key())
             .await
             .map_err(AppError::from)?;
-        self.shared.update(|state| {
-            if !identity.is_cancelled() {
-                state.shell.apply_cached_message(AppCachedMessageEvidence {
-                    session: session.clone(),
-                    count,
-                })
-            }
+        self.shared.commit(&token, |state| {
+            state.shell.apply_cached_message(AppCachedMessageEvidence {
+                session: session.clone(),
+                count,
+            })
         });
         Ok(())
     }

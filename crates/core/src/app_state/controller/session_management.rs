@@ -5,18 +5,19 @@ use super::*;
 impl AppController {
     pub(super) async fn load_model_catalog(&self) -> AppResult<()> {
         let session = self.session()?;
-        let (catalog_generation, model_generation) = self.shared.mutate_mut(|state| {
+        let (token, catalog_generation, model_generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
             let catalog_generation = state.session_management.begin_catalog();
             let model_generation = state.session_management.prepare_session_model_read();
-            (catalog_generation, model_generation)
+            (token, catalog_generation, model_generation)
         });
         let key = session.key();
         match self.shared.backend.load_model_catalog(&key).await {
             Ok(catalog) => {
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .apply_catalog(catalog_generation, catalog)
@@ -24,7 +25,7 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_catalog(catalog_generation, error.clone())
@@ -33,7 +34,7 @@ impl AppController {
             }
         }
         if let Ok(model) = self.shared.backend.read_session_model(&key).await {
-            self.shared.update(|state| {
+            self.shared.commit(&token, |state| {
                 state
                     .session_management
                     .apply_session_model(model_generation, model)
@@ -48,15 +49,16 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model(&self, session: &SessionRef) -> AppResult<()> {
-        let generation = self.shared.mutate_mut(|state| {
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.session_management.begin_session_model()
+            (token, state.session_management.begin_session_model())
         });
         match self.shared.backend.read_session_model(&session.key()).await {
             Ok(model) => {
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .apply_session_model(generation, model)
@@ -65,7 +67,7 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_session_model(generation, error.clone())
@@ -76,9 +78,10 @@ impl AppController {
     }
 
     pub(super) async fn load_session_details(&self, session: &SessionRef) -> AppResult<()> {
-        let generation = self
-            .shared
-            .mutate_mut(|state| state.session_management.begin_details(session));
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
+            (token, state.session_management.begin_details(session))
+        });
         match self
             .shared
             .backend
@@ -87,13 +90,14 @@ impl AppController {
         {
             Ok(summary) => {
                 let detail = AppSessionDetail::from_summary(&session.host_id, summary);
-                self.shared
-                    .update(|state| state.session_management.apply_details(generation, detail));
+                self.shared.commit(&token, |state| {
+                    state.session_management.apply_details(generation, detail)
+                });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_details(generation, error.clone())
@@ -104,13 +108,14 @@ impl AppController {
     }
 
     pub(super) async fn load_session_agents(&self, host_id: &str) -> AppResult<()> {
-        let generation = self
-            .shared
-            .mutate_mut(|state| state.session_management.begin_agents(host_id));
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
+            (token, state.session_management.begin_agents(host_id))
+        });
         match self.shared.backend.load_session_agents(host_id).await {
             Ok(agents) => {
                 let agents = agents.into_iter().map(Into::into).collect();
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .apply_agents(generation, host_id, agents)
@@ -119,7 +124,7 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_agents(generation, host_id, error.clone())
@@ -130,9 +135,10 @@ impl AppController {
     }
 
     pub(super) async fn load_session_create_agents(&self, host_id: &str) -> AppResult<()> {
-        let generation = self
-            .shared
-            .mutate_mut(|state| state.session_management.begin_agents(host_id));
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
+            (token, state.session_management.begin_agents(host_id))
+        });
         match self
             .shared
             .backend
@@ -141,7 +147,7 @@ impl AppController {
         {
             Ok(agents) => {
                 let agents = agents.into_iter().map(Into::into).collect();
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .apply_agents(generation, host_id, agents)
@@ -150,7 +156,7 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_agents(generation, host_id, error.clone())
@@ -161,12 +167,16 @@ impl AppController {
     }
 
     pub(super) async fn load_session_create_support(&self, host_id: &str) -> AppResult<()> {
-        let generation = self
-            .shared
-            .mutate_mut(|state| state.session_management.begin_create_support(host_id));
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
+            (
+                token,
+                state.session_management.begin_create_support(host_id),
+            )
+        });
         match self.shared.backend.session_create_supported(host_id).await {
             Ok(supported) => {
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .apply_create_support(generation, host_id, supported)
@@ -175,7 +185,7 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_create_support(generation, host_id, error.clone())
@@ -190,12 +200,13 @@ impl AppController {
         host_id: &str,
         instance_id: Option<&str>,
     ) -> AppResult<()> {
-        let generation = self.shared.mutate_mut(|state| {
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             // The action reads a Host catalog, not a session catalog. Rebind the
             // scope even when the open session belongs to the same Host so its
             // passive model and selection cannot stand in for a new session.
             state.session_management.set_scope(host_id, None);
-            state.session_management.begin_catalog()
+            (token, state.session_management.begin_catalog())
         });
         match self
             .shared
@@ -204,13 +215,14 @@ impl AppController {
             .await
         {
             Ok(catalog) => {
-                self.shared
-                    .update(|state| state.session_management.apply_catalog(generation, catalog));
+                self.shared.commit(&token, |state| {
+                    state.session_management.apply_catalog(generation, catalog)
+                });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_catalog(generation, error.clone())
@@ -221,11 +233,12 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model_catalog(&self, session: &SessionRef) -> AppResult<()> {
-        let generation = self.shared.mutate_mut(|state| {
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.session_management.begin_catalog()
+            (token, state.session_management.begin_catalog())
         });
         match self
             .shared
@@ -234,13 +247,14 @@ impl AppController {
             .await
         {
             Ok(catalog) => {
-                self.shared
-                    .update(|state| state.session_management.apply_catalog(generation, catalog));
+                self.shared.commit(&token, |state| {
+                    state.session_management.apply_catalog(generation, catalog)
+                });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_catalog(generation, error.clone())
@@ -283,10 +297,11 @@ impl AppController {
             });
             return Err(AppError::new(ErrorCode::StaleCatalog));
         }
-        let (selection_generation, model_generation) = self.shared.mutate_mut(|state| {
+        let (token, selection_generation, model_generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             let selection_generation = state.session_management.begin_selection(&choice, true);
             let model_generation = state.session_management.prepare_session_model_read();
-            (selection_generation, model_generation)
+            (token, selection_generation, model_generation)
         });
         match self
             .shared
@@ -295,13 +310,13 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .apply_selection_receipt(selection_generation, &handle)
                 });
                 if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
-                    self.shared.update(|state| {
+                    self.shared.commit(&token, |state| {
                         state
                             .session_management
                             .apply_session_model(model_generation, model)
@@ -311,7 +326,7 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_selection(selection_generation, error.clone())
@@ -326,9 +341,10 @@ impl AppController {
         host_id: &str,
         request: crate::app_state::snapshot::SessionCreateRequest,
     ) -> AppResult<()> {
-        let generation = self.shared.mutate_mut(|state| {
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             state.session_management.set_scope(host_id, None);
-            state.session_management.begin_create()
+            (token, state.session_management.begin_create())
         });
         let input = CreateSessionInput {
             cwd: request.cwd,
@@ -343,13 +359,14 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.shared
-                    .update(|state| state.session_management.apply_create(generation, &handle));
+                self.shared.commit(&token, |state| {
+                    state.session_management.apply_create(generation, &handle)
+                });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_create(generation, error.clone())
@@ -365,25 +382,30 @@ impl AppController {
     }
 
     pub(super) async fn fork_session_at(&self, session: &SessionRef) -> AppResult<()> {
-        let generation = self.shared.mutate_mut(|state| {
+        let (token, generation) = self.shared.mutate_mut(|state| {
+            let token = state.identity_scope();
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.session_management.begin_fork()
+            (token, state.session_management.begin_fork())
         });
         match self.shared.backend.fork_session(&session.key()).await {
             Ok(outcome) => {
                 let applied = self
                     .shared
-                    .mutate_mut(|state| state.session_management.apply_fork(generation, &outcome));
+                    .commit(&token, |state| {
+                        state.session_management.apply_fork(generation, &outcome)
+                    })
+                    .unwrap_or(false);
                 if applied {
-                    self.load_fork_child(&session.host_id, generation).await;
+                    self.load_fork_child(&token, &session.host_id, generation)
+                        .await;
                 }
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| {
+                self.shared.commit(&token, |state| {
                     state
                         .session_management
                         .fail_fork(generation, error.clone())
@@ -396,6 +418,7 @@ impl AppController {
     /// Read the confirmed child after a fork. A failure keeps the fork result.
     pub(super) async fn load_fork_child(
         &self,
+        scope: &ScopeToken,
         host_id: &str,
         token: crate::app_state::stores::op_fence::OpToken,
     ) {
@@ -410,11 +433,12 @@ impl AppController {
         match self.shared.backend.load_session_details(&child.key()).await {
             Ok(summary) => {
                 let detail = AppSessionDetail::from_summary(host_id, summary);
-                self.shared
-                    .update(|state| state.session_management.apply_fork_child(token, detail));
+                self.shared.commit(scope, |state| {
+                    state.session_management.apply_fork_child(token, detail)
+                });
             }
             Err(error) => {
-                self.shared.update(|state| {
+                self.shared.commit(scope, |state| {
                     state
                         .session_management
                         .fail_fork_child(token, AppError::from(error))
