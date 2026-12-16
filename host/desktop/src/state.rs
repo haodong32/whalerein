@@ -568,7 +568,33 @@ async fn complete_login<R: tauri::Runtime>(
             Ok(())
         })
         .await;
+    finish_login(
+        &app,
+        state.inner(),
+        &client,
+        generation,
+        focus_on_completion,
+        result,
+    )
+    .await;
+}
 
+/// Commit one resolved browser sign-in and run the post-login Cloud sync.
+///
+/// The commit and the sync run under a single service-operation guard, so a
+/// concurrent sign-out, mode switch or relay change can never interleave
+/// between them. The guard is acquired exactly once: `tokio::sync::Mutex` is
+/// not reentrant, and shadowing a guard does not drop it before the end of the
+/// scope, so re-acquiring it for the sync would deadlock this worker while
+/// holding the lock.
+async fn finish_login<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    client: &AccountClient,
+    generation: u64,
+    focus_on_completion: bool,
+    result: Result<Account, auth::Error>,
+) {
     let _guard = state.service_ops.lock().await;
     {
         let mut pending = state.sign_in();
@@ -580,26 +606,28 @@ async fn complete_login<R: tauri::Runtime>(
             Ok(success) => success,
             Err(error) => {
                 pending.view = SignInView::failure(SignInState::Error, error.message());
-                changed(&app);
+                changed(app);
                 return;
             }
         };
         if let Err(error) = client.save(&account) {
             pending.view = SignInView::failure(SignInState::Error, error.message());
-            changed(&app);
+            changed(app);
             return;
         }
         state.service().account = Some(account);
         pending.view = SignInView::new(SignInState::SignedIn);
     }
-    changed(&app);
+    changed(app);
     if focus_on_completion {
         if let Some(window) = app.get_webview_window("settings") {
             let _ = window.set_focus();
         }
     }
-    let _guard = state.service_ops.lock().await;
-    let _ = state.sync_cloud(&|| changed(&app), false, false).await;
+    // The guard taken above already covers this sync. Re-acquiring would
+    // deadlock: `tokio::sync::Mutex` is not reentrant and shadowing a guard
+    // does not drop it before the end of the scope.
+    let _ = state.sync_cloud(&|| changed(app), false, false).await;
 }
 
 fn load_account(selection: &Selection) -> (Option<Account>, SignInView) {
@@ -1639,6 +1667,57 @@ mod harness_tests {
             "a stale sync failure must not be shown after sign-out"
         );
         assert!(state.service().account.is_none());
+    }
+
+    /// A completed browser sign-in must apply the account and run the
+    /// post-login sync under one service-operation guard, then return.
+    ///
+    /// The #27 follow-up re-acquired that same guard before the sync. That
+    /// deadlocks `finish_login` forever (Tokio mutexes are not reentrant), so
+    /// this test fails by timeout when the second acquisition comes back.
+    #[tokio::test]
+    async fn login_completion_runs_the_sync_under_one_service_operation_guard() {
+        let app = MockApp::new();
+        // No Hub runtime: `sync_cloud` fails fast on the missing service, so the
+        // test needs neither a Hub nor a network server to finish the sync.
+        app.configure(Mode::Cloud, None);
+        let state = app.state();
+        state.set_sign_in_view(SignInView::new(SignInState::Waiting), 7);
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_secret_store(std::sync::Arc::new(
+            whalerein_cloud_account::secrets::MemorySecretStore::new(),
+        ));
+        let handle = app.handle();
+
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            finish_login(
+                &handle,
+                state.inner(),
+                &client,
+                7,
+                false,
+                Ok(crate::auth::test_account("owner@example.test")),
+            ),
+        )
+        .await;
+
+        assert!(
+            completed.is_ok(),
+            "finish_login did not return: the service-operation guard was re-acquired"
+        );
+        assert_eq!(state.sign_in_status().state, SignInState::SignedIn);
+        assert_eq!(
+            state.service_settings().account_email.as_deref(),
+            Some("owner@example.test")
+        );
+        assert!(
+            state.service_ops.try_lock().is_ok(),
+            "finish_login returned while still holding the service-operation guard"
+        );
     }
 
     #[tokio::test]

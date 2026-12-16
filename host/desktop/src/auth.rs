@@ -106,6 +106,7 @@ pub(crate) struct AccountClient {
     environment: CloudEnvironment,
     api_origin: std::borrow::Cow<'static, str>,
     installation_id: String,
+    secrets: std::sync::Arc<dyn SecretStore>,
 }
 
 impl AccountClient {
@@ -115,12 +116,21 @@ impl AccountClient {
             environment,
             api_origin: environment.catalog().api_origin.into(),
             installation_id: installation_id.to_string(),
+            secrets: std::sync::Arc::new(KeyringSecretStore::new("com.whalerein.hub")),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_api_origin(mut self, origin: String) -> Self {
         self.api_origin = origin.into();
+        self
+    }
+
+    /// Replace the OS keychain with a process-local store so sign-in paths can
+    /// be exercised without touching the user's keychain.
+    #[cfg(test)]
+    pub(crate) fn with_secret_store(mut self, store: std::sync::Arc<dyn SecretStore>) -> Self {
+        self.secrets = store;
         self
     }
 
@@ -160,8 +170,8 @@ impl AccountClient {
     /// so upgrading to the shared store reads the existing credential in place
     /// instead of logging the user out; there is no separate legacy entry to
     /// migrate.
-    fn secret_store(&self) -> KeyringSecretStore {
-        KeyringSecretStore::new("com.whalerein.hub")
+    fn secret_store(&self) -> std::sync::Arc<dyn SecretStore> {
+        std::sync::Arc::clone(&self.secrets)
     }
 
     fn secret_key(&self) -> String {
