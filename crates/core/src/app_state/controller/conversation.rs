@@ -123,6 +123,9 @@ impl AppController {
         self.cancel_wait();
         let generation = self.shared.mutate_mut(|state| {
             state.conversation.open(session);
+            state
+                .session_management
+                .set_scope(&session.host_id, Some(&session.session_id));
             state.conversation.generation()
         });
         let key = session.key();
@@ -582,6 +585,8 @@ impl AppController {
                     }
                     let should_interrupt =
                         state.conversation.apply_send_receipt(&client_id, &handle);
+                    let conv = state.conversation.snapshot();
+                    super::sync_session_list_from_conversation(state, &session, &conv);
                     Some((state.conversation.command_status(), should_interrupt))
                 });
                 let mut should_interrupt = false;
@@ -711,6 +716,8 @@ impl AppController {
                         return None;
                     }
                     state.conversation.finish_interrupt(&handle);
+                    let conv = state.conversation.snapshot();
+                    super::sync_session_list_from_conversation(state, &session, &conv);
                     Some(state.conversation.command_status())
                 });
                 if let Some(status) = status {
@@ -864,6 +871,8 @@ impl AppController {
                     }
                     state.conversation.remove_approval(approval_id);
                     state.conversation.apply_command_receipt(&handle);
+                    let conv = state.conversation.snapshot();
+                    super::sync_session_list_from_conversation(state, &session, &conv);
                     Some(state.conversation.command_status())
                 });
                 if let Some(status) = status {
@@ -883,7 +892,7 @@ impl AppController {
                 let error = AppError::from(error);
                 if matches!(
                     error.code,
-                    ErrorCode::Conflict | ErrorCode::ApprovalDigestMismatch
+                    ErrorCode::Conflict | ErrorCode::ApprovalDigestMismatch | ErrorCode::NotFound
                 ) {
                     if let Ok(approvals) =
                         self.shared.backend.refresh_approvals(&session.key()).await
@@ -967,6 +976,8 @@ impl AppController {
                     }
                     state.conversation.remove_question(batch_id);
                     state.conversation.apply_command_receipt(&handle);
+                    let conv = state.conversation.snapshot();
+                    super::sync_session_list_from_conversation(state, &session, &conv);
                     Some(state.conversation.command_status())
                 });
                 if let Some(status) = status {
@@ -986,7 +997,7 @@ impl AppController {
                 let error = AppError::from(error);
                 self.shared
                     .update_conversation(generation, &session, |conv| conv.fail_command(&error));
-                if error.code == ErrorCode::Conflict {
+                if matches!(error.code, ErrorCode::Conflict | ErrorCode::NotFound) {
                     if let Ok(questions) =
                         self.shared.backend.refresh_questions(&session.key()).await
                     {

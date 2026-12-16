@@ -70,6 +70,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             availability: ConversationAvailability::Live,
             agent_name: None,
             running: false,
+            working: false,
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
@@ -149,6 +150,7 @@ fn approvals_are_actionable_only_while_pending() {
         review_target: String::new(),
         review_impact: String::new(),
         review_availability: "complete".into(),
+        actionable: true,
     };
     assert!(approval.is_actionable());
     approval.state = "APPROVAL_STATE_APPROVED".into();

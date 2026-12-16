@@ -918,6 +918,7 @@ mod tests {
             attempt_id: None,
             client_id: None,
             operation_id: None,
+            turn_duration_ms: None,
         };
         assert_eq!(item_state_label(&item(ItemState::Committed)), "committed");
         assert_eq!(item_state_label(&item(ItemState::Pending)), "pending");
