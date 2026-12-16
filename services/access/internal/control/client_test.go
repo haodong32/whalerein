@@ -1,12 +1,15 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -495,7 +498,7 @@ func TestHeartbeatSequenceUsesDurableStoreAcrossClockRollback(t *testing.T) {
 	}
 }
 
-func TestHeartbeatSequenceDoesNotFallBackAfterStoreFailure(t *testing.T) {
+func TestHeartbeatSequenceFallsBackWhenStoreFails(t *testing.T) {
 	var sequences []uint64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req HeartbeatRequest
@@ -511,10 +514,12 @@ func TestHeartbeatSequenceDoesNotFallBackAfterStoreFailure(t *testing.T) {
 
 	clock := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
 	store := &failingSequenceStore{first: uint64(clock.UnixMilli() + 1_000_000)}
+	var logs bytes.Buffer
 	client, err := New(Config{
 		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Incarnation: "1",
-		Now:   func() time.Time { return clock },
-		Store: store,
+		Now:    func() time.Time { return clock },
+		Store:  store,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -522,11 +527,23 @@ func TestHeartbeatSequenceDoesNotFallBackAfterStoreFailure(t *testing.T) {
 	if _, err := client.Heartbeat(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// The store fails from the second call on and the wall clock rolls back.
+	// The heartbeat must still go out, with a sequence above the last durable
+	// one, and the failure must surface as a warning rather than an error.
 	clock = clock.Add(-5 * time.Minute)
-	if _, err := client.Heartbeat(context.Background()); err == nil {
-		t.Fatal("a durable sequence-store failure must not silently use the weaker clock fallback")
+	if _, err := client.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("heartbeat failed after the sequence store error: %v", err)
 	}
-	if len(sequences) != 1 {
-		t.Fatalf("unexpected heartbeat after sequence-store failure: %v", sequences)
+	if len(sequences) != 2 {
+		t.Fatalf("heartbeats after the sequence store error = %v, want 2", sequences)
+	}
+	if sequences[1] <= sequences[0] {
+		t.Fatalf("fallback sequence %d did not advance past %d", sequences[1], sequences[0])
+	}
+	logged := logs.String()
+	if !strings.Contains(logged, "level=WARN") ||
+		!strings.Contains(logged, "sequence store failed") ||
+		!strings.Contains(logged, "using in-process sequence") {
+		t.Fatalf("sequence-store failure was not logged as a fallback warning: %q", logged)
 	}
 }
