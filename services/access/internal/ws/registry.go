@@ -150,6 +150,32 @@ func (r *Registry) onlineLocked(principal Principal) bool {
 	return false
 }
 
+// liveConnsLocked returns the tracked connections whose socket is still open.
+// A closed socket can linger in r.conns until its read loop finishes teardown,
+// so liveness queries must filter here instead of trusting the count maps. The
+// caller must hold r.mu.
+func (r *Registry) liveConnsLocked() []*Conn {
+	out := make([]*Conn, 0, len(r.conns))
+	for conn := range r.conns {
+		if !conn.isClosed() {
+			out = append(out, conn)
+		}
+	}
+	return out
+}
+
+// liveConnsOfKindLocked narrows liveConnsLocked to one principal kind.
+func (r *Registry) liveConnsOfKindLocked(kind string) []*Conn {
+	live := r.liveConnsLocked()
+	out := live[:0]
+	for _, conn := range live {
+		if conn.principal.Kind == kind {
+			out = append(out, conn)
+		}
+	}
+	return out
+}
+
 func (r *Registry) remove(conn *Conn) bool {
 	r.mu.Lock()
 	delete(r.conns, conn)
@@ -446,8 +472,9 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 	}
 }
 
-// Counts returns the live host and device connection counts for readiness and
-// tests.
+// Counts returns the admitted host and device connection counts for readiness
+// and tests. It is accounting, not a liveness check: a socket that already
+// closed still counts until its registry entry is removed.
 func (r *Registry) Counts() (hosts, devices int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -460,7 +487,9 @@ func (r *Registry) Counts() (hosts, devices int) {
 	return hosts, devices
 }
 
-// PrincipalConnections reports the live connection count for one principal.
+// PrincipalConnections reports the admitted connection count for one principal.
+// Like Counts it includes a closed socket until removal and must not be used as
+// a liveness check; the lookup queries apply liveConnsOfKindLocked instead.
 func (r *Registry) PrincipalConnections(principal Principal) int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -534,7 +563,9 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 	return dropped
 }
 
-// ServingCounts returns the unique live host and device principal counts.
+// ServingCounts returns the unique admitted host and device principal counts.
+// Like Counts it includes principals whose only socket already closed until the
+// registry entry is removed, so it is accounting rather than a liveness check.
 func (r *Registry) ServingCounts() (hosts, devices int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -546,11 +577,10 @@ func (r *Registry) ServingCounts() (hosts, devices int) {
 func (r *Registry) ConnectedDeviceIDs() map[string]bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string]bool, len(r.devices))
-	for conn := range r.conns {
-		if conn.principal.Kind == KindDevice &&
-			conn.principal.DeviceID != "" &&
-			!conn.isClosed() {
+	live := r.liveConnsOfKindLocked(KindDevice)
+	out := make(map[string]bool, len(live))
+	for _, conn := range live {
+		if conn.principal.DeviceID != "" {
 			out[conn.principal.DeviceID] = true
 		}
 	}
@@ -564,8 +594,8 @@ func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var newest *Conn
-	for conn := range r.conns {
-		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID || conn.isClosed() {
+	for _, conn := range r.liveConnsOfKindLocked(KindHost) {
+		if conn.principal.HostID != hostID {
 			continue
 		}
 		if newest == nil || conn.id > newest.id {
@@ -595,11 +625,10 @@ func (r *Registry) HostScopeConnection(hostID string) (store.ScopeConnection, bo
 func (r *Registry) DeviceConnections(deviceID string) []store.ScopeConnection {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]store.ScopeConnection, 0)
-	for conn := range r.conns {
-		if conn.principal.Kind == KindDevice &&
-			conn.principal.DeviceID == deviceID &&
-			!conn.isClosed() {
+	live := r.liveConnsOfKindLocked(KindDevice)
+	out := make([]store.ScopeConnection, 0, len(live))
+	for _, conn := range live {
+		if conn.principal.DeviceID == deviceID {
 			ref := conn.ref()
 			out = append(out, store.ScopeConnection{
 				Ref:      store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID},
@@ -618,12 +647,10 @@ func (r *Registry) DeviceConnectionSession(deviceID string, ref store.Connection
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for conn := range r.conns {
-		if conn.principal.Kind == KindDevice &&
-			conn.principal.DeviceID == deviceID &&
+	for _, conn := range r.liveConnsOfKindLocked(KindDevice) {
+		if conn.principal.DeviceID == deviceID &&
 			conn.epoch == ref.Epoch &&
-			conn.id == ref.ID &&
-			!conn.isClosed() {
+			conn.id == ref.ID {
 			return conn.principal.SessionID, true
 		}
 	}
@@ -634,8 +661,8 @@ func (r *Registry) DeviceConnectionSession(deviceID string, ref store.Connection
 func (r *Registry) HostOnline(hostID string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for conn := range r.conns {
-		if conn.principal.Kind == KindHost && conn.principal.HostID == hostID && !conn.isClosed() {
+	for _, conn := range r.liveConnsOfKindLocked(KindHost) {
+		if conn.principal.HostID == hostID {
 			return true
 		}
 	}
