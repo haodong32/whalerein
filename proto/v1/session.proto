@@ -556,6 +556,8 @@ message ToolActivity {
   optional string progress = 7;
   // Stable display-safe failure code when outcome is FAILED.
   optional string failure_code = 8;
+  // Optional display-safe user-question prompts carried on question tool calls.
+  repeated QuestionItem questions = 9;
 }
 // Stable Source notice categories. The notice occupies its ordered block
 // position in the committed Message or live block sequence.

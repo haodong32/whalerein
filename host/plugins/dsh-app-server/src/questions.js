@@ -53,8 +53,10 @@ function nativeCancellation() {
 export function createQuestions(ctx, controller, onChanged) {
   const service = ctx.get?.('userQuestions') ?? ctx.userQuestions
   const agents = ctx.get?.('agents') ?? ctx.agents
+  const hasRoots = typeof agents?.roots === 'function'
+  const hasList = typeof agents?.list === 'function'
   if (typeof service?.answer !== 'function' || typeof service.attachWait !== 'function' ||
-      typeof agents?.get !== 'function' || typeof agents.roots !== 'function' ||
+      typeof agents?.get !== 'function' || (!hasRoots && !hasList) ||
       typeof controller?.projections !== 'function' || typeof ctx.on !== 'function') {
     return { methods: {}, close() {} }
   }
@@ -69,8 +71,15 @@ export function createQuestions(ctx, controller, onChanged) {
   let closed = false
   let nextOrder = 0
 
+  function listRoots() {
+    if (hasRoots) return agents.roots()
+    return agents.list().filter(agent => agent?.session?.header?.origin !== 'subagent')
+  }
+
   function isRoot(agent) {
-    return Boolean(agent && agents.get(agent.id) === agent && agents.roots().includes(agent))
+    if (!agent || agents.get(agent.id) !== agent) return false
+    if (hasRoots) return agents.roots().includes(agent)
+    return agent.session?.header?.origin !== 'subagent'
   }
 
   function ownerId(agent) {
@@ -230,7 +239,7 @@ export function createQuestions(ctx, controller, onChanged) {
     } else if (typeof controller.list === 'function') {
       sessionIds = (await controller.list({}, client.signal)).items.map(row => row.sessionId)
     } else {
-      sessionIds = agents.roots().map(agent => String(agent.session.id))
+      sessionIds = listRoots().map(agent => String(agent.session.id))
     }
     const items = []
     for (const sessionId of new Set(sessionIds)) {

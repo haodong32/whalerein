@@ -368,6 +368,18 @@ pub enum HistoryBlock {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolQuestionPrompt {
+    pub id: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolActivity {
     pub call_id: String,
     pub name: String,
@@ -382,6 +394,8 @@ pub struct ToolActivity {
     pub outcome: ToolOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ToolQuestionPrompt>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +936,12 @@ pub enum SourceEvent {
     QueueChanged {
         session: NativeSessionId,
         entries: Vec<QueueEntry>,
+    },
+    /// Authoritative session run-phase transition from the Source (e.g.
+    /// `turn/start` -> running, `turn/end` -> idle).
+    RunPhaseChanged {
+        session: NativeSessionId,
+        running: bool,
     },
     /// Provisional live output. It never advances committed history.
     Live {

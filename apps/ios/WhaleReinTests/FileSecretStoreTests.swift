@@ -59,7 +59,21 @@ struct FileSecretStoreTests {
             hasStandaloneCA: false,
             standaloneCAPath: nil
         )
+        let staging = AppInstance(
+            id: "cloud-staging",
+            service: .cloud,
+            environment: .staging,
+            dataDirectory: URL(fileURLWithPath: "/tmp/WhaleRein/client/instances/cloud-staging/data"),
+            configPath: URL(fileURLWithPath: "/tmp/WhaleRein/client/instances/cloud-staging/instance.toml"),
+            hasStandaloneCA: false,
+            standaloneCAPath: nil
+        )
         #expect(!AppComposition.usesFileSecrets(for: production))
         #expect(AppComposition.usesFileSecrets(for: local))
+        #if targetEnvironment(simulator)
+        #expect(AppComposition.usesFileSecrets(for: staging))
+        #else
+        #expect(!AppComposition.usesFileSecrets(for: staging))
+        #endif
     }
 }

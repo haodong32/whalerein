@@ -47,6 +47,7 @@ pub(crate) fn item_from_message(
         attempt_id: attempt.map(|attempt| attempt.attempt_id.clone()),
         client_id: None,
         operation_id: None,
+        turn_duration_ms: None,
     }
 }
 
@@ -71,6 +72,7 @@ pub(crate) fn optimistic_user_item(
         attempt_id: None,
         client_id: Some(client_id.to_owned()),
         operation_id: None,
+        turn_duration_ms: None,
     }
 }
 
@@ -103,27 +105,53 @@ fn is_terminal_tool_state(state: ToolRunState) -> bool {
     )
 }
 
+struct SettledTool {
+    state: ToolRunState,
+    failure_code: Option<String>,
+    output: Option<String>,
+    summary: Option<String>,
+    questions: Vec<crate::app_state::snapshot::ToolQuestion>,
+}
+
 /// Fold settled tool results into earlier non-terminal `call_id` entries so a
 /// completed tool call never stays rendered as a stale preparing/running row.
 fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
-    let mut settled: std::collections::HashMap<String, (ToolRunState, Option<String>)> =
+    let mut settled: std::collections::HashMap<String, SettledTool> =
         std::collections::HashMap::new();
     for item in items.iter() {
         for block in &item.blocks {
             if let BlockPayload::Tool {
                 call_id,
+                name,
+                summary,
                 state,
                 failure_code,
+                output,
+                questions,
                 ..
             } = &block.payload
             {
                 if !call_id.is_empty() && is_terminal_tool_state(*state) {
-                    settled.insert(call_id.clone(), (*state, failure_code.clone()));
+                    let useful_summary = summary
+                        .as_deref()
+                        .filter(|s| !crate::app_state::policy::is_generic_tool_summary(s, name))
+                        .map(str::to_owned);
+                    settled.insert(
+                        call_id.clone(),
+                        SettledTool {
+                            state: *state,
+                            failure_code: failure_code.clone(),
+                            output: output.clone(),
+                            summary: useful_summary,
+                            questions: questions.clone(),
+                        },
+                    );
                 }
             }
         }
     }
     if settled.is_empty() {
+        annotate_turn_durations(items);
         return;
     }
 
@@ -148,19 +176,36 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
         }
     }
 
-    // Drop standalone non-terminal Tool rows whose every call_id is already settled.
+    let mut embedded_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in items.iter() {
+        if item.role != ItemRole::Assistant {
+            continue;
+        }
+        for block in &item.blocks {
+            if let BlockPayload::Tool { call_id, .. } = &block.payload {
+                if !call_id.is_empty() {
+                    embedded_call_ids.insert(call_id.clone());
+                }
+            }
+        }
+    }
+
+    // Drop standalone Tool rows whose every call_id is either superseded by a
+    // settled result or already embedded in an Assistant message (which receives
+    // the settled state below).
     items.retain(|item| {
         if item.role != ItemRole::Tool || item.blocks.is_empty() {
             return true;
         }
-        let all_superseded = item.blocks.iter().all(|block| {
+        let all_redundant = item.blocks.iter().all(|block| {
             matches!(
                 &block.payload,
                 BlockPayload::Tool { call_id, state, .. }
-                    if !is_terminal_tool_state(*state) && settled.contains_key(call_id.as_str())
+                    if (!is_terminal_tool_state(*state) && settled.contains_key(call_id.as_str()))
+                        || (is_terminal_tool_state(*state) && embedded_call_ids.contains(call_id.as_str()))
             )
         });
-        !all_superseded
+        !all_redundant
     });
 
     // Propagate settled status onto any remaining embedded Tool blocks (e.g.
@@ -170,12 +215,15 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
             if let BlockPayload::Tool {
                 call_id,
                 name,
+                summary,
                 state,
                 failure_code,
+                output,
+                questions,
                 ..
             } = &mut block.payload
             {
-                if let Some((terminal_state, terminal_failure)) = settled.get(call_id.as_str()) {
+                if let Some(terminal) = settled.get(call_id.as_str()) {
                     if is_terminal_tool_state(*state) {
                         if name.is_empty() || name == "Tool" {
                             if let Some(real_name) = names.get(call_id.as_str()) {
@@ -183,15 +231,82 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
                             }
                         }
                     } else {
-                        *state = *terminal_state;
+                        *state = terminal.state;
                         if failure_code.is_none() {
-                            *failure_code = terminal_failure.clone();
+                            *failure_code = terminal.failure_code.clone();
                         }
                     }
+                    if output.is_none() {
+                        *output = terminal.output.clone();
+                    }
+                    if let Some(useful) = &terminal.summary {
+                        if summary.as_deref().is_none_or(|s| {
+                            crate::app_state::policy::is_generic_tool_summary(s, name)
+                        }) {
+                            *summary = Some(useful.clone());
+                        }
+                    }
+                    crate::app_state::policy::merge_tool_questions(questions, &terminal.questions);
                 }
             }
         }
     }
+    annotate_turn_durations(items);
+}
+
+/// Annotate committed assistant items with elapsed turn duration (from the
+/// preceding user message or earliest work step of that turn).
+fn annotate_turn_durations(items: &mut [TimelineItem]) {
+    let mut turn_start_ms: Option<i64> = None;
+    for item in items.iter_mut() {
+        item.turn_duration_ms = None;
+        if item.state != ItemState::Committed || item.authored_at_unix_ms <= 0 {
+            continue;
+        }
+        match item.role {
+            ItemRole::User => {
+                turn_start_ms = Some(item.authored_at_unix_ms);
+            }
+            ItemRole::Assistant => {
+                if let Some(start) = turn_start_ms {
+                    if item.authored_at_unix_ms > start {
+                        item.turn_duration_ms = Some((item.authored_at_unix_ms - start) as u64);
+                    }
+                } else {
+                    turn_start_ms = Some(item.authored_at_unix_ms);
+                }
+            }
+            ItemRole::Tool => {
+                if turn_start_ms.is_none() {
+                    turn_start_ms = Some(item.authored_at_unix_ms);
+                }
+            }
+            ItemRole::Notice | ItemRole::System => {}
+        }
+    }
+}
+
+/// Internal source context refreshes (e.g. `runtime-context`, `time-context`,
+/// `working-directory`, `skill-invocation`) are model-visible injections rather
+/// than user-meaningful conversation milestones. Keep compaction checkpoints and
+/// all non-context notices (retry, error, omission).
+fn is_suppressed_internal_notice(item: &TimelineItem) -> bool {
+    if item.role != ItemRole::Notice || item.blocks.is_empty() {
+        return false;
+    }
+    item.blocks.iter().all(|block| match &block.payload {
+        BlockPayload::Notice {
+            category, summary, ..
+        } => {
+            let is_context = category.eq_ignore_ascii_case("context")
+                || category.eq_ignore_ascii_case("NOTICE_CATEGORY_CONTEXT");
+            is_context
+                && !summary
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("compaction"))
+        }
+        _ => false,
+    })
 }
 
 /// Insert a committed item, deduplicating by message id.
@@ -199,6 +314,9 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
 /// Returns `true` when the item was newly inserted, `false` when an existing
 /// item was replaced in place.
 pub(crate) fn insert_committed(items: &mut Vec<TimelineItem>, item: TimelineItem) -> bool {
+    if is_suppressed_internal_notice(&item) {
+        return false;
+    }
     if let Some(existing) = items.iter_mut().find(|entry| entry.item_id == item.item_id) {
         *existing = TimelineItem {
             client_id: existing.client_id.clone().filter(|id| item.item_id != *id),
@@ -258,6 +376,10 @@ pub(crate) fn reconcile_optimistic(
 /// absent from the page: a page is a bounded window, not an instruction to
 /// forget messages received at or after its cut.
 pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
+    let incoming: Vec<TimelineItem> = incoming
+        .into_iter()
+        .filter(|item| !is_suppressed_internal_notice(item))
+        .collect();
     let cutoff = incoming
         .iter()
         .map(|item| item.authored_at_unix_ms)
@@ -286,7 +408,10 @@ pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<Timel
 pub(crate) fn prepend_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
     let mut older: Vec<TimelineItem> = incoming
         .into_iter()
-        .filter(|item| !items.iter().any(|entry| entry.item_id == item.item_id))
+        .filter(|item| {
+            !is_suppressed_internal_notice(item)
+                && !items.iter().any(|entry| entry.item_id == item.item_id)
+        })
         .collect();
     older.append(items);
     *items = older;
@@ -774,6 +899,7 @@ mod tests {
             outcome: crate::conversation::ToolOutcome::Unspecified,
             attempt: None,
             call_missing: false,
+            questions: Vec::new(),
         };
         apply_preview(
             &mut preview,
@@ -814,6 +940,7 @@ mod tests {
             outcome: crate::conversation::ToolOutcome::Unspecified,
             attempt: Some(attempt("a2")),
             call_missing: false,
+            questions: Vec::new(),
         };
         assert!(apply_preview(
             &mut preview,
@@ -907,12 +1034,15 @@ mod tests {
                         state: ToolRunState::Preparing,
                         progress: None,
                         failure_code: None,
+                        output: None,
+                        questions: Vec::new(),
                     },
                 }],
                 authored_at_unix_ms: 10,
                 attempt_id: None,
                 client_id: None,
                 operation_id: None,
+                turn_duration_ms: None,
             },
         );
         insert_committed(
@@ -931,12 +1061,15 @@ mod tests {
                         state: ToolRunState::Running,
                         progress: None,
                         failure_code: None,
+                        output: None,
+                        questions: Vec::new(),
                     },
                 }],
                 authored_at_unix_ms: 15,
                 attempt_id: None,
                 client_id: None,
                 operation_id: None,
+                turn_duration_ms: None,
             },
         );
         insert_committed(
@@ -955,12 +1088,15 @@ mod tests {
                         state: ToolRunState::Succeeded,
                         progress: None,
                         failure_code: None,
+                        output: None,
+                        questions: Vec::new(),
                     },
                 }],
                 authored_at_unix_ms: 20,
                 attempt_id: None,
                 client_id: None,
                 operation_id: None,
+                turn_duration_ms: None,
             },
         );
         insert_committed(
@@ -979,12 +1115,15 @@ mod tests {
                         state: ToolRunState::Failed,
                         progress: None,
                         failure_code: Some("tool_error".into()),
+                        output: Some("exit status 1".into()),
+                        questions: Vec::new(),
                     },
                 }],
                 authored_at_unix_ms: 25,
                 attempt_id: None,
                 client_id: None,
                 operation_id: None,
+                turn_duration_ms: None,
             },
         );
 
@@ -1013,5 +1152,229 @@ mod tests {
                 ..
             } if failure_code.as_deref() == Some("tool_error")
         ));
+    }
+
+    #[test]
+    fn internal_context_notices_are_suppressed_while_compaction_and_retry_survive() {
+        let make_notice = |id: &str, category: &str, summary: &str, ts: i64| TimelineItem {
+            item_id: id.into(),
+            role: ItemRole::Notice,
+            state: ItemState::Committed,
+            blocks: vec![TimelineBlock {
+                block_id: format!("{id}:b"),
+                streaming: false,
+                payload: BlockPayload::Notice {
+                    category: category.into(),
+                    state: "completed".into(),
+                    summary: Some(summary.into()),
+                },
+            }],
+            authored_at_unix_ms: ts,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+            turn_duration_ms: None,
+        };
+
+        let mut items = Vec::new();
+        assert!(!insert_committed(
+            &mut items,
+            make_notice(
+                "n-runtime",
+                "NOTICE_CATEGORY_CONTEXT",
+                "Runtime context updated",
+                10
+            )
+        ));
+        assert!(insert_committed(
+            &mut items,
+            make_notice("n-compact", "context", "Compaction checkpoint updated", 20)
+        ));
+        assert!(insert_committed(
+            &mut items,
+            make_notice("n-retry", "retry", "Retrying request", 30)
+        ));
+        assert_eq!(items.len(), 2);
+
+        replace_history(
+            &mut items,
+            vec![
+                make_notice("n-time", "context", "Runtime context updated", 5),
+                make_notice("n-compact", "context", "Compaction checkpoint updated", 20),
+            ],
+        );
+        assert!(!items.iter().any(|item| item.item_id == "n-time"));
+        assert!(items.iter().any(|item| item.item_id == "n-compact"));
+
+        prepend_history(
+            &mut items,
+            vec![
+                make_notice("n-cwd", "context", "Working directory context updated", 1),
+                make_notice("n-old-retry", "retry", "Retrying request", 2),
+            ],
+        );
+        assert!(!items.iter().any(|item| item.item_id == "n-cwd"));
+        assert!(items.iter().any(|item| item.item_id == "n-old-retry"));
+    }
+
+    #[test]
+    fn question_tool_answers_format_into_readable_summary_and_lines() {
+        let raw = r#"{"answers":[{"id":"round2-single","selected":["红色"]},{"id":"round2-multi","selected":[]}]}"#;
+        let (summary, output) =
+            crate::app_state::policy::format_question_answers_output(raw).expect("formatted");
+        assert_eq!(summary.as_deref(), Some("红色"));
+        assert_eq!(output, None);
+
+        let multi_raw = r#"{"answers":[{"id":"q1","selected":["Option A"]},{"id":"q2","selected":["Option B"],"custom":"extra"}]}"#;
+        let (multi_summary, multi_output) =
+            crate::app_state::policy::format_question_answers_output(multi_raw).expect("formatted");
+        assert_eq!(multi_summary.as_deref(), Some("Option A · Option B, extra"));
+        assert_eq!(multi_output.as_deref(), Some("Option A\nOption B, extra"));
+        assert!(crate::app_state::policy::format_question_answers_output("plain text").is_none());
+    }
+
+    #[test]
+    fn coalesce_tool_calls_merges_question_answers_onto_prompts() {
+        use crate::app_state::snapshot::ToolQuestion;
+        let mut items = Vec::new();
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "assistant-q".into(),
+                role: ItemRole::Assistant,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b1".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "call-q".into(),
+                        name: "ask_user_question".into(),
+                        summary: None,
+                        state: ToolRunState::Preparing,
+                        progress: None,
+                        failure_code: None,
+                        output: None,
+                        questions: vec![ToolQuestion {
+                            id: "q1".into(),
+                            question: "Pick a color".into(),
+                            header: Some("Color".into()),
+                            options: vec!["Red".into(), "Blue".into()],
+                            selected: Vec::new(),
+                            custom: None,
+                            multi_select: false,
+                        }],
+                    },
+                }],
+                authored_at_unix_ms: 10,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+                turn_duration_ms: None,
+            },
+        );
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "tool-q-result".into(),
+                role: ItemRole::Tool,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b2".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "call-q".into(),
+                        name: "Tool".into(),
+                        summary: Some("Red".into()),
+                        state: ToolRunState::Succeeded,
+                        progress: None,
+                        failure_code: None,
+                        output: None,
+                        questions: vec![ToolQuestion {
+                            id: "q1".into(),
+                            question: String::new(),
+                            header: None,
+                            options: Vec::new(),
+                            selected: vec!["Red".into()],
+                            custom: Some("warm".into()),
+                            multi_select: false,
+                        }],
+                    },
+                }],
+                authored_at_unix_ms: 20,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+                turn_duration_ms: None,
+            },
+        );
+        assert_eq!(items.len(), 1);
+        match &items[0].blocks[0].payload {
+            BlockPayload::Tool {
+                state,
+                summary,
+                questions,
+                ..
+            } => {
+                assert_eq!(*state, ToolRunState::Succeeded);
+                assert_eq!(summary.as_deref(), Some("Red"));
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].question, "Pick a color");
+                assert_eq!(questions[0].options, vec!["Red", "Blue"]);
+                assert_eq!(questions[0].selected, vec!["Red"]);
+                assert_eq!(questions[0].custom.as_deref(), Some("warm"));
+            }
+            other => panic!("expected Tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_reasoning_blocks_are_omitted_from_timeline() {
+        let msg = ConversationMessage {
+            message_id: "m-empty-reason".into(),
+            role: MessageRole::Assistant,
+            blocks: vec![
+                ContentBlock {
+                    block_id: "r-empty".into(),
+                    content: Some(content_block::Content::Reasoning(
+                        content_block::ReasoningContent {
+                            text: "   \n\t ".into(),
+                        },
+                    )),
+                },
+                ContentBlock {
+                    block_id: "t-1".into(),
+                    content: Some(content_block::Content::Text(content_block::TextContent {
+                        text: "hello".into(),
+                    })),
+                },
+            ],
+            authored_at_unix_ms: 100,
+            ..Default::default()
+        };
+        let item = item_from_message(&msg, None);
+        assert_eq!(item.blocks.len(), 1);
+        assert!(matches!(
+            item.blocks[0].payload,
+            BlockPayload::Text { ref text } if text == "hello"
+        ));
+    }
+
+    #[test]
+    fn turn_duration_is_computed_across_single_and_multi_step_turns() {
+        let mut items = Vec::new();
+        let mut user = message("u1", "hi", 10_000);
+        user.role = MessageRole::User;
+        insert_committed(&mut items, item_from_message(&user, None));
+        insert_committed(
+            &mut items,
+            item_from_message(&message("a1", "step 1", 25_000), None),
+        );
+        insert_committed(
+            &mut items,
+            item_from_message(&message("a2", "done", 70_000), None),
+        );
+        assert_eq!(items[0].turn_duration_ms, None);
+        assert_eq!(items[1].turn_duration_ms, Some(15_000));
+        assert_eq!(items[2].turn_duration_ms, Some(60_000));
     }
 }

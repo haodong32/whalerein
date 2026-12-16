@@ -255,6 +255,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                         whalerein_hub::ToolOutcome::Succeeded
                     },
                     failure_code: failed.then(|| "tool_error".into()),
+                    questions: Vec::new(),
                 },
             )];
             if let Some(parts) = data_message
@@ -339,6 +340,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                             whalerein_hub::ToolOutcome::Succeeded
                         },
                         failure_code: failed.then(|| "tool_error".into()),
+                        questions: Vec::new(),
                     },
                 )],
                 text: String::new(),
@@ -362,6 +364,10 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                         result: Vec::new(),
                         outcome: whalerein_hub::ToolOutcome::Unspecified,
                         failure_code: None,
+                        questions: question_prompts_from_tool_call(
+                            name,
+                            data.get("arguments").or_else(|| data.get("input")),
+                        ),
                     },
                 )],
                 text: String::new(),
@@ -597,6 +603,78 @@ pub(crate) fn queue_content_blocks(content: &Value) -> Vec<whalerein_hub::Histor
     decode_content_blocks(content, None)
 }
 
+fn question_prompts_from_tool_call(
+    name: &str,
+    raw_args: Option<&Value>,
+) -> Vec<whalerein_hub::ToolQuestionPrompt> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("question") && !lower.contains("ask_user") {
+        return Vec::new();
+    }
+    let Some(raw) = raw_args else {
+        return Vec::new();
+    };
+    let parsed_owned;
+    let obj = match raw {
+        Value::Object(_) => raw,
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(val) => {
+                parsed_owned = val;
+                &parsed_owned
+            }
+            Err(_) => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let Some(items) = obj.get("questions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim();
+            let question = item.get("question").and_then(Value::as_str)?.trim();
+            if id.is_empty() || question.is_empty() {
+                return None;
+            }
+            let header = item
+                .get("header")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let options = item
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|opt| {
+                            opt.get("label")
+                                .and_then(Value::as_str)
+                                .or_else(|| opt.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi_select = item
+                .get("multiSelect")
+                .or_else(|| item.get("multi_select"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(whalerein_hub::ToolQuestionPrompt {
+                id: id.to_owned(),
+                question: question.to_owned(),
+                header,
+                options,
+                multi_select,
+            })
+        })
+        .collect()
+}
+
 fn decode_content_blocks(
     content: &Value,
     max_bytes: Option<usize>,
@@ -633,6 +711,10 @@ fn decode_content_blocks(
                     continue;
                 };
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("Tool");
+                let questions = question_prompts_from_tool_call(
+                    name,
+                    block.get("arguments").or_else(|| block.get("input")),
+                );
                 out.push(HistoryBlock::ToolActivity(ToolActivity {
                     call_id: call_id.to_string(),
                     name: name.to_string(),
@@ -642,6 +724,7 @@ fn decode_content_blocks(
                     result: Vec::new(),
                     outcome: ToolOutcome::Unspecified,
                     failure_code: None,
+                    questions,
                 }));
             }
             _ => {
@@ -842,6 +925,42 @@ mod tests {
             whalerein_hub::HistoryBlock::Notice(omission)
                 if omission.category == whalerein_hub::NoticeCategory::Omission
         ));
+    }
+
+    #[test]
+    fn question_tool_call_extracts_display_prompts_only_for_question_tools() {
+        let blocks = content_blocks(&serde_json::json!([
+            {
+                "type": "tool-call",
+                "id": "call-q",
+                "name": "ask_user_question",
+                "arguments": "{\"questions\":[{\"id\":\"q1\",\"header\":\"Color\",\"question\":\"Pick a color\",\"options\":[{\"label\":\"Red\"},{\"label\":\"Blue\"}],\"multiSelect\":false}]}"
+            },
+            {
+                "type": "tool-call",
+                "id": "call-bash",
+                "name": "bash",
+                "arguments": {"command": "echo secret", "questions": [{"id": "x", "question": "ignored"}]}
+            }
+        ]));
+        assert_eq!(blocks.len(), 2);
+        match &blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(activity.questions.len(), 1);
+                assert_eq!(activity.questions[0].id, "q1");
+                assert_eq!(activity.questions[0].question, "Pick a color");
+                assert_eq!(activity.questions[0].header.as_deref(), Some("Color"));
+                assert_eq!(activity.questions[0].options, vec!["Red", "Blue"]);
+                assert!(!activity.questions[0].multi_select);
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+        match &blocks[1] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert!(activity.questions.is_empty());
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
     }
 
     #[test]

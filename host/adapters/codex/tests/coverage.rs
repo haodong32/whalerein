@@ -2639,7 +2639,7 @@ async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
     server.terminal_turn(&thread, "live follow-up 1").await;
     server.terminal_turn(&thread, "live follow-up 2").await;
     let mut live_batches = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         match tokio::time::timeout(Duration::from_millis(500), watch.events.recv()).await {
             Ok(Some(SourceEvent::HistoryBatch {
                 from,

@@ -438,6 +438,10 @@ impl CodexConnection {
                 {
                     self.cache_active_turn(&params.thread_id, &params.turn.id)
                         .await;
+                    self.publish(SourceEvent::RunPhaseChanged {
+                        session: NativeSessionId(params.thread_id.clone()),
+                        running: true,
+                    });
                     self.publish(SourceEvent::Live {
                         session: NativeSessionId(params.thread_id.clone()),
                         attempt: params.turn.id.clone(),
@@ -460,6 +464,10 @@ impl CodexConnection {
                         },
                     });
                     self.emit_turn_items(&params.thread_id, &params.turn).await;
+                    self.publish(SourceEvent::RunPhaseChanged {
+                        session: NativeSessionId(params.thread_id.clone()),
+                        running: false,
+                    });
                     self.publish_thread(&params.thread_id).await;
                 }
             }
@@ -617,6 +625,7 @@ impl CodexConnection {
                         result: Vec::new(),
                         outcome: whalerein_hub::ToolOutcome::Unspecified,
                         failure_code: None,
+                        questions: Vec::new(),
                     },
                 )],
                 text: String::new(),
@@ -1757,6 +1766,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                         result: vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }],
                         outcome: whalerein_hub::ToolOutcome::Unknown,
                         failure_code: None,
+                        questions: Vec::new(),
                     },
                 )],
                 text,
@@ -1820,6 +1830,7 @@ fn event_matches(event: &SourceEvent, session: &NativeSessionId) -> bool {
         // back. Deliver them to every watcher rather than dropping the signal.
         SourceEvent::ApprovalResolved { .. } | SourceEvent::QuestionResolved { .. } => true,
         SourceEvent::QuestionsChanged { session: event } => event == session,
+        SourceEvent::RunPhaseChanged { session: event, .. } => event == session,
         SourceEvent::QueueChanged { session: event, .. } => event == session,
         SourceEvent::Gap { scope, .. } => scope.as_str() == session.0 || scope == "codex",
     }

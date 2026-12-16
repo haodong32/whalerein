@@ -187,6 +187,7 @@ extension AppStateBridge {
             try await dispatch(.sendMessage(text: text, delivery: delivery))
             guard openHostId == hostId, openSessionId == sessionId else { return }
             refresh(.conversation)
+            refresh(.sessionList)
         } catch {
             guard openHostId == hostId, openSessionId == sessionId else { return }
             refresh(.conversation)
@@ -206,7 +207,9 @@ extension AppStateBridge {
         do {
             try await dispatch(.interrupt)
             refresh(.conversation)
+            refresh(.sessionList)
         } catch {
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -220,16 +223,32 @@ extension AppStateBridge {
         }
     }
 
-    func resend(text: String) async {
+    func resend(itemId: String? = nil, text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isSending else { return }
+        let hostId = openHostId
+        let sessionId = openSessionId
+        let delivery: AppDeliveryChoice = if isConversationRunning {
+            effectiveDelivery
+        } else if conversation?.delivery.choices.contains(.send) == true {
+            .send
+        } else {
+            conversation?.delivery.defaultChoice ?? effectiveDelivery
+        }
         isSending = true
         conversationActionError = nil
         defer { isSending = false }
+        if let itemId, !itemId.isEmpty {
+            try? await dispatch(.discardLocalItem(itemId: itemId))
+        }
         do {
-            try await dispatch(.sendMessage(text: trimmed, delivery: effectiveDelivery))
+            try await dispatch(.sendMessage(text: trimmed, delivery: delivery))
+            guard openHostId == hostId, openSessionId == sessionId else { return }
             refresh(.conversation)
+            refresh(.sessionList)
         } catch {
+            guard openHostId == hostId, openSessionId == sessionId else { return }
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -264,7 +283,10 @@ extension AppStateBridge {
         do {
             try await dispatch(allow ? .approve(approvalId: id) : .reject(approvalId: id))
             refresh(.conversation)
+            refresh(.sessionList)
         } catch {
+            refresh(.conversation)
+            refresh(.sessionList)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -277,8 +299,10 @@ extension AppStateBridge {
         do {
             try await dispatch(.answerQuestions(batchId: batchId, answers: answers))
             refresh(.conversation)
+            refresh(.sessionList)
         } catch {
             refresh(.conversation)
+            refresh(.sessionList)
             conversationActionError = Self.errorKey(for: error)
         }
     }
@@ -291,8 +315,10 @@ extension AppStateBridge {
         do {
             try await dispatch(.cancelQuestion(batchId: batchId))
             refresh(.conversation)
+            refresh(.sessionList)
         } catch {
             refresh(.conversation)
+            refresh(.sessionList)
             conversationActionError = Self.errorKey(for: error)
         }
     }

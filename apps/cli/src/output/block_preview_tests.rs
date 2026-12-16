@@ -67,6 +67,7 @@ fn a_block_reset_reprints_only_its_block_and_the_commit_skips_delivered_text() {
                     outcome: ToolOutcome::Succeeded,
                     attempt: None,
                     call_missing: false,
+                    questions: Vec::new(),
                 })),
             },
         ],

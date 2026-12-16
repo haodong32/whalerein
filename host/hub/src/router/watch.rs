@@ -326,6 +326,15 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                 reason: "source reset".into(),
             })
         }
+        SourceEvent::RunPhaseChanged { session, running } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::RunPhaseChanged {
+                session: context.session.clone(),
+                running,
+            })
+        }
         SourceEvent::Live {
             session,
             attempt,

@@ -255,6 +255,15 @@ pub enum ToolResultPart {
     Attachment(content_block::AttachmentContent),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolQuestionPrompt {
+    pub id: String,
+    pub question: String,
+    pub header: Option<String>,
+    pub options: Vec<String>,
+    pub multi_select: bool,
+}
+
 /// One Source tool call activity. Core merges every occurrence by `call_id`
 /// into exactly one value per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +283,7 @@ pub struct ToolActivity {
     /// True when the first observed occurrence proved a result without the
     /// corresponding call record.
     pub call_missing: bool,
+    pub questions: Vec<ToolQuestionPrompt>,
 }
 
 impl ToolActivity {
@@ -344,6 +354,9 @@ impl ToolActivity {
         }
         if self.attempt.is_none() {
             self.attempt = incoming.attempt;
+        }
+        if self.questions.is_empty() && !incoming.questions.is_empty() {
+            self.questions = incoming.questions;
         }
         self.call_missing |= incoming.call_missing;
         if self.state != ToolState::Abandoned || incoming_settled {
@@ -668,6 +681,17 @@ fn tool_activity_from_wire(value: whalerein_proto::ToolActivity) -> Option<ToolA
         .into_iter()
         .filter_map(tool_part_from_wire)
         .collect();
+    let questions = value
+        .questions
+        .into_iter()
+        .map(|item| ToolQuestionPrompt {
+            id: item.id,
+            question: item.question,
+            header: item.header,
+            options: item.options.into_iter().map(|opt| opt.label).collect(),
+            multi_select: item.multi_select,
+        })
+        .collect();
     let outcome = ToolOutcome::try_from(value.outcome).unwrap_or_default();
     let mut activity = ToolActivity {
         id: ToolActivityId {
@@ -684,6 +708,7 @@ fn tool_activity_from_wire(value: whalerein_proto::ToolActivity) -> Option<ToolA
         outcome,
         attempt: None,
         call_missing: false,
+        questions,
     };
     activity.state = activity.derived_state();
     Some(activity)
@@ -1324,6 +1349,7 @@ impl From<whalerein_proto::ToolActivity> for ToolActivity {
             outcome: ToolOutcome::Unspecified,
             attempt: None,
             call_missing: true,
+            questions: Vec::new(),
         })
     }
 }

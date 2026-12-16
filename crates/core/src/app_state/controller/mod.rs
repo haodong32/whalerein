@@ -242,19 +242,7 @@ impl Shared {
             let deltas = state.conversation.apply_event(&event);
             let conv = state.conversation.snapshot();
             let now_running = conv.running;
-            let needs_confirmation = !conv.approvals.is_empty()
-                || conv.questions.batches.iter().any(|batch| batch.answerable);
-            let queued_prompts = conv
-                .queue
-                .as_ref()
-                .map_or(0, |queue| queue.items.len() as u32);
-            state.session_list.sync_live_status(
-                &session.host_id,
-                &session.session_id,
-                needs_confirmation,
-                now_running,
-                queued_prompts,
-            );
+            sync_session_list_from_conversation(state, &session, &conv);
             let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
             if let Some(seen_at) = seen_to_persist {
                 state
@@ -1048,6 +1036,26 @@ mod attachments_and_diagnostics;
 mod conversation;
 mod session_management;
 mod shell;
+
+pub(super) fn sync_session_list_from_conversation(
+    state: &mut AppState,
+    session: &SessionRef,
+    conv: &crate::app_state::snapshot::ConversationSnapshot,
+) {
+    let needs_confirmation = conv.approvals.iter().any(|approval| approval.actionable)
+        || conv.questions.batches.iter().any(|batch| batch.answerable);
+    let queued_prompts = conv
+        .queue
+        .as_ref()
+        .map_or(0, |queue| queue.items.len() as u32);
+    state.session_list.sync_live_status(
+        &session.host_id,
+        &session.session_id,
+        needs_confirmation,
+        conv.running,
+        queued_prompts,
+    );
+}
 
 #[cfg(test)]
 mod tests;

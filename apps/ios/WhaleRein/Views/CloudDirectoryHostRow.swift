@@ -13,35 +13,35 @@ struct CloudDirectoryHostRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: "desktopcomputer")
-                .foregroundStyle(.secondary)
+                .font(.title3)
+                .foregroundStyle(isOnline ? Color.accentColor : Color.secondary)
+                .frame(width: 28)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Button {
-                    showsHostID = true
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: host.displayName.isEmpty ? host.hostId : host.displayName)
-                            .font(.body.weight(.medium))
-                        HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(verbatim: hostIdLabel)
-                                .font(.caption.monospaced())
-                            Image(systemName: "info.circle")
-                                .font(.caption)
-                                .accessibilityHidden(true)
-                        }
+                Text(verbatim: host.displayName.isEmpty ? hostIdLabel : host.displayName)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isOnline ? Color.green : Color(.tertiaryLabel))
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(stateKey.key)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                    }
-                    .multilineTextAlignment(.leading)
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint(Text(L10n.cloudHostIDDetails.key))
-                .accessibilityIdentifier("cloud.host.details.\(host.hostId)")
-                Text(stateKey.key)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            Spacer()
+            Spacer(minLength: 8)
             action
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                showsHostID = true
+            } label: {
+                Label(L10n.cloudHostID.key, systemImage: "info.circle")
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("cloud.host.\(host.hostId)")
@@ -53,6 +53,10 @@ struct CloudDirectoryHostRow: View {
         } message: {
             Text(verbatim: host.hostId)
         }
+    }
+
+    private var isOnline: Bool {
+        stateKey == .cloudHostOnline || stateKey == .cloudHostEligible
     }
 
     @ViewBuilder

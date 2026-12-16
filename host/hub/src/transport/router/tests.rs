@@ -4911,6 +4911,7 @@ fn rich_history_blocks_map_to_the_wire() {
                 }],
                 outcome: crate::ToolOutcome::Succeeded,
                 failure_code: None,
+                questions: Vec::new(),
             }),
             crate::HistoryBlock::Notice(crate::NoticeContent {
                 category: crate::NoticeCategory::Retry,

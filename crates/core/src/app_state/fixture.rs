@@ -295,6 +295,7 @@ impl FixtureSpec {
                             },
                             attempt: None,
                             call_missing: false,
+                            questions: Vec::new(),
                         })),
                     }]
                 } else {

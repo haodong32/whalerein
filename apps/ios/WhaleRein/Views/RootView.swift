@@ -232,6 +232,7 @@ struct RootView: View {
             if let bridge = app.bridge {
                 SessionListView(
                     bridge: bridge,
+                    cloud: app.cloudSignIn,
                     selectedId: $selectedSessionId,
                     currentSession: app.conversation.map {
                         SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
@@ -241,9 +242,10 @@ struct RootView: View {
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
                     onDetails: { management = .details(summary(for: $0)) },
                     onFork: { management = .fork(summary(for: $0)) },
-                    onQuickCreate: { agentId, cwd, _ in
-                        Task { await app.createSessionInFolder(agentId: agentId, cwd: cwd) }
+                    onQuickCreate: { agentId, cwd, folderName in
+                        Task { await app.createSessionInFolder(agentId: agentId, cwd: cwd, folderName: folderName) }
                     },
+                    onAddHost: { app.openManualPairing() },
                     onSettings: { app.router.present(.settings) }
                 )
             }
@@ -270,6 +272,7 @@ struct RootView: View {
                 reasoningVisible: app.reasoningVisible,
                 defaultRunningDelivery: app.defaultRunningDelivery,
                 isCached: app.isOfflineCached,
+                onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
                 onShowDetails: {
                     if let summary = summary(for: active) {
                         management = .details(summary)

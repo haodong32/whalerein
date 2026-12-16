@@ -1,9 +1,7 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "%@" : {
-
-    },
+    "%@" : {},
     "%@, %@" : {
       "localizations" : {
         "en" : {
@@ -24,6 +22,8 @@
         }
       }
     },
+    "Local" : {},
+    "Staging" : {},
     "app.name" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -41,23 +41,6 @@
         }
       }
     },
-    "approval.allowed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Allowed once"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已允许一次"
-          }
-        }
-      }
-    },
     "approval.allowOnce" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -71,6 +54,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许一次"
+          }
+        }
+      }
+    },
+    "approval.allowed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allowed once"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已允许一次"
           }
         }
       }
@@ -262,6 +262,40 @@
         }
       }
     },
+    "cloud.autoConnecting.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Found your online computer. Setting up a secure channel…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已发现你的在线电脑，正在自动建立加密连接…"
+          }
+        }
+      }
+    },
+    "cloud.autoConnecting.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connecting to %@…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在连接到 %@…"
+          }
+        }
+      }
+    },
     "cloud.completing" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -275,6 +309,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在完成登录…"
+          }
+        }
+      }
+    },
+    "cloud.directory.availableToConnect" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Available to Connect"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可连接的新电脑"
           }
         }
       }
@@ -517,6 +568,23 @@
         }
       }
     },
+    "cloud.pairSelfHosted" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect with Invitation Code"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过邀请码添加主机"
+          }
+        }
+      }
+    },
     "cloud.refresh" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -568,36 +636,19 @@
         }
       }
     },
-    "cloud.signedInAs" : {
+    "cloud.showAllHosts" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Signed in as %@"
+            "value" : "View All Computers"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已登录为 %@"
-          }
-        }
-      }
-    },
-    "cloud.signedOut" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Not signed in"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "未登录"
+            "value" : "查看全部电脑"
           }
         }
       }
@@ -615,23 +666,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "登录 WhaleRein 云服务"
-          }
-        }
-      }
-    },
-    "cloud.signingIn" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Signing in…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在登录…"
           }
         }
       }
@@ -683,6 +717,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已在本地退出登录。远程退出仍在等待，将自动重试。"
+          }
+        }
+      }
+    },
+    "cloud.signedInAs" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signed in as %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已登录为 %@"
+          }
+        }
+      }
+    },
+    "cloud.signedOut" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not signed in"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未登录"
+          }
+        }
+      }
+    },
+    "cloud.signingIn" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signing in…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在登录…"
           }
         }
       }
@@ -1112,23 +1197,6 @@
         }
       }
     },
-    "conversation.attachment.exported" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exported"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已导出"
-          }
-        }
-      }
-    },
     "conversation.attachment.exportFailed" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1142,6 +1210,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "导出失败。"
+          }
+        }
+      }
+    },
+    "conversation.attachment.exported" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exported"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已导出"
           }
         }
       }
@@ -2505,6 +2590,23 @@
         }
       }
     },
+    "conversation.working.workedFor" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Worked for %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用时 %@"
+          }
+        }
+      }
+    },
     "diagnostics.appVersion" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3507,9 +3609,6 @@
           }
         }
       }
-    },
-    "Local" : {
-
     },
     "model.defaultEffectDisclosure" : {
       "extractionState" : "manual",
@@ -4632,23 +4731,6 @@
         }
       }
     },
-    "service.switching" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Switching…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在切换…"
-          }
-        }
-      }
-    },
     "service.switchMessage" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4679,6 +4761,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "切换客户端服务？"
+          }
+        }
+      }
+    },
+    "service.switching" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switching…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在切换…"
           }
         }
       }
@@ -5411,6 +5510,23 @@
         }
       }
     },
+    "sessions.hostOfflineCached" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ is offline · Showing cached history"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 当前离线 · 可浏览缓存记录"
+          }
+        }
+      }
+    },
     "sessions.loading" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5424,6 +5540,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在载入会话"
+          }
+        }
+      }
+    },
+    "sessions.mode.projects" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Projects"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按项目"
+          }
+        }
+      }
+    },
+    "sessions.mode.recent" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recent"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近"
           }
         }
       }
@@ -5458,6 +5608,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开"
+          }
+        }
+      }
+    },
+    "sessions.pinnedActive" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Active"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在关注"
           }
         }
       }
@@ -5560,6 +5727,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "结果不确定。重试前请先查找。"
+          }
+        }
+      }
+    },
+    "sessions.recentTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recent"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近会话"
           }
         }
       }
@@ -7161,9 +7345,6 @@
           }
         }
       }
-    },
-    "Staging" : {
-
     },
     "switcher.open" : {
       "extractionState" : "manual",

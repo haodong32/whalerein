@@ -52,6 +52,25 @@ pub enum ToolRunState {
     Abandoned,
 }
 
+/// One user-facing question prompt and its recorded answer inside a question
+/// tool block (e.g. `ask_user_question`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ToolQuestion {
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub custom: Option<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
 /// Typed payload of one timeline block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -70,6 +89,10 @@ pub enum BlockPayload {
         state: ToolRunState,
         progress: Option<String>,
         failure_code: Option<String>,
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        questions: Vec<ToolQuestion>,
     },
     Notice {
         category: String,
@@ -111,6 +134,10 @@ pub struct TimelineItem {
     /// Recoverable operation identity when this submission is in flight or uncertain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Elapsed milliseconds from the start of the turn (preceding user message
+    /// or first work step) to this committed assistant message, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_duration_ms: Option<u64>,
 }
 
 /// Reachability of the open conversation.
@@ -241,6 +268,9 @@ pub struct ApprovalItem {
     pub review_impact: String,
     /// `complete`, `incomplete` or `unavailable`.
     pub review_availability: String,
+    /// True when the approval is pending and may be acted on by the client.
+    #[serde(default)]
+    pub actionable: bool,
 }
 
 impl ApprovalItem {
@@ -478,6 +508,13 @@ pub struct ConversationSnapshot {
     /// Whether the Agent is actively running a turn in this session.
     #[serde(default)]
     pub running: bool,
+    /// Whether the Agent is actively working on a confirmed turn and not
+    /// waiting on pending user input (approvals/questions).
+    ///
+    /// False while a local optimistic send is still in flight to the Host, so
+    /// clients do not show a "Working..." indicator before the message is sent.
+    #[serde(default)]
+    pub working: bool,
     pub timeline: Vec<TimelineItem>,
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.

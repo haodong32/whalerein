@@ -222,6 +222,26 @@ pub(crate) fn history_blocks(
                         outcome: activity.outcome as i32,
                         progress: activity.progress,
                         failure_code: activity.failure_code,
+                        questions: activity
+                            .questions
+                            .into_iter()
+                            .map(|item| whalerein_proto::QuestionItem {
+                                id: item.id,
+                                question: item.question,
+                                detail: None,
+                                header: item.header,
+                                options: item
+                                    .options
+                                    .into_iter()
+                                    .map(|label| whalerein_proto::QuestionOption {
+                                        label,
+                                        description: None,
+                                    })
+                                    .collect(),
+                                multi_select: item.multi_select,
+                                intent: None,
+                            })
+                            .collect(),
                     })
                 }
                 crate::HistoryBlock::Notice(notice) => {
@@ -787,6 +807,40 @@ pub(crate) async fn run_watch(
                                 watch_closed: None,
                             },
                             true,
+                        ) {
+                            return;
+                        }
+                    }
+                    Some(crate::RoutedEvent::RunPhaseChanged { running, .. }) => {
+                        let history_head = registry
+                            .watch_history_head(&watch_id)
+                            .unwrap_or_else(|| "history-start".into());
+                        let revision = registry.next_watch_state_revision(&watch_id);
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::State(
+                                whalerein_proto::SessionState {
+                                    session: Some(session.clone()),
+                                    live_epoch: live_epoch.clone(),
+                                    revision,
+                                    history_head,
+                                    run_phase: if running {
+                                        whalerein_proto::RunPhase::Running as i32
+                                    } else {
+                                        whalerein_proto::RunPhase::Idle as i32
+                                    },
+                                    questions: None,
+                                    projection_id: super::WATCH_PROJECTION.into(),
+                                },
+                            )),
+                        };
+                        if !emit(
+                            whalerein_proto::EventPayload {
+                                update: Some(update),
+                                watch_closed: None,
+                            },
+                            false,
                         ) {
                             return;
                         }

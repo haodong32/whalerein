@@ -1,4 +1,5 @@
-// Half-sheet new-conversation flow: Agent, working directory, advanced options.
+// Half-sheet quick new-conversation flow: recent project chips, remembered
+// Agent/folder per host, and optional custom path / advanced settings.
 
 import SwiftUI
 import WhaleReinMobile
@@ -71,7 +72,9 @@ struct SessionCreateView: View {
     var body: some View {
         NavigationStack {
             Form {
-                agentSection
+                if agents.count != 1 {
+                    agentSection
+                }
                 directorySection
                 advancedSection
                 if let errorKey {
@@ -82,25 +85,51 @@ struct SessionCreateView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    Task { await submit() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        }
+                        Text(L10n.sessionsCreateAction.key)
+                            .fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .glassButtonStyle(prominent: true, controlSize: .large)
+                .disabled(!canSubmit)
+                .accessibilityIdentifier("create.submit")
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(.bar)
+            }
             .navigationTitle(L10n.sessionsCreateTitle.key)
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.commonCancel.key) { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.sessionsCreateAction.key) {
-                        Task { await submit() }
-                    }
-                    .disabled(!canSubmit)
-                    .accessibilityIdentifier("create.submit")
-                }
             }
             .task {
                 await bridge?.loadCreateSupport(hostId: hostId)
-                if agentId == nil { agentId = effectiveAgentId }
+                let remembered = SessionCreateMemory.load(hostId: hostId)
+                if agentId == nil {
+                    agentId = Self.resolveAgentId(
+                        selected: nil,
+                        initial: initialAgentId ?? remembered?.agentId,
+                        onlineAgentIds: agents.map(\.agentId)
+                    ) ?? agents.first?.agentId
+                }
                 if folderPath.isEmpty {
-                    folderPath = initialCwd ?? recentFolders.compactMap(\.path).first ?? ""
+                    folderPath = initialCwd
+                        ?? remembered?.cwd
+                        ?? recentFolders.compactMap(\.path).first
+                        ?? ""
                 }
                 if folderPath.isEmpty && directoryMode == .folder {
                     directoryMode = .agentDefault
@@ -118,15 +147,8 @@ struct SessionCreateView: View {
         Section(L10n.sessionsCreateAgent.key) {
             if agents.isEmpty {
                 Text(L10n.sessionsAgentOffline.key).foregroundStyle(.secondary)
-            } else if agents.count == 1, let agent = agents.first {
-                LabeledContent {
-                    Text(verbatim: agent.name)
-                } label: {
-                    Label(L10n.sessionsCreateAgent.key, systemImage: "cpu")
-                }
             } else {
                 Picker(L10n.sessionsCreateAgent.key, selection: $agentId) {
-                    Text(L10n.sessionsCreateAgent.key).tag(Optional<String>.none)
                     ForEach(agents) { agent in
                         Text(verbatim: agent.name).tag(Optional(agent.agentId))
                     }
@@ -138,38 +160,46 @@ struct SessionCreateView: View {
 
     private var directorySection: some View {
         Section {
-            ForEach(recentFolders) { folder in
-                if let path = folder.path {
-                    directoryRow(
-                        selected: directoryMode == .folder && folderPath == path,
-                        title: folder.name,
-                        subtitle: path
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(recentFolders) { folder in
+                        if let path = folder.path {
+                            projectChip(
+                                title: folder.name,
+                                systemImage: "folder",
+                                selected: directoryMode == .folder && folderPath == path
+                            ) {
+                                folderPath = path
+                                directoryMode = .folder
+                            }
+                        }
+                    }
+                    projectChip(
+                        title: L10n.sessionsCreateUseDefaults.string,
+                        systemImage: "sparkles",
+                        selected: directoryMode == .agentDefault
                     ) {
-                        folderPath = path
-                        directoryMode = .folder
+                        directoryMode = .agentDefault
+                    }
+                    projectChip(
+                        title: L10n.sessionsCreateCustomPath.string,
+                        systemImage: "plus",
+                        selected: directoryMode == .custom
+                    ) {
+                        directoryMode = .custom
                     }
                 }
+                .padding(.vertical, 4)
             }
-            if recentFolders.isEmpty {
-                Text(L10n.sessionsCreateNoFolders.key)
-                    .foregroundStyle(.secondary)
-            }
-            directoryRow(
-                selected: directoryMode == .agentDefault,
-                title: L10n.sessionsCreateUseDefaults.string,
-                subtitle: nil
-            ) {
-                directoryMode = .agentDefault
-            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
 
-            directoryRow(
-                selected: directoryMode == .custom,
-                title: L10n.sessionsCreateCustomPath.string,
-                subtitle: directoryMode == .custom ? nil : L10n.sessionsCreateCustomHint.string
-            ) {
-                directoryMode = .custom
-            }
-            if directoryMode == .custom {
+            if directoryMode == .folder, !folderPath.isEmpty {
+                Text(verbatim: folderPath)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else if directoryMode == .custom {
                 TextField(L10n.sessionsCreateHostPath.key, text: $customPath)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -183,32 +213,15 @@ struct SessionCreateView: View {
         }
     }
 
-    private func directoryRow(
-        selected: Bool,
-        title: String,
-        subtitle: String?,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func projectChip(title: String, systemImage: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: title).foregroundStyle(.primary)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(verbatim: subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                Spacer(minLength: 8)
-                if selected {
-                    Image(systemName: "checkmark")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.tint)
-                }
-            }
-            .contentShape(Rectangle())
+            Label(title, systemImage: systemImage)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(selected ? Color.accentColor : Color(.secondarySystemFill), in: Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -247,11 +260,12 @@ struct SessionCreateView: View {
             errorKey = bridge.lastErrorCode.map { L10nKey.errorKey(for: AppStateBridge.appErrorCode($0)) } ?? .errorInternal
             return
         }
+        SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: cwd)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let row = SessionRow(
             hostId: hostId,
             sessionId: sessionId,
-            title: sessionId,
+            title: SessionCreateMemory.initialTitle(forCwd: cwd),
             cwd: cwd ?? "",
             createdAtUnixMs: now,
             updatedAtUnixMs: now,

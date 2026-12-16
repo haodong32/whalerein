@@ -299,7 +299,7 @@ impl HostRouter {
                 whalerein_proto::VersionChecks {
                     checks: vec![whalerein_proto::VersionCheck {
                         watch_id: watch_id.clone(),
-                        revision: 0,
+                        revision: self.channel_registry.watch_state_revision(&watch_id),
                         run_phase,
                         live_epoch: format!("watch:{watch_id}"),
                         history_head: self

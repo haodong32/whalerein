@@ -327,6 +327,7 @@ fn long_tool_results_are_bounded_unless_full_output_is_requested() {
         outcome: whalerein_core::conversation::ToolOutcome::Succeeded,
         attempt: None,
         call_missing: false,
+        questions: Vec::new(),
     };
     set_full_tool_output(false);
     let bounded = render_tool_activity(&activity);

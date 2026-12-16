@@ -235,17 +235,100 @@ pub(crate) fn committed_block_payload(
         Content::Text(text) => BlockPayload::Text {
             text: text.text.clone(),
         },
-        Content::Reasoning(reasoning) => BlockPayload::Reasoning {
-            text: reasoning.text.clone(),
-        },
-        Content::ToolActivity(activity) => BlockPayload::Tool {
-            call_id: activity.id.call_id.clone(),
-            name: activity.name.clone(),
-            summary: activity.summary.clone(),
-            state: tool_state(activity),
-            progress: activity.progress.clone(),
-            failure_code: activity.failure_code.clone(),
-        },
+        Content::Reasoning(reasoning) => {
+            if reasoning.text.trim().is_empty() {
+                return None;
+            }
+            BlockPayload::Reasoning {
+                text: reasoning.text.clone(),
+            }
+        }
+        Content::ToolActivity(activity) => {
+            let output_parts: Vec<&str> = activity
+                .result
+                .iter()
+                .filter_map(|part| match part {
+                    crate::conversation::ToolResultPart::Text(text) if !text.trim().is_empty() => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let raw_output = if output_parts.is_empty() {
+                None
+            } else {
+                let joined = output_parts.join("\n");
+                const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+                if joined.len() > MAX_TOOL_OUTPUT_BYTES {
+                    let mut end = MAX_TOOL_OUTPUT_BYTES;
+                    while end > 0 && !joined.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    Some(format!("{}…", &joined[..end]))
+                } else {
+                    Some(joined)
+                }
+            };
+            let mut questions: Vec<crate::app_state::snapshot::ToolQuestion> = activity
+                .questions
+                .iter()
+                .map(|q| crate::app_state::snapshot::ToolQuestion {
+                    id: q.id.clone(),
+                    question: q.question.clone(),
+                    header: q.header.clone(),
+                    options: q.options.clone(),
+                    selected: Vec::new(),
+                    custom: None,
+                    multi_select: q.multi_select,
+                })
+                .collect();
+            let (summary, output) = if let Some((formatted_summary, formatted_output, answers)) =
+                raw_output
+                    .as_deref()
+                    .and_then(parse_question_answers_output)
+            {
+                if questions.is_empty() {
+                    questions = answers
+                        .into_iter()
+                        .map(|a| crate::app_state::snapshot::ToolQuestion {
+                            id: a.id,
+                            question: String::new(),
+                            header: None,
+                            options: Vec::new(),
+                            selected: a.selected,
+                            custom: a.custom,
+                            multi_select: false,
+                        })
+                        .collect();
+                } else {
+                    merge_question_answers(&mut questions, &answers);
+                }
+                let summary = match activity.summary.as_deref() {
+                    Some(existing) if !is_generic_tool_summary(existing, &activity.name) => {
+                        Some(existing.to_owned())
+                    }
+                    _ => formatted_summary.or_else(|| activity.summary.clone()),
+                };
+                (summary, formatted_output)
+            } else {
+                let summary = activity
+                    .summary
+                    .as_deref()
+                    .filter(|s| !is_generic_tool_summary(s, &activity.name))
+                    .map(str::to_owned);
+                (summary, raw_output)
+            };
+            BlockPayload::Tool {
+                call_id: activity.id.call_id.clone(),
+                name: activity.name.clone(),
+                summary,
+                state: tool_state(activity),
+                progress: activity.progress.clone(),
+                failure_code: activity.failure_code.clone(),
+                output,
+                questions,
+            }
+        }
         Content::Notice(notice) => BlockPayload::Notice {
             category: notice.category.as_str_name().to_owned(),
             state: notice.state.as_str_name().to_owned(),
@@ -272,6 +355,125 @@ pub(crate) fn tool_state(activity: &crate::conversation::ToolActivity) -> ToolRu
         ToolState::Abandoned => ToolRunState::Abandoned,
         ToolState::Unknown => ToolRunState::Unknown,
     }
+}
+
+pub(crate) fn is_generic_tool_summary(summary: &str, name: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(name.trim()) {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "tool" | "tool completed" | "tool failed" | "tool interrupted" | "tool abandoned"
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct QuestionAnswersPayload {
+    answers: Vec<QuestionAnswerEntry>,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct QuestionAnswerEntry {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) selected: Vec<String>,
+    #[serde(default)]
+    pub(crate) custom: Option<String>,
+}
+
+pub(crate) fn merge_question_answers(
+    prompts: &mut [crate::app_state::snapshot::ToolQuestion],
+    answers: &[QuestionAnswerEntry],
+) {
+    for prompt in prompts.iter_mut() {
+        if let Some(answer) = answers
+            .iter()
+            .find(|a| !a.id.is_empty() && a.id == prompt.id)
+        {
+            prompt.selected = answer.selected.clone();
+            prompt.custom = answer.custom.clone();
+        }
+    }
+}
+
+pub(crate) fn merge_tool_questions(
+    target: &mut [crate::app_state::snapshot::ToolQuestion],
+    settled: &[crate::app_state::snapshot::ToolQuestion],
+) {
+    if target.is_empty() {
+        return;
+    }
+    for prompt in target.iter_mut() {
+        if let Some(answer) = settled
+            .iter()
+            .find(|a| !a.id.is_empty() && a.id == prompt.id)
+        {
+            if prompt.selected.is_empty() && !answer.selected.is_empty() {
+                prompt.selected = answer.selected.clone();
+            }
+            if prompt.custom.is_none() && answer.custom.is_some() {
+                prompt.custom = answer.custom.clone();
+            }
+        }
+    }
+}
+
+/// Format structured `ask_user_question` JSON results (`{"answers":[...]}`)
+/// into a concise inline summary (omitting internal question IDs and skipped
+/// entries) plus optional expanded detail and parsed answer records.
+#[cfg(test)]
+pub(crate) fn format_question_answers_output(
+    raw: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let (summary, detail, _) = parse_question_answers_output(raw)?;
+    Some((summary, detail))
+}
+
+fn parse_question_answers_output(
+    raw: &str,
+) -> Option<(Option<String>, Option<String>, Vec<QuestionAnswerEntry>)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let payload: QuestionAnswersPayload = serde_json::from_str(trimmed).ok()?;
+    if payload.answers.is_empty() {
+        return None;
+    }
+    let mut chosen: Vec<String> = Vec::new();
+    for entry in &payload.answers {
+        let mut values: Vec<&str> = entry
+            .selected
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(custom) = entry
+            .custom
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            values.push(custom);
+        }
+        if !values.is_empty() {
+            chosen.push(values.join(", "));
+        }
+    }
+    if chosen.is_empty() {
+        return Some((None, None, payload.answers));
+    }
+    let summary = chosen.join(" · ");
+    let needs_detail = chosen.len() > 1 || summary.chars().count() > 40 || summary.contains('\n');
+    let detail = if needs_detail {
+        Some(chosen.join("\n"))
+    } else {
+        None
+    };
+    Some((Some(summary), detail, payload.answers))
 }
 
 use crate::app_state::snapshot::ToolRunState;

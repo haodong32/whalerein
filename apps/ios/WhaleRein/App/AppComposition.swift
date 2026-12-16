@@ -39,7 +39,9 @@ enum AppComposition {
     }
 
     static func usesFileSecrets(for instance: AppInstance) -> Bool {
-        #if DEBUG
+        #if DEBUG && targetEnvironment(simulator)
+        instance.isLocal || instance.environment == .staging
+        #elseif DEBUG
         instance.isLocal
         #else
         false

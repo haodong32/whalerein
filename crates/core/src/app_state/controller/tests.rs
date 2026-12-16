@@ -4269,7 +4269,7 @@ async fn send_message_still_settles_after_pause_of_same_session() {
 
 #[tokio::test]
 async fn forgetting_a_device_keeps_the_signed_in_cloud_account() {
-    let mut backend = BarrierBackend::new();
+    let backend = BarrierBackend::new();
     *backend.cloud_account.lock().expect("cloud account") =
         Some(crate::app_state::scenario::scenario_cloud_account());
     let controller = AppController::new(Arc::new(backend));
@@ -4568,4 +4568,82 @@ async fn cloud_sign_out_keeps_local_host_connection_and_last_session() {
         Some("session-local")
     );
     assert!(after.default_host_reset_reason.is_none());
+}
+
+#[tokio::test]
+async fn open_conversation_immediately_resets_session_management_scope() {
+    let (controller, _) = scenario_controller("management.model-picker");
+    controller
+        .dispatch(AppAction::LoadModelCatalog)
+        .await
+        .expect("load catalog");
+    assert!(all(&controller).session_management.picker.is_some());
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-running"),
+        })
+        .await
+        .expect("open different session");
+
+    let management = all(&controller).session_management;
+    assert_eq!(management.host_id, "host-local");
+    assert_eq!(
+        management.session.as_ref().map(|s| s.session_id.as_str()),
+        Some("session-running")
+    );
+    assert!(
+        management.session_model.is_none(),
+        "switching sessions must not retain the previous session's model choice"
+    );
+    assert!(
+        management.effective_model.is_none(),
+        "switching sessions must not retain the previous session's effective model badge"
+    );
+}
+
+#[tokio::test]
+async fn resolving_approvals_and_questions_syncs_session_list_needs_confirmation() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let open = conversation(&controller);
+    assert!(
+        !open.approvals.is_empty(),
+        "fixture should start with a pending approval"
+    );
+    assert!(
+        open.approvals.iter().all(|a| a.actionable),
+        "pending approvals must be marked actionable by Core"
+    );
+
+    controller
+        .dispatch(AppAction::Approve {
+            approval_id: "approval-1".to_owned(),
+        })
+        .await
+        .expect("approve");
+    controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "q1".to_owned(),
+                selected: vec!["Yes".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect("answer");
+
+    let session = open.session.expect("open session");
+    let list = all(&controller).session_list;
+    if let Some(row) = list
+        .rows
+        .iter()
+        .find(|r| r.host_id == session.host_id && r.session_id == session.session_id)
+    {
+        assert_ne!(
+            row.status,
+            crate::app_state::snapshot::SessionStatus::NeedsConfirmation,
+            "session list row should clear NeedsConfirmation after resolving approvals and questions"
+        );
+    }
 }

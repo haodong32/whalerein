@@ -68,6 +68,9 @@ struct Turn {
     owner: Option<SendId>,
     /// The Host reports a turn in progress.
     host_running: bool,
+    /// The Host explicitly reported an active `RunPhase` via `ViewUpdate::State`
+    /// (pushed on `turn/start` and cleared on `turn/end` -> `RunPhase::Idle`).
+    authoritative_running: bool,
 }
 
 pub(crate) struct ConversationStore {
@@ -145,9 +148,8 @@ impl ConversationStore {
         self.revision += 1;
     }
 
-    /// Derive the running state from the submissions this client owns and the
-    /// Host's latest report. Nothing assigns this flag directly.
-    pub(crate) fn running(&self) -> bool {
+    /// Whether the Host or an accepted/settled submission owns an active turn.
+    fn has_confirmed_turn(&self) -> bool {
         self.turn.host_running
             || self.turn.owner.as_ref().is_some_and(|owner| {
                 self.sends.iter().any(|send| {
@@ -156,7 +158,31 @@ impl ConversationStore {
                         && matches!(send.state, SendState::Accepted | SendState::Settled)
                 })
             })
-            || self.sends.iter().any(|send| send.optimistic)
+    }
+
+    /// Derive the running state from the submissions this client owns and the
+    /// Host's latest report. Nothing assigns this flag directly.
+    pub(crate) fn running(&self) -> bool {
+        self.has_confirmed_turn() || self.sends.iter().any(|send| send.optimistic)
+    }
+
+    /// True once the Host has confirmed or accepted a running turn and the
+    /// session is not blocked waiting for the user to answer a pending
+    /// approval or question. Excludes unaccepted local optimistic sends.
+    fn working(&self) -> bool {
+        if !self.has_confirmed_turn() {
+            return false;
+        }
+        let waiting_for_user = self
+            .approvals
+            .iter()
+            .any(|approval| approval_item(approval).actionable)
+            || self
+                .questions
+                .batches
+                .iter()
+                .any(|batch| batch.answerable && !batch.content_unavailable);
+        !waiting_for_user
     }
 
     fn send_index(&self, id: &str) -> Option<usize> {
@@ -240,6 +266,7 @@ impl ConversationStore {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let is_live = self.availability == ConversationAvailability::Live;
         let running = is_live && self.running();
+        let working = is_live && self.working();
         let mut composer: ComposerCapabilities = projection.composer(running);
         composer.interrupting = self.interrupting;
         composer.can_reconnect =
@@ -262,6 +289,7 @@ impl ConversationStore {
             availability: self.availability,
             agent_name: self.agent_name.clone(),
             running,
+            working,
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
@@ -564,6 +592,7 @@ impl ConversationStore {
                 let before_running = self.running();
                 if host_running {
                     self.turn.host_running = true;
+                    self.turn.authoritative_running = true;
                 } else {
                     // An idle Host ends the attributed turn, but a pending
                     // optimistic submission may still start the next one.
@@ -731,11 +760,21 @@ impl ConversationStore {
                     return Vec::new();
                 }
                 let was_running = self.running();
-                self.end_turn();
+                // DSH emits AttemptEnded per LLM step inside a multi-step turn,
+                // while authoritative turn boundaries arrive as ViewUpdate::State
+                // (Running on turn/start, Idle on turn/end). While the Host has
+                // reported an active turn, a committed step clears only its
+                // preview and waits for State(Idle) to end the turn cleanly.
+                let keep_for_host_turn =
+                    self.turn.authoritative_running && *outcome == AttemptOutcome::Committed;
+                if !keep_for_host_turn {
+                    self.end_turn();
+                }
                 let preview_changed = apply_preview(&mut self.preview, update);
                 let had_preview = !self.preview.is_empty();
                 self.preview = LivePreview::default();
-                if !preview_changed && !had_preview && !was_running {
+                let running_changed = was_running != self.running();
+                if !preview_changed && !had_preview && !running_changed {
                     return Vec::new();
                 }
                 self.bump();
@@ -1523,6 +1562,9 @@ fn approval_item(approval: &ApprovalInfo) -> ApprovalItem {
         review_target: approval.review_target.clone(),
         review_impact: approval.review_impact.clone(),
         review_availability: approval.review_availability.clone(),
+        actionable: approval
+            .state
+            .eq_ignore_ascii_case("APPROVAL_STATE_PENDING"),
     }
 }
 
@@ -1853,6 +1895,7 @@ mod tests {
             outcome: ToolOutcome::Unspecified,
             attempt: Some(attempt),
             call_missing: false,
+            questions: Vec::new(),
         };
         let deltas = store.apply_event(&conversation(ViewUpdate::ToolActivity(activity)));
         assert!(matches!(deltas[0], LiveDelta::ToolDelta { .. }));
@@ -2956,6 +2999,7 @@ mod tests {
             outcome: crate::conversation::ToolOutcome::Unspecified,
             attempt: Some(attempt),
             call_missing: false,
+            questions: Vec::new(),
         };
         let deltas = store.apply_event(&conversation(ViewUpdate::ToolActivity(activity)));
         assert!(matches!(
@@ -3037,6 +3081,10 @@ mod tests {
     fn accepted_send_starts_running_and_assistant_commit_finishes_it() {
         let mut store = opened();
         let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        assert!(
+            !store.snapshot().working,
+            "unaccepted optimistic send must not project Agent working before delivery"
+        );
         store.apply_send_receipt(
             &client_id,
             &CommandHandle {
@@ -3051,6 +3099,7 @@ mod tests {
             },
         );
         assert!(store.snapshot().running);
+        assert!(store.snapshot().working);
         assert!(store.snapshot().composer.can_interrupt);
 
         store.apply_event(&conversation(ViewUpdate::Message {
@@ -3061,6 +3110,7 @@ mod tests {
         // Assistant message commit alone (e.g. a tool-call step) keeps running
         // active; authoritative State(Idle) or AttemptEnded clears running.
         assert!(store.snapshot().running);
+        assert!(store.snapshot().working);
         store.apply_event(&conversation(ViewUpdate::State(
             crate::conversation::SessionState {
                 session: None,
@@ -3073,6 +3123,7 @@ mod tests {
             },
         )));
         assert!(!store.snapshot().running);
+        assert!(!store.snapshot().working);
         assert!(!store.snapshot().composer.can_interrupt);
     }
 
@@ -3367,6 +3418,7 @@ mod tests {
                     attempt_id: "att-1".into(),
                 }),
                 call_missing: false,
+                questions: Vec::new(),
             },
         )));
         assert_eq!(
@@ -3443,5 +3495,58 @@ mod tests {
         assert!(deltas
             .iter()
             .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })));
+    }
+
+    #[test]
+    fn committed_attempt_end_waits_for_authoritative_idle_when_host_running() {
+        let mut store = opened();
+        let session = store.session.clone().unwrap();
+        let _ = store.apply_view_update(
+            &session,
+            &ViewUpdate::State(crate::conversation::SessionState {
+                run_phase: RunPhase::Running,
+                ..Default::default()
+            }),
+        );
+        let attempt = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "step-1".into(),
+        };
+        let _ = store.apply_view_update(
+            &session,
+            &ViewUpdate::Preview {
+                attempt: attempt.clone(),
+                block_id: "b1".into(),
+                kind: crate::conversation::BlockKind::Text,
+                text: "Checking...".into(),
+                replace: false,
+                incomplete: false,
+            },
+        );
+        let deltas = store.apply_view_update(
+            &session,
+            &ViewUpdate::AttemptEnded {
+                attempt,
+                outcome: crate::conversation::AttemptOutcome::Committed,
+            },
+        );
+        assert!(
+            store.snapshot().running,
+            "a committed step must not flicker running off while Host State is Running"
+        );
+        assert!(store.snapshot().preview.is_empty());
+        assert!(deltas
+            .iter()
+            .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })));
+
+        // Authoritative turn/end pushes State(Idle) and immediately ends running.
+        let _ = store.apply_view_update(
+            &session,
+            &ViewUpdate::State(crate::conversation::SessionState {
+                run_phase: RunPhase::Idle,
+                ..Default::default()
+            }),
+        );
+        assert!(!store.snapshot().running);
     }
 }

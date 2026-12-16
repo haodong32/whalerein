@@ -17,73 +17,73 @@ struct CloudSignInRootView: View {
     var onPairSelfHosted: () -> Void = {}
     var onOpenDeveloperTools: () -> Void = {}
 
-    @State private var showsWelcomeSheet = true
-    @State private var opensSelfHostedAfterWelcome = false
-
     var body: some View {
         NavigationStack {
             if let account = cloud.account {
-                CloudDirectoryView(cloud: cloud, account: account, appState: appState)
-                    .navigationTitle(L10n.appName.key)
+                if let hostName = cloud.autoConnectingHostName {
+                    CloudAutoConnectingView(
+                        hostName: hostName,
+                        onShowAllHosts: { cloud.showAllHosts() }
+                    )
+                    .navigationTitle("")
+                    .inlineNavigationTitle()
+                } else {
+                    CloudDirectoryView(
+                        cloud: cloud,
+                        account: account,
+                        appState: appState,
+                        onPairSelfHosted: onPairSelfHosted
+                    )
+                    .navigationTitle(L10n.cloudDirectoryTitle.key)
                     .largeNavigationTitle()
+                }
             } else {
-                signedOutShell
-            }
-        }
-        .sheet(isPresented: welcomeSheetBinding, onDismiss: {
-            if opensSelfHostedAfterWelcome {
-                opensSelfHostedAfterWelcome = false
-                onPairSelfHosted()
-            }
-        }) {
-            NavigationStack {
                 CloudWelcomeView(
                     cloud: cloud,
                     serviceSelection: serviceSelection,
-                    onPairSelfHosted: {
-                        opensSelfHostedAfterWelcome = true
-                        showsWelcomeSheet = false
-                    },
-                    onDismiss: { showsWelcomeSheet = false }
+                    onPairSelfHosted: onPairSelfHosted,
+                    onOpenDeveloperTools: onOpenDeveloperTools
                 )
             }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
         }
     }
+}
 
-    private var welcomeSheetBinding: Binding<Bool> {
-        Binding(
-            get: { cloud.account == nil && showsWelcomeSheet },
-            set: { showsWelcomeSheet = $0 }
-        )
-    }
+private struct CloudAutoConnectingView: View {
+    let hostName: String
+    let onShowAllHosts: () -> Void
 
-    private var signedOutShell: some View {
-        ContentUnavailableView {
-            Label(L10n.appName.key, systemImage: "bubble.left.and.bubble.right")
-        } description: {
-            Text(L10n.cloudWelcomeSubtitle.key)
-        } actions: {
-            Button(L10n.cloudSignIn.key) {
-                showsWelcomeSheet = true
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text(String(format: L10n.cloudAutoConnectingTitle.string, hostName))
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text(L10n.cloudAutoConnectingSubtitle.key)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
-            .glassButtonStyle(prominent: true, controlSize: .large)
-            .accessibilityIdentifier("cloud.reopenWelcome")
+
+            ProgressView()
+                .controlSize(.regular)
+                .padding(.top, 4)
+
+            Button(L10n.cloudShowAllHosts.key, action: onShowAllHosts)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 12)
+                .accessibilityIdentifier("cloud.autoConnect.showAll")
         }
-        .navigationTitle(L10n.switcherTitle.key)
-        .largeNavigationTitle()
-        .toolbar {
-            #if DEBUG
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(action: onOpenDeveloperTools) {
-                    Image(systemName: "wrench.and.screwdriver")
-                }
-                .accessibilityLabel(Text(DeveloperText.title))
-                .accessibilityIdentifier("cloud.developerTools")
-            }
-            #endif
-        }
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .accessibilityIdentifier("cloud.autoConnecting")
     }
 }
 
@@ -91,7 +91,7 @@ struct CloudWelcomeView: View {
     let cloud: CloudSignInModel
     let serviceSelection: ServiceSelectionContext
     var onPairSelfHosted: () -> Void = {}
-    var onDismiss: (() -> Void)? = nil
+    var onOpenDeveloperTools: (() -> Void)? = nil
 
     var body: some View {
         if cloud.isBusy {
@@ -159,127 +159,17 @@ struct CloudWelcomeView: View {
         .navigationTitle("")
         .inlineNavigationTitle()
         .toolbar {
-            if let onDismiss {
+            #if DEBUG
+            if let onOpenDeveloperTools {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .cancel, action: onDismiss) {
-                        Image(systemName: "xmark")
+                    Button(action: onOpenDeveloperTools) {
+                        Image(systemName: "wrench.and.screwdriver")
                     }
-                    .accessibilityLabel(L10n.commonCancel.key)
-                    .accessibilityIdentifier("cloud.welcome.dismiss")
+                    .accessibilityLabel(Text(DeveloperText.title))
+                    .accessibilityIdentifier("cloud.developerTools")
                 }
             }
-        }
-    }
-}
-
-struct CloudDirectoryView: View {
-    let cloud: CloudSignInModel
-    let account: CloudAccount
-    let appState: AppStateBridge?
-
-    var body: some View {
-        List {
-            Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(String(format: L10n.cloudSignedInAs.string, account.email))
-                        .font(.callout)
-                        .accessibilityIdentifier("cloud.account")
-                    Text(account.workspaceId)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                if cloud.logoutPending {
-                    Text(L10n.cloudSignOutPending.key)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("cloud.logoutPending")
-                }
-            }
-
-            Section(L10n.cloudDirectoryTitle.key) {
-                directoryContent
-            }
-
-            if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
-                Section {
-                    Text(errorKey.key)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("cloud.error")
-                }
-            }
-
-            Section {
-                Button(role: .destructive) {
-                    Task { await cloud.signOut() }
-                } label: {
-                    Text(L10n.cloudSignOut.key)
-                }
-                .accessibilityIdentifier("cloud.signOut")
-            }
-        }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            await cloud.refreshDirectory()
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await cloud.refreshDirectory() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .accessibilityLabel(L10n.cloudRefresh.key)
-                .accessibilityIdentifier("cloud.refresh")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var directoryContent: some View {
-        switch cloud.directory {
-        case .idle, .loading:
-            HStack(spacing: 8) {
-                ProgressView()
-                Text(L10n.commonLoading.key)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityIdentifier("cloud.directory.loading")
-        case .empty:
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.cloudDirectoryEmptyTitle.key)
-                    .font(.headline)
-                Text(L10n.cloudDirectoryEmptyBody.key)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityIdentifier("cloud.directory.empty")
-        case .unavailable(let code):
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.cloudDirectoryUnavailableTitle.key)
-                    .font(.headline)
-                    .accessibilityIdentifier("cloud.directory.unavailable")
-                Text(L10nKey.errorKey(for: code).key)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Button(L10n.cloudRefresh.key) {
-                    Task { await cloud.refreshDirectory() }
-                }
-                .accessibilityIdentifier("cloud.directory.retry")
-            }
-        case .loaded(let hosts):
-            let shortIdCounts = hosts.reduce(into: [String: Int]()) { counts, host in
-                counts[host.shortHostId, default: 0] += 1
-            }
-            ForEach(hosts) { host in
-                let shortId = host.shortHostId
-                CloudDirectoryHostRow(
-                    cloud: cloud,
-                    host: host,
-                    hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
-                    appState: appState
-                )
-            }
+            #endif
         }
     }
 }

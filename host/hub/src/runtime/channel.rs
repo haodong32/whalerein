@@ -64,6 +64,7 @@ struct Watch {
     /// replacement count reported in snapshots.
     replacements: u64,
     history_head: Option<String>,
+    state_revision: u64,
     question_interest: bool,
     cancel: oneshot::Sender<()>,
 }
@@ -375,6 +376,7 @@ impl ChannelRegistry {
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
                 replacements,
                 history_head: None,
+                state_revision: 0,
                 question_interest: false,
                 cancel,
             },
@@ -428,6 +430,23 @@ impl ChannelRegistry {
 
     pub(crate) fn watch_history_head(&self, watch_id: &str) -> Option<String> {
         self.lock().watches.get(watch_id)?.history_head.clone()
+    }
+
+    pub(crate) fn next_watch_state_revision(&self, watch_id: &str) -> u64 {
+        let mut state = self.lock();
+        if let Some(watch) = state.watches.get_mut(watch_id) {
+            watch.state_revision = watch.state_revision.saturating_add(1);
+            watch.state_revision
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn watch_state_revision(&self, watch_id: &str) -> u64 {
+        self.lock()
+            .watches
+            .get(watch_id)
+            .map_or(0, |watch| watch.state_revision)
     }
 
     pub(crate) fn connected_client_count(&self) -> usize {
@@ -1004,6 +1023,20 @@ mod tests {
         assert!(second.try_recv().is_ok());
         assert_eq!(registry.channel_count(), 0);
         assert!(registry.active_watch_ids().is_empty());
+    }
+
+    #[test]
+    fn watch_state_revision_starts_at_zero_and_increments_on_publish() {
+        let registry = ChannelRegistry::new();
+        install(&registry, "a", "phone", 1);
+        let _w = watch(&registry, "w1", "a", "phone", "s1", 1);
+
+        assert_eq!(registry.watch_state_revision("w1"), 0);
+        assert_eq!(registry.next_watch_state_revision("w1"), 1);
+        assert_eq!(registry.watch_state_revision("w1"), 1);
+        assert_eq!(registry.next_watch_state_revision("w1"), 2);
+        assert_eq!(registry.watch_state_revision("w1"), 2);
+        assert_eq!(registry.watch_state_revision("missing"), 0);
     }
 
     #[test]

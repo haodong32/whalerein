@@ -44,6 +44,18 @@ final class AppRuntime {
     var cloudSignIn: CloudSignInModel?
     var accountSettings: AccountSettingsModel?
 
+    /// Target for notification or URL deep-linking (APNs seam).
+    enum SessionFocus: Equatable, Sendable {
+        case approval(String)
+        case question(String)
+        case latest
+    }
+
+    enum DeepLinkTarget: Equatable, Sendable {
+        case openSession(hostId: String, sessionId: String, focus: SessionFocus? = nil)
+    }
+
+    var pendingDeepLink: DeepLinkTarget?
     var conversation: ActiveConversation?
     var rootState: RootState = .restoring
     var selectedHostId: String?
