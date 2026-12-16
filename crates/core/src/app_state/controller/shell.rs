@@ -362,7 +362,7 @@ impl AppController {
     /// transition, so the token and the operation start in the same scope.
     fn begin_cloud_operation(&self, scope: AccountScope, cloud_scope: &str) -> ScopeToken {
         self.shared.mutate_mut(|state| {
-            let token = state.scope(scope);
+            let token = state.account_scope(scope);
             state.shell.cloud_mutate(|cloud| cloud.begin(cloud_scope));
             token
         })
@@ -375,8 +375,8 @@ impl AppController {
     /// issued the read, so the two results carry different account scopes.
     fn begin_cloud_read(&self, cloud_scope: &str) -> (ScopeToken, ScopeToken) {
         self.shared.mutate_mut(|state| {
-            let success = state.scope(AccountScope::ReadOrReview);
-            let failure = state.scope(AccountScope::SignedIn);
+            let success = state.account_scope(AccountScope::ReadOrReview);
+            let failure = state.account_scope(AccountScope::SignedIn);
             state.shell.cloud_mutate(|cloud| cloud.begin(cloud_scope));
             (success, failure)
         })

@@ -82,7 +82,10 @@ impl AccountEpoch {
 /// Identity and account fence attached to one asynchronous result.
 #[derive(Debug, Clone)]
 pub(crate) struct ScopeToken {
-    identity: IdentityEpoch,
+    /// `None` for a Cloud-account operation: the account is not a device
+    /// credential, so forgetting or revoking this device must not drop its
+    /// results. The account epoch alone fences it.
+    identity: Option<IdentityEpoch>,
     account: Option<AccountEpoch>,
 }
 
@@ -90,7 +93,7 @@ impl ScopeToken {
     /// A result that is scoped to the current identity only.
     pub(crate) fn identity(identity: IdentityEpoch) -> Self {
         Self {
-            identity,
+            identity: Some(identity),
             account: None,
         }
     }
@@ -98,7 +101,16 @@ impl ScopeToken {
     /// A result that is scoped to the current identity and Cloud account.
     pub(crate) fn account(identity: IdentityEpoch, account: AccountEpoch) -> Self {
         Self {
-            identity,
+            identity: Some(identity),
+            account: Some(account),
+        }
+    }
+
+    /// A result that is scoped to the Cloud account only. It survives a device
+    /// forget or revoke and is rejected by any account identity change.
+    pub(crate) fn account_only(account: AccountEpoch) -> Self {
+        Self {
+            identity: None,
             account: Some(account),
         }
     }
@@ -117,7 +129,7 @@ impl ScopeToken {
         current_account_key: Option<&(String, String)>,
         current_account_generation: u64,
     ) -> bool {
-        if self.identity != current_identity {
+        if self.identity.is_some_and(|identity| identity != current_identity) {
             return false;
         }
         match &self.account {
@@ -141,6 +153,16 @@ mod tests {
         let token = ScopeToken::identity(epoch);
         assert!(token.accepts(epoch, None, 0));
         assert!(!token.accepts(epoch.advance(), None, 0));
+    }
+
+    #[test]
+    fn an_account_only_token_survives_an_identity_reset() {
+        let epoch = IdentityEpoch::default();
+        let account = AccountEpoch::new(Some(key("a")), 3, AccountScope::Same);
+        let token = ScopeToken::account_only(account);
+        assert!(token.accepts(epoch.advance(), Some(&key("a")), 3));
+        assert!(!token.accepts(epoch, Some(&key("b")), 3));
+        assert!(!token.accepts(epoch, Some(&key("a")), 4));
     }
 
     #[test]

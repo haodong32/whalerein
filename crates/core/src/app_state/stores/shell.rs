@@ -396,20 +396,24 @@ impl ShellStore {
         }
     }
 
-    /// Reset identity-scoped view after forget/revoke succeeded.
+    /// Reset the paired-Host view after forget/revoke succeeded.
+    ///
+    /// Forgetting or revoking a device retires its Host pairing, not the Cloud
+    /// account: the account, its directory, app sessions and sign-in attempt
+    /// are kept, with their generations, so the UI never reports a signed-out
+    /// account that Core still holds and in-flight account reads still apply.
     pub(crate) fn reset_identity(&mut self) {
         self.load.invalidate();
-        let auth_generation = self.identity.cloud.auth_generation();
-        let account_generation = self.identity.cloud.account_generation();
-        let mut identity = ShellIdentity {
+        let previous = std::mem::take(&mut self.identity);
+        let mut cloud = previous.cloud;
+        cloud.reset_host_state();
+        self.identity = ShellIdentity {
             auth: AuthState::SignedOut,
+            account_state: previous.account_state,
+            remote_signout_pending: previous.remote_signout_pending,
+            cloud,
             ..ShellIdentity::default()
         };
-        identity.cloud.advance_auth_generation_from(auth_generation);
-        identity
-            .cloud
-            .advance_account_generation_from(account_generation);
-        self.identity = identity;
         self.bump();
     }
 }
@@ -462,6 +466,40 @@ mod tests {
             status: "submitted".to_owned(),
             receipt: None,
         }
+    }
+
+    #[test]
+    fn resetting_the_identity_keeps_the_cloud_account_and_its_reads() {
+        use crate::app_state::snapshot::{CloudDirectoryHostEntry, CloudSnapshot};
+
+        let mut store = ShellStore::default();
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-a".into();
+        store.cloud_mutate(|cloud| {
+            cloud.replace(CloudSnapshot {
+                account: Some(account),
+                directory: vec![CloudDirectoryHostEntry {
+                    host_id: "host-cloud".into(),
+                    ..CloudDirectoryHostEntry::default()
+                }],
+                ..CloudSnapshot::default()
+            });
+        });
+        let key = store.cloud_account_key();
+        let generation = store.cloud_account_generation();
+        assert!(key.is_some());
+
+        store.reset_identity();
+
+        assert_eq!(store.cloud_account_key(), key, "the account is not rebuilt");
+        assert_eq!(
+            store.cloud_account_generation(),
+            generation,
+            "a device reset is not an account identity change"
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.cloud.directory.len(), 1);
+        assert!(snapshot.hosts.is_empty() && snapshot.default_host.is_none());
     }
 
     #[test]
@@ -719,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_reset_clears_operation_journals_and_access_state() {
+    fn identity_reset_clears_device_state_and_keeps_account_state() {
         let mut store = ShellStore::default();
         store.apply_retained_operations(RetainedOperations {
             retained: vec![operation("send-a", "send")],
@@ -736,9 +774,11 @@ mod tests {
         assert!(snapshot.retained_operations.is_empty());
         assert!(snapshot.pending_operations.is_empty());
         assert!(snapshot.last_revocation_state.is_none());
-        assert!(!snapshot.remote_signout_pending);
         assert!(snapshot.device_access.is_empty());
-        assert!(snapshot.account_state.is_empty());
+        // A pending remote sign-out and the account state belong to the Cloud
+        // account, which a device forget or revoke does not touch.
+        assert!(snapshot.remote_signout_pending);
+        assert_eq!(snapshot.account_state, "signed_in");
     }
 
     #[test]

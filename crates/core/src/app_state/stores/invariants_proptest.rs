@@ -473,10 +473,11 @@ proptest! {
         prop_assert!(snap.active_host.is_none());
         prop_assert!(snap.default_host.is_none());
         prop_assert!(snap.last_revocation_state.is_none());
-        prop_assert!(!snap.remote_signout_pending);
-        prop_assert!(snap.cloud.account.is_none());
-        prop_assert!(snap.cloud.directory.is_empty());
-        prop_assert!(snap.cloud.sessions.is_empty());
+        // A device forget or revoke retires the Host pairing, not the Cloud
+        // account, so the account state is preserved.
+        prop_assert!(snap.remote_signout_pending);
+        prop_assert_eq!(snap.account_state, "signed_in");
+        prop_assert_eq!(snap.cloud.account.expect("account is kept").account_id, "a");
     }
 
     #[test]

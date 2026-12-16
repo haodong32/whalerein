@@ -48,6 +48,16 @@ impl AppState {
         )
     }
 
+    /// Capture a result token for the current Cloud account only. Use it for
+    /// operations that belong to the account rather than to the paired device.
+    pub(crate) fn account_scope(&self, account: AccountScope) -> ScopeToken {
+        ScopeToken::account_only(AccountEpoch::new(
+            self.shell.cloud_account_key(),
+            self.shell.cloud_account_generation(),
+            account,
+        ))
+    }
+
     /// Capture a result token that is scoped to the current identity only.
     pub(crate) fn identity_scope(&self) -> ScopeToken {
         ScopeToken::identity(self.identity_epoch)

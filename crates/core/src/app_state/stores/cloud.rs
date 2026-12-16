@@ -408,6 +408,21 @@ impl CloudStore {
         }
     }
 
+    /// Drop what a Cloud connect left about a paired Host. A device forget or
+    /// revoke retires the Host connection but not the account, its directory or
+    /// its app sessions.
+    pub(crate) fn reset_host_state(&mut self) {
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => {
+                active.connecting_host_id = None;
+                active.last_connect = None;
+                active.last_revocation_state = None;
+            }
+            CloudIdentity::Ending(ending) => ending.last_revocation_state = None,
+            CloudIdentity::SignedOut => {}
+        }
+    }
+
     pub(crate) fn connect_started(&mut self, host_id: &str) {
         self.error = None;
         self.error_scope.clear();

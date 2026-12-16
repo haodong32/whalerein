@@ -55,7 +55,7 @@ pub struct CloudAccountSessionInfo {
 }
 
 /// One computer in the signed-in account's Cloud directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct CloudDirectoryHostEntry {
     pub host_id: String,

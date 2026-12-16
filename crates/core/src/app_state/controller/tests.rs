@@ -4252,3 +4252,71 @@ async fn send_message_still_settles_after_pause_of_same_session() {
         .expect("in-flight send must settle to committed message even after PauseConversation");
     assert_eq!(item.state, ItemState::Committed);
 }
+
+#[tokio::test]
+async fn forgetting_a_device_keeps_the_signed_in_cloud_account() {
+    let mut backend = BarrierBackend::new();
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    assert!(shell(&controller).cloud.account.is_some());
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+
+    assert!(
+        shell(&controller).cloud.account.is_some(),
+        "forgetting the device must not sign the Cloud account out"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_still_applies_after_a_device_forget() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-cloud".into(),
+        ..Default::default()
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    assert_eq!(
+        shell(&controller).cloud.directory.len(),
+        1,
+        "the account did not change, so its in-flight read must apply"
+    );
+}
