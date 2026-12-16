@@ -2539,3 +2539,110 @@ async fn recovery_after_the_access_request_row_expires_uses_the_host_journal() {
     assert_eq!(recovered.message_id.as_deref(), Some("message-1"));
     assert!(core.pending_commands().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_quota_blocked_submission_fails_typed_without_a_retry_or_a_pending_command() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    core.save_draft("host-1", "session-1", "keep this draft")
+        .unwrap();
+    access.host.lock().unwrap().quota_block_retry_after_ms = Some(60_000);
+
+    let error = core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .expect_err("a quota block must fail the submission");
+
+    assert!(
+        matches!(
+            error,
+            CoreError::QuotaExhausted {
+                retry_after_ms: Some(60_000),
+                ..
+            }
+        ),
+        "got {error:?}"
+    );
+    assert!(
+        !error.device_authorization_lost(),
+        "quota is not revocation"
+    );
+    {
+        let host = access.host.lock().unwrap();
+        assert_eq!(
+            host.quota_blocked_frames, 1,
+            "a quota block is never auto-retried"
+        );
+        assert_eq!(host.commands_seen, 0);
+    }
+    assert!(
+        core.pending_commands().unwrap().is_empty(),
+        "a command Access refused before storing it is not recoverable work"
+    );
+    assert_eq!(
+        core.load_draft("host-1", "session-1").unwrap().as_deref(),
+        Some("keep this draft")
+    );
+
+    // The block lifts: the same Core submits normally and the pairing is intact.
+    access.host.lock().unwrap().quota_block_retry_after_ms = None;
+    let handle = core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .expect("send after the quota block lifts");
+    assert_eq!(handle.status, OnlineStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn a_quota_blocked_recovery_read_backs_off_without_entering_revocation() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    access.host.lock().unwrap().drop_command_receipts = true;
+    assert!(core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .is_err());
+    let pending = core.pending_commands().unwrap();
+    assert_eq!(pending.len(), 1);
+    access.host.lock().unwrap().drop_command_receipts = false;
+
+    // The authoritative read is quota blocked: a typed, retryable answer that
+    // keeps the pairing, the pending command and the Device authorization.
+    access.host.lock().unwrap().quota_block_retry_after_ms = Some(30_000);
+    let error = core
+        .recover_pending_command(&pending[0].request_id)
+        .await
+        .expect_err("a quota-blocked read cannot confirm the command");
+    assert!(
+        matches!(
+            error,
+            CoreError::QuotaExhausted {
+                retry_after_ms: Some(30_000),
+                ..
+            }
+        ),
+        "got {error:?}"
+    );
+    assert!(!error.device_authorization_lost());
+    assert!(!core.runtime.is_revoked(), "quota must never revoke");
+    assert_eq!(core.pending_commands().unwrap().len(), 1);
+
+    // After the block lifts the same pending command recovers normally.
+    access.host.lock().unwrap().quota_block_retry_after_ms = None;
+    let recovered = core
+        .recover_pending_command(&pending[0].request_id)
+        .await
+        .expect("recover after the quota block lifts");
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    assert!(core.pending_commands().unwrap().is_empty());
+}

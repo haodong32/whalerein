@@ -492,6 +492,8 @@ impl AppController {
             stream_text: spec.stream_text.clone(),
             send_uncertain: spec.send_uncertain,
             send_rejected: spec.send_rejected,
+            send_quota_blocked: false,
+            quota_retry_after_ms: None,
             short_history: spec.short_history,
             paged_history: spec.paged_history,
             approval_changed_once: spec.approval_changed_once,

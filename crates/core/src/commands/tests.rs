@@ -1173,3 +1173,58 @@ fn encodes_encrypted_frame_as_protobuf_bytes() {
         .unwrap();
     assert_eq!(encode_encrypted_frame(&frame), frame.encode_to_vec());
 }
+
+fn quota_error(retry_after_ms: Option<u32>) -> AccessError {
+    let mut error = AccessError::protocol("quota");
+    error.status = Some(503);
+    error.reason = crate::access::http::QUOTA_EXHAUSTED_REASON.to_owned();
+    error.retry_after_ms = retry_after_ms;
+    error
+}
+
+#[test]
+fn a_quota_blocked_heartbeat_backs_off_by_the_hint_and_keeps_renewing() {
+    assert_eq!(
+        after_heartbeat(&Ok(())),
+        Renewal::Continue(HEARTBEAT_INTERVAL)
+    );
+    assert_eq!(
+        after_heartbeat(&Err(AccessError::transport("down"))),
+        Renewal::Continue(HEARTBEAT_INTERVAL)
+    );
+    assert_eq!(
+        after_heartbeat(&Err(quota_error(Some(45_000)))),
+        Renewal::Continue(Duration::from_secs(45))
+    );
+    // A missing, tiny or enormous hint stays inside the bounds.
+    assert_eq!(
+        after_heartbeat(&Err(quota_error(None))),
+        Renewal::Continue(HEARTBEAT_INTERVAL)
+    );
+    assert_eq!(
+        after_heartbeat(&Err(quota_error(Some(1)))),
+        Renewal::Continue(HEARTBEAT_INTERVAL)
+    );
+    assert_eq!(
+        after_heartbeat(&Err(quota_error(Some(u32::MAX)))),
+        Renewal::Continue(QUOTA_BACKOFF_CEILING)
+    );
+}
+
+#[test]
+fn lost_authority_and_terminal_statuses_still_stop_the_renewal() {
+    let mut forbidden = AccessError::protocol("forbidden");
+    forbidden.status = Some(403);
+    forbidden.code = Some(whalerein_proto::ErrorCode::Forbidden);
+    assert_eq!(after_heartbeat(&Err(forbidden.clone())), Renewal::Stop);
+    assert!(!read_is_transient(&forbidden));
+    assert!(CoreError::from(forbidden).device_authorization_lost());
+}
+
+#[test]
+fn a_quota_blocked_read_is_transient_and_never_lost_authority() {
+    let quota = quota_error(Some(1_000));
+    assert!(read_is_transient(&quota));
+    assert!(read_is_transient(&AccessError::transport("down")));
+    assert!(!CoreError::from(quota).device_authorization_lost());
+}

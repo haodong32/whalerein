@@ -28,6 +28,7 @@ use whalerein_proto::{
     EventEnvelope, HostRequest, HostResult, RequestReceipt, RequestState, RequestStateNotice,
 };
 
+use super::http::QUOTA_EXHAUSTED_REASON;
 use super::transport::{self, TransportBudget};
 use super::AccessError;
 use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
@@ -63,6 +64,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Access reply status meaning "try again": every other non-zero status is a
 /// terminal outcome for the addressed request.
 const REPLY_RETRYABLE: u32 = 503;
+/// `ErrorCode.quota_exhausted`: the only reason that changes how a retryable
+/// status is handled.
+const QUOTA_REASON_CODE: u32 = whalerein_proto::ErrorCode::QuotaExhausted as u32;
 /// Client-lease heartbeats are short and idempotent.
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -107,6 +111,11 @@ pub struct Frame {
     pub message_id: u64,
     pub deadline_unix_ms: u64,
     pub error_code: u32,
+    /// Optional shared `ErrorCode` that explains a retryable status; zero
+    /// means none.
+    pub reason: u32,
+    /// Optional server backoff hint in milliseconds; zero means unknown.
+    pub retry_after_ms: u32,
     pub channel: String,
     pub correlation: Vec<u8>,
     pub body: Vec<u8>,
@@ -133,6 +142,8 @@ impl Frame {
             message_id: self.message_id,
             deadline_unix_ms: i64::try_from(self.deadline_unix_ms).unwrap_or(i64::MAX),
             error_code: self.error_code,
+            reason: i32::try_from(self.reason).unwrap_or(0),
+            retry_after_ms: self.retry_after_ms,
             channel: self.channel.clone(),
             correlation: self.correlation.clone(),
             body: self.body.clone(),
@@ -164,6 +175,8 @@ impl Frame {
             // must never turn into a near-infinite u64 through a cast.
             deadline_unix_ms: u64::try_from(wire.deadline_unix_ms).unwrap_or(0),
             error_code: wire.error_code,
+            reason: u32::try_from(wire.reason).unwrap_or(0),
+            retry_after_ms: wire.retry_after_ms,
             channel: wire.channel,
             correlation: wire.correlation,
             body: wire.body,
@@ -474,7 +487,17 @@ enum RequestLaneReply {
         terminal: bool,
         status: Option<u16>,
         detail: &'static str,
+        /// Optional reason and backoff hint carried next to the status.
+        hint: LaneHint,
     },
+}
+
+/// The optional `reason` and `retry_after_ms` of a lane status frame. Both are
+/// zero when Access sent neither, and old peers never set them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LaneHint {
+    reason: u32,
+    retry_after_ms: u32,
 }
 
 /// The lane a reply arrived on. It must match the kind of waiter it completes.
@@ -1000,7 +1023,8 @@ impl DeviceWsClient {
                 terminal,
                 status,
                 detail,
-            } => return Err(reply_failure(terminal, status, detail)),
+                hint,
+            } => return Err(reply_failure(terminal, status, detail, hint)),
             _ => {
                 return Err(AccessError::protocol(
                     "request lane returned the wrong reply kind for a submission",
@@ -1042,7 +1066,8 @@ impl DeviceWsClient {
                 terminal,
                 status,
                 detail,
-            } => return Err(reply_failure(terminal, status, detail)),
+                hint,
+            } => return Err(reply_failure(terminal, status, detail, hint)),
             _ => {
                 return Err(AccessError::protocol(
                     "request lane returned the wrong reply kind for a read",
@@ -1076,7 +1101,8 @@ impl DeviceWsClient {
                 terminal,
                 status,
                 detail,
-            } => Err(reply_failure(terminal, status, detail)),
+                hint,
+            } => Err(reply_failure(terminal, status, detail, hint)),
             _ => Err(AccessError::protocol(
                 "request lane returned the wrong reply kind for a heartbeat",
             )),
@@ -1685,11 +1711,13 @@ impl DeviceWsClient {
                             return self.drop_frame(&frame, sink).await;
                         }
                         let reply =
-                            status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
-                                terminal: true,
-                                status: u16::try_from(frame.error_code).ok(),
-                                detail: "Access reported a request receipt status",
-                            });
+                            status_reply_with(frame.error_code, frame.reason, frame.retry_after_ms)
+                                .unwrap_or(RequestLaneReply::Failure {
+                                    terminal: true,
+                                    status: u16::try_from(frame.error_code).ok(),
+                                    detail: "Access reported a request receipt status",
+                                    hint: LaneHint::default(),
+                                });
                         self.requests
                             .dispatch(generation, RequestLane::Receipt, request_id, reply);
                         true
@@ -1722,11 +1750,13 @@ impl DeviceWsClient {
                             return self.drop_frame(&frame, sink).await;
                         }
                         let reply =
-                            status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
-                                terminal: true,
-                                status: u16::try_from(frame.error_code).ok(),
-                                detail: "Access reported a request state status",
-                            });
+                            status_reply_with(frame.error_code, frame.reason, frame.retry_after_ms)
+                                .unwrap_or(RequestLaneReply::Failure {
+                                    terminal: true,
+                                    status: u16::try_from(frame.error_code).ok(),
+                                    detail: "Access reported a request state status",
+                                    hint: LaneHint::default(),
+                                });
                         self.requests
                             .dispatch(generation, RequestLane::State, request_id, reply);
                         true
@@ -1756,7 +1786,11 @@ impl DeviceWsClient {
                     if request_id.is_empty() {
                         return self.drop_frame(&frame, sink).await;
                     }
-                    let reply = match status_reply(frame.error_code) {
+                    let reply = match status_reply_with(
+                        frame.error_code,
+                        frame.reason,
+                        frame.retry_after_ms,
+                    ) {
                         Some(failure) => failure,
                         None => RequestLaneReply::HeartbeatAck,
                     };
@@ -1897,7 +1931,24 @@ impl DeviceWsClient {
 
 /// Map an Access reply status to the client error taxonomy: retryable statuses
 /// stay transport errors, every other status is terminal for that request.
-fn reply_failure(terminal: bool, status: Option<u16>, detail: &'static str) -> AccessError {
+///
+/// A `503` that names `quota_exhausted` is the one retryable status that is
+/// not a transport error. It is a cost-control block, not an outage: callers
+/// must not retry it immediately, and it never reads as lost authority.
+fn reply_failure(
+    terminal: bool,
+    status: Option<u16>,
+    detail: &'static str,
+    hint: LaneHint,
+) -> AccessError {
+    if !terminal && status == Some(503) && hint.reason == QUOTA_REASON_CODE {
+        let mut error = AccessError::protocol(detail);
+        error.status = status;
+        error.code = Some(whalerein_proto::ErrorCode::QuotaExhausted);
+        error.reason = QUOTA_EXHAUSTED_REASON.to_owned();
+        error.retry_after_ms = (hint.retry_after_ms != 0).then_some(hint.retry_after_ms);
+        return error;
+    }
     if terminal {
         let mut error = AccessError::protocol(detail);
         error.status = status;
@@ -1915,11 +1966,25 @@ fn reply_failure(terminal: bool, status: Option<u16>, detail: &'static str) -> A
 
 /// Turn a non-zero Access reply status into a lane failure. Zero means the
 /// frame carries a payload instead.
+#[cfg(test)]
 fn status_reply(error_code: u32) -> Option<RequestLaneReply> {
+    status_reply_with(error_code, 0, 0)
+}
+
+/// Like `status_reply`, keeping the optional reason and retry hint.
+fn status_reply_with(
+    error_code: u32,
+    reason: u32,
+    retry_after_ms: u32,
+) -> Option<RequestLaneReply> {
     (error_code != 0).then_some(RequestLaneReply::Failure {
         terminal: error_code != REPLY_RETRYABLE,
         status: u16::try_from(error_code).ok(),
         detail: "Access reported a request lane status",
+        hint: LaneHint {
+            reason,
+            retry_after_ms,
+        },
     })
 }
 
@@ -2267,8 +2332,14 @@ mod tests {
 
     #[test]
     fn reply_statuses_split_terminal_from_retryable() {
-        assert!(!reply_failure(true, Some(403), "terminal").is_retryable_transport());
-        assert!(reply_failure(false, Some(503), "retryable").is_retryable_transport());
+        assert!(
+            !reply_failure(true, Some(403), "terminal", LaneHint::default())
+                .is_retryable_transport()
+        );
+        assert!(
+            reply_failure(false, Some(503), "retryable", LaneHint::default())
+                .is_retryable_transport()
+        );
         assert!(status_reply(0).is_none());
         match status_reply(503) {
             Some(RequestLaneReply::Failure { terminal, .. }) => assert!(!terminal),
@@ -2610,6 +2681,7 @@ mod tests {
                     terminal: false,
                     status: Some(503),
                     detail: "temporarily unavailable",
+                    hint: LaneHint::default(),
                 },
             );
         });
@@ -3992,5 +4064,198 @@ mod tests {
         assert!(subscribed.load(Ordering::SeqCst));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.await.expect("server task");
+    }
+
+    use crate::CoreError;
+
+    const QUOTA_REASON: u32 = whalerein_proto::ErrorCode::QuotaExhausted as u32;
+
+    #[test]
+    fn frame_round_trips_the_reason_and_retry_hint() {
+        let frame = Frame {
+            kind: Some(FrameType::Deliver),
+            error_code: 503,
+            reason: QUOTA_REASON,
+            retry_after_ms: 90_000,
+            channel: "host/h/device/d/state".to_owned(),
+            ..Frame::default()
+        };
+        let decoded = Frame::decode(&frame.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded, frame);
+        let plain = Frame {
+            kind: Some(FrameType::Deliver),
+            ..Frame::default()
+        };
+        let decoded = Frame::decode(&plain.encode().expect("encode")).expect("decode");
+        assert_eq!((decoded.reason, decoded.retry_after_ms), (0, 0));
+    }
+
+    /// A quota-blocked lane reply is retryable by status but must never be
+    /// retried as a transport failure: it names the quota and its retry hint.
+    #[test]
+    fn a_quota_status_becomes_a_typed_quota_error_with_the_retry_hint() {
+        let reply = status_reply_with(503, QUOTA_REASON, 1_500).expect("status reply");
+        let RequestLaneReply::Failure {
+            terminal,
+            status,
+            detail,
+            hint,
+        } = reply
+        else {
+            panic!("a status reply is a failure");
+        };
+        assert!(!terminal, "quota stays retryable after the reset");
+        let error = reply_failure(terminal, status, detail, hint);
+        assert!(error.quota_exhausted());
+        assert!(!error.is_retryable_transport(), "{error:?}");
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.retry_after_ms, Some(1_500));
+        assert!(matches!(
+            CoreError::from(error),
+            CoreError::QuotaExhausted {
+                retry_after_ms: Some(1_500),
+                ..
+            }
+        ));
+        // An unknown reset keeps the typed error without a hint.
+        let unknown = reply_failure(
+            false,
+            Some(503),
+            "d",
+            LaneHint {
+                reason: QUOTA_REASON,
+                retry_after_ms: 0,
+            },
+        );
+        assert!(unknown.quota_exhausted());
+        assert_eq!(unknown.retry_after_ms, None);
+    }
+
+    /// A plain 503, a reason on a non-503 status, and lost authority never turn
+    /// into a quota error. Only 403 is authority lost.
+    #[test]
+    fn only_a_503_with_the_quota_reason_is_a_quota_error() {
+        let plain = reply_failure(false, Some(503), "d", LaneHint::default());
+        assert!(plain.is_retryable_transport());
+        assert!(!plain.quota_exhausted());
+        for status in [403u16, 404, 409] {
+            let error = reply_failure(
+                true,
+                Some(status),
+                "d",
+                LaneHint {
+                    reason: QUOTA_REASON,
+                    retry_after_ms: 5,
+                },
+            );
+            assert!(!error.quota_exhausted(), "status {status}");
+            assert_eq!(error.retry_after_ms, None, "status {status}");
+        }
+        let lost = CoreError::from(reply_failure(true, Some(403), "d", LaneHint::default()));
+        assert!(lost.device_authorization_lost());
+        let quota = CoreError::from(reply_failure(
+            false,
+            Some(503),
+            "d",
+            LaneHint {
+                reason: QUOTA_REASON,
+                retry_after_ms: 1,
+            },
+        ));
+        assert!(!quota.device_authorization_lost());
+        let outage = CoreError::from(plain);
+        assert!(!outage.device_authorization_lost());
+    }
+
+    #[tokio::test]
+    async fn quota_statuses_reach_every_lane_call_as_quota_errors() {
+        for lane in [
+            RequestLane::Receipt,
+            RequestLane::State,
+            RequestLane::HeartbeatAck,
+        ] {
+            let (client, mut outbound) = request_client();
+            let requests = client.requests.clone();
+            tokio::spawn(async move {
+                let _ = outbound.recv().await.expect("lane frame");
+                let failure = status_reply_with(503, QUOTA_REASON, 2_000).expect("quota status");
+                requests.dispatch(3, lane, "req-1", failure);
+            });
+            let error = match lane {
+                RequestLane::Receipt => client
+                    .submit_request_ws(&command_request("req-1"))
+                    .await
+                    .map(|_| ()),
+                RequestLane::State => client.read_request_ws("req-1").await.map(|_| ()),
+                RequestLane::HeartbeatAck => client.heartbeat_request_ws("req-1").await,
+            }
+            .expect_err("a quota status fails the call");
+            assert!(error.quota_exhausted(), "{lane:?}: {error:?}");
+            assert_eq!(error.retry_after_ms, Some(2_000), "{lane:?}");
+            assert!(!error.is_retryable_transport(), "{lane:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deliver_frame_with_a_quota_reason_dispatches_the_hint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+        let (client, _outbound) = request_client();
+        for (lane, channel) in [
+            (RequestLane::Receipt, client.receipt_channel()),
+            (RequestLane::State, client.state_channel()),
+            (RequestLane::HeartbeatAck, client.heartbeat_ack_channel()),
+        ] {
+            let (guard, mut waiter) = client
+                .requests
+                .register(3, "req-q", lane)
+                .expect("register waiter");
+            let frame = Frame {
+                kind: Some(FrameType::Deliver),
+                flags: FLAG_RELIABLE,
+                message_id: 7,
+                error_code: 503,
+                reason: QUOTA_REASON,
+                retry_after_ms: 4_000,
+                channel,
+                correlation: b"req-q".to_vec(),
+                ..Frame::default()
+            };
+            let outcome = client
+                .handle_frame(
+                    frame,
+                    3,
+                    &mut |_| true,
+                    &mut |_| true,
+                    &mut |_| true,
+                    &mut |_| true,
+                    &mut sink,
+                )
+                .await;
+            assert!(matches!(outcome, FrameOutcome::Continue));
+            match waiter.try_recv() {
+                Ok(Ok(RequestLaneReply::Failure { terminal, hint, .. })) => {
+                    assert!(!terminal, "{lane:?}");
+                    assert_eq!(hint.reason, QUOTA_REASON, "{lane:?}");
+                    assert_eq!(hint.retry_after_ms, 4_000, "{lane:?}");
+                }
+                other => panic!("expected a quota failure on {lane:?}, got {other:?}"),
+            }
+            drop(guard);
+        }
+        server.abort();
     }
 }

@@ -17,8 +17,8 @@ use crate::app_state::snapshot::{
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
     ApprovalItem, AttachmentSummary, ComposerCapabilities, ConversationAvailability,
     ConversationSnapshot, HistoryView, ItemState, LivePreview, LoadStatus, PreviewKind,
-    QueueItemAction, QueueItemView, QueueView, SessionRef, TimelineItem, WaitPhase, WaitView,
-    WatchView,
+    QueueItemAction, QueueItemView, QueueView, QuotaState, SessionRef, TimelineItem, WaitPhase,
+    WaitView, WatchView,
 };
 use crate::app_state::timeline::{
     apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
@@ -94,6 +94,7 @@ pub(crate) struct ConversationStore {
     approvals: Vec<ApprovalInfo>,
     questions: QuestionView,
     command: AppCommandView,
+    quota: Option<QuotaState>,
     history: HistoryView,
     history_continuation: Option<String>,
     watch: WatchView,
@@ -125,6 +126,7 @@ impl Default for ConversationStore {
             approvals: Vec::new(),
             questions: QuestionView::loading(),
             command: AppCommandView::default(),
+            quota: None,
             history: HistoryView::default(),
             history_continuation: None,
             watch: WatchView::default(),
@@ -271,6 +273,7 @@ impl ConversationStore {
             approvals: self.approvals.iter().map(approval_item).collect(),
             questions: questions_view(&self.questions),
             command: self.command.clone(),
+            quota: self.quota,
             history,
             watch: self.watch.clone(),
             wait: self.wait.clone(),
@@ -319,6 +322,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
+        self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView {
@@ -970,6 +974,9 @@ impl ConversationStore {
             error: None,
             reply_error: None,
         };
+        // A new attempt supersedes the previous quota block; it is set again
+        // only if Access refuses this submission as well.
+        self.quota = None;
         let sequence = self.client_counter;
         let send = Send {
             id: client_id.clone(),
@@ -1275,6 +1282,24 @@ impl ConversationStore {
         self.bump();
     }
 
+    /// A quota block stopped this submission. The attempt fails with the typed
+    /// quota error, the composer text returns as the draft (unless the user has
+    /// already typed something newer) and the retry time is exposed.
+    pub(crate) fn fail_send_quota(
+        &mut self,
+        client_id: &str,
+        error: &AppError,
+        retry_at_unix_ms: Option<u64>,
+        text: &str,
+    ) {
+        self.fail_send(client_id, error);
+        if self.draft.is_none() {
+            self.set_draft(Some(text.to_owned()));
+        }
+        self.quota = Some(QuotaState { retry_at_unix_ms });
+        self.bump();
+    }
+
     pub(crate) fn fail_command(&mut self, error: &AppError) {
         self.interrupting = false;
         self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
@@ -1373,6 +1398,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
+        self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView::default();

@@ -46,6 +46,9 @@ pub const MAX_SUBMIT_ATTEMPTS: u32 = 3;
 /// before spending its reserved authoritative lookup.
 pub const FOREGROUND_WAIT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// Longest a lease-renewal or read loop pauses on one quota hint. The next
+/// attempt re-reads the server hint, so a long reset is followed in steps.
+const QUOTA_BACKOFF_CEILING: Duration = Duration::from_secs(300);
 
 struct SubmitFailure {
     error: CoreError,
@@ -84,16 +87,56 @@ impl CommandHeartbeat {
                     #[cfg(not(test))]
                     None => return,
                 };
-                if let Err(error) = result {
-                    if !error.is_retryable_transport() {
-                        break;
-                    }
+                match after_heartbeat(&result) {
+                    Renewal::Continue(pause) => tokio::time::sleep(pause).await,
+                    Renewal::Stop => break,
                 }
-                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
         });
         Self { task }
     }
+}
+
+/// What a lease-renewal loop does after one heartbeat attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renewal {
+    /// Renew again after this pause.
+    Continue(Duration),
+    /// The lease can no longer be renewed.
+    Stop,
+}
+
+/// Decide the next step of a lease-renewal loop.
+///
+/// A quota block is not an authority failure and not an outage: the renewal
+/// keeps going, backing off by the server's retry hint, so the command lease
+/// resumes the moment the quota resets. Anything else that is not a transient
+/// transport error ends the loop.
+fn after_heartbeat(result: &Result<(), AccessError>) -> Renewal {
+    match result {
+        Ok(()) => Renewal::Continue(HEARTBEAT_INTERVAL),
+        Err(error) if error.is_retryable_transport() => Renewal::Continue(HEARTBEAT_INTERVAL),
+        Err(error) if error.quota_exhausted() => Renewal::Continue(quota_pause(error)),
+        Err(_) => Renewal::Stop,
+    }
+}
+
+/// How long to back off after a quota-blocked lane reply: the server hint,
+/// never shorter than the normal heartbeat interval and never longer than the
+/// ceiling. A missing hint falls back to the normal interval.
+fn quota_pause(error: &AccessError) -> Duration {
+    error
+        .retry_after_ms
+        .map(|ms| Duration::from_millis(u64::from(ms)))
+        .unwrap_or(HEARTBEAT_INTERVAL)
+        .clamp(HEARTBEAT_INTERVAL, QUOTA_BACKOFF_CEILING)
+}
+
+/// Whether a failed authoritative read may be tried again later. A quota block
+/// on a read is transient: the request stays admitted and the next notice or
+/// the final lookup reconciles it.
+fn read_is_transient(error: &AccessError) -> bool {
+    error.is_retryable_transport() || error.quota_exhausted()
 }
 
 impl Drop for CommandHeartbeat {
@@ -1295,7 +1338,7 @@ impl CommandService {
                     return Ok(state);
                 }
             }
-            Err(error) if error.is_retryable_transport() => {}
+            Err(error) if read_is_transient(&error) => {}
             Err(error) => return Err(error.into()),
         }
         let mut recovery_attempt = 0u32;
@@ -1375,7 +1418,16 @@ impl CommandService {
                         return Ok(next);
                     }
                 }
-                Err(error) if error.is_retryable_transport() => {}
+                Err(error) if read_is_transient(&error) => {
+                    if error.quota_exhausted() {
+                        // Back off by the server hint, inside the time left
+                        // before the reserved final lookup.
+                        let headroom = deadline
+                            .saturating_duration_since(Instant::now())
+                            .saturating_sub(final_reserve);
+                        tokio::time::sleep(quota_pause(&error).min(headroom)).await;
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1394,7 +1446,7 @@ impl CommandService {
                     Err(CoreError::Timeout)
                 }
             }
-            Err(error) if error.is_retryable_transport() => Err(CoreError::Timeout),
+            Err(error) if read_is_transient(&error) => Err(CoreError::Timeout),
             Err(error) => Err(error.into()),
         }
     }
@@ -1577,6 +1629,16 @@ impl CommandService {
                     // The next attempt waits for the next subscribed generation
                     // inside the same request deadline; there is no fixed
                     // fail-fast sleep window.
+                }
+                // A quota block was refused before Access stored anything for
+                // this attempt, so repeating it would only repeat the refusal.
+                // Fail the submission now; the caller keeps its draft and
+                // decides when to try again after the reset.
+                Err(error) if error.quota_exhausted() => {
+                    return Err(SubmitFailure {
+                        error: error.into(),
+                        definitely_unsent,
+                    });
                 }
                 // 409 came from the retired HTTP lane; the WS request lane reports
                 // idempotent resubmission through the receipt instead. Kept for

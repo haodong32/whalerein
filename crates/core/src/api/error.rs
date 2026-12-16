@@ -36,6 +36,8 @@ pub enum CoreError {
         /// Raw RFC 3339 reset instant. Kept verbatim, including a value this
         /// client cannot parse, so the caller can still report the state.
         reset_at: Option<String>,
+        /// Server backoff hint in milliseconds from a WebSocket quota status.
+        retry_after_ms: Option<u32>,
     },
     #[error(
         "device is revoked; unable to verify whether unconfirmed command or pairing identities were retained"
@@ -384,6 +386,7 @@ impl From<AccessError> for CoreError {
             return Self::QuotaExhausted {
                 meter: error.meter,
                 reset_at: error.reset_at,
+                retry_after_ms: error.retry_after_ms,
             };
         }
         // A specific authority reason is terminal for a long-lived observation:
@@ -617,6 +620,7 @@ mod tests {
             reason: "host_removed".into(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         });
         assert!(matches!(&error, CoreError::AuthorityClosed(reason) if reason == "host_removed"));
         assert_eq!(error.code(), "authority_closed");
@@ -779,6 +783,7 @@ mod tests {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         };
         assert!(matches!(
             CoreError::from(api),
@@ -795,6 +800,7 @@ mod tests {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         };
         assert!(matches!(CoreError::from(not_found), CoreError::NotFound(_)));
         let transport = AccessError::transport("down");
@@ -885,6 +891,7 @@ mod exhaustive_tests {
             CoreError::QuotaExhausted {
                 meter: Some("relay".into()),
                 reset_at: Some("2030-01-02T03:04:05Z".into()),
+                retry_after_ms: None,
             },
             CoreError::HostOffline,
             CoreError::HostRejected,
@@ -937,6 +944,7 @@ mod exhaustive_tests {
                 reason: String::new(),
                 meter: None,
                 reset_at: None,
+                retry_after_ms: None,
             };
             assert_eq!(CoreError::from(error).exit_code(), expected_exit);
         }
@@ -1070,6 +1078,7 @@ mod exhaustive_tests {
             CoreError::QuotaExhausted {
                 meter: Some("relay".into()),
                 reset_at: None,
+                retry_after_ms: None,
             },
             CoreError::HostOffline,
             CoreError::HostRejected,

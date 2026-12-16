@@ -609,14 +609,42 @@ impl AppController {
                 Ok(())
             }
             Err(error) => {
+                // A quota block is the one submission failure that carries a
+                // retry time and keeps the composer text: Core never retries
+                // it by itself, and the user loses nothing they typed.
+                let quota_retry_at = match &error {
+                    crate::api::CoreError::QuotaExhausted { retry_after_ms, .. } => {
+                        Some(retry_after_ms.map(|ms| {
+                            u64::try_from(now.max(0))
+                                .unwrap_or(0)
+                                .saturating_add(u64::from(ms))
+                        }))
+                    }
+                    _ => None,
+                };
                 let error = AppError::from(error);
-                self.shared.update(|state| {
-                    if state.conversation.session() == Some(&session)
-                        && state.conversation.has_in_flight_send(&client_id)
+                let kept_draft = self.shared.mutate_mut(|state| {
+                    if state.conversation.session() != Some(&session)
+                        || !state.conversation.has_in_flight_send(&client_id)
                     {
-                        state.conversation.fail_send(&client_id, &error);
+                        return false;
+                    }
+                    match quota_retry_at {
+                        Some(retry_at) => {
+                            state
+                                .conversation
+                                .fail_send_quota(&client_id, &error, retry_at, text);
+                            true
+                        }
+                        None => {
+                            state.conversation.fail_send(&client_id, &error);
+                            false
+                        }
                     }
                 });
+                if kept_draft {
+                    let _ = self.shared.backend.save_draft(&session.key(), text).await;
+                }
                 Err(error)
             }
         }

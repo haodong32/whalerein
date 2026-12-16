@@ -417,6 +417,7 @@ fn error_kinds_are_retryable_only_for_transport() {
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
     .is_retryable_transport());
 }

@@ -103,6 +103,9 @@ pub struct AccessError {
     /// The raw value is preserved even when it cannot be parsed, so a caller
     /// can still report the quota state instead of retrying.
     pub reset_at: Option<String>,
+    /// Server hint in milliseconds from a WebSocket `quota_exhausted` status
+    /// (`WsFrame.retry_after_ms`). `None` when Access did not supply one.
+    pub retry_after_ms: Option<u32>,
 }
 
 impl AccessError {
@@ -115,6 +118,7 @@ impl AccessError {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         }
     }
 
@@ -127,6 +131,7 @@ impl AccessError {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         }
     }
 
@@ -143,6 +148,7 @@ impl AccessError {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         }
     }
 
@@ -157,6 +163,7 @@ impl AccessError {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         }
     }
 
@@ -169,6 +176,7 @@ impl AccessError {
             reason: String::new(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         }
     }
 
@@ -432,6 +440,7 @@ impl AccessClient {
                 reason: "session_revoked".into(),
                 meter: None,
                 reset_at: None,
+                retry_after_ms: None,
             });
         };
         // The transport was built for one exact Access origin, so it stays
@@ -1116,6 +1125,7 @@ fn response_too_large() -> AccessError {
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
 }
 
@@ -1188,11 +1198,11 @@ fn parse_error_body(status: StatusCode, bytes: &[u8]) -> AccessError {
     } else {
         sanitize_message(message.to_owned())
     };
-    // `quota_exhausted` has no ErrorCode in v1. Keep the code absent instead of
-    // collapsing to the 429 fallback, so diagnostics do not report a generic
-    // rate limit for a quota block.
+    // A quota block names the shared `quota_exhausted` code, never the generic
+    // 429 rate-limit fallback, so diagnostics report the same fact as the
+    // WebSocket request lanes.
     let code = if reason == QUOTA_EXHAUSTED_REASON {
-        code
+        Some(ErrorCode::QuotaExhausted)
     } else {
         code.or_else(|| status_to_error_code(status))
     };
@@ -1204,12 +1214,14 @@ fn parse_error_body(status: StatusCode, bytes: &[u8]) -> AccessError {
         reason,
         meter,
         reset_at,
+        retry_after_ms: None,
     }
 }
 
 /// A proto3 JSON enum may arrive as its stable name; older peers may send the
 /// numeric value. An unknown name (for example `quota_exhausted`) is not an
 /// error here: the status fallback and the separate `reason` remain available.
+/// `quota_exhausted` is a registered code and resolves like any other.
 fn json_error_code(value: &serde_json::Value) -> Option<ErrorCode> {
     match value {
         serde_json::Value::String(name) => ErrorCode::from_str_name(&name.to_ascii_lowercase()),

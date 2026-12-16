@@ -54,6 +54,7 @@ pub fn decode_failure(error: &serde_json::Error) -> AccessError {
         reason: String::new(),
         meter: None,
         reset_at: None,
+        retry_after_ms: None,
     }
 }
 

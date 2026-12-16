@@ -3,7 +3,7 @@ use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
     AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState, LoadStatus,
-    MutationStatus, QueueItemAction, ShellSnapshot, TransferState,
+    MutationStatus, QueueItemAction, QuotaState, ShellSnapshot, TransferState,
 };
 use crate::conversation::ViewUpdate;
 use std::time::Duration;
@@ -4318,5 +4318,124 @@ async fn a_late_cloud_directory_still_applies_after_a_device_forget() {
         shell(&controller).cloud.directory.len(),
         1,
         "the account did not change, so its in-flight read must apply"
+    );
+}
+
+fn quota_blocked_controller(retry_after_ms: Option<u32>) -> (AppController, i64) {
+    let now = crate::app_state::scenario::scenario_by_id("conversation.idle-ready")
+        .expect("scenario")
+        .now_unix_ms;
+    let behavior = crate::app_state::scenario::ScenarioBehavior {
+        send_quota_blocked: true,
+        quota_retry_after_ms: retry_after_ms,
+        ..Default::default()
+    };
+    (
+        scenario_controller_with_behavior("conversation.idle-ready", behavior),
+        now,
+    )
+}
+
+#[tokio::test]
+async fn a_quota_blocked_send_fails_typed_keeps_the_draft_and_exposes_the_retry_time() {
+    let (controller, now) = quota_blocked_controller(Some(90_000));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "hello world".to_owned(),
+        })
+        .await
+        .expect("save draft");
+
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello world".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("a quota block fails the submission");
+
+    assert_eq!(error.code, ErrorCode::QuotaExhausted);
+    assert!(error.retryable);
+    let snapshot = conversation(&controller);
+    assert_eq!(snapshot.draft.as_deref(), Some("hello world"));
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("hello world".to_owned()),
+        "the persisted draft survives so reopening does not lose the text"
+    );
+    assert_eq!(
+        snapshot.quota,
+        Some(QuotaState {
+            retry_at_unix_ms: Some(u64::try_from(now).unwrap() + 90_000),
+        })
+    );
+    assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
+    assert_eq!(
+        snapshot.command.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::QuotaExhausted)
+    );
+}
+
+#[tokio::test]
+async fn a_quota_block_without_a_hint_exposes_an_unknown_retry_time() {
+    let (controller, _) = quota_blocked_controller(None);
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("quota block");
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot.quota,
+        Some(QuotaState {
+            retry_at_unix_ms: None
+        })
+    );
+    assert_eq!(snapshot.draft.as_deref(), Some("hello"));
+}
+
+#[tokio::test]
+async fn a_quota_block_never_overwrites_a_newer_draft_and_other_failures_set_no_quota() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "fine".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect("send");
+    assert_eq!(conversation(&controller).quota, None);
+
+    let (controller, _) = quota_blocked_controller(Some(1_000));
+    let session = SessionRef::new("host-local", "session-idle");
+    let sending = controller.dispatch(AppAction::SendMessage {
+        text: "first".to_owned(),
+        delivery: AppDeliveryChoice::Send,
+    });
+    let error = sending.await.expect_err("quota block");
+    assert_eq!(error.code, ErrorCode::QuotaExhausted);
+    // The user edits the restored draft, then the block repeats: the newer
+    // text must survive the second failure.
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "newer text".to_owned(),
+        })
+        .await
+        .expect("save newer draft");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "newer text".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("quota block again");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("newer text")
     );
 }

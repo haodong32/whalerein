@@ -926,6 +926,7 @@ fn object_transport_reasons_keep_their_numeric_codes() {
             reason: reason.into(),
             meter: None,
             reset_at: None,
+            retry_after_ms: None,
         };
         assert!(error.terminal_authority_reason().is_none());
         let mapped = crate::api::CoreError::from(error);

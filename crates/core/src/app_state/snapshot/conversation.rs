@@ -451,6 +451,18 @@ pub struct DeliverySelection {
     pub selected: Option<AppDeliveryChoice>,
 }
 
+/// A workspace traffic quota block that stopped a command submission.
+///
+/// Core never retries a quota-blocked submission on its own. The composer keeps
+/// its draft and shows this state until a later submission starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct QuotaState {
+    /// Absolute Unix time in milliseconds after which a new submission can
+    /// succeed. `None` when Access did not say when the quota resets.
+    pub retry_at_unix_ms: Option<u64>,
+}
+
 /// Conversation snapshot rendered by the timeline screen.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -478,6 +490,10 @@ pub struct ConversationSnapshot {
     pub approvals: Vec<ApprovalItem>,
     pub questions: AppQuestionsView,
     pub command: AppCommandView,
+    /// Set while a quota block holds back the last submission; the draft is
+    /// kept and nothing is retried automatically.
+    #[serde(default)]
+    pub quota: Option<QuotaState>,
     pub history: HistoryView,
     pub watch: WatchView,
     pub wait: WaitView,
