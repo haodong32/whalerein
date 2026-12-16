@@ -81,9 +81,8 @@ impl AttachmentStore {
                 .iter()
                 .any(|host| host == &descriptor.session.host_id)
         });
-        self.current_generation.retain(|(session, _), _| {
-            !removed_hosts.iter().any(|host| host == &session.host_id)
-        });
+        self.current_generation
+            .retain(|(session, _), _| !removed_hosts.iter().any(|host| host == &session.host_id));
         if self.transfers.len() != transfers_before
             || self.descriptors.len() != descriptors_before
             || self.current_generation.len() != generations_before

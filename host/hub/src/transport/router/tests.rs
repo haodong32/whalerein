@@ -8430,6 +8430,10 @@ async fn a_rejected_publish_ack_is_recorded_as_a_transport_diagnostic() {
 
     assert!(crate::transport::ws::note_publish_rejected(&router, 1));
     let recent = diagnostics.recent();
-    assert_eq!(recent.len(), 1, "the rejection must be visible, not only logged");
+    assert_eq!(
+        recent.len(),
+        1,
+        "the rejection must be visible, not only logged"
+    );
     assert_eq!(recent[0].code, "transport_publish_rejected");
 }

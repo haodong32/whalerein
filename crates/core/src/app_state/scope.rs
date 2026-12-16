@@ -129,7 +129,10 @@ impl ScopeToken {
         current_account_key: Option<&(String, String)>,
         current_account_generation: u64,
     ) -> bool {
-        if self.identity.is_some_and(|identity| identity != current_identity) {
+        if self
+            .identity
+            .is_some_and(|identity| identity != current_identity)
+        {
             return false;
         }
         match &self.account {

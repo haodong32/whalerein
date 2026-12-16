@@ -348,7 +348,9 @@ impl ShellStore {
     }
 
     pub(crate) fn set_default_host(&mut self, host_id: Option<String>) {
-        if host_id != self.identity.default_host || (host_id.is_some() && self.identity.default_host_reset_reason.is_some()) {
+        if host_id != self.identity.default_host
+            || (host_id.is_some() && self.identity.default_host_reset_reason.is_some())
+        {
             if host_id.is_some() {
                 self.identity.default_host_reset_reason = None;
             }
@@ -525,15 +527,12 @@ impl ShellStore {
     /// True when `last_session` belongs to a locally paired Host that survives
     /// Cloud sign-out.
     pub(crate) fn last_session_is_local(&self) -> bool {
-        self.identity
-            .last_session
-            .as_ref()
-            .is_some_and(|session| {
-                self.identity
-                    .hosts
-                    .iter()
-                    .any(|host| host.paired_locally && host.host_id == session.host_id)
-            })
+        self.identity.last_session.as_ref().is_some_and(|session| {
+            self.identity
+                .hosts
+                .iter()
+                .any(|host| host.paired_locally && host.host_id == session.host_id)
+        })
     }
 
     /// Reset the paired-Host view after forget/revoke succeeded.

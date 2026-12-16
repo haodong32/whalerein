@@ -4559,7 +4559,10 @@ async fn cloud_sign_out_keeps_local_host_connection_and_last_session() {
 
     let after = shell(&controller);
     assert_eq!(after.hosts.len(), 1);
-    assert_eq!(after.hosts[0].connection_state.as_deref(), Some("connected"));
+    assert_eq!(
+        after.hosts[0].connection_state.as_deref(),
+        Some("connected")
+    );
     assert_eq!(
         after.last_session.as_ref().map(|s| s.session_id.as_str()),
         Some("session-local")

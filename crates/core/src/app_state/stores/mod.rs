@@ -101,7 +101,10 @@ impl AppState {
     /// Mutate the Cloud store and, whenever the Cloud account epoch advances,
     /// clear Cloud-derived Host projections across every store while keeping
     /// locally paired Hosts untouched.
-    pub(crate) fn mutate_cloud<T>(&mut self, change: impl FnOnce(&mut cloud::CloudStore) -> T) -> T {
+    pub(crate) fn mutate_cloud<T>(
+        &mut self,
+        change: impl FnOnce(&mut cloud::CloudStore) -> T,
+    ) -> T {
         let before = self.shell.cloud_account_generation();
         let out = self.shell.cloud_mutate(change);
         if self.shell.cloud_account_generation() != before {
@@ -399,7 +402,11 @@ mod tests {
         assert!(state.session_list.snapshot().rows.is_empty());
         assert!(state.conversation.snapshot().session.is_none());
         assert!(state.session_management.snapshot().host_id.is_empty());
-        assert!(state.session_management.snapshot().agents_host_id.is_empty());
+        assert!(state
+            .session_management
+            .snapshot()
+            .agents_host_id
+            .is_empty());
         assert!(state.attachments.snapshot().transfers.is_empty());
 
         // Late session load from account A cannot repopulate account B.
@@ -486,7 +493,10 @@ mod tests {
         assert_eq!(after_switch.default_host.as_deref(), Some("host-local"));
         assert!(after_switch.default_host_reset_reason.is_none());
         assert_eq!(state.session_list.snapshot().rows.len(), 1);
-        assert_eq!(state.conversation.snapshot().session.as_ref(), Some(&session));
+        assert_eq!(
+            state.conversation.snapshot().session.as_ref(),
+            Some(&session)
+        );
         assert_eq!(state.session_management.snapshot().host_id, "host-local");
         assert_eq!(state.attachments.snapshot().transfers.len(), 1);
 
@@ -496,6 +506,9 @@ mod tests {
         assert_eq!(after_signout.default_host.as_deref(), Some("host-local"));
         assert!(after_signout.default_host_reset_reason.is_none());
         assert_eq!(state.session_list.snapshot().rows.len(), 1);
-        assert_eq!(state.conversation.snapshot().session.as_ref(), Some(&session));
+        assert_eq!(
+            state.conversation.snapshot().session.as_ref(),
+            Some(&session)
+        );
     }
 }
