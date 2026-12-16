@@ -1811,4 +1811,171 @@ mod coverage_tests {
             assert!(host.is_none());
         }
     }
+
+    #[test]
+    fn app_subcommands_keep_their_stable_names() {
+        // The App command names are the `command` value in the JSON envelope,
+        // so a rename is a machine-visible contract break.
+        for (args, name) in [
+            (vec!["whalerein", "app", "scenarios"], "app.scenarios"),
+            (vec!["whalerein", "app", "snapshot"], "app.snapshot"),
+            (vec!["whalerein", "app", "sessions"], "app.sessions"),
+            (vec!["whalerein", "app", "open", "s-1"], "app.open"),
+            (vec!["whalerein", "app", "models"], "app.models"),
+            (
+                vec!["whalerein", "app", "select-model", "p", "m"],
+                "app.select-model",
+            ),
+            (vec!["whalerein", "app", "create"], "app.create"),
+            (vec!["whalerein", "app", "fork"], "app.fork"),
+            (
+                vec!["whalerein", "app", "older-history"],
+                "app.older-history",
+            ),
+            (vec!["whalerein", "app", "queue"], "app.queue"),
+            (vec!["whalerein", "app", "interrupt"], "app.interrupt"),
+            (vec!["whalerein", "app", "send", "hi"], "app.send"),
+            (vec!["whalerein", "app", "watch"], "app.watch"),
+            (vec!["whalerein", "app", "approve", "a-1"], "app.approve"),
+            (vec!["whalerein", "app", "reject", "a-1"], "app.reject"),
+            (vec!["whalerein", "app", "answer", "b-1"], "app.answer"),
+            (vec!["whalerein", "app", "refresh"], "app.refresh"),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("fixture arguments parse");
+            let (command, host) = cli.into_command();
+            assert_eq!(command.name(), name);
+            // `--host` is a leaf selector; the App journey selects its Host
+            // through the profile instead.
+            assert!(host.is_none());
+        }
+    }
+
+    #[test]
+    fn app_subcommands_preserve_their_typed_arguments() {
+        let (command, _) = Cli::try_parse_from([
+            "whalerein",
+            "app",
+            "--scenario",
+            "demo",
+            "select-model",
+            "provider",
+            "model",
+            "--effort",
+            "high",
+            "--session",
+            "s-1",
+        ])
+        .unwrap()
+        .into_command();
+        let Command::App { scenario, action } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        assert_eq!(scenario.as_deref(), Some("demo"));
+        match action {
+            AppCommand::SelectModel {
+                provider,
+                model,
+                effort,
+                session,
+            } => {
+                assert_eq!(provider, "provider");
+                assert_eq!(model, "model");
+                assert_eq!(effort.as_deref(), Some("high"));
+                assert_eq!(session.as_deref(), Some("s-1"));
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let (command, _) = Cli::try_parse_from([
+            "whalerein",
+            "app",
+            "create",
+            "--cwd",
+            "/work",
+            "--agent",
+            "preset",
+            "--instance",
+            "agent-1",
+        ])
+        .unwrap()
+        .into_command();
+        let Command::App { action, .. } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        match action {
+            AppCommand::Create {
+                cwd,
+                agent_preset,
+                instance_id,
+            } => {
+                assert_eq!(cwd.as_deref(), Some("/work"));
+                assert_eq!(agent_preset.as_deref(), Some("preset"));
+                assert_eq!(instance_id.as_deref(), Some("agent-1"));
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let (command, _) =
+            Cli::try_parse_from(["whalerein", "app", "send", "hello", "--delivery", "steer"])
+                .unwrap()
+                .into_command();
+        let Command::App { action, .. } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        match action {
+            AppCommand::Send {
+                text,
+                delivery: Some(Delivery::Steer),
+            } => assert_eq!(text, "hello"),
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let (command, _) = Cli::try_parse_from(["whalerein", "app", "watch", "--seconds", "3.5"])
+            .unwrap()
+            .into_command();
+        let Command::App { action, .. } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        match action {
+            AppCommand::Watch { seconds } => assert_eq!(seconds, 3.5),
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let (command, _) = Cli::try_parse_from([
+            "whalerein",
+            "app",
+            "answer",
+            "b-1",
+            "--answer",
+            "q-1=a",
+            "--answer",
+            "q-2=b",
+        ])
+        .unwrap()
+        .into_command();
+        let Command::App { action, .. } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        match action {
+            AppCommand::Answer { batch_id, answers } => {
+                assert_eq!(batch_id, "b-1");
+                assert_eq!(answers, ["q-1=a", "q-2=b"]);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let (command, _) =
+            Cli::try_parse_from(["whalerein", "app", "snapshot", "--store", "shell"])
+                .unwrap()
+                .into_command();
+        let Command::App { action, .. } = command else {
+            panic!("app subcommand did not map onto Command::App");
+        };
+        match action {
+            AppCommand::Snapshot {
+                store: AppStore::Shell,
+            } => {}
+            other => panic!("unexpected action {other:?}"),
+        }
+    }
 }

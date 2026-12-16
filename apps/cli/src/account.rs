@@ -168,4 +168,113 @@ mod tests {
         assert!(human.contains("Configuration: fixture-config"), "{human}");
         assert!(human.contains("Default Host: host-name"), "{human}");
     }
+
+    #[test]
+    fn account_status_labels_every_account_and_device_state() {
+        fn status(
+            service: ClientService,
+            account_state: AccountState,
+            remote_signout_pending: bool,
+            device_access: DeviceAccess,
+        ) -> ClientStatus {
+            ClientStatus {
+                config: PathBuf::from("/config.toml"),
+                data_dir: PathBuf::from("/state"),
+                service,
+                testing_environment: None,
+                instance_id: None,
+                account_state,
+                remote_signout_pending,
+                default_host: None,
+                device_access,
+            }
+        }
+
+        let signed_in = render_account_status(&status(
+            ClientService::WhaleReinCloud,
+            AccountState::SignedIn,
+            false,
+            DeviceAccess::Ready,
+        ));
+        assert!(signed_in.contains("Account: signed in"), "{signed_in}");
+        assert!(
+            !signed_in.contains("remote sign-out pending"),
+            "{signed_in}"
+        );
+
+        // A retained remote sign-out is reported next to both states instead of
+        // being collapsed into plain signed-in/signed-out.
+        let pending_signed_in = render_account_status(&status(
+            ClientService::WhaleReinCloud,
+            AccountState::SignedIn,
+            true,
+            DeviceAccess::Ready,
+        ));
+        assert!(pending_signed_in.contains("Account: signed in"));
+        assert!(pending_signed_in.contains("Previous remote sign-out is pending."));
+
+        let pending_signed_out = render_account_status(&status(
+            ClientService::WhaleReinCloud,
+            AccountState::SignedOut,
+            true,
+            DeviceAccess::RevocationPending,
+        ));
+        assert!(
+            pending_signed_out.contains("Account: signed out (remote sign-out pending)"),
+            "{pending_signed_out}"
+        );
+        assert!(pending_signed_out.contains("Device access: revocation pending"));
+        assert!(!pending_signed_out.contains("Previous remote sign-out is pending."));
+
+        for (device_access, label) in [
+            (DeviceAccess::Unpaired, "unpaired"),
+            (DeviceAccess::Ready, "ready"),
+            (DeviceAccess::RevocationPending, "revocation pending"),
+            (DeviceAccess::Revoked, "revoked"),
+            (DeviceAccess::Unavailable, "unavailable"),
+            (DeviceAccess::SignInRequired, "sign in to access Hosts"),
+        ] {
+            let human = render_account_status(&status(
+                ClientService::WhaleReinCloud,
+                AccountState::NotApplicable,
+                false,
+                device_access,
+            ));
+            assert!(human.contains("Account: not applicable"), "{human}");
+            assert!(
+                human.contains(&format!("Device access: {label}")),
+                "{human}"
+            );
+        }
+
+        let standalone = render_account_status(&status(
+            ClientService::Standalone,
+            AccountState::NotApplicable,
+            false,
+            DeviceAccess::Unpaired,
+        ));
+        assert!(standalone.contains("Service: Standalone"), "{standalone}");
+        assert!(standalone.contains("Default Host: none"), "{standalone}");
+    }
+
+    #[test]
+    fn account_status_marks_a_testing_environment() {
+        let status = ClientStatus {
+            config: PathBuf::from("/config.toml"),
+            data_dir: PathBuf::from("/state"),
+            service: ClientService::WhaleReinCloud,
+            testing_environment: Some("staging".into()),
+            instance_id: None,
+            account_state: AccountState::SignedOut,
+            remote_signout_pending: false,
+            default_host: None,
+            device_access: DeviceAccess::SignInRequired,
+        };
+        let human = render_account_status(&status);
+        assert!(
+            human.contains("Service: WhaleRein Cloud (staging, testing)"),
+            "{human}"
+        );
+        assert!(human.contains("Account: signed out"), "{human}");
+    }
 }
