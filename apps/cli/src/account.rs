@@ -263,7 +263,7 @@ mod tests {
             config: PathBuf::from("/config.toml"),
             data_dir: PathBuf::from("/state"),
             service: ClientService::WhaleReinCloud,
-            testing_environment: Some("staging".into()),
+            testing_environment: Some("staging"),
             instance_id: None,
             account_state: AccountState::SignedOut,
             remote_signout_pending: false,
