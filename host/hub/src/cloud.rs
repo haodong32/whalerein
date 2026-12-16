@@ -1354,4 +1354,136 @@ mod tests {
 
         server.await.unwrap();
     }
+
+    #[test]
+    fn websocket_relay_urls_accept_only_credential_free_ws_endpoints() {
+        assert!(validate_websocket_url("ws://relay.test:8080/relay").is_ok());
+        assert!(validate_websocket_url("wss://relay.test").is_ok());
+        for invalid in [
+            "not a url",
+            "https://relay.test",
+            "ws://host.test:0/relay",
+            "ws://user@relay.test/relay",
+            "ws://user:secret@relay.test/relay",
+        ] {
+            assert!(
+                matches!(
+                    validate_websocket_url(invalid),
+                    Err(CloudError::Protocol(message))
+                        if message == "Access relay WebSocket URL is invalid"
+                ),
+                "relay URL was accepted: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_keys_must_decode_to_exactly_thirty_two_bytes() {
+        let key = [7u8; 32];
+        assert!(validate_authority_key(&STANDARD.encode(key)).is_ok());
+        assert!(validate_authority_key(&URL_SAFE_NO_PAD.encode(key)).is_ok());
+        for invalid in [
+            String::new(),
+            "not base64".to_string(),
+            STANDARD.encode([7u8; 31]),
+            STANDARD.encode([7u8; 33]),
+        ] {
+            assert!(
+                matches!(
+                    validate_authority_key(&invalid),
+                    Err(CloudError::Protocol(message))
+                        if message == "Access relay authority key is invalid"
+                ),
+                "authority key was accepted: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_response_fields_must_be_non_empty_strings() {
+        let payload = json!({"origin": "https://access.test", "empty": "", "count": 3});
+        assert_eq!(
+            string_field(&payload, "origin").unwrap(),
+            "https://access.test"
+        );
+        for missing in ["empty", "count", "absent"] {
+            assert!(matches!(
+                string_field(&payload, missing),
+                Err(CloudError::Protocol(message))
+                    if message == format!("Cloud response field {missing} is missing")
+            ));
+        }
+    }
+
+    #[test]
+    fn http_errors_keep_unauthorized_apart_from_generic_refusals() {
+        assert!(matches!(
+            http_error(reqwest::StatusCode::UNAUTHORIZED, "enrollment", true),
+            CloudError::Unauthorized
+        ));
+        assert!(matches!(
+            http_error(reqwest::StatusCode::UNAUTHORIZED, "enrollment", false),
+            CloudError::Rejected(_)
+        ));
+        assert!(matches!(
+            http_error(reqwest::StatusCode::FORBIDDEN, "enrollment", true),
+            CloudError::Rejected(_)
+        ));
+        assert!(matches!(
+            http_error(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "enrollment",
+                true
+            ),
+            CloudError::Http("enrollment", 500)
+        ));
+        assert!(check_response(reqwest::StatusCode::NO_CONTENT, "enrollment", true).is_ok());
+    }
+
+    #[test]
+    fn enrollment_configuration_rejects_unsafe_origins_ids_and_ca_material() {
+        let identity = HostIdentity::generate();
+        let mut invalid_origin = config("http://account.test");
+        invalid_origin.allow_loopback = false;
+        assert!(matches!(
+            CloudEnrollment::new(invalid_origin, identity.clone()),
+            Err(CloudError::Invalid(_))
+        ));
+        for host_id in ["", ".", "..", "bad host"] {
+            let mut invalid = config("https://account.test");
+            invalid.host_id = host_id.to_string();
+            assert!(
+                matches!(
+                    CloudEnrollment::new(invalid, identity.clone()),
+                    Err(CloudError::Invalid(_))
+                ),
+                "Host id was accepted: {host_id:?}"
+            );
+        }
+        let mut invalid_ca = config("https://account.test");
+        invalid_ca.ca_pem =
+            Some(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec());
+        assert!(matches!(
+            CloudEnrollment::new(invalid_ca, identity),
+            Err(CloudError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn candidates_responses_require_a_well_formed_list() {
+        let (client, listener, _origin, _identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            for payload in [json!({}), json!({"candidates": "not-a-list"})] {
+                let (_, socket) = receive(&listener).await;
+                respond(socket, "200 OK", &payload).await;
+            }
+        });
+        for _ in 0..2 {
+            assert!(matches!(
+                client.fetch_candidates_with_bearer(BEARER).await,
+                Err(CloudError::Protocol(_))
+            ));
+        }
+        server.await.unwrap();
+    }
 }

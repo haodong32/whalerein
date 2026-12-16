@@ -1375,3 +1375,170 @@ pub(crate) fn host_capabilities() -> whalerein_proto::CapabilitySet {
         protocol_version: APPLICATION_PROTOCOL,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_errors_map_to_stable_wire_codes() {
+        let cases = [
+            (
+                HubError::Unauthorized,
+                ErrorCode::Unauthorized,
+                "device unauthorized",
+            ),
+            (HubError::RightDenied, ErrorCode::Forbidden, "right denied"),
+            (
+                HubError::ApprovalGuardMismatch,
+                ErrorCode::Conflict,
+                "approval guard mismatch",
+            ),
+            (HubError::Expired, ErrorCode::Expired, "expired"),
+            (
+                HubError::SelectionRequired,
+                ErrorCode::SelectionRequired,
+                "selection required",
+            ),
+            (
+                HubError::OperationConflict("op".into()),
+                ErrorCode::PayloadDigestMismatch,
+                "operation id was reused with a different payload",
+            ),
+            (
+                HubError::InvalidRequest("missing field".into()),
+                ErrorCode::InvalidArgument,
+                "missing field",
+            ),
+        ];
+        for (error, code, detail) in cases {
+            assert_eq!(hub_error(error), (code, detail.to_string()));
+        }
+        let (code, detail) = hub_error(HubError::Closed);
+        assert_eq!(code, ErrorCode::Internal);
+        assert_eq!(detail, "hub is closed");
+    }
+
+    #[test]
+    fn journal_details_map_back_to_stable_wire_codes() {
+        let cases = [
+            ("selection_required", ErrorCode::SelectionRequired),
+            ("instance_unavailable", ErrorCode::InstanceUnavailable),
+            ("instance_offline", ErrorCode::Unavailable),
+            ("agent_conflict", ErrorCode::Conflict),
+            ("conflict", ErrorCode::Conflict),
+            ("invalid_request", ErrorCode::InvalidArgument),
+            ("payload_too_large", ErrorCode::PayloadTooLarge),
+            ("unsupported", ErrorCode::UnsupportedCapability),
+            ("capability_missing", ErrorCode::UnsupportedCapability),
+            ("scope_denied", ErrorCode::Forbidden),
+            ("right_denied", ErrorCode::Forbidden),
+            ("grant_revoked", ErrorCode::Forbidden),
+            ("protocol_mismatch", ErrorCode::ProtocolVersionIncompatible),
+            (
+                "approval_guard_mismatch",
+                ErrorCode::ApprovalVersionMismatch,
+            ),
+            ("already_answered", ErrorCode::Conflict),
+            ("approval_expired", ErrorCode::ApprovalExpired),
+            (
+                "approval_already_resolved",
+                ErrorCode::ApprovalAlreadyResolved,
+            ),
+            ("approval_unavailable", ErrorCode::ApprovalUnavailable),
+            ("question_not_found", ErrorCode::NotFound),
+            ("target_changed_before_dispatch", ErrorCode::Conflict),
+            ("expired", ErrorCode::Expired),
+        ];
+        for (detail, code) in cases {
+            assert_eq!(error_code_for(Some(detail)), code, "detail {detail:?}");
+        }
+        assert_eq!(error_code_for(None), ErrorCode::Internal);
+        assert_eq!(error_code_for(Some("unmapped")), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn operation_outcomes_keep_denials_and_failures_distinct() {
+        assert_eq!(
+            outcome_for_error_code(ErrorCode::Forbidden),
+            OperationOutcome::Denied
+        );
+        assert_eq!(
+            outcome_for_error_code(ErrorCode::Unauthorized),
+            OperationOutcome::Denied
+        );
+        assert_eq!(
+            outcome_for_error_code(ErrorCode::Unavailable),
+            OperationOutcome::Unknown
+        );
+        assert_eq!(
+            outcome_for_error_code(ErrorCode::Internal),
+            OperationOutcome::Failed
+        );
+        assert_eq!(
+            outcome_for_error_code(ErrorCode::Conflict),
+            OperationOutcome::Rejected
+        );
+        assert_eq!(
+            outcome_for_receipt_state(ReceiptState::FailedBeforeDispatch),
+            OperationOutcome::Failed
+        );
+        assert_eq!(
+            outcome_for_receipt_state(ReceiptState::Admitted),
+            OperationOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn channel_and_session_errors_keep_their_codes() {
+        assert_eq!(
+            channel_error(RegistryError::DeviceMismatch),
+            (ErrorCode::Forbidden, "channel device mismatch".into())
+        );
+        assert_eq!(
+            channel_error(RegistryError::UnknownChannel),
+            (ErrorCode::Unauthorized, "channel is not installed".into())
+        );
+        assert!(matches!(
+            parse_session("not-hex".into()),
+            Err((ErrorCode::InvalidArgument, _))
+        ));
+    }
+
+    #[test]
+    fn session_cursors_round_trip_and_reject_malformed_values() {
+        let digest = "a".repeat(64);
+        let cursor = encode_session_cursor(&digest, "session-1");
+        assert_eq!(
+            decode_session_cursor(&cursor),
+            Some((digest.clone(), "session-1".into()))
+        );
+        for malformed in [
+            "v2.digest.session".to_string(),
+            format!("v1.{digest}"),
+            format!("v1.{}", "a".repeat(63)),
+            format!("v1.{digest}."),
+            format!("v1.{digest}.session.1"),
+            format!("v1.{}", "z".repeat(64)),
+        ] {
+            assert_eq!(decode_session_cursor(&malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn direct_operation_kinds_and_role_codes_are_stable() {
+        let open = RequestPayload {
+            payload: Some(request_payload::Payload::OpenAttachment(Default::default())),
+        };
+        assert_eq!(
+            direct_operation_kind(&open),
+            Some(OperationKind::AttachmentOpen)
+        );
+        assert_eq!(direct_operation_kind(&RequestPayload::default()), None);
+        assert_eq!(role_code("tool"), whalerein_proto::MessageRole::Tool as i32);
+        assert_eq!(
+            role_code("unknown"),
+            whalerein_proto::MessageRole::Unspecified as i32
+        );
+    }
+}

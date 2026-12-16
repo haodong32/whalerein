@@ -1558,4 +1558,146 @@ mod answer_validation_tests {
         assert!(!valid_answer(&options(), false, Some(2), &wrong_count));
         assert!(valid_answer(&options(), false, Some(1), &wrong_count));
     }
+
+    #[test]
+    fn denial_and_receipt_state_mappings_are_stable() {
+        for (state, label) in [
+            (JournalState::Admitted, "admitted"),
+            (JournalState::Confirmed, "confirmed"),
+            (JournalState::Rejected, "rejected"),
+            (JournalState::Unknown, "unknown"),
+            (JournalState::Denied, "denied"),
+            (JournalState::FailedBeforeDispatch, "failed_before_dispatch"),
+        ] {
+            assert_eq!(state_label(state), label);
+        }
+        for (state, receipt) in [
+            (JournalState::Admitted, ReceiptState::Admitted),
+            (JournalState::Confirmed, ReceiptState::Confirmed),
+            (JournalState::Rejected, ReceiptState::Rejected),
+            (JournalState::Unknown, ReceiptState::Unknown),
+            (JournalState::Denied, ReceiptState::Denied),
+            (
+                JournalState::FailedBeforeDispatch,
+                ReceiptState::FailedBeforeDispatch,
+            ),
+        ] {
+            assert_eq!(receipt_state(state), receipt);
+        }
+    }
+
+    #[test]
+    fn typed_denials_carry_their_stable_journal_label() {
+        for (error, state, code, label) in [
+            (
+                HubError::Unsupported,
+                JournalState::Rejected,
+                Some(RejectCode::Unsupported),
+                "capability_missing",
+            ),
+            (
+                HubError::SelectionRequired,
+                JournalState::Rejected,
+                Some(RejectCode::InvalidRequest),
+                "selection_required",
+            ),
+            (
+                HubError::InstanceUnavailable,
+                JournalState::Rejected,
+                Some(RejectCode::NotFound),
+                "instance_unavailable",
+            ),
+            (HubError::Closed, JournalState::Denied, None, "denied"),
+        ] {
+            assert_eq!(denial_for(&error), (state, code, label));
+        }
+    }
+
+    #[test]
+    fn native_outcomes_map_adapter_and_hub_errors() {
+        let unsupported = NativeCallOutcome::from_error(AdapterError::Unsupported);
+        assert!(matches!(
+            unsupported,
+            NativeCallOutcome::Rejected(RejectCode::Unsupported, _)
+        ));
+        let missing = NativeCallOutcome::from_error(AdapterError::CreatePresetNotFound);
+        assert!(matches!(
+            missing,
+            NativeCallOutcome::Rejected(RejectCode::NotFound, _)
+        ));
+        let rejected =
+            NativeCallOutcome::from_error(AdapterError::AttachmentRejected("fixture".into()));
+        assert!(matches!(
+            rejected,
+            NativeCallOutcome::Rejected(RejectCode::ScopeDenied, _)
+        ));
+        let unauthorized = NativeCallOutcome::from_error(AdapterError::Unauthorized);
+        assert_eq!(unauthorized.state(), JournalState::Rejected);
+        let invalid =
+            NativeCallOutcome::from_hub_error(&HubError::InvalidRequest("fixture".into()));
+        assert!(matches!(
+            invalid,
+            NativeCallOutcome::Rejected(RejectCode::InvalidRequest, _)
+        ));
+        let scope = NativeCallOutcome::from_hub_error(&HubError::ScopeDenied);
+        assert_eq!(scope.state(), JournalState::Rejected);
+        let unknown = NativeCallOutcome::from_hub_error(&HubError::Closed);
+        assert_eq!(unknown.state(), JournalState::Unknown);
+        let denied = NativeCallOutcome::Value(ReceiptState::Denied, serde_json::json!({}));
+        assert_eq!(denied.state(), JournalState::Denied);
+        assert_eq!(
+            NativeCallOutcome::Value(ReceiptState::Rejected, serde_json::json!({})).code(),
+            Some(RejectCode::Internal)
+        );
+        assert_eq!(
+            NativeCallOutcome::from(crate::ExecutionOutcome::Rejected {
+                code: RejectCode::ScopeDenied,
+                detail: "fixture".into(),
+            })
+            .state(),
+            JournalState::Rejected
+        );
+        assert_eq!(
+            NativeCallOutcome::from(crate::ExecutionOutcome::Unknown {
+                detail: "fixture".into(),
+            })
+            .state(),
+            JournalState::Unknown
+        );
+    }
+
+    #[test]
+    fn adapter_error_kinds_are_stable() {
+        for (error, kind) in [
+            (AdapterError::CreateWorkspaceNotFound, "not_found"),
+            (AdapterError::CreatePresetNotFound, "not_found"),
+            (AdapterError::Transport("fixture".into()), "transport"),
+            (AdapterError::Protocol("fixture".into()), "protocol"),
+            (AdapterError::Unsupported, "unsupported"),
+            (AdapterError::Unauthorized, "unauthorized"),
+            (AdapterError::ResponseTooLarge, "payload_too_large"),
+            (
+                AdapterError::AttachmentRejected("fixture".into()),
+                "attachment",
+            ),
+            (AdapterError::Internal("fixture".into()), "internal"),
+        ] {
+            assert_eq!(error_kind(&error), kind);
+        }
+    }
+
+    #[test]
+    fn handles_debug_without_exposing_stream_contents() {
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        let handle = WatchHandle {
+            baseline: None,
+            events: receiver,
+        };
+        assert!(format!("{handle:?}").starts_with("WatchHandle"));
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        let debug = format!("{hub:?}");
+        assert!(debug.starts_with("Hub"));
+        assert!(debug.contains("closed: false"));
+    }
 }
