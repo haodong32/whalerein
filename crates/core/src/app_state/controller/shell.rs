@@ -593,17 +593,16 @@ impl AppController {
         );
         match self.shared.backend.cloud_sign_out().await {
             Ok(confirmed) => {
-                let applied = self
-                    .shared
-                    .commit(&token, |state| {
-                        state.mutate_cloud(|cloud| cloud.signed_out(!confirmed));
-                        state.shell.clear_connections();
-                    })
-                    .is_some();
-                if !applied {
+                let Some(keep_last_session) = self.shared.commit(&token, |state| {
+                    state.mutate_cloud(|cloud| cloud.signed_out(!confirmed));
+                    state.shell.clear_non_local_connections();
+                    state.shell.last_session_is_local()
+                }) else {
                     return Ok(());
+                };
+                if !keep_last_session {
+                    self.clear_last_session().await;
                 }
-                self.clear_last_session().await;
                 Ok(())
             }
             Err(error) => {

@@ -4506,3 +4506,63 @@ async fn cloud_sign_out_clears_cloud_hosts_and_reports_default_host_reset() {
         Some("account_changed")
     );
 }
+
+#[tokio::test]
+async fn cloud_sign_out_keeps_local_host_connection_and_last_session() {
+    let mut backend = BarrierBackend::new();
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "standalone".to_owned(),
+        default_host: Some("host-local".to_owned()),
+        last_session: Some(crate::app_state::snapshot::LastSessionRef {
+            host_id: "host-local".to_owned(),
+            session_id: "session-local".to_owned(),
+            title: "Local".to_owned(),
+        }),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-local".to_owned(),
+            display_name: "Local Host".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        connections: vec![crate::api::ConnectionSnapshot {
+            host_id: "host-local".to_owned(),
+            state: crate::api::ConnectionState::Connected,
+            code: None,
+            since_unix_ms: 1_700_000_000_000,
+        }],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+
+    let after = shell(&controller);
+    assert_eq!(after.hosts.len(), 1);
+    assert_eq!(after.hosts[0].connection_state.as_deref(), Some("connected"));
+    assert_eq!(
+        after.last_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("session-local")
+    );
+    assert!(after.default_host_reset_reason.is_none());
+}

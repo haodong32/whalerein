@@ -544,6 +544,39 @@ impl ShellStore {
         }
     }
 
+    /// Clear cached connection snapshots for Hosts that are not paired locally,
+    /// leaving locally paired Hosts untouched across Cloud sign-out.
+    pub(crate) fn clear_non_local_connections(&mut self) {
+        let local_ids: HashSet<&str> = self
+            .identity
+            .hosts
+            .iter()
+            .filter(|host| host.paired_locally)
+            .map(|host| host.host_id.as_str())
+            .collect();
+        let before = self.identity.connections.len();
+        self.identity
+            .connections
+            .retain(|host_id, _| local_ids.contains(host_id.as_str()));
+        if self.identity.connections.len() != before {
+            self.bump();
+        }
+    }
+
+    /// True when `last_session` belongs to a locally paired Host that survives
+    /// Cloud sign-out.
+    pub(crate) fn last_session_is_local(&self) -> bool {
+        self.identity
+            .last_session
+            .as_ref()
+            .is_some_and(|session| {
+                self.identity
+                    .hosts
+                    .iter()
+                    .any(|host| host.paired_locally && host.host_id == session.host_id)
+            })
+    }
+
     /// Reset the paired-Host view after forget/revoke succeeded.
     ///
     /// Forgetting or revoking a device retires its Host pairing, not the Cloud

@@ -236,22 +236,6 @@ impl CloudStore {
         self.auth_generation == generation
     }
 
-    pub(crate) fn auth_generation(&self) -> u64 {
-        self.auth_generation
-    }
-
-    /// Preserve a monotonic auth fence across an identity reset, invalidating
-    /// operations that started before the reset.
-    pub(crate) fn advance_auth_generation_from(&mut self, previous: u64) {
-        self.auth_generation = previous.wrapping_add(1);
-    }
-
-    /// Preserve the account-generation fence across an identity reset so
-    /// reads started before the reset can never apply afterward.
-    pub(crate) fn advance_account_generation_from(&mut self, previous: u64) {
-        self.account_generation = previous.wrapping_add(1);
-    }
-
     pub(crate) fn account_generation(&self) -> u64 {
         self.account_generation
     }
