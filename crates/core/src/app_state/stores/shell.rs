@@ -246,31 +246,21 @@ impl ShellStore {
         let incoming_directory = status.cloud.directory.clone();
         id.cloud.apply_shell(status.cloud);
         let account_changed = id.cloud.account_generation() != prev_generation;
-        let directory_names: HashMap<&str, &str> = incoming_directory
-            .iter()
-            .chain(
-                if account_changed {
-                    &[][..]
-                } else {
-                    prev_directory.as_slice()
-                }
-                .iter(),
-            )
-            .filter(|entry| !entry.display_name.trim().is_empty())
-            .map(|entry| (entry.host_id.as_str(), entry.display_name.as_str()))
-            .collect();
-        let directory_ids: HashSet<&str> = incoming_directory
-            .iter()
-            .chain(
-                if account_changed {
-                    &[][..]
-                } else {
-                    prev_directory.as_slice()
-                }
-                .iter(),
-            )
-            .map(|entry| entry.host_id.as_str())
-            .collect();
+        let retained_prev = if account_changed {
+            &[][..]
+        } else {
+            prev_directory.as_slice()
+        };
+        let mut directory_names: HashMap<&str, &str> = HashMap::new();
+        let mut directory_ids: HashSet<&str> = HashSet::new();
+        for entry in incoming_directory.iter().chain(retained_prev.iter()) {
+            directory_ids.insert(entry.host_id.as_str());
+            if !entry.display_name.trim().is_empty() {
+                directory_names
+                    .entry(entry.host_id.as_str())
+                    .or_insert(entry.display_name.as_str());
+            }
+        }
         let is_cloud_service = status.service == "whalerein_cloud";
         id.hosts = status
             .hosts
@@ -308,18 +298,7 @@ impl ShellStore {
             .as_deref()
             .is_some_and(|active| id.hosts.iter().any(|host| host.host_id == active));
         if !still_present {
-            id.active_host = id
-                .default_host
-                .as_deref()
-                .filter(|host| id.hosts.iter().any(|row| row.host_id == *host))
-                .map(str::to_owned)
-                .or_else(|| {
-                    id.hosts
-                        .iter()
-                        .find(|host| host.online)
-                        .or_else(|| id.hosts.first())
-                        .map(|host| host.host_id.clone())
-                });
+            id.active_host = select_active_host(&id.hosts, id.default_host.as_deref());
         }
         id.recovery = status.recovery;
         id.account_state = status.account_state;
@@ -496,20 +475,8 @@ impl ShellStore {
             .as_ref()
             .is_some_and(|host| removed.contains(host))
         {
-            self.identity.active_host = self
-                .identity
-                .default_host
-                .as_deref()
-                .filter(|host| self.identity.hosts.iter().any(|row| row.host_id == *host))
-                .map(str::to_owned)
-                .or_else(|| {
-                    self.identity
-                        .hosts
-                        .iter()
-                        .find(|host| host.online)
-                        .or_else(|| self.identity.hosts.first())
-                        .map(|host| host.host_id.clone())
-                });
+            self.identity.active_host =
+                select_active_host(&self.identity.hosts, self.identity.default_host.as_deref());
             changed = true;
         }
         if changed {
@@ -536,16 +503,8 @@ impl ShellStore {
         self.bump();
     }
 
-    /// Clear cached per-Host connection snapshots across account session boundaries.
-    pub(crate) fn clear_connections(&mut self) {
-        if !self.identity.connections.is_empty() {
-            self.identity.connections.clear();
-            self.bump();
-        }
-    }
-
     /// Clear cached connection snapshots for Hosts that are not paired locally,
-    /// leaving locally paired Hosts untouched across Cloud sign-out.
+    /// leaving locally paired Hosts untouched across Cloud session boundaries.
     pub(crate) fn clear_non_local_connections(&mut self) {
         let local_ids: HashSet<&str> = self
             .identity
@@ -597,6 +556,19 @@ impl ShellStore {
         };
         self.bump();
     }
+}
+
+fn select_active_host(hosts: &[HostRow], default_host: Option<&str>) -> Option<String> {
+    default_host
+        .filter(|host| hosts.iter().any(|row| row.host_id == *host))
+        .map(str::to_owned)
+        .or_else(|| {
+            hosts
+                .iter()
+                .find(|host| host.online)
+                .or_else(|| hosts.first())
+                .map(|host| host.host_id.clone())
+        })
 }
 
 fn retained_operation(operation: &RetainedOperation) -> AppRetainedOperation {

@@ -442,7 +442,7 @@ impl AppController {
                         }
                     });
                     if applied {
-                        state.shell.clear_connections();
+                        state.shell.clear_non_local_connections();
                     }
                 });
                 if !applied {
@@ -482,7 +482,7 @@ impl AppController {
                         }
                     });
                     if applied {
-                        state.shell.clear_connections();
+                        state.shell.clear_non_local_connections();
                     }
                 });
                 if !applied {
