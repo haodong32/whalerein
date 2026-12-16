@@ -374,6 +374,7 @@ fn tool_activity_renders_call_gaps_progress_failures_and_attachment_results() {
         outcome: ToolOutcome::Failed,
         attempt: None,
         call_missing: true,
+        questions: Vec::new(),
     };
     let message = ConversationMessage {
         message_id: "m-1".into(),
@@ -912,6 +913,7 @@ fn history_page_and_message_output_list_every_attachment_row() {
                 outcome: ToolOutcome::Succeeded,
                 attempt: None,
                 call_missing: false,
+                questions: Vec::new(),
             })),
         }],
         ..Default::default()
@@ -1223,6 +1225,7 @@ fn tool_activity() -> ToolActivity {
         outcome: ToolOutcome::Unspecified,
         attempt: None,
         call_missing: false,
+        questions: Vec::new(),
     }
 }
 

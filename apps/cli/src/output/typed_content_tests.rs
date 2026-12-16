@@ -29,6 +29,7 @@ fn json_formats_every_declared_content_family_without_native_payloads() {
             outcome: ToolOutcome::Unspecified,
             attempt: None,
             call_missing: false,
+            questions: Vec::new(),
         })),
         Some(Content::Notice(Default::default())),
         Some(Content::Attachment(Default::default())),

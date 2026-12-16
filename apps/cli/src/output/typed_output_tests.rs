@@ -458,6 +458,7 @@ fn human_tail_renders_blocks_in_source_order_with_typed_activity_and_notices() {
         outcome: ToolOutcome::Succeeded,
         attempt: Some(attempt()),
         call_missing: false,
+        questions: Vec::new(),
     };
     let message = ConversationMessage {
         message_id: "m".into(),

@@ -1563,18 +1563,29 @@ impl Watch {
                         }
                     }
                 }
-                if messages.is_empty() {
-                    Vec::new()
-                } else {
+                let mut out = Vec::new();
+                if !messages.is_empty() {
                     let cursor = history_cursor(event.seq);
                     let from = self.history_head.replace(cursor.clone());
-                    vec![SourceEvent::HistoryBatch {
+                    out.push(SourceEvent::HistoryBatch {
                         session: self.session.clone(),
                         from,
                         messages,
                         cursor,
-                    }]
+                    });
                 }
+                match event.kind.as_str() {
+                    "turn/start" => out.push(SourceEvent::RunPhaseChanged {
+                        session: self.session.clone(),
+                        running: true,
+                    }),
+                    "turn/end" | "session/interrupted" => out.push(SourceEvent::RunPhaseChanged {
+                        session: self.session.clone(),
+                        running: false,
+                    }),
+                    _ => {}
+                }
+                out
             }
             Some("assistant-stream") => {
                 let frame = &frame["frame"];
@@ -1803,8 +1814,14 @@ mod tests {
             [SourceEvent::HistoryBatch { messages, cursor, .. }]
                 if messages.is_empty() && cursor.0 == "seq:2"
         ));
+        assert!(matches!(
+            watch
+                .follow(&json!({"type":"event","event":{"type":"turn/start","seq":3,"data":{}}}))
+                .as_slice(),
+            [SourceEvent::RunPhaseChanged { running: true, .. }]
+        ));
         assert!(watch
-            .follow(&json!({"type":"event","event":{"type":"turn/start","seq":3,"data":{}}}))
+            .follow(&json!({"type":"event","event":{"type":"step/end","seq":3,"data":{}}}))
             .is_empty());
         for (seq, previous) in [(4, 2), (6, 4)] {
             let events = watch.follow(&json!({
@@ -1983,7 +2000,7 @@ mod tests {
                 params: json!({
                     "watch_id": "watch",
                     "session_id": "session",
-                    "event": {"type": "event", "event": {"type": "turn/start", "seq": seq, "data": {}}}
+                    "event": {"type": "event", "event": {"type": "step/end", "seq": seq, "data": {}}}
                 }),
             });
         }

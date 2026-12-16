@@ -282,6 +282,10 @@ pub enum RoutedEvent {
     QuestionsChanged {
         session: PublicSessionId,
     },
+    RunPhaseChanged {
+        session: PublicSessionId,
+        running: bool,
+    },
     QueueChanged {
         session: PublicSessionId,
         entries: Vec<QueueEntry>,

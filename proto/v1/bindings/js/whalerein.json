@@ -3550,6 +3550,11 @@
                   "options": {
                     "proto3_optional": true
                   }
+                },
+                "questions": {
+                  "rule": "repeated",
+                  "type": "QuestionItem",
+                  "id": 9
                 }
               }
             },
