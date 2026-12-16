@@ -293,3 +293,40 @@ pub(crate) async fn disable_source(
     state.wake_supervisor();
     source_views(state).await
 }
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::*;
+    use crate::test_support::standalone_app;
+    use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
+    use whalerein_hub::StoreKind;
+
+    #[tokio::test]
+    async fn disabling_a_registered_source_clears_only_the_share_flag() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(std::sync::Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        let enabled = enable_source(state.inner(), &registered.public_id)
+            .await
+            .expect("enable registered source");
+        assert!(enabled.iter().any(|row| row.remote_enabled));
+        let disabled = disable_source(state.inner(), &registered.public_id)
+            .await
+            .expect("disable registered source");
+        assert!(disabled.iter().all(|row| !row.remote_enabled));
+        assert!(hub
+            .catalog(&whalerein_hub::DeviceId::parse("owner").unwrap())
+            .is_err());
+    }
+}

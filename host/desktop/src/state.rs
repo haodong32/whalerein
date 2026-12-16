@@ -1862,6 +1862,95 @@ mod harness_tests {
         state.shutdown();
     }
 
+    #[tokio::test]
+    async fn cloud_repair_reuses_a_cached_credential_after_revalidation() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let session = serde_json::to_value(crate::auth::test_account("owner@example.test"))
+                .unwrap()["session"]
+                .clone()
+                .to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{session}",
+                        session.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            request_line
+        });
+
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        service::save_credential(
+            &app.state_dir(),
+            CloudEnvironment::Production,
+            &whalerein_hub::cloud::RelayCredential {
+                ws_url: "ws://127.0.0.1:1".to_string(),
+                username: "host".to_string(),
+                password: "fixture".to_string(),
+                node_id: "node".to_string(),
+                incarnation: "1".to_string(),
+                authority_public_key: "A".repeat(43),
+                access_origin: "https://access.example".to_string(),
+                issuer: "https://cloud.example".to_string(),
+                workspace_id: "workspace-test".to_string(),
+                region: "test".to_string(),
+                service: "official-production".to_string(),
+                environment: "production".to_string(),
+                enrollment_revision: "1".to_string(),
+                operation_id: "op".to_string(),
+            },
+        )
+        .unwrap();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: false,
+            ..ServiceRuntime::default()
+        });
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin)
+        .with_secret_store(std::sync::Arc::new(
+            whalerein_cloud_account::secrets::MemorySecretStore::new(),
+        ));
+        let result = state
+            .sync_cloud_with_client(&|| {}, false, true, &client)
+            .await;
+        assert_eq!(result, Ok(()), "cached credential repair");
+        assert!(state.service_settings().enrolled);
+        assert!(state.service_settings().error.is_none());
+        assert!(server.await.unwrap().starts_with("GET /api/v1/client/me "));
+    }
+
     #[test]
     fn enrollment_error_message_explains_structured_rejections() {
         assert!(enrollment_error_message(&CloudError::EnrollmentRejected(

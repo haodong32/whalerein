@@ -142,7 +142,7 @@ pub(super) fn start(
         let generation = match state::next_route_generation(&hub.config().state_dir) {
             Ok(generation) => generation,
             Err(error) => {
-                return TransportStart::failed(format!("Cloud route generation failed: {error}"))
+                return TransportStart::failed(format!("Cloud route generation failed: {error}"));
             }
         };
         router.set_cloud_route(whalerein_hub::transport::router::CloudRoute {
@@ -308,6 +308,81 @@ mod tests {
             (host.as_str(), port, path.as_str(), secure),
             ("relay.example.test", 443, "/v1/ws", true)
         );
+    }
+
+    #[test]
+    fn websocket_endpoint_rejects_unusable_urls_and_defaults_ports() {
+        assert_eq!(
+            parse_websocket_endpoint("not a url", "Cloud").unwrap_err(),
+            "Cloud WebSocket URL is invalid"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("https://relay.example.test", "Cloud").unwrap_err(),
+            "Cloud WebSocket URL must be ws:// or wss://"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("wss://relay.example.test:65536", "Cloud").unwrap_err(),
+            "Cloud WebSocket port is invalid"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("ws://relay.example.test", "Standalone").unwrap(),
+            (
+                "relay.example.test".to_string(),
+                80,
+                "/v1/ws".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            parse_websocket_endpoint("wss://relay.example.test", "Standalone").unwrap(),
+            (
+                "relay.example.test".to_string(),
+                443,
+                "/v1/ws".to_string(),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn transport_start_reports_cloud_and_relay_configuration_failures() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let mut invalid = credential();
+        invalid.ws_url = "not a url".to_string();
+        let start = fixture.start(Some(&invalid), None, "install");
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Cloud WebSocket URL is invalid")
+        );
+
+        std::env::set_var("WHALEREIN_HUB_WS_CA", "/nonexistent/whalerein-ca.pem");
+        let missing = fixture.start(None, Some("wss://relay.example.test"), "install");
+        std::env::remove_var("WHALEREIN_HUB_WS_CA");
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("Could not read the configured relay CA")
+        );
+    }
+
+    #[test]
+    fn transport_start_accepts_a_configured_ca_bundle() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let ca = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            ca.path(),
+            b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_HUB_WS_CA", ca.path());
+        let secure = fixture.start(None, Some("wss://relay.example.test"), "install");
+        let plain = fixture.start(None, Some("ws://relay.example.test"), "install");
+        std::env::remove_var("WHALEREIN_HUB_WS_CA");
+        assert!(secure.error.is_none(), "{:?}", secure.error);
+        assert!(secure.config.unwrap().tls.is_some());
+        assert!(plain.error.is_none(), "{:?}", plain.error);
+        assert!(plain.config.unwrap().tls.is_some());
     }
 
     #[test]

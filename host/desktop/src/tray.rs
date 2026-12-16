@@ -1343,3 +1343,66 @@ mod menu_plan_tests {
         assert_eq!(escape_label("Pair A & B"), "Pair A && B");
     }
 }
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use crate::test_support::INSTALLATION;
+
+    fn credential(relay: &str) -> whalerein_hub::cloud::RelayCredential {
+        whalerein_hub::cloud::RelayCredential {
+            ws_url: relay.to_string(),
+            username: "host".to_string(),
+            password: "fixture".to_string(),
+            node_id: "node".to_string(),
+            incarnation: "1".to_string(),
+            authority_public_key: "A".repeat(43),
+            access_origin: "https://access.example".to_string(),
+            issuer: "https://cloud.example".to_string(),
+            workspace_id: "ws".to_string(),
+            region: "local".to_string(),
+            service: "service".to_string(),
+            environment: "local".to_string(),
+            enrollment_revision: "1".to_string(),
+            operation_id: "op".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tray_state_reads_paired_devices_without_live_channels() {
+        let app = crate::test_support::MockApp::new();
+        let hub =
+            whalerein_hub::Hub::open(whalerein_hub::HubConfig::new(app.state_dir().join("host")))
+                .expect("hub");
+        hub.set_authority(
+            whalerein_hub::AuthorityId::cloud("acct", "ws").expect("authority"),
+            whalerein_hub::ServiceMode::Cloud,
+        )
+        .expect("authority binding");
+        let identity =
+            std::sync::Arc::new(whalerein_hub::transport::crypto::HostIdentity::generate());
+        let runtime = crate::runtime::Runtime::start_async(
+            hub.clone(),
+            identity,
+            Some(credential("ws://127.0.0.1:1")),
+            INSTALLATION,
+            None,
+        )
+        .await;
+        app.state().set_runtime(runtime);
+        let paired = whalerein_hub::transport::crypto::HostIdentity::generate();
+        hub.admit_paired_device(
+            &whalerein_hub::DeviceId::parse("phone").expect("device id"),
+            paired.public_key(),
+        )
+        .expect("paired device");
+        let view = TrayState::read(&app.handle()).await;
+        assert!(!view.standalone);
+        assert_eq!(view.devices.len(), 1);
+        assert_eq!(view.devices[0].id, "phone");
+        assert!(view.devices[0].paired);
+        assert!(!view.devices[0].connected);
+        assert_eq!(view.live_count(), 0);
+        assert!(view.requests.is_empty());
+    }
+}

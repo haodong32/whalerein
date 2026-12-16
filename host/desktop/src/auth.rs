@@ -825,7 +825,9 @@ mod protocol_tests {
         let task = tokio::spawn(async move { callback(listener, &task_authority, state).await });
 
         for request in [
-            format!("POST /callback?code=c&state={state} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\n\r\n"),
+            format!(
+                "POST /callback?code=c&state={state} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\n\r\n"
+            ),
             format!("GET /other?code=c&state={state} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
             format!("GET /callback?code=c&state={state} HTTP/1.1\r\nHost: wrong.example\r\n\r\n"),
             format!("GET /callback?code=c&state=wrong HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
@@ -1214,5 +1216,121 @@ mod tests_support {
             .nth(1)
             .and_then(|code| code.parse().ok())
             .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn revoking_a_session_posts_the_revocation_bearer() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            headers
+        });
+        let client = AccountClient::new(CloudEnvironment::Production, "revoke-installation")
+            .with_api_origin(origin);
+        client.revoke(&test_account("revoke@example.test")).await;
+        let headers = server.await.unwrap();
+        assert!(
+            headers.starts_with("POST /api/v1/client/sessions/session-test/revoke "),
+            "{headers}"
+        );
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-revocation"));
+    }
+
+    #[test]
+    fn accounts_round_trip_through_the_secret_store() {
+        use whalerein_cloud_account::secrets::{MemorySecretStore, SecretStore};
+
+        let store = std::sync::Arc::new(MemorySecretStore::new());
+        let client = AccountClient::new(CloudEnvironment::Production, "store-installation")
+            .with_secret_store(store.clone());
+        assert_eq!(client.load().err(), None);
+        assert!(client.load().unwrap().is_none());
+
+        let account = test_account("store@example.test");
+        client.save(&account).unwrap();
+        let loaded = client.load().unwrap().expect("stored account");
+        assert_eq!(loaded.email(), "store@example.test");
+        assert_eq!(loaded.workspace(), "workspace-test");
+        assert_eq!(loaded.bearer(), account.bearer());
+
+        client.clear().unwrap();
+        assert!(client.load().unwrap().is_none());
+
+        store
+            .save(&client.secret_key(), b"not-json")
+            .expect("corrupt entry");
+        assert_eq!(client.load().err(), Some(Error::Keychain));
+    }
+
+    #[test]
+    fn stored_sessions_are_verified_before_they_are_returned() {
+        use whalerein_cloud_account::secrets::MemorySecretStore;
+
+        let store = std::sync::Arc::new(MemorySecretStore::new());
+        let client = AccountClient::new(CloudEnvironment::Production, "verify-installation")
+            .with_secret_store(store.clone());
+        let cases = [
+            ("sessionId", serde_json::json!("")),
+            ("sessionId", serde_json::json!("bad session")),
+            (
+                "issuer",
+                serde_json::json!("https://login.example.invalid/oidc"),
+            ),
+        ];
+        for (field, value) in cases {
+            let mut account = serde_json::to_value(test_account("verify@example.test")).unwrap();
+            if field == "issuer" {
+                account["session"]["account"]["issuer"] = value;
+            } else {
+                account["session"][field] = value;
+            }
+            store
+                .save(&client.secret_key(), &serde_json::to_vec(&account).unwrap())
+                .unwrap();
+            assert_eq!(client.load().err(), Some(Error::Protocol), "{field}");
+        }
+        for (field, value) in [
+            ("subject", serde_json::json!("")),
+            ("email", serde_json::json!("")),
+        ] {
+            let mut account = serde_json::to_value(test_account("verify@example.test")).unwrap();
+            account["session"]["account"][field] = value;
+            store
+                .save(&client.secret_key(), &serde_json::to_vec(&account).unwrap())
+                .unwrap();
+            assert_eq!(client.load().err(), Some(Error::Protocol), "{field}");
+        }
+        let mut account = serde_json::to_value(test_account("verify@example.test")).unwrap();
+        account["session"]["workspace"]["id"] = serde_json::json!("");
+        store
+            .save(&client.secret_key(), &serde_json::to_vec(&account).unwrap())
+            .unwrap();
+        assert_eq!(client.load().err(), Some(Error::Protocol));
+
+        client
+            .save(&expired_test_account("expired@example.test"))
+            .unwrap();
+        assert_eq!(client.load().err(), Some(Error::Expired));
     }
 }
