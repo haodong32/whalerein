@@ -256,6 +256,22 @@ impl CloudStore {
         self.account_generation
     }
 
+    pub(crate) fn directory_host_ids(&self) -> Vec<&str> {
+        match &self.identity {
+            CloudIdentity::SignedIn(active) => active
+                .directory
+                .iter()
+                .map(|entry| entry.host_id.as_str())
+                .collect(),
+            CloudIdentity::Ending(ending) => ending
+                .directory
+                .iter()
+                .map(|entry| entry.host_id.as_str())
+                .collect(),
+            CloudIdentity::SignedOut => Vec::new(),
+        }
+    }
+
     pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
         self.loading = false;
         self.error = Some(error);

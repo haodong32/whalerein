@@ -185,6 +185,14 @@ pub struct HostRow {
     pub connection_code: Option<String>,
     /// When the connection entered its current state.
     pub connection_since_unix_ms: u64,
+    /// Whether this Host is paired locally on this device (survives Cloud
+    /// account transitions).
+    #[serde(default)]
+    pub paired_locally: bool,
+    /// Whether this Host came from the signed-in Cloud account's directory
+    /// (cleared on Cloud account change or sign-out).
+    #[serde(default)]
+    pub in_cloud_directory: bool,
 }
 
 /// Last conversation Core restored for this instance.
@@ -226,6 +234,11 @@ pub struct ShellSnapshot {
     pub active_host: Option<String>,
     /// Host persisted by Core as this instance's default.
     pub default_host: Option<String>,
+    /// Reason `default_host` was cleared automatically (for example
+    /// `"account_changed"` when the previous default belonged to another Cloud
+    /// account). Cleared once a default Host is loaded or selected.
+    #[serde(default)]
+    pub default_host_reset_reason: Option<String>,
     /// Last conversation Core restored for this instance.
     pub last_session: Option<LastSessionRef>,
     pub loading: bool,

@@ -2737,14 +2737,28 @@ async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
         .dispatch(AppAction::CloudSignOut)
         .await
         .expect("sign out");
-    let host_after_sign_out = shell(&controller)
+    // Signing out drops Cloud-derived Hosts and their stale connections.
+    assert!(shell(&controller).hosts.is_empty());
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("relogin");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh after relogin");
+    let host_after_relogin = shell(&controller)
         .hosts
         .into_iter()
         .find(|row| row.host_id == "host-local")
-        .expect("host present");
-    assert!(host_after_sign_out.connection_state.is_none());
-    assert!(host_after_sign_out.connection_code.is_none());
+        .expect("host present after refresh");
+    assert!(host_after_relogin.connection_code.is_none());
 
+    // A stale connection recorded before a same-account relogin is also
+    // cleared without dropping the Host.
     controller.shared.update(|state| {
         state
             .shell
@@ -2757,17 +2771,17 @@ async fn cloud_sign_out_and_relogin_clear_stale_host_connection_snapshots() {
     });
     controller
         .dispatch(AppAction::CloudAuthComplete {
-            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+            callback_url: "whalerein://auth/callback?code=x2&state=y2".to_owned(),
         })
         .await
-        .expect("relogin");
-    let host_after_relogin = shell(&controller)
+        .expect("same-account relogin");
+    let host_after_same_relogin = shell(&controller)
         .hosts
         .into_iter()
         .find(|row| row.host_id == "host-local")
-        .expect("host present");
-    assert!(host_after_relogin.connection_state.is_none());
-    assert!(host_after_relogin.connection_code.is_none());
+        .expect("host present after same-account relogin");
+    assert!(host_after_same_relogin.connection_state.is_none());
+    assert!(host_after_same_relogin.connection_code.is_none());
 }
 
 #[tokio::test]
@@ -4437,5 +4451,58 @@ async fn a_quota_block_never_overwrites_a_newer_draft_and_other_failures_set_no_
     assert_eq!(
         conversation(&controller).draft.as_deref(),
         Some("newer text")
+    );
+}
+
+#[tokio::test]
+async fn cloud_sign_out_clears_cloud_hosts_and_reports_default_host_reset() {
+    let mut backend = BarrierBackend::new();
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "whalerein_cloud".to_owned(),
+        default_host: Some("host-cloud".to_owned()),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".to_owned(),
+            display_name: "Cloud Host".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    let before = shell(&controller);
+    assert_eq!(before.hosts.len(), 1);
+    assert!(!before.hosts[0].paired_locally);
+    assert!(before.hosts[0].in_cloud_directory);
+    assert_eq!(before.default_host.as_deref(), Some("host-cloud"));
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+
+    let after = shell(&controller);
+    assert!(after.hosts.is_empty());
+    assert!(after.default_host.is_none());
+    assert_eq!(
+        after.default_host_reset_reason.as_deref(),
+        Some("account_changed")
     );
 }

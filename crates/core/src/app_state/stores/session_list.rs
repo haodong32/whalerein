@@ -91,6 +91,24 @@ impl SessionListStore {
         self.bump();
     }
 
+    /// Clear projections for Hosts that were removed by a Cloud account change,
+    /// keeping locally paired Hosts' session lists and load fences intact.
+    pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) {
+        if removed_hosts.is_empty() {
+            return;
+        }
+        if !self.host_id.is_empty() && removed_hosts.iter().any(|host| host == &self.host_id) {
+            self.reset_identity();
+            return;
+        }
+        let before = self.rows.len();
+        self.rows
+            .retain(|row| !removed_hosts.iter().any(|host| host == &row.host_id));
+        if self.rows.len() != before {
+            self.bump();
+        }
+    }
+
     pub(crate) fn apply(
         &mut self,
         token: OpToken,

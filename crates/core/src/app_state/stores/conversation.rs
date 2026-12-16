@@ -1406,6 +1406,18 @@ impl ConversationStore {
         self.bump();
     }
 
+    /// Close the open conversation only when its Host was removed by a Cloud
+    /// account change. Locally paired Hosts stay open.
+    pub(crate) fn close_if_host_in(&mut self, removed_hosts: &[String]) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| removed_hosts.iter().any(|host| host == &session.host_id))
+        {
+            self.close();
+        }
+    }
+
     /// Mark one native wait active; the wait id is informational.
     pub(crate) fn begin_wait(&mut self, wait_id: Option<String>) {
         self.wait = WaitView {

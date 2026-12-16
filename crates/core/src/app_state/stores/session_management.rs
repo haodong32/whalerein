@@ -125,6 +125,71 @@ impl SessionManagementStore {
         self.bump();
     }
 
+    /// Clear cached and active management projections for Hosts removed by a
+    /// Cloud account change while leaving locally paired Hosts untouched.
+    pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) {
+        if removed_hosts.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let catalogs_before = self.cached_catalogs.len();
+        self.cached_catalogs
+            .retain(|(host_id, _), _| !removed_hosts.iter().any(|host| host == host_id));
+        if self.cached_catalogs.len() != catalogs_before {
+            changed = true;
+        }
+        let models_before = self.cached_session_models.len();
+        self.cached_session_models
+            .retain(|(host_id, _), _| !removed_hosts.iter().any(|host| host == host_id));
+        if self.cached_session_models.len() != models_before {
+            changed = true;
+        }
+        if !self.scope.host_id.is_empty()
+            && removed_hosts.iter().any(|host| host == &self.scope.host_id)
+        {
+            self.catalog_fence.invalidate();
+            self.session_model_fence.invalidate();
+            self.selection_fence.invalidate();
+            self.create_fence.invalidate();
+            self.fork_fence.invalidate();
+            self.details_fence.invalidate();
+            self.scope = Scope::default();
+            self.catalog = None;
+            self.catalog_status = LoadStatus::Idle;
+            self.catalog_error = None;
+            self.session_model = None;
+            self.session_model_status = LoadStatus::Idle;
+            self.session_model_error = None;
+            self.stale = false;
+            self.selection = ModelSelectionView::default();
+            self.create = CreateSessionView::default();
+            self.fork = ForkSessionView::default();
+            self.details = None;
+            self.details_status = LoadStatus::Idle;
+            self.details_error = None;
+            changed = true;
+        }
+        if !self.agents_host_id.is_empty()
+            && removed_hosts
+                .iter()
+                .any(|host| host == &self.agents_host_id)
+        {
+            self.agents_fence.invalidate();
+            self.support_fence.invalidate();
+            self.agents.clear();
+            self.agents_host_id.clear();
+            self.agents_status = LoadStatus::Idle;
+            self.agents_error = None;
+            self.create_supported = false;
+            self.create_supported_known = false;
+            self.create_supported_error = None;
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> SessionManagementSnapshot {
         let catalog = self.catalog.as_ref().map(catalog_view);
         let picker = self
