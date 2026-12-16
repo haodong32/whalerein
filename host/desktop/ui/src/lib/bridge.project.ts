@@ -148,7 +148,15 @@ export function timestamp(value: unknown): number | null {
 function safeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const value = raw.trim();
-  if (!value) return '';
+  if (!value || value.length > 2048) return '';
+  // Reject literal whitespace and control characters before WHATWG parsing
+  // can drop or percent-encode them. Rust's external-URL validator does the
+  // same, so both sides accept the same endpoint strings.
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return '';
+  // `new URL('https:///path')` treats `path` as the host; require the raw
+  // authority to be present before parsing so both runtimes agree.
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
+  if (!authority || authority.startsWith(':')) return '';
   try {
     const url = new URL(value);
     if (
@@ -164,7 +172,18 @@ function safeHttpUrl(raw: unknown): string {
   return '';
 }
 
-const RELAY_ADDRESS = /^[a-z0-9.:[\]_-]+:\d{1,5}$/i;
+const RELAY_ADDRESS = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/;
+
+function isRelayHost(host: string): boolean {
+  if (/^[a-z0-9.-]+$/i.test(host)) return true;
+  if (!/^\[[0-9a-f:.]+\]$/i.test(host)) return false;
+  try {
+    new URL(`http://${host}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isRelayPort(port: string): boolean {
   if (!/^\d{1,5}$/.test(port)) return false;
@@ -189,7 +208,9 @@ export function isRelayAddress(value: string): boolean {
       return false;
     }
   }
-  return RELAY_ADDRESS.test(text) && isRelayPort(text.slice(text.lastIndexOf(':') + 1));
+  const match = RELAY_ADDRESS.exec(text);
+  if (!match) return false;
+  return isRelayHost(match[1]) && isRelayPort(match[2]);
 }
 
 export function projectServiceSettings(raw: unknown): ServiceSettings {

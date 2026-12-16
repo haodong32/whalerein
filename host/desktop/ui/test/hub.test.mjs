@@ -643,6 +643,57 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   ]);
 });
 
+test('Endpoint URL projections use the shared Rust vector table', async (t) => {
+  const vectors = JSON.parse(
+    await readFile(
+      new URL('../../../../proto/v1/endpoint_url_vectors.json', import.meta.url),
+      'utf8'
+    )
+  );
+  const page = await fixturePage(t);
+  await page.route('**/endpoint-vectors', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/endpoint-vectors');
+  const result = await page.evaluate(
+    async ({ moduleUrl, openable, relay }) => {
+      const replies = {
+        sign_in_status: { state: 'waiting', url: '' },
+        service_settings: { mode: 'standalone', standaloneRelay: '' }
+      };
+      window.__TAURI_INTERNALS__ = {
+        transformCallback() {
+          return 1;
+        },
+        async invoke(command) {
+          return replies[command];
+        }
+      };
+      const { bridge } = await import(moduleUrl);
+      const signIn = [];
+      for (const value of [...openable.accepted, ...openable.rejected]) {
+        replies.sign_in_status = { state: 'waiting', url: value };
+        signIn.push((await bridge.signInStatus()).url !== null);
+      }
+      const relays = [];
+      for (const value of [...relay.accepted, ...relay.rejected]) {
+        replies.service_settings = { mode: 'standalone', standaloneRelay: value };
+        relays.push((await bridge.serviceSettings()).standaloneRelay !== null);
+      }
+      return { signIn, relays };
+    },
+    { moduleUrl: '/' + harness.bridgeModule, openable: vectors.openable, relay: vectors.relay }
+  );
+  assert.deepEqual(result.signIn, [
+    ...vectors.openable.accepted.map(() => true),
+    ...vectors.openable.rejected.map(() => false)
+  ]);
+  assert.deepEqual(result.relays, [
+    ...vectors.relay.accepted.map(() => true),
+    ...vectors.relay.rejected.map(() => false)
+  ]);
+});
+
 test('An expired pairing invitation can be replaced and cancelled with the keyboard', async (t) => {
   const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
   await expect(page.getByText('Invitation expired', { exact: true })).toBeVisible();
