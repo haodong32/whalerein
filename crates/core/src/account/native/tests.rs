@@ -488,8 +488,8 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
         .regional
         .as_mut()
         .unwrap()
-        .permission
-        .as_mut()
+        .permissions
+        .get_mut("https://access.fixture.test")
         .unwrap();
     permit.renew_after = unix_now().saturating_sub(1);
     client.save(&state).unwrap();
@@ -567,9 +567,11 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
                     "expiresAt": unix_now() + 60,
                 }))
             }
+            // Revision ordering is only meaningful within one origin now that
+            // the permit cache is keyed; a reroute installs a new entry.
             "/api/v1/client/session/permission" => MockResponse::json(200, &json!({
                 "region":"another-region",
-                "accessOrigin": if kind == 2 { "http://access.fixture.test" } else { "https://standby.fixture.test" },
+                "accessOrigin": if kind == 2 { "http://access.fixture.test" } else { "https://access.fixture.test" },
                 "expiresAt":unix_now()+45,
                 "revision":9,
                 "permit":"fixture-permit-2",
@@ -588,14 +590,17 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
     let mut regional = RegionalSession {
         id: active.id.clone(),
         device_id: identity.device_id.clone(),
-        permission: Some(RegionalPermission {
-            region: "current-region".into(),
-            revision: 10,
-            access_origin: Url::parse("https://access.fixture.test").unwrap(),
-            expires_at: unix_now() + 8,
-            permit: "fixture-permit".into(),
-            renew_after: unix_now().saturating_sub(1),
-        }),
+        permissions: BTreeMap::from([(
+            "https://access.fixture.test".into(),
+            RegionalPermission {
+                region: "current-region".into(),
+                revision: 10,
+                access_origin: Url::parse("https://access.fixture.test").unwrap(),
+                expires_at: unix_now() + 8,
+                permit: "fixture-permit".into(),
+                renew_after: unix_now().saturating_sub(1),
+            },
+        )]),
     };
     active.regional = Some(regional.clone());
     client
@@ -605,11 +610,11 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
         })
         .unwrap();
     let cached = client.regional_session(&identity).await.unwrap();
-    assert_eq!(cached.permission.as_ref().unwrap().region, "current-region");
+    assert_eq!(cached.permission().unwrap().region, "current-region");
 
     response_kind.store(1, Ordering::SeqCst);
     let renewed = client.regional_session(&identity).await.unwrap();
-    assert_eq!(renewed.permission.as_ref().unwrap().revision, 10);
+    assert_eq!(renewed.permission().unwrap().revision, 10);
 
     for kind in [2, 3] {
         response_kind.store(kind, Ordering::SeqCst);
@@ -628,7 +633,11 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
     ));
 
     response_kind.store(0, Ordering::SeqCst);
-    regional.permission.as_mut().unwrap().expires_at = unix_now().saturating_sub(1);
+    regional
+        .permissions
+        .get_mut("https://access.fixture.test")
+        .unwrap()
+        .expires_at = unix_now().saturating_sub(1);
     active.regional = Some(regional);
     client
         .save(&AccountState {
@@ -674,14 +683,17 @@ async fn account_regional_permission_does_not_return_another_origins_cache_durin
     active.regional = Some(RegionalSession {
         id: active.id.clone(),
         device_id: identity.device_id.clone(),
-        permission: Some(RegionalPermission {
-            region: "current-region".into(),
-            revision: 1,
-            access_origin: Url::parse("https://current.fixture.test").unwrap(),
-            expires_at: unix_now() + 300,
-            permit: "fixture-permit".into(),
-            renew_after: unix_now().saturating_sub(1),
-        }),
+        permissions: BTreeMap::from([(
+            "https://current.fixture.test".into(),
+            RegionalPermission {
+                region: "current-region".into(),
+                revision: 1,
+                access_origin: Url::parse("https://current.fixture.test").unwrap(),
+                expires_at: unix_now() + 300,
+                permit: "fixture-permit".into(),
+                renew_after: unix_now().saturating_sub(1),
+            },
+        )]),
     });
     client
         .save(&AccountState {
@@ -768,6 +780,312 @@ async fn regional_session_replaces_a_fresh_permit_for_another_access_origin() {
         Some("permit-b"),
         "a fresh permit for another Access origin must not answer the B request"
     );
+}
+
+/// One origin's permit must stay usable after another origin is requested.
+/// Keying the cache by origin is what makes that structural: the B request
+/// neither replaces nor consumes the cached A permit.
+#[tokio::test]
+async fn regional_permission_cache_keeps_each_origin_after_another_is_requested() {
+    let permission_calls = Arc::new(AtomicUsize::new(0));
+    let calls = permission_calls.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        match request.path.as_str() {
+            "/api/v1/client/session/permission/challenge" => MockResponse::json(
+                200,
+                &json!({
+                    "challengeId":"fixture-challenge",
+                    "nonce":URL_SAFE_NO_PAD.encode([8u8; 32]),
+                    "expiresAt":unix_now() + 60,
+                }),
+            ),
+            "/api/v1/client/session/permission" => {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let origin = body["accessOrigin"]
+                    .as_str()
+                    .unwrap_or("https://a.fixture.test")
+                    .to_owned();
+                let (region, revision, permit) = if origin == "https://b.fixture.test" {
+                    ("region-b", 3, "permit-b")
+                } else {
+                    ("region-a", 5, "permit-a")
+                };
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "region":region,
+                        "revision":revision,
+                        "accessOrigin":origin,
+                        "expiresAt":unix_now() + 300,
+                        "permit":permit,
+                    }),
+                )
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "fixture-device".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let active = seed_session(&client, "fixture-session");
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let first = client
+        .regional_session_for_origin(&identity, Some("https://a.fixture.test"))
+        .await
+        .unwrap();
+    assert_eq!(first.permit(), Some("permit-a"));
+
+    let second = client
+        .regional_session_for_origin(&identity, Some("https://b.fixture.test"))
+        .await
+        .unwrap();
+    assert_eq!(second.permit(), Some("permit-b"));
+
+    // Returning to A is a cache hit: B did not replace A.
+    let again = client
+        .regional_session_for_origin(&identity, Some("https://a.fixture.test"))
+        .await
+        .unwrap();
+    assert_eq!(again.permit(), Some("permit-a"));
+    assert_eq!(
+        permission_calls.load(Ordering::SeqCst),
+        2,
+        "a cached permit for A must survive a request for B without renewal"
+    );
+}
+
+/// A fresh permit for another origin is still not an acceptable answer for a
+/// failed renewal: the outage fallback must look up the requested origin.
+#[tokio::test]
+async fn regional_permission_cache_does_not_answer_another_origin_with_a_fresh_permit() {
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/session/permission/challenge" => MockResponse::empty(503),
+        _ => MockResponse::empty(404),
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "fixture-device".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let mut active = seed_session(&client, "fixture-session");
+    active.regional = Some(RegionalSession {
+        id: active.id.clone(),
+        device_id: identity.device_id.clone(),
+        permissions: BTreeMap::from([(
+            "https://current.fixture.test".into(),
+            RegionalPermission {
+                region: "current-region".into(),
+                revision: 1,
+                access_origin: Url::parse("https://current.fixture.test").unwrap(),
+                expires_at: unix_now() + 300,
+                permit: "fixture-permit".into(),
+                renew_after: unix_now() + 300,
+            },
+        )]),
+    });
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let result = client
+        .regional_session_for_origin(&identity, Some("https://other.fixture.test"))
+        .await;
+    assert!(
+        matches!(result, Err(CoreError::Unavailable(_))),
+        "a fresh permit for another origin answered a failed renewal"
+    );
+    let cached = AccountClient::local_regional_session(&secrets, Some("fixture-device")).unwrap();
+    assert!(
+        cached.as_ref().is_some_and(|session| session
+            .permission_for("https://current.fixture.test")
+            .is_some()),
+        "the unrelated origin's permit must stay cached"
+    );
+}
+
+/// The per-session permit cache is bounded and evicts deterministically:
+/// expired entries first, then the live entry closest to expiry, with ties
+/// broken by the smaller origin key.
+#[test]
+fn regional_permission_cache_is_bounded_with_deterministic_eviction() {
+    fn permit(origin: &str, expires_at: u64) -> RegionalPermission {
+        RegionalPermission {
+            region: "fixture-region".into(),
+            revision: 0,
+            access_origin: Url::parse(origin).unwrap(),
+            expires_at,
+            permit: format!("permit-{origin}"),
+            renew_after: 0,
+        }
+    }
+    let now = unix_now();
+    let mut session = RegionalSession {
+        id: "fixture-session".into(),
+        device_id: "fixture-device".into(),
+        permissions: BTreeMap::new(),
+    };
+    for index in 0..MAX_REGIONAL_PERMITS {
+        session.insert_permission(
+            permit(
+                &format!("https://origin-{index}.fixture.test"),
+                now + 300 + index as u64,
+            ),
+            now,
+        );
+    }
+    assert_eq!(session.permissions.len(), MAX_REGIONAL_PERMITS);
+
+    // Equivalent spellings of an origin share one entry.
+    assert!(session
+        .permission_for("HTTPS://ORIGIN-0.FIXTURE.TEST:443/")
+        .is_some());
+
+    // A full cache accepts a newer permit and evicts the entry closest to
+    // expiry, but never the permit being stored.
+    session.insert_permission(permit("https://origin-new.fixture.test", now + 10), now);
+    assert_eq!(session.permissions.len(), MAX_REGIONAL_PERMITS);
+    assert!(session
+        .permission_for("https://origin-new.fixture.test")
+        .is_some());
+    assert!(session
+        .permission_for("https://origin-0.fixture.test")
+        .is_none());
+
+    // Expired entries are dropped before any live entry is evicted.
+    session.insert_permission(permit("https://origin-old.fixture.test", now - 1), now);
+    assert_eq!(session.permissions.len(), MAX_REGIONAL_PERMITS);
+    assert!(session
+        .permission_for("https://origin-old.fixture.test")
+        .is_none());
+
+    // Ties on expiry are broken by the smaller origin key.
+    let mut ties = RegionalSession {
+        id: "fixture-session".into(),
+        device_id: "fixture-device".into(),
+        permissions: BTreeMap::from([
+            (
+                "https://b.fixture.test".into(),
+                permit("https://b.fixture.test", now + 50),
+            ),
+            (
+                "https://a.fixture.test".into(),
+                permit("https://a.fixture.test", now + 50),
+            ),
+            (
+                "https://c.fixture.test".into(),
+                permit("https://c.fixture.test", now + 60),
+            ),
+            (
+                "https://d.fixture.test".into(),
+                permit("https://d.fixture.test", now + 70),
+            ),
+        ]),
+    };
+    ties.insert_permission(permit("https://e.fixture.test", now + 80), now);
+    assert_eq!(ties.permissions.len(), MAX_REGIONAL_PERMITS);
+    assert!(ties.permission_for("https://a.fixture.test").is_none());
+    assert!(ties.permission_for("https://b.fixture.test").is_some());
+}
+
+/// Signing out drops the session that owns the keyed cache, so every origin's
+/// permit disappears with it instead of outliving the credential.
+#[tokio::test]
+async fn sign_out_clears_every_cached_regional_permit() {
+    let server = MockServer::start(Arc::new(|request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        match request.path.as_str() {
+            "/api/v1/client/session/permission/challenge" => MockResponse::json(
+                200,
+                &json!({
+                    "challengeId":"fixture-challenge",
+                    "nonce":URL_SAFE_NO_PAD.encode([6u8; 32]),
+                    "expiresAt":unix_now() + 60,
+                }),
+            ),
+            "/api/v1/client/session/permission" => {
+                let origin = body["accessOrigin"]
+                    .as_str()
+                    .unwrap_or("https://a.fixture.test")
+                    .to_owned();
+                let permit = if origin == "https://b.fixture.test" {
+                    "permit-b"
+                } else {
+                    "permit-a"
+                };
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "region":"fixture-region",
+                        "revision":1,
+                        "accessOrigin":origin,
+                        "expiresAt":unix_now() + 300,
+                        "permit":permit,
+                    }),
+                )
+            }
+            "/api/v1/client/sessions/fixture-session/revoke" => {
+                MockResponse::json(200, &json!({"state": "revoked"}))
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "fixture-device".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let active = seed_session(&client, "fixture-session");
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    for origin in ["https://a.fixture.test", "https://b.fixture.test"] {
+        client
+            .regional_session_for_origin(&identity, Some(origin))
+            .await
+            .unwrap();
+    }
+    let cached = AccountClient::local_regional_session(&secrets, Some("fixture-device")).unwrap();
+    let cached = cached.expect("both origins are cached before sign-out");
+    assert!(cached.permission_for("https://a.fixture.test").is_some());
+    assert!(cached.permission_for("https://b.fixture.test").is_some());
+
+    assert!(client.logout().await.unwrap());
+    assert!(
+        AccountClient::local_regional_session(&secrets, Some("fixture-device"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        AccountClient::local_session_and_regional(&instance, &secrets, "fixture-device")
+            .unwrap()
+            .is_none()
+    );
+    assert!(load_state(&secrets).unwrap().active.is_none());
 }
 
 #[tokio::test]
@@ -2258,9 +2576,10 @@ async fn logout_without_a_session_leaves_no_pending_local_state() {
         .is_none());
 }
 
-/// The cached regional permit is a bearer credential for up to its full TTL, so
-/// it must be wiped with its session. Re-adding `#[zeroize(skip)]` on the
-/// permission field would break this bound at compile time.
+/// Every cached regional permit is a bearer credential for up to its full TTL,
+/// so each one must wipe itself when the session drops. The keyed cache
+/// container is skipped by the drop derive, but dropping it drops every value,
+/// so the credential bound survives the container change.
 #[test]
 fn regional_permission_and_session_zeroize_on_drop() {
     fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}

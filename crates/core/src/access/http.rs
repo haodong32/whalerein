@@ -434,11 +434,11 @@ impl AccessClient {
                 reset_at: None,
             });
         };
-        if current
-            .permission
-            .as_ref()
-            .is_none_or(|permit| permit.access_origin != self.base)
-        {
+        // The transport was built for one exact Access origin, so it stays
+        // valid only while this session still caches a permit for that origin.
+        // Keying the cache by origin makes this an explicit lookup rather than
+        // a remembered origin comparison.
+        if current.permission_for(self.base.as_str()).is_none() {
             return Err(AccessError::transport("the active regional route changed"));
         }
         Ok(())

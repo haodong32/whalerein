@@ -536,11 +536,9 @@ impl Core {
         let base = Url::parse(&config.access_url).map_err(|_| CoreError::ProtocolIncompatible)?;
         let access = if let Some(region) = region {
             let origin = region
-                .permission
-                .as_ref()
-                .ok_or(CoreError::AuthenticationRequired)?
-                .access_origin
-                .clone();
+                .origin()
+                .cloned()
+                .ok_or(CoreError::AuthenticationRequired)?;
             let id = region.id.clone();
             let access = self.regional_access(origin.clone(), region)?;
             if origin != base {
@@ -645,9 +643,17 @@ impl Core {
             }
         };
         let route = self.validate_cloud_pairing(&operation, &authorization)?;
-        if region.permission.as_ref().is_none_or(|permit| {
-            permit.access_origin != route.access || permit.region != authorization.route.region
-        }) {
+        // Resolve the permit for exactly the authorized route origin. A miss
+        // is a security conflict: Cloud authorized an origin this session
+        // holds no usable permit for, and another origin's credential must
+        // never stand in for it.
+        let region = client
+            .regional_session_for_origin(identity, Some(route.access.as_str()))
+            .await?;
+        if region
+            .permission_for(route.access.as_str())
+            .is_none_or(|permit| permit.region != authorization.route.region)
+        {
             return Err(CoreError::Security(
                 "Cloud permission and pairing route differ".into(),
             ));
@@ -760,12 +766,10 @@ impl Core {
             self.clear_pending_cloud_pairing(&operation.host)?;
             return Err(CoreError::PairingFenced);
         };
-        let region = client.regional_session(identity).await?;
-        if region
-            .permission
-            .as_ref()
-            .is_none_or(|permit| permit.access_origin != route.access)
-        {
+        let region = client
+            .regional_session_for_origin(identity, Some(route.access.as_str()))
+            .await?;
+        if region.permission_for(route.access.as_str()).is_none() {
             return Err(CoreError::Conflict(
                 "Previous connection outcome is uncertain in a different region".into(),
             ));

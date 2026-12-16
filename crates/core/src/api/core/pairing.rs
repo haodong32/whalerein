@@ -657,7 +657,7 @@ impl Core {
         // callback from a background task, never from its read loop.
         let permit_expires_at = regional
             .as_ref()
-            .and_then(|session| session.permission.as_ref())
+            .and_then(|session| session.permission())
             .map(|permit| permit.expires_at);
         let permit_refresh = regional.is_some().then(|| {
             let core = self.clone();
@@ -665,7 +665,7 @@ impl Core {
                 let core = core.clone();
                 Box::pin(async move {
                     match core.cloud_transport().await {
-                        Ok(Some(session)) => match session.permission.as_ref() {
+                        Ok(Some(session)) => match session.permission() {
                             Some(permit) if !permit.permit.is_empty() => {
                                 crate::access::ws::PermitRefresh::Fresh {
                                     token: permit.permit.clone(),

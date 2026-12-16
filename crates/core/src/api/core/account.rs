@@ -106,11 +106,6 @@ impl Core {
             .current_config()
             .map(|c| c.access_url)
             .filter(|url| !url.is_empty());
-        let origin_matches = |permit: &crate::account::native::RegionalPermission| {
-            desired_origin.as_deref().is_none_or(|want| {
-                permit.access_origin.as_str().trim_end_matches('/') == want.trim_end_matches('/')
-            })
-        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -121,19 +116,23 @@ impl Core {
             &identity.device_id,
         )?
         .ok_or(CoreError::AuthenticationRequired)?;
-        if let Some(region) = local.regional {
+        // Resolve the permit for the configured origin. A permit cached for a
+        // different origin is not a hit: the keyed cache turns that into a
+        // lookup miss instead of a comparison every caller must repeat.
+        if let Some(region) = local
+            .regional
+            .and_then(|region| region.resolve(desired_origin.as_deref()))
+        {
             if region.id == local.id {
-                if let Some(permit) = region.permission.as_ref() {
-                    if origin_matches(permit) {
-                        if permit.is_fresh(now, local.expires) {
-                            self.runtime.bind_cloud_session(&region.id);
-                            return Ok(Some(region));
-                        }
-                        if permit.is_usable(now, local.expires) {
-                            self.spawn_background_regional_renewal(identity);
-                            self.runtime.bind_cloud_session(&region.id);
-                            return Ok(Some(region));
-                        }
+                if let Some(permit) = region.permission() {
+                    if permit.is_fresh(now, local.expires) {
+                        self.runtime.bind_cloud_session(&region.id);
+                        return Ok(Some(region));
+                    }
+                    if permit.is_usable(now, local.expires) {
+                        self.spawn_background_regional_renewal(identity);
+                        self.runtime.bind_cloud_session(&region.id);
+                        return Ok(Some(region));
                     }
                 }
             }
@@ -148,11 +147,14 @@ impl Core {
             &self.options.secrets,
             &identity.device_id,
         )? {
-            if let Some(region) = local.regional {
+            if let Some(region) = local
+                .regional
+                .and_then(|region| region.resolve(desired_origin.as_deref()))
+            {
                 if region.id == local.id
-                    && region.permission.as_ref().is_some_and(|permit| {
-                        permit.is_fresh(now, local.expires) && origin_matches(permit)
-                    })
+                    && region
+                        .permission()
+                        .is_some_and(|permit| permit.is_fresh(now, local.expires))
                 {
                     self.runtime.bind_cloud_session(&region.id);
                     return Ok(Some(region));
@@ -236,11 +238,9 @@ impl Core {
         region: crate::account::native::RegionalSession,
     ) -> CoreResult<()> {
         let origin = region
-            .permission
-            .as_ref()
-            .ok_or(CoreError::AuthenticationRequired)?
-            .access_origin
-            .clone();
+            .origin()
+            .cloned()
+            .ok_or(CoreError::AuthenticationRequired)?;
         self.regional_access(origin, region)?
             .host_authority(host_id)
             .await
@@ -263,11 +263,9 @@ impl Core {
         };
         if let Some(region) = cloud {
             let origin = region
-                .permission
-                .as_ref()
-                .ok_or(CoreError::AuthenticationRequired)?
-                .access_origin
-                .clone();
+                .origin()
+                .cloned()
+                .ok_or(CoreError::AuthenticationRequired)?;
             let access = self.regional_access(origin.clone(), region)?;
             if origin != base {
                 self.adopt_cloud_route(&access, &config, None).await?;
