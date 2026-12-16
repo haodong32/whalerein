@@ -479,10 +479,11 @@ func (r *Registry) acquirePresenceSeq(principal Principal) (*presenceSeq, string
 }
 
 func (r *Registry) releasePresenceSeq(seq *presenceSeq, key string) {
+	online := seq.online
 	seq.mu.Unlock()
 	r.seqMu.Lock()
 	seq.refs--
-	if seq.refs == 0 && !seq.online {
+	if seq.refs == 0 && !online {
 		delete(r.seqs, key)
 	}
 	r.seqMu.Unlock()
