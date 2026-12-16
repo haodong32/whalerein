@@ -210,6 +210,13 @@
       "exitCode": 4,
       "action": "restart_pairing",
       "meaning": "The local Host owner rejected this standalone pairing request."
+    },
+    {
+      "name": "quota_exhausted",
+      "number": 29,
+      "exitCode": 8,
+      "action": "retry",
+      "meaning": "The workspace relay quota is used up; retry after the meter resets."
     }
   ]
 }

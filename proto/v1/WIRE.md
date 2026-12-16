@@ -1175,6 +1175,7 @@ and Host mappings and must stay identical to it.
 | `selection_required` | 2 | `fix_input` | Several eligible source instances exist and the request did not name one. |
 | `instance_unavailable` | 8 | `resync` | The named source instance is unknown, unchecked, offline or stale. |
 | `approval_rejected` | 4 | `restart_pairing` | The local Host owner rejected this standalone pairing request. |
+| `quota_exhausted` | 8 | `retry` | The workspace relay quota is used up. The pairing and grants are intact; retry after the meter resets. |
 | `channel_replaced` | 8 | `retry` | The Host replaced the channel that owned the observation. |
 
 `upgrade` is terminal for the current attempt: a client must surface an upgrade
@@ -1560,6 +1561,8 @@ with `1009`.
 | `channel` | One canonical channel from the Channels table. It is never a wildcard or a pattern. |
 | `correlation` | UTF-8 request id. Command-lane `read` and `heartbeat` carry the request id here with an empty body; query and reply frames carry the admitted request id. |
 | `body` | One complete serialized protobuf message, opaque to the transport, or empty for the server-only status lanes. |
+| `reason` | Optional `ErrorCode` explaining a retryable status on the `receipt`, `state` and `heartbeat-ack` channels. Zero means none. A workspace quota block is `error_code` `503` with `reason` `quota_exhausted`. Readers that do not know the field ignore it and treat `503` as retryable. |
+| `retry_after_ms` | Optional server hint in milliseconds before a retryable status can succeed, taken from the quota meter reset. Zero means unknown; the client keeps its normal backoff. |
 
 | Type | Direction | Body | Purpose |
 |---|---|---|---|
@@ -1590,7 +1593,11 @@ An ACK frame uses this `error_code` vocabulary:
 Server-authored DELIVER frames on `receipt`, `state` and `heartbeat-ack` carry
 a different `error_code` vocabulary: `0` success, `403` forbidden, `404` not
 found or not owned by this device, `409` conflict or expired, and `503`
-temporarily unavailable and retryable. These codes are application replies, not
+temporarily unavailable and retryable. `403` means the principal lost its
+authority and nothing else; a workspace quota block is `503` with
+`reason=quota_exhausted` and a `retry_after_ms` hint, so it never looks like a
+revocation. A client must not automatically retry a quota-blocked command
+submission, and backs off reads and heartbeats by `retry_after_ms`. These codes are application replies, not
 ACK statuses; a client must not read ACK code `1` as "unauthorized" or a
 `403` reply as a transport-level rejection.
 

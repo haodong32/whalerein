@@ -532,6 +532,7 @@ pub fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::InstanceUnavailable => "instance_unavailable",
         ErrorCode::ChannelReplaced => "channel_replaced",
         ErrorCode::ApprovalRejected => "approval_rejected",
+        ErrorCode::QuotaExhausted => "quota_exhausted",
     }
 }
 
@@ -551,6 +552,7 @@ pub fn error_code_action(code: ErrorCode) -> &'static str {
         | ErrorCode::RateLimited
         | ErrorCode::RevocationsPending
         | ErrorCode::NodeUnavailable
+        | ErrorCode::QuotaExhausted
         | ErrorCode::ApprovalUnavailable => "retry",
         ErrorCode::UnsupportedCapability | ErrorCode::ProtocolVersionIncompatible => "upgrade",
         ErrorCode::PayloadDigestMismatch
@@ -593,6 +595,7 @@ pub fn error_code_exit_code(code: ErrorCode) -> u8 {
         | ErrorCode::SnapshotRequired
         | ErrorCode::RevocationsPending
         | ErrorCode::RateLimited
+        | ErrorCode::QuotaExhausted
         | ErrorCode::InstanceUnavailable => 8,
         ErrorCode::Expired => 7,
         ErrorCode::UnsupportedCapability | ErrorCode::ProtocolVersionIncompatible => 9,

@@ -99,6 +99,9 @@ enum ErrorCode {
   // The named instance is not checked, offline, stale or unknown.
   instance_unavailable = 27;
   approval_rejected = 28;
+  // The workspace's relay quota is used up. Retryable after the meter resets;
+  // it never revokes a pairing or a grant.
+  quota_exhausted = 29;
   // The authenticated Host replaced the channel that owned this observation.
   channel_replaced = 220;
 }

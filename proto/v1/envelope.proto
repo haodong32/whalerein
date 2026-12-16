@@ -496,4 +496,10 @@ message WsFrame {
   bytes correlation = 7;
   // One complete serialized message; empty on the server-only status lanes.
   bytes body = 8;
+  // Why a retryable status was returned (for example quota_exhausted on a 503
+  // receipt, state or heartbeat-ack). Zero when the status is enough.
+  ErrorCode reason = 9;
+  // Server hint in milliseconds before a retryable status can succeed. Zero
+  // when unknown.
+  uint32 retry_after_ms = 10;
 }

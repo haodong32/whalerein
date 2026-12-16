@@ -282,6 +282,10 @@
         "number": 28
       },
       {
+        "name": "quota_exhausted",
+        "number": 29
+      },
+      {
         "name": "channel_replaced",
         "number": 220
       }
@@ -8588,6 +8592,21 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "reason",
+          "name": "reason",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.ErrorCode"
+        },
+        {
+          "json_name": "retryAfterMs",
+          "name": "retry_after_ms",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     }

@@ -68,7 +68,8 @@
     "node_unavailable",
     "selection_required",
     "instance_unavailable",
-    "approval_rejected"
+    "approval_rejected",
+    "quota_exhausted"
   ],
   "harnessTypes": {
     "ApprovalState": "Approval",
