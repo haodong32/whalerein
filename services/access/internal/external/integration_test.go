@@ -269,7 +269,7 @@ func (nopExternalDeviceSessions) DeviceSessionHosts(context.Context, store.Devic
 	return nil, nil
 }
 
-func (nopExternalDeviceSessions) InstallDeviceSession(context.Context, store.DeviceSession) error {
+func (nopExternalDeviceSessions) AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error {
 	return errors.New("device session store is not configured")
 }
 func (nopExternalDeviceSessions) RevokeDeviceSession(context.Context, string, int64) error {

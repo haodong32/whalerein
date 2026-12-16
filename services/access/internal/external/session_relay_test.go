@@ -23,6 +23,11 @@ type relaySessionStore struct {
 	endedRev int64
 }
 
+func (s *relaySessionStore) AdmitDeviceSession(_ context.Context, session store.DeviceSession, _ time.Time) error {
+	s.session = session
+	return nil
+}
+
 func (s *relaySessionStore) RevokeDeviceSession(_ context.Context, id string, revision int64) error {
 	s.endedID, s.endedRev = id, revision
 	return nil

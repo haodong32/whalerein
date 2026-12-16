@@ -26,6 +26,14 @@ func (*sessionFixture) DeviceSessionHosts(context.Context, store.DeviceSession) 
 	return nil, nil
 }
 
+func (f *sessionFixture) AdmitDeviceSession(_ context.Context, permission store.DeviceSession, _ time.Time) error {
+	if f.refusal != nil {
+		return f.refusal
+	}
+	f.current = permission
+	return nil
+}
+
 func (f *sessionFixture) RevokeDeviceSession(_ context.Context, id string, rev int64) error {
 	f.endID, f.endRevision = id, rev
 	return f.refusal
@@ -230,5 +238,155 @@ func TestNonCanonicalPermitIsRejectedAtVerification(t *testing.T) {
 	}
 	if _, err := service.VerifySessionPermit(valid+"=", issued); !errors.Is(err, ErrAuthorizationMismatch) {
 		t.Fatalf("padded permit accepted: %v", err)
+	}
+}
+
+type staticFreshness bool
+
+func (f staticFreshness) Fresh(time.Time) bool { return bool(f) }
+
+// TestExternalEndpointsAdmitSignedPermitsOnDemand proves that first-time Cloud
+// pairing, pairing status, session proof and authority relay verify and locally
+// admit a signed App-session permit when Access has not cached it yet, while
+// failing closed on stale revocation freshness, revoked sessions and store
+// failures.
+func TestExternalEndpointsAdmitSignedPermitsOnDemand(t *testing.T) {
+	const (
+		sessionID = "session-cold"
+		env       = "staging"
+		authority = "rev-1"
+		hostID    = "host-1"
+		deviceID  = "device-1"
+	)
+	h := newHarness(t)
+	h.service.trust.SessionEnvironment, h.service.trust.SessionAuthorityRevision = env, authority
+	signer := h.signer
+	trust := h.service.trust
+
+	proofPub, proofPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceKey := make([]byte, identity.PublicKeySize)
+	deviceKey[0] = 7
+
+	permitAuth := baseAuth(trust.Issuer)
+	permitAuth.Purpose, permitAuth.OperationId = PurposeDeviceSession, sessionID
+	permitAuth.HostId, permitAuth.Precondition = "", env
+	permitAuth.EnrollmentRevision, permitAuth.ExpectedRevision = authority, "1"
+	permitAuth.DeviceId, permitAuth.DevicePublicKeys = deviceID, [][]byte{deviceKey}
+	permitAuth.SessionProofPublicKey = proofPub
+	nonceDigest := sha256.Sum256([]byte("session-credential"))
+	permitAuth.Nonce = nonceDigest[:]
+	signer.authorize(t, permitAuth)
+	rawPermit, err := proto.Marshal(permitAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permitToken := base64.RawURLEncoding.EncodeToString(rawPermit)
+
+	// 1. Cold-node PairDevice admits the signed permit before reaching Noise.
+	ctx := context.Background()
+	req := h.request(t)
+	if _, err := h.service.EnrollHost(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.data.MarkEnrollmentReady(ctx, req.HostId, issued); err != nil {
+		t.Fatal(err)
+	}
+	grants := &testDeviceGrants{}
+	noise := &capturedClaim{}
+	configureDeviceGrants(h.service, noise, grants, grants)
+	data := &sessionFixture{} // Empty cache: simulates a fresh login before any WS connect.
+	configureDeviceSessions(h.service, data, &sessionEnforcerFixture{}, true)
+	h.service.ConfigureRevocationFreshness(staticFreshness(true))
+
+	pairAuth := proto.Clone(req.Authorization).(*whalereinv1.ExternalAuthorization)
+	pairAuth.Purpose, pairAuth.AuthorizationId, pairAuth.OperationId = PurposeDevicePairing, "pair-auth", "pair-op"
+	pairAuth.EnrollmentRevision, pairAuth.Precondition, pairAuth.DeviceId = "1", sessionID, deviceID
+	pairAuth.DevicePublicKeys = [][]byte{deviceKey}
+	pairAuth = h.signer.authorize(t, pairAuth)
+	claim := &whalereinv1.PairingClaimRequest{ClaimId: pairAuth.OperationId, DeviceId: deviceID}
+
+	// Stale revocation cursor fails closed with ErrEnforcementUnavailable.
+	h.service.ConfigureRevocationFreshness(staticFreshness(false))
+	if _, err := h.service.PairDevice(WithDeviceSessionCredential(ctx, permitToken), pairAuth, claim); !errors.Is(err, ErrEnforcementUnavailable) {
+		t.Fatalf("stale revocation cursor = %v, want ErrEnforcementUnavailable", err)
+	}
+
+	// Revoked / fenced session cannot be revived by a signed permit.
+	h.service.ConfigureRevocationFreshness(staticFreshness(true))
+	data.refusal = store.ErrPairingFenced
+	if _, err := h.service.PairDevice(WithDeviceSessionCredential(ctx, permitToken), pairAuth, claim); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatalf("fenced permit = %v, want ErrAuthorizationMismatch", err)
+	}
+
+	// Store failure during admission propagates as a store/availability error.
+	admitErr := errors.New("sqlite busy")
+	data.refusal = admitErr
+	if _, err := h.service.PairDevice(WithDeviceSessionCredential(ctx, permitToken), pairAuth, claim); !errors.Is(err, admitErr) {
+		t.Fatalf("admit store error = %v, want %v", err, admitErr)
+	}
+
+	// With fresh revocations and an unfenced store, PairDevice admits the permit and succeeds.
+	data.refusal = nil
+	if _, err := h.service.PairDevice(WithDeviceSessionCredential(ctx, permitToken), pairAuth, claim); err != nil || noise.scope == nil || noise.scope.SessionID != sessionID {
+		t.Fatalf("cold PairDevice scope=%+v err=%v", noise.scope, err)
+	}
+	if data.current.ID != sessionID {
+		t.Fatalf("admitted session id = %q, want %q", data.current.ID, sessionID)
+	}
+
+	// 2. Cold-node DeviceSessionPairingStatus admits the signed permit on cache miss.
+	data.current = store.DeviceSession{}
+	if status, err := h.service.DeviceSessionPairingStatus(ctx, permitToken, hostID, "pair-op"); err != nil || status != "terminal" {
+		t.Fatalf("cold DeviceSessionPairingStatus = %q, %v", status, err)
+	}
+
+	// A cached row from a previous AuthorityRevision is rejected on cache hit.
+	data.current.AuthorityRevision = "stale-rev"
+	if _, err := h.service.AdmitSessionPermit(ctx, permitToken); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatalf("stale cached AuthorityRevision = %v, want ErrAuthorizationMismatch", err)
+	}
+	data.current = store.DeviceSession{}
+
+	// 3. Cold-node RegisterSessionProof and RelayAuthority admit the signed permit on cache miss.
+	relayStore := &relaySessionStore{
+		hosts:  map[string]bool{hostID: true},
+		lookup: store.ErrNotFound,
+	}
+	probe := &relayProbe{}
+	relaySvc := &Service{
+		trust:               trust,
+		now:                 func() time.Time { return issued },
+		deviceSessions:      relayStore,
+		hostClientProbe:     probe,
+		revocationFreshness: staticFreshness(true),
+	}
+	proof := &whalereinv1.SessionProof{
+		SessionId: sessionID, HostId: hostID, DeviceId: deviceID, ChannelId: "chan-1",
+		TranscriptHash: make([]byte, 32), IssuedAtUnixMs: issued.UnixMilli(), ExpiresAtUnixMs: issued.Add(30 * time.Second).UnixMilli(),
+	}
+	proof.Signature = ed25519.Sign(proofPriv, sessionProofInput(proof))
+	if err := relaySvc.RegisterSessionProof(ctx, sessionID, permitToken, proof); err != nil {
+		t.Fatalf("cold RegisterSessionProof = %v", err)
+	}
+	scoped := &whalereinv1.ScopedAuthority{
+		HostId: hostID, DeviceId: deviceID, SessionId: sessionID,
+		SessionProofPublicKey: proofPub,
+		IssuedAtUnixMs:        issued.UnixMilli(),
+		ExpiresAtUnixMs:       issued.Add(time.Minute).UnixMilli(),
+	}
+	if err := relaySvc.RelayAuthority(ctx, permitToken, scoped); err != nil {
+		t.Fatalf("cold RelayAuthority = %v", err)
+	}
+
+	// Stale revocation cursor fails closed on RegisterSessionProof and RelayAuthority.
+	relaySvc.ConfigureRevocationFreshness(staticFreshness(false))
+	if err := relaySvc.RegisterSessionProof(ctx, sessionID, permitToken, proof); !errors.Is(err, ErrEnforcementUnavailable) {
+		t.Fatalf("stale RegisterSessionProof = %v, want ErrEnforcementUnavailable", err)
+	}
+	if err := relaySvc.RelayAuthority(ctx, permitToken, scoped); !errors.Is(err, ErrEnforcementUnavailable) {
+		t.Fatalf("stale RelayAuthority = %v, want ErrEnforcementUnavailable", err)
 	}
 }

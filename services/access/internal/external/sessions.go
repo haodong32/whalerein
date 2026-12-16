@@ -29,10 +29,23 @@ var sessionField = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 var sessionIDField = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
 
 type DeviceSessionStore interface {
+	AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error
 	RevokeDeviceSession(context.Context, string, int64) error
 	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
 	DeviceSessionPairingStatus(context.Context, store.DeviceSession, string, string) (string, error)
 	DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error)
+}
+
+// RevocationFreshness reports whether the local revocation cursor is current
+// enough to admit a signed App-session permit without calling Cloud.
+type RevocationFreshness interface {
+	Fresh(now time.Time) bool
+}
+
+// ConfigureRevocationFreshness binds the revocation freshness checker used
+// before admitting a signed App-session permit on external endpoints.
+func (s *Service) ConfigureRevocationFreshness(freshness RevocationFreshness) {
+	s.revocationFreshness = freshness
 }
 
 type DeviceSessionEnforcer interface {
@@ -126,6 +139,11 @@ func (s *Service) EndRevokedSession(ctx context.Context, sessionID string, revis
 
 type deviceSessionCredentialKey struct{}
 
+type deviceSessionCredential struct {
+	credential string
+	digest     []byte
+}
+
 // PermitDigest returns the canonical digest Access stores for one presented
 // permit. The strict decoder rejects non-canonical raw-URL spellings (padding,
 // trailing bits), so a single accepted permit has exactly one digest.
@@ -137,30 +155,81 @@ func PermitDigest(token string) ([]byte, error) {
 	return HashBytes(raw), nil
 }
 
-// WithDeviceSessionCredential passes the canonical bearer digest to portable
-// pairing. A malformed credential is passed as nil so pairing refuses it.
+// WithDeviceSessionCredential passes the presented bearer permit and its
+// canonical digest to portable pairing. A malformed credential stores a nil
+// digest so pairing refuses it.
 func WithDeviceSessionCredential(ctx context.Context, credential string) context.Context {
 	digest, err := PermitDigest(credential)
 	if err != nil {
 		digest = nil
 	}
-	return context.WithValue(ctx, deviceSessionCredentialKey{}, digest)
+	return context.WithValue(ctx, deviceSessionCredentialKey{}, deviceSessionCredential{
+		credential: credential,
+		digest:     digest,
+	})
+}
+
+// AdmitSessionPermit is the single local admission path for client-presented
+// App-session permits across Access (WebSocket auth, device HTTP routes,
+// Cloud pairing, pairing status, session proofs and authority relays).
+//
+// It enforces local revocation cursor freshness, reuses an already-admitted
+// session on a digest cache hit, and on a cache miss verifies the signed permit
+// against the pinned Cloud key and persists it through AdmitDeviceSession.
+func (s *Service) AdmitSessionPermit(ctx context.Context, token string) (store.DeviceSession, error) {
+	digest, err := PermitDigest(token)
+	if err != nil {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
+	return s.admitSessionPermit(ctx, token, digest, s.now())
+}
+
+func (s *Service) admitSessionPermit(ctx context.Context, credential string, digest []byte, now time.Time) (store.DeviceSession, error) {
+	if s.deviceSessions == nil {
+		return store.DeviceSession{}, ErrEnforcementUnavailable
+	}
+	if len(digest) != sha256.Size {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
+	if s.revocationFreshness != nil && !s.revocationFreshness.Fresh(now) {
+		return store.DeviceSession{}, ErrEnforcementUnavailable
+	}
+	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
+	if err == nil {
+		if s.trust.SessionAuthorityRevision != "" && permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
+			return store.DeviceSession{}, ErrAuthorizationMismatch
+		}
+		return permission, nil
+	}
+	if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return store.DeviceSession{}, mapStoreError(err)
+	}
+	if credential == "" {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
+	verified, err := s.VerifySessionPermit(credential, now)
+	if err != nil {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
+	if err := s.deviceSessions.AdmitDeviceSession(ctx, verified, now); err != nil {
+		if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
+			return store.DeviceSession{}, ErrAuthorizationMismatch
+		}
+		return store.DeviceSession{}, mapStoreError(err)
+	}
+	return verified, nil
 }
 
 func (s *Service) DeviceSessionPairingStatus(ctx context.Context, credential, hostID, claimID string) (string, error) {
 	if s.deviceSessions == nil {
 		return "", ErrEnforcementUnavailable
 	}
-	digest, err := PermitDigest(credential)
+	permission, err := s.AdmitSessionPermit(ctx, credential)
 	if err != nil {
-		return "", ErrAuthorizationMismatch
-	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, s.now())
-	if errors.Is(err, store.ErrNotFound) {
-		return "", ErrAuthorizationMismatch
-	}
-	if err != nil {
-		return "", mapStoreError(err)
+		return "", err
 	}
 	if permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
 		return "", ErrAuthorizationMismatch
