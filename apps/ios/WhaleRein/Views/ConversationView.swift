@@ -12,6 +12,7 @@ struct ConversationView: View {
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
     let isCached: Bool
+    var onToggleReasoning: (() -> Void)? = nil
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
@@ -53,6 +54,16 @@ struct ConversationView: View {
             Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
             if canFork {
                 Button(L10n.sessionsForkAction.key, action: onFork)
+            }
+            if let onToggleReasoning {
+                Divider()
+                Button(action: onToggleReasoning) {
+                    if reasoningVisible {
+                        Label(L10n.settingsReasoning.key, systemImage: "checkmark")
+                    } else {
+                        Text(L10n.settingsReasoning.key)
+                    }
+                }
             }
         }
     }
@@ -115,6 +126,8 @@ struct ConversationView: View {
             && conversation.approvals.isEmpty
             && conversation.questions.batches.isEmpty
             && bridge.live.isEmpty
+            && !bridge.isSending
+            && !conversation.running
     }
 
     private var unavailable: some View {

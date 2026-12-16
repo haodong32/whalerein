@@ -54,7 +54,7 @@ struct PendingInputSlotView: View {
 
     private var items: [Item] {
         let approvals = (bridge.conversation?.approvals ?? [])
-            .filter { $0.state.lowercased().contains("pending") }
+            .filter(\.actionable)
             .map(Item.approval)
         let questions = (bridge.conversation?.questions.batches ?? [])
             .filter { $0.answerable && !$0.contentUnavailable }

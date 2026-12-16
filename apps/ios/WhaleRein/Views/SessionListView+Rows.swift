@@ -4,21 +4,47 @@ import SwiftUI
 import WhaleReinMobile
 
 extension SessionListView {
-    func sessionRow(_ session: SessionRow) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+    func sessionRow(_ session: SessionRow, showContext: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(verbatim: session.title)
-                    .font(.body)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(dateText(session.updatedAtUnixMs))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Text(verbatim: dateText(session.updatedAtUnixMs))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 6)
-            sessionStatusBadge(session.status)
+            let context = contextSubtitle(for: session, showContext: showContext)
+            if !context.isEmpty || session.status != .idle {
+                HStack(alignment: .center, spacing: 8) {
+                    if !context.isEmpty {
+                        Text(verbatim: context)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    sessionStatusBadge(session.status)
+                }
+            }
         }
+        .padding(.vertical, 3)
         .accessibilityIdentifier("session.row.\(session.sessionId)")
+    }
+
+    private func contextSubtitle(for session: SessionRow, showContext: Bool) -> String {
+        guard showContext else { return "" }
+        var parts: [String] = []
+        if let folder = bridge.workspaceName(forSessionId: session.sessionId), !folder.isEmpty {
+            parts.append(folder)
+        }
+        if let agent = bridge.agentName(forRow: session), !agent.isEmpty {
+            parts.append(agent)
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -94,15 +120,21 @@ extension SessionListView {
                 let title = bridge.sessionList?.showsArchived == true
                     ? L10n.sessionsHideArchived.key
                     : L10n.sessionsShowArchived.key
-                HStack {
-                    Label(title, systemImage: "archivebox")
-                        .foregroundStyle(.primary)
+                HStack(spacing: 8) {
+                    Image(systemName: "archivebox")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(title)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Text(verbatim: "\(bridge.sessionList?.archivedCount ?? 0)")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityIdentifier("sessions.archivedToggle")
         }
     }

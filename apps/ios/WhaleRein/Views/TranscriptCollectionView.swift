@@ -89,19 +89,25 @@ final class TranscriptUIKitCollectionView: UICollectionView {
 struct TranscriptMessageFingerprint: Equatable {
     let item: TimelineItem
     let reasoningVisible: Bool
-    let expandedHash: Int
+    let showsTimeDivider: Bool
+    let isTurnEnd: Bool
+    let isActiveWorkStep: Bool
+    let precedingWork: [TimelineBlock]
 
-    init(item: TimelineItem, reasoningVisible: Bool, expandedBlockIds: Set<String>) {
+    init(
+        item: TimelineItem,
+        reasoningVisible: Bool,
+        showsTimeDivider: Bool,
+        isTurnEnd: Bool,
+        isActiveWorkStep: Bool,
+        precedingWork: [TimelineBlock]
+    ) {
         self.item = item
         self.reasoningVisible = reasoningVisible
-        var hasher = Hasher()
-        if expandedBlockIds.contains(item.itemId) {
-            hasher.combine(item.itemId)
-        }
-        for block in item.blocks where expandedBlockIds.contains(block.blockId) {
-            hasher.combine(block.blockId)
-        }
-        self.expandedHash = hasher.finalize()
+        self.showsTimeDivider = showsTimeDivider
+        self.isTurnEnd = isTurnEnd
+        self.isActiveWorkStep = isActiveWorkStep
+        self.precedingWork = precedingWork
     }
 }
 

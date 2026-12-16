@@ -19,14 +19,18 @@ extension TranscriptCollectionView {
         private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>?
 
         private var itemsById: [String: TimelineItem] = [:]
+        private var showsTimeDividerById: [String: Bool] = [:]
+        private var isTurnEndById: [String: Bool] = [:]
+        private var isActiveWorkStepById: [String: Bool] = [:]
+        private var precedingWorkBlocksById: [String: [TimelineBlock]] = [:]
         private var messageFingerprints: [String: TranscriptMessageFingerprint] = [:]
         private var lastHistoryFingerprint: TranscriptHistoryFingerprint?
         private var lastFirstMessageId: String?
         private var lastMessageIds: [String] = []
         private var lastConversationRevision: UInt64?
         private var lastReasoningVisible: Bool?
-        private var lastExpandedBlockIds: Set<String> = []
         private var lastShowsWorking = false
+        private var lastIsRunning = false
         private var lastScrollTrigger = 0
         private var lastLiveLength = 0
         private var didInitialScrollToBottom = false
@@ -69,14 +73,23 @@ extension TranscriptCollectionView {
                 let reasoningVisible = self.reasoningVisible
                 let hostId = self.hostId
                 let sessionId = self.sessionId
+                let showsTimeDivider = self.showsTimeDividerById[itemId] ?? false
+                let isTurnEnd = self.isTurnEndById[itemId] ?? false
+                let isActiveWorkStep = self.isActiveWorkStepById[itemId] ?? false
+                let precedingWorkBlocks = self.precedingWorkBlocksById[itemId] ?? []
                 cell.contentConfiguration = UIHostingConfiguration {
                     MessageRowView(
                         bridge: bridge,
                         item: item,
                         reasoningVisible: reasoningVisible,
                         hostId: hostId,
-                        sessionId: sessionId
+                        sessionId: sessionId,
+                        showsTimeDivider: showsTimeDivider,
+                        isTurnEnd: isTurnEnd,
+                        isActiveWorkStep: isActiveWorkStep,
+                        precedingWorkBlocks: precedingWorkBlocks
                     )
+                    .transaction { $0.animation = nil }
                 }
                 .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             }
@@ -139,7 +152,8 @@ extension TranscriptCollectionView {
 
             let conversation = bridge.conversation
             let isLive = conversation?.availability == .live
-            let showsWorking = isLive && (!bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending))
+            let isRunning = bridge.isConversationRunning
+            let showsWorking = isLive && (!bridge.live.isEmpty || conversation?.working == true)
             let forceScroll = scrollToBottomTrigger != lastScrollTrigger
             lastScrollTrigger = scrollToBottomTrigger
 
@@ -154,8 +168,8 @@ extension TranscriptCollectionView {
                didInitialScrollToBottom,
                conversation?.revision == lastConversationRevision,
                reasoningVisible == lastReasoningVisible,
-               bridge.expandedBlockIds == lastExpandedBlockIds,
-               showsWorking == lastShowsWorking {
+               showsWorking == lastShowsWorking,
+               isRunning == lastIsRunning {
                 if forceScroll {
                     isPinnedToBottom = true
                     reportNearBottom(true)
@@ -171,8 +185,8 @@ extension TranscriptCollectionView {
 
             lastConversationRevision = conversation?.revision
             lastReasoningVisible = reasoningVisible
-            lastExpandedBlockIds = bridge.expandedBlockIds
             lastShowsWorking = showsWorking
+            lastIsRunning = isRunning
 
             let timeline = conversation?.timeline ?? []
             let history = conversation?.history
@@ -180,17 +194,132 @@ extension TranscriptCollectionView {
                 && (history?.loading == true || history?.error != nil || history?.hasMore == true)
 
             var nextItemsById: [String: TimelineItem] = Dictionary(minimumCapacity: timeline.count)
+            var nextShowsTimeDivider: [String: Bool] = Dictionary(minimumCapacity: timeline.count)
+            var nextIsTurnEnd: [String: Bool] = Dictionary(minimumCapacity: timeline.count)
+            var nextIsActiveWorkStep: [String: Bool] = Dictionary(minimumCapacity: timeline.count)
+            var nextPrecedingWork: [String: [TimelineBlock]] = Dictionary(minimumCapacity: timeline.count)
             var nextMessageIds: [String] = []
             nextMessageIds.reserveCapacity(timeline.count)
             var changedRows: [TranscriptRowID] = []
 
-            for item in timeline {
+            let timeDividerGapMs: Int64 = 5 * 60 * 1000
+            var previousTimestamp: Int64?
+
+            func isWorkOnly(_ item: TimelineItem) -> Bool {
+                if item.role == .tool { return !item.blocks.isEmpty }
+                guard item.role == .assistant, !item.blocks.isEmpty else { return false }
+                return item.blocks.allSatisfy { block in
+                    switch block.payload {
+                    case .reasoning, .tool: true
+                    default: false
+                    }
+                }
+            }
+
+            func workBlocks(of item: TimelineItem) -> [TimelineBlock] {
+                item.blocks.filter { block in
+                    switch block.payload {
+                    case .reasoning, .tool: true
+                    default: false
+                    }
+                }
+            }
+
+            // Build display entries: while a turn is actively running at the tail,
+            // show each work-only step live; once a final assistant reply arrives
+            // or the turn completes, fold consecutive work-only steps into one
+            // collapsed disclosure on the final assistant row (Codex style).
+            struct DisplayEntry {
+                let item: TimelineItem
+                let isActiveWorkStep: Bool
+                let precedingWork: [TimelineBlock]
+            }
+            var entries: [DisplayEntry] = []
+            entries.reserveCapacity(timeline.count)
+            var idx = 0
+            while idx < timeline.count {
+                if isWorkOnly(timeline[idx]) {
+                    var end = idx
+                    while end < timeline.count && isWorkOnly(timeline[end]) {
+                        end += 1
+                    }
+                    let atRunningTail = end == timeline.count && isRunning
+                    if atRunningTail {
+                        for k in idx..<end {
+                            entries.append(DisplayEntry(
+                                item: timeline[k],
+                                isActiveWorkStep: true,
+                                precedingWork: []
+                            ))
+                        }
+                        idx = end
+                    } else if end < timeline.count && timeline[end].role == .assistant {
+                        let folded = timeline[idx..<end].flatMap(workBlocks(of:))
+                        entries.append(DisplayEntry(
+                            item: timeline[end],
+                            isActiveWorkStep: false,
+                            precedingWork: folded
+                        ))
+                        idx = end + 1
+                    } else {
+                        let folded = timeline[idx..<(end - 1)].flatMap(workBlocks(of:))
+                        entries.append(DisplayEntry(
+                            item: timeline[end - 1],
+                            isActiveWorkStep: false,
+                            precedingWork: folded
+                        ))
+                        idx = end
+                    }
+                } else {
+                    entries.append(DisplayEntry(
+                        item: timeline[idx],
+                        isActiveWorkStep: false,
+                        precedingWork: []
+                    ))
+                    idx += 1
+                }
+            }
+
+            for (entryIndex, entry) in entries.enumerated() {
+                let item = entry.item
                 nextItemsById[item.id] = item
                 nextMessageIds.append(item.id)
+                nextIsActiveWorkStep[item.id] = entry.isActiveWorkStep
+                nextPrecedingWork[item.id] = entry.precedingWork
+
+                let showsDivider: Bool
+                if item.authoredAtUnixMs > 0 {
+                    if let prev = previousTimestamp {
+                        showsDivider = (item.authoredAtUnixMs - prev) >= timeDividerGapMs
+                    } else {
+                        showsDivider = true
+                    }
+                    previousTimestamp = item.authoredAtUnixMs
+                } else {
+                    showsDivider = false
+                }
+                nextShowsTimeDivider[item.id] = showsDivider
+
+                let isTurnEnd: Bool
+                if item.role == .assistant && item.state == .committed && !entry.isActiveWorkStep {
+                    let nextRole = entries[(entryIndex + 1)...].first?.item.role
+                    if let nextRole {
+                        isTurnEnd = nextRole == .user
+                    } else {
+                        isTurnEnd = !isRunning && bridge.live.isEmpty
+                    }
+                } else {
+                    isTurnEnd = false
+                }
+                nextIsTurnEnd[item.id] = isTurnEnd
+
                 let fp = TranscriptMessageFingerprint(
                     item: item,
                     reasoningVisible: reasoningVisible,
-                    expandedBlockIds: bridge.expandedBlockIds
+                    showsTimeDivider: showsDivider,
+                    isTurnEnd: isTurnEnd,
+                    isActiveWorkStep: entry.isActiveWorkStep,
+                    precedingWork: entry.precedingWork
                 )
                 if let previous = messageFingerprints[item.id], previous != fp {
                     changedRows.append(.message(item.id))
@@ -198,6 +327,10 @@ extension TranscriptCollectionView {
                 messageFingerprints[item.id] = fp
             }
             itemsById = nextItemsById
+            showsTimeDividerById = nextShowsTimeDivider
+            isTurnEndById = nextIsTurnEnd
+            isActiveWorkStepById = nextIsActiveWorkStep
+            precedingWorkBlocksById = nextPrecedingWork
 
             let historyFp = showsHeader ? TranscriptHistoryFingerprint(history: history) : nil
             if showsHeader, let prev = lastHistoryFingerprint, prev != historyFp {
@@ -272,9 +405,13 @@ extension TranscriptCollectionView {
             lastMessageIds = []
             lastConversationRevision = nil
             lastReasoningVisible = nil
-            lastExpandedBlockIds.removeAll()
             lastShowsWorking = false
+            lastIsRunning = false
             itemsById.removeAll()
+            showsTimeDividerById.removeAll()
+            isTurnEndById.removeAll()
+            isActiveWorkStepById.removeAll()
+            precedingWorkBlocksById.removeAll()
             messageFingerprints.removeAll()
             lastHistoryFingerprint = nil
             lastLiveLength = 0
@@ -313,6 +450,7 @@ extension TranscriptCollectionView {
 
         func handleContentHeightGrew() {
             guard !isApplyingUpdate, didInitialScrollToBottom, isPinnedToBottom,
+                  lastShowsWorking || lastIsRunning,
                   let collectionView,
                   !collectionView.isDragging, !collectionView.isDecelerating, !collectionView.isTracking
             else { return }

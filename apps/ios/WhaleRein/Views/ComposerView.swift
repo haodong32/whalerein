@@ -54,10 +54,13 @@ struct ComposerView: View {
     private var canStop: Bool {
         running && conversation?.composer.canInterrupt == true && !isOffline
     }
+    private var isInterrupting: Bool {
+        conversation?.composer.interrupting == true
+    }
 
     var body: some View {
         VStack(spacing: 6) {
-            if let errorKey = bridge.conversationActionError {
+            if conversation != nil, let errorKey = bridge.conversationActionError {
                 HStack(spacing: 6) {
                     Label(errorKey.key, systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -75,11 +78,13 @@ struct ComposerView: View {
                 }
                 .accessibilityIdentifier("composer.error")
             }
-            PendingInputSlotView(bridge: bridge)
+            if conversation != nil {
+                PendingInputSlotView(bridge: bridge)
+            }
             if !(conversation?.queue?.items.isEmpty ?? true) {
                 PendingQueueStrip(bridge: bridge)
             }
-            ComposerOptionsBar(bridge: bridge) { showsOptions = true }
+            ComposerOptionsBar(bridge: bridge, hostId: hostId, sessionId: sessionId) { showsOptions = true }
             inputRow
         }
         .sheet(isPresented: $showsOptions) {
@@ -106,6 +111,9 @@ struct ComposerView: View {
                     get: { bridge.draftText },
                     set: {
                         bridge.draftText = $0
+                        if bridge.conversationActionError != nil {
+                            bridge.conversationActionError = nil
+                        }
                         bridge.saveDraftDebounced()
                     }
                 ),
@@ -134,14 +142,23 @@ struct ComposerView: View {
                     feedback += 1
                     Task { await bridge.interruptTurn() }
                 } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(Color.red, in: Circle())
-                        .contentShape(Circle())
+                    Group {
+                        if isInterrupting {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .background(isInterrupting ? Color.red.opacity(0.6) : Color.red, in: Circle())
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isInterrupting)
                 .accessibilityLabel(L10n.conversationStop.key)
                 .accessibilityIdentifier("composer.stop")
             }

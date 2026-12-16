@@ -256,6 +256,18 @@ final class AppStateBridge {
             && !value.preview.incomplete
             && !live.isEmpty {
             live.reset()
+        } else if live.isEmpty
+            && (!value.preview.blocks.isEmpty || !value.preview.tools.isEmpty || value.preview.incomplete) {
+            live.attemptId = value.preview.attemptId
+            live.blocks = value.preview.blocks.map { block in
+                LiveReplyState.Block(
+                    blockId: block.blockId,
+                    reasoning: block.kind == .reasoning,
+                    text: block.text
+                )
+            }
+            live.tools = value.preview.tools
+            live.incomplete = value.preview.incomplete
         }
     }
 

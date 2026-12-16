@@ -6,7 +6,7 @@ import WhaleReinMobile
 
 struct WorkingPreviewView: View {
     let bridge: AppStateBridge
-    @State private var expanded = false
+    @State private var reasoningExpanded = false
 
     private var live: LiveReplyState { bridge.live }
     private var isActivelyStreaming: Bool {
@@ -21,6 +21,14 @@ struct WorkingPreviewView: View {
         }
         return bridge.conversation?.preview.activeToolLabel
     }
+    /// Show the top status header only while thinking, running tools, or
+    /// interrupted. Once prose is streaming without an active tool, hide it so
+    /// committing the message does not cause a vertical jump.
+    private var showsStatusHeader: Bool {
+        if !isActivelyStreaming && live.incomplete { return true }
+        if runningTool != nil { return true }
+        return live.text.isEmpty
+    }
     private var status: String {
         if !isActivelyStreaming && live.incomplete {
             return L10n.conversationInterrupted.string
@@ -28,65 +36,74 @@ struct WorkingPreviewView: View {
         if let activeToolLabel, !activeToolLabel.isEmpty {
             return activeToolLabel
         }
-        if !live.text.isEmpty { return L10n.conversationResponding.string }
         if !live.reasoning.isEmpty { return L10n.conversationThinking.string }
         return L10n.conversationWorking.string
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    if isActivelyStreaming {
-                        PulsingDot()
-                    } else {
-                        Circle()
-                            .fill(Color(.tertiaryLabel))
-                            .frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
+            if showsStatusHeader {
+                Button {
+                    if !live.reasoning.isEmpty {
+                        reasoningExpanded.toggle()
                     }
-                    Text(verbatim: status)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if !live.tools.isEmpty || !live.reasoning.isEmpty {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                } label: {
+                    HStack(spacing: 8) {
+                        if isActivelyStreaming {
+                            PulsingDot()
+                        } else {
+                            Circle()
+                                .fill(Color(.tertiaryLabel))
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                        }
+                        Text(verbatim: status)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if !live.reasoning.isEmpty {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .rotationEffect(.degrees(reasoningExpanded ? 90 : 0))
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("conversation.working")
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("conversation.working")
 
-            if expanded {
-                ForEach(live.tools, id: \.callId) { tool in
-                    ToolLine(
-                        callId: tool.callId,
-                        name: tool.name,
-                        summary: tool.summary,
-                        state: tool.state
-                    )
-                }
-                if !live.reasoning.isEmpty {
-                    Text(verbatim: live.reasoning)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+            if !live.tools.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(live.tools, id: \.callId) { tool in
+                        ToolLine(
+                            callId: tool.callId,
+                            name: tool.name,
+                            summary: tool.summary,
+                            state: tool.state
+                        )
+                    }
                 }
             }
+
+            if reasoningExpanded && !live.reasoning.isEmpty {
+                Text(verbatim: live.reasoning)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if !live.text.isEmpty {
-                HStack(alignment: .bottom, spacing: 2) {
-                    Text(verbatim: live.text)
-                        .font(.body)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    MarkdownView(text: live.text, messageId: "live")
                     if isActivelyStreaming {
-                        BreathingCursor()
+                        HStack(spacing: 6) {
+                            PulsingDot()
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 2)
                     }
                 }
             }
@@ -106,20 +123,6 @@ private struct PulsingDot: View {
             .scaleEffect(dimmed ? 0.85 : 1.05)
             .animation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: dimmed)
             .onAppear { dimmed = true }
-            .accessibilityHidden(true)
-    }
-}
-
-private struct BreathingCursor: View {
-    @State private var visible = true
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 1)
-            .fill(Color.accentColor)
-            .frame(width: 2, height: 15)
-            .opacity(visible ? 0.9 : 0.15)
-            .animation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true), value: visible)
-            .onAppear { visible = false }
             .accessibilityHidden(true)
     }
 }

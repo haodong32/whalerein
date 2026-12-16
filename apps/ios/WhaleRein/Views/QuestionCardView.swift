@@ -42,7 +42,11 @@ struct QuestionCardView: View {
     private var previewTitle: String {
         let header = batch.questions.first?.header?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return header.isEmpty ? L10nKey.questionsTitle.string : header
+        let base = header.isEmpty ? L10nKey.questionsTitle.string : header
+        if batch.questions.count > 1 {
+            return "\(base) · \(batch.questions.count)"
+        }
+        return base
     }
 
     private var previewPrompt: String {
@@ -250,7 +254,10 @@ struct QuestionCardView: View {
 
     private func submit() async {
         let answers = batch.questions.map { question -> QuestionAnswerInput in
-            let selected = Array(selections[question.id] ?? []).sorted()
+            let chosenSet = selections[question.id] ?? []
+            let offeredOrder = question.options.map(\.label).filter { chosenSet.contains($0) }
+            let extra = chosenSet.subtracting(offeredOrder).sorted()
+            let selected = offeredOrder + extra
             let trimmed = (customAnswers[question.id] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return QuestionAnswerInput(

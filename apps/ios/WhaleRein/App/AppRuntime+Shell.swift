@@ -82,10 +82,16 @@ extension AppRuntime {
         }
 
         bridge?.startHostMonitor(hostIds: hosts.map(\.hostId))
-        let host = hosts.first(where: { $0.hostId == selectedHostId })
-            ?? hosts.first(where: { $0.hostId == bridge?.shell?.defaultHost })
-            ?? hosts.first(where: { $0.online })
-            ?? hosts[0]
+        let host: HostRow
+        if case let .openSession(targetHostId, _, _) = pendingDeepLink,
+           let matched = hosts.first(where: { $0.hostId == targetHostId }) {
+            host = matched
+        } else {
+            host = hosts.first(where: { $0.hostId == selectedHostId })
+                ?? hosts.first(where: { $0.hostId == bridge?.shell?.defaultHost })
+                ?? hosts.first(where: { $0.online })
+                ?? hosts[0]
+        }
         selectedHostId = host.hostId
         bridge?.selectHost(host.hostId)
 
@@ -106,19 +112,65 @@ extension AppRuntime {
 
         let sessions = bridge?.visibleSessions ?? []
         guard !sessions.isEmpty else {
+            pendingDeepLink = nil
             rootState = .empty(.noSessions)
             return
         }
         didBootstrap = true
+        if case let .openSession(targetHostId, targetSessionId, _) = pendingDeepLink {
+            pendingDeepLink = nil
+            if targetHostId == host.hostId,
+               let target = sessions.first(where: { $0.sessionId == targetSessionId }) {
+                openConversation(hostId: host.hostId, session: target)
+                return
+            }
+        }
         if environment.scenario.entry == .sessionSwitcher {
             rootState = .ready
             return
         }
-        let restored = bridge?.shell?.lastSession
-        let session = sessions.first(where: {
-            restored?.hostId == host.hostId && $0.sessionId == restored?.sessionId
-        }) ?? sessions[0]
-        openConversation(hostId: host.hostId, session: session)
+        if environment.usesFixtures {
+            let restored = bridge?.shell?.lastSession
+            let session = sessions.first(where: {
+                restored?.hostId == host.hostId && $0.sessionId == restored?.sessionId
+            }) ?? sessions[0]
+            openConversation(hostId: host.hostId, session: session)
+            return
+        }
+        // Smart cold-start restore (Policy A): resume the last conversation
+        // directly only when it is still actively running or waiting for user
+        // confirmation; otherwise land cleanly on the Main Workbench.
+        if let restored = bridge?.shell?.lastSession,
+           restored.hostId == host.hostId,
+           let session = sessions.first(where: { $0.sessionId == restored.sessionId }),
+           session.status == .running || session.status == .needsConfirmation {
+            openConversation(hostId: host.hostId, session: session)
+            return
+        }
+        rootState = .ready
+    }
+
+    /// Deep-link / push-notification entry point. Routes directly to the target
+    /// host and session, overriding the default cold-start landing.
+    func handleDeepLink(_ target: DeepLinkTarget) {
+        pendingDeepLink = target
+        guard isPaired else { return }
+        switch target {
+        case let .openSession(hostId, sessionId, _):
+            Task {
+                if selectedHostId != hostId {
+                    await selectHostInSwitcher(hostId)
+                } else if bridge?.visibleSessions.isEmpty != false {
+                    await bridge?.loadSessions(hostId: hostId)
+                }
+                if let row = bridge?.visibleSessions.first(where: {
+                    $0.hostId == hostId && $0.sessionId == sessionId
+                }) {
+                    pendingDeepLink = nil
+                    openConversation(hostId: hostId, session: row)
+                }
+            }
+        }
     }
 
     func retryLaunch() async {
@@ -230,7 +282,8 @@ extension AppRuntime {
             sessionId: session.sessionId,
             title: session.title
         )
-        let alreadyOpen = conversation == next
+        let alreadyOpen = conversation?.hostId == hostId
+            && conversation?.sessionId == session.sessionId
             && bridge?.openHostId == hostId
             && bridge?.openSessionId == session.sessionId
             && bridge?.conversation?.status != .failed
@@ -276,7 +329,7 @@ extension AppRuntime {
     }
 
     /// Create directly from one folder header without opening the create sheet.
-    func createSessionInFolder(agentId: String, cwd: String) async {
+    func createSessionInFolder(agentId: String, cwd: String, folderName: String = "") async {
         guard let bridge,
               let hostId = selectedHostId ?? bridge.hosts.first?.hostId,
               bridge.canCreateSession(hostId: hostId)
@@ -298,10 +351,11 @@ extension AppRuntime {
             return
         }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let trimmedName = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
         let row = SessionRow(
             hostId: hostId,
             sessionId: sessionId,
-            title: sessionId,
+            title: trimmedName.isEmpty ? L10n.sessionsCreateTitle.string : trimmedName,
             cwd: cwd,
             createdAtUnixMs: now,
             updatedAtUnixMs: now,
@@ -334,7 +388,9 @@ extension AppRuntime {
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
+        pendingDeepLink = nil
         bridge?.selectedHostId = nil
+        SessionCreateMemory.clearAll()
         isPaired = false
         isRevoked = false
         prefersInvitationAfterDeviceReset = true
@@ -347,7 +403,9 @@ extension AppRuntime {
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
+        pendingDeepLink = nil
         bridge?.selectedHostId = nil
+        SessionCreateMemory.clearAll()
         isPaired = false
         isRevoked = false
         prefersInvitationAfterDeviceReset = false
@@ -454,6 +512,8 @@ extension AppRuntime {
                     }
                     if self.conversation != nil {
                         await bridge.reconnectConversation()
+                    } else if self.isPaired, let hostId = self.selectedHostId ?? bridge.hosts.first?.hostId {
+                        await bridge.loadSessions(hostId: hostId)
                     }
                 }
             }

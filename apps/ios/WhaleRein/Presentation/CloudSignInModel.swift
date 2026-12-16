@@ -46,6 +46,13 @@ enum CloudDirectoryState: Equatable, Sendable {
     }
 }
 
+/// Automatic landing decision after Cloud directory loads.
+enum CloudLandingRoute: Equatable, Sendable {
+    case openAuthorized(CloudDirectoryHost)
+    case autoConnect(CloudDirectoryHost)
+    case showPicker
+}
+
 @MainActor
 @Observable
 final class CloudSignInModel {
@@ -78,6 +85,10 @@ final class CloudSignInModel {
     /// clean provider sheet instead of resuming the previous account.
 
     var isConnectingHostId: String? { state.connectingHostId }
+    /// Non-nil while automatically connecting the sole online host right after sign-in.
+    private(set) var autoConnectingHostName: String?
+    /// Guards auto-routing so a failed auto-connect falls back to the picker without looping.
+    private var hasAttemptedAutoRoute = false
     /// True while the system sheet owns the attempt. A completion that races a
     /// local cancellation is ignored rather than completing the old attempt.
     private var isAuthenticationActive = false
@@ -125,7 +136,7 @@ final class CloudSignInModel {
             state.errorCode = nil
             apply(.restored(account: status.account, logoutPending: status.logoutPending))
             guard status.account != nil else { return }
-            await loadDirectory()
+            await loadDirectory(allowAutoRoute: true)
             await verifySession()
         } catch {
             guard stillCurrent() else { return }
@@ -162,6 +173,8 @@ final class CloudSignInModel {
     /// account.
     func signIn() async {
         guard !isBusy, phase == .signedOut else { return }
+        hasAttemptedAutoRoute = false
+        autoConnectingHostName = nil
         apply(.signInStarted)
         do {
             let attempt = try await service.cloudAuthStart()
@@ -240,7 +253,7 @@ final class CloudSignInModel {
             let account = try await service.cloudAuthComplete(callbackURL: callbackURL)
             guard stillCurrent() else { return }
             apply(.completed(account))
-            await loadDirectory()
+            await loadDirectory(allowAutoRoute: true)
         } catch {
             guard stillCurrent() else { return }
             apply(.completionFailed(Self.code(for: error)))
@@ -249,13 +262,54 @@ final class CloudSignInModel {
 
     // MARK: - Directory
 
-    func loadDirectory() async {
+    static func isHostOnline(_ host: CloudDirectoryHost) -> Bool {
+        switch host.access {
+        case .authorized(let online), .eligible(let online):
+            return online
+        case .unavailable:
+            return false
+        }
+    }
+
+    static func landingRoute(for hosts: [CloudDirectoryHost]) -> CloudLandingRoute {
+        let onlineHosts = hosts.filter(isHostOnline)
+        guard onlineHosts.count == 1, let sole = onlineHosts.first else {
+            return .showPicker
+        }
+        switch sole.access {
+        case .authorized:
+            return .openAuthorized(sole)
+        case .eligible(online: true):
+            return .autoConnect(sole)
+        case .eligible, .unavailable:
+            return .showPicker
+        }
+    }
+
+    func showAllHosts() {
+        autoConnectingHostName = nil
+    }
+
+    func loadDirectory(allowAutoRoute: Bool = false) async {
         guard case .signedIn = phase else { return }
         apply(.directoryStarted)
         do {
             let hosts = try await service.cloudHosts()
             guard stillCurrent() else { return }
             apply(.directoryLoaded(hosts))
+            if allowAutoRoute && !hasAttemptedAutoRoute {
+                hasAttemptedAutoRoute = true
+                switch Self.landingRoute(for: hosts) {
+                case .openAuthorized(let host):
+                    onOpenHost?(host.hostId)
+                case .autoConnect(let host):
+                    autoConnectingHostName = host.displayName.isEmpty ? host.hostId : host.displayName
+                    await connect(host)
+                    autoConnectingHostName = nil
+                case .showPicker:
+                    break
+                }
+            }
         } catch {
             guard stillCurrent() else { return }
             apply(.directoryFailed(Self.code(for: error)))
@@ -269,8 +323,8 @@ final class CloudSignInModel {
         onOpenHost?(host.hostId)
     }
 
-    /// Connects an eligible computer through Core and only opens it after the
-    /// directory confirms enrollment and the device grant.
+    /// Connects an eligible computer through Core and opens it as soon as Core
+    /// confirms enrollment and the device grant.
     func connect(_ host: CloudDirectoryHost) async {
         guard case .signedIn = phase, host.access == .eligible(online: true) else { return }
         guard isConnectingHostId == nil else { return }
@@ -281,13 +335,8 @@ final class CloudSignInModel {
                 apply(.connectFinished)
                 return
             }
-            await loadDirectory()
+            await loadDirectory(allowAutoRoute: false)
             apply(.connectFinished)
-            guard let connected = directory.hosts.first(where: { $0.hostId == host.hostId }),
-                  connected.enrolled,
-                  case .authorized = connected.access else {
-                return
-            }
             onOpenHost?(host.hostId)
         } catch {
             apply(.connectFailed(Self.code(for: error)))
@@ -301,6 +350,8 @@ final class CloudSignInModel {
     /// revocation. Core already owns the pending remote sign-out record, so this
     /// only clears presentation; it never issues a second revocation.
     func markSignedOutLocally(pending: Bool) {
+        hasAttemptedAutoRoute = false
+        autoConnectingHostName = nil
         apply(.signedOutLocally(pending: pending))
     }
 
@@ -311,6 +362,8 @@ final class CloudSignInModel {
         do {
             let complete = try await service.cloudSignOut()
             guard stillCurrent() else { return }
+            hasAttemptedAutoRoute = false
+            autoConnectingHostName = nil
             apply(.signedOut(pending: !complete))
             onSignedOut?()
         } catch {

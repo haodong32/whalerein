@@ -80,7 +80,13 @@ struct SessionModelSection: View {
     let supported: Bool
     let bridge: AppStateBridge
 
-    private var management: SessionManagementSnapshot? { bridge.sessionManagement }
+    private var management: SessionManagementSnapshot? {
+        guard let snapshot = bridge.sessionManagement,
+              snapshot.session?.hostId == hostId,
+              snapshot.session?.sessionId == sessionId
+        else { return nil }
+        return snapshot
+    }
     private var isModelLoading: Bool {
         management?.catalogStatus == .loading || management?.sessionModelStatus == .loading
     }

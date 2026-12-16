@@ -15,7 +15,13 @@ struct SessionDetailsView: View {
 
     @State private var hasLoaded = false
 
-    private var management: SessionManagementSnapshot? { bridge?.sessionManagement }
+    private var management: SessionManagementSnapshot? {
+        guard let snapshot = bridge?.sessionManagement,
+              snapshot.session?.hostId == hostId,
+              snapshot.session?.sessionId == session.sessionId
+        else { return nil }
+        return snapshot
+    }
 
     var body: some View {
         NavigationStack {

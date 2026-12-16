@@ -12,7 +12,7 @@ struct ApprovalCardView: View {
     @State private var feedback = 0
 
     private var isPending: Bool {
-        approval.state.lowercased().contains("pending")
+        approval.actionable
     }
     private var isResolving: Bool { bridge.resolvingApprovalId == approval.approvalId }
     private var isOnline: Bool {

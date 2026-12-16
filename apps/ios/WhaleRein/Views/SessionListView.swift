@@ -1,10 +1,12 @@
-// Agent -> folder -> conversation list rendered from Core's session snapshot.
+// Main Workbench: top host switcher, pinned active sessions (NeedsConfirmation /
+// Running), and a segmented Recent / Projects switch (Plan A).
 
 import SwiftUI
 import WhaleReinMobile
 
 struct SessionListView: View {
     let bridge: AppStateBridge
+    let cloud: CloudSignInModel?
     @Binding var selectedId: String?
     let currentSession: SessionContext?
     let onRefresh: () async -> Void
@@ -13,15 +15,51 @@ struct SessionListView: View {
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
     let onQuickCreate: (String, String, String) -> Void
+    let onAddHost: () -> Void
     let onSettings: () -> Void
+
+    private enum ViewMode: String {
+        case recent
+        case projects
+    }
 
     @State private var searchText = ""
     @State private var createContext: CreateContext?
+    @SceneStorage("sessions.viewMode") private var viewModeRaw = ViewMode.recent.rawValue
     @SceneStorage("sessions.collapsedFolders") private var collapsedFolders = ""
+
+    private var viewMode: ViewMode {
+        ViewMode(rawValue: viewModeRaw) ?? .recent
+    }
+
+    private var viewModeBinding: Binding<ViewMode> {
+        Binding(
+            get: { viewMode },
+            set: { viewModeRaw = $0.rawValue }
+        )
+    }
 
     private var host: HostRow? {
         bridge.hosts.first { $0.hostId == bridge.selectedHostId } ?? bridge.hosts.first
     }
+
+    private var hostConnectionStatus: HostConnectionStatus {
+        guard let host else { return .offline }
+        return bridge.hostStatus(for: host.hostId, fallbackOnline: host.online)
+    }
+
+    private var isHostOnline: Bool {
+        hostConnectionStatus.isOnline
+    }
+
+    private var eligibleCloudHosts: [CloudDirectoryHost] {
+        guard let cloud else { return [] }
+        let pairedIds = Set(bridge.hosts.map(\.hostId))
+        return cloud.directory.hosts.filter { candidate in
+            !pairedIds.contains(candidate.hostId) && candidate.access == .eligible(online: true)
+        }
+    }
+
     private var sections: [AgentSessionSection] { bridge.agentSessionSections }
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -30,9 +68,83 @@ struct SessionListView: View {
         (bridge.sessionList?.archivedCount ?? 0) > 0 || bridge.sessionList?.showsArchived == true
     }
 
+    private var activeSessions: [SessionRow] {
+        guard !isSearching else { return [] }
+        return bridge.sessionRows
+            .filter { $0.status == .needsConfirmation || $0.status == .running }
+            .sorted { lhs, rhs in
+                if lhs.status != rhs.status {
+                    return lhs.status == .needsConfirmation
+                }
+                return lhs.updatedAtUnixMs > rhs.updatedAtUnixMs
+            }
+    }
+
+    private var recentSessions: [SessionRow] {
+        let activeIds = Set(activeSessions.map(\.sessionId))
+        return bridge.sessionRows
+            .filter { isSearching || !activeIds.contains($0.sessionId) }
+            .sorted { $0.updatedAtUnixMs > $1.updatedAtUnixMs }
+    }
+
     var body: some View {
         List(selection: $selectedId) {
-            if !bridge.sessionRows.isEmpty {
+            if !isSearching && !bridge.sessionRows.isEmpty {
+                Section {
+                    Picker("", selection: viewModeBinding) {
+                        Text(L10n.sessionsModeRecent.key).tag(ViewMode.recent)
+                        Text(L10n.sessionsModeProjects.key).tag(ViewMode.projects)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityIdentifier("sessions.modePicker")
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            }
+
+            if let host, !isHostOnline, !bridge.sessionRows.isEmpty {
+                Section {
+                    Label {
+                        Text(String(format: L10n.sessionsHostOfflineCached.string, host.displayName))
+                    } icon: {
+                        Image(systemName: "wifi.slash")
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("sessions.offlineBanner")
+                }
+            }
+
+            if !activeSessions.isEmpty {
+                Section {
+                    ForEach(activeSessions) { session in
+                        sessionNavigationRow(session, showContext: true)
+                    }
+                } header: {
+                    Text(L10n.sessionsPinnedActive.key)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
+                }
+            }
+
+            if isSearching || viewMode == .recent {
+                if !recentSessions.isEmpty {
+                    Section {
+                        ForEach(recentSessions) { session in
+                            sessionNavigationRow(session, showContext: true)
+                        }
+                    } header: {
+                        if !isSearching && !activeSessions.isEmpty {
+                            Text(L10n.sessionsRecentTitle.key)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .textCase(nil)
+                        }
+                    }
+                }
+            } else if !bridge.sessionRows.isEmpty {
                 ForEach(sections) { section in
                     Section {
                         ForEach(section.folders) { folder in
@@ -43,11 +155,13 @@ struct SessionListView: View {
                     }
                 }
             }
+
             if hasArchivedControl {
                 archivedEntry
             }
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
         .overlay { emptyOrLoadingOverlay }
         .searchable(text: $searchText, prompt: Text(L10n.sessionsSearch.key))
         .refreshable { await onRefresh() }
@@ -64,8 +178,10 @@ struct SessionListView: View {
             try? await bridge.dispatch(.searchSessions(query: searchText))
             bridge.refresh(.sessionList)
         }
-        .navigationTitle(L10n.switcherTitle.key)
+        .navigationTitle(hostDisplayTitle)
         .largeNavigationTitle()
+        .navigationSubtitleIfPresent(hostSubtitle)
+        .toolbarTitleMenu { hostSwitcherMenuContent }
         .toolbar { toolbar }
         .sheet(item: $createContext) { context in
             SessionCreateView(
@@ -76,6 +192,32 @@ struct SessionListView: View {
                 openConversation: onSelect
             )
             .privacyShieldFromEnvironment()
+        }
+    }
+
+    private func sessionNavigationRow(_ session: SessionRow, showContext: Bool) -> some View {
+        NavigationLink(value: scopedId(session)) {
+            sessionRow(session, showContext: showContext)
+        }
+        .tag(scopedId(session))
+        .simultaneousGesture(TapGesture().onEnded {
+            onSelect(session)
+        })
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if session.canFork {
+                Button {
+                    onFork(session)
+                } label: {
+                    Label(L10n.sessionsForkAction.key, systemImage: "arrow.triangle.branch")
+                }
+                .tint(.indigo)
+            }
+        }
+        .contextMenu {
+            Button(L10n.sessionsDetailsTitle.key) { onDetails(session) }
+            if session.canFork {
+                Button(L10n.sessionsForkAction.key) { onFork(session) }
+            }
         }
     }
 
@@ -104,6 +246,17 @@ struct SessionListView: View {
                 } description: {
                     Text(L10n.sessionsEmpty.key)
                 } actions: {
+                    if let host, isHostOnline, bridge.canCreateSession(hostId: host.hostId) {
+                        Button(L10n.sessionsCreateTitle.key) {
+                            let remembered = SessionCreateMemory.load(hostId: host.hostId)
+                            createContext = CreateContext(
+                                hostId: host.hostId,
+                                agentId: remembered?.agentId,
+                                cwd: remembered?.cwd ?? bridge.recentSessionFolders.compactMap(\.path).first
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     Button(L10n.commonRetry.key) { Task { await onRefresh() } }
                 }
             }
@@ -133,29 +286,7 @@ struct SessionListView: View {
     private func folderGroup(_ folder: SessionFolderGroup, agentId: String?, isOnline: Bool) -> some View {
         DisclosureGroup(isExpanded: expansionBinding(folder)) {
             ForEach(bridge.rows(in: folder)) { session in
-                NavigationLink(value: scopedId(session)) {
-                    sessionRow(session)
-                }
-                .tag(scopedId(session))
-                .simultaneousGesture(TapGesture().onEnded {
-                    onSelect(session)
-                })
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if session.canFork {
-                        Button {
-                            onFork(session)
-                        } label: {
-                            Label(L10n.sessionsForkAction.key, systemImage: "arrow.triangle.branch")
-                        }
-                        .tint(.indigo)
-                    }
-                }
-                .contextMenu {
-                    Button(L10n.sessionsDetailsTitle.key) { onDetails(session) }
-                    if session.canFork {
-                        Button(L10n.sessionsForkAction.key) { onFork(session) }
-                    }
-                }
+                sessionNavigationRow(session, showContext: false)
             }
         } label: {
             HStack(spacing: 8) {
@@ -194,42 +325,106 @@ struct SessionListView: View {
 
     private func triggerCreate(hostId: String, agentId: String?, folder: SessionFolderGroup) {
         if let agentId {
+            SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: folder.path)
             onQuickCreate(agentId, folder.path ?? "", folder.name)
         } else {
             createContext = CreateContext(hostId: hostId, agentId: nil, cwd: folder.path)
         }
     }
 
+    private var hostSubtitle: String? {
+        switch hostConnectionStatus {
+        case .connected, .degraded:
+            return nil
+        case .unknown, .connecting:
+            return L10n.conversationConnectionConnecting.string
+        case .reconnecting:
+            return L10n.conversationConnectionReconnecting.string
+        case .disconnected, .offline:
+            return L10n.cloudHostOffline.string
+        case .unavailable(let code):
+            return L10nKey.hostConnectionErrorKey(for: code).string
+        }
+    }
+
+    private var hostDisplayTitle: String {
+        cleanHostName(host?.displayName ?? L10n.switcherTitle.string)
+    }
+
+    private func cleanHostName(_ raw: String) -> String {
+        if raw.hasSuffix(".local"), raw.count > 6 {
+            return String(raw.dropLast(6))
+        }
+        return raw
+    }
+
+    @ViewBuilder
+    private var hostSwitcherMenuContent: some View {
+        Section(L10n.hostsTitle.key) {
+            ForEach(bridge.hosts) { candidate in
+                let online = bridge.hostStatus(for: candidate.hostId, fallbackOnline: candidate.online).isOnline
+                Button {
+                    Task { await onSelectHost(candidate.hostId) }
+                } label: {
+                    let name = cleanHostName(candidate.displayName)
+                    let label = online
+                        ? name
+                        : "\(name) (\(L10n.cloudHostOffline.string))"
+                    if candidate.hostId == host?.hostId {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(verbatim: label)
+                    }
+                }
+            }
+        }
+
+        if !eligibleCloudHosts.isEmpty, let cloud {
+            Section(L10n.cloudDirectoryAvailableToConnect.key) {
+                ForEach(eligibleCloudHosts) { candidate in
+                    Button {
+                        Task { await cloud.connect(candidate) }
+                    } label: {
+                        Label(
+                            candidate.displayName.isEmpty ? candidate.shortHostId : candidate.displayName,
+                            systemImage: "plus.circle"
+                        )
+                    }
+                }
+            }
+        }
+
+        Section {
+            Button(action: onAddHost) {
+                Label(L10n.cloudPairSelfHosted.key, systemImage: "qrcode")
+            }
+        }
+    }
+
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if bridge.hosts.count > 1 {
+            if bridge.hosts.count > 1 || !eligibleCloudHosts.isEmpty {
                 Menu {
-                    ForEach(bridge.hosts) { candidate in
-                        Button {
-                            Task { await onSelectHost(candidate.hostId) }
-                        } label: {
-                            if candidate.hostId == host?.hostId {
-                                Label(candidate.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: candidate.displayName)
-                            }
-                        }
-                    }
+                    hostSwitcherMenuContent
                 } label: {
                     Image(systemName: "desktopcomputer")
                 }
                 .accessibilityLabel(Text(L10n.hostsPicker.key))
+                .accessibilityIdentifier("sessions.hostSwitcher")
             }
+
             if let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
+                    let remembered = SessionCreateMemory.load(hostId: host.hostId)
                     createContext = CreateContext(
                         hostId: host.hostId,
-                        agentId: nil,
-                        cwd: bridge.recentSessionFolders.compactMap(\.path).first
+                        agentId: remembered?.agentId,
+                        cwd: remembered?.cwd ?? bridge.recentSessionFolders.compactMap(\.path).first
                     )
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
+                .disabled(!isHostOnline)
                 .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
                 .accessibilityIdentifier("sessions.create")
             }
@@ -277,8 +472,6 @@ struct SessionListView: View {
             selectedId = "\(active.hostId)/\(active.sessionId)"
         }
     }
-
-
 }
 
 private struct CreateContext: Identifiable {

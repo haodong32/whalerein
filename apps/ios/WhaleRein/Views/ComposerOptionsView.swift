@@ -3,10 +3,16 @@ import WhaleReinMobile
 
 struct ComposerOptionsBar: View {
     let bridge: AppStateBridge
+    let hostId: String
+    let sessionId: String
     let open: () -> Void
 
     private var effective: EffectiveModelView? {
-        bridge.sessionManagement?.effectiveModel
+        guard let mgmt = bridge.sessionManagement,
+              mgmt.session?.hostId == hostId,
+              mgmt.session?.sessionId == sessionId
+        else { return nil }
+        return mgmt.effectiveModel
     }
 
     @ViewBuilder

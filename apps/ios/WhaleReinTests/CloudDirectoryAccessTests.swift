@@ -48,4 +48,29 @@ struct CloudDirectoryAccessTests {
         #expect(host(enrolled: true, eligible: true, access: "revoked").access == .unavailable)
         #expect(host(enrolled: true, eligible: true, access: "revocation_pending").access == .unavailable)
     }
+
+    @MainActor
+    @Test("landingRoute auto-opens or auto-connects a sole online host and shows picker otherwise")
+    func landingRouteDecisions() {
+        let onlineAuth = host(enrolled: true, eligible: true, access: "ready", online: true)
+        let onlineEligible = host(enrolled: false, eligible: true, access: "none", online: true)
+        let offlineHost = host(enrolled: true, eligible: true, access: "ready", online: false)
+
+        #expect(CloudSignInModel.landingRoute(for: [onlineAuth, offlineHost]) == .openAuthorized(onlineAuth))
+        #expect(CloudSignInModel.landingRoute(for: [onlineEligible, offlineHost]) == .autoConnect(onlineEligible))
+        #expect(CloudSignInModel.landingRoute(for: [onlineAuth, onlineEligible]) == .showPicker)
+        #expect(CloudSignInModel.landingRoute(for: [offlineHost]) == .showPicker)
+        #expect(CloudSignInModel.landingRoute(for: []) == .showPicker)
+    }
+
+    @Test("SessionCreateMemory persists per host and clears on sign-out")
+    func sessionCreateMemoryRoundTrip() {
+        SessionCreateMemory.clearAll()
+        SessionCreateMemory.save(hostId: "host-a", agentId: "dsh", cwd: "/tmp/a")
+        SessionCreateMemory.save(hostId: "host-b", agentId: "codex", cwd: "/tmp/b")
+        #expect(SessionCreateMemory.load(hostId: "host-a") == .init(agentId: "dsh", cwd: "/tmp/a"))
+        #expect(SessionCreateMemory.load(hostId: "host-b") == .init(agentId: "codex", cwd: "/tmp/b"))
+        SessionCreateMemory.clearAll()
+        #expect(SessionCreateMemory.load(hostId: "host-a") == nil)
+    }
 }

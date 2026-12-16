@@ -10,6 +10,10 @@ struct PendingQueueStrip: View {
     @State private var editingText = ""
 
     private var items: [QueueItemView] { bridge.conversation?.queue?.items ?? [] }
+    private var sessionKey: String {
+        guard let session = bridge.conversation?.session else { return "" }
+        return "\(session.hostId)/\(session.sessionId)"
+    }
     private var title: String {
         String(format: L10n.conversationQueueTitle.string, Int64(items.count))
     }
@@ -50,6 +54,15 @@ struct PendingQueueStrip: View {
         .padding(.vertical, 8)
         .liquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityIdentifier("queue.strip")
+        .onChange(of: sessionKey) { _, _ in
+            expanded = false
+            editingItem = nil
+        }
+        .onChange(of: items.map(\.itemId)) { _, itemIds in
+            if let editing = editingItem, !itemIds.contains(editing.itemId) {
+                editingItem = nil
+            }
+        }
         .sheet(item: $editingItem) { item in
             NavigationStack {
                 Form {
