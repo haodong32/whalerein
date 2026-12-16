@@ -45,6 +45,19 @@ type Registry struct {
 	// closedUsage keeps the final counters of connections that closed since
 	// the last drain, so a short-lived connection is still accounted.
 	closedUsage []UsageSample
+	// seqMu guards seqs only; it is never held while a presence frame is
+	// built or enqueued.
+	seqMu sync.Mutex
+	seqs  map[string]*presenceSeq
+}
+
+// presenceSeq orders the presence transitions of one principal. Its mutex is
+// held for one liveness re-read and the non-blocking enqueue that follows, so a
+// stale frame can never be delivered after a newer one.
+type presenceSeq struct {
+	mu     sync.Mutex
+	refs   int  // transitions holding or waiting for mu; guarded by Registry.seqMu
+	online bool // last published state; guarded by mu
 }
 
 func newRegistry() *Registry {
@@ -55,6 +68,7 @@ func newRegistry() *Registry {
 		hosts:        map[string]int{},
 		devices:      map[string]int{},
 		fences:       map[string]uint64{},
+		seqs:         map[string]*presenceSeq{},
 		subChanged:   make(chan struct{}),
 	}
 }
@@ -415,21 +429,97 @@ func (r *Registry) setInboundHandler(handler func(ServerMessage)) {
 	r.mu.Unlock()
 }
 
-// publishPresence emits the online transition of one principal. The body is a
-// single byte so the presence channel stays content-free. When a Device was
+// presenceKey identifies the principal whose connections drive one presence
+// state. It matches onlineLocked: a Host by HostID, a Device by DeviceID.
+func presenceKey(principal Principal) string {
+	switch principal.Kind {
+	case KindHost:
+		return string(KindHost) + "\x00" + principal.HostID
+	case KindDevice:
+		return string(KindDevice) + "\x00" + principal.DeviceID
+	}
+	return string(principal.Kind)
+}
+
+// liveLocked reports whether the principal has a connection whose socket is
+// still open. The caller must hold r.mu.
+func (r *Registry) liveLocked(principal Principal) bool {
+	for _, conn := range r.liveConnsOfKindLocked(principal.Kind) {
+		switch principal.Kind {
+		case KindHost:
+			if conn.principal.HostID == principal.HostID {
+				return true
+			}
+		case KindDevice:
+			if conn.principal.DeviceID == principal.DeviceID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// acquirePresenceSeq returns the locked sequencer of one principal.
+func (r *Registry) acquirePresenceSeq(principal Principal) (*presenceSeq, string) {
+	key := presenceKey(principal)
+	r.seqMu.Lock()
+	seq := r.seqs[key]
+	if seq == nil {
+		seq = &presenceSeq{}
+		r.seqs[key] = seq
+	}
+	seq.refs++
+	r.seqMu.Unlock()
+	seq.mu.Lock()
+	return seq, key
+}
+
+func (r *Registry) releasePresenceSeq(seq *presenceSeq, key string) {
+	seq.mu.Unlock()
+	r.seqMu.Lock()
+	seq.refs--
+	if seq.refs == 0 && !seq.online {
+		delete(r.seqs, key)
+	}
+	r.seqMu.Unlock()
+}
+
+// publishPresence emits one connectivity transition of a principal. The body is
+// a single byte so the presence channel stays content-free. When a Device was
 // bound to a Host via ?host_id=<id> at handshake time, its transition is also
 // delivered directly to that Host's live connections without requiring the Host
 // to send per-device SUBSCRIBE frames.
+//
+// Ordering: the transition re-reads the live-connection count and enqueues its
+// frames under the principal's sequencer, so a reconnect between a removal and
+// its delivery cannot produce an online frame followed by a stale offline one.
+// A principal is offline only when no live connection remains; removing one of
+// several publishes nothing. The registry lock is never held while publishing.
 func (r *Registry) publishPresence(principal Principal, online bool) {
-	if !online {
+	// The grant check reads the durable store, so it runs before the sequencer
+	// is taken. A transition that turns out to publish nothing wastes one check.
+	var grantOK bool
+	bound := principal.Kind == KindDevice && principal.HostID != "" && principal.DeviceID != ""
+	if bound {
 		r.mu.RLock()
-		stillOnline := r.onlineLocked(principal)
+		grantCheck := r.presenceGrant
 		r.mu.RUnlock()
-		if stillOnline {
-			return
-		}
+		grantOK = grantCheck != nil && grantCheck(principal.HostID, principal.DeviceID)
 	}
-	channels := presenceChannels(principal)
+
+	seq, key := r.acquirePresenceSeq(principal)
+	defer r.releasePresenceSeq(seq, key)
+
+	r.mu.RLock()
+	live := r.liveLocked(principal)
+	r.mu.RUnlock()
+	if live != online || seq.online == online {
+		// Either the state moved since the caller decided (the newer transition
+		// publishes it), or this state is already published.
+		return
+	}
+	seq.online = online
+
 	body := []byte{0}
 	if online {
 		body = []byte{1}
@@ -438,37 +528,28 @@ func (r *Registry) publishPresence(principal Principal, online bool) {
 	// Presence is best effort: a reliable frame is dropped, not retried, when a
 	// slow peer's queue is full. A reconnecting subscriber learns the current
 	// state from its next handshake rather than from a snapshot replay.
-	for _, channel := range channels {
+	for _, channel := range presenceChannels(principal) {
 		r.publish(channel, body, "", true, deadline)
 	}
-	if principal.Kind == KindDevice && principal.HostID != "" && principal.DeviceID != "" {
-		channel := DevicePresenceChannel(principal.DeviceID)
-		r.mu.RLock()
-		subscribed := r.channels[channel]
-		grantCheck := r.presenceGrant
-		var targets []*Conn
-		for conn := range r.conns {
-			if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
-				continue
-			}
-			if _, already := subscribed[conn]; already {
-				continue
-			}
-			targets = append(targets, conn)
+	if !bound || !grantOK {
+		return
+	}
+	channel := DevicePresenceChannel(principal.DeviceID)
+	r.mu.RLock()
+	subscribed := r.channels[channel]
+	var targets []*Conn
+	for conn := range r.conns {
+		if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
+			continue
 		}
-		r.mu.RUnlock()
-		if len(targets) == 0 {
-			return
+		if _, already := subscribed[conn]; already {
+			continue
 		}
-		// A bound Host may observe a Device's presence only while it still holds
-		// an active grant. The subscription path applies the same gate; this
-		// direct push needs it too.
-		if grantCheck == nil || !grantCheck(principal.HostID, principal.DeviceID) {
-			return
-		}
-		for _, conn := range targets {
-			conn.deliver(channel, body, "", true, deadline, 0)
-		}
+		targets = append(targets, conn)
+	}
+	r.mu.RUnlock()
+	for _, conn := range targets {
+		conn.deliver(channel, body, "", true, deadline, 0)
 	}
 }
 
