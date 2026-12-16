@@ -40,17 +40,14 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 	now := s.now()
 	var permission store.DeviceSession
 	if s.requireDeviceSession || (s.trust.SessionAuthorityRevision != "" && authorization.GetPrecondition() != "") {
-		digest, _ := ctx.Value(deviceSessionCredentialKey{}).([]byte)
-		if len(digest) != sha256.Size || s.deviceSessions == nil {
+		cred, _ := ctx.Value(deviceSessionCredentialKey{}).(deviceSessionCredential)
+		if len(cred.digest) != sha256.Size || s.deviceSessions == nil {
 			return nil, ErrAuthorizationMismatch
 		}
 		var err error
-		permission, err = s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrAuthorizationMismatch
-		}
+		permission, err = s.admitSessionPermit(ctx, cred.credential, cred.digest, now)
 		if err != nil {
-			return nil, mapStoreError(err)
+			return nil, err
 		}
 	}
 

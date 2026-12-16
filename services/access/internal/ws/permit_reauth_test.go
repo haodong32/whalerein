@@ -94,6 +94,10 @@ func (permitDeps) PublishAndAwait(context.Context, string, *whalereinv1.HostRequ
 
 func (permitDeps) HostPresence(string) (bool, bool) { return false, false }
 
+func (permitDeps) AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error {
+	return nil
+}
+
 func (permitDeps) RevokeDeviceSession(context.Context, string, int64) error { return nil }
 
 func (permitDeps) DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error) {

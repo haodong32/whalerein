@@ -167,7 +167,7 @@ func (proofSessionStore) DeviceSessionHosts(context.Context, store.DeviceSession
 	return map[string]bool{"host-1": true}, nil
 }
 
-func (s proofSessionStore) InstallDeviceSession(context.Context, store.DeviceSession) error {
+func (s proofSessionStore) AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error {
 	return nil
 }
 func (s proofSessionStore) RevokeDeviceSession(context.Context, string, int64) error { return nil }

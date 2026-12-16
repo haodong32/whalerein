@@ -478,7 +478,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return fmt.Errorf("revocation channel: %w", err)
 		}
-		authService.ConfigureSessionPermits(externalService, revocationClient)
+		externalService.ConfigureRevocationFreshness(revocationClient)
+		authService.ConfigureSessionPermits(externalPermitAdmitter{service: externalService}, revocationClient)
 		if revocationClient != nil && externalService != nil {
 			revocationClient.SetCommandApplier(externalService, controlClient.Trigger)
 		}
@@ -758,6 +759,28 @@ func (g hostDeviceGrants) HostHasDeviceGrant(ctx context.Context, hostID, device
 		return ws.ErrForbidden
 	}
 	return nil
+}
+
+// externalPermitAdmitter bridges external.Service's single App-session permit
+// admission path onto auth.SessionPermitAdmitter without coupling internal/auth
+// to internal/external.
+type externalPermitAdmitter struct {
+	service interface {
+		AdmitSessionPermit(ctx context.Context, token string) (store.DeviceSession, error)
+	}
+}
+
+func (a externalPermitAdmitter) AdmitSessionPermit(ctx context.Context, token string) (store.DeviceSession, error) {
+	permission, err := a.service.AdmitSessionPermit(ctx, token)
+	if err != nil {
+		if errors.Is(err, external.ErrAuthorizationMismatch) ||
+			errors.Is(err, external.ErrAuthorizationSignature) ||
+			errors.Is(err, external.ErrAuthorizationExpired) {
+			return store.DeviceSession{}, auth.ErrUnauthorized
+		}
+		return store.DeviceSession{}, auth.ErrUnavailable
+	}
+	return permission, nil
 }
 
 // wsAuthService is the authentication surface the WebSocket transport needs.

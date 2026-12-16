@@ -19,6 +19,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/meter"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
@@ -92,6 +93,47 @@ func TestWSAuthAdapterMapsTransportErrors(t *testing.T) {
 	service.hostErr = auth.ErrUnauthorized
 	if _, err := adapter.AuthenticateHost(context.Background(), "h", "credential"); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("terminal Host error = %v", err)
+	}
+}
+
+type fakeExternalPermitService struct {
+	session store.DeviceSession
+	err     error
+}
+
+func (f *fakeExternalPermitService) AdmitSessionPermit(context.Context, string) (store.DeviceSession, error) {
+	return f.session, f.err
+}
+
+// TestExternalPermitAdmitterMapsErrors proves external permit admission maps
+// terminal authorization refusals to auth.ErrUnauthorized and transient
+// enforcement/store errors to auth.ErrUnavailable.
+func TestExternalPermitAdmitterMapsErrors(t *testing.T) {
+	want := store.DeviceSession{ID: "session-1", DeviceID: "device-1"}
+	svc := &fakeExternalPermitService{session: want}
+	adapter := externalPermitAdmitter{service: svc}
+	got, err := adapter.AdmitSessionPermit(context.Background(), "token")
+	if err != nil || got.ID != want.ID {
+		t.Fatalf("admit success = %+v, %v", got, err)
+	}
+	for _, terminal := range []error{
+		external.ErrAuthorizationMismatch,
+		external.ErrAuthorizationSignature,
+		external.ErrAuthorizationExpired,
+	} {
+		svc.err = terminal
+		if _, err := adapter.AdmitSessionPermit(context.Background(), "token"); !errors.Is(err, auth.ErrUnauthorized) {
+			t.Fatalf("terminal %v mapped to %v, want ErrUnauthorized", terminal, err)
+		}
+	}
+	for _, transient := range []error{
+		external.ErrEnforcementUnavailable,
+		errors.New("sqlite busy"),
+	} {
+		svc.err = transient
+		if _, err := adapter.AdmitSessionPermit(context.Background(), "token"); !errors.Is(err, auth.ErrUnavailable) {
+			t.Fatalf("transient %v mapped to %v, want ErrUnavailable", transient, err)
+		}
 	}
 }
 

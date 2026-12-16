@@ -17,37 +17,20 @@ type managedAuthFixture struct {
 	err    error
 }
 
-// permitVerifierFixture returns the verified claims for the test token.
-type permitVerifierFixture struct {
+// permitAdmitterFixture returns the admitted session for the test token.
+type permitAdmitterFixture struct {
 	permit store.DeviceSession
 	err    error
 }
 
-func (f *permitVerifierFixture) VerifySessionPermit(token string, _ time.Time) (store.DeviceSession, error) {
+func (f *permitAdmitterFixture) AdmitSessionPermit(_ context.Context, token string) (store.DeviceSession, error) {
 	if f.err != nil {
 		return store.DeviceSession{}, f.err
 	}
 	if token != "session token" {
-		return store.DeviceSession{}, errors.New("permit does not match this service")
+		return store.DeviceSession{}, ErrUnauthorized
 	}
 	return f.permit, nil
-}
-
-// freshnessFixture reports a proven-current revocation cursor.
-type freshnessFixture struct{ fresh bool }
-
-func (f freshnessFixture) Fresh(time.Time) bool { return f.fresh }
-
-func (f *managedAuthFixture) AdmitDeviceSession(_ context.Context, permit store.DeviceSession, _ time.Time) error {
-	f.permit = permit
-	return f.err
-}
-
-func (f *managedAuthFixture) DeviceSessionByCredential(_ context.Context, digest []byte, _ time.Time) (store.DeviceSession, error) {
-	if !bytes.Equal(digest, f.permit.CredentialHash) {
-		return store.DeviceSession{}, store.ErrNotFound
-	}
-	return f.permit, f.err
 }
 
 func (f *managedAuthFixture) ActiveDeviceSession(_ context.Context, id string, _ time.Time) (store.DeviceSession, error) {
@@ -98,9 +81,9 @@ func TestManagedAuthorizationScopesDeviceAccess(t *testing.T) {
 		},
 		hosts: map[string]bool{"eligible": true},
 	}
+	admitter := &permitAdmitterFixture{permit: fixture.permit}
 	service.sessions = fixture
-	service.permits = &permitVerifierFixture{permit: fixture.permit}
-	service.revocations = freshnessFixture{fresh: true}
+	service.ConfigureSessionPermits(admitter, nil)
 	service.cfg.SessionAuthorityRevision = "revision"
 	service.cfg.RequireDeviceSession = true
 	for _, id := range []string{"eligible", "unrelated"} {
@@ -125,21 +108,17 @@ func TestManagedAuthorizationScopesDeviceAccess(t *testing.T) {
 		len(hosts) != 1 || hosts[0].HostID != "eligible" {
 		t.Fatalf("hosts=%+v truncated=%v err=%v", hosts, truncated, err)
 	}
-	// A node that cannot prove its revocation cursor is current refuses the
-	// connection instead of admitting a possibly revoked session.
-	service.revocations = freshnessFixture{fresh: false}
+	// Transient permit-admission failures (stale revocation cursor or store outage)
+	// stay retryable; terminal rejections become ErrUnauthorized.
+	admitter.err = ErrUnavailable
 	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("stale revocation cursor admitted a session: %v", err)
+		t.Fatalf("transient admitter failure = %v, want ErrUnavailable", err)
 	}
-	service.revocations = freshnessFixture{fresh: true}
-	fixture.err = errors.New("database unavailable")
-	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("store failure classification: %v", err)
-	}
-	fixture.err = store.ErrPairingFenced
+	admitter.err = errors.New("revoked or fenced")
 	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("fenced session classification: %v", err)
+		t.Fatalf("terminal admitter failure = %v, want ErrUnauthorized", err)
 	}
+	admitter.err = nil
 	fixture.err = errors.New("database unavailable")
 	if _, _, err := service.ListHosts(ctx, identity, 10, 0); !errors.Is(err, fixture.err) {
 		t.Fatalf("list store failure classification: %v", err)

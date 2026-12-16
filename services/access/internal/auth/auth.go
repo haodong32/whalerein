@@ -81,14 +81,17 @@ type Store interface {
 	Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error)
 }
 
-// PermitVerifier validates the signed App-session permit a client presents.
-// Access never asks Cloud to admit a connection.
-type PermitVerifier interface {
-	VerifySessionPermit(token string, now time.Time) (store.DeviceSession, error)
+// SessionPermitAdmitter verifies a client-presented App-session permit,
+// checks local revocation cursor freshness and persists the verified claims
+// in the local session store. External mode owns this path.
+// Terminal rejections return ErrUnauthorized; transient failures (stale
+// revocation cursor, store outage) return ErrUnavailable.
+type SessionPermitAdmitter interface {
+	AdmitSessionPermit(ctx context.Context, token string) (store.DeviceSession, error)
 }
 
 // RevocationFreshness proves this node's revocation cursor is current. A node
-// that cannot prove freshness refuses new managed sessions.
+// that cannot prove freshness refuses Host WebSocket reconnects.
 type RevocationFreshness interface {
 	Fresh(now time.Time) bool
 }
@@ -150,7 +153,7 @@ type Config struct {
 type Dependencies struct {
 	Store       Store
 	Sessions    DeviceSessionStore
-	Permits     PermitVerifier
+	Permits     SessionPermitAdmitter
 	Revocations RevocationFreshness
 	Admission   Admission
 	Enforcer    RevocationEnforcer
@@ -167,7 +170,7 @@ type Dependencies struct {
 type Service struct {
 	store       Store
 	sessions    DeviceSessionStore
-	permits     PermitVerifier
+	permits     SessionPermitAdmitter
 	revocations RevocationFreshness
 	admission   Admission
 	enforcer    RevocationEnforcer
@@ -230,10 +233,11 @@ func New(deps Dependencies) (*Service, error) {
 	}, nil
 }
 
-// ConfigureSessionPermits installs the local permit verifier and the revocation
-// freshness gate. It runs during startup, before any listener accepts work.
-func (s *Service) ConfigureSessionPermits(verifier PermitVerifier, freshness RevocationFreshness) {
-	s.permits = verifier
+// ConfigureSessionPermits installs the external App-session permit admitter and
+// the revocation freshness gate for Host reconnects. It runs during startup,
+// before any listener accepts work.
+func (s *Service) ConfigureSessionPermits(admitter SessionPermitAdmitter, freshness RevocationFreshness) {
+	s.permits = admitter
 	s.revocations = freshness
 }
 
@@ -273,34 +277,12 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 		return Identity{}, ErrUnauthorized
 	}
 	if s.permits != nil {
-		if s.revocations != nil && !s.revocations.Fresh(s.now()) {
-			return Identity{}, ErrUnavailable
-		}
-		permission, err := s.permits.VerifySessionPermit(token, s.now())
+		permission, err := s.permits.AdmitSessionPermit(ctx, token)
 		if err != nil {
-			return Identity{}, ErrUnauthorized
-		}
-		if s.sessions == nil {
-			return Identity{}, ErrUnauthorized
-		}
-		// The verified claims are cached once per permit; repeated requests with
-		// the same permit are a read, not a write. A store failure is an
-		// infrastructure error (retryable), not proof that the credential is bad.
-		current, err := s.sessions.DeviceSessionByCredential(ctx, permission.CredentialHash, s.now())
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) {
-				return Identity{}, ErrUnauthorized
-			}
-			return Identity{}, ErrUnavailable
-		}
-		if err != nil || current.ID != permission.ID || current.DeviceID != permission.DeviceID ||
-			current.Revision != permission.Revision {
-			if err := s.sessions.AdmitDeviceSession(ctx, permission, s.now()); err != nil {
-				if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
-					return Identity{}, ErrUnauthorized
-				}
+			if errors.Is(err, ErrUnavailable) {
 				return Identity{}, ErrUnavailable
 			}
+			return Identity{}, ErrUnauthorized
 		}
 		return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID, ExpiresAt: permission.ExpiresAt}, nil
 	}

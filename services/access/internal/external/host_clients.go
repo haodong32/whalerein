@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"time"
 
@@ -136,8 +137,14 @@ func (s *Service) RegisterSessionProof(ctx context.Context, sessionID, credentia
 	if err != nil {
 		return ErrAuthorizationMismatch
 	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
-	if err != nil || permission.ID != sessionID || permission.DeviceID != proof.GetDeviceId() ||
+	permission, err := s.admitSessionPermit(ctx, credential, digest, now)
+	if err != nil {
+		if errors.Is(err, ErrEnforcementUnavailable) {
+			return err
+		}
+		return ErrAuthorizationMismatch
+	}
+	if permission.ID != sessionID || permission.DeviceID != proof.GetDeviceId() ||
 		permission.AuthorityRevision != s.trust.SessionAuthorityRevision ||
 		len(permission.ProofPublicKey) != ed25519.PublicKeySize {
 		return ErrAuthorizationMismatch
@@ -267,8 +274,14 @@ func (s *Service) RelayAuthority(ctx context.Context, credential string, authori
 	if err != nil {
 		return ErrAuthorizationMismatch
 	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
-	if err != nil || permission.ID != authority.GetSessionId() || permission.DeviceID != authority.GetDeviceId() ||
+	permission, err := s.admitSessionPermit(ctx, credential, digest, now)
+	if err != nil {
+		if errors.Is(err, ErrEnforcementUnavailable) {
+			return err
+		}
+		return ErrAuthorizationMismatch
+	}
+	if permission.ID != authority.GetSessionId() || permission.DeviceID != authority.GetDeviceId() ||
 		permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
 		return ErrAuthorizationMismatch
 	}

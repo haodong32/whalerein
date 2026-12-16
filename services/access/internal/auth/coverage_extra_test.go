@@ -22,36 +22,44 @@ func TestTokenEqualEmptyAndAdminConfiguration(t *testing.T) {
 	}
 }
 
-// TestConfigureSessionPermitsRequiresTheSessionStore proves the startup wiring
-// installs the verifier and that a verified permit without a local session store
-// fails closed instead of trusting the permit alone.
-func TestConfigureSessionPermitsRequiresTheSessionStore(t *testing.T) {
-	service, _, _, _ := newService(t)
+// TestConfigureSessionPermitsDelegatesClassification proves the startup wiring
+// installs the external permit admitter and preserves retryable vs terminal
+// error classification.
+func TestConfigureSessionPermitsDelegatesClassification(t *testing.T) {
 	permit := store.DeviceSession{
 		ID: "session-1", DeviceID: "device-1", CredentialHash: HashToken("permit"),
 		Revision: 1, ExpiresAt: time.Now().Add(time.Minute),
 	}
-	service.ConfigureSessionPermits(&permitVerifierFixture{permit: permit}, freshnessFixture{fresh: true})
-	if _, err := service.AuthenticateDeviceToken(context.Background(), "session token"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("permit without a session store error = %v", err)
+	for name, test := range map[string]struct {
+		admitErr error
+		want     error
+	}{
+		"ok":        {nil, nil},
+		"rejected":  {ErrUnauthorized, ErrUnauthorized},
+		"transient": {ErrUnavailable, ErrUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, _, _, _ := newService(t)
+			service.ConfigureSessionPermits(&permitAdmitterFixture{permit: permit, err: test.admitErr}, nil)
+			identity, err := service.AuthenticateDeviceToken(context.Background(), "session token")
+			if test.want == nil {
+				if err != nil || identity.SessionID != "session-1" || identity.DeviceID != "device-1" {
+					t.Fatalf("identity=%+v err=%v", identity, err)
+				}
+				return
+			}
+			if !errors.Is(err, test.want) {
+				t.Fatalf("admit failure error = %v, want %v", err, test.want)
+			}
+		})
 	}
 }
 
 type admitFailureSessions struct {
-	lookupErr error
-	admitErr  error
 	permit    store.DeviceSession
 	activeErr error
 	hosts     map[string]bool
 	pageErr   error
-}
-
-func (f *admitFailureSessions) AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error {
-	return f.admitErr
-}
-
-func (f *admitFailureSessions) DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error) {
-	return store.DeviceSession{}, f.lookupErr
 }
 
 func (f *admitFailureSessions) ActiveDeviceSession(context.Context, string, time.Time) (store.DeviceSession, error) {
@@ -64,34 +72,6 @@ func (f *admitFailureSessions) DeviceSessionHosts(context.Context, store.DeviceS
 
 func (f *admitFailureSessions) ListDeviceSessionHostsPage(context.Context, store.DeviceSession, int, int) ([]store.Host, error) {
 	return nil, f.pageErr
-}
-
-// TestAdmitDeviceSessionFailuresAreClassified proves a fenced/ended session is
-// terminal while a store failure stays retryable.
-func TestAdmitDeviceSessionFailuresAreClassified(t *testing.T) {
-	permit := store.DeviceSession{
-		ID: "session-1", DeviceID: "device-1", CredentialHash: HashToken("permit"),
-		Revision: 1, ExpiresAt: time.Now().Add(time.Minute),
-	}
-	for name, test := range map[string]struct {
-		admitErr error
-		want     error
-	}{
-		"ended":     {store.ErrDeviceSessionEnded, ErrUnauthorized},
-		"fenced":    {store.ErrPairingFenced, ErrUnauthorized},
-		"missing":   {store.ErrNotFound, ErrUnauthorized},
-		"transient": {errors.New("db down"), ErrUnavailable},
-	} {
-		t.Run(name, func(t *testing.T) {
-			service, _, _, _ := newService(t)
-			service.ConfigureSessionPermits(&permitVerifierFixture{permit: permit}, freshnessFixture{fresh: true})
-			service.sessions = &admitFailureSessions{lookupErr: store.ErrNotFound, admitErr: test.admitErr}
-			_, err := service.AuthenticateDeviceToken(context.Background(), "session token")
-			if !errors.Is(err, test.want) {
-				t.Fatalf("admit failure error = %v, want %v", err, test.want)
-			}
-		})
-	}
 }
 
 // TestAuthorityDenialAndHostScopeFailures covers the typed denial rendering and

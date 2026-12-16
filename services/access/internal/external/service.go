@@ -126,6 +126,7 @@ type Dependencies struct {
 type Service struct {
 	deviceSessions       DeviceSessionStore
 	sessionEnforcer      DeviceSessionEnforcer
+	revocationFreshness  RevocationFreshness
 	requireDeviceSession bool
 
 	trust              Trust
