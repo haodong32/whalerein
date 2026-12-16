@@ -236,13 +236,19 @@ func TestSubmitRejectsNonCommandKind(t *testing.T) {
 	}
 }
 
-func TestSubmitRejectsDeniedAuthorityAndQuota(t *testing.T) {
+func TestSubmitSeparatesDeniedAuthorityFromQuota(t *testing.T) {
+	// A lost Host authority stays a terminal rejected receipt, which Core maps
+	// to a forbidden error. An active quota block is cost protection and must
+	// answer with the retryable receipt status instead, so the client keeps its
+	// Device authorization and retries after the block lifts.
 	for name, test := range map[string]struct {
-		authn *fakeAuth
-		quota *fakeQuota
+		authn       *fakeAuth
+		quota       *fakeQuota
+		wantReceipt bool
+		wantStatus  uint32
 	}{
-		"authority": {authn: &fakeAuth{err: errors.New("revoked")}},
-		"quota":     {authn: &fakeAuth{}, quota: &fakeQuota{blocked: true}},
+		"authority": {authn: &fakeAuth{err: errors.New("revoked")}, wantReceipt: true},
+		"quota":     {authn: &fakeAuth{}, quota: &fakeQuota{blocked: true}, wantStatus: ReplyUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reqs := &fakeRequests{}
@@ -252,8 +258,20 @@ func TestSubmitRejectsDeniedAuthorityAndQuota(t *testing.T) {
 			if reqs.submits != 0 {
 				t.Fatalf("submits = %d", reqs.submits)
 			}
-			if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
-				t.Fatalf("receipts = %+v", pub.receipts)
+			if test.wantReceipt {
+				if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+					t.Fatalf("receipts = %+v", pub.receipts)
+				}
+				if len(pub.receiptErrors) != 0 {
+					t.Fatalf("authority denial published a retryable status: %v", pub.receiptErrors)
+				}
+				return
+			}
+			if len(pub.receipts) != 0 {
+				t.Fatalf("quota block published a rejected receipt: %+v", pub.receipts)
+			}
+			if len(pub.receiptErrors) != 1 || pub.receiptErrors[0] != test.wantStatus {
+				t.Fatalf("quota receipt status = %v, want [%d]", pub.receiptErrors, test.wantStatus)
 			}
 		})
 	}
@@ -550,7 +568,8 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		})
 	}
 
-	// A quota read error logs and fails open, while a blocked workspace rejects.
+	// A quota read error logs and fails open, while a blocked workspace keeps
+	// the request lane retryable instead of denying authority.
 	quotaErr := &fakeQuota{err: errors.New("db down")}
 	pub = &fakePublisher{}
 	lane = newLane(&fakeAuth{}, &fakeRequests{receipt: &whalereinv1.RequestReceipt{RequestId: testReq, Status: whalereinv1.OnlineStatus_received}}, quotaErr, pub)
@@ -566,8 +585,8 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		t.Fatalf("failed receipt publish = %+v", pub.receipts)
 	}
 
-	// Read: a malformed correlation is dropped, a blocked workspace is refused,
-	// and a failed publisher is logged.
+	// Read: a malformed correlation is dropped, a blocked workspace is refused
+	// retryably, and a failed publisher is logged.
 	lane = newLane(&fakeAuth{}, &fakeRequests{}, nil, &fakePublisher{})
 	lane.State(context.Background(), ws.ServerMessage{
 		Channel:     ws.DeviceReadChannel(testHost, testDevice),
@@ -581,7 +600,7 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
 		Correlation: testReq,
 	})
-	if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyForbidden {
+	if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyUnavailable {
 		t.Fatalf("blocked read status = %+v", pub.stateErrors)
 	}
 	pub = &fakePublisher{err: errors.New("peer gone")}
@@ -596,7 +615,7 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 	}
 
 	// Heartbeat: a malformed correlation is dropped and a blocked workspace is
-	// refused before the lease is renewed.
+	// refused retryably before the lease is renewed.
 	lane = newLane(&fakeAuth{}, &fakeRequests{}, nil, &fakePublisher{})
 	lane.Renew(context.Background(), ws.ServerMessage{
 		Channel:   ws.DeviceHeartbeatChannel(testHost, testDevice),
@@ -610,7 +629,7 @@ func TestRequestLaneValidationQuotaAndPublishFailures(t *testing.T) {
 		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
 		Correlation: testReq,
 	})
-	if reqs.renewed != 0 || len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
+	if reqs.renewed != 0 || len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyUnavailable {
 		t.Fatalf("blocked heartbeat renewed=%d status=%+v", reqs.renewed, pub.ackStatuses)
 	}
 	pub = &fakePublisher{err: errors.New("peer gone")}

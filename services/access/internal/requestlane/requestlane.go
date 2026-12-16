@@ -133,7 +133,10 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		return
 	}
 	if s.blocked(ctx, publisher.DeviceID, parsed.HostID) {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		// A quota block rejects this submission but never the Device's
+		// authority, so it answers with the retryable receipt status instead
+		// of a rejected receipt (which Core maps to a terminal forbidden).
+		s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable)
 		return
 	}
 	receipt, err := s.deps.Requests.SubmitReceipt(ctx, requests.SubmitInput{
@@ -188,7 +191,7 @@ func (s *Service) State(ctx context.Context, message ws.ServerMessage) {
 		return
 	}
 	if s.blocked(ctx, publisher.DeviceID, hostID) {
-		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, ReplyForbidden)
+		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, ReplyUnavailable)
 		return
 	}
 	state, err := s.deps.Requests.ReleaseState(ctx, publisher.DeviceID, publisher.SessionID, requestID, s.deps.MaxBodyBytes)
@@ -225,7 +228,7 @@ func (s *Service) Renew(ctx context.Context, message ws.ServerMessage) {
 		return
 	}
 	if s.blocked(ctx, publisher.DeviceID, hostID) {
-		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, ReplyForbidden)
+		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, ReplyUnavailable)
 		return
 	}
 	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
@@ -320,6 +323,13 @@ func (s *Service) admit(message ws.ServerMessage, verb string) (ws.ParsedChannel
 
 // blocked applies the relay quota check with the same fail-open rule as HTTP:
 // a local read error is not an authorization denial.
+//
+// A block is cost protection, not a credential or grant decision, so the lanes
+// report it as retryable infrastructure (ReplyUnavailable, 503). This mirrors
+// the HTTP lane, where an exhausted workspace answers 429 quota_exhausted and
+// keeps its pairing, while only lost authority answers 403. Reusing
+// ReplyForbidden here would make a quota-blocked read or heartbeat look like a
+// revoked Device to Core.
 func (s *Service) blocked(ctx context.Context, deviceID, hostID string) bool {
 	if s.deps.Quota == nil {
 		return false
