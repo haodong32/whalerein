@@ -230,6 +230,14 @@ func TestRelayAuthorityForwardsOnlyAnAuthorityBoundToTheLiveSession(t *testing.T
 	if err := service.RelayAuthority(context.Background(), token, authority); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("failed Host result error = %v", err)
 	}
+	// An offline/unacknowledged Host transport error surfaces as enforcement
+	// unavailable (HTTP 503) rather than leaking as an unclassified HTTP 500.
+	probe.answer = func(_ *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
+		return nil, errors.New("publish host request: ws: reliable publish was not acknowledged")
+	}
+	if err := service.RelayAuthority(context.Background(), token, authority); !errors.Is(err, ErrEnforcementUnavailable) {
+		t.Fatalf("transport publish error = %v, want ErrEnforcementUnavailable", err)
+	}
 }
 
 func TestSessionRevocationAndPairingStatusUseTheDurableFence(t *testing.T) {
