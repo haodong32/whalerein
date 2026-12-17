@@ -222,6 +222,7 @@ impl Core {
             attachments: Arc::new(crate::attachments::Downloads::new()),
             source_catalogs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             authority_deliveries: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            authority_delivery_locks: Arc::new(Mutex::new(std::collections::HashMap::new())),
             instance,
             platform_roots: platform_roots.map(Arc::new),
             http_pool: Arc::new(Mutex::new(None)),
