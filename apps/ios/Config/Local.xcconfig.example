@@ -1,0 +1,12 @@
+// Personal signing settings for the WhaleRein app target.
+//
+// `./repo generate ios` copies this file to Config/Local.xcconfig on first use.
+// That copy is git-ignored, so every developer keeps their own development team
+// and no Apple team identifier reaches the shared project or its history.
+//
+// Set the team identifier from `security find-identity -v -p codesigning` or
+// from Xcode's Signing & Capabilities editor, then rerun `./repo generate ios`.
+// Simulator and Mac Catalyst builds ignore these values.
+
+// DEVELOPMENT_TEAM = ABCDE12345
+// PRODUCT_BUNDLE_IDENTIFIER = com.example.whalerein

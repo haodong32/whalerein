@@ -197,15 +197,29 @@ def ios_build_selected(root: Path, paths: list[str]) -> bool:
     return any(_matches(path, inputs) for path in paths)
 
 
-def ios_matrix(suite: str = "") -> dict:
-    """The native iOS job matrix for a workflow dispatch suite.
+def ios_light(event: str, action: str, label: str) -> bool:
+    """Whether the event takes the pull-request matrix.
 
+    A pull request keeps the unit plan, which also builds the Release
+    configuration for the surface scan; a ``run-full-ci`` label event asks for
+    the full suite instead.
+    """
+    return event == "pull_request" and (action != "labeled" or label != "run-full-ci")
+
+
+def ios_matrix(suite: str = "", light: bool = False) -> dict:
+    """The native iOS job matrix for a workflow dispatch suite or pull request.
+
+    The light matrix keeps the unit plan only. That plan compiles the Release
+    configuration for the surface scan, which no Debug-only run ever compiles.
     The stack integration plan has its own job and runner, so it is never part
     of the native unit/UI matrix.
     """
     if suite == "integration":
         return {"include": []}
     jobs = [{"name": "unit", "target": "ios-unit", "shard": ""}]
+    if light:
+        return {"include": jobs}
     if suite == "smoke":
         jobs.append({"name": "smoke", "target": "ios-ui-smoke", "shard": ""})
     elif suite != "unit":
@@ -228,8 +242,11 @@ def ios_changes(
     root: Path, event: str, action: str, label: str, suite: str, paths: list[str]
 ) -> tuple[bool, bool]:
     """Return ``(build, integration)`` for the iOS workflow event."""
-    if event == "pull_request" and (action != "labeled" or label != "run-full-ci"):
-        return False, False
+    if ios_light(event, action, label):
+        # A pull request that touches iOS sources still builds and tests the
+        # unit plan, so Debug-only code cannot merge into a Release
+        # configuration that does not compile.
+        return ios_build_selected(root, paths), False
     if event in ("pull_request", "merge_group"):
         build = ios_build_selected(root, paths)
     elif event in ("workflow_dispatch", "schedule", "push"):
@@ -376,7 +393,8 @@ def main() -> None:
         build, integration = ios_changes(
             root, args.event, args.action, args.label, args.suite, paths
         )
-        matrix = ios_matrix(args.suite) if build else {"include": []}
+        light = ios_light(args.event, args.action, args.label)
+        matrix = ios_matrix(args.suite, light=light) if build else {"include": []}
         print("build=" + str(build).lower())
         print("integration=" + str(integration).lower())
         print("matrix=" + json.dumps(matrix, separators=(",", ":")))

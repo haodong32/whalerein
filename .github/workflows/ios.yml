@@ -1,7 +1,9 @@
 name: iOS
 
-# Ordinary PR pushes only report the lightweight iOS gate. Heavy verification
-# runs on the run-full-ci label event, main, merge queue, nightly or dispatch.
+# Every PR revision reports the required iOS gate. A PR that touches iOS
+# sources runs the unit plan, which also compiles the Release configuration for
+# the surface scan; the UI shards and the iOS 18 unit job run on the run-full-ci
+# label event, main, merge queue, nightly or dispatch.
 
 on:
   # No path filter: the `iOS gate` check is required on main, so every PR
@@ -63,7 +65,6 @@ jobs:
       matrix: ${{ steps.diff.outputs.matrix }}
     steps:
       - name: Check out the merge revision
-        if: github.event_name != 'pull_request' || (github.event.action == 'labeled' && github.event.label.name == 'run-full-ci')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -78,17 +79,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = pull_request ] && { [ "$ACTION" != labeled ] || [ "$LABEL" != run-full-ci ]; }; then
-            {
-              echo 'build=false'
-              echo 'integration=false'
-              echo 'matrix={"include":[]}'
-            } >> "$GITHUB_OUTPUT"
-            echo 'iOS verification not requested: add run-full-ci to test this revision.'
-            exit 0
-          fi
           # The helper owns the path filter, matrix selection and the
-          # scheduled/manual stack integration decision.
+          # scheduled/manual stack integration decision, including the unit
+          # plan a pull request runs so the Release configuration is compiled.
           python3 tools/repo/src/repo/ci.py ios-plan \
             --event "${EVENT:-}" \
             --action "${ACTION:-}" \
