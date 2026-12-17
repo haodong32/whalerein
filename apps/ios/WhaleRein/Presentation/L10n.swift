@@ -156,15 +156,9 @@ enum L10nKey: String, CaseIterable, Sendable {
     case cloudSettingsTitle = "cloud.settingsTitle"
     case cloudSignedOut = "cloud.signedOut"
     case settingsTitle = "settings.title"
-    case settingsAbout = "settings.about"
     case settingsCoreRevision = "settings.coreRevision"
     case settingsAppVersion = "settings.appVersion"
-    case settingsLanguage = "settings.language"
-    case settingsLanguageNote = "settings.languageNote"
-    case settingsLogs = "settings.logs"
-    case settingsExportLogs = "settings.exportLogs"
     case settingsExportLogsNote = "settings.exportLogsNote"
-    case settingsShareLogs = "settings.shareLogs"
     case settingsForget = "settings.forget"
     case settingsForgetConfirm = "settings.forgetConfirm"
     case settingsRevoke = "settings.revoke"
@@ -354,7 +348,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationForkFailedTitle = "conversation.fork.failedTitle"
     case conversationForkRefresh = "conversation.fork.refresh"
     case settingsConnectedComputersFooter = "settings.connectedComputers.footer"
-    case settingsBrandFooter = "settings.brand.footer"
     case modelProviderFailed = "model.providerFailed"
 
     var key: LocalizedStringKey { LocalizedStringKey(rawValue) }
@@ -443,22 +436,18 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationAttachmentPreview = "conversation.attachment.preview"
     case conversationAttachmentCopy = "conversation.attachment.copy"
     case settingsAccountGroup = "settings.group.account"
-    case settingsReadingGroup = "settings.group.reading"
     case settingsSupportGroup = "settings.group.support"
-    case settingsSecurityGroup = "settings.group.security"
     case settingsRunningDelivery = "settings.runningDelivery"
     case settingsRunningDeliveryQueue = "settings.runningDelivery.queue"
     case settingsRunningDeliverySteer = "settings.runningDelivery.steer"
     case settingsRunningDeliveryNote = "settings.runningDelivery.note"
     case settingsDeveloper = "settings.developer"
-    case settingsAccountEnvironment = "settings.account.environment"
     case onboardingConnectSelfHosted = "onboarding.connectSelfHosted"
     case onboardingConnectSelfHostedNote = "onboarding.connectSelfHostedNote"
     case onboardingManualPairing = "onboarding.manualPairing"
     case settingsConnectedComputers = "settings.connectedComputers"
     case conversationResponding = "conversation.responding"
     case conversationQuotaTitle = "conversation.quotaTitle"
-    case settingsExportDiagnostics = "settings.exportDiagnostics"
     case sessionsCollapseFolder = "sessions.folder.collapse"
     case sessionsExpandFolder = "sessions.folder.expand"
     case conversationMessageSelectText = "conversation.message.selectText"
@@ -469,6 +458,28 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationQuestionCancelled = "conversation.question.cancelled"
     case conversationQuestionNotSelected = "conversation.question.notSelected"
     case conversationToolFallback = "conversation.tool.fallback"
+
+    // Settings information architecture: preferences group, service mode and
+    // device-management secondary pages, support/logs page and sign-out alert.
+    case settingsGroupPreferences = "settings.group.preferences"
+    case settingsServiceModeRow = "settings.serviceMode"
+    case settingsServiceModeTitle = "settings.serviceMode.title"
+    case settingsServiceModeNote = "settings.serviceMode.note"
+    case settingsComputersEmpty = "settings.computers.empty"
+    case settingsSupportTitle = "settings.support.title"
+    case settingsSupportDiagnosticsSection = "settings.support.diagnostics"
+    case settingsSupportDiagnosticsNote = "settings.support.diagnosticsNote"
+    case settingsSupportLogsSection = "settings.support.logs"
+    case settingsSupportLogsNote = "settings.support.logsNote"
+    case settingsSupportExportLogs = "settings.support.exportLogs"
+    case settingsExportLogsFailed = "settings.exportLogs.failed"
+    case settingsDeviceManagement = "settings.deviceManagement"
+    case settingsDeviceManagementResetSection = "settings.deviceManagement.reset"
+    case settingsDeviceManagementRevokeSection = "settings.deviceManagement.revoke"
+    case settingsForgetNote = "settings.forgetNote"
+    case settingsRevokeNote = "settings.revokeNote"
+    case settingsSignOutConfirmTitle = "settings.signOut.confirmTitle"
+    case settingsSignOutConfirmMessage = "settings.signOut.confirmMessage"
 }
 
 extension L10nKey {
@@ -629,15 +640,9 @@ enum L10n {
     static let cloudSettingsTitle = L10nKey.cloudSettingsTitle
     static let cloudSignedOut = L10nKey.cloudSignedOut
     static let settingsTitle = L10nKey.settingsTitle
-    static let settingsAbout = L10nKey.settingsAbout
     static let settingsCoreRevision = L10nKey.settingsCoreRevision
     static let settingsAppVersion = L10nKey.settingsAppVersion
-    static let settingsLanguage = L10nKey.settingsLanguage
-    static let settingsLanguageNote = L10nKey.settingsLanguageNote
-    static let settingsLogs = L10nKey.settingsLogs
-    static let settingsExportLogs = L10nKey.settingsExportLogs
     static let settingsExportLogsNote = L10nKey.settingsExportLogsNote
-    static let settingsShareLogs = L10nKey.settingsShareLogs
     static let settingsForget = L10nKey.settingsForget
     static let settingsForgetConfirm = L10nKey.settingsForgetConfirm
     static let settingsRevoke = L10nKey.settingsRevoke
@@ -796,24 +801,39 @@ enum L10n {
     static let conversationAttachmentPreview = L10nKey.conversationAttachmentPreview
     static let conversationAttachmentCopy = L10nKey.conversationAttachmentCopy
     static let settingsAccountGroup = L10nKey.settingsAccountGroup
-    static let settingsReadingGroup = L10nKey.settingsReadingGroup
     static let settingsSupportGroup = L10nKey.settingsSupportGroup
-    static let settingsSecurityGroup = L10nKey.settingsSecurityGroup
     static let settingsRunningDelivery = L10nKey.settingsRunningDelivery
     static let settingsRunningDeliveryQueue = L10nKey.settingsRunningDeliveryQueue
     static let settingsRunningDeliverySteer = L10nKey.settingsRunningDeliverySteer
     static let settingsRunningDeliveryNote = L10nKey.settingsRunningDeliveryNote
     static let settingsDeveloper = L10nKey.settingsDeveloper
-    static let settingsAccountEnvironment = L10nKey.settingsAccountEnvironment
     static let onboardingConnectSelfHosted = L10nKey.onboardingConnectSelfHosted
     static let onboardingConnectSelfHostedNote = L10nKey.onboardingConnectSelfHostedNote
     static let onboardingManualPairing = L10nKey.onboardingManualPairing
     static let settingsConnectedComputers = L10nKey.settingsConnectedComputers
     static let conversationResponding = L10nKey.conversationResponding
     static let conversationQuotaTitle = L10nKey.conversationQuotaTitle
-    static let settingsExportDiagnostics = L10nKey.settingsExportDiagnostics
     static let sessionsCollapseFolder = L10nKey.sessionsCollapseFolder
     static let sessionsExpandFolder = L10nKey.sessionsExpandFolder
+    static let settingsGroupPreferences = L10nKey.settingsGroupPreferences
+    static let settingsServiceModeRow = L10nKey.settingsServiceModeRow
+    static let settingsServiceModeTitle = L10nKey.settingsServiceModeTitle
+    static let settingsServiceModeNote = L10nKey.settingsServiceModeNote
+    static let settingsComputersEmpty = L10nKey.settingsComputersEmpty
+    static let settingsSupportTitle = L10nKey.settingsSupportTitle
+    static let settingsSupportDiagnosticsSection = L10nKey.settingsSupportDiagnosticsSection
+    static let settingsSupportDiagnosticsNote = L10nKey.settingsSupportDiagnosticsNote
+    static let settingsSupportLogsSection = L10nKey.settingsSupportLogsSection
+    static let settingsSupportLogsNote = L10nKey.settingsSupportLogsNote
+    static let settingsSupportExportLogs = L10nKey.settingsSupportExportLogs
+    static let settingsExportLogsFailed = L10nKey.settingsExportLogsFailed
+    static let settingsDeviceManagement = L10nKey.settingsDeviceManagement
+    static let settingsDeviceManagementResetSection = L10nKey.settingsDeviceManagementResetSection
+    static let settingsDeviceManagementRevokeSection = L10nKey.settingsDeviceManagementRevokeSection
+    static let settingsForgetNote = L10nKey.settingsForgetNote
+    static let settingsRevokeNote = L10nKey.settingsRevokeNote
+    static let settingsSignOutConfirmTitle = L10nKey.settingsSignOutConfirmTitle
+    static let settingsSignOutConfirmMessage = L10nKey.settingsSignOutConfirmMessage
 }
 
 // Selected-instance status, default computer and app sign-in sections.

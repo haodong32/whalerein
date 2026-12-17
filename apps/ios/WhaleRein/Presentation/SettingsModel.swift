@@ -77,6 +77,10 @@ final class SettingsModel {
     var isBusy: Bool { state.isBusy }
     var statusKey: L10nKey? { state.statusKey }
     var errorKey: L10nKey? { state.errorKey }
+    /// Staging URL for the log snapshot currently offered in the share sheet.
+    var logShareURL: URL? { state.logExport.fileURL }
+    var isPreparingLogExport: Bool { state.logExport == .preparing }
+    var logExportFailed: Bool { state.logExport == .failed }
     let coreRevision: String
     let appVersion: String
     let isStaging: Bool
@@ -121,6 +125,8 @@ final class SettingsModel {
     /// Prepares the redacted log snapshot on demand. Nothing leaves the device
     /// until the user picks a share destination.
     func prepareLogExport() async {
+        // Guard only against re-entry while preparing so a failed export or a
+        // finished share can be retried from a single tap.
         guard state.logExport != .preparing else { return }
         state.logExport = .preparing
         if let url = try? await appLog.exportSnapshot() {
@@ -128,6 +134,17 @@ final class SettingsModel {
         } else {
             state.logExport = .failed
         }
+    }
+
+    /// Called when the share sheet reports its outcome; resets the export phase.
+    func completeLogShare(completed: Bool) {
+        _ = completed
+        state.logExport = .idle
+    }
+
+    /// Called when the share sheet is dismissed; resets the export phase.
+    func dismissLogShare() {
+        state.logExport = .idle
     }
 
     func perform(_ confirmation: Confirmation) async {

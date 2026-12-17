@@ -4667,13 +4667,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cloud production"
+            "value" : "WhaleRein Cloud"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "云端生产环境"
+            "value" : "WhaleRein 云服务"
           }
         }
       }
@@ -6460,40 +6460,6 @@
         }
       }
     },
-    "settings.about" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "About"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "关于"
-          }
-        }
-      }
-    },
-    "settings.account.environment" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Environment"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "环境"
-          }
-        }
-      }
-    },
     "settings.account.notApplicable" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6551,13 +6517,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pair another Host"
+            "value" : "Add computer"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配对其他 Host"
+            "value" : "添加电脑"
           }
         }
       }
@@ -6868,19 +6834,19 @@
         }
       }
     },
-    "settings.brand.footer" : {
+    "settings.computers.empty" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WhaleRein · v%@"
+            "value" : "No computers yet. Add one to get started."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WhaleRein · v%@"
+            "value" : "还没有已连接的电脑，添加一台即可开始。"
           }
         }
       }
@@ -6891,13 +6857,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connected computers"
+            "value" : "Computers"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已连接电脑"
+            "value" : "电脑"
           }
         }
       }
@@ -7157,6 +7123,57 @@
         }
       }
     },
+    "settings.deviceManagement" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Device management"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设备管理"
+          }
+        }
+      }
+    },
+    "settings.deviceManagement.reset" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset local data"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置本地数据"
+          }
+        }
+      }
+    },
+    "settings.deviceManagement.revoke" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revoke device access"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销设备授权"
+          }
+        }
+      }
+    },
     "settings.diagnostics.body" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7180,13 +7197,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open diagnostics"
+            "value" : "View diagnostic report"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开诊断"
+            "value" : "查看诊断报告"
           }
         }
       }
@@ -7208,36 +7225,19 @@
         }
       }
     },
-    "settings.exportDiagnostics" : {
+    "settings.exportLogs.failed" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Export diagnostics"
+            "value" : "Could not export logs. Please try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "导出诊断日志"
-          }
-        }
-      }
-    },
-    "settings.exportLogs" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export logs"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导出日志"
+            "value" : "日志导出失败，请重试。"
           }
         }
       }
@@ -7248,13 +7248,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Redacted app and Core events. Nothing is uploaded; sharing is explicit."
+            "value" : "Contains only redacted app and Core events. Nothing is uploaded automatically."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已脱敏的应用与 Core 事件。不会自动上传，分享需你确认。"
+            "value" : "仅包含已脱敏的应用与 Core 事件，不会自动上传。"
           }
         }
       }
@@ -7293,6 +7293,23 @@
         }
       }
     },
+    "settings.forgetNote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clears only this device's pairing information and local cache. Access already granted on other computers is unaffected."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅清除本机保存的配对信息与本地缓存，不影响其他已连接电脑上的授权。"
+          }
+        }
+      }
+    },
     "settings.forgotten" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7316,47 +7333,30 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Account & Computers"
+            "value" : "Account"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "账号与电脑"
+            "value" : "账号"
           }
         }
       }
     },
-    "settings.group.reading" : {
+    "settings.group.preferences" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reading & Experience"
+            "value" : "Preferences"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "阅读与体验"
-          }
-        }
-      }
-    },
-    "settings.group.security" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Account Security"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "账号安全"
+            "value" : "偏好设置"
           }
         }
       }
@@ -7367,64 +7367,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Support & Diagnostics"
+            "value" : "Support & About"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "支持与诊断"
-          }
-        }
-      }
-    },
-    "settings.language" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Language"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "语言"
-          }
-        }
-      }
-    },
-    "settings.languageNote" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Language follows the system setting. Change it in iOS Settings."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "语言跟随系统设置。请在 iOS 设置中更改。"
-          }
-        }
-      }
-    },
-    "settings.logs" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Logs"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "日志"
+            "value" : "支持与关于"
           }
         }
       }
@@ -7605,13 +7554,30 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Revoke this device from all Hosts and clear local data?"
+            "value" : "Revoke this device from all computers and clear local data?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "从所有 Host 撤销此设备并清除本地数据？"
+            "value" : "从所有电脑撤销此设备并清除本地数据？"
+          }
+        }
+      }
+    },
+    "settings.revokeNote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revokes this device's access from all connected computers and clears local data. You will need to pair again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从所有已连接电脑撤销本机的访问权限，并清除本地数据。撤销后需重新配对。"
           }
         }
       }
@@ -7656,13 +7622,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Applies when you send while the Agent is working."
+            "value" : "When you send while the agent is running, Queue waits for the current task to finish and Steer joins it immediately."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Agent 工作时发送将按此方式处理。"
+            "value" : "Agent 运行中发送消息时，「排队等待」会在当前任务结束后发送，「立即引导」会直接介入当前任务。"
           }
         }
       }
@@ -7679,7 +7645,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "排队"
+            "value" : "排队等待"
           }
         }
       }
@@ -7696,7 +7662,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "引导"
+            "value" : "立即引导"
           }
         }
       }
@@ -7735,19 +7701,87 @@
         }
       }
     },
-    "settings.shareLogs" : {
+    "settings.serviceMode" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Share exported logs"
+            "value" : "Service mode"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "分享导出的日志"
+            "value" : "服务模式"
+          }
+        }
+      }
+    },
+    "settings.serviceMode.note" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switching service mode reopens the app. Each mode keeps its own data."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换服务模式将重新打开客户端，不同模式的数据彼此独立。"
+          }
+        }
+      }
+    },
+    "settings.serviceMode.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Service mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务模式"
+          }
+        }
+      }
+    },
+    "settings.signOut.confirmMessage" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This stops syncing with your WhaleRein Cloud account. Your connected computers stay paired."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出后客户端将停止与 WhaleRein 云服务同步，已连接的电脑不会解除配对。"
+          }
+        }
+      }
+    },
+    "settings.signOut.confirmTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign out?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出登录？"
           }
         }
       }
@@ -7901,6 +7935,108 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "数据位置"
+          }
+        }
+      }
+    },
+    "settings.support.diagnostics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diagnostic report"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "诊断报告"
+          }
+        }
+      }
+    },
+    "settings.support.diagnosticsNote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View a redacted summary of connection status and environment. Share it with support when needed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看已脱敏的连接状态与环境摘要，可按需分享给支持团队。"
+          }
+        }
+      }
+    },
+    "settings.support.exportLogs" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export app logs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出应用日志"
+          }
+        }
+      }
+    },
+    "settings.support.logs" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App logs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用日志"
+          }
+        }
+      }
+    },
+    "settings.support.logsNote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contains only redacted app and Core events. Nothing is uploaded automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅包含已脱敏的应用与 Core 事件，不会自动上传。"
+          }
+        }
+      }
+    },
+    "settings.support.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diagnostics & Logs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "诊断与日志"
           }
         }
       }

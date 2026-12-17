@@ -88,6 +88,7 @@ struct RootView: View {
                 account: app.accountSettings,
                 operations: app.bridge,
                 cloud: app.cloudSignIn,
+                serviceSelection: serviceSelection,
                 appState: app.bridge,
                 reasoningVisible: app.reasoningVisible,
                 defaultRunningDelivery: app.defaultRunningDelivery,
