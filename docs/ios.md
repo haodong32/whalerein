@@ -150,10 +150,12 @@ stays skipped in the Unit plan).
 
 ## CI
 
-`.github/workflows/ios.yml` reports a lightweight `iOS gate` on ordinary PRs
-(not iOS test evidence). Full `Unit` + `UI` verification runs on `run-full-ci`,
-`main` pushes, nightly and manual dispatch (`unit`, `smoke`, `full`,
-`integration`). See [CI test tiers](testing.md#ci-test-tiers).
+`.github/workflows/ios.yml` reports the required `iOS gate` on every PR. A PR
+that touches iOS sources runs the `Unit` plan, which also compiles the Release
+configuration for the Release surface scan, so Debug-only code cannot reach
+`main`. The `UI` shards and the iOS 18 unit job run on `run-full-ci`, `main`
+pushes, nightly and manual dispatch (`unit`, `smoke`, `full`, `integration`).
+See [CI test tiers](testing.md#ci-test-tiers).
 
 ## Security and accessibility
 
