@@ -1,5 +1,6 @@
 package com.whalerein.android.ui.conversation
 
+import android.content.ClipData
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,12 +18,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import com.mikepenz.markdown.m3.Markdown
 import com.whalerein.android.R
 import com.whalerein.android.state.conversation.MessageBlockKind
 import com.whalerein.android.state.conversation.RenderedAttachment
@@ -32,6 +37,11 @@ import com.whalerein.android.state.conversation.RenderedNotice
 import com.whalerein.android.state.conversation.RenderedPreviewItem
 import com.whalerein.android.state.conversation.RenderedToolItem
 import com.whalerein.android.state.conversation.RenderedItem
+import com.whalerein.streammarkdown.theme.StreamMarkdownConfig
+import com.whalerein.streammarkdown.theme.StreamMarkdownCopy
+import com.whalerein.streammarkdown.theme.StreamMarkdownTheme
+import com.whalerein.streammarkdown.ui.StreamMarkdown
+import kotlinx.coroutines.launch
 
 /** Stateless rendering of one conversation item from the render projection. */
 @Composable
@@ -42,6 +52,12 @@ fun MessageContent(
     onSaveAttachment: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    // The Rust Markdown engine builds its language registry on first use (seconds
+    // in debug). Warm it off the main thread as soon as a transcript is shown so
+    // the cost never lands on the first rendered message. The app root can also
+    // call RustMarkdownParser.warmUp() from Application.onCreate; the call is
+    // idempotent and safe to race.
+    LaunchedEffect(Unit) { RustMarkdownParser.warmUp() }
     when (item) {
         is RenderedMessageItem -> RenderedMessage(item, onSaveAttachment, modifier)
         is RenderedPreviewItem -> RenderedPreview(item, modifier)
@@ -133,13 +149,13 @@ fun BlockContent(
 fun MarkdownBlock(block: RenderedBlock, modifier: Modifier = Modifier) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (block.markdown && !block.rawHtmlAsText) {
-            // Wide tables can exceed a narrow window; the whole Markdown block
-            // scrolls horizontally so no column is clipped.
-            Markdown(
-                content = block.text,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+            // StreamMarkdown scrolls per block: only wide tables, code and math
+            // scroll sideways, never the whole message content.
+            StreamMarkdown(
+                text = block.text,
+                theme = StreamMarkdownTheme.fromMaterial3(MaterialTheme.colorScheme),
+                config = rememberConversationMarkdownConfig(),
+                modifier = Modifier.fillMaxWidth(),
             )
         } else {
             // Raw HTML and non-Markdown blocks stay literal selectable text.
@@ -150,6 +166,65 @@ fun MarkdownBlock(block: RenderedBlock, modifier: Modifier = Modifier) {
         if (block.links.isNotEmpty()) {
             SafeLinkRow(block)
         }
+    }
+}
+
+/**
+ * Host integration for the StreamMarkdown renderer: the Rust-backed parser, the
+ * core highlighter as the unknown-language fallback, OS link opening and
+ * clipboard copy. The renderer module itself has none of these dependencies.
+ */
+@Composable
+private fun rememberConversationMarkdownConfig(): StreamMarkdownConfig {
+    val uriHandler = LocalUriHandler.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    // All renderer chrome comes from the app's resources, so a zh-CN build shows
+    // localized code/math/table controls instead of the module's English defaults.
+    val copy = StreamMarkdownCopy(
+        copy = stringResource(R.string.conversation_markdown_copy),
+        copied = stringResource(R.string.conversation_markdown_copied),
+        copyCode = stringResource(R.string.conversation_markdown_copy_code),
+        collapse = stringResource(R.string.conversation_markdown_collapse),
+        expand = stringResource(R.string.conversation_markdown_expand),
+        wrapLines = stringResource(R.string.conversation_markdown_wrap_lines),
+        unwrapLines = stringResource(R.string.conversation_markdown_unwrap_lines),
+        fullScreen = stringResource(R.string.conversation_markdown_full_screen),
+        close = stringResource(R.string.conversation_markdown_close),
+        copyLatex = stringResource(R.string.conversation_markdown_copy_latex),
+        showMoreLines = stringResource(R.string.conversation_markdown_show_more_lines),
+        showFewerLines = stringResource(R.string.conversation_markdown_show_fewer_lines),
+        showMoreRows = stringResource(R.string.conversation_markdown_show_more_rows),
+        showFewerRows = stringResource(R.string.conversation_markdown_show_fewer_rows),
+        codeBlock = stringResource(R.string.conversation_markdown_code_block),
+        footnote = stringResource(R.string.conversation_markdown_footnote),
+        table = stringResource(R.string.conversation_markdown_table),
+        math = stringResource(R.string.conversation_markdown_math),
+        streamingFormula = stringResource(R.string.conversation_markdown_streaming_formula),
+        imageAltFallback = stringResource(R.string.conversation_markdown_image_alt_fallback),
+        alertNote = stringResource(R.string.conversation_markdown_alert_note),
+        alertTip = stringResource(R.string.conversation_markdown_alert_tip),
+        alertImportant = stringResource(R.string.conversation_markdown_alert_important),
+        alertWarning = stringResource(R.string.conversation_markdown_alert_warning),
+        alertCaution = stringResource(R.string.conversation_markdown_alert_caution),
+    )
+    return remember(uriHandler, clipboard, scope, copy) {
+        StreamMarkdownConfig(
+            copy = copy,
+            parser = RustMarkdownParser,
+            fallbackHighlighter = RustMarkdownParser::highlight,
+            onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
+            onCopyCode = { code ->
+                scope.launch {
+                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("whalerein.code", code)))
+                }
+            },
+            onCopyLatex = { latex ->
+                scope.launch {
+                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("whalerein.latex", latex)))
+                }
+            },
+        )
     }
 }
 

@@ -181,6 +181,7 @@ dependencies {
     // fixtures so release variants never compile them.
     debugImplementation(testFixtures("com.whalerein.android:state"))
     implementation(project(":core-bridge"))
+    implementation(project(":stream-markdown-compose"))
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
@@ -195,7 +196,6 @@ dependencies {
     implementation(libs.androidx.material3.adaptive)
     implementation(libs.androidx.material3.adaptive.layout)
     implementation(libs.androidx.browser)
-    implementation(libs.mikepenz.markdown.m3)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
 

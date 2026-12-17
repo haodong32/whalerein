@@ -30,4 +30,4 @@ includeBuild("state") {
         substitute(module("com.whalerein.android:state")).using(project(":"))
     }
 }
-include(":core-bridge", ":app")
+include(":core-bridge", ":app", ":stream-markdown-compose")
