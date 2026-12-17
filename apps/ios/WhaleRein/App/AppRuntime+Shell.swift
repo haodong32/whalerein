@@ -577,38 +577,6 @@ extension AppRuntime {
         }
     }
 
-    func importStandaloneCA(_ pem: String) async -> AppErrorCode? {
-        guard let config = environment.configuration,
-              let standalone = config.instances.first(where: { $0.isStandalone }) else {
-            return .configuration
-        }
-        do {
-            _ = try config.importCA(instanceID: standalone.id, pem: pem)
-            if activeInstance?.id == standalone.id {
-                return await switchInstance(id: standalone.id)
-            }
-            return nil
-        } catch {
-            return error.appErrorCode
-        }
-    }
-
-    func removeStandaloneCA() async -> AppErrorCode? {
-        guard let config = environment.configuration,
-              let standalone = config.instances.first(where: { $0.isStandalone }) else {
-            return .configuration
-        }
-        do {
-            _ = try config.removeCA(instanceID: standalone.id)
-            if activeInstance?.id == standalone.id {
-                return await switchInstance(id: standalone.id)
-            }
-            return nil
-        } catch {
-            return error.appErrorCode
-        }
-    }
-
     func switchToService(_ option: AppServiceOption) async -> AppErrorCode? {
         guard let config = environment.configuration else { return .configuration }
         if option.kind == .createStaging {

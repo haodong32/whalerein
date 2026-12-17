@@ -117,6 +117,34 @@ struct LocalizationSourceScanTests {
         }
     }
 
+    @Test("Service-mode page derives option labels from localized keys")
+    func serviceModeLabelsAreLocalized() throws {
+        let root = try #require(Self.appSourceRoot(), "app source root not found from #filePath")
+        let service = try String(
+            contentsOf: root.appendingPathComponent("Views/SettingsServiceView.swift"),
+            encoding: .utf8
+        )
+        // Option labels and error text resolve through the key space, not literals.
+        #expect(service.contains("option.titleKey.key"), "Service-mode rows must localize option titles")
+        #expect(service.contains("L10nKey.errorKey(for:"), "Switch errors must map through L10nKey")
+        for raw in ["\"Production\"", "\"Staging\"", "\"Local\"", "\"Cloud production\""] {
+            #expect(
+                !service.contains(raw),
+                "SettingsServiceView must not hardcode environment label \(raw); use L10n keys"
+            )
+        }
+        // The private-CA selector stays out of Settings; only Developer Tools has it.
+        let settings = try String(
+            contentsOf: root.appendingPathComponent("Views/SettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(!settings.contains("ServiceSelectionView("))
+        #expect(
+            settings.contains("serviceSelection.activeLabel"),
+            "The read-only service-mode row must render the context's localized label"
+        )
+    }
+
     @Test("string catalog entries have en and zh-Hans translations")
     func catalogEntriesAreTranslated() throws {
         let root = try #require(Self.appSourceRoot(), "app source root not found from #filePath")

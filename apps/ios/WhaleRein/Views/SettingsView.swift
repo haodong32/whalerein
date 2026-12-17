@@ -1,5 +1,5 @@
-// Native settings groups: account, reading, connected computers, support and
-// security. Cloud environment / standalone CA live only in Developer Tools.
+// Native settings groups: account, computers, preferences, support & about,
+// and the destructive sign-out action.
 
 import SwiftUI
 import WhaleReinMobile
@@ -8,8 +8,8 @@ struct SettingsView: View {
     let settings: SettingsModel
     let diagnostics: DiagnosticsModel
     let account: AccountSettingsModel?
-    let operations: AppStateBridge?
     let cloud: CloudSignInModel?
+    let serviceSelection: ServiceSelectionContext
     let appState: AppStateBridge?
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
@@ -20,25 +20,20 @@ struct SettingsView: View {
     var onDeveloperTools: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.runtimeDisplayContext) private var runtimeDisplayContext
     @State private var reasoningErrorKey: L10nKey?
     @State private var deliveryErrorKey: L10nKey?
-    @State var showDiagnostics = false
+    @State private var confirmSignOut = false
 
-    private var pendingAction: SettingsAction? { settings.state.pendingConfirmation }
     private var accountEmail: String? { cloud?.account?.email }
 
     var body: some View {
         NavigationStack {
             Form {
-                accountGroup
-                appSessionsGroup
-                computersGroup
-                reasoningGroup
-                deliveryGroup
-                supportGroup
-                securityGroup
-                brandFooter
+                accountSection
+                computersSection
+                preferencesSection
+                supportSection
+                signOutSection
             }
             .navigationTitle(L10n.settingsTitle.key)
             .inlineNavigationTitle()
@@ -48,60 +43,43 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.done")
                 }
             }
-            .sheet(isPresented: $showDiagnostics) {
-                DiagnosticsView(model: diagnostics)
-                    .modifier(runtimeMarker)
-                    .privacyShieldFromEnvironment()
-            }
-            .sheet(item: Binding(
-                get: { showDiagnostics ? nil : diagnostics.shareFile },
-                set: { if $0 == nil { diagnostics.dismissShare() } }
-            )) { file in
-                ShareSheet(url: file.url) { diagnostics.shareCompleted(completed: $0) }
-            }
             .alert(
-                pendingAction == .revokeDevice
-                    ? L10n.settingsRevokeConfirm.string
-                    : L10n.settingsForgetConfirm.string,
-                isPresented: Binding(
-                    get: { pendingAction != nil },
-                    set: { if !$0 { settings.cancelConfirmation() } }
-                )
+                L10n.settingsSignOutConfirmTitle.string,
+                isPresented: $confirmSignOut
             ) {
-                Button(L10n.commonCancel.key, role: .cancel) {
-                    settings.cancelConfirmation()
+                Button(L10n.commonCancel.key, role: .cancel) {}
+                Button(L10n.cloudSignOut.key, role: .destructive) {
+                    onSignOutCloud()
                 }
-                Button(
-                    pendingAction == .revokeDevice
-                        ? L10n.settingsRevoke.string
-                        : L10n.settingsForget.string,
-                    role: .destructive
-                ) {
-                    guard let action = pendingAction else { return }
-                    Task { await settings.perform(action) }
-                }
-                .accessibilityIdentifier("settings.confirm")
+            } message: {
+                Text(L10n.settingsSignOutConfirmMessage.string)
             }
             .task(id: account.map { ObjectIdentifier($0) }) {
-                await account?.load()
+                await account?.loadOverview()
             }
         }
     }
 
-    @ViewBuilder
-    private var appSessionsGroup: some View {
-        if let account, account.showsAppSessions {
-            SettingsAppSessionsSection(model: account)
-        }
-    }
+    // MARK: - Account
 
-    private var accountGroup: some View {
+    private var accountSection: some View {
         Section(L10n.settingsAccountGroup.key) {
-            LabeledContent(L10n.settingsStatusAccount.key) {
-                Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
-                    .foregroundStyle(accountEmail == nil ? .secondary : .primary)
-                    .accessibilityIdentifier("settings.cloudAccount")
+            if cloud != nil {
+                LabeledContent(L10n.settingsStatusAccount.key) {
+                    Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
+                        .foregroundStyle(accountEmail == nil ? .secondary : .primary)
+                        .accessibilityIdentifier("settings.cloudAccount")
+                }
             }
+            NavigationLink {
+                SettingsServiceView(serviceSelection: serviceSelection)
+            } label: {
+                LabeledContent(L10n.settingsServiceModeRow.key) {
+                    Text(serviceSelection.activeLabel)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("settings.serviceMode")
             if let statusError = account?.statusError {
                 Text(L10nKey.errorKey(for: statusError).key)
                     .font(.footnote)
@@ -116,8 +94,10 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - Computers
+
     @ViewBuilder
-    private var computersGroup: some View {
+    private var computersSection: some View {
         Section {
             if let appState, !appState.hosts.isEmpty {
                 ForEach(appState.hosts) { host in
@@ -149,6 +129,10 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("settings.host.\(host.hostId)")
                 }
+            } else {
+                Text(L10n.settingsComputersEmpty.key)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.computers.empty")
             }
             Button {
                 dismiss()
@@ -167,7 +151,9 @@ struct SettingsView: View {
         }
     }
 
-    private var reasoningGroup: some View {
+    // MARK: - Preferences
+
+    private var preferencesSection: some View {
         Section {
             Toggle(
                 L10n.settingsReasoning.key,
@@ -182,15 +168,6 @@ struct SettingsView: View {
             if let reasoningErrorKey {
                 Text(reasoningErrorKey.key).font(.footnote).foregroundStyle(.red)
             }
-        } header: {
-            Text(L10n.settingsReadingGroup.key)
-        } footer: {
-            Text(L10n.settingsReasoningNote.key)
-        }
-    }
-
-    private var deliveryGroup: some View {
-        Section {
             Picker(
                 L10n.settingsRunningDelivery.key,
                 selection: Binding(
@@ -208,29 +185,67 @@ struct SettingsView: View {
             if let deliveryErrorKey {
                 Text(deliveryErrorKey.key).font(.footnote).foregroundStyle(.red)
             }
+        } header: {
+            Text(L10n.settingsGroupPreferences.key)
         } footer: {
-            Text(L10n.settingsRunningDeliveryNote.key)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.settingsReasoningNote.key)
+                Text(L10n.settingsRunningDeliveryNote.key)
+            }
         }
     }
 
-    private var brandFooter: some View {
-        Section {
-            HStack(spacing: 8) {
-                WhaleReinMarkView(size: 18)
-                Text(verbatim: String(format: L10nKey.settingsBrandFooter.string, settings.appVersion))
-                    .font(.footnote)
+    // MARK: - Support & About
+
+    private var supportSection: some View {
+        Section(L10n.settingsSupportGroup.key) {
+            NavigationLink {
+                SettingsSupportView(diagnostics: diagnostics, settings: settings)
+            } label: {
+                Label(L10n.settingsSupportTitle.key, systemImage: "stethoscope")
+            }
+            .accessibilityIdentifier("settings.support")
+            NavigationLink {
+                SettingsDeviceManagementView(settings: settings)
+            } label: {
+                Label(L10n.settingsDeviceManagement.key, systemImage: "laptopcomputer.and.iphone")
+            }
+            .accessibilityIdentifier("settings.deviceManagement")
+            LabeledContent(L10n.settingsAppVersion.key) {
+                Text(verbatim: settings.appVersion)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.appVersion")
             }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .listRowBackground(Color.clear)
+            #if DEBUG
+            Button(action: onDeveloperTools) {
+                HStack {
+                    Label(L10n.settingsDeveloper.key, systemImage: "hammer")
+                    Spacer()
+                    Text(verbatim: "DEBUG")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("settings.developer")
+            #endif
         }
     }
 
-    private var runtimeMarker: RuntimeContextMarker {
-        RuntimeContextMarker(
-            environment: runtimeDisplayContext.environment, isFixture: runtimeDisplayContext.isFixture,
-            hidesDeveloperStatus: runtimeDisplayContext.hidesDeveloperStatus
-        )
+    // MARK: - Sign out
+
+    @ViewBuilder
+    private var signOutSection: some View {
+        if cloud?.account != nil {
+            Section {
+                Button(role: .destructive) {
+                    confirmSignOut = true
+                } label: {
+                    Text(L10n.cloudSignOut.key)
+                }
+                .disabled(settings.isBusy)
+                .accessibilityIdentifier("settings.cloudSignOut")
+            }
+        }
     }
 }
