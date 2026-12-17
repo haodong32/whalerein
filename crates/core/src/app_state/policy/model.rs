@@ -1,13 +1,15 @@
 //! Model catalog, reasoning effort, and pairing validation policies.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::api::{
     ModelCatalog, ModelChoice, ModelEntry, ModelProvider, OnlineStatus, SessionModel,
 };
 use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::snapshot::{
     AppModelCatalogView, AppModelChoiceView, AppModelEffortView, AppModelEntryView,
-    AppModelProviderFailureView, AppModelProviderView, EffectiveModelView, ModelPickerChoice,
-    ModelPickerView,
+    AppModelProviderFailureView, AppModelProviderView, EffectiveModelView, ModelPickerGroupView,
+    ModelPickerModelView, ModelPickerView,
 };
 
 // ---------------------------------------------------------------------------
@@ -237,118 +239,146 @@ pub(crate) fn catalog_view(catalog: &ModelCatalog) -> AppModelCatalogView {
     }
 }
 
-/// Whether one picker row is the choice the next turn will actually use.
-/// The effective effort may come from the model's catalog default when the
-/// choice itself omits an effort, so compare the resolved effort rather than
-/// the raw `ModelChoice`.
-fn matches_effective(
-    effective: &Option<(String, String, Option<String>)>,
-    provider: &str,
-    model: &str,
-    effort: Option<&str>,
-) -> bool {
-    effective
-        .as_ref()
-        .is_some_and(|(effective_provider, effective_model, effective_effort)| {
-            effective_provider == provider
-                && effective_model == model
-                && effective_effort.as_deref() == effort
-        })
+/// Selection the next turn uses: the session's explicit next choice, its
+/// fallback default, or the catalog default.
+fn effective_choice<'a>(
+    catalog: &'a ModelCatalog,
+    session_model: Option<&'a SessionModel>,
+) -> Option<&'a ModelChoice> {
+    session_model
+        .and_then(SessionModel::effective_choice)
+        .or(catalog.default_selection.as_ref())
 }
 
-/// Build the picker projection: one flattened row per model/effort pair, the
-/// effective badge, and the stale flag.
+fn names_model(choice: &ModelChoice, provider: &str, model: &str) -> bool {
+    choice.provider == provider && choice.model == model
+}
+
+/// Display names shared by more than one provider. The picker must qualify
+/// those names with the provider so two providers cannot render the same row.
+fn duplicated_model_names(catalog: &ModelCatalog) -> HashSet<String> {
+    let mut providers_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for provider in &catalog.groups {
+        for model in &provider.models {
+            providers_by_name
+                .entry(model.name.as_str())
+                .or_default()
+                .insert(provider.id.as_str());
+        }
+    }
+    providers_by_name
+        .into_iter()
+        .filter(|(_, providers)| providers.len() > 1)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+fn effective_model(
+    catalog: Option<&ModelCatalog>,
+    session_model: Option<&SessionModel>,
+    choice: &ModelChoice,
+    duplicated_names: &HashSet<String>,
+) -> EffectiveModelView {
+    let effort = match catalog {
+        Some(catalog) => effective_effort(catalog, choice).map(str::to_owned),
+        None => choice.effort.clone().filter(|value| !value.is_empty()),
+    };
+    let model_name = catalog
+        .and_then(|catalog| model_name(catalog, choice))
+        .unwrap_or_else(|| choice.model.clone());
+    let provider_name = catalog
+        .and_then(|catalog| provider_of(catalog, &choice.provider))
+        .map(|provider| provider.name.clone());
+    let effort_name = match (catalog, effort.as_deref()) {
+        (Some(catalog), Some(effort)) => effort_name(catalog, choice, effort),
+        (None, Some(effort)) => Some(effort.to_owned()),
+        (_, None) => None,
+    };
+    EffectiveModelView {
+        provider: choice.provider.clone(),
+        provider_name,
+        model: choice.model.clone(),
+        model_name: model_name.clone(),
+        effort,
+        effort_name,
+        disambiguate_provider: duplicated_names.contains(&model_name),
+        is_fallback: session_model.is_some_and(|model| {
+            model.default_is_fallback && model.next.is_none() && model.default_selection.is_some()
+        }),
+        pending: session_model.is_some_and(|model| model.pending.is_some()),
+    }
+}
+
+/// Build the picker projection in one catalog pass: one group per provider,
+/// each model once, the effective/default badges, failures, and the stale flag.
 pub(crate) fn picker_view(
     catalog: &ModelCatalog,
     session_model: Option<&SessionModel>,
     stale: bool,
 ) -> ModelPickerView {
-    let effective_choice = session_model
-        .and_then(SessionModel::effective_choice)
-        .or(catalog.default_selection.as_ref());
-    let default_key = catalog.default_selection.as_ref().map(|choice| {
-        (
-            choice.provider.clone(),
-            choice.model.clone(),
-            effective_effort(catalog, choice).map(str::to_owned),
-        )
-    });
-    let effective_key = effective_choice.map(|choice| {
-        (
-            choice.provider.clone(),
-            choice.model.clone(),
-            effective_effort(catalog, choice).map(str::to_owned),
-        )
-    });
-    let mut choices = Vec::new();
-    for provider in &catalog.groups {
-        for model in &provider.models {
-            if model.efforts.is_empty() {
-                let choice = ModelChoice {
+    let default_choice = catalog.default_selection.as_ref();
+    let effective_choice = effective_choice(catalog, session_model);
+    let duplicated_names = duplicated_model_names(catalog);
+    let groups = catalog
+        .groups
+        .iter()
+        .map(|provider| {
+            let models = provider
+                .models
+                .iter()
+                .map(|model| ModelPickerModelView {
                     provider: provider.id.clone(),
-                    model: model.id.clone(),
-                    effort: None,
-                };
-                choices.push(ModelPickerChoice {
-                    provider: choice.provider.clone(),
                     provider_name: provider.name.clone(),
-                    model: choice.model.clone(),
-                    model_name: model.name.clone(),
-                    effort: None,
-                    effort_name: None,
-                    is_default: matches_effective(
-                        &default_key,
-                        &choice.provider,
-                        &choice.model,
-                        None,
-                    ),
-                    is_effective: matches_effective(
-                        &effective_key,
-                        &choice.provider,
-                        &choice.model,
-                        None,
-                    ),
-                });
-                continue;
-            }
-            for effort in &model.efforts {
-                let choice = ModelChoice {
-                    provider: provider.id.clone(),
                     model: model.id.clone(),
-                    effort: Some(effort.id.clone()),
-                };
-                choices.push(ModelPickerChoice {
-                    provider: choice.provider.clone(),
-                    provider_name: provider.name.clone(),
-                    model: choice.model.clone(),
                     model_name: model.name.clone(),
-                    effort: Some(effort.id.clone()),
-                    effort_name: Some(effort.name.clone()),
-                    is_default: matches_effective(
-                        &default_key,
-                        &choice.provider,
-                        &choice.model,
-                        choice.effort.as_deref(),
-                    ),
-                    is_effective: matches_effective(
-                        &effective_key,
-                        &choice.provider,
-                        &choice.model,
-                        choice.effort.as_deref(),
-                    ),
-                });
+                    efforts: model
+                        .efforts
+                        .iter()
+                        .map(|effort| AppModelEffortView {
+                            id: effort.id.clone(),
+                            name: effort.name.clone(),
+                        })
+                        .collect(),
+                    default_effort: model.default_effort.clone(),
+                    is_default: default_choice
+                        .is_some_and(|choice| names_model(choice, &provider.id, &model.id)),
+                    is_effective: effective_choice
+                        .is_some_and(|choice| names_model(choice, &provider.id, &model.id)),
+                    disambiguate_provider: duplicated_names.contains(&model.name),
+                })
+                .collect();
+            ModelPickerGroupView {
+                id: provider.id.clone(),
+                name: provider.name.clone(),
+                is_effective: effective_choice.is_some_and(|choice| {
+                    choice.provider == provider.id
+                        && provider.models.iter().any(|model| model.id == choice.model)
+                }),
+                models,
             }
-        }
-    }
-    let effective = effective_model_view(Some(catalog), session_model);
+        })
+        .collect::<Vec<_>>();
+    let failures = catalog
+        .failures
+        .iter()
+        .map(|failure| AppModelProviderFailureView {
+            id: failure.id.clone(),
+            name: failure.name.clone(),
+            code: failure.code.clone(),
+        })
+        .collect::<Vec<_>>();
+    let effective = effective_choice
+        .map(|choice| effective_model(Some(catalog), session_model, choice, &duplicated_names));
     let default_note = effective.as_ref().and_then(|view| {
         view.effort_name
             .as_ref()
             .map(|effort| format!("{} · {}", view.model_name, effort))
     });
     ModelPickerView {
-        choices,
+        show_groups: groups.len() > 1 || !failures.is_empty(),
+        groups,
         effective,
+        failures,
         stale,
         default_note,
     }
@@ -360,30 +390,17 @@ pub(crate) fn effective_model_view(
     catalog: Option<&ModelCatalog>,
     session_model: Option<&SessionModel>,
 ) -> Option<EffectiveModelView> {
-    let effective_choice = session_model
-        .and_then(SessionModel::effective_choice)
-        .or_else(|| catalog.and_then(|catalog| catalog.default_selection.as_ref()))?;
-    let effort = match catalog {
-        Some(catalog) => effective_effort(catalog, effective_choice).map(str::to_owned),
-        None => effective_choice.effort.clone(),
+    let effective_choice = match catalog {
+        Some(catalog) => session_model
+            .and_then(SessionModel::effective_choice)
+            .or(catalog.default_selection.as_ref())?,
+        None => session_model.and_then(SessionModel::effective_choice)?,
     };
-    let model_name = catalog
-        .and_then(|catalog| model_name(catalog, effective_choice))
-        .unwrap_or_else(|| effective_choice.model.clone());
-    let effort_name = match (catalog, effort.as_deref()) {
-        (Some(catalog), Some(effort)) => effort_name(catalog, effective_choice, effort),
-        (None, Some(effort)) => Some(effort.to_owned()),
-        (_, None) => None,
-    };
-    Some(EffectiveModelView {
-        provider: effective_choice.provider.clone(),
-        model: effective_choice.model.clone(),
-        model_name,
-        effort_name,
-        effort,
-        is_fallback: session_model.is_some_and(|model| {
-            model.default_is_fallback && model.next.is_none() && model.default_selection.is_some()
-        }),
-        pending: session_model.is_some_and(|model| model.pending.is_some()),
-    })
+    let duplicated_names = catalog.map(duplicated_model_names).unwrap_or_default();
+    Some(effective_model(
+        catalog,
+        session_model,
+        effective_choice,
+        &duplicated_names,
+    ))
 }

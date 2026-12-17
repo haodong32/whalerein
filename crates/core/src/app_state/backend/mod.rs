@@ -13,7 +13,7 @@ use crate::api::{
     DiagnosticsSnapshot, DownloadOutcome, DownloadProgress, ExportManifest, ForkOutcome, HostInfo,
     ModelCatalog, ObservationInterests, PendingQueue, PendingQueueAction, QuestionAnswer,
     QuestionBatchInfo, SendReply, SessionCapabilities, SessionEvent, SessionKey, SessionList,
-    SessionModel, SessionSummary, SourceInstance,
+    SessionListRequest, SessionModel, SessionSummary, SourceInstance,
 };
 use tokio::sync::mpsc;
 
@@ -171,7 +171,15 @@ pub trait CoreBackend: Send + Sync + 'static {
     fn stop_host_monitor(&self) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })
     }
-    fn load_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>>;
+    /// Request exactly one page of the unified session list.
+    fn load_session_page(
+        &self,
+        request: &SessionListRequest,
+    ) -> BoxFuture<'_, CoreResult<SessionList>>;
+    /// Project the locally cached session rows for one Host without I/O.
+    fn cached_sessions(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<Vec<SessionSummary>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// Local persisted `seen_updated_at_unix_ms` watermarks for one Host.
     fn session_seen_marks(
         &self,
@@ -550,7 +558,10 @@ mod tests {
             Box::pin(async { Err(CoreError::Unsupported) })
         }
         fn disconnect_host(&self, _host_id: &str) {}
-        fn load_sessions(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>> {
+        fn load_session_page(
+            &self,
+            _request: &SessionListRequest,
+        ) -> BoxFuture<'_, CoreResult<SessionList>> {
             Box::pin(async { Err(CoreError::Unsupported) })
         }
         fn load_session_capabilities(

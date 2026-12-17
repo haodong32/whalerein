@@ -7,8 +7,6 @@ struct ServiceSelectionActions {
     var switchToService: (AppServiceOption) async -> AppErrorCode?
     var enableLocal: (String) async -> AppErrorCode?
     var removeLocalCA: () async -> AppErrorCode?
-    var importStandaloneCA: (String) async -> AppErrorCode?
-    var removeStandaloneCA: () async -> AppErrorCode?
 }
 
 /// Everything the selector needs, bundled so screens can forward it.
@@ -44,9 +42,5 @@ extension ServiceSelectionContext {
         /// Local can be created only together with its imported mkcert root.
         func needsLocalImport(_ option: AppServiceOption) -> Bool {
             option.kind == .createLocal && !(local?.hasCloudCA ?? false)
-        }
-
-        var standalone: AppInstance? {
-            configuration?.instances.first(where: { $0.isStandalone })
         }
 }

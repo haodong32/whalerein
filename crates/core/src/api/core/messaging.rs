@@ -212,66 +212,68 @@ impl Core {
         issued_at_unix_ms.saturating_add(lifetime / 2)
     }
 
-    /// Fetch the Cloud-signed scoped authority for this Host, relay it through
-    /// Access and cache it until its renewal instant.
-    ///
-    /// Only managed Cloud sessions carry one; standalone device tokens keep
-    /// working without an authority because the Host does not gate them.
-    pub(super) async fn deliver_authority(&self, host_id: &str) -> CoreResult<()> {
-        let Some(session_id) = self.cloud_session_id()? else {
-            return Ok(());
+    fn authority_delivery_lock(&self, key: &str, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .authority_delivery_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prefix = format!("{session_id}|");
+        locks.retain(|existing, lock| existing.starts_with(&prefix) || Arc::strong_count(lock) > 1);
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn authority_delivery_is_fresh(&self, key: &str, generation: u64, now: i64) -> bool {
+        let mut deliveries = self
+            .authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((cached_generation, renew_after)) = deliveries.get(key).copied() else {
+            return false;
         };
+        match Self::authority_delivery_state(cached_generation, renew_after, generation, now) {
+            AuthorityDelivery::Fresh => true,
+            AuthorityDelivery::GenerationChanged => {
+                // The Host restarts with a fresh in-memory staging area;
+                // the cached relay is no longer staged, so re-deliver.
+                deliveries.remove(key);
+                false
+            }
+            AuthorityDelivery::Stale => false,
+        }
+    }
+
+    pub(super) async fn deliver_authority_with<F, Fut>(
+        &self,
+        session_id: &str,
+        host_id: &str,
+        fetch_and_relay: F,
+    ) -> CoreResult<()>
+    where
+        F: FnOnce(i64) -> Fut,
+        Fut: std::future::Future<Output = CoreResult<i64>>,
+    {
         let key = format!("{session_id}|{host_id}");
+        let generation = self
+            .connections
+            .running(host_id)
+            .map_or(0, |connection| connection.generation());
+        if self.authority_delivery_is_fresh(&key, generation, crate::util::now_unix_ms()) {
+            return Ok(());
+        }
+        let delivery_lock = self.authority_delivery_lock(&key, session_id);
+        let _guard = delivery_lock.lock().await;
         let now = crate::util::now_unix_ms();
         let generation = self
             .connections
             .running(host_id)
             .map_or(0, |connection| connection.generation());
-        {
-            let mut deliveries = self
-                .authority_deliveries
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((cached_generation, renew_after)) = deliveries.get(&key).copied() {
-                match Self::authority_delivery_state(
-                    cached_generation,
-                    renew_after,
-                    generation,
-                    now,
-                ) {
-                    AuthorityDelivery::Fresh => return Ok(()),
-                    AuthorityDelivery::GenerationChanged => {
-                        // The Host restarts with a fresh in-memory staging area;
-                        // the cached relay is no longer staged, so re-deliver.
-                        deliveries.remove(&key);
-                    }
-                    AuthorityDelivery::Stale => {}
-                }
-            }
+        if self.authority_delivery_is_fresh(&key, generation, now) {
+            return Ok(());
         }
-        let config = self.require_config()?;
-        let account = self.account_client(false).await?;
-        let raw = account
-            .authority_for_host(host_id, &config.device_id)
-            .await?;
-        let authority =
-            <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
-                .map_err(|_| CoreError::ProtocolIncompatible)?;
-        if authority.expires_at_unix_ms <= now
-            || authority.session_id != session_id
-            || authority.host_id != host_id
-            || authority.device_id != config.device_id
-        {
-            return Err(CoreError::AuthenticationRequired);
-        }
-        let access = self.access_client().await?;
-        access.relay_authority(host_id, &raw).await?;
-        self.diagnostics
-            .record_stage("core", "authority", "staged", "none");
-        let renew_after = Self::authority_renewal_instant(
-            authority.issued_at_unix_ms,
-            authority.expires_at_unix_ms,
-        );
+        let renew_after = fetch_and_relay(now).await?;
         let mut deliveries = self
             .authority_deliveries
             .lock()
@@ -281,6 +283,44 @@ impl Core {
         deliveries.retain(|key, _| key.starts_with(&prefix));
         deliveries.insert(key, (generation, renew_after));
         Ok(())
+    }
+
+    /// Fetch the Cloud-signed scoped authority for this Host, relay it through
+    /// Access and cache it until its renewal instant.
+    ///
+    /// Only managed Cloud sessions carry one; standalone device tokens keep
+    /// working without an authority because the Host does not gate them.
+    pub(super) async fn deliver_authority(&self, host_id: &str) -> CoreResult<()> {
+        let Some(session_id) = self.cloud_session_id()? else {
+            return Ok(());
+        };
+        let session = session_id.clone();
+        self.deliver_authority_with(&session_id, host_id, move |now| async move {
+            let config = self.require_config()?;
+            let account = self.account_client(false).await?;
+            let raw = account
+                .authority_for_host(host_id, &config.device_id)
+                .await?;
+            let authority =
+                <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
+                    .map_err(|_| CoreError::ProtocolIncompatible)?;
+            if authority.expires_at_unix_ms <= now
+                || authority.session_id != session
+                || authority.host_id != host_id
+                || authority.device_id != config.device_id
+            {
+                return Err(CoreError::AuthenticationRequired);
+            }
+            let access = self.access_client().await?;
+            access.relay_authority(host_id, &raw).await?;
+            self.diagnostics
+                .record_stage("core", "authority", "staged", "none");
+            Ok(Self::authority_renewal_instant(
+                authority.issued_at_unix_ms,
+                authority.expires_at_unix_ms,
+            ))
+        })
+        .await
     }
 
     pub(crate) async fn ensure_channel(

@@ -117,6 +117,47 @@ async fn sessions_offline_cache_fallback_reports_source_and_empty_cache() {
     assert_eq!(cached.sessions[0].session_id, "session-1");
 }
 
+// SESS-03b
+#[tokio::test]
+async fn offline_cache_search_without_matches_is_empty_not_a_transport_error() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    let mut cached_summary = proto_session("session-1", "WhaleRein model", 30);
+    cached_summary.cwd = "/work/whalerein".into();
+    access.host.lock().unwrap().sessions = vec![cached_summary];
+
+    // Seed the cache while the Host is online.
+    assert_eq!(client.sessions("host-1").await.unwrap().sessions.len(), 1);
+    access.host.lock().unwrap().host_online = false;
+
+    // Every term must match across title and cwd: `whalerein` comes from cwd,
+    // `model` from the title.
+    let matched = client
+        .sessions_page(&crate::api::SessionListRequest {
+            query: "WHALEREIN   model".into(),
+            ..crate::api::SessionListRequest::first_page("host-1")
+        })
+        .await
+        .unwrap();
+    assert_eq!(matched.source, "cache");
+    assert_eq!(matched.sessions.len(), 1);
+    assert_eq!(matched.sessions[0].session_id, "session-1");
+
+    // A cached Host with zero query matches is a normal empty result, not the
+    // offline transport error.
+    let empty = client
+        .sessions_page(&crate::api::SessionListRequest {
+            query: "whalerein missing".into(),
+            ..crate::api::SessionListRequest::first_page("host-1")
+        })
+        .await
+        .unwrap();
+    assert!(empty.sessions.is_empty());
+    assert_eq!(empty.source, "cache");
+    assert!(!empty.complete);
+}
+
 // SESS-04
 #[tokio::test]
 async fn a_remote_session_list_replaces_removed_entries_in_the_cache() {
@@ -144,6 +185,55 @@ async fn a_remote_session_list_replaces_removed_entries_in_the_cache() {
         cached.sessions[0].session_id, "session-2",
         "a removed or archived session must not linger in the offline cache"
     );
+}
+
+// SESS-04b
+#[tokio::test]
+async fn a_multi_page_full_listing_does_not_wipe_the_cache_on_its_final_page() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    let request = crate::api::SessionListRequest {
+        include_archived: true,
+        ..crate::api::SessionListRequest::first_page("host-1")
+    };
+
+    // Seed the cache from one complete single-page listing.
+    access.host.lock().unwrap().sessions =
+        vec![proto_session("a", "a", 30), proto_session("b", "b", 20)];
+    assert_eq!(
+        client.sessions_page(&request).await.unwrap().sessions.len(),
+        2
+    );
+
+    // A later listing spans two pages. The final page is complete but is not
+    // the whole inventory, so it must merge instead of replacing membership.
+    access.host.lock().unwrap().session_pages = vec![
+        vec![proto_session("c", "c", 10), proto_session("d", "d", 40)],
+        vec![proto_session("e", "e", 5)],
+    ];
+    let first = client.sessions_page(&request).await.unwrap();
+    assert_eq!(first.sessions.len(), 2);
+    let cursor = first.next_cursor.clone().expect("second page");
+    let second = client
+        .sessions_page(&crate::api::SessionListRequest {
+            cursor: Some(cursor),
+            ..request
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.sessions.len(), 1);
+    assert!(second.complete);
+
+    let cached = client.cached_sessions("host-1").unwrap();
+    for session_id in ["a", "b", "c", "d", "e"] {
+        assert!(
+            cached
+                .iter()
+                .any(|session| session.session_id == session_id),
+            "the final page wiped cached session {session_id}"
+        );
+    }
 }
 
 // SESS-05

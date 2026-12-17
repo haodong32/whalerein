@@ -150,14 +150,35 @@ message LifecycleReceipt {
 }
 
 message ListSessions {
-  // Optional instance filter. Empty lists every checked instance the caller
-  // may read.
+  // Optional instance filter. Omitted aggregates every checked Agent the
+  // caller may read; a named Agent must be checked and readable.
   optional string instance_id = 1;
   // Opaque page cursor returned as SessionList.next_cursor. Absent starts at
-  // the newest session.
+  // the newest session. It is bound to the full filter scope and the inventory
+  // snapshot; a changed snapshot or different filters answer SnapshotRequired.
   optional string cursor = 2;
-  // Maximum summaries in this page. Zero lets the Host choose a safe default.
+  // Maximum summaries in this page. Zero means 50; a non-zero value is clamped
+  // to 1..=200.
   uint32 limit = 3;
+  // Case-insensitive title/cwd substring filter evaluated before slicing.
+  optional string query = 4;
+  // Include archived sessions. Defaults to false. archived_count and
+  // workspaces always describe the query/cwd-filtered inventory before this
+  // archive filter.
+  optional bool include_archived = 5;
+  // Exact workspace filter (`cwd`).
+  optional string cwd = 6;
+}
+
+// Lightweight project overview so the Projects list is accurate even when
+// only the first page of sessions is loaded.
+message WorkspaceSummary {
+  string cwd = 1;
+  string name = 2;
+  string instance_id = 3;
+  uint32 session_count = 4;
+  uint32 active_count = 5;
+  int64 latest_updated_at_unix_ms = 6;
 }
 
 // Question contents are source-owned and transmitted only within the encrypted
@@ -343,6 +364,12 @@ message SessionList {
   // Present when more sessions are available; pass it back as
   // ListSessions.cursor. Absent means this page is complete.
   optional string next_cursor = 2;
+  // Archived sessions in the query/cwd-filtered inventory, before the archive
+  // visibility filter is applied.
+  uint32 archived_count = 3;
+  // Workspaces in the query/cwd-filtered inventory, before the archive
+  // visibility filter is applied.
+  repeated WorkspaceSummary workspaces = 4;
 }
 
 

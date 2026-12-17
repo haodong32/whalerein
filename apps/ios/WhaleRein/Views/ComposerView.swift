@@ -31,6 +31,16 @@ struct ComposerView: View {
         guard let availability = conversation?.availability else { return false }
         return availability != .live
     }
+    /// Confirmed offline only: the transient reconnect window is a passive
+    /// readout in the navigation subtitle, not a composer action.
+    private var isConfirmedOffline: Bool {
+        switch conversation?.availability {
+        case .hostOffline, .agentOffline, .unavailable:
+            return true
+        default:
+            return false
+        }
+    }
     private var showsOfflinePlaceholder: Bool { isOffline }
     private var isOnlineSynced: Bool {
         conversation?.status == .ready
@@ -84,6 +94,9 @@ struct ComposerView: View {
             if !(conversation?.queue?.items.isEmpty ?? true) {
                 PendingQueueStrip(bridge: bridge)
             }
+            if conversation != nil, isConfirmedOffline {
+                recoveryStrip
+            }
             ComposerOptionsBar(bridge: bridge, hostId: hostId, sessionId: sessionId) { showsOptions = true }
             inputRow
         }
@@ -99,6 +112,56 @@ struct ComposerView: View {
         .padding(.top, 6)
         .padding(.bottom, 10)
         .sensoryFeedback(.success, trigger: feedback)
+    }
+
+    /// The single recovery affordance for a confirmed-offline conversation. It
+    /// never touches the draft, the focus state, or the keyboard.
+    private var recoveryStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.slash")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(verbatim: offlineLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if conversation?.composer.canReconnect == true {
+                Button(L10n.conversationReconnect.key) {
+                    Task { await bridge.reconnectConversation() }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderless)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityIdentifier("composer.reconnect")
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("composer.recovery")
+    }
+
+    private var offlineLabel: String {
+        guard let conversation else { return L10nKey.conversationConnectionOffline.string }
+        switch conversation.availability {
+        case .agentOffline:
+            let name = conversation.agentName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let name, !name.isEmpty {
+                return "\(name) \(L10nKey.sessionsAgentOffline.string)"
+            }
+            return L10nKey.conversationOfflineAgent.string
+        case .hostOffline:
+            return L10nKey.conversationOfflineHost.string
+        case .unavailable:
+            guard let error = conversation.error else {
+                return L10nKey.conversationConnectionTerminal.string
+            }
+            return L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).string
+        default:
+            return L10nKey.conversationConnectionOffline.string
+        }
     }
 
     private var inputRow: some View {

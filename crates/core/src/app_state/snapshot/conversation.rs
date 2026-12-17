@@ -505,6 +505,9 @@ pub struct ConversationSnapshot {
     pub availability: ConversationAvailability,
     /// Display name of the owning Agent, when known.
     pub agent_name: Option<String>,
+    /// Product presentation key of the owning Agent (`codex`, `dsh`, ...).
+    #[serde(default)]
+    pub agent_origin: Option<String>,
     /// Whether the Agent is actively running a turn in this session.
     #[serde(default)]
     pub running: bool,

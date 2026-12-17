@@ -541,7 +541,7 @@ async fn model_selection_is_policy_checked_and_applied() {
         .await
         .expect("catalog");
     let picker = all(&controller).session_management.picker.expect("picker");
-    assert_eq!(picker.choices.len(), 3);
+    assert_eq!(picker.groups.len(), 1);
     assert_eq!(
         picker.effective.expect("badge").effort.as_deref(),
         Some("high")
@@ -611,6 +611,15 @@ async fn create_and_fork_are_projected_with_confirmed_identities() {
         .session_id
         .as_deref()
         .is_some_and(|id| id.starts_with("session-created-")));
+    let created_id = create.session_id.expect("created identity");
+    let list = all(&controller).session_list;
+    let created_row = list
+        .rows
+        .iter()
+        .find(|row| row.session_id == created_id)
+        .expect("the created row is inserted without a list refresh");
+    assert!(created_row.blank);
+    assert_eq!(created_row.agent_name.as_deref(), Some("DSH"));
 
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -625,6 +634,13 @@ async fn create_and_fork_are_projected_with_confirmed_identities() {
         fork.child.expect("fork child details").session_id,
         "session-idle-fork"
     );
+    let list = all(&controller).session_list;
+    let child_row = list
+        .rows
+        .iter()
+        .find(|row| row.session_id == "session-idle-fork")
+        .expect("the fork child row is inserted from the receipt and parent");
+    assert_eq!(child_row.agent_name.as_deref(), Some("DSH"));
 }
 
 #[tokio::test]
@@ -1159,6 +1175,57 @@ async fn shell_hosts_sessions_and_search_are_dispatchable() {
         .await
         .expect("disconnect");
     assert!(shell(&controller).active_host.is_none());
+}
+
+#[tokio::test]
+async fn a_snapshot_required_load_more_reloads_page_one() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(crate::api::SessionList {
+        sessions: vec![crate::api::SessionSummary {
+            session_id: "session-1".into(),
+            title: "One".into(),
+            cwd: "/work".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: false,
+            parent_session_id: String::new(),
+            origin: String::new(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: "agent".into(),
+            needs_confirmation: false,
+        }],
+        source: "remote".into(),
+        complete: false,
+        next_cursor: Some("cursor-1".into()),
+        archived_count: 0,
+        workspaces: Vec::new(),
+    });
+    backend.session_page_snapshot_required = true;
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("page one");
+    assert!(all(&controller).session_list.has_more);
+
+    controller
+        .dispatch(AppAction::LoadMoreSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("stale cursor is reloaded transparently");
+    let snapshot = all(&controller).session_list;
+    assert!(snapshot.error.is_none());
+    assert!(!snapshot.loading_more);
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0].session_id, "session-1");
 }
 
 #[tokio::test]
@@ -1924,6 +1991,9 @@ async fn a_late_session_load_cannot_resurrect_a_forgotten_identity() {
         }],
         source: "remote".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: Vec::new(),
     });
     let controller = AppController::new(Arc::new(backend));
     let load = {
@@ -3240,6 +3310,9 @@ struct BarrierBackend {
     sessions_entered: Option<Arc<tokio::sync::Notify>>,
     sessions_release: Option<Arc<tokio::sync::Notify>>,
     sessions: Option<crate::api::SessionList>,
+    /// Return `SnapshotRequired` for any page request that carries a cursor.
+    session_page_snapshot_required: bool,
+    session_page_calls: std::sync::atomic::AtomicUsize,
     describe_entered: Option<Arc<tokio::sync::Notify>>,
     describe_release: Option<Arc<tokio::sync::Notify>>,
     describe: Option<crate::app_state::backend::AttachmentDescriptor>,
@@ -3285,6 +3358,8 @@ impl BarrierBackend {
             sessions_entered: None,
             sessions_release: None,
             sessions: None,
+            session_page_snapshot_required: false,
+            session_page_calls: std::sync::atomic::AtomicUsize::new(0),
             describe_entered: None,
             describe_release: None,
             describe: None,
@@ -3365,13 +3440,25 @@ impl CoreBackend for BarrierBackend {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }
     fn disconnect_host(&self, _host_id: &str) {}
-    fn load_sessions(
+    fn load_session_page(
         &self,
-        _host_id: &str,
+        _request: &crate::api::SessionListRequest,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionList>>
     {
         let list = self.sessions.clone();
+        let page_error =
+            (self.session_page_snapshot_required && _request.cursor.is_some()).then(|| {
+                crate::api::CoreError::Api {
+                    code: Some(whalerein_proto::ErrorCode::SnapshotRequired),
+                    message: "page cursor is stale".into(),
+                }
+            });
+        self.session_page_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if let Some(error) = page_error {
+                return Err(error);
+            }
             if let (Some(entered), Some(release)) = (&self.sessions_entered, &self.sessions_release)
             {
                 entered.notify_one();

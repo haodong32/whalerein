@@ -9,10 +9,7 @@ struct PrivacyShieldView: View {
             Color(.systemBackground)
                 .ignoresSafeArea()
             VStack(spacing: 12) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 44))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+                WhaleReinMarkView(size: 44)
                 Text(L10n.privacyShieldTitle.key)
                     .font(.title3.weight(.semibold))
                     .accessibilityIdentifier("privacy.shield.title")
@@ -91,6 +88,7 @@ struct ConversationRootPlaceholderView: View {
             switch app.rootState {
             case .restoring:
                 VStack(spacing: 12) {
+                    WhaleReinMarkView(size: 40)
                     ProgressView()
                     Text(L10n.conversationRestoring.key)
                         .foregroundStyle(.secondary)

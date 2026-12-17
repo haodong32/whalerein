@@ -1,4 +1,6 @@
-// Session details and its model section.
+// Human-readable session details. Raw identifiers live in one collapsed
+// technical disclosure at the bottom; the only model surface is the shared
+// ComposerOptionsView sheet.
 
 import SwiftUI
 import WhaleReinMobile
@@ -7,51 +9,37 @@ struct SessionDetailsView: View {
     @Environment(\.dismiss) private var dismiss
 
     let hostId: String
-    let session: SessionSummary
-    let cached: Bool
+    let sessionId: String
     let bridge: AppStateBridge?
-    var openConversation: (String, SessionSummary) -> Void = { _, _ in }
-    var refresh: (() async -> Void)?
+    var cached: Bool = false
 
-    @State private var hasLoaded = false
+    @State private var showsModelOptions = false
+    @State private var showsTechnical = false
+    @State private var copiedKey: String?
+
+    private var row: SessionRow? {
+        bridge?.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
+    }
 
     private var management: SessionManagementSnapshot? {
         guard let snapshot = bridge?.sessionManagement,
               snapshot.session?.hostId == hostId,
-              snapshot.session?.sessionId == session.sessionId
+              snapshot.session?.sessionId == sessionId
         else { return nil }
         return snapshot
+    }
+
+    private var detail: AppSessionDetail? {
+        guard let detail = management?.details, detail.sessionId == sessionId else { return nil }
+        return detail
     }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    LabeledContent(L10nKey.sessionsDetailsHost.key) {
-                        Text(verbatim: hostId)
-                            .accessibilityIdentifier("details.host")
-                    }
-                    LabeledContent(L10nKey.sessionsTitle.key) {
-                        Text(verbatim: session.sessionId)
-                            .accessibilityIdentifier("details.session")
-                    }
-                    if cached {
-                        Label(L10nKey.sessionsDetailsCached.key, systemImage: "internaldrive")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("details.cached")
-                    }
-                }
-
-                detailSection
-                if let bridge {
-                    SessionModelSection(
-                        hostId: hostId,
-                        sessionId: session.sessionId,
-                        supported: management?.details?.capabilities?.modelSelection ?? true,
-                        bridge: bridge
-                    )
-                }
+                overviewSection
+                modelSection
+                technicalSection
             }
             .navigationTitle(L10nKey.sessionsDetailsTitle.string)
             .inlineNavigationTitle()
@@ -61,77 +49,216 @@ struct SessionDetailsView: View {
                         .accessibilityIdentifier("details.done")
                 }
             }
-            .task(id: "\(hostId)/\(session.sessionId)") {
-                hasLoaded = false
-                await bridge?.loadSessionDetails(hostId: hostId, sessionId: session.sessionId)
-                hasLoaded = true
+            .task(id: "\(hostId)/\(sessionId)") {
+                guard let bridge else { return }
+                await bridge.loadSessionDetails(hostId: hostId, sessionId: sessionId)
+                await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
+            }
+            .sheet(isPresented: $showsModelOptions) {
+                if let bridge {
+                    ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
+                        .privacyShieldFromEnvironment()
+                }
             }
         }
     }
 
-    @ViewBuilder
-    private var detailSection: some View {
-        let status = hasLoaded ? (management?.detailsStatus ?? .idle) : .loading
-        switch status {
-        case .idle, .loading:
-            Section {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text(L10nKey.commonLoading.key)
-                }
-                .accessibilityIdentifier("details.loading")
+    // MARK: - Overview
+
+    private var overviewSection: some View {
+        Section {
+            LabeledContent(L10nKey.sessionsTitle.key) {
+                Text(verbatim: title)
+                    .accessibilityIdentifier("details.title")
             }
-        case .failed:
-            let code = management?.detailsError.map { AppStateBridge.appErrorCode($0.code) } ?? .unavailable
-            Section {
-                Text(L10nKey.sessionsDetailsUnavailable.string)
-                    .font(.headline)
-                    .accessibilityIdentifier("details.unavailable")
-                Text(L10nKey.errorKey(for: code).key)
-                    .foregroundStyle(.secondary)
-                Text(verbatim: session.title)
-                    .foregroundStyle(.secondary)
+            LabeledContent(L10nKey.sessionsDetailsHost.key) {
+                Text(verbatim: hostName)
+                    .accessibilityIdentifier("details.host")
             }
-        case .ready:
-            if let detail = management?.details, detail.sessionId == session.sessionId {
-                Section {
-                    LabeledContent(L10nKey.sessionsTitle.key) {
-                        Text(verbatim: detail.title)
-                    }
-                    if !detail.cwd.isEmpty {
-                        LabeledContent(L10nKey.sessionsDetailsCwd.key) {
-                            Text(verbatim: detail.cwd)
-                                .accessibilityIdentifier("details.cwd")
-                        }
-                    }
-                    LabeledContent(L10nKey.sessionsDetailsCreated.key) {
-                        Text(detail.createdAt, format: .dateTime)
-                    }
-                    LabeledContent(L10nKey.sessionsDetailsUpdated.key) {
-                        Text(detail.updatedAt, format: .dateTime)
-                    }
-                    LabeledContent(L10nKey.sessionsRunning.key) {
-                        Text(detail.running ? L10nKey.sessionsRunning.string : L10nKey.sessionsStatusIdle.string)
-                    }
-                    if !detail.origin.isEmpty {
-                        LabeledContent(L10nKey.sessionsDetailsOrigin.key) {
-                            Text(verbatim: detail.origin)
-                        }
-                    }
-                    if !detail.parentSessionId.isEmpty {
-                        LabeledContent(L10nKey.sessionsDetailsParent.key) {
-                            Text(verbatim: detail.parentSessionId)
-                        }
-                    }
-                    if detail.queuedPrompts > 0 {
-                        LabeledContent(L10nKey.sessionsDetailsQueue.key) {
-                            Text(verbatim: String(detail.queuedPrompts))
-                        }
-                    }
-                } header: {
-                    Text(cached ? L10nKey.sessionsDetailsCached.key : L10nKey.sessionsDetailsLive.key)
+            LabeledContent(L10nKey.sessionsDetailsAgent.key) {
+                Text(verbatim: agentName)
+                    .accessibilityIdentifier("details.agent")
+            }
+            if !absolutePath.isEmpty {
+                LabeledContent(L10nKey.sessionsDetailsCwd.key) {
+                    Text(verbatim: absolutePath)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("details.cwd")
                 }
+            }
+            LabeledContent(L10nKey.sessionsDetailsStatus.key) {
+                Text(statusKey.key)
+                    .accessibilityIdentifier("details.status")
+            }
+            LabeledContent(L10nKey.sessionsDetailsCreated.key) {
+                Text(createdAt, format: .dateTime)
+            }
+            LabeledContent(L10nKey.sessionsDetailsUpdated.key) {
+                Text(updatedAt, format: .dateTime)
+            }
+        } header: {
+            Text(L10nKey.sessionsDetailsOverview.key)
+        } footer: {
+            if cached {
+                Label(L10nKey.sessionsDetailsCached.string, systemImage: "internaldrive")
+                    .accessibilityIdentifier("details.cached")
             }
         }
+    }
+
+    private var title: String {
+        if let title = row?.title, !title.isEmpty { return title }
+        if let title = detail?.title, !title.isEmpty { return title }
+        return L10nKey.commonUnknown.string
+    }
+
+    private var hostName: String {
+        guard let host = bridge?.host(hostId) else { return hostId }
+        return host.displayName.isEmpty ? hostId : host.displayName
+    }
+
+    private var agentName: String {
+        if let name = row?.agentName, !name.isEmpty { return name }
+        if let instanceId = row?.instanceId,
+           let name = management?.agents.first(where: { $0.agentId == instanceId })?.name,
+           !name.isEmpty {
+            return name
+        }
+        return L10nKey.commonUnknown.string
+    }
+
+    private var absolutePath: String {
+        if let cwd = row?.cwd, !cwd.isEmpty { return cwd }
+        return detail?.cwd ?? ""
+    }
+
+    private var createdAt: Date {
+        let milliseconds = row?.createdAtUnixMs ?? detail?.createdAtUnixMs ?? 0
+        return Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+    }
+
+    private var updatedAt: Date {
+        let milliseconds = row?.updatedAtUnixMs ?? detail?.updatedAtUnixMs ?? 0
+        return Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+    }
+
+    private var statusKey: L10nKey {
+        guard let row else { return .sessionsStatusIdle }
+        switch row.status {
+        case .needsConfirmation: return .sessionsNeedsConfirmation
+        case .running: return .sessionsRunning
+        case .queued: return .sessionsQueued
+        case .unread: return .sessionsUnread
+        case .idle: return .sessionsStatusIdle
+        }
+    }
+
+    // MARK: - Active model
+
+    private var modelSection: some View {
+        Section {
+            Button {
+                showsModelOptions = true
+            } label: {
+                HStack(spacing: 8) {
+                    Text(L10nKey.sessionsDetailsModel.key)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Text(verbatim: modelSummary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("details.model")
+        } footer: {
+            if effectiveModel?.isFallback == true {
+                Text(L10nKey.modelFallback.key)
+            }
+        }
+    }
+
+    private var effectiveModel: EffectiveModelView? {
+        management?.picker?.effective ?? management?.effectiveModel
+    }
+
+    private var modelSummary: String {
+        guard let effective = effectiveModel else { return L10nKey.modelUnavailable.string }
+        var parts: [String] = []
+        if effective.disambiguateProvider, let provider = effective.providerName, !provider.isEmpty {
+            parts.append(provider)
+        }
+        parts.append(effective.modelName)
+        if let effort = effective.effortName, !effort.isEmpty {
+            parts.append(effort)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Technical details
+
+    private var technicalSection: some View {
+        Section {
+            DisclosureGroup(isExpanded: $showsTechnical) {
+                clipboardRow(L10nKey.sessionsDetailsHost.string, value: hostId, key: "host")
+                clipboardRow(L10nKey.sessionsTitle.string, value: sessionId, key: "session")
+                if let instanceId = row?.instanceId, !instanceId.isEmpty {
+                    clipboardRow(L10nKey.sessionsDetailsAgent.string, value: instanceId, key: "instance")
+                }
+                if let origin = row?.agentOrigin ?? management?.details?.origin, !origin.isEmpty {
+                    clipboardRow(L10nKey.sessionsDetailsOrigin.string, value: origin, key: "origin")
+                }
+                if let parent = detail?.parentSessionId, !parent.isEmpty {
+                    clipboardRow(L10nKey.sessionsDetailsParent.string, value: parent, key: "parent")
+                }
+                Text(L10nKey.sessionsDetailsTechnicalNote.key)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } label: {
+                Label(L10nKey.sessionsDetailsTechnical.string, systemImage: "number")
+                    .foregroundStyle(.primary)
+            }
+            .accessibilityIdentifier("details.technical")
+        }
+    }
+
+    private func clipboardRow(_ label: String, value: String, key: String) -> some View {
+        Button {
+            PlatformPasteboard.setString(value)
+            copiedKey = key
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                if copiedKey == key { copiedKey = nil }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: value)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: copiedKey == key ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(copiedKey == key ? Color.green : Color.secondary)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "\(label), \(value)"))
+        .accessibilityIdentifier("details.copy.\(key)")
     }
 }

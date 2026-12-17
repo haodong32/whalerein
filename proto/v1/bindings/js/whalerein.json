@@ -2364,6 +2364,21 @@
                   "oneof": [
                     "cursor"
                   ]
+                },
+                "_query": {
+                  "oneof": [
+                    "query"
+                  ]
+                },
+                "_include_archived": {
+                  "oneof": [
+                    "include_archived"
+                  ]
+                },
+                "_cwd": {
+                  "oneof": [
+                    "cwd"
+                  ]
                 }
               },
               "fields": {
@@ -2384,6 +2399,55 @@
                 "limit": {
                   "type": "uint32",
                   "id": 3
+                },
+                "query": {
+                  "type": "string",
+                  "id": 4,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "include_archived": {
+                  "type": "bool",
+                  "id": 5,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "cwd": {
+                  "type": "string",
+                  "id": 6,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                }
+              }
+            },
+            "WorkspaceSummary": {
+              "fields": {
+                "cwd": {
+                  "type": "string",
+                  "id": 1
+                },
+                "name": {
+                  "type": "string",
+                  "id": 2
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 3
+                },
+                "session_count": {
+                  "type": "uint32",
+                  "id": 4
+                },
+                "active_count": {
+                  "type": "uint32",
+                  "id": 5
+                },
+                "latest_updated_at_unix_ms": {
+                  "type": "int64",
+                  "id": 6
                 }
               }
             },
@@ -3014,6 +3078,15 @@
                   "options": {
                     "proto3_optional": true
                   }
+                },
+                "archived_count": {
+                  "type": "uint32",
+                  "id": 3
+                },
+                "workspaces": {
+                  "rule": "repeated",
+                  "type": "WorkspaceSummary",
+                  "id": 4
                 }
               }
             },

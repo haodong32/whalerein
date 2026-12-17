@@ -1,121 +1,340 @@
-// Empty/loading overlay, Agent headers, and folder groups for SessionListView.
+// Host status strip, Multi-Agent chips, mode picker, project sections, and
+// empty/loading/failure overlays for SessionListView.
 
 import SwiftUI
 import WhaleReinMobile
 
 extension SessionListView {
-    @ViewBuilder
-    var emptyOrLoadingOverlay: some View {
-        if bridge.sessionRows.isEmpty {
-            if bridge.sessionList?.status == .loading || bridge.sessionList == nil {
-                ProgressView(L10n.sessionsLoading.key)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("sessions.loading")
-            } else if bridge.sessionList?.status == .failed {
-                let code = bridge.sessionList?.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
-                ContentUnavailableView {
-                    Label(L10n.commonError.key, systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(L10nKey.errorKey(for: code).key)
-                } actions: {
-                    Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+    // MARK: - Host status
+
+    var hostPresentation: ConnectionPresentation {
+        guard let host else { return .connecting }
+        return bridge.sessionConnectionPresentation(hostId: host.hostId)
+    }
+
+    var hostIsOnline: Bool {
+        guard let host else { return false }
+        return bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
+    }
+
+    /// Host status row: every list state renders it, empty or not.
+    var hostStatusStrip: some View {
+        HStack(spacing: 8) {
+            ConnectionStatusIndicator(presentation: hostPresentation, style: .full)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("sessions.hostStatus")
+    }
+
+    /// Single compact header section inside the List so the Host status, optional
+    /// Agent chips, and mode picker stay tight under the large navigation title
+    /// without stacking empty inset-grouped section gaps.
+    var workbenchHeaderSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                hostStatusStrip
+                if bridge.isMultiAgent, bridge.displayState == .content, !isSearching {
+                    agentChipsBar
                 }
-            } else if isSearching {
-                ContentUnavailableView.search(text: searchText)
-            } else if !hasArchivedControl {
-                ContentUnavailableView {
-                    Label(L10n.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
-                } description: {
-                    Text(L10n.sessionsEmpty.key)
-                } actions: {
-                    if let host, isHostOnline, bridge.canCreateSession(hostId: host.hostId) {
-                        Button(L10n.sessionsCreateTitle.key) {
-                            openCreateSheet(for: host)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                if !isSearching, bridge.displayState == .content {
+                    modePicker
                 }
             }
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
     }
 
-    func agentHeader(_ section: AgentSessionSection) -> some View {
+    // MARK: - Mode & Agent filters
+
+    private var modePicker: some View {
+        Picker("", selection: viewModeBinding) {
+            Text(L10n.sessionsModeRecent.key).tag(ViewMode.recent)
+            Text(L10n.sessionsModeProjects.key).tag(ViewMode.projects)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityIdentifier("sessions.modePicker")
+    }
+
+    private var agentChipsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(bridge.sessionAgentChips) { chip in
+                    agentChip(chip)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .accessibilityIdentifier("sessions.agentChips")
+    }
+
+    private func agentChip(_ chip: SessionAgentChip) -> some View {
+        Button {
+            Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) }
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(chip.isOnline ? Color.green : Color(.tertiaryLabel))
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(verbatim: chip.title)
+                    .font(.subheadline.weight(chip.isSelected ? .semibold : .regular))
+                    .lineLimit(1)
+                if chip.needsAttention {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                        .accessibilityLabel(Text(L10nKey.sessionsNeedsConfirmation.key))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .foregroundStyle(chip.isSelected ? Color.white : Color.primary)
+            .background(
+                chip.isSelected ? Color.accentColor : Color(.secondarySystemFill),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(chip.isSelected ? .isSelected : [])
+        .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
+    }
+
+    // MARK: - Projects
+
+    var projectSectionsContent: some View {
+        ProjectSectionsView(
+            sections: AppStateBridge.projectSections(
+                workspaces: bridge.sessionWorkspaces,
+                agents: bridge.sessionAgents,
+                isMultiAgent: bridge.isMultiAgent,
+                agentFilter: bridge.agentFilter
+            ),
+            bridge: bridge,
+            selectedId: $selectedId,
+            hostId: bridge.sessionHostId,
+            onSelect: onSelect,
+            onDetails: onDetails,
+            onFork: onFork,
+            onCreate: { project in
+                createContext = SessionCreateContext(
+                    hostId: bridge.sessionHostId,
+                    agentId: project.instanceId,
+                    cwd: project.cwd
+                )
+            }
+        )
+    }
+
+    func agentSectionHeader(_ agent: SessionListAgentSummary) -> some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(section.isOnline ? Color.green : Color(.tertiaryLabel))
+                .fill(agent.isOnline ? Color.green : Color(.tertiaryLabel))
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
-            Text(verbatim: section.name)
+            Text(verbatim: agent.name)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(section.isOnline ? Color(.label) : .secondary)
+                .foregroundStyle(agent.isOnline ? Color(.label) : .secondary)
             Spacer()
-            if !section.isOnline {
-                Text(L10n.sessionsAgentOffline.key)
+            if !agent.isOnline {
+                Text(L10nKey.sessionsAgentOffline.key)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
         .textCase(nil)
-        .accessibilityIdentifier("sessions.agent.\(section.id)")
+        .accessibilityIdentifier("sessions.agent.\(agent.agentId)")
     }
 
-    func folderGroup(_ folder: SessionFolderGroup, agentId: String?, isOnline: Bool) -> some View {
-        DisclosureGroup(isExpanded: expansionBinding(folder)) {
-            ForEach(bridge.rows(in: folder)) { session in
-                sessionNavigationRow(session, showContext: false)
+    // MARK: - Shared list chrome
+
+    func listSectionHeader(_ key: L10nKey) -> some View {
+        Text(key.key)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+    }
+
+    var paginationFooter: some View {
+        HStack {
+            Spacer()
+            if bridge.isLoadingMoreSessions {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Color.clear
+                    .frame(width: 1, height: 1)
             }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "folder")
-                    .foregroundStyle(Color.accentColor)
-                Text(verbatim: folder.name)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(verbatim: "\(folder.sessions.count)")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("sessions.folder.toggle.\(folder.id)")
+            Spacer()
         }
-        .tint(.secondary)
-        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
-                Button {
-                    triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
-                } label: {
-                    Label(L10n.sessionsCreateTitle.key, systemImage: "plus")
-                }
-                .tint(.accentColor)
-            }
-        }
-        .contextMenu {
-            if isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
-                Button(L10n.sessionsCreateTitle.key) {
-                    triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
-                }
-            }
+        .listRowBackground(Color.clear)
+        .accessibilityIdentifier("sessions.loadMore")
+        .onAppear {
+            Task { await bridge.loadMoreSessions() }
         }
     }
 
-    func triggerCreate(hostId: String, agentId: String?, folder: SessionFolderGroup) {
-        if let agentId {
-            SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: folder.path)
-            onQuickCreate(agentId, folder.path ?? "", folder.name)
-        } else {
-            createContext = SessionCreateContext(hostId: hostId, agentId: nil, cwd: folder.path)
+    var archivedToggle: some View {
+        Section {
+            Button {
+                bridge.setShowsArchived(!bridge.showsArchived)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "archivebox")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(bridge.showsArchived ? L10nKey.sessionsHideArchived.key : L10nKey.sessionsShowArchived.key)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(verbatim: "\(bridge.archivedCount)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("sessions.archivedToggle")
         }
+    }
+
+    // MARK: - Display state
+
+    @ViewBuilder
+    var stateOverlay: some View {
+        switch bridge.displayState {
+        case .loading:
+            ProgressView(L10nKey.sessionsLoading.key)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("sessions.loading")
+        case .failed:
+            failureState
+        case .empty:
+            emptyState
+        case .content:
+            if isSearching, bridge.sessionRows.isEmpty {
+                ContentUnavailableView.search(text: searchText)
+            }
+        }
+    }
+
+    private var failureState: some View {
+        let code = bridge.sessionList?.error
+            .map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+        return ContentUnavailableView {
+            Label(L10nKey.commonError.key, systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(L10nKey.errorKey(for: code).key)
+        } actions: {
+            Button(L10nKey.commonRetry.key) { Task { await onRefresh() } }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.failed")
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
+        } description: {
+            Text(L10nKey.sessionsEmpty.key)
+        } actions: {
+            if let host, hostIsOnline, bridge.canCreateSession(hostId: host.hostId) {
+                Button(L10nKey.sessionsCreateTitle.key) {
+                    openCreateSheet(for: host)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            Button(L10nKey.commonRetry.key) { Task { await onRefresh() } }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.empty")
     }
 
     func openCreateSheet(for host: HostRow) {
         let remembered = SessionCreateMemory.load(hostId: host.hostId)
         createContext = SessionCreateContext(
             hostId: host.hostId,
-            agentId: remembered?.agentId,
+            agentId: bridge.agentFilter ?? remembered?.agentId,
             cwd: remembered?.cwd
         )
+    }
+}
+
+/// Projects-mode rows, grouped by Agent only when Core reports a Multi-Agent
+/// Host with no active Agent filter.
+struct ProjectSectionsView: View {
+    let sections: [SessionProjectSection]
+    let bridge: AppStateBridge
+    @Binding var selectedId: String?
+    let hostId: String
+    let onSelect: (SessionRow) -> Void
+    let onDetails: (SessionRow) -> Void
+    let onFork: (SessionRow) -> Void
+    let onCreate: (WorkspaceSummaryView) -> Void
+
+    @ViewBuilder
+    var body: some View {
+        if sections.allSatisfy(\.projects.isEmpty) {
+            Section {
+                ContentUnavailableView {
+                    Label(L10nKey.sessionsProjectEmpty.key, systemImage: "folder")
+                }
+                .listRowBackground(Color.clear)
+            }
+        } else {
+            ForEach(sections) { section in
+                Section {
+                    ForEach(section.projects, id: \.cwd) { project in
+                        projectLink(project, agentName: section.agent?.name)
+                    }
+                } header: {
+                    if let agent = section.agent {
+                        HStack(spacing: 7) {
+                            Circle()
+                                .fill(agent.isOnline ? Color.green : Color(.tertiaryLabel))
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                            Text(verbatim: agent.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(agent.isOnline ? Color(.label) : .secondary)
+                            Spacer()
+                            if !agent.isOnline {
+                                Text(L10nKey.sessionsAgentOffline.key)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .textCase(nil)
+                        .accessibilityIdentifier("sessions.agent.\(agent.agentId)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func projectLink(_ project: WorkspaceSummaryView, agentName: String?) -> some View {
+        NavigationLink {
+            ProjectSessionsView(
+                hostId: hostId,
+                project: project,
+                agentName: agentName,
+                bridge: bridge,
+                selectedId: $selectedId,
+                onSelect: onSelect,
+                onDetails: onDetails,
+                onFork: onFork,
+                onCreate: { onCreate(project) }
+            )
+        } label: {
+            SessionProjectRow(project: project)
+        }
+        .accessibilityIdentifier("sessions.project.link.\(project.cwd)")
     }
 }

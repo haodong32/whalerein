@@ -15,8 +15,19 @@ final class AppStateBridgeTests: XCTestCase {
 
         let management = try XCTUnwrap(bridge.sessionManagement)
         XCTAssertEqual(management.catalogStatus, .ready)
-        XCTAssertEqual(management.picker?.choices.count, 3)
-        XCTAssertEqual(management.picker?.effective?.effortName, "High")
+        let picker = try XCTUnwrap(management.picker)
+        XCTAssertEqual(picker.groups.count, 1)
+        XCTAssertEqual(picker.groups.first?.name, "OpenAI")
+        XCTAssertEqual(picker.groups.first?.models.count, 2)
+        XCTAssertEqual(picker.groups.first?.models.first?.providerName, "OpenAI")
+        XCTAssertEqual(picker.groups.first?.models.first?.modelName, "GPT-5")
+        XCTAssertEqual(picker.groups.first?.models.first?.isEffective, true)
+        XCTAssertEqual(picker.groups.first?.models.first?.disambiguateProvider, false)
+        XCTAssertEqual(picker.groups.first?.isEffective, true)
+        XCTAssertFalse(picker.showGroups)
+        XCTAssertTrue(picker.failures.isEmpty)
+        XCTAssertEqual(picker.effective?.effortName, "High")
+        XCTAssertEqual(picker.defaultNote, "GPT-5 · High")
         XCTAssertEqual(bridge.scenarioId, "conversation.idle-ready")
     }
 
@@ -244,15 +255,15 @@ final class AppStateBridgeTests: XCTestCase {
         )
     }
 
-    func testAgentSessionSectionsLeaveSyntheticAgentIdsNil() throws {
+    func testSessionRowsCarryResolvedAgentAndWorkspaceMetadata() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
-        for section in bridge.agentSessionSections {
-            if section.id == "agent.unknown" || section.id == "agent.known" {
-                XCTAssertNil(section.agentId)
-            } else {
-                XCTAssertEqual(section.agentId, section.id)
-            }
-        }
+        let hostId = try XCTUnwrap(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        let row = try XCTUnwrap(bridge.sessionRows.first { $0.sessionId == "session-idle" })
+        XCTAssertEqual(row.agentName, "DSH")
+        XCTAssertEqual(row.agentOrigin, "dsh")
+        XCTAssertEqual(row.workspaceName, "whalerein")
+        XCTAssertEqual(row.instanceId, "agent-1")
     }
 
     func testUnavailableErrorCodeMapsToUnavailableNotInternalError() {

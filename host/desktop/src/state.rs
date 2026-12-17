@@ -308,29 +308,45 @@ impl AppState {
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
             .await;
-        let account = {
+        let (account, was_enrolled) = {
             let mut service = self.service();
+            let was_enrolled = service.enrolled;
             service.enrolled = false;
             service.error = None;
-            service.account.take()
+            (service.account.take(), was_enrolled)
         };
         self.sign_in().view = SignInView::default();
         notify();
 
         let client = selection.client();
+        let has_stored_credential = account.as_ref().is_some_and(|account| {
+            service::read_credential(
+                &selection.data_dir,
+                selection.config.environment,
+                account.workspace(),
+            )
+            .is_some()
+        });
         // Erase local credentials even if the Account Service cannot be reached.
         let local_relay =
             service::remove_credential(&selection.data_dir, selection.config.environment);
         let local_account = client.clear().map_err(|error| error.message().to_string());
         let remote = match account {
             Some(account) => {
-                let disabled = match service::enrollment_client(
-                    selection.config.environment,
-                    &selection.installation_id,
-                    (*runtime.identity()).clone(),
-                ) {
-                    Ok(host) => host.disable_host(account.bearer()).await.is_ok(),
-                    Err(_) => false,
+                // Only ask Cloud to disable this Host when it actually holds an
+                // active or persisted enrollment. Signing out after a failed
+                // enrollment attempt must not queue a never-enrolled removal.
+                let disabled = if was_enrolled || has_stored_credential {
+                    match service::enrollment_client(
+                        selection.config.environment,
+                        &selection.installation_id,
+                        (*runtime.identity()).clone(),
+                    ) {
+                        Ok(host) => host.disable_host(account.bearer()).await.is_ok(),
+                        Err(_) => false,
+                    }
+                } else {
+                    true
                 };
                 client.revoke(&account).await;
                 disabled
@@ -1656,6 +1672,37 @@ mod harness_tests {
         assert_eq!(signed_out, Ok(true), "{signed_out:?}");
         assert_eq!(state.sign_in_status().state, SignInState::Idle);
         assert!(state.service_settings().account_email.is_none());
+    }
+
+    #[tokio::test]
+    async fn sign_out_skips_remote_disable_when_hub_was_never_enrolled() {
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                environment: CloudEnvironment::Local,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: false,
+            error: Some("Could not connect this Hub to Cloud. Retrying automatically.".into()),
+            ..ServiceRuntime::default()
+        });
+        // Local environment has no CA/server running here; if sign-out tried to
+        // call `/api/hosts/{id}/disable` it would fail and return `Ok(false)`.
+        let signed_out = state.sign_out_cloud_with(&|| {}).await;
+        assert_eq!(
+            signed_out,
+            Ok(true),
+            "signing out an unenrolled Hub should skip remote disable: {signed_out:?}"
+        );
+        assert!(state.service().account.is_none());
+        assert!(state.service_settings().error.is_none());
     }
 
     #[tokio::test]

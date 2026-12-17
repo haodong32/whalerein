@@ -50,14 +50,14 @@ pub struct AppMessageReference {
 }
 
 impl AppMessageReference {
-    pub fn to_core(&self) -> Result<crate::history::MessageReference, ()> {
+    pub fn to_core(&self) -> Option<crate::history::MessageReference> {
         crate::history::MessageReference::new(
             self.session.key(),
             self.message_id.clone(),
             self.source_locator.clone(),
             self.projection_id.clone(),
         )
-        .map_err(|_| ())
+        .ok()
     }
 
     pub fn from_core(reference: &crate::history::MessageReference) -> Self {

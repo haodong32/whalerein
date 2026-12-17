@@ -98,7 +98,6 @@ struct SessionServiceError: Error, Equatable, LocalizedError, Sendable {
 extension HostRow: @retroactive Identifiable {
     public var id: String { hostId }
 }
-extension WorkspaceGroupView: @retroactive Identifiable {}
 extension AppSessionAgent: @retroactive Identifiable {
     public var id: String { agentId }
 }
@@ -128,6 +127,20 @@ extension SessionRow: @retroactive Identifiable {
     var agentId: String? { instanceId.isEmpty ? nil : instanceId }
 }
 
+extension WorkspaceSummaryView: @retroactive Identifiable {
+    public var id: String { "\(instanceId)/\(cwd)" }
+}
+
+extension SessionListAgentSummary: @retroactive Identifiable {
+    public var id: String { agentId }
+}
+
+extension ModelPickerGroupView: @retroactive Identifiable {}
+
+extension ModelPickerModelView: @retroactive Identifiable {
+    public var id: String { "\(provider)/\(model)" }
+}
+
 extension AppSessionDetail {
     var createdAt: Date { Date(timeIntervalSince1970: Double(createdAtUnixMs) / 1000) }
     var updatedAt: Date { Date(timeIntervalSince1970: Double(updatedAtUnixMs) / 1000) }
@@ -141,9 +154,7 @@ extension AppModelEntryView: @retroactive Identifiable {
     }
 }
 extension AppModelEffortView: @retroactive Identifiable {}
-extension AppModelProviderFailureView: @retroactive Identifiable {
-    public var id: String { "\(name):\(code)" }
-}
+extension AppModelProviderFailureView: @retroactive Identifiable {}
 
 extension FfiError {
     var code: ErrorCode {

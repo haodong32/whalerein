@@ -266,13 +266,19 @@ fn renders_host_presence_and_session_summaries() {
         }],
         source: "dsh".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: vec![],
     };
     assert!(render_sessions(&list, list.sessions.len(), None).contains("s-1"));
     assert!(render_sessions(
         &SessionList {
             sessions: vec![],
             source: "cache".into(),
-            complete: false
+            complete: false,
+            next_cursor: None,
+            archived_count: 0,
+            workspaces: vec![],
         },
         0,
         None

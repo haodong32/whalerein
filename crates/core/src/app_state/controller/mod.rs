@@ -192,9 +192,10 @@ impl Shared {
         self.hub.publish(&events);
     }
 
-    fn update(&self, change: impl FnOnce(&mut AppState)) {
-        let (_, snapshots) = self.mutate(change);
+    fn update<T>(&self, change: impl FnOnce(&mut AppState) -> T) -> T {
+        let (value, snapshots) = self.mutate(change);
         self.publish(snapshots, Vec::new());
+        value
     }
 
     pub(super) fn update_conversation(
@@ -689,15 +690,48 @@ impl AppController {
             AppAction::CloudDirectory => self.cloud_directory().await,
             AppAction::ConnectCloud { host_id } => self.connect_cloud(&host_id).await,
             AppAction::LoadSessions { host_id } => self.load_sessions(&host_id).await,
+            AppAction::LoadMoreSessions { host_id } => self.load_more_sessions(&host_id).await,
+            AppAction::SetSessionAgentFilter { host_id, agent_id } => {
+                let changed = self
+                    .shared
+                    .update(|state| state.session_list.set_agent_filter(agent_id.as_deref()));
+                if changed {
+                    self.load_sessions(&host_id).await
+                } else {
+                    Ok(())
+                }
+            }
+            AppAction::SetSessionWorkspaceFilter { host_id, cwd } => {
+                let changed = self
+                    .shared
+                    .update(|state| state.session_list.set_cwd_filter(cwd.as_deref()));
+                if changed {
+                    self.load_sessions(&host_id).await
+                } else {
+                    Ok(())
+                }
+            }
             AppAction::SearchSessions { query } => {
-                self.shared
-                    .update(|state| state.session_list.set_query(&query));
-                Ok(())
+                let (changed, host_id) = self.shared.update(|state| {
+                    let changed = state.session_list.set_query(&query);
+                    (changed, state.session_list.host_id().to_owned())
+                });
+                if changed && !host_id.is_empty() {
+                    self.load_sessions(&host_id).await
+                } else {
+                    Ok(())
+                }
             }
             AppAction::SetShowsArchived { shows_archived } => {
-                self.shared
-                    .update(|state| state.session_list.set_shows_archived(shows_archived));
-                Ok(())
+                let (changed, host_id) = self.shared.update(|state| {
+                    let changed = state.session_list.set_shows_archived(shows_archived);
+                    (changed, state.session_list.host_id().to_owned())
+                });
+                if changed && !host_id.is_empty() {
+                    self.load_sessions(&host_id).await
+                } else {
+                    Ok(())
+                }
             }
             AppAction::OpenConversation { session } => self.open_conversation(&session).await,
             AppAction::PauseConversation => {

@@ -14,8 +14,8 @@ use crate::api::{
     LifecycleReceipt, ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider,
     ModelProviderFailure, ModelSelectionReceipt, ObservationInterests, OnlineStatus, PendingQueue,
     PendingQueueAction, QuestionAnswer, QuestionBatchInfo, QuestionStamp, QuestionView,
-    SessionCapabilities, SessionEvent, SessionEventPayload, SessionKey, SessionList, SessionModel,
-    SessionSummary, SourceAvailability, SourceInstance,
+    SessionCapabilities, SessionEvent, SessionEventPayload, SessionKey, SessionList,
+    SessionListRequest, SessionModel, SessionSummary, SourceAvailability, SourceInstance,
 };
 use crate::conversation::{
     Approval, ApprovalDecision, ApprovalState, AttemptRef, ConversationMessage, MessageRole,
@@ -106,17 +106,52 @@ impl AppController {
         let state = scenario.clone();
         self.update_state(move |app| {
             app.shell.apply_seed(state.shell.clone());
-            let list = SessionList {
+            let mut list = SessionList {
                 sessions: state.sessions.clone(),
                 source: "remote".to_owned(),
                 complete: true,
+                next_cursor: None,
+                archived_count: state
+                    .sessions
+                    .iter()
+                    .filter(|session| session.archived)
+                    .count() as u32,
+                workspaces: crate::cache::workspace_summaries(&state.sessions),
             };
+            let agents: Vec<crate::app_state::snapshot::SessionListAgentSummary> = {
+                let mut agents = Vec::new();
+                for session in &state.sessions {
+                    let agent_id = if session.instance_id.is_empty() {
+                        "agent-1"
+                    } else {
+                        session.instance_id.as_str()
+                    };
+                    if agents.iter().any(
+                        |agent: &crate::app_state::snapshot::SessionListAgentSummary| {
+                            agent.agent_id == agent_id
+                        },
+                    ) {
+                        continue;
+                    }
+                    agents.push(crate::app_state::snapshot::SessionListAgentSummary {
+                        agent_id: agent_id.to_owned(),
+                        name: "DSH".to_owned(),
+                        origin: Some("dsh".to_owned()),
+                        is_online: true,
+                        needs_confirmation_count: 0,
+                    });
+                }
+                agents
+            };
+            list.sessions.retain(|session| !session.archived);
             let generation = app.session_list.begin_load(&state.host_id);
-            app.session_list.apply(
+            app.session_list.apply_page(
                 generation,
                 &state.host_id,
                 &list,
                 &std::collections::HashMap::new(),
+                &agents,
+                false,
             );
             let Some(active) = state.active_session.as_deref() else {
                 return;

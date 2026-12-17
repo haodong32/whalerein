@@ -292,4 +292,17 @@ struct AccountSettingsModelTests {
         #expect(!standalone.showsAppSessions)
         #expect(standalone.sessionsPresentation == .empty)
     }
+
+    @Test("loadOverview loads status without fetching Cloud app sessions")
+    func loadOverviewSkipsAppSessions() async throws {
+        let (model, cloud) = makeModel()
+        cloud.sessionsError = SessionServiceError(.unavailable)
+
+        await model.loadOverview()
+
+        #expect(model.status?.service == .cloud)
+        #expect(model.statusError == nil)
+        #expect(model.sessionsError == nil)
+        #expect(model.sessions.isEmpty)
+    }
 }

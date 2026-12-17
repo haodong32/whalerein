@@ -528,6 +528,9 @@ fn archived_sessions_hide_by_default_and_render_on_request() {
         sessions: vec![session("live-1", false), session("archived-1", true)],
         source: "remote".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 1,
+        workspaces: vec![],
     };
     retain_visible_sessions(&mut list, false);
     assert_eq!(
@@ -541,6 +544,9 @@ fn archived_sessions_hide_by_default_and_render_on_request() {
         sessions: vec![session("live-1", false), session("archived-1", true)],
         source: "remote".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 1,
+        workspaces: vec![],
     };
     retain_visible_sessions(&mut all, true);
     let text = render_sessions(&all, all.sessions.len(), None);
@@ -562,6 +568,9 @@ fn session_rendering_keeps_ids_and_escapes_titles() {
         sessions: vec![session],
         source: "remote".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: vec![],
     };
     let text = render_sessions(&list, 2, None);
     assert!(
@@ -620,6 +629,9 @@ fn question_and_hostile_title_rendering_is_escaped_and_actionable() {
         sessions: vec![],
         source: "dsh".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: vec![],
     };
     let text = render_sessions(&list, list.sessions.len(), None);
     assert!(text.contains("No matching sessions"));

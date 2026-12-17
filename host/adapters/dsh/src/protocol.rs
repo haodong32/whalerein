@@ -145,6 +145,8 @@ pub struct WireSessionSummary {
     pub running: bool,
     #[serde(default, alias = "queuedPrompts")]
     pub queued_prompts: u32,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

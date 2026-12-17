@@ -67,16 +67,15 @@ struct SettingsState: Equatable, Sendable {
 @MainActor
 @Observable
 final class SettingsModel {
-    enum Confirmation: Equatable {
-        case forget
-        case revoke
-    }
-
     private(set) var state = SettingsState()
 
     var isBusy: Bool { state.isBusy }
     var statusKey: L10nKey? { state.statusKey }
     var errorKey: L10nKey? { state.errorKey }
+    /// Staging URL for the log snapshot currently offered in the share sheet.
+    var logShareURL: URL? { state.logExport.fileURL }
+    var isPreparingLogExport: Bool { state.logExport == .preparing }
+    var logExportFailed: Bool { state.logExport == .failed }
     let coreRevision: String
     let appVersion: String
     let isStaging: Bool
@@ -121,17 +120,30 @@ final class SettingsModel {
     /// Prepares the redacted log snapshot on demand. Nothing leaves the device
     /// until the user picks a share destination.
     func prepareLogExport() async {
+        // Guard only against re-entry while preparing so a failed export or a
+        // finished share can be retried from a single tap.
         guard state.logExport != .preparing else { return }
         state.logExport = .preparing
-        if let url = try? await appLog.exportSnapshot() {
+        let exported = try? await appLog.exportSnapshot()
+        // If the view disappeared and dismissed while export was in flight,
+        // drop the stale result instead of presenting a share sheet later.
+        guard state.logExport == .preparing else { return }
+        if let url = exported {
             state.logExport = .ready(url)
         } else {
             state.logExport = .failed
         }
     }
 
-    func perform(_ confirmation: Confirmation) async {
-        await perform(confirmation == .forget ? .forgetDevice : .revokeDevice)
+    /// Called when the share sheet reports its outcome; resets the export phase.
+    func completeLogShare(completed: Bool) {
+        _ = completed
+        state.logExport = .idle
+    }
+
+    /// Called when the share sheet is dismissed; resets the export phase.
+    func dismissLogShare() {
+        state.logExport = .idle
     }
 
     func perform(_ action: SettingsAction) async {
