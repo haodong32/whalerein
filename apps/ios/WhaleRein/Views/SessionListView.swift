@@ -17,7 +17,9 @@ struct SessionListView: View {
     let onSelect: (SessionRow) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
-    let onAddHost: () -> Void
+    /// Standalone-only invitation entry. `nil` in Cloud mode, where a computer
+    /// joins by signing in with the same account on the desktop Hub.
+    let onAddHost: (() -> Void)?
     let onSettings: () -> Void
 
     enum ViewMode: String {

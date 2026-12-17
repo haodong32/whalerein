@@ -58,6 +58,7 @@ struct RootView: View {
         } message: { failure in
             Text(verbatim: failure.message)
         }
+        .modifier(StandalonePairingPromptModifier(runtime: runtime))
         .task {
             runtime.exitFixtureHandler = onExitFixture
             await runtime.start()
@@ -94,7 +95,8 @@ struct RootView: View {
                 setReasoningVisible: { app.setReasoningVisible($0) },
                 setDefaultRunningDelivery: { app.setDefaultRunningDelivery($0) },
                 onSignOutCloud: { Task { await app.signOutCloud() } },
-                onAddHost: { app.openManualPairing() },
+                isStandalone: app.activeInstance?.isStandalone == true,
+                onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
                 onDeveloperTools: {
                     #if DEBUG
                     opensDeveloperToolsAfterSettings = true
@@ -206,7 +208,7 @@ struct RootView: View {
                 serviceSelection: serviceSelection,
                 appState: app.bridge
             ) {
-                app.openManualPairing()
+                Task { await app.openStandalonePairing() }
             } onOpenDeveloperTools: {
                 #if DEBUG
                 runtime.router.showsDeveloperTools = true
@@ -250,7 +252,7 @@ struct RootView: View {
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
                     onDetails: { management = .details(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
-                    onAddHost: { app.openManualPairing() },
+                    onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
                     onSettings: { app.router.present(.settings) }
                 )
             }
