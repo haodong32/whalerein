@@ -59,7 +59,9 @@ struct RootView: View {
             Text(verbatim: failure.message)
         }
         .task {
+            #if DEBUG
             runtime.exitFixtureHandler = onExitFixture
+            #endif
             await runtime.start()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
