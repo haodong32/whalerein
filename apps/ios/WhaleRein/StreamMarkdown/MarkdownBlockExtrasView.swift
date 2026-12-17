@@ -33,7 +33,6 @@ struct StreamMarkdownListBlockView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.leading, CGFloat(depth) * theme.listIndent)
                 .accessibilityElement(children: .contain)
             }
         }

@@ -112,13 +112,11 @@ enum InlineTextBuilder {
     ) -> Text {
         if !latex.isEmpty,
            let renderer = configuration.mathRenderer,
-           let image = renderer.inlineImage(for: latex, fontSize: baseFontSize) {
-            // `Text(Image)` aligns the image bottom with the text baseline; the
-            // image's own descent is compensated so the formula baseline lands
-            // on the surrounding baseline (the same heuristic every inline
-            // math renderer uses, since the raster has no font metrics).
-            let descent = image.size.height * 0.22
-            return Text(Image(uiImage: image)).baselineOffset(-descent)
+           let formula = renderer.inlineFormula(for: latex, fontSize: baseFontSize) {
+            // `Text(Image)` aligns the image bottom with the text baseline; use
+            // the typesetter's exact descent so superscripts and fractions sit
+            // squarely on the surrounding baseline.
+            return Text(Image(uiImage: formula.image)).baselineOffset(-formula.descent)
         }
         return styled(
             Text(verbatim: latex.isEmpty ? " " : latex).font(theme.inlineMathFallbackFont),

@@ -183,3 +183,13 @@ enum class MarkdownHighlightKind {
 fun interface MarkdownParser {
     fun parse(text: String, options: MarkdownParseOptions): MarkdownDocument
 }
+
+/**
+ * Optional extension for parsers that cache committed documents and support
+ * sub-millisecond synchronous parsing once warmed up, avoiding a 0-height
+ * first-frame flash while scrolling conversation history.
+ */
+interface CachingMarkdownParser : MarkdownParser {
+    fun cached(text: String, options: MarkdownParseOptions): MarkdownDocument?
+    val isReadyForSyncParse: Boolean
+}

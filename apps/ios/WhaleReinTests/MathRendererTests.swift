@@ -81,4 +81,13 @@ struct MathRendererTests {
         let renderer = SwiftMathRenderer()
         #expect(renderer.image(for: "\\sum_{i=1}^n i", fontSize: 22) != nil)
     }
+
+    @Test("MarkdownView reuses the shared SwiftMathRenderer instance across evaluations")
+    func markdownViewReusesSharedMathRenderer() {
+        let first = MarkdownView(text: "$x^2$", messageId: "m1").configuration.mathRenderer as AnyObject?
+        let second = MarkdownView(text: "$x^2$", messageId: "m1").configuration.mathRenderer as AnyObject?
+        #expect(first != nil)
+        #expect(first === second)
+        #expect(first === SwiftMathRenderer.shared)
+    }
 }

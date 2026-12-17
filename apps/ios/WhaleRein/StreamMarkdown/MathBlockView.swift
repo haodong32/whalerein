@@ -18,10 +18,15 @@ struct StreamMarkdownMathBlockView: View {
         Group {
             if isClosed, !latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let rendered = configuration.mathRenderer?.image(for: latex, fontSize: mathFontSize) {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ViewThatFits(in: .horizontal) {
                     rendered
                         .padding(.vertical, 6)
-                        .padding(.horizontal, 2)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        rendered
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 2)
+                    }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(
@@ -34,7 +39,7 @@ struct StreamMarkdownMathBlockView: View {
                     .font(theme.inlineMathFallbackFont)
                     .foregroundStyle(theme.secondaryLabel)
                     .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 6)
             }
         }

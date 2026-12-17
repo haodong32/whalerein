@@ -23,9 +23,9 @@ struct MarkdownView: View {
         )
     }
 
-    private var configuration: StreamMarkdownConfiguration {
+    var configuration: StreamMarkdownConfiguration {
         var configuration = StreamMarkdownConfiguration()
-        configuration.mathRenderer = SwiftMathRenderer()
+        configuration.mathRenderer = SwiftMathRenderer.shared
         configuration.copy = .whaleRein
         configuration.onCopyCode = { PlatformPasteboard.setString($0) }
         configuration.onCopyLatex = { PlatformPasteboard.setString($0) }
@@ -50,7 +50,6 @@ private extension StreamMarkdownCopy {
         copy.codePlain = L10n.conversationCodePlain.string
         copy.copyCode = L10n.conversationCopyCode.string
         copy.copied = L10n.commonCopied.string
-        copy.expandCodeFormat = L10n.conversationShowDetails.string
         copy.collapseCode = L10n.conversationHideDetails.string
         copy.close = L10n.commonClose.string
         return copy

@@ -14,6 +14,7 @@
 import SwiftUI
 
 struct StreamMarkdownShowcaseView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var streamedText = ""
     @State private var isStreaming = false
     @State private var streamTask: Task<Void, Never>?
@@ -22,7 +23,7 @@ struct StreamMarkdownShowcaseView: View {
     /// per-chunk body re-evaluation of the streaming section.
     static let configuration: StreamMarkdownConfiguration = {
         var configuration = StreamMarkdownConfiguration()
-        configuration.mathRenderer = SwiftMathRenderer()
+        configuration.mathRenderer = SwiftMathRenderer.shared
         configuration.customCodeBlockView = { language, content in
             guard language?.lowercased() == "mermaid" else { return nil }
             return AnyView(StreamMarkdownShowcaseCustomBlock(content: content))
@@ -60,8 +61,12 @@ struct StreamMarkdownShowcaseView: View {
             .navigationTitle("StreamMarkdown")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                        .accessibilityIdentifier("showcase.done")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Replay stream") { startStreaming() }
+                    Button("Replay") { startStreaming() }
                         .accessibilityIdentifier("showcase.replay")
                 }
             }
@@ -115,7 +120,7 @@ private struct StreamMarkdownShowcaseCustomBlock: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "diagram")
+            Image(systemName: "square.3.layers.3d")
                 .foregroundStyle(.tint)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {

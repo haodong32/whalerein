@@ -184,15 +184,39 @@ struct StreamMarkdownTheme {
     /// Applies the semantic highlighter spans to a code string. The spans are
     /// UTF-8 byte offsets into `code`; a span that does not land on a character
     /// boundary is ignored instead of crashing on malformed input.
+    ///
+    /// Uses a monotonic UTF-8 cursor so sorted spans from Rust run in O(N)
+    /// instead of re-scanning from `startIndex` on every token.
     func highlightedCode(_ code: String, spans: [MarkdownHighlightSpan]) -> AttributedString {
         var attributed = AttributedString(code)
         attributed.font = codeFont
         attributed.foregroundColor = label
         guard !spans.isEmpty else { return attributed }
+
+        let utf8 = code.utf8
+        let totalBytes = utf8.count
+        var cursorOffset = 0
+        var cursorIndex = utf8.startIndex
+
+        func advance(to targetOffset: Int) -> String.Index? {
+            guard targetOffset >= 0, targetOffset <= totalBytes else { return nil }
+            if targetOffset < cursorOffset {
+                cursorOffset = 0
+                cursorIndex = utf8.startIndex
+            }
+            if targetOffset > cursorOffset {
+                cursorIndex = utf8.index(cursorIndex, offsetBy: targetOffset - cursorOffset)
+                cursorOffset = targetOffset
+            }
+            return cursorIndex.samePosition(in: code)
+        }
+
         for span in spans {
-            guard let lower = code.streamMarkdownIndex(utf8Offset: Int(span.start)),
-                  let upper = code.streamMarkdownIndex(utf8Offset: Int(span.end)),
-                  lower <= upper,
+            let start = Int(span.start)
+            let end = Int(span.end)
+            guard start < end,
+                  let lower = advance(to: start),
+                  let upper = advance(to: end),
                   let attributedLower = AttributedString.Index(lower, within: attributed),
                   let attributedUpper = AttributedString.Index(upper, within: attributed)
             else { continue }

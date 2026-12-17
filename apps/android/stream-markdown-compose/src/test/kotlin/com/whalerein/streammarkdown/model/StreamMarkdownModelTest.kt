@@ -185,8 +185,9 @@ class StreamMarkdownModelTest {
         val dark = StreamMarkdownTheme.fromPalette(darkColorScheme(), dark = true)
         assertEquals(com.whalerein.streammarkdown.theme.SyntaxColorScheme.Dark, dark.syntax)
         assertEquals(com.whalerein.streammarkdown.theme.SyntaxColorScheme.Light, theme.syntax)
-        assertEquals(theme.colorScheme.primary, theme.alertColor(MarkdownAlertKind.Note))
-        assertEquals(theme.colorScheme.error, theme.alertColor(MarkdownAlertKind.Warning))
+        val alertColors = MarkdownAlertKind.entries.map { theme.alertColor(it) }.toSet()
+        assertEquals(5, alertColors.size)
+        assertTrue(theme.alertColor(MarkdownAlertKind.Note) != dark.alertColor(MarkdownAlertKind.Note))
         assertNotNull(theme.headingStyle(1))
         assertEquals(6, theme.headingStyles.size)
     }

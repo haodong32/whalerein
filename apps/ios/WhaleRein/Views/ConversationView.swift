@@ -47,6 +47,7 @@ struct ConversationView: View {
             )
         }
         .background(Color(.systemBackground))
+        .task { StreamMarkdownEngine.warmUp() }
         .navigationTitle(resolvedTitle)
         .inlineNavigationTitle()
         .navigationSubtitleIfPresent(subtitle)

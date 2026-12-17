@@ -21,6 +21,7 @@ struct StreamMarkdownCodeBlockView: View {
     @State private var isExpanded = false
     @State private var isFullscreen = false
     @State private var didCopy = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     private var theme: StreamMarkdownTheme { context.theme }
     private var configuration: StreamMarkdownConfiguration { context.configuration }
@@ -59,15 +60,6 @@ struct StreamMarkdownCodeBlockView: View {
                 scrollBody
             }
             if lines.count > threshold { foldFooter }
-            if didCopy {
-                Label(copy.copied, systemImage: "checkmark.circle.fill")
-                    .font(theme.captionFont)
-                    .foregroundStyle(theme.secondaryLabel)
-                    .padding(.horizontal, theme.codePadding)
-                    .padding(.bottom, 8)
-                    .accessibilityIdentifier(configuration.identifier(.codeCopied, codeOrdinal) ?? "")
-                    .accessibilityLabel(Text(verbatim: copy.copied))
-            }
         }
         .background(theme.blockBackground, in: RoundedRectangle(cornerRadius: theme.codeCornerRadius))
         .overlay(
@@ -76,6 +68,7 @@ struct StreamMarkdownCodeBlockView: View {
         )
         .accessibilityElement(children: .contain)
         .sheet(isPresented: $isFullscreen) { fullscreenReader }
+        .onDisappear { copyResetTask?.cancel() }
     }
 
     // MARK: - Header
@@ -100,12 +93,28 @@ struct StreamMarkdownCodeBlockView: View {
             controlButton(systemImage: "arrow.up.left.and.arrow.down.right", label: copy.fullScreen) {
                 isFullscreen = true
             }
-            controlButton(
-                systemImage: didCopy ? "checkmark" : "doc.on.doc",
-                label: copy.copyCode,
-                identifier: configuration.identifier(.codeCopy, codeOrdinal)
-            ) {
-                copyContent()
+            if didCopy {
+                Button(action: copyContent) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark")
+                        Text(verbatim: copy.copied)
+                    }
+                    .font(theme.captionFont)
+                    .foregroundStyle(theme.secondaryLabel)
+                    .frame(height: 22)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: copy.copied))
+                .accessibilityIdentifier(configuration.identifier(.codeCopied, codeOrdinal) ?? "")
+            } else {
+                controlButton(
+                    systemImage: "doc.on.doc",
+                    label: copy.copyCode,
+                    identifier: configuration.identifier(.codeCopy, codeOrdinal)
+                ) {
+                    copyContent()
+                }
             }
         }
         .padding(.horizontal, theme.codePadding)
@@ -133,34 +142,36 @@ struct StreamMarkdownCodeBlockView: View {
     // MARK: - Bodies
 
     /// Scroll mode: fixed equal-width gutter beside one horizontally scrolling
-    /// text. Line heights match because both sides use `theme.codeFont`.
+    /// text. Both sides render one multi-line `Text` with `theme.codeFont` so
+    /// CoreText line heights stay locked across arbitrary line counts.
     private var scrollBody: some View {
-        HStack(alignment: .top, spacing: 8) {
+        let slice = scrollText
+        return HStack(alignment: .top, spacing: 8) {
             if configuration.showLineNumbers {
-                lineNumberGutter(count: visibleText.lineCount)
-                    .padding(.top, 8)
+                lineNumberGutter(count: slice.lineCount)
+                    .padding(.vertical, 8)
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(theme.highlightedCode(visibleText.content, spans: visibleText.spans))
+                Text(theme.highlightedCode(slice.content, spans: slice.spans))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
+                    .padding(.vertical, 8)
+                    .padding(.trailing, theme.codePadding)
             }
         }
         .padding(.leading, theme.codePadding)
-        .padding(.trailing, theme.codePadding)
     }
 
     /// Soft-wrap and diff modes: one row per line keeps numbers glued to their
-    /// line, including when a line wraps.
+    /// line, including when a line wraps. Horizontal padding sits inside the
+    /// row background so diff tints extend edge-to-edge across the card.
     private var wrappedBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(visibleLines) { line in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if configuration.showLineNumbers {
                         Text(verbatim: "\(line.number)")
-                            .font(theme.codeFont.monospacedDigit())
+                            .font(theme.codeFont)
                             .foregroundStyle(theme.secondaryLabel)
                             .frame(minWidth: gutterWidth, alignment: .trailing)
                     }
@@ -170,25 +181,22 @@ struct StreamMarkdownCodeBlockView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.vertical, 1)
                 }
-                .padding(.horizontal, 2)
+                .padding(.horizontal, theme.codePadding)
                 .background(line.tint ?? Color.clear)
                 .accessibilityElement(children: .combine)
             }
         }
-        .padding(.horizontal, theme.codePadding)
         .padding(.vertical, 6)
     }
 
     private func lineNumberGutter(count: Int) -> some View {
-        VStack(alignment: .trailing, spacing: 0) {
-            ForEach(0..<count, id: \.self) { offset in
-                Text(verbatim: "\(offset + 1)")
-                    .font(theme.codeFont.monospacedDigit())
-                    .foregroundStyle(theme.secondaryLabel)
-                    .frame(minWidth: gutterWidth, alignment: .trailing)
-            }
-        }
-        .accessibilityHidden(true)
+        let numbers = (1...max(1, count)).map(String.init).joined(separator: "\n")
+        return Text(verbatim: numbers)
+            .font(theme.codeFont)
+            .foregroundStyle(theme.secondaryLabel)
+            .multilineTextAlignment(.trailing)
+            .frame(minWidth: gutterWidth, alignment: .trailing)
+            .accessibilityHidden(true)
     }
 
     private var foldFooter: some View {
@@ -225,24 +233,30 @@ struct StreamMarkdownCodeBlockView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(copy.close) { isFullscreen = false }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        copyContent()
+                    } label: {
+                        Label(didCopy ? copy.copied : copy.copyCode, systemImage: didCopy ? "checkmark" : "doc.on.doc")
+                    }
+                }
             }
         }
     }
 
     // MARK: - Visible content
 
-    private var visibleText: (content: String, spans: [MarkdownHighlightSpan], lineCount: Int) {
-        guard isFolded else { return (content, resolvedSpans, max(1, lines.count)) }
-        let visible = Array(lines.prefix(threshold))
-        let truncated = visible.map(\.text).joined(separator: "\n")
-        let limit = UInt32(truncated.utf8.count)
+    private var scrollText: (content: String, spans: [MarkdownHighlightSpan], lineCount: Int) {
+        let raw = content.hasSuffix("\n") ? String(content.dropLast()) : content
+        let count = max(1, lines.count)
+        let limit = UInt32(raw.utf8.count)
         let clamped = resolvedSpans.compactMap { span -> MarkdownHighlightSpan? in
             guard span.start < limit else { return nil }
             let end = min(span.end, limit)
             guard end > span.start else { return nil }
             return MarkdownHighlightSpan(start: span.start, end: end, kind: span.kind)
         }
-        return (truncated, clamped, visible.count)
+        return (raw, clamped, count)
     }
 
     private var visibleLines: [StreamMarkdownCodeLine] {
@@ -250,7 +264,7 @@ struct StreamMarkdownCodeBlockView: View {
     }
 
     private var layout: StreamMarkdownCodeLineLayout {
-        StreamMarkdownCodeLineLayout.make(
+        StreamMarkdownCodeLineLayout.cached(
             content: content,
             spans: resolvedSpans,
             isDiff: isDiff,
@@ -269,5 +283,11 @@ struct StreamMarkdownCodeBlockView: View {
             StreamMarkdownPasteboard.copy(content)
         }
         didCopy = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            didCopy = false
+        }
     }
 }

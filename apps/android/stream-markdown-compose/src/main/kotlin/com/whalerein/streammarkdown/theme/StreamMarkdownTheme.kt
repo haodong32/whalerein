@@ -66,52 +66,52 @@ data class SyntaxColorScheme(
     }
 
     companion object {
-        /** GitHub light palette; used when the Material color scheme is light. */
+        /** Refined modern light syntax palette (balanced violet/teal/emerald). */
         @JvmField
         val Light: SyntaxColorScheme = SyntaxColorScheme(
-            keyword = Color(0xFFCF222E),
-            type = Color(0xFF953800),
-            function = Color(0xFF8250DF),
-            method = Color(0xFF8250DF),
-            property = Color(0xFF0550AE),
-            variable = Color(0xFF24292F),
-            parameter = Color(0xFF24292F),
-            string = Color(0xFF0A3069),
-            escape = Color(0xFF116329),
-            number = Color(0xFF0550AE),
-            constant = Color(0xFF0550AE),
-            comment = Color(0xFF6E7781),
-            operator = Color(0xFFCF222E),
-            punctuation = Color(0xFF24292F),
-            attribute = Color(0xFF0550AE),
-            tag = Color(0xFF116329),
-            diffAdd = Color(0xFF116329),
-            diffDelete = Color(0xFFCF222E),
-            diffHunk = Color(0xFF0550AE),
+            keyword = Color(0xFF7C3AED),
+            type = Color(0xFF0E7490),
+            function = Color(0xFF2563EB),
+            method = Color(0xFF2563EB),
+            property = Color(0xFF0F766E),
+            variable = Color(0xFF1F2937),
+            parameter = Color(0xFF374151),
+            string = Color(0xFF15803D),
+            escape = Color(0xFFB45309),
+            number = Color(0xFFD97706),
+            constant = Color(0xFFB45309),
+            comment = Color(0xFF6B7280),
+            operator = Color(0xFF64748B),
+            punctuation = Color(0xFF64748B),
+            attribute = Color(0xFF9333EA),
+            tag = Color(0xFF0284C7),
+            diffAdd = Color(0xFF15803D),
+            diffDelete = Color(0xFFDC2626),
+            diffHunk = Color(0xFF0369A1),
         )
 
-        /** One Dark palette; used when the Material color scheme is dark. */
+        /** Refined modern dark syntax palette (soft, high-legibility tones). */
         @JvmField
         val Dark: SyntaxColorScheme = SyntaxColorScheme(
-            keyword = Color(0xFFC678DD),
-            type = Color(0xFFE5C07B),
-            function = Color(0xFF61AFEF),
-            method = Color(0xFF61AFEF),
-            property = Color(0xFFE06C75),
-            variable = Color(0xFFE06C75),
-            parameter = Color(0xFFE5C07B),
-            string = Color(0xFF98C379),
-            escape = Color(0xFF56B6C2),
-            number = Color(0xFFD19A66),
-            constant = Color(0xFFD19A66),
-            comment = Color(0xFF7F848E),
-            operator = Color(0xFF56B6C2),
-            punctuation = Color(0xFFABB2BF),
-            attribute = Color(0xFFD19A66),
-            tag = Color(0xFFE06C75),
-            diffAdd = Color(0xFF98C379),
-            diffDelete = Color(0xFFE06C75),
-            diffHunk = Color(0xFF56B6C2),
+            keyword = Color(0xFFC084FC),
+            type = Color(0xFF67E8F9),
+            function = Color(0xFF60A5FA),
+            method = Color(0xFF60A5FA),
+            property = Color(0xFF5EEAD4),
+            variable = Color(0xFFE5E7EB),
+            parameter = Color(0xFFD1D5DB),
+            string = Color(0xFF86EFAC),
+            escape = Color(0xFFFCD34D),
+            number = Color(0xFFFBBF24),
+            constant = Color(0xFFF59E0B),
+            comment = Color(0xFF9CA3AF),
+            operator = Color(0xFF94A3B8),
+            punctuation = Color(0xFF94A3B8),
+            attribute = Color(0xFFD8B4FE),
+            tag = Color(0xFF7DD3FC),
+            diffAdd = Color(0xFF4ADE80),
+            diffDelete = Color(0xFFF87171),
+            diffHunk = Color(0xFF38BDF8),
         )
     }
 }
@@ -148,12 +148,15 @@ data class StreamMarkdownTheme(
     }
 
     /** Semantic color for one of the five GitHub alert variants. */
-    fun alertColor(kind: MarkdownAlertKind): Color = when (kind) {
-        MarkdownAlertKind.Note -> colorScheme.primary
-        MarkdownAlertKind.Tip -> colorScheme.tertiary
-        MarkdownAlertKind.Important -> colorScheme.secondary
-        MarkdownAlertKind.Warning -> colorScheme.error
-        MarkdownAlertKind.Caution -> colorScheme.error
+    fun alertColor(kind: MarkdownAlertKind): Color {
+        val dark = colorScheme.background.luminance() < 0.5f
+        return when (kind) {
+            MarkdownAlertKind.Note -> if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+            MarkdownAlertKind.Tip -> if (dark) Color(0xFF4ADE80) else Color(0xFF16A34A)
+            MarkdownAlertKind.Important -> if (dark) Color(0xFFC084FC) else Color(0xFF7C3AED)
+            MarkdownAlertKind.Warning -> if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)
+            MarkdownAlertKind.Caution -> if (dark) Color(0xFFF87171) else Color(0xFFDC2626)
+        }
     }
 
     companion object {
@@ -175,16 +178,14 @@ data class StreamMarkdownTheme(
             dark: Boolean = colorScheme.background.luminance() < 0.5f,
         ): StreamMarkdownTheme {
             val syntax = if (dark) SyntaxColorScheme.Dark else SyntaxColorScheme.Light
-            val codeBackground = if (dark) {
-                colorScheme.surfaceContainerHigh
-            } else {
-                colorScheme.surfaceContainerLow
-            }
-            val inlineCodeBackground = if (dark) {
-                colorScheme.surfaceContainerHighest
-            } else {
-                colorScheme.surfaceContainerHigh
-            }
+            // Clean neutral-slate surfaces keep code, tables and quotes crisp
+            // regardless of the host's dynamic wallpaper tint.
+            val codeBackground = if (dark) Color(0xFF161920) else Color(0xFFF8FAFC)
+            val codeHeaderBackground = if (dark) Color(0xFF1E222B) else Color(0xFFF1F5F9)
+            val inlineCodeBackground = if (dark) Color(0xFF252A34) else Color(0xFFEEF2F6)
+            val tableHeaderBackground = if (dark) Color(0xFF1E222B) else Color(0xFFF1F5F9)
+            val tableBorder = if (dark) Color(0xFF2D333F) else Color(0xFFE2E8F0)
+            val quoteBar = if (dark) Color(0xFF475569) else Color(0xFFCBD5E1)
             val linkStyle = TextLinkStyles(
                 style = SpanStyle(color = colorScheme.primary),
             )
@@ -193,24 +194,24 @@ data class StreamMarkdownTheme(
                 syntax = syntax,
                 inlineCodeBackground = inlineCodeBackground,
                 codeBackground = codeBackground,
-                codeHeaderBackground = colorScheme.surfaceContainerHighest,
-                tableHeaderBackground = colorScheme.surfaceContainerHigh,
-                tableBorder = colorScheme.outlineVariant,
-                diffAddBackground = if (dark) Color(0x3334D399) else Color(0x3326A641),
-                diffDeleteBackground = if (dark) Color(0x33F87171) else Color(0x33DC2626),
-                diffHunkBackground = if (dark) Color(0x3356B6C2) else Color(0x330550AE),
+                codeHeaderBackground = codeHeaderBackground,
+                tableHeaderBackground = tableHeaderBackground,
+                tableBorder = tableBorder,
+                diffAddBackground = if (dark) Color(0x2E22C55E) else Color(0x1F16A34A),
+                diffDeleteBackground = if (dark) Color(0x2EEF4444) else Color(0x1FDC2626),
+                diffHunkBackground = if (dark) Color(0x2E38BDF8) else Color(0x1F0284C7),
                 linkColor = colorScheme.primary,
-                quoteBar = colorScheme.outlineVariant,
+                quoteBar = quoteBar,
                 bodyTextStyle = typography.bodyLarge,
-                codeTextStyle = typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                mathTextStyle = typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+                codeTextStyle = typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                mathTextStyle = typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 headingStyles = listOf(
-                    typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                     typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                    typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                 ),
                 linkTextStyles = linkStyle,
             )

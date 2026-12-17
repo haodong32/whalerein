@@ -27,6 +27,35 @@ enum StreamMarkdownEngine {
     private static let lock = NSLock()
     private static var hits = 0
     private static var misses = 0
+    private static var warmUpScheduled = false
+    private static var warmedUp = false
+
+    /// True once the process-wide Rust engine has initialized its language
+    /// registry, so small committed messages can parse synchronously without a
+    /// blank first frame.
+    static var isWarmedUp: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return warmedUp
+    }
+
+    /// Initializes the Rust engine and its language registry off the main
+    /// thread so the first rendered message never pays the one-time setup cost.
+    static func warmUp() {
+        lock.lock()
+        if warmUpScheduled {
+            lock.unlock()
+            return
+        }
+        warmUpScheduled = true
+        lock.unlock()
+        Task.detached(priority: .utility) {
+            _ = parseMarkdown(text: "", options: defaultMarkdownParseOptions())
+            lock.lock()
+            warmedUp = true
+            lock.unlock()
+        }
+    }
 
     /// Parses `text`. Repeated calls for the same committed text and options
     /// return the cached document, so a transcript re-render does not re-parse
@@ -49,6 +78,7 @@ enum StreamMarkdownEngine {
             cache.setObject(CachedDocument(document), forKey: key)
         }
         lock.lock()
+        warmedUp = true
         misses += 1
         lock.unlock()
         return document

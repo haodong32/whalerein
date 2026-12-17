@@ -3,7 +3,9 @@
 // streaming guarantee that appending to the tail never renumbers prior blocks.
 
 import Foundation
+import SwiftUI
 import Testing
+import UIKit
 import WhaleReinMobile
 @testable import WhaleRein
 
@@ -237,5 +239,32 @@ struct StreamMarkdownBlockTests {
             depthLimit: 32
         )
         #expect(next.isEmpty)
+    }
+
+    @MainActor
+    @Test("rendered showcase never exceeds its proposed width")
+    func showcaseRespectsProposedWidth() {
+        let document = StreamMarkdownEngine.parse(
+            StreamMarkdownShowcaseSample.full,
+            options: StreamMarkdownConfiguration().options(streaming: false)
+        )
+        let config = StreamMarkdownShowcaseView.configuration
+        let maxWidth: CGFloat = 393
+        var offenders: [String] = []
+        for rootId in document.rootIds {
+            let subDoc = MarkdownDocument(blocks: document.blocks, rootIds: [rootId])
+            let view = MarkdownArenaView(
+                document: subDoc,
+                theme: .system,
+                configuration: config,
+                bodyFontSize: 17
+            )
+            let controller = UIHostingController(rootView: view)
+            let fitted = controller.sizeThatFits(in: CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+            if fitted.width > maxWidth + 1 {
+                offenders.append("rootId=\(rootId) width=\(Int(fitted.width)) kind=\(document.blocks[Int(rootId)].kind)")
+            }
+        }
+        #expect(offenders.isEmpty, "blocks exceeded \(Int(maxWidth))pt: \(offenders.joined(separator: "; "))")
     }
 }

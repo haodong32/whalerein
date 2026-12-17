@@ -47,9 +47,14 @@ struct StreamMarkdownView: View {
         self.configuration = configuration
     }
 
+    /// Maximum UTF-8 byte count eligible for synchronous committed parsing
+    /// (sub-millisecond in release) to eliminate 0-height first-frame flashes.
+    private static let syncParseLimitBytes = 8_192
+
     var body: some View {
+        let immediate = documentOverride ?? parsedDocument ?? immediateDocument
         Group {
-            if let document = documentOverride ?? parsedDocument ?? cachedDocument {
+            if let document = immediate {
                 MarkdownArenaView(
                     document: document,
                     theme: theme,
@@ -63,17 +68,30 @@ struct StreamMarkdownView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: ParseRequest(text: text, isStreaming: isStreaming)) {
             guard documentOverride == nil, !text.isEmpty else { return }
+            if !isStreaming,
+               StreamMarkdownEngine.cachedDocument(text, options: configuration.options(streaming: false)) != nil {
+                return
+            }
             await parse(ParseRequest(text: text, isStreaming: isStreaming))
         }
     }
 
-    /// Committed bodies are usually cached; render them without a blank frame.
-    private var cachedDocument: MarkdownDocument? {
+    /// Committed bodies that are already cached — or small enough to parse
+    /// synchronously once the Rust engine is warm — render on the very first
+    /// frame without a 0-height jump.
+    private var immediateDocument: MarkdownDocument? {
         guard documentOverride == nil, !text.isEmpty else { return nil }
-        return StreamMarkdownEngine.cachedDocument(
-            text,
-            options: configuration.options(streaming: isStreaming)
-        )
+        let options = configuration.options(streaming: isStreaming)
+        if let cached = StreamMarkdownEngine.cachedDocument(text, options: options) {
+            return cached
+        }
+        guard !isStreaming,
+              StreamMarkdownEngine.isWarmedUp,
+              text.utf8.count <= Self.syncParseLimitBytes
+        else {
+            return nil
+        }
+        return StreamMarkdownEngine.parse(text, options: options)
     }
 
     private struct ParseRequest: Equatable {

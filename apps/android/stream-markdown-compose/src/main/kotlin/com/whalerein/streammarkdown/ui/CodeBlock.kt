@@ -1,8 +1,11 @@
 package com.whalerein.streammarkdown.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,28 +13,34 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
 import com.whalerein.streammarkdown.highlight.DiffLineTints
 import com.whalerein.streammarkdown.highlight.HighlightSpanMapper
 import com.whalerein.streammarkdown.model.MarkdownHighlightKind
@@ -99,7 +108,15 @@ fun CodeBlock(
     var wrapped by remember { mutableStateOf(false) }
     var fullScreen by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
-    val folded = FoldPolicy.shouldFoldCode(lineCount, config.foldCodeLineThreshold) && !expanded
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+    val isDiff = remember(tintKinds) { tintKinds.any { it != null } }
+    val canFold = FoldPolicy.shouldFoldCode(lineCount, config.foldCodeLineThreshold)
+    val folded = canFold && !expanded
     val visibleCount = if (folded) {
         FoldPolicy.collapsedCodeLineCount(config.foldCodeLineThreshold)
     } else {
@@ -111,7 +128,8 @@ fun CodeBlock(
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = theme.codeBackground,
-        shape = androidx.compose.material3.MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(0.5.dp, theme.tableBorder),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             CodeBlockHeader(
@@ -126,8 +144,8 @@ fun CodeBlock(
                 },
                 onFullScreen = { fullScreen = true },
             )
-            HorizontalDivider(color = theme.colorScheme.outlineVariant)
-            if (!wrapped) {
+            HorizontalDivider(thickness = 0.5.dp, color = theme.tableBorder)
+            if (!wrapped && !isDiff) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -139,7 +157,7 @@ fun CodeBlock(
                     }
                     Column {
                         visibleLines.forEach { line ->
-                            CodeLineRow(line, theme, backgroundTintFor(line.tint, theme))
+                            CodeLineRow(line, theme)
                         }
                     }
                 }
@@ -149,7 +167,8 @@ fun CodeBlock(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(backgroundTintFor(line.tint, theme)),
+                                .background(backgroundTintFor(line.tint, theme))
+                                .padding(horizontal = 12.dp, vertical = 1.dp),
                         ) {
                             if (config.showLineNumbers) {
                                 Text(
@@ -163,20 +182,30 @@ fun CodeBlock(
                             Text(
                                 text = line.text,
                                 style = theme.codeTextStyle,
-                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
                 }
             }
-            if (FoldPolicy.shouldFoldCode(lineCount, config.foldCodeLineThreshold)) {
-                TextButton(onClick = { expanded = !expanded }) {
+            if (canFold) {
+                HorizontalDivider(color = theme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(theme.codeHeaderBackground)
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
                         text = if (folded) {
                             String.format(Locale.ROOT, copy.showMoreLines, lineCount)
                         } else {
                             copy.showFewerLines
                         },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = theme.colorScheme.primary,
                     )
                 }
             }
@@ -186,7 +215,6 @@ fun CodeBlock(
     if (fullScreen) {
         CodeBlockFullScreen(
             language = language,
-            content = content,
             annotated = highlighted,
             onDismiss = { fullScreen = false },
             onCopy = {
@@ -212,27 +240,67 @@ private fun CodeBlockHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            .background(theme.codeHeaderBackground)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
-            text = language?.takeIf { it.isNotBlank() } ?: copy.codeBlock,
-            style = theme.codeTextStyle,
+            text = (language?.takeIf { it.isNotBlank() } ?: copy.codeBlock).lowercase(Locale.ROOT),
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = theme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = onToggleWrap) {
-            Text(if (wrapped) copy.unwrapLines else copy.wrapLines)
-        }
+        ExpressiveActionPill(
+            label = if (wrapped) copy.unwrapLines else copy.wrapLines,
+            active = wrapped,
+            onClick = onToggleWrap,
+        )
         if (showCopy) {
-            TextButton(onClick = onCopy) {
-                Text(if (copied) copy.copied else copy.copyCode)
-            }
+            ExpressiveActionPill(
+                label = if (copied) copy.copied else copy.copyCode,
+                active = copied,
+                onClick = onCopy,
+            )
         }
-        TextButton(onClick = onFullScreen) {
-            Text(copy.fullScreen)
-        }
+        ExpressiveActionPill(
+            label = copy.fullScreen,
+            active = false,
+            onClick = onFullScreen,
+        )
+    }
+}
+
+@Composable
+private fun ExpressiveActionPill(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val theme = checkNotNull(LocalStreamMarkdownTheme.current)
+    val containerColor = if (active) {
+        theme.colorScheme.primary.copy(alpha = 0.12f)
+    } else {
+        androidx.compose.ui.graphics.Color.Transparent
+    }
+    val contentColor = if (active) {
+        theme.colorScheme.primary
+    } else {
+        theme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        color = containerColor,
+        shape = CircleShape,
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = contentColor,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -259,19 +327,17 @@ private fun LineNumberColumn(
 private fun CodeLineRow(
     line: CodeLine,
     theme: com.whalerein.streammarkdown.theme.StreamMarkdownTheme,
-    background: androidx.compose.ui.graphics.Color,
 ) {
     Text(
         text = line.text,
         style = theme.codeTextStyle,
-        modifier = Modifier.background(background).padding(start = 8.dp, end = 8.dp),
+        modifier = Modifier.padding(horizontal = 8.dp),
     )
 }
 
 @Composable
 private fun CodeBlockFullScreen(
     language: String?,
-    content: String,
     annotated: AnnotatedString,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,

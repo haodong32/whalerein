@@ -15,12 +15,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import com.whalerein.streammarkdown.model.MarkdownBlock
+import com.whalerein.streammarkdown.model.CachingMarkdownParser
 import com.whalerein.streammarkdown.model.MarkdownBlockKind
 import com.whalerein.streammarkdown.model.MarkdownDocument
 import com.whalerein.streammarkdown.model.MarkdownParseOptions
@@ -94,14 +95,31 @@ private fun rememberParsedDocument(
     text: String,
     options: MarkdownParseOptions,
 ): MarkdownDocument? {
-    var document by remember(parser) { mutableStateOf<MarkdownDocument?>(null) }
+    val cachingParser = parser as? CachingMarkdownParser
+    val immediate = remember(parser, text, options) {
+        if (options.streaming || cachingParser == null) {
+            null
+        } else {
+            cachingParser.cached(text, options)
+                ?: if (cachingParser.isReadyForSyncParse && text.length <= SYNC_PARSE_MAX_CHARS) {
+                    runCatching { cachingParser.parse(text, options) }.getOrNull()
+                } else {
+                    null
+                }
+        }
+    }
+    var document by remember(parser) { mutableStateOf(immediate) }
     LaunchedEffect(parser, text, options) {
+        if (immediate != null) {
+            document = immediate
+            return@LaunchedEffect
+        }
         val parsed = withContext(Dispatchers.Default) {
             runCatching { parser.parse(text, options) }.getOrNull()
         }
         if (parsed != null) document = parsed
     }
-    return document
+    return immediate ?: document
 }
 
 /**
@@ -170,11 +188,10 @@ internal fun RenderBlockNode(node: ResolvedBlockNode) {
 /**
  * Coalesces streaming text at [frameIntervalMillis] (33 ms by default).
  *
- * The composable waits on real frames through [withFrameNanos] and renders only
- * when the [StreamingCoalescer] budget allows it. On every frame it reads
- * [latestText] through [rememberUpdatedState], so the loop never restarts when
- * the parent passes new text. When streaming ends the caller uses the raw
- * parameter directly, so the final document is exact.
+ * Uses [snapshotFlow] so the coroutine suspends with zero VSync wakeups when
+ * the token stream pauses, and sleeps only the remaining coalescing window when
+ * tokens arrive faster than [frameIntervalMillis]. When streaming ends the
+ * caller uses the raw parameter directly, so the final document is exact.
  */
 @Composable
 private fun rememberStreamingText(
@@ -190,13 +207,14 @@ private fun rememberStreamingText(
     }
     LaunchedEffect(coalescer, isStreaming) {
         coalescer.reset()
-        while (true) {
-            withFrameNanos { frameTimeNanos ->
-                if (coalescer.canRenderNow(frameTimeNanos)) {
-                    coalescer.markFrameRendered(frameTimeNanos)
-                    displayedText = latestText
-                }
+        snapshotFlow { latestText }.collect { incoming ->
+            if (incoming == displayedText) return@collect
+            val waitNanos = coalescer.delayUntilNextFrameNanos(System.nanoTime())
+            if (waitNanos > 0L) {
+                delay((waitNanos + 999_999L) / 1_000_000L)
             }
+            coalescer.markFrameRendered(System.nanoTime())
+            displayedText = latestText
         }
     }
     return displayedText
@@ -214,7 +232,5 @@ private fun RawMarkdownText(
     }
 }
 
-private val BLOCK_SPACING = 8.dp
-
-/** Convenience for hosts that render a single block, mainly tests and previews. */
-internal fun List<MarkdownBlock>.stableIds(): List<ULong> = map { it.stableId }
+private val BLOCK_SPACING = 12.dp
+private const val SYNC_PARSE_MAX_CHARS = 8_192

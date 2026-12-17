@@ -1,7 +1,8 @@
 package com.whalerein.streammarkdown.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,15 +10,20 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -53,7 +59,8 @@ fun MarkdownTable(
     val config = LocalStreamMarkdownConfig.current
     val copy = LocalStreamMarkdownCopy.current
     var expanded by remember { mutableStateOf(false) }
-    val folded = FoldPolicy.shouldFoldTable(rows.size, config.foldTableRowThreshold) && !expanded
+    val canFold = FoldPolicy.shouldFoldTable(rows.size, config.foldTableRowThreshold)
+    val folded = canFold && !expanded
     val visibleRows = if (folded) {
         rows.take(FoldPolicy.collapsedTableRowCount(config.foldTableRowThreshold))
     } else {
@@ -68,10 +75,10 @@ fun MarkdownTable(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .testTag("stream-markdown.table")
-            .border(1.dp, theme.tableBorder, androidx.compose.material3.MaterialTheme.shapes.small),
+            .testTag("stream-markdown.table"),
         color = theme.colorScheme.surface,
-        shape = androidx.compose.material3.MaterialTheme.shapes.small,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(0.5.dp, theme.tableBorder),
     ) {
         Column {
             Row(
@@ -86,14 +93,24 @@ fun MarkdownTable(
                     columnCount = columnCount,
                 )
             }
-            if (FoldPolicy.shouldFoldTable(rows.size, config.foldTableRowThreshold)) {
-                TextButton(onClick = { expanded = !expanded }) {
+            if (canFold) {
+                HorizontalDivider(thickness = 0.5.dp, color = theme.tableBorder)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(theme.tableHeaderBackground)
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
                         text = if (folded) {
                             String.format(Locale.ROOT, copy.showMoreRows, rows.size)
                         } else {
                             copy.showFewerRows
                         },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = theme.colorScheme.primary,
                     )
                 }
             }
@@ -121,13 +138,18 @@ private fun MarkdownTableGrid(
                     background = theme.tableHeaderBackground,
                 )
             }
-            rows.forEach { row ->
+            rows.forEachIndexed { rowIndex, row ->
+                val fill = if (rowIndex % 2 == 1) {
+                    theme.tableHeaderBackground.copy(alpha = 0.45f)
+                } else {
+                    theme.colorScheme.surface
+                }
                 for (column in 0 until columnCount) {
                     TableCell(
                         spans = row.getOrNull(column).orEmpty(),
                         style = theme.bodyTextStyle,
                         textAlign = textAlignFor(alignments.getOrNull(column)),
-                        background = theme.colorScheme.surface,
+                        background = fill,
                     )
                 }
             }
@@ -182,9 +204,25 @@ private fun TableCell(
     textAlign: TextAlign,
     background: androidx.compose.ui.graphics.Color,
 ) {
+    val borderColor = checkNotNull(LocalStreamMarkdownTheme.current).tableBorder
     Box(
         modifier = Modifier
             .background(background)
+            .drawBehind {
+                val stroke = 0.5.dp.toPx()
+                drawLine(
+                    color = borderColor,
+                    start = Offset(0f, size.height - stroke / 2f),
+                    end = Offset(size.width, size.height - stroke / 2f),
+                    strokeWidth = stroke,
+                )
+                drawLine(
+                    color = borderColor,
+                    start = Offset(size.width - stroke / 2f, 0f),
+                    end = Offset(size.width - stroke / 2f, size.height),
+                    strokeWidth = stroke,
+                )
+            }
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         InlineText(

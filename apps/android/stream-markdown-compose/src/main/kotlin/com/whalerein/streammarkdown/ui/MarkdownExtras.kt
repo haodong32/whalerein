@@ -1,20 +1,22 @@
 package com.whalerein.streammarkdown.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -23,6 +25,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -98,64 +103,88 @@ internal fun QuoteBlock(node: ResolvedBlockNode, kind: MarkdownBlockKind.Quote) 
     val alert = kind.alert
     val barColor = alert?.let { theme.alertColor(it) } ?: theme.quoteBar
     val background = alert?.let { theme.alertColor(it).copy(alpha = 0.08f) }
-        ?: theme.colorScheme.surfaceContainerLow
-    Row(
+        ?: theme.codeBackground
+    val shape = RoundedCornerShape(12.dp)
+    // Draw the left accent bar in `drawBehind` rather than `IntrinsicSize.Min`
+    // so 16-level nested quotes stay O(N) instead of O(2^depth) intrinsic passes.
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(background, MaterialTheme.shapes.small)
-            .height(IntrinsicSize.Min),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .fillMaxHeight()
-                .background(barColor),
-        )
-        Column(
-            modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (alert != null) {
-                Text(
-                    text = alertLabel(alert, copy),
-                    style = theme.bodyTextStyle.copy(fontWeight = FontWeight.Bold),
-                    color = theme.alertColor(alert),
+            .clip(shape)
+            .background(background, shape)
+            .drawBehind {
+                drawRect(
+                    color = barColor,
+                    size = Size(width = 4.dp.toPx(), height = size.height),
                 )
             }
-            node.children.forEach { child -> RenderBlockNode(child) }
+            .padding(start = 16.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (alert != null) {
+            Surface(
+                color = theme.alertColor(alert).copy(alpha = 0.16f),
+                shape = CircleShape,
+            ) {
+                Text(
+                    text = alertLabel(alert, copy).uppercase(Locale.ROOT),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = theme.alertColor(alert),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                )
+            }
         }
+        node.children.forEach { child -> RenderBlockNode(child) }
     }
 }
 
-/** `<details>` block: the summary toggles the child blocks. */
+/** `<details>` block: Material 3 Expressive tonal disclosure card. */
 @Composable
 internal fun DetailsBlock(node: ResolvedBlockNode, kind: MarkdownBlockKind.Details) {
     val theme = checkNotNull(LocalStreamMarkdownTheme.current)
     val copy = LocalStreamMarkdownCopy.current
     var expanded by remember { mutableStateOf(false) }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(
-                    onClickLabel = if (expanded) copy.collapse else copy.expand,
-                ) { expanded = !expanded },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = if (expanded) "\u25BE" else "\u25B8",
-                style = theme.bodyTextStyle,
-                color = theme.colorScheme.onSurfaceVariant,
-            )
-            SelectableInlineText(spans = kind.summary, style = theme.bodyTextStyle)
-        }
-        if (expanded) {
-            Column(
-                modifier = Modifier.padding(start = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+    val shape = RoundedCornerShape(12.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = theme.codeBackground,
+        shape = shape,
+        border = BorderStroke(0.5.dp, theme.tableBorder),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        onClickLabel = if (expanded) copy.collapse else copy.expand,
+                    ) { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                node.children.forEach { child -> RenderBlockNode(child) }
+                Surface(
+                    color = theme.colorScheme.secondaryContainer,
+                    shape = CircleShape,
+                ) {
+                    Text(
+                        text = if (expanded) "\u25BE" else "\u25B8",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = theme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+                SelectableInlineText(spans = kind.summary, style = theme.bodyTextStyle)
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HorizontalDivider(color = theme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    node.children.forEach { child -> RenderBlockNode(child) }
+                }
             }
         }
     }

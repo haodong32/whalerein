@@ -25,6 +25,17 @@ struct StreamMarkdownCodeLineLayout {
     /// Width of one monospaced digit at the code font size.
     static let defaultDigitWidth: CGFloat = 8
 
+    private final class CachedLayout: NSObject {
+        let layout: StreamMarkdownCodeLineLayout
+        init(_ layout: StreamMarkdownCodeLineLayout) { self.layout = layout }
+    }
+
+    private static let cache: NSCache<NSString, CachedLayout> = {
+        let cache = NSCache<NSString, CachedLayout>()
+        cache.countLimit = 128
+        return cache
+    }()
+
     let lines: [StreamMarkdownCodeLine]
     let gutterWidth: CGFloat
 
@@ -37,6 +48,44 @@ struct StreamMarkdownCodeLineLayout {
     }
 
     var rowCount: Int { lines.count }
+
+    static func cached(
+        content: String,
+        spans: [MarkdownHighlightSpan],
+        isDiff: Bool,
+        addTint: Color,
+        deleteTint: Color,
+        hunkTint: Color,
+        digitWidth: CGFloat = defaultDigitWidth
+    ) -> StreamMarkdownCodeLineLayout {
+        // Diff tints depend on theme colors; skip the cache and avoid key allocation.
+        if isDiff {
+            return make(
+                content: content,
+                spans: spans,
+                isDiff: true,
+                addTint: addTint,
+                deleteTint: deleteTint,
+                hunkTint: hunkTint,
+                digitWidth: digitWidth
+            )
+        }
+        let key = "\(spans.count)|\(digitWidth)\u{1F}\(content)" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.layout
+        }
+        let built = make(
+            content: content,
+            spans: spans,
+            isDiff: false,
+            addTint: addTint,
+            deleteTint: deleteTint,
+            hunkTint: hunkTint,
+            digitWidth: digitWidth
+        )
+        cache.setObject(CachedLayout(built), forKey: key)
+        return built
+    }
 
     static func make(
         content: String,
@@ -72,21 +121,43 @@ enum StreamMarkdownCodeLineBuilder {
     ) -> [StreamMarkdownCodeLine] {
         guard !content.isEmpty else { return [] }
         let segments = content.components(separatedBy: "\n")
+        let orderedSpans: [MarkdownHighlightSpan] = {
+            guard spans.count > 1 else { return spans }
+            var isSorted = true
+            for index in 1..<spans.count where spans[index].start < spans[index - 1].start {
+                isSorted = false
+                break
+            }
+            return isSorted ? spans : spans.sorted { $0.start < $1.start }
+        }()
         var result: [StreamMarkdownCodeLine] = []
+        result.reserveCapacity(segments.count)
         var byteOffset = 0
+        var spanCursor = 0
         for (index, segment) in segments.enumerated() {
             if index == segments.count - 1, segment.isEmpty, content.hasSuffix("\n") { break }
             let lineStart = byteOffset
             let lineEnd = lineStart + segment.utf8.count
-            let lineSpans = spans.compactMap { span -> MarkdownHighlightSpan? in
+            while spanCursor < orderedSpans.count, Int(orderedSpans[spanCursor].end) <= lineStart {
+                spanCursor += 1
+            }
+            var lineSpans: [MarkdownHighlightSpan] = []
+            var scan = spanCursor
+            while scan < orderedSpans.count {
+                let span = orderedSpans[scan]
+                if Int(span.start) >= lineEnd { break }
                 let start = max(Int(span.start), lineStart)
                 let end = min(Int(span.end), lineEnd)
-                guard end > start else { return nil }
-                return MarkdownHighlightSpan(
-                    start: UInt32(start - lineStart),
-                    end: UInt32(end - lineStart),
-                    kind: span.kind
-                )
+                if end > start {
+                    lineSpans.append(
+                        MarkdownHighlightSpan(
+                            start: UInt32(start - lineStart),
+                            end: UInt32(end - lineStart),
+                            kind: span.kind
+                        )
+                    )
+                }
+                scan += 1
             }
             result.append(
                 StreamMarkdownCodeLine(
