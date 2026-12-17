@@ -77,18 +77,22 @@ fun DirectoryScreen(
                 Text(text = stringResource(R.string.access_continue))
             }
         }
-        // The signed-out path lands here, not on Welcome, so Standalone setup
-        // and the support surfaces must be reachable from this screen.
+        // The signed-out path lands here, not on Welcome, so it keeps a
+        // Standalone entry. A signed-in Cloud account never reaches Standalone
+        // through this screen: it switches service mode from Profiles. The
+        // support surfaces stay unconditional for every state.
         Text(
             text = stringResource(R.string.access_directory_more),
             style = MaterialTheme.typography.titleMedium,
         )
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = { onNavigate(Route.StandaloneSetup) },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(text = stringResource(R.string.access_directory_standalone_entry))
+            if (state.standaloneSetupAvailable) {
+                OutlinedButton(
+                    onClick = { onNavigate(Route.StandaloneSetup) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = stringResource(R.string.access_directory_standalone_entry))
+                }
             }
             OutlinedButton(
                 onClick = { onNavigate(Route.Account) },

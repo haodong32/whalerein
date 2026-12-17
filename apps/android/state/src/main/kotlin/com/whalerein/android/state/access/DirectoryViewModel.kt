@@ -26,10 +26,13 @@ data class DirectoryUiState(
     val needsSignIn: Boolean = false,
 ) {
     /**
-     * A signed-out or first-use directory is the only fresh-start surface, so it
-     * must keep Standalone setup reachable even though Welcome is not shown.
+     * Only a signed-out directory offers Standalone setup.
+     *
+     * A signed-in Cloud account owns the workspace: an empty Host list is a
+     * normal authorized state and never reopens the Standalone path. Switching
+     * service mode belongs to Profiles, not to this surface.
      */
-    val standaloneSetupAvailable: Boolean get() = needsSignIn || hosts.isEmpty()
+    val standaloneSetupAvailable: Boolean get() = needsSignIn
 }
 
 /**

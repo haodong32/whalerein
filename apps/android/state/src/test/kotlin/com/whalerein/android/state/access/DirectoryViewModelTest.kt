@@ -198,15 +198,33 @@ class DirectoryViewModelTest : AccessTest() {
     }
 
     @Test
-    @DisplayName("AC-26.empty-first-use-directory-keeps-standalone-setup-reachable")
-    fun ac26EmptyFirstUseDirectoryKeepsStandaloneSetupReachable() = runTest(dispatcher) {
+    @DisplayName("AC-26.signed-in-cloud-directory-with-hosts-hides-standalone-setup")
+    fun ac26SignedInCloudDirectoryWithHostsHidesStandaloneSetup() = runTest(dispatcher) {
         val directory = FakeDirectoryPort()
-        directory.listResult = Outcome.Success(emptyList())
+        directory.listedHosts += hostView("host-ready", availability = HostAvailability.Ready)
+        directory.currentSessionResult = Outcome.Success(cloudSession(instance))
         val viewModel = newViewModel(directory)
         advanceUntilIdle()
 
-        assertTrue(viewModel.state.value.hosts.isEmpty())
-        assertTrue(viewModel.state.value.standaloneSetupAvailable)
+        val state = viewModel.state.value
+        assertFalse(state.needsSignIn)
+        assertTrue(state.hosts.isNotEmpty())
+        assertFalse(state.standaloneSetupAvailable)
+    }
+
+    @Test
+    @DisplayName("AC-26.signed-in-cloud-directory-with-zero-hosts-hides-standalone-setup")
+    fun ac26SignedInCloudDirectoryWithZeroHostsHidesStandaloneSetup() = runTest(dispatcher) {
+        val directory = FakeDirectoryPort()
+        directory.listResult = Outcome.Success(emptyList())
+        directory.currentSessionResult = Outcome.Success(cloudSession(instance))
+        val viewModel = newViewModel(directory)
+        advanceUntilIdle()
+
+        val state = viewModel.state.value
+        assertFalse(state.needsSignIn)
+        assertTrue(state.hosts.isEmpty())
+        assertFalse(state.standaloneSetupAvailable)
     }
 
     private fun newViewModel(directory: FakeDirectoryPort): DirectoryViewModel =
