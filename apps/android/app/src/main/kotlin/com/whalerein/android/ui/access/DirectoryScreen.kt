@@ -27,6 +27,7 @@ fun DirectoryScreen(
     state: DirectoryUiState,
     onConnect: (HostId) -> Unit,
     onSelectDefault: (HostId) -> Unit,
+    onOpenStandalone: () -> Unit,
     onNavigate: (Route) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -88,7 +89,7 @@ fun DirectoryScreen(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (state.standaloneSetupAvailable) {
                 OutlinedButton(
-                    onClick = { onNavigate(Route.StandaloneSetup) },
+                    onClick = onOpenStandalone,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(text = stringResource(R.string.access_directory_standalone_entry))

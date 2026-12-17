@@ -51,6 +51,31 @@ class WelcomeViewModel(
             )
             return
         }
+        // Pairing only works on the Standalone instance, so the choice must
+        // activate that profile before the route is allowed to open.
+        if (route == Route.StandaloneSetup &&
+            state.value.activeProfile?.kind != InstanceKind.Standalone
+        ) {
+            scope.launch(dispatcher) {
+                val failure = activateStandaloneProfile()
+                if (failure == null) {
+                    applyChoice(route)
+                } else {
+                    diagnostics.accessEvent(
+                        level = DiagnosticLevel.Warn,
+                        event = "startup_standalone_activation_failed",
+                        stage = AccessStage.Startup,
+                        code = failure.code,
+                    )
+                    setState(state.value.copy(destination = null, error = failure))
+                }
+            }
+            return
+        }
+        applyChoice(route)
+    }
+
+    private fun applyChoice(route: Route) {
         setState(state.value.copy(destination = route, error = null))
         diagnostics.accessEvent(
             level = DiagnosticLevel.Info,
@@ -60,8 +85,25 @@ class WelcomeViewModel(
         )
     }
 
+    private suspend fun activateStandaloneProfile(): CoreFailure? =
+        ensureStandaloneProfileActive(
+            profiles = profiles,
+            diagnostics = diagnostics,
+            knownProfiles = state.value.profiles,
+        )
+
     fun continueWithCloud() {
         choose(state.value.defaultRoute)
+    }
+
+    /**
+     * Clears the pending route once the shell has navigated to it.
+     *
+     * A retained destination would re-fire and bounce the user forward again
+     * when this entry re-enters composition after a back press.
+     */
+    fun consumeDestination() {
+        setState(state.value.copy(destination = null))
     }
 
     private suspend fun loadInternal() {

@@ -45,6 +45,7 @@ data class DirectoryUiState(
 class DirectoryViewModel(
     private val instance: InstanceId,
     private val directory: DirectoryPort,
+    private val profiles: ProfilePort,
     private val diagnostics: DiagnosticSink,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ScreenModel<DirectoryUiState>(DirectoryUiState()) {
@@ -178,6 +179,47 @@ class DirectoryViewModel(
 
     fun clearError() {
         setState(state.value.copy(error = null, deniedHostId = null))
+    }
+
+    /**
+     * Activates the local Standalone profile, then opens Standalone setup.
+     *
+     * Pairing is a Standalone-only Core action, so a signed-out directory that
+     * still points at the Cloud instance must switch profile first. A failed
+     * or missing profile leaves [DirectoryUiState.destination] clear and
+     * reports the failure instead of navigating into a rejected pairing.
+     */
+    fun openStandalone() {
+        scope.launch(dispatcher) {
+            setState(state.value.copy(error = null, deniedHostId = null))
+            val failure = ensureStandaloneProfileActive(profiles, diagnostics)
+            if (failure == null) {
+                setState(
+                    state.value.copy(
+                        destination = Route.StandaloneSetup,
+                        error = null,
+                    ),
+                )
+            } else {
+                diagnostics.accessEvent(
+                    level = DiagnosticLevel.Warn,
+                    event = "directory_standalone_activation_failed",
+                    stage = AccessStage.Profile,
+                    code = failure.code,
+                )
+                setState(state.value.copy(destination = null, error = failure))
+            }
+        }
+    }
+
+    /**
+     * Clears the pending route once the shell has navigated to it.
+     *
+     * A retained destination would re-fire when this directory entry re-enters
+     * composition after the user presses back.
+     */
+    fun consumeDestination() {
+        setState(state.value.copy(destination = null))
     }
 
     private suspend fun loadInternal() {
