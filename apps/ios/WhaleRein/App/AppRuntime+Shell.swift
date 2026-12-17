@@ -470,7 +470,7 @@ extension AppRuntime {
                 return false
             }
         }
-        router.present(.invitation)
+        presentInvitationIfNeeded()
         return true
     }
 
@@ -493,19 +493,34 @@ extension AppRuntime {
                     return
                 }
             }
-            self.router.present(.invitation)
+            self.presentInvitationIfNeeded()
             await self.pairing.handleOpenURL(url)
         }
     }
 
     /// Dismiss the Cloud-mode switch prompt and discard the pending link.
     func cancelStandalonePairingLink() {
-        pendingStandalonePairingURL = nil
-        isStandalonePairingPromptVisible = false
+        setStandalonePairingPromptVisible(false)
+    }
+
+    /// Single setter for the switch prompt so any dismissal path, including a
+    /// system dismissal that never runs Cancel, discards the stored link.
+    func setStandalonePairingPromptVisible(_ visible: Bool) {
+        isStandalonePairingPromptVisible = visible
+        if !visible {
+            pendingStandalonePairingURL = nil
+        }
     }
 
     private func standaloneServiceOption() -> AppServiceOption? {
         serviceSelectionContext.options.first { $0.service == .standalone }
+    }
+
+    /// An unpaired Standalone instance already renders `InvitationView` inline,
+    /// so presenting the route as well would stack a second invitation surface.
+    private func presentInvitationIfNeeded() {
+        guard isPaired else { return }
+        router.present(.invitation)
     }
 
     func dismissInvitationSheet() {
@@ -613,7 +628,7 @@ extension AppRuntime {
             isStandalonePairingPromptVisible = true
             return
         }
-        router.present(.invitation)
+        presentInvitationIfNeeded()
         await pairing.handleOpenURL(url)
     }
 

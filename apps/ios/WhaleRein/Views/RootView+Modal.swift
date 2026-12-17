@@ -41,12 +41,18 @@ extension RootView {
 /// instance is active. The sheet is never presented before the user confirms
 /// the switch.
 struct StandalonePairingPromptModifier: ViewModifier {
-    @Bindable var runtime: AppRuntime
+    let runtime: AppRuntime
 
     func body(content: Content) -> some View {
+        // Read the observable flag in the modifier body so the alert appears
+        // and disappears with it; the setter owns the pending-URL cleanup.
+        let isPromptVisible = runtime.isStandalonePairingPromptVisible
         content.alert(
             L10nKey.cloudPairingLinkTitle.string,
-            isPresented: $runtime.isStandalonePairingPromptVisible
+            isPresented: Binding(
+                get: { isPromptVisible },
+                set: { runtime.setStandalonePairingPromptVisible($0) }
+            )
         ) {
             Button(L10n.commonCancel.key, role: .cancel) {
                 runtime.cancelStandalonePairingLink()

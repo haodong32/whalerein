@@ -122,6 +122,63 @@ struct CloudStandaloneIsolationTests {
         #expect(!runtime.prefersInvitationAfterDeviceReset)
     }
 
+    @Test("an unpaired Standalone instance keeps the inline invitation and presents no second sheet")
+    func unpairedStandaloneDoesNotDoublePresent() async throws {
+        // Core's scenario and fixture bridges are always paired, so the
+        // unpaired presentation state is the shell flag that `launchRestore`
+        // normally derives from the bridge.
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.isPaired = false
+
+        let opened = await runtime.openStandalonePairing()
+
+        #expect(opened)
+        #expect(runtime.activeInstance?.isStandalone == true)
+        #expect(runtime.router.presented == nil)
+    }
+
+    @Test("an unpaired Standalone deep link reaches pairing without presenting a sheet")
+    func unpairedStandaloneDeepLinkForwardsWithoutSheet() async throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.isPaired = false
+
+        await runtime.handleOpenURL(invitationURL)
+
+        #expect(runtime.router.presented == nil)
+        #expect(runtime.pairing.invitationText == invitationURL.absoluteString)
+    }
+
+    @Test("confirming the prompt on an unpaired Standalone lands inline without a second sheet")
+    func confirmIntoUnpairedStandaloneKeepsInlineOnly() async throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.handleOpenURL(invitationURL)
+        _ = await runtime.switchInstance(id: "standalone")
+        runtime.isPaired = false
+
+        await runtime.confirmStandalonePairingLink()?.value
+
+        #expect(runtime.activeInstance?.isStandalone == true)
+        #expect(!runtime.isPaired)
+        #expect(runtime.router.presented == nil)
+        #expect(runtime.pairing.invitationText == invitationURL.absoluteString)
+    }
+
+    @Test("dismissing the switch prompt clears the pending link without switching")
+    func dismissingPromptClearsPendingLink() async throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.handleOpenURL(invitationURL)
+
+        runtime.setStandalonePairingPromptVisible(false)
+
+        #expect(runtime.pendingStandalonePairingURL == nil)
+        #expect(!runtime.isStandalonePairingPromptVisible)
+        #expect(runtime.activeInstance?.isStandalone == false)
+    }
+
     @Test("a device reset on Standalone still prefers invitation pairing")
     func standaloneDeviceResetPrefersInvitation() throws {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
