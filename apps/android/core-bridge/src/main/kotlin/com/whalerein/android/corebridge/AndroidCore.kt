@@ -349,5 +349,48 @@ class AndroidCore private constructor(
             }
             return AndroidCore(context, appConfigPath, journalSink, appVersion, dispatcher, instance)
         }
+
+        /**
+         * Open the profile the app document records as active.
+         *
+         * [fallback] is used when the document is missing, unreadable or names
+         * an instance it no longer lists, so a corrupt document still boots the
+         * default Cloud profile instead of failing at startup.
+         */
+        fun openActive(
+            context: Context,
+            appConfigPath: String,
+            fallback: InstanceId,
+            journalSink: DiagnosticSink? = null,
+            appVersion: String = CoreProvenance.appVersion,
+            dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): AndroidCore = open(
+            context = context,
+            appConfigPath = appConfigPath,
+            instance = resolvePersistedActiveInstance(appConfigPath, fallback),
+            journalSink = journalSink,
+            appVersion = appVersion,
+            dispatcher = dispatcher,
+        )
     }
+}
+
+/**
+ * The app document's active profile, or [fallback] when it cannot be used.
+ *
+ * Reads without writing, so a missing or corrupt document does not itself
+ * change the persisted selection.
+ */
+internal fun resolvePersistedActiveInstance(
+    appConfigPath: String,
+    fallback: InstanceId,
+): InstanceId {
+    val document = try {
+        appConfigRead(appConfigPath)
+    } catch (_: Throwable) {
+        return fallback
+    }
+    val active = document.app.activeInstanceId.trim()
+    if (document.instances.none { it.id == active }) return fallback
+    return InstanceId(active)
 }
