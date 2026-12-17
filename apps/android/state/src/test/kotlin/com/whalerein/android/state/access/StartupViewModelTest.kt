@@ -3,6 +3,7 @@ package com.whalerein.android.state.access
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.InstanceId
+import com.whalerein.android.state.core.InstanceKind
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.Route
 import com.whalerein.android.state.core.SessionId
@@ -59,12 +60,11 @@ class StartupViewModelTest : AccessTest() {
     }
 
     @Test
-    @DisplayName("AC-05.authorization signed out unpaired revoked and expired land on the directory")
-    fun ac05AuthorizationSignedOutUnpairedRevokedAndExpiredLandOnTheDirectory() =
+    @DisplayName("AC-05.authorization signed out revoked and expired land on the directory")
+    fun ac05AuthorizationSignedOutRevokedAndExpiredLandOnTheDirectory() =
         runTest(dispatcher) {
             val cases = listOf(
                 StartupAuthorization.SignedOut to StartupEvidence.SignedOut,
-                StartupAuthorization.Unpaired to StartupEvidence.Unpaired,
                 StartupAuthorization.Revoked to StartupEvidence.Revoked,
                 StartupAuthorization.Expired to StartupEvidence.Expired,
                 StartupAuthorization.Unavailable to StartupEvidence.AuthorizationUnavailable,
@@ -83,6 +83,45 @@ class StartupViewModelTest : AccessTest() {
                 assertNull(viewModel.state.value.error)
             }
         }
+
+    @Test
+    @DisplayName("AC-05.cloud-unpaired startup keeps the Cloud directory")
+    fun ac05CloudUnpairedStartupKeepsTheCloudDirectory() = runTest(dispatcher) {
+        val startup = FakeStartupPort()
+        startup.snapshot = Outcome.Success(
+            StartupSnapshot(
+                authorization = StartupAuthorization.Unpaired,
+                kind = InstanceKind.Cloud,
+            ),
+        )
+        val viewModel = newViewModel(startup)
+        advanceUntilIdle()
+
+        assertEquals(
+            StartupDestination(Route.Directory, StartupEvidence.Unpaired),
+            viewModel.state.value.destination,
+        )
+    }
+
+    @Test
+    @DisplayName("AC-26.standalone-unpaired startup routes to Standalone setup")
+    fun ac26StandaloneUnpairedStartupRoutesToStandaloneSetup() = runTest(dispatcher) {
+        val startup = FakeStartupPort()
+        startup.snapshot = Outcome.Success(
+            StartupSnapshot(
+                authorization = StartupAuthorization.Unpaired,
+                kind = InstanceKind.Standalone,
+                online = false,
+            ),
+        )
+        val viewModel = newViewModel(startup)
+        advanceUntilIdle()
+
+        assertEquals(
+            StartupDestination(Route.StandaloneSetup, StartupEvidence.Unpaired),
+            viewModel.state.value.destination,
+        )
+    }
 
     @Test
     @DisplayName("AC-05.offline retains the target and offers only an eligible read-only cache")

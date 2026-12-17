@@ -36,6 +36,10 @@ class WelcomeViewModel(
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ScreenModel<WelcomeUiState>(WelcomeUiState()) {
 
+    /** Set before launch so a second tap cannot start another activation. */
+    @Volatile
+    private var standaloneActivationInFlight = false
+
     init {
         scope.launch(dispatcher) {
             loadInternal()
@@ -56,18 +60,24 @@ class WelcomeViewModel(
         if (route == Route.StandaloneSetup &&
             state.value.activeProfile?.kind != InstanceKind.Standalone
         ) {
+            if (standaloneActivationInFlight) return
+            standaloneActivationInFlight = true
             scope.launch(dispatcher) {
-                val failure = activateStandaloneProfile()
-                if (failure == null) {
-                    applyChoice(route)
-                } else {
-                    diagnostics.accessEvent(
-                        level = DiagnosticLevel.Warn,
-                        event = "startup_standalone_activation_failed",
-                        stage = AccessStage.Startup,
-                        code = failure.code,
-                    )
-                    setState(state.value.copy(destination = null, error = failure))
+                try {
+                    val failure = activateStandaloneProfile()
+                    if (failure == null) {
+                        applyChoice(route)
+                    } else {
+                        diagnostics.accessEvent(
+                            level = DiagnosticLevel.Warn,
+                            event = "startup_standalone_activation_failed",
+                            stage = AccessStage.Startup,
+                            code = failure.code,
+                        )
+                        setState(state.value.copy(destination = null, error = failure))
+                    }
+                } finally {
+                    standaloneActivationInFlight = false
                 }
             }
             return
