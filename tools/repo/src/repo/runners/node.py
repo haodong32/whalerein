@@ -240,9 +240,26 @@ def collect(project, runner, execute=False, only=None, coverage=False):
             if measured.percent is None:
                 measured.error = "Missing or empty browser line coverage"
         elif len(measurements) == 1:
-            measured.percent = measurements[0]["coveredLinePercent"]
-            measured.covered = measurements[0]["coveredLineCount"]
-            measured.total = measurements[0]["totalLineCount"]
+            summary = measurements[0]
+            total = summary.get("totalLineCount")
+            covered = summary.get("coveredLineCount")
+            percent = summary.get("coveredLinePercent")
+            # Node reports 100% over an empty file table when it instruments no
+            # first-party modules (for example when every loaded file lives
+            # under `test/`). Treat zero measured lines as a failed measurement
+            # instead of a passing gate.
+            if (
+                type(total) is int
+                and type(covered) is int
+                and 0 <= covered <= total
+                and total > 0
+                and isinstance(percent, (int, float))
+            ):
+                measured.percent = percent
+                measured.covered = covered
+                measured.total = total
+            else:
+                measured.error = "Missing or empty native Node line coverage"
         else:
             measured.error = "Missing native Node coverage event"
         if not result.ok:

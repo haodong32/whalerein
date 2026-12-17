@@ -13,6 +13,7 @@ benchmark-trace = ["test-support", "dep:hmac", "dep:rustix"]
 
 [dependencies]
 whalerein-crypto.workspace = true
+whalerein-endpoint.workspace = true
 zeroize = "=1.9.1"
 async-trait = "0.1"
 chacha20poly1305 = { workspace = true }

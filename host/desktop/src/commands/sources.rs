@@ -169,6 +169,14 @@ pub(crate) async fn enable_source(
     state: &AppState,
     id: &str,
 ) -> Result<Vec<SourceView>, CommandError> {
+    // Sharing state is scoped to the Cloud authority. While Cloud is selected
+    // but no account session is active, the Hub only has a placeholder
+    // Standalone authority; accepting a toggle here would silently discard it
+    // as soon as the owner signs in.
+    let settings = state.service_settings();
+    if settings.mode == "cloud" && settings.account_email.is_none() {
+        return Err("Sign in to WhaleRein Cloud before enabling remote control.".into());
+    }
     let hub = state.hub()?;
     let products = state.products();
     let mut candidate = cached_source(state, id);
@@ -328,5 +336,46 @@ mod toggle_tests {
         assert!(hub
             .catalog(&whalerein_hub::DeviceId::parse("owner").unwrap())
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn enabling_sharing_requires_a_signed_in_cloud_session() {
+        use crate::service::Mode;
+        use crate::test_support::{start_runtime, MockApp};
+
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = start_runtime(&app).await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(std::sync::Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        let source = hub.discover().await.unwrap().remove(0);
+        let owner_id = source_owner_id(&source);
+
+        let error = enable_source(state.inner(), &owner_id)
+            .await
+            .expect_err("signed-out Cloud must not accept a sharing toggle");
+        assert_eq!(
+            error.message,
+            "Sign in to WhaleRein Cloud before enabling remote control."
+        );
+        assert!(hub.owner_catalog().unwrap().iter().all(|row| !row.checked));
+
+        app.configure(
+            Mode::Cloud,
+            Some(crate::auth::test_account("owner@example.test")),
+        );
+        let rows = enable_source(state.inner(), &owner_id)
+            .await
+            .expect("signed-in Cloud may share");
+        assert!(rows.iter().any(|row| row.remote_enabled));
     }
 }

@@ -3,7 +3,7 @@
 //! Grants are the Host's own authorization record. Cloud mode admits a device
 //! that signed in to the same account and workspace automatically (or reuses
 //! its existing grant) without a QR scan or separate approval. Standalone mode
-//! requires an explicit owner invitation that the device redeems once.
+//! requires an explicit owner approval of an Access-issued pairing claim.
 //!
 //! The store keeps a public-key reference only. A grant is bound to one
 //! authority, and every lookup is authority-scoped, so a device authorized in
@@ -14,19 +14,16 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use crate::authority::AuthorityBinding;
 use crate::error::{HubError, HubResult};
-use crate::store::{GrantRow, InvitationRow, Store};
+use crate::store::{GrantRow, Store};
 use crate::types::{DeviceId, Rights, ServiceMode};
 use crate::util::{now_unix_ms, random_hex};
 
 const KEY_DOMAIN: &str = "whalerein/fingerprint/v1";
-const PAIRING_DOMAIN: &str = "whalerein/hub/pairing/v1";
 
 /// A digest of a device public key. Private key material never enters the Hub.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,35 +81,6 @@ impl fmt::Debug for Grant {
             .field("mode", &self.mode)
             .field("rights", &self.rights)
             .field("revoked", &self.revoked)
-            .finish_non_exhaustive()
-    }
-}
-
-/// An owner-issued Standalone pairing invitation. The secret is returned once
-/// and is not persisted in plaintext.
-#[derive(Clone)]
-pub struct PairingInvitation {
-    pub invitation_id: String,
-    pub rights: Rights,
-    pub mode: ServiceMode,
-    pub expires_at_unix_ms: i64,
-    secret: String,
-}
-
-impl PairingInvitation {
-    /// The one-time pairing secret. It is redacted from `Debug` output.
-    pub fn secret(&self) -> &str {
-        &self.secret
-    }
-}
-
-impl fmt::Debug for PairingInvitation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairingInvitation")
-            .field("invitation_id", &self.invitation_id)
-            .field("rights", &self.rights)
-            .field("mode", &self.mode)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
             .finish_non_exhaustive()
     }
 }
@@ -221,122 +189,6 @@ impl Grants {
         grant_from_row(grant, rights)
     }
 
-    /// Issue a Standalone pairing invitation for the owner to hand to a device.
-    pub fn create_invitation(
-        &self,
-        binding: &AuthorityBinding,
-        rights: Rights,
-        ttl: Duration,
-    ) -> HubResult<PairingInvitation> {
-        if binding.mode != ServiceMode::Standalone {
-            return Err(HubError::PairingRequired);
-        }
-        let ttl_ms = ttl.as_millis().clamp(1_000, 24 * 60 * 60 * 1_000) as i64;
-        let invitation_id = random_hex(16);
-        let secret = random_hex(32);
-        let secret_hash = hash_secret(&secret);
-        let now = now_unix_ms();
-        self.store.insert_invitation(
-            binding.authority.as_str(),
-            &InvitationRow {
-                invitation_id: invitation_id.clone(),
-                secret_hash,
-                mode: binding.mode,
-                rights,
-                created_at: now,
-                expires_at: now + ttl_ms,
-                redeemed_at: None,
-                redeemed_grant: None,
-            },
-        )?;
-        Ok(PairingInvitation {
-            invitation_id,
-            rights,
-            mode: binding.mode,
-            expires_at_unix_ms: now + ttl_ms,
-            secret,
-        })
-    }
-
-    /// Cancel an unredeemed Standalone invitation so it can no longer be redeemed.
-    pub fn cancel_invitation(
-        &self,
-        binding: &AuthorityBinding,
-        invitation_id: &str,
-    ) -> HubResult<bool> {
-        if binding.mode != ServiceMode::Standalone {
-            return Err(HubError::PairingRequired);
-        }
-        Ok(self
-            .store
-            .cancel_invitation(binding.authority.as_str(), invitation_id)?)
-    }
-
-    /// Redeem a Standalone invitation exactly once.
-    pub fn redeem_invitation(
-        &self,
-        binding: &AuthorityBinding,
-        invitation_id: &str,
-        secret: &str,
-        device: &DeviceId,
-        key: PublicKeyRef,
-    ) -> HubResult<Grant> {
-        if binding.mode != ServiceMode::Standalone {
-            return Err(HubError::PairingRequired);
-        }
-        let authority = binding.authority.as_str();
-        let invitation = self
-            .store
-            .invitation(authority, invitation_id)?
-            .ok_or(HubError::InvitationInvalid)?;
-        if invitation.mode != ServiceMode::Standalone
-            || invitation.redeemed_at.is_some()
-            || invitation.expires_at <= now_unix_ms()
-            || !bool::from(
-                invitation
-                    .secret_hash
-                    .as_bytes()
-                    .ct_eq(hash_secret(secret).as_bytes()),
-            )
-        {
-            return Err(HubError::InvitationInvalid);
-        }
-        let public_key = key.as_hex();
-        let grant = if let Some(existing) = self
-            .store
-            .active_grant_for_device(authority, device.as_str())?
-        {
-            if existing.public_key != public_key {
-                return Err(HubError::RecoveryRequired);
-            }
-            let effective = existing.rights.intersect(invitation.rights);
-            self.store
-                .update_grant_rights(authority, &existing.grant_id, effective)?;
-            grant_from_row(existing, effective)?
-        } else {
-            let row = GrantRow {
-                grant_id: random_hex(16),
-                device_id: device.as_str().to_string(),
-                mode: ServiceMode::Standalone,
-                public_key,
-                rights: invitation.rights,
-                revoked_at: None,
-                created_at: now_unix_ms(),
-            };
-            self.store.insert_grant(authority, &row)?;
-            grant_from_row(row, invitation.rights)?
-        };
-        if !self.store.redeem_invitation(
-            authority,
-            invitation_id,
-            &grant.grant_id,
-            now_unix_ms(),
-        )? {
-            return Err(HubError::InvitationInvalid);
-        }
-        Ok(grant)
-    }
-
     /// Resume the stored grant for a restarting device after proving its key.
     pub fn resume(
         &self,
@@ -411,14 +263,6 @@ impl Grants {
             .store
             .revoke_grant(binding.authority.as_str(), grant_id, reason, now_unix_ms())?)
     }
-}
-
-fn hash_secret(secret: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(PAIRING_DOMAIN.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(secret.as_bytes());
-    hex::encode(hasher.finalize())
 }
 
 fn grant_from_row(row: GrantRow, rights: Rights) -> HubResult<Grant> {
@@ -508,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_requires_an_explicit_invitation() {
+    fn standalone_admits_only_through_a_pairing_claim() {
         let (_dir, grants, _cloud) = fixture();
         let binding = AuthorityBinding {
             authority: AuthorityId::parse("standalone:local").expect("authority"),
@@ -518,40 +362,11 @@ mod tests {
             grants.admit_cloud(&binding, &device("phone"), key(b"pk"), Rights::FULL),
             Err(HubError::PairingRequired)
         ));
-        let invitation = grants
-            .create_invitation(&binding, Rights::FULL, Duration::from_secs(60))
-            .expect("invitation");
-        assert!(matches!(
-            grants.redeem_invitation(
-                &binding,
-                &invitation.invitation_id,
-                "wrong",
-                &device("phone"),
-                key(b"pk")
-            ),
-            Err(HubError::InvitationInvalid)
-        ));
         let grant = grants
-            .redeem_invitation(
-                &binding,
-                &invitation.invitation_id,
-                invitation.secret(),
-                &device("phone"),
-                key(b"pk"),
-            )
-            .expect("redeem");
+            .admit_paired(&binding, &device("phone"), key(b"pk"), Rights::FULL)
+            .expect("claim admission");
         assert_eq!(grant.mode, ServiceMode::Standalone);
-        // A second redemption fails.
-        assert!(matches!(
-            grants.redeem_invitation(
-                &binding,
-                &invitation.invitation_id,
-                invitation.secret(),
-                &device("other"),
-                key(b"pk2")
-            ),
-            Err(HubError::InvitationInvalid)
-        ));
+        assert!(grants.authenticate(&binding, &device("phone")).is_ok());
     }
 
     #[test]
@@ -576,19 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn invitation_debug_redacts_the_secret() {
-        let (_dir, grants, _cloud) = fixture();
-        let binding = AuthorityBinding {
-            authority: AuthorityId::parse("standalone:local").expect("authority"),
-            mode: ServiceMode::Standalone,
-        };
-        let invitation = grants
-            .create_invitation(&binding, Rights::FULL, Duration::from_secs(60))
-            .expect("invitation");
-        assert!(!format!("{invitation:?}").contains(invitation.secret()));
-    }
-
-    #[test]
     fn public_key_reference_round_trips_and_rejects_bad_hex() {
         let reference = PublicKeyRef::from_public_key(b"public");
         assert_eq!(
@@ -602,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_redeem_reuses_an_existing_grant_and_intersects_rights() {
+    fn standalone_paired_admission_reuses_an_existing_grant_and_intersects_rights() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(Store::open(&dir.path().join("hub.sqlite")).expect("store"));
         let grants = Grants::new(store);
@@ -610,85 +412,26 @@ mod tests {
             authority: AuthorityId::parse("standalone:local").expect("authority"),
             mode: ServiceMode::Standalone,
         };
-        let first = grants
-            .create_invitation(&binding, Rights::FULL, Duration::from_secs(60))
-            .expect("first invitation");
         grants
-            .redeem_invitation(
+            .admit_paired(&binding, &device("phone"), key(b"pk"), Rights::FULL)
+            .expect("first grant");
+        let resumed = grants
+            .admit_paired(
                 &binding,
-                &first.invitation_id,
-                first.secret(),
                 &device("phone"),
                 key(b"pk"),
-            )
-            .expect("first grant");
-        let second = grants
-            .create_invitation(
-                &binding,
                 Rights {
                     read: true,
                     ..Rights::NONE
                 },
-                Duration::from_secs(60),
             )
-            .expect("second invitation");
-        let resumed = grants
-            .redeem_invitation(
-                &binding,
-                &second.invitation_id,
-                second.secret(),
-                &device("phone"),
-                key(b"pk"),
-            )
-            .expect("reuse");
+            .expect("reuse paired grant");
         assert!(resumed.rights.read);
         assert!(!resumed.rights.command);
+        // A different key for the same device requires recovery.
         assert!(matches!(
-            grants.redeem_invitation(
-                &binding,
-                &second.invitation_id,
-                second.secret(),
-                &device("phone"),
-                key(b"other")
-            ),
-            Err(HubError::InvitationInvalid)
-        ));
-    }
-
-    #[test]
-    fn invitations_are_for_standalone_only_and_expire() {
-        let (_dir, grants, binding) = fixture();
-        assert!(matches!(
-            grants.create_invitation(&binding, Rights::FULL, Duration::from_secs(60)),
-            Err(HubError::PairingRequired)
-        ));
-        let standalone = AuthorityBinding {
-            authority: AuthorityId::parse("standalone:local").expect("authority"),
-            mode: ServiceMode::Standalone,
-        };
-        let expired = InvitationRow {
-            invitation_id: "expired".into(),
-            secret_hash: hash_secret("secret"),
-            mode: ServiceMode::Standalone,
-            rights: Rights::FULL,
-            created_at: 1,
-            expires_at: 2,
-            redeemed_at: None,
-            redeemed_grant: None,
-        };
-        grants
-            .store
-            .insert_invitation(standalone.authority.as_str(), &expired)
-            .expect("insert");
-        assert!(matches!(
-            grants.redeem_invitation(
-                &standalone,
-                "expired",
-                "secret",
-                &device("phone"),
-                key(b"pk")
-            ),
-            Err(HubError::InvitationInvalid)
+            grants.admit_paired(&binding, &device("phone"), key(b"other"), Rights::FULL),
+            Err(HubError::RecoveryRequired)
         ));
     }
 
@@ -718,41 +461,5 @@ mod tests {
             .expect("admit");
         assert!(!format!("{grant:?}").contains(&key(b"pk").as_hex()));
         assert!(!format!("{grants:?}").contains("phone"));
-        let standalone = AuthorityBinding {
-            authority: AuthorityId::parse("standalone:local").expect("authority"),
-            mode: ServiceMode::Standalone,
-        };
-        let invitation = grants
-            .create_invitation(&standalone, Rights::FULL, Duration::from_secs(60))
-            .expect("invitation");
-        assert!(!format!("{invitation:?}").contains(invitation.secret()));
-    }
-
-    #[test]
-    fn cancelling_an_invitation_invalidates_it_before_redemption() {
-        let (_dir, grants, _cloud) = fixture();
-        let standalone = AuthorityBinding {
-            authority: AuthorityId::parse("standalone:local").expect("authority"),
-            mode: ServiceMode::Standalone,
-        };
-        let invitation = grants
-            .create_invitation(&standalone, Rights::FULL, Duration::from_secs(60))
-            .expect("invitation");
-        assert!(grants
-            .cancel_invitation(&standalone, &invitation.invitation_id)
-            .expect("cancel"));
-        assert!(!grants
-            .cancel_invitation(&standalone, &invitation.invitation_id)
-            .expect("second cancel"));
-        assert!(matches!(
-            grants.redeem_invitation(
-                &standalone,
-                &invitation.invitation_id,
-                invitation.secret(),
-                &device("phone"),
-                key(b"pk")
-            ),
-            Err(HubError::InvitationInvalid)
-        ));
     }
 }

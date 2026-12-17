@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -111,7 +112,37 @@ def test_keychain_restores_default_and_search_list_even_after_test_failure(
     ]
     assert calls[-1][1] == "delete-keychain"
     command = next(c for c in calls if c[0] == "cargo")
-    assert "--ignored" in command and "--exact" in command
+    assert command == [
+        "cargo",
+        "test",
+        "--package",
+        "whalerein-cloud-account",
+        "--features",
+        "keyring",
+        "--lib",
+        native_ci.KEYCHAIN_CASE,
+        "--",
+        "--ignored",
+        "--exact",
+        "--test-threads=1",
+    ]
+
+
+def test_keychain_case_matches_the_cloud_account_keyring_feature():
+    """The CI command must name the package, feature and test that still exist."""
+    root = Path(__file__).resolve().parents[3]
+    source = (root / "crates/cloud-account/src/secrets.rs").read_text(encoding="utf-8")
+    manifest = (root / "crates/cloud-account/Cargo.toml").read_text(encoding="utf-8")
+    module, _, function = native_ci.KEYCHAIN_CASE.rpartition("::")
+    assert native_ci.KEYCHAIN_PACKAGE == "whalerein-cloud-account"
+    assert native_ci.KEYCHAIN_FEATURE == "keyring"
+    assert module == "secrets::keyring_manual"
+    assert "mod keyring_manual {" in source
+    assert f"fn {function}()" in source
+    assert 'feature = "keyring"' in source
+    assert "#[ignore" in source
+    assert 'keyring = ["dep:keyring"' in manifest
+    assert "whalerein-core" not in native_ci.KEYCHAIN_CASE
 
 
 def test_keychain_refuses_other_operating_systems(monkeypatch, tmp_path):

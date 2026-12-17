@@ -38,6 +38,8 @@ ANDROID_DEVICE_INPUTS = (
 # also reacts to the shared Rust/protocol inputs that feed the XCFramework.
 IOS_BUILD_INPUTS = (
     "apps/ios/",
+    "contracts/client-environment/",
+    "crates/cloud-account/",
     "proto/",
     "Cargo.toml",
     "Cargo.lock",

@@ -5,7 +5,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::http_url::{validate_http_endpoint, LoopbackHttp};
+use crate::http_url::{
+    encoded_endpoint, require_no_query_or_fragment, require_root_path, validate_http_endpoint,
+    LoopbackHttp,
+};
 use crate::transport::crypto::HostIdentity;
 use crate::util::now_unix_ms;
 
@@ -172,14 +175,7 @@ impl CloudEnrollment {
     ) -> Result<Self, CloudError> {
         config.api_origin = config.api_origin.trim_end_matches('/').to_string();
         validate_origin(&config.api_origin, config.allow_loopback)?;
-        if config.host_id.is_empty()
-            || config.host_id.len() > 128
-            || matches!(config.host_id.as_str(), "." | "..")
-            || !config
-                .host_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
-        {
+        if !valid_cloud_host_id(&config.host_id) {
             return Err(CloudError::Invalid("Host id is invalid".into()));
         }
         // With reqwest's provider-free native roots, library callers also
@@ -269,9 +265,9 @@ impl CloudEnrollment {
     pub async fn disable_host(&self, bearer: &str) -> Result<(), CloudError> {
         let response = self
             .http
-            .post(format!(
-                "{}/api/hosts/{}/disable",
-                self.config.api_origin, self.config.host_id
+            .post(encoded_endpoint(
+                &self.config.api_origin,
+                &["api", "hosts", self.config.host_id.as_str(), "disable"],
             ))
             .bearer_auth(bearer)
             .header(
@@ -520,8 +516,9 @@ impl CloudEnrollment {
         let host_id = &self.config.host_id;
         let request = if replacing {
             self.http
-                .post(format!(
-                    "{access}/v1/enrollments/hosts/{host_id}/credential"
+                .post(encoded_endpoint(
+                    access,
+                    &["v1", "enrollments", "hosts", host_id.as_str(), "credential"],
                 ))
                 .header(
                     HOST_PROOF_HEADER,
@@ -598,6 +595,17 @@ impl CloudEnrollment {
     }
 }
 
+/// Whether value is a routing-safe Host id the Hub may enroll with Cloud.
+///
+/// Cloud enforces the same shared Host id contract as Access and the Hub
+/// (`whalerein_proto::validate_id(IdKind::Host)`: 200 bytes, the routing
+/// alphabet, not `.`/`..` or backslash), so an id accepted locally is both
+/// enrollable and routable. The shared validator also keeps every accepted id
+/// usable in HTTP paths.
+fn valid_cloud_host_id(value: &str) -> bool {
+    crate::http_url::valid_routing_host_id(value)
+}
+
 fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError> {
     let loopback = if allow_loopback {
         LoopbackHttp::Aliases
@@ -609,7 +617,7 @@ fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError>
             "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
         ));
     };
-    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+    if require_root_path(&url).is_err() || require_no_query_or_fragment(&url).is_err() {
         return Err(CloudError::Invalid(
             "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
         ));
@@ -618,18 +626,9 @@ fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError>
 }
 
 fn validate_websocket_url(value: &str) -> Result<(), CloudError> {
-    let url = reqwest::Url::parse(value)
+    let value = value.trim();
+    whalerein_endpoint::parse_websocket_url(value)
         .map_err(|_| CloudError::Protocol("Access relay WebSocket URL is invalid".into()))?;
-    if !matches!(url.scheme(), "ws" | "wss")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port() == Some(0)
-    {
-        return Err(CloudError::Protocol(
-            "Access relay WebSocket URL is invalid".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -749,9 +748,13 @@ mod tests {
     }
 
     fn config(origin: &str) -> CloudEnrollmentConfig {
+        config_with_host(origin, HOST)
+    }
+
+    fn config_with_host(origin: &str, host_id: &str) -> CloudEnrollmentConfig {
         CloudEnrollmentConfig {
             api_origin: origin.into(),
-            host_id: HOST.into(),
+            host_id: host_id.into(),
             display_name: "Local desktop".into(),
             service: "official-local".into(),
             environment: "local".into(),
@@ -761,27 +764,44 @@ mod tests {
     }
 
     async fn fixture() -> (CloudEnrollment, TcpListener, String, HostIdentity) {
+        fixture_with_host(HOST).await
+    }
+
+    async fn fixture_with_host(
+        host_id: &str,
+    ) -> (CloudEnrollment, TcpListener, String, HostIdentity) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let identity = HostIdentity::generate();
-        let client = CloudEnrollment::new(config(&origin), identity.clone()).unwrap();
+        let client =
+            CloudEnrollment::new(config_with_host(&origin, host_id), identity.clone()).unwrap();
         (client, listener, origin, identity)
     }
 
     fn verify_proof(request: &Request, identity: &HostIdentity, purpose: &str, subject: &str) {
+        verify_proof_for_host(request, identity, purpose, HOST, subject);
+    }
+
+    fn verify_proof_for_host(
+        request: &Request,
+        identity: &HostIdentity,
+        purpose: &str,
+        host_id: &str,
+        subject: &str,
+    ) {
         let proof: Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
                 .decode(request.headers["x-whalerein-host-proof"].as_bytes())
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(proof["hostId"], HOST);
+        assert_eq!(proof["hostId"], host_id);
         let time = proof["issuedAt"].as_i64().unwrap();
         assert!((now_unix_ms() - time).abs() < 300_000);
         let nonce = proof["nonce"].as_str().unwrap();
         assert_eq!(URL_SAFE_NO_PAD.decode(nonce).unwrap().len(), 16);
         let canonical = format!(
-            "whalerein/v1/host-proof-v1\n|{purpose}\n|{HOST}\n|{subject}\n|{time}\n|{nonce}"
+            "whalerein/v1/host-proof-v1\n|{purpose}\n|{host_id}\n|{subject}\n|{time}\n|{nonce}"
         );
         let signature = URL_SAFE_NO_PAD
             .decode(proof["signature"].as_str().unwrap())
@@ -796,11 +816,20 @@ mod tests {
     }
 
     fn authorization(origin: &str, identity: &HostIdentity) -> Value {
+        authorization_for_host(origin, identity, HOST, "host_enrollment")
+    }
+
+    fn authorization_for_host(
+        origin: &str,
+        identity: &HostIdentity,
+        host_id: &str,
+        purpose: &str,
+    ) -> Value {
         json!({
             "authorization": {
                 "authVersion": AUTHORIZATION_VERSION,
-                "purpose": "host_enrollment",
-                "hostId": HOST,
+                "purpose": purpose,
+                "hostId": host_id,
                 "audience": origin,
                 "issuer": origin,
                 "regionId": "local",
@@ -820,17 +849,21 @@ mod tests {
     }
 
     fn access_response() -> Value {
+        access_response_for_host(HOST)
+    }
+
+    fn access_response_for_host(host_id: &str) -> Value {
         json!({
             "status": {
-                "hostId": HOST,
+                "hostId": host_id,
                 "workspaceId": "workspace-1",
                 "operationId": "operation-1",
                 "enrollmentRevision": "1",
             },
             "credential": {
-                "hostId": HOST,
+                "hostId": host_id,
                 "wsUrl": "wss://access.test/v1/ws",
-                "username": format!("host:{HOST}"),
+                "username": format!("host:{host_id}"),
                 "password": "relay-fixture",
                 "nodeId": "node-1",
                 "incarnation": "incarnation-1",
@@ -1235,51 +1268,6 @@ mod tests {
         assert!(validate_origin("not a URL", true).is_err());
     }
 
-    #[test]
-    fn origins_use_the_shared_endpoint_vectors() {
-        #[derive(serde::Deserialize)]
-        struct Vectors {
-            hub_origin: Section,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct Section {
-            accepted: Vec<String>,
-            loopback_http: Vec<String>,
-            rejected: Vec<String>,
-        }
-
-        let vectors: Vectors =
-            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
-                .unwrap();
-        for value in &vectors.hub_origin.accepted {
-            assert!(
-                validate_origin(value, false).is_ok(),
-                "shared origin vector was rejected without loopback: {value:?}"
-            );
-            assert!(
-                validate_origin(value, true).is_ok(),
-                "shared origin vector was rejected with loopback: {value:?}"
-            );
-        }
-        for value in &vectors.hub_origin.loopback_http {
-            assert!(
-                validate_origin(value, true).is_ok(),
-                "shared loopback origin vector was rejected: {value:?}"
-            );
-            assert!(
-                validate_origin(value, false).is_err(),
-                "loopback origin vector was accepted without the fixture: {value:?}"
-            );
-        }
-        for value in &vectors.hub_origin.rejected {
-            assert!(
-                validate_origin(value, true).is_err(),
-                "shared rejected origin vector was accepted: {value:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn probe_candidates_and_route_check_stay_and_switch() {
         let (client, listener, origin, identity) = fixture().await;
@@ -1307,7 +1295,11 @@ mod tests {
             // 3. route-check returning switch + target enrollment
             let (req, socket) = receive(&listener).await;
             assert!(req.line.starts_with("POST /api/v1/hub/route-check "));
-            let auth_payload = authorization(&origin_for_server, &identity);
+            // An idle Host already has an enrollment; migrating it to another
+            // node replaces the transport credential and therefore carries a
+            // credential-recovery authorization, not a fresh enrollment.
+            let mut auth_payload = authorization(&origin_for_server, &identity);
+            auth_payload["authorization"]["purpose"] = json!("host_credential_recovery");
             respond(
                 socket,
                 "200 OK",
@@ -1320,10 +1312,28 @@ mod tests {
                 }),
             )
             .await;
-            // 4. Access enrollment on target node
+            // 4. Access credential replacement on the target node
             let (req, socket) = receive(&listener).await;
-            assert!(req.line.starts_with("POST /v1/enrollments/hosts "));
-            respond(socket, "200 OK", &access_response()).await;
+            assert_eq!(
+                req.line,
+                format!("POST /v1/enrollments/hosts/{HOST}/credential HTTP/1.1\r\n")
+            );
+            verify_proof(&req, &identity, "credential_replacement", "authorization-1");
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(
+                body,
+                json!({"authorization": auth_payload["authorization"]})
+            );
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": access_response()["credential"],
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
         });
 
         let cands = vec![CandidateNode {
@@ -1365,6 +1375,10 @@ mod tests {
             "ws://host.test:0/relay",
             "ws://user@relay.test/relay",
             "ws://user:secret@relay.test/relay",
+            "ws:///relay.test/v1/ws",
+            "wss:///relay.test",
+            "ws://\\relay.test/v1/ws",
+            "ws://relay.test\\v1/ws",
         ] {
             assert!(
                 matches!(
@@ -1449,7 +1463,10 @@ mod tests {
             CloudEnrollment::new(invalid_origin, identity.clone()),
             Err(CloudError::Invalid(_))
         ));
-        for host_id in ["", ".", "..", "bad host"] {
+        for host_id in [
+            "", ".", "..", "bad host", "team:mac", "host+1", "host#1", "host*1", "host/1",
+            "host\\1", "hôst",
+        ] {
             let mut invalid = config("https://account.test");
             invalid.host_id = host_id.to_string();
             assert!(
@@ -1467,6 +1484,145 @@ mod tests {
             CloudEnrollment::new(invalid_ca, identity),
             Err(CloudError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn enrollment_configuration_accepts_routing_safe_punctuation_host_ids() {
+        let identity = HostIdentity::generate();
+        for host_id in [
+            "host-1",
+            "studio.mac",
+            "host@1",
+            "host=1",
+            "host~1",
+            "host!1",
+            "host,1",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+            "team;mac",
+        ] {
+            let mut configuration = config("https://account.test");
+            configuration.host_id = host_id.to_string();
+            assert!(
+                CloudEnrollment::new(configuration, identity.clone()).is_ok(),
+                "routing-safe Host id was rejected: {host_id:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_host_percent_encodes_punctuation_host_ids() {
+        for (host_id, encoded) in [
+            ("team?mac", "team%3Fmac"),
+            ("team%20mac", "team%2520mac"),
+            ("team&mac", "team%26mac"),
+            ("team;mac", "team%3Bmac"),
+        ] {
+            let (client, listener, _origin, identity) = fixture_with_host(host_id).await;
+            let host_for_server = host_id.to_string();
+            let server = tokio::spawn(async move {
+                let (request, mut socket) = receive(&listener).await;
+                assert_eq!(
+                    request.line,
+                    format!("POST /api/hosts/{encoded}/disable HTTP/1.1\r\n"),
+                    "disable path was not encoded as one Host segment"
+                );
+                assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+                verify_proof_for_host(
+                    &request,
+                    &identity,
+                    "disable",
+                    &host_for_server,
+                    &host_for_server,
+                );
+                assert!(request.body.is_empty());
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            client.disable_host(BEARER).await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_replacement_percent_encodes_punctuation_host_ids() {
+        for (host_id, encoded) in [
+            ("team?mac", "team%3Fmac"),
+            ("team%20mac", "team%2520mac"),
+            ("team&mac", "team%26mac"),
+            ("team;mac", "team%3Bmac"),
+        ] {
+            let (client, listener, origin, identity) = fixture_with_host(host_id).await;
+            let host_for_server = host_id.to_string();
+            let server = tokio::spawn(async move {
+                let (request, socket) = receive(&listener).await;
+                assert_eq!(
+                    request.line,
+                    "POST /api/hosts/enroll-authorization HTTP/1.1\r\n"
+                );
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["hostId"], host_for_server);
+                let subject = format!(
+                    "{host_for_server}:{}",
+                    URL_SAFE_NO_PAD.encode(identity.pq_public_key())
+                );
+                verify_proof_for_host(
+                    &request,
+                    &identity,
+                    "enroll_authorization",
+                    &host_for_server,
+                    &subject,
+                );
+                respond(
+                    socket,
+                    "200 OK",
+                    &authorization_for_host(
+                        &origin,
+                        &identity,
+                        &host_for_server,
+                        "host_credential_recovery",
+                    ),
+                )
+                .await;
+
+                let (request, socket) = receive(&listener).await;
+                assert_eq!(
+                    request.line,
+                    format!("POST /v1/enrollments/hosts/{encoded}/credential HTTP/1.1\r\n"),
+                    "credential replacement path was not encoded as one Host segment"
+                );
+                assert!(!request.headers.contains_key("authorization"));
+                verify_proof_for_host(
+                    &request,
+                    &identity,
+                    "credential_replacement",
+                    &host_for_server,
+                    "authorization-1",
+                );
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["authorization"]["hostId"], host_for_server);
+                respond(
+                    socket,
+                    "200 OK",
+                    &json!({
+                        "credential": access_response_for_host(&host_for_server)["credential"],
+                        "state": "enrollment_ready",
+                        "revision": "1",
+                    }),
+                )
+                .await;
+            });
+            let credential = client
+                .enroll_with_bearer(BEARER, "workspace-1")
+                .await
+                .unwrap();
+            assert_eq!(credential.username, format!("host:{host_id}"));
+            assert_eq!(credential.workspace_id, "workspace-1");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

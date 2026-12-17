@@ -84,6 +84,14 @@ func (e *Enforcer) RevokeHost(ctx context.Context, scope store.RevocationScope) 
 func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bool) (store.EnforcementReceipt, error) {
 	scope := frozen.Frozen()
 	receipt := store.EnforcementReceipt{Scope: scope}
+	if scope.EnrollmentSuperseded {
+		// A newer enrollment generation already replaced this scope. No current
+		// connection, subscription or grant belongs to the old scope, so a
+		// delayed retry is an idempotent success: deny nothing, drop no
+		// current-generation scope, and kick no connection.
+		receipt.Absent = true
+		return receipt, nil
+	}
 	if e == nil || e.admission == nil || e.registry == nil {
 		return receipt, ErrUnavailable
 	}
@@ -124,20 +132,29 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 		e.registry.DropHostScope(func(p ws.Principal) bool {
 			return p.Kind == ws.KindDevice
 		}, scope.HostID)
-		live := e.registry.LiveRefs(func(p ws.Principal) bool {
-			return p.HostID == scope.HostID && p.Kind == ws.KindHost
-		})
-		target := ws.Ref{Epoch: scope.HostID, ID: 0}
-		if scope.HostConnection != nil && scope.HostConnection.Valid() {
-			target = ws.Ref{Epoch: scope.HostConnection.Ref.Epoch, ID: scope.HostConnection.Ref.ID}
+		// Close exactly the Host connection instances frozen for this
+		// enrollment. A reconnect overlap can leave several sockets live, so
+		// every frozen ref is targeted. A connection admitted after the freeze
+		// may belong to a re-added enrollment generation and must survive a
+		// delayed retry; therefore an empty frozen set closes nothing instead
+		// of guessing from the current routing table.
+		targets := scope.HostConnections
+		if len(targets) == 0 && scope.HostConnection != nil && scope.HostConnection.Valid() {
+			targets = []store.ScopeConnection{*scope.HostConnection}
 		}
-		for _, ref := range live {
-			if target.ID != 0 && (ref.Epoch != target.Epoch || ref.ID != target.ID) {
+		for _, target := range targets {
+			if !target.Ref.Valid() {
 				continue
 			}
-			if e.registry.KickRef(ws.Ref{Epoch: ref.Epoch, ID: ref.ID}) {
-				closed[ref] = struct{}{}
+			if !e.registry.KickRef(ws.Ref{Epoch: target.Ref.Epoch, ID: target.Ref.ID}) {
+				continue
 			}
+			clientID := target.ClientID
+			if clientID == "" {
+				clientID = "host:" + scope.HostID
+			}
+			closed[ws.Ref{Epoch: target.Ref.Epoch, ID: target.Ref.ID,
+				ClientID: clientID, Kind: ws.KindHost, HostID: scope.HostID}] = struct{}{}
 		}
 	}
 	for ref := range closed {

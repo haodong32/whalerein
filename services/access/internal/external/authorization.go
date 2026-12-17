@@ -20,6 +20,7 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -209,6 +210,9 @@ func VerifyHostProof(
 ) error {
 	if auth.GetHostId() == "" || auth.GetHostId() != request.GetHostId() {
 		return fmt.Errorf("%w: host id %q does not match the authorization", ErrAuthorizationMismatch, request.GetHostId())
+	}
+	if !identifier.ValidHostID(request.GetHostId()) {
+		return fmt.Errorf("%w: host id is not routable", ErrAuthorizationMismatch)
 	}
 	if request.GetOperationId() != "" && auth.GetOperationId() != "" &&
 		request.GetOperationId() != auth.GetOperationId() {

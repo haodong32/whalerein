@@ -17,6 +17,7 @@ import (
 var (
 	errRouteNotFound        = errors.New("route not found")
 	errMethod               = errors.New("method not allowed")
+	errInvalidID            = errors.New("invalid identifier")
 	errInvalidBody          = errors.New("invalid request body")
 	errInvalidPagination    = errors.New("invalid pagination parameters")
 	errUnsupportedMediaType = errors.New("unsupported content type")
@@ -58,6 +59,8 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusUnsupportedMediaType, whalereinv1.ErrorCode_invalid_argument, "content type must be application/json", ""}
 	case errors.Is(err, errInvalidPagination):
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "invalid pagination parameters; limit is 1-500 and offset is 0-1000000", ""}
+	case errors.Is(err, errInvalidID):
+		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "invalid identifier", ""}
 	case errors.Is(err, errInvalidBody):
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "request body is not valid JSON for this endpoint", ""}
 	case errors.Is(err, relay.ErrDisabled):

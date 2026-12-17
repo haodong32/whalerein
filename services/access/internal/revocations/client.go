@@ -63,7 +63,16 @@ var ErrRevocationGap = errors.New("revocations: log was compacted past the local
 type Fence interface {
 	RevocationCursor(ctx context.Context) (int64, time.Time, error)
 	FenceRevocations(ctx context.Context, entries []store.RevocationEntry) error
+	// AdvanceRevocationCursor commits a proven-current cursor after a complete
+	// drain: it moves the cursor forward and marks it fresh at the supplied time.
 	AdvanceRevocationCursor(ctx context.Context, seq int64, at time.Time) error
+	// AdvanceRevocationCursorProgress moves the cursor forward for a page while
+	// leaving freshness stale; a later page failure or page-bound stop must not
+	// report a current cursor.
+	AdvanceRevocationCursorProgress(ctx context.Context, seq int64) error
+	// InvalidateRevocationFreshness clears the proven-current marker without
+	// changing the cursor, so a compaction gap fails closed immediately.
+	InvalidateRevocationFreshness(ctx context.Context) error
 }
 
 // Applier closes the live connections of one fenced session. It runs only after
@@ -183,7 +192,10 @@ func (c *Client) Run(ctx context.Context) {
 
 // Sync drains bounded pages from Central. The fence commits before any
 // connection is closed, and the cursor advances only after every close
-// succeeds.
+// succeeds. A page that completes the drain commits a fresh cursor; when a full
+// page leaves more entries due, cursor progress is still persisted for crash
+// recovery but freshness is cleared, so a later page failure or the per-sync
+// page bound cannot report a current cursor while the log is not fully drained.
 func (c *Client) Sync(ctx context.Context) error {
 	since, _, err := c.fence.RevocationCursor(ctx)
 	if err != nil {
@@ -212,6 +224,13 @@ func (c *Client) Sync(ctx context.Context) error {
 		// Do not infer gaps from seq continuity: PostgreSQL bigserial rollbacks
 		// and environment-filtered pages legitimately leave unused sequence IDs.
 		if since > 0 && page.CompactedThrough > since {
+			// The local cursor cannot prove completeness: clear freshness now
+			// (in memory and durably) without advancing the cursor, so Host
+			// reconnects and session permit admission fail closed immediately.
+			c.syncedAt.Store(0)
+			if invalidateErr := c.fence.InvalidateRevocationFreshness(ctx); invalidateErr != nil {
+				c.logger.Warn("revocations: clear freshness after compaction gap failed", "error", invalidateErr.Error())
+			}
 			return fmt.Errorf("%w: cursor=%d compactedThrough=%d",
 				ErrRevocationGap, since, page.CompactedThrough)
 		}
@@ -287,14 +306,24 @@ func (c *Client) Sync(ctx context.Context) error {
 			since = next
 		}
 		now := c.cfg.Now()
+		// A full page whose next cursor moved forward means more entries may
+		// remain. Persist cursor progress for restart recovery, but do not claim
+		// a proven-current cursor yet: a later page can fail, or the per-sync
+		// page bound can stop the drain with the log still incomplete.
+		more := len(rawEntries) >= pageSize && next > readFrom
+		if more {
+			c.syncedAt.Store(0)
+			if err := c.fence.AdvanceRevocationCursorProgress(ctx, since); err != nil {
+				return fmt.Errorf("revocations: advance cursor progress: %w", err)
+			}
+			readFrom = next
+			continue
+		}
 		if err := c.fence.AdvanceRevocationCursor(ctx, since, now); err != nil {
 			return fmt.Errorf("revocations: advance cursor: %w", err)
 		}
 		c.syncedAt.Store(now.UnixMilli())
-		if len(rawEntries) < pageSize || next <= readFrom {
-			break
-		}
-		readFrom = next
+		break
 	}
 	if appliedNew && c.onApplied != nil {
 		c.onApplied()

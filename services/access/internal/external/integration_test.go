@@ -319,7 +319,6 @@ func externalDependencies(trust external.Trust, data *store.Store, wsURL string)
 	return external.Dependencies{
 		Trust: trust, Store: data, WSURL: wsURL,
 		HostEnforcer:          acceptEnforcer{},
-		HostClientGrants:      nopExternalHostClients{},
 		HostClientProbe:       nopExternalHostClients{},
 		DevicePairing:         nopExternalDevicePairing{},
 		DeviceGrants:          nopExternalDeviceGrants{},

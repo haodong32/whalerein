@@ -112,6 +112,8 @@ pub enum Override {
     Error(i64, String),
     /// Accept the request but never answer it.
     Silence,
+    /// Hold the request for this duration before handling it normally.
+    Delay(std::time::Duration),
 }
 
 pub struct FakeStore {
@@ -820,6 +822,10 @@ impl FakeHandler {
                 Override::Result(value) => Ok(value),
                 Override::Error(code, message) => Err((code, message)),
                 Override::Silence => return None,
+                Override::Delay(delay) => {
+                    tokio::time::sleep(delay).await;
+                    self.dispatch(method, params).await
+                }
             });
         }
         Some(self.dispatch(method, params).await)
@@ -983,6 +989,42 @@ impl FakeHandler {
                     .collect();
                 let next = (end < total).then(|| end.to_string());
                 Ok(json!({"data": data, "nextCursor": next, "backwardsCursor": null}))
+            }
+            "thread/items/list" => {
+                let thread_id = required_str(&params, "threadId")?;
+                let turn_id = required_str(&params, "turnId")?;
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let cursor = params
+                    .get("cursor")
+                    .and_then(Value::as_str)
+                    .and_then(|cursor| cursor.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let threads = self.store.threads.lock().await;
+                let Some(thread) = threads.iter().find(|thread| thread.id == thread_id) else {
+                    return Err((-32600, format!("invalid thread id: {thread_id}")));
+                };
+                let Some(turn) = thread.turns.iter().find(|turn| turn.id == turn_id) else {
+                    return Err((-32600, format!("invalid turn id: {turn_id}")));
+                };
+                let desc = params
+                    .get("sortDirection")
+                    .and_then(Value::as_str)
+                    .is_some_and(|dir| dir == "desc");
+                let ordered: Vec<&Value> = if desc {
+                    turn.items.iter().rev().collect()
+                } else {
+                    turn.items.iter().collect()
+                };
+                let total = ordered.len();
+                let end = (cursor + limit).min(total);
+                let data: Vec<Value> = ordered
+                    .get(cursor..end)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|item| json!({"item": item}))
+                    .collect();
+                let next = (end < total).then(|| end.to_string());
+                Ok(json!({"data": data, "nextCursor": next}))
             }
             "thread/resume" => {
                 let thread_id = required_str(&params, "threadId")?;
@@ -1396,6 +1438,17 @@ pub async fn wait_until_clients(server: &FakeServer, count: usize) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("clients did not attach");
+}
+
+/// Wait until the fake server's method log contains `method`.
+pub async fn wait_for_log(store: &FakeStore, method: &str) {
+    for _ in 0..400 {
+        if store.log.lock().await.iter().any(|entry| entry == method) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("{method} was not requested");
 }
 // ---------------------------------------------------------------------------
 // Adapter helpers.

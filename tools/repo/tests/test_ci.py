@@ -1,6 +1,8 @@
 """Affected selection must never schedule unrelated project bodies."""
 
+import fnmatch
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,6 +62,7 @@ ROOT = Path(__file__).resolve().parents[3]
                 "crypto",
                 "core",
                 "cli",
+                "endpoint",
                 "proto",
                 "hub",
                 "hub-codex",
@@ -137,6 +140,8 @@ def test_android_device_policy_respects_labels_and_push_tiers(
     "path",
     [
         "apps/ios/WhaleRein/App/WhaleReinApp.swift",
+        "contracts/client-environment/catalog.json",
+        "crates/cloud-account/src/secrets.rs",
         "crates/core/src/api.rs",
         "crates/crypto/src/lib.rs",
         "proto/v1/whalerein.proto",
@@ -158,6 +163,43 @@ def test_ios_build_filter_tracks_app_binding_and_shared_inputs(path):
 )
 def test_ios_build_filter_ignores_unrelated_inputs(path):
     assert not ci.ios_build_selected(ROOT, [path])
+
+
+def test_ios_workflow_push_paths_cover_every_ios_build_input():
+    """Push triggers must not drop a path the iOS planner would select."""
+    workflow = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
+    push = workflow.split("  push:\n", 1)[1].split("  schedule:", 1)[0]
+    patterns = re.findall(r'^\s+- "([^"]+)"$', push, re.MULTILINE)
+    assert patterns, "ios.yml push paths not found"
+    inputs = (*ci.IOS_BUILD_INPUTS, *ci._mobile_project_inputs(ROOT))
+    for entry in inputs:
+        sample = entry + "sample" if entry.endswith("/") else entry
+        assert any(fnmatch.fnmatchcase(sample, pattern) for pattern in patterns), entry
+
+
+def test_ios_binding_fingerprint_inputs_are_selected_by_the_planner():
+    """Every tracked XCFramework input must invalidate or select the iOS build."""
+    text = (ROOT / "apps/ios/scripts/prepare-bindings.py").read_text(encoding="utf-8")
+    block = text.split("INPUTS = (", 1)[1].split(")", 1)[0]
+    entries = re.findall(r'"([^"]+)"', block)
+    assert "crates/cloud-account" in entries
+    assert "contracts/client-environment/catalog.json" in entries
+    for entry in entries:
+        location = ROOT / entry
+        if not location.exists():
+            continue
+        sample = f"{entry}/sample" if location.is_dir() else entry
+        assert ci.ios_build_selected(ROOT, [sample]), entry
+
+
+def test_node_packages_measure_browser_coverage_when_src_runs_in_chromium():
+    """Node's own coverage cannot see components that only execute in the browser."""
+    from repo.projects import load_projects
+
+    projects = {project.id: project for project in load_projects(ROOT)}
+    assert projects["ui"].coverage_source == "browser"
+    assert projects["hub-ui"].coverage_source == "browser"
+    assert projects["dsh-app-server"].coverage_source == ""
 
 
 def test_ios_matrix_selects_the_requested_suite():
@@ -273,6 +315,7 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "crypto",
         "dsh-app-server",
         "dsh-app-server-pipe",
+        "endpoint",
         "hub",
         "hub-app",
         "hub-codex",

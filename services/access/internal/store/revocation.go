@@ -77,8 +77,23 @@ type RevocationScope struct {
 	// per revoked Host/device pair. Each grant carries the admitted device
 	// connections observed while the frozen scope was still current.
 	Grants []ScopeGrant
-	// HostConnection is the admitted Host connection for a Host-disable scope.
+	// HostConnection is the newest admitted Host connection for a Host-disable
+	// scope. It is kept for receipts and compatibility; HostConnections is the
+	// complete frozen set that enforcement targets.
 	HostConnection *ScopeConnection
+	// HostConnections holds every live Host connection observed when a
+	// Host-disable scope was frozen, ordered oldest to newest. A reconnect
+	// overlap can leave several sockets admitted for one enrollment, and every
+	// one of them must close with the removed Host. A connection admitted after
+	// the freeze (for example a re-added enrollment generation) is not part of
+	// this list and must not be closed by a delayed retry.
+	HostConnections []ScopeConnection
+	// EnrollmentSuperseded reports that a newer enrollment generation superseded
+	// this scope (a Host-disable or grant-revocation scope) before it was
+	// enforced. The old scope then owns no current Host connection, Device
+	// subscription or grant, so a delayed retry must be an idempotent success
+	// that touches none of the re-added Host's live state.
+	EnrollmentSuperseded bool
 }
 
 // Frozen returns a deep copy so a retry cannot mutate the stored scope.
@@ -96,6 +111,9 @@ func (s RevocationScope) Frozen() RevocationScope {
 	if s.HostConnection != nil {
 		host := *s.HostConnection
 		out.HostConnection = &host
+	}
+	if len(s.HostConnections) > 0 {
+		out.HostConnections = append([]ScopeConnection(nil), s.HostConnections...)
 	}
 	return out
 }

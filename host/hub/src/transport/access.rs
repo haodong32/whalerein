@@ -7,6 +7,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 
 use super::crypto::HostIdentity;
+use crate::http_url::encoded_endpoint;
 
 /// Wire value fixed by `proto/v1/whalerein.proto`. It now names one complete
 /// attachment object, not one transfer part; the string must not change.
@@ -95,9 +96,9 @@ impl AccessClient {
         let signature = identity.dual_signature(message.as_bytes());
         let response = self
             .http
-            .post(format!(
-                "{}/v1/hosts/{host_id}/devices/{device_id}/revocation",
-                self.base_url
+            .post(encoded_endpoint(
+                &self.base_url,
+                &["v1", "hosts", host_id, "devices", device_id, "revocation"],
             ))
             .timeout(std::time::Duration::from_secs(10))
             .json(&serde_json::json!({

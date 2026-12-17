@@ -17,9 +17,11 @@ INPUTS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     ".cargo",
+    "contracts/client-environment/catalog.json",
+    "crates/cloud-account",
     "crates/core",
     "crates/crypto",
-    "contracts/client-environment/catalog.json",
+    "crates/endpoint",
     "proto",
     "apps/ios/scripts/build-catalyst-slice.sh",
 )

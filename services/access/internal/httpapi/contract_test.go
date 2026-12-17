@@ -406,7 +406,7 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 	handler := f.server.PublicHandler()
 	device := map[string]string{"Authorization": "Bearer device-token"}
 	admin := map[string]string{"Authorization": "Bearer admin-token"}
-	overlong := strings.Repeat("a", 129)
+	overlong := strings.Repeat("a", 201)
 
 	cases := []struct {
 		name   string

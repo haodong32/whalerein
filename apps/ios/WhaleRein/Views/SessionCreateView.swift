@@ -126,13 +126,18 @@ struct SessionCreateView: View {
                     ) ?? agents.first?.agentId
                 }
                 if folderPath.isEmpty {
-                    folderPath = initialCwd
-                        ?? remembered?.cwd
-                        ?? recentFolders.compactMap(\.path).first
-                        ?? ""
-                }
-                if folderPath.isEmpty && directoryMode == .folder {
-                    directoryMode = .agentDefault
+                    let recentCwds = recentFolders.compactMap(\.path)
+                    switch SessionCreateMemory.resolveDirectory(
+                        remembered: remembered,
+                        explicitCwd: initialCwd,
+                        recentCwds: recentCwds
+                    ) {
+                    case .folder(let cwd):
+                        folderPath = cwd
+                        directoryMode = .folder
+                    case .agentDefault:
+                        directoryMode = .agentDefault
+                    }
                 }
                 if customPath.isEmpty {
                     customPath = commonParent()

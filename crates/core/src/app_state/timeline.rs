@@ -151,6 +151,7 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
         }
     }
     if settled.is_empty() {
+        bound_unconsumed_tool_outputs(items);
         annotate_turn_durations(items);
         return;
     }
@@ -236,7 +237,31 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
                             *failure_code = terminal.failure_code.clone();
                         }
                     }
-                    if output.is_none() {
+                    // Question result rows may carry only the structured answer
+                    // envelope; parse the complete result and merge it onto the
+                    // prompt block's questions before bounding/replacing output.
+                    let mut answers_parsed = false;
+                    if !questions.is_empty() {
+                        if let Some(raw) = terminal.output.as_deref() {
+                            if let Some((formatted_summary, formatted_output, answers)) =
+                                crate::app_state::policy::parse_question_answers_output(raw)
+                            {
+                                crate::app_state::policy::merge_question_answers(
+                                    questions, &answers,
+                                );
+                                *output = formatted_output;
+                                if let Some(formatted) = formatted_summary {
+                                    if summary.as_deref().is_none_or(|s| {
+                                        crate::app_state::policy::is_generic_tool_summary(s, name)
+                                    }) {
+                                        *summary = Some(formatted);
+                                    }
+                                }
+                                answers_parsed = true;
+                            }
+                        }
+                    }
+                    if !answers_parsed && output.is_none() {
                         *output = terminal.output.clone();
                     }
                     if let Some(useful) = &terminal.summary {
@@ -251,7 +276,27 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
             }
         }
     }
+    bound_unconsumed_tool_outputs(items);
     annotate_turn_durations(items);
+}
+
+/// A result row keeps the complete answer envelope so a prompt block can
+/// consume it. If it was not consumed, bound the raw output for display now.
+fn bound_unconsumed_tool_outputs(items: &mut [TimelineItem]) {
+    for item in items.iter_mut() {
+        for block in &mut item.blocks {
+            if let BlockPayload::Tool {
+                questions,
+                output: Some(output),
+                ..
+            } = &mut block.payload
+            {
+                if questions.is_empty() {
+                    *output = crate::app_state::policy::bounded_tool_output(output);
+                }
+            }
+        }
+    }
 }
 
 /// Annotate committed assistant items with elapsed turn duration (from the
@@ -286,10 +331,12 @@ fn annotate_turn_durations(items: &mut [TimelineItem]) {
     }
 }
 
-/// Internal source context refreshes (e.g. `runtime-context`, `time-context`,
+/// Internal source context refreshes (`runtime-context`, `time-context`,
 /// `working-directory`, `skill-invocation`) are model-visible injections rather
-/// than user-meaningful conversation milestones. Keep compaction checkpoints and
-/// all non-context notices (retry, error, omission).
+/// than user-meaningful conversation milestones. Other Context notices are
+/// user-facing (for example Codex warnings or DSH goal/plan/team changes) and
+/// stay visible together with compaction checkpoints and all non-context
+/// notices (retry, error, omission).
 fn is_suppressed_internal_notice(item: &TimelineItem) -> bool {
     if item.role != ItemRole::Notice || item.blocks.is_empty() {
         return false;
@@ -300,13 +347,24 @@ fn is_suppressed_internal_notice(item: &TimelineItem) -> bool {
         } => {
             let is_context = category.eq_ignore_ascii_case("context")
                 || category.eq_ignore_ascii_case("NOTICE_CATEGORY_CONTEXT");
-            is_context
-                && !summary
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains("compaction"))
+            is_context && summary.as_deref().is_some_and(is_internal_context_refresh)
         }
         _ => false,
     })
+}
+
+/// Summaries the DSH adapter assigns to internal model-context refresh
+/// injections. Keep this list narrow: warnings and user-facing context
+/// milestones share `NoticeCategory::Context`.
+fn is_internal_context_refresh(summary: &str) -> bool {
+    matches!(
+        summary.trim().to_ascii_lowercase().as_str(),
+        "runtime context updated"
+            | "time context updated"
+            | "working directory context updated"
+            | "skill catalog updated"
+            | "skill invocation context updated"
+    )
 }
 
 /// Insert a committed item, deduplicating by message id.
@@ -1218,6 +1276,75 @@ mod tests {
     }
 
     #[test]
+    fn user_facing_context_notices_survive_alongside_internal_refreshes() {
+        let make_notice = |id: &str, category: &str, summary: &str, ts: i64| TimelineItem {
+            item_id: id.into(),
+            role: ItemRole::Notice,
+            state: ItemState::Committed,
+            blocks: vec![TimelineBlock {
+                block_id: format!("{id}:b"),
+                streaming: false,
+                payload: BlockPayload::Notice {
+                    category: category.into(),
+                    state: "completed".into(),
+                    summary: Some(summary.into()),
+                },
+            }],
+            authored_at_unix_ms: ts,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+            turn_duration_ms: None,
+        };
+
+        let mut items = Vec::new();
+        // The Codex adapter reports warnings as Context notices; DSH exposes
+        // goal/plan/team state changes as labeled Context notices. Neither is
+        // an internal refresh injection, so both must remain visible.
+        assert!(insert_committed(
+            &mut items,
+            make_notice("n-warning", "NOTICE_CATEGORY_CONTEXT", "Codex warning", 10)
+        ));
+        assert!(insert_committed(
+            &mut items,
+            make_notice(
+                "n-goal",
+                "NOTICE_CATEGORY_CONTEXT",
+                "Goal context updated",
+                20
+            )
+        ));
+        // Documented internal refresh injections stay suppressed.
+        assert!(!insert_committed(
+            &mut items,
+            make_notice(
+                "n-skill",
+                "NOTICE_CATEGORY_CONTEXT",
+                "Skill catalog updated",
+                30
+            )
+        ));
+        assert!(items.iter().any(|item| item.item_id == "n-warning"));
+        assert!(items.iter().any(|item| item.item_id == "n-goal"));
+        assert!(!items.iter().any(|item| item.item_id == "n-skill"));
+
+        replace_history(
+            &mut items,
+            vec![
+                make_notice("n-warning", "NOTICE_CATEGORY_CONTEXT", "Codex warning", 10),
+                make_notice(
+                    "n-time",
+                    "NOTICE_CATEGORY_CONTEXT",
+                    "Runtime context updated",
+                    15,
+                ),
+            ],
+        );
+        assert!(items.iter().any(|item| item.item_id == "n-warning"));
+        assert!(!items.iter().any(|item| item.item_id == "n-time"));
+    }
+
+    #[test]
     fn question_tool_answers_format_into_readable_summary_and_lines() {
         let raw = r#"{"answers":[{"id":"round2-single","selected":["红色"]},{"id":"round2-multi","selected":[]}]}"#;
         let (summary, output) =
@@ -1231,6 +1358,366 @@ mod tests {
         assert_eq!(multi_summary.as_deref(), Some("Option A · Option B, extra"));
         assert_eq!(multi_output.as_deref(), Some("Option A\nOption B, extra"));
         assert!(crate::app_state::policy::format_question_answers_output("plain text").is_none());
+    }
+
+    fn tool_message(id: &str, activity: crate::conversation::ToolActivity) -> ConversationMessage {
+        ConversationMessage {
+            message_id: id.into(),
+            role: MessageRole::Assistant,
+            blocks: vec![ContentBlock {
+                block_id: format!("{id}:b"),
+                content: Some(content_block::Content::ToolActivity(activity)),
+            }],
+            authored_at_unix_ms: 10,
+            delivery_id: None,
+        }
+    }
+
+    fn tool_activity(
+        name: &str,
+        summary: Option<&str>,
+        result: Vec<crate::conversation::ToolResultPart>,
+    ) -> crate::conversation::ToolActivity {
+        crate::conversation::ToolActivity {
+            id: crate::conversation::ToolActivityId {
+                call_id: "call-1".into(),
+            },
+            name: name.into(),
+            summary: summary.map(str::to_owned),
+            order: 1,
+            state: crate::conversation::ToolState::Succeeded,
+            stages: vec![crate::conversation::ToolStage::Settlement],
+            progress: None,
+            failure_code: None,
+            result,
+            outcome: crate::conversation::ToolOutcome::Succeeded,
+            attempt: None,
+            call_missing: false,
+            questions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn non_question_tool_answers_json_is_not_reinterpreted_as_a_question() {
+        let raw = r#"{"answers":[{"id":"q1","selected":["A"]}]}"#;
+        let message = tool_message(
+            "m-bash",
+            tool_activity(
+                "bash",
+                Some("Tool completed"),
+                vec![crate::conversation::ToolResultPart::Text(raw.into())],
+            ),
+        );
+        let item = item_from_message(&message, None);
+        match &item.blocks[0].payload {
+            BlockPayload::Tool {
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert!(summary.is_none(), "generic placeholder must stay dropped");
+                assert_eq!(output.as_deref(), Some(raw), "raw tool output must survive");
+                assert!(questions.is_empty(), "no phantom question prompts");
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn question_like_tool_name_is_not_an_ask_tool_marker() {
+        let raw = r#"{"answers":[{"id":"q1","selected":["A"]}]}"#;
+        let message = tool_message(
+            "m-search",
+            tool_activity(
+                "search_question_bank",
+                Some("Tool completed"),
+                vec![crate::conversation::ToolResultPart::Text(raw.into())],
+            ),
+        );
+        let item = item_from_message(&message, None);
+        match &item.blocks[0].payload {
+            BlockPayload::Tool {
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert!(summary.is_none(), "answer JSON must not become a summary");
+                assert_eq!(
+                    output.as_deref(),
+                    Some(raw),
+                    "non-question tool output must stay raw"
+                );
+                assert!(questions.is_empty(), "no phantom question prompts");
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn large_answers_shaped_output_from_a_named_non_question_tool_is_bounded() {
+        let custom = "x".repeat(17 * 1024);
+        let raw = serde_json::json!({
+            "answers": [{"id": "q1", "selected": ["A"], "custom": custom}]
+        })
+        .to_string();
+        let message = tool_message(
+            "m-bash-large",
+            tool_activity(
+                "bash",
+                Some("Tool completed"),
+                vec![crate::conversation::ToolResultPart::Text(raw)],
+            ),
+        );
+        let item = item_from_message(&message, None);
+        match &item.blocks[0].payload {
+            BlockPayload::Tool {
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert!(summary.is_none());
+                assert!(questions.is_empty());
+                let output = output.as_deref().expect("bounded raw output");
+                assert!(
+                    output.len() <= 16 * 1024 + "…".len(),
+                    "display output must stay within the 16 KiB cap"
+                );
+                assert!(output.ends_with('…'));
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unmerged_generic_result_row_with_large_answers_output_is_bounded() {
+        let custom = "x".repeat(17 * 1024);
+        let raw = serde_json::json!({
+            "answers": [{"id": "q1", "selected": ["A"], "custom": custom}]
+        })
+        .to_string();
+        let mut result = tool_message(
+            "m-tool-large",
+            tool_activity(
+                "Tool",
+                Some("Tool completed"),
+                vec![crate::conversation::ToolResultPart::Text(raw)],
+            ),
+        );
+        result.role = MessageRole::Tool;
+        let mut items = Vec::new();
+        insert_committed(&mut items, item_from_message(&result, None));
+        assert_eq!(items.len(), 1);
+        match &items[0].blocks[0].payload {
+            BlockPayload::Tool {
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert!(summary.is_none());
+                assert!(
+                    questions.is_empty(),
+                    "an unmerged result row must not keep answer-only prompts"
+                );
+                let output = output.as_deref().expect("bounded raw output");
+                assert!(
+                    output.len() <= 16 * 1024 + "…".len(),
+                    "unmerged row output must be bounded after coalescing"
+                );
+                assert!(output.ends_with('…'));
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn large_custom_question_answer_is_merged_onto_the_prompt() {
+        let custom = "x".repeat(17 * 1024);
+        let raw = serde_json::json!({
+            "answers": [{"id": "q1", "selected": ["A"], "custom": custom.clone()}]
+        })
+        .to_string();
+        let mut activity = tool_activity(
+            "ask_user_question",
+            Some("Tool completed"),
+            vec![crate::conversation::ToolResultPart::Text(raw)],
+        );
+        activity.questions = vec![crate::conversation::ToolQuestionPrompt {
+            id: "q1".into(),
+            question: "Pick a color".into(),
+            header: Some("Color".into()),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+        }];
+        let item = item_from_message(&tool_message("m-ask", activity), None);
+        match &item.blocks[0].payload {
+            BlockPayload::Tool {
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].question, "Pick a color");
+                assert_eq!(questions[0].selected, vec!["A"]);
+                assert_eq!(questions[0].custom.as_deref(), Some(custom.as_str()));
+                assert_ne!(
+                    summary.as_deref(),
+                    Some("Tool completed"),
+                    "generic placeholder must not replace the answer summary"
+                );
+                assert!(summary.as_deref().is_some_and(|text| text.contains('A')));
+                let output = output.as_deref().expect("bounded formatted detail");
+                assert!(!output.starts_with('{'), "raw JSON must not be shown");
+                assert!(output.contains(&custom));
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coalesce_merges_answer_envelope_from_a_generic_result_row() {
+        use crate::app_state::snapshot::ToolQuestion;
+        let mut items = Vec::new();
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "assistant-q".into(),
+                role: ItemRole::Assistant,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b1".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "call-q".into(),
+                        name: "ask_user_question".into(),
+                        summary: None,
+                        state: ToolRunState::Preparing,
+                        progress: None,
+                        failure_code: None,
+                        output: None,
+                        questions: vec![ToolQuestion {
+                            id: "q1".into(),
+                            question: "Pick a color".into(),
+                            header: Some("Color".into()),
+                            options: vec!["Red".into(), "Blue".into()],
+                            selected: Vec::new(),
+                            custom: None,
+                            multi_select: false,
+                        }],
+                    },
+                }],
+                authored_at_unix_ms: 10,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+                turn_duration_ms: None,
+            },
+        );
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "tool-q-result".into(),
+                role: ItemRole::Tool,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b2".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "call-q".into(),
+                        name: "Tool".into(),
+                        summary: None,
+                        state: ToolRunState::Succeeded,
+                        progress: None,
+                        failure_code: None,
+                        output: Some(
+                            r#"{"answers":[{"id":"q1","selected":["Red"],"custom":"warm"}]}"#
+                                .into(),
+                        ),
+                        questions: Vec::new(),
+                    },
+                }],
+                authored_at_unix_ms: 20,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+                turn_duration_ms: None,
+            },
+        );
+        assert_eq!(items.len(), 1);
+        match &items[0].blocks[0].payload {
+            BlockPayload::Tool {
+                state,
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert_eq!(*state, ToolRunState::Succeeded);
+                assert_eq!(summary.as_deref(), Some("Red, warm"));
+                assert_eq!(*output, None);
+                assert_eq!(questions[0].selected, vec!["Red"]);
+                assert_eq!(questions[0].custom.as_deref(), Some("warm"));
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn large_custom_answer_on_a_generic_result_row_merges_onto_prompts() {
+        let custom = "x".repeat(17 * 1024);
+        let raw = serde_json::json!({
+            "answers": [{"id": "q1", "selected": ["A"], "custom": custom.clone()}]
+        })
+        .to_string();
+        let mut prompt = tool_activity("ask_user_question", Some("ask_user_question"), Vec::new());
+        prompt.state = crate::conversation::ToolState::Preparing;
+        prompt.stages = vec![crate::conversation::ToolStage::Preparation];
+        prompt.outcome = crate::conversation::ToolOutcome::Unspecified;
+        prompt.questions = vec![crate::conversation::ToolQuestionPrompt {
+            id: "q1".into(),
+            question: "Pick a color".into(),
+            header: Some("Color".into()),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+        }];
+        let mut result = tool_message(
+            "m-ask-result",
+            tool_activity(
+                "Tool",
+                Some("Tool completed"),
+                vec![crate::conversation::ToolResultPart::Text(raw)],
+            ),
+        );
+        result.role = MessageRole::Tool;
+        result.authored_at_unix_ms = 20;
+
+        let mut items = Vec::new();
+        insert_committed(
+            &mut items,
+            item_from_message(&tool_message("m-ask", prompt), None),
+        );
+        insert_committed(&mut items, item_from_message(&result, None));
+        assert_eq!(items.len(), 1);
+        match &items[0].blocks[0].payload {
+            BlockPayload::Tool {
+                summary,
+                output,
+                questions,
+                ..
+            } => {
+                assert_eq!(questions[0].selected, vec!["A"]);
+                assert_eq!(questions[0].custom.as_deref(), Some(custom.as_str()));
+                assert_ne!(summary.as_deref(), Some("Tool completed"));
+                let output = output.as_deref().expect("formatted detail");
+                assert!(!output.starts_with('{'), "raw JSON must not be shown");
+                assert!(output.contains(&custom));
+            }
+            other => panic!("expected tool payload, got {other:?}"),
+        }
     }
 
     #[test]

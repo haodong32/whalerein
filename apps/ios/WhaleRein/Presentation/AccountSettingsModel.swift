@@ -47,6 +47,16 @@ struct AccountSessionRevocation: Equatable, Sendable {
     var isConfirmed: Bool { state == .revoked }
 }
 
+/// What the Cloud app-session section should render. `.loading` also covers
+/// the pre-load `.idle` state so the first paint never claims the list is empty
+/// while the read is still pending.
+enum AccountSessionsPresentation: Equatable, Sendable {
+    case loading
+    case empty
+    case list([AccountAppSession])
+    case failed(AppErrorCode)
+}
+
 @MainActor
 @Observable
 final class AccountSettingsModel {
@@ -60,12 +70,26 @@ final class AccountSettingsModel {
     var defaultHostError: AppErrorCode? { state.defaultHostError }
     var sessions: [AccountAppSession] { state.sessions.value ?? [] }
     var sessionsError: AppErrorCode? { state.sessions.error }
+    var sessionsPresentation: AccountSessionsPresentation {
+        switch state.sessions {
+        case .idle, .loading:
+            return .loading
+        case .loaded(let sessions):
+            return sessions.isEmpty ? .empty : .list(sessions)
+        case .failed(let code):
+            return .failed(code)
+        }
+    }
     var revokingScope: AccountSessionScope? {
         if case .revoking(let scope) = state.revocation { return scope }
         return nil
     }
     var lastRevocation: AccountSessionRevocation? {
         if case .settled(let result) = state.revocation { return result }
+        return nil
+    }
+    var revocationError: AppErrorCode? {
+        if case .failed(let code) = state.revocation { return code }
         return nil
     }
     var statusKey: L10nKey? { state.statusKey }
@@ -76,8 +100,9 @@ final class AccountSettingsModel {
     private var currentSessionId: String?
 
     /// Called only when the current app session is affected (single current
-    /// revocation or any account-wide revocation).
-    var onSignedOut: (() -> Void)?
+    /// revocation or any account-wide revocation). The flag is true while the
+    /// remote sign-out is only pending.
+    var onSignedOut: ((Bool) -> Void)?
 
     init(bridge: AppStateBridge?) {
         self.bridge = bridge
@@ -85,8 +110,22 @@ final class AccountSettingsModel {
         self.cloud = bridge
     }
 
+    /// Test seam: supply typed status/Cloud doubles without a live Core bridge.
+    init(
+        bridge: AppStateBridge?,
+        statusService: (any InstanceStatusService)?,
+        cloud: (any CloudAccountService)?
+    ) {
+        self.bridge = bridge
+        self.statusService = statusService
+        self.cloud = cloud
+    }
+
     var isCloud: Bool { status?.service == .cloud }
     var isSignedIn: Bool { status?.accountState == .signedIn }
+    /// Settings only shows the Cloud app-session section for a signed-in Cloud
+    /// account; standalone and signed-out instances have no sessions to manage.
+    var showsAppSessions: Bool { isCloud && isSignedIn }
     var canManageSessions: Bool { isCloud && isSignedIn && cloud != nil }
     var isBusy: Bool { revokingScope != nil }
 
@@ -103,6 +142,11 @@ final class AccountSettingsModel {
     /// Loads typed status first so unavailable/offline sections render even when
     /// the Host or account listing fails independently.
     func load() async {
+        // A fresh Settings visit starts a new presentation: an old revocation
+        // banner or status line must not leak into a later sign-in.
+        state.revocation = .idle
+        state.statusKey = nil
+        state.sessions = .idle
         await loadStatus()
         await loadHosts()
         await loadSessions()
@@ -150,14 +194,17 @@ final class AccountSettingsModel {
 
     func loadSessions() async {
         guard let cloud, let status else {
+            currentSessionId = nil
             state = AccountReduce.reduce(state, .sessionsLoaded([]))
             return
         }
         guard status.service == .cloud, status.accountState == .signedIn else {
+            currentSessionId = nil
             state = AccountReduce.reduce(state, .sessionsLoaded([]))
             return
         }
         state = AccountReduce.reduce(state, .sessionsLoadStarted)
+        currentSessionId = nil
         do {
             let current = try await statusService?.currentCloudSessionId()
             currentSessionId = current
@@ -247,7 +294,7 @@ final class AccountSettingsModel {
             )
             if affectsCurrent {
                 currentSessionId = nil
-                onSignedOut?()
+                onSignedOut?(reportedState == .pending)
             }
         } catch {
             state = AccountReduce.reduce(state, .revokeFailed(scope, Self.code(for: error)))

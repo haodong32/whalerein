@@ -1,4 +1,4 @@
-//! Device grants, invitation consumption and revocation generations.
+//! Device grants and revocation generations.
 
 use std::fmt;
 
@@ -26,30 +26,6 @@ impl fmt::Debug for GrantRow {
             .field("mode", &self.mode)
             .field("rights", &self.rights)
             .field("revoked", &self.revoked_at.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Pairing invitation row. Only a hash of the invitation secret is stored.
-#[derive(Clone)]
-pub struct InvitationRow {
-    pub invitation_id: String,
-    pub secret_hash: String,
-    pub mode: ServiceMode,
-    pub rights: Rights,
-    pub created_at: i64,
-    pub expires_at: i64,
-    pub redeemed_at: Option<i64>,
-    pub redeemed_grant: Option<String>,
-}
-
-impl fmt::Debug for InvitationRow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InvitationRow")
-            .field("invitation_id", &self.invitation_id)
-            .field("mode", &self.mode)
-            .field("rights", &self.rights)
-            .field("redeemed", &self.redeemed_at.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -355,86 +331,6 @@ impl Store {
             "UPDATE grants SET revoked_at = ?3, revoked_reason = ?4
              WHERE authority = ?1 AND grant_id = ?2 AND revoked_at IS NULL",
             params![authority, grant_id, now, reason],
-        )?;
-        Ok(changed > 0)
-    }
-
-    // ------------------------------------------------------------------
-    // Invitations
-    // ------------------------------------------------------------------
-
-    pub fn insert_invitation(
-        &self,
-        authority: &str,
-        invitation: &InvitationRow,
-    ) -> StoreResult<()> {
-        self.lock().execute(
-            "INSERT INTO invitations(authority, invitation_id, secret_hash, mode, rights,
-                                     created_at, expires_at, redeemed_at, redeemed_grant)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                authority,
-                invitation.invitation_id,
-                invitation.secret_hash,
-                mode_key(invitation.mode),
-                rights_to_i64(invitation.rights),
-                invitation.created_at,
-                invitation.expires_at,
-                invitation.redeemed_at,
-                invitation.redeemed_grant,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn invitation(
-        &self,
-        authority: &str,
-        invitation_id: &str,
-    ) -> StoreResult<Option<InvitationRow>> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT invitation_id, secret_hash, mode, rights, created_at, expires_at,
-                        redeemed_at, redeemed_grant
-                 FROM invitations WHERE authority = ?1 AND invitation_id = ?2",
-                params![authority, invitation_id],
-                |row| {
-                    Ok(InvitationRow {
-                        invitation_id: row.get(0)?,
-                        secret_hash: row.get(1)?,
-                        mode: mode_from_key(&row.get::<_, String>(2)?),
-                        rights: rights_from_i64(row.get(3)?),
-                        created_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        redeemed_at: row.get(6)?,
-                        redeemed_grant: row.get(7)?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
-    pub fn redeem_invitation(
-        &self,
-        authority: &str,
-        invitation_id: &str,
-        grant_id: &str,
-        now: i64,
-    ) -> StoreResult<bool> {
-        let changed = self.lock().execute(
-            "UPDATE invitations SET redeemed_at = ?3, redeemed_grant = ?4
-             WHERE authority = ?1 AND invitation_id = ?2 AND redeemed_at IS NULL",
-            params![authority, invitation_id, now, grant_id],
-        )?;
-        Ok(changed > 0)
-    }
-
-    pub fn cancel_invitation(&self, authority: &str, invitation_id: &str) -> StoreResult<bool> {
-        let changed = self.lock().execute(
-            "DELETE FROM invitations
-             WHERE authority = ?1 AND invitation_id = ?2 AND redeemed_at IS NULL",
-            params![authority, invitation_id],
         )?;
         Ok(changed > 0)
     }

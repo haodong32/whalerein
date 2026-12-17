@@ -12,6 +12,7 @@ import (
 
 func TestRevocationScopeFreezesGenerationsAndConnections(t *testing.T) {
 	connection := ScopeConnection{Ref: ConnectionRef{Epoch: "epoch-a", ID: 7}, ClientID: "whalerein-device-d1"}
+	hostConnection := ScopeConnection{Ref: ConnectionRef{Epoch: "epoch-a", ID: 9}, ClientID: "whalerein-host-h1"}
 	scope := RevocationScope{
 		HostID: "h1", DeviceID: "d1",
 		EnrollmentGeneration: 3,
@@ -21,15 +22,25 @@ func TestRevocationScopeFreezesGenerationsAndConnections(t *testing.T) {
 			RevocationGeneration: 4, DeviceRevocationGeneration: 5,
 			Connections: []ScopeConnection{connection},
 		}},
+		HostConnections:      []ScopeConnection{hostConnection},
+		EnrollmentSuperseded: true,
 	}
 	frozen := scope.Frozen()
 	scope.Grants[0].GrantGeneration = 99
 	scope.Grants[0].Connections[0] = ScopeConnection{}
+	scope.HostConnections[0] = ScopeConnection{}
+	scope.EnrollmentSuperseded = false
 	if frozen.Grants[0].GrantGeneration != 2 {
 		t.Fatal("frozen grant generation aliased the caller")
 	}
 	if frozen.Grants[0].Connections[0] != connection {
 		t.Fatal("frozen connection aliased the caller")
+	}
+	if len(frozen.HostConnections) != 1 || frozen.HostConnections[0] != hostConnection {
+		t.Fatalf("frozen Host connection set = %+v", frozen.HostConnections)
+	}
+	if !frozen.EnrollmentSuperseded {
+		t.Fatal("frozen superseded-generation marker was lost")
 	}
 	if want := uint64(5)<<40 | uint64(4)<<20 | uint64(2); frozen.Grants[0].Revision() != want {
 		t.Fatalf("revision = %d, want %d", frozen.Grants[0].Revision(), want)

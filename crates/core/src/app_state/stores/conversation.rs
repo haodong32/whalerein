@@ -590,6 +590,7 @@ impl ConversationStore {
                     state.approvals.iter().map(approval_info).collect();
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
+                let before_working = self.working();
                 if host_running {
                     self.turn.host_running = true;
                     self.turn.authoritative_running = true;
@@ -599,11 +600,13 @@ impl ConversationStore {
                     self.clear_turn();
                 }
                 let effective_running = self.running();
+                let effective_working = self.working();
                 let cleared_preview = !effective_running && self.preview != LivePreview::default();
                 if cleared_preview {
                     self.preview = LivePreview::default();
                 }
                 let changed = before_running != effective_running
+                    || before_working != effective_working
                     || self.approvals != approvals
                     || recovered_live
                     || cleared_preview;
@@ -3125,6 +3128,42 @@ mod tests {
         assert!(!store.snapshot().running);
         assert!(!store.snapshot().working);
         assert!(!store.snapshot().composer.can_interrupt);
+    }
+
+    #[test]
+    fn working_only_state_transitions_bump_the_conversation_revision() {
+        // An optimistic send projects running but not working. When the Host
+        // confirms the turn, working flips without running changing; clients
+        // that re-render on snapshot revisions must still observe it.
+        let mut store = opened();
+        let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        assert!(store.snapshot().running);
+        assert!(!store.snapshot().working);
+        let before = store.revision();
+        store.apply_event(&conversation(ViewUpdate::State(state(true, Vec::new()))));
+        assert!(store.snapshot().running);
+        assert!(store.snapshot().working);
+        assert!(
+            store.revision() > before,
+            "confirmed running must publish a working snapshot"
+        );
+
+        // A Host idle report while an optimistic send is still pending keeps
+        // running true (the optimistic send owns it) but clears working.
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::State(state(true, Vec::new()))));
+        assert!(store.snapshot().working);
+        let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        assert!(store.snapshot().working);
+        assert!(store.snapshot().running);
+        let before = store.revision();
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        assert!(store.snapshot().running);
+        assert!(!store.snapshot().working);
+        assert!(
+            store.revision() > before,
+            "authoritative idle must publish working=false"
+        );
     }
 
     #[test]

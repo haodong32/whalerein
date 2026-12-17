@@ -209,8 +209,8 @@ final class AppStateBridge {
         case .protocolIncompatible: return .protocolVersionIncompatible
         case .unauthorized, .authenticationRequired, .authorizationExpired:
             return .security
-        case .notOpen, .unknownScenario: return .invalidInput
-        case .selectionRequired, .instanceUnavailable, .unavailable: return .unavailable
+        case .notOpen, .unknownScenario, .selectionRequired: return .invalidInput
+        case .instanceUnavailable, .unavailable: return .unavailable
         case .approvalDigestMismatch: return .staleApproval
         case .payloadTooLarge: return .invalidInput
         case .rateLimited: return .quotaExhausted

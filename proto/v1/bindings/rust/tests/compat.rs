@@ -660,6 +660,7 @@ fn expanded_conversation_attachment_and_transport_shapes_are_typed() {
         outcome: ToolOutcome::Succeeded as i32,
         progress: Some("completed".into()),
         failure_code: None,
+        questions: Vec::new(),
     };
     assert_eq!(activity.call_id, "call-1");
     assert_eq!(activity.stages.len(), 3);

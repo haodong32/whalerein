@@ -723,3 +723,51 @@ def test_node_browser_coverage_requires_measured_lines(tmp_path, counts, expecte
     if not coverage["total"]:
         assert coverage["percent"] is None
         assert coverage["error"] == "Missing or empty browser line coverage"
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected", "error"),
+    [
+        ({"totalLineCount": 20, "coveredLineCount": 18, "coveredLinePercent": 90.0}, True, None),
+        ({"totalLineCount": 20, "coveredLineCount": 15, "coveredLinePercent": 75.0}, False, None),
+        (
+            {"totalLineCount": 0, "coveredLineCount": 0, "coveredLinePercent": 100.0},
+            False,
+            "Missing or empty native Node line coverage",
+        ),
+        (None, False, "Missing native Node coverage event"),
+    ],
+)
+def test_node_native_coverage_requires_measured_lines(tmp_path, counts, expected, error):
+    """Node's own coverage event must report first-party lines before it can pass the gate."""
+    from conftest import ok
+
+    from repo.projects import Project
+    from repo.runners.node import collect as collect_node
+
+    directory = tmp_path / "test"
+    directory.mkdir()
+    (directory / "sample.test.js").touch()
+    manifest = tmp_path / "package.json"
+    manifest.write_text(json.dumps({"scripts": {"test": "node --test"}}))
+    project = Project("sample", "node", tmp_path, manifest, tmp_path)
+    events = [
+        {"file": "test/sample.test.js", "name": "sample", "status": "passed"},
+        {"summary": True, "counts": {"tests": 1, "passed": 1}},
+    ]
+    if counts is not None:
+        events.append({"coverage": counts})
+
+    class NativeRunner:
+        def run(self, argv, cwd, **_kwargs):
+            assert "--experimental-test-coverage" in argv
+            return ok("\n".join(json.dumps(event) for event in events))
+
+    coverage = collect_node(project, NativeRunner(), True, coverage=True)["coverage"][0]
+    assert coverage["ok"] == expected
+    assert coverage["total"] == (counts["totalLineCount"] if counts else 0)
+    if error:
+        assert coverage["percent"] is None
+        assert coverage["error"] == error
+    else:
+        assert coverage.get("error") is None

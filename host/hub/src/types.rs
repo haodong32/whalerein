@@ -95,9 +95,12 @@ pub struct DeviceId(String);
 impl DeviceId {
     pub fn parse(value: impl Into<String>) -> Result<Self, ValueError> {
         let value = value.into();
-        if value.is_empty() || value.len() > 128 {
-            return Err(ValueError::new("device id must be 1..=128 bytes"));
-        }
+        // One contract for every Device identity: the shared routing validator
+        // that Access, Cloud and the clients enforce (200 bytes, printable
+        // ASCII, channel and path safe). Accepting a wider or narrower alphabet
+        // here would let the Hub address a Device Access refuses.
+        whalerein_proto::validate_id(whalerein_proto::IdKind::Device, &value)
+            .map_err(|error| ValueError::new(error.message()))?;
         Ok(Self(value))
     }
 
@@ -1152,7 +1155,34 @@ mod tests {
     #[test]
     fn device_identity_is_bounded_and_displayed() {
         assert!(DeviceId::parse("").is_err());
-        assert!(DeviceId::parse("x".repeat(129)).is_err());
+        assert!(DeviceId::parse("x".repeat(200)).is_ok());
+        assert!(DeviceId::parse("x".repeat(201)).is_err());
+        // The Hub admits exactly the shared Device contract, so a value Access
+        // would refuse can never become a local grant: channel delimiters, the
+        // AAD separator, path traversal and control characters are rejected,
+        // while path punctuation and ":" remain Device-safe.
+        for valid in [
+            "device:1",
+            "studio.mac",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+        ] {
+            DeviceId::parse(valid).unwrap_or_else(|error| panic!("{valid:?}: {error}"));
+        }
+        for invalid in [
+            "device|1",
+            "device/1",
+            "device#1",
+            "device+1",
+            "device*1",
+            r"device\1",
+            ".",
+            "..",
+            "device id",
+        ] {
+            assert!(DeviceId::parse(invalid).is_err(), "accepted {invalid:?}");
+        }
         let device = DeviceId::parse("phone").expect("device");
         assert_eq!(device.as_str(), "phone");
         assert_eq!(device.to_string(), "phone");

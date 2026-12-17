@@ -5,14 +5,19 @@ path = "crates/crypto"
 kind = "rust"
 
 [[projects]]
+id = "endpoint"
+path = "crates/endpoint"
+kind = "rust"
+
+[[projects]]
 id = "cloud-account"
-depends_on = ["proto"]
+depends_on = ["proto", "endpoint"]
 path = "crates/cloud-account"
 kind = "rust"
 
 [[projects]]
 id = "core"
-depends_on = ["proto", "crypto", "cloud-account"]
+depends_on = ["proto", "crypto", "cloud-account", "endpoint"]
 path = "crates/core"
 kind = "rust"
 
@@ -39,7 +44,7 @@ kind = "kotlin"
 
 [[projects]]
 id = "hub"
-depends_on = ["proto", "crypto"]
+depends_on = ["proto", "crypto", "endpoint"]
 path = "host/hub"
 kind = "rust"
 
@@ -75,7 +80,7 @@ kind = "rust"
 
 [[projects]]
 id = "hub-app"
-depends_on = ["hub", "hub-codex", "hub-dsh", "cloud-account"]
+depends_on = ["hub", "hub-codex", "hub-dsh", "cloud-account", "endpoint"]
 path = "host/desktop"
 kind = "rust"
 
@@ -83,6 +88,9 @@ kind = "rust"
 id = "ui"
 path = "ui"
 kind = "node"
+# The gallery tests drive the components only inside Chromium; Node's own line
+# coverage sees test helpers under `test/` and nothing from `src/`.
+coverage_source = "browser"
 
 [[projects]]
 id = "hub-ui"

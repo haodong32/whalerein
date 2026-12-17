@@ -126,6 +126,9 @@ type Presence interface {
 // enforcement still fences by generation.
 type ConnectionPresence interface {
 	DeviceConnections(deviceID string) []store.ScopeConnection
+	// HostConnections returns every live Host connection for one Host ordered
+	// oldest to newest so a Host-disable scope can freeze the full overlap set.
+	HostConnections(hostID string) []store.ScopeConnection
 	HostScopeConnection(hostID string) (store.ScopeConnection, bool)
 }
 

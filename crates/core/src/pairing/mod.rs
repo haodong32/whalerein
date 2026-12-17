@@ -6,7 +6,7 @@
 use base64::Engine;
 use prost::Message;
 use whalerein_proto::{
-    Capability, CapabilitySet, PairingClaimRequest, PairingClaimResponse, PairingFinish,
+    Capability, CapabilitySet, IdKind, PairingClaimRequest, PairingClaimResponse, PairingFinish,
     PairingHello, PairingHelloReply, PairingPhase,
 };
 
@@ -79,7 +79,6 @@ impl From<SecurityError> for PairingError {
 /// Maximum accepted invitation text. A real URI is a few hundred bytes; the
 /// bound keeps a pasted document from becoming an allocation or log problem.
 const MAX_PAIRING_URI_BYTES: usize = 8192;
-const MAX_PAIRING_HOST_ID_BYTES: usize = 128;
 const MAX_PAIRING_TOKEN_BYTES: usize = 512;
 
 /// Hard ceiling for the Host-assigned grant identity. Access enforces the same
@@ -99,15 +98,16 @@ pub fn is_valid_host_grant_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
 }
 
-/// Host ids are opaque labels but must stay one URL/topic token. Reject control
-/// characters, whitespace and the AAD separator instead of trimming them: a
-/// silently changed id would pair a different Host.
+/// Host ids are opaque routing labels embedded in WebSocket channels, the Host
+/// bearer credential and HTTP path segments. They follow the shared routing
+/// alphabet: printable ASCII without the channel delimiters ("/", "#", "+",
+/// "*"), the canonical "|" separator, the bearer ":" delimiter or path-unsafe
+/// "."/".."/"\\" segments, bounded to the shared 200 bytes. There is deliberately
+/// no narrower local cap: Cloud and Access both accept 200-byte Host ids, so a
+/// shorter Core cap would make a valid Host un-pairable. Reject rather than trim:
+/// a silently changed id would pair a different Host.
 fn valid_pairing_host_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_PAIRING_HOST_ID_BYTES
-        && value.chars().all(|character| {
-            !character.is_control() && !character.is_whitespace() && character != '|'
-        })
+    whalerein_proto::validate_id(IdKind::Host, value).is_ok()
 }
 
 /// Access issues a 32-byte base64url token. Bounding the alphabet here also
@@ -168,35 +168,30 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
         return Err(PairingError::InvalidUri);
     }
 
-    let mut access_url = url::Url::parse(&access).map_err(|_| PairingError::InvalidUri)?;
+    let access_url =
+        whalerein_endpoint::parse_raw(&access).map_err(|_| PairingError::InvalidUri)?;
+    whalerein_endpoint::validate_http_url(&access_url).map_err(|_| PairingError::InvalidUri)?;
+    whalerein_endpoint::require_no_query_or_fragment(&access_url)
+        .map_err(|_| PairingError::InvalidUri)?;
+    // An invitation may name a self-hosted plain-HTTP Access origin, so the
+    // secure-or-loopback policy is the Host's Cloud mode, not the invitation.
     if !matches!(access_url.scheme(), "https" | "http") {
         return Err(PairingError::InvalidUri);
     }
-    if access_url.host_str().is_none()
-        || access_url.port() == Some(0)
-        || !access_url.username().is_empty()
-        || access_url.password().is_some()
-        || access_url.query().is_some()
-        || access_url.fragment().is_some()
-    {
-        return Err(PairingError::InvalidUri);
-    }
-    access_url.set_fragment(None);
     let ws_url = match ws {
         Some(value) => {
-            let settings =
-                crate::access::WsSettings::parse(&value).map_err(|_| PairingError::InvalidUri)?;
             // An invitation names a WebSocket endpoint, never an HTTP URL.
-            if value.starts_with("http://") || value.starts_with("https://") {
-                return Err(PairingError::InvalidUri);
-            }
-            if !matches!(settings.endpoint.scheme(), "ws" | "wss") {
-                return Err(PairingError::InvalidUri);
-            }
+            whalerein_endpoint::parse_websocket_url(&value)
+                .map_err(|_| PairingError::InvalidUri)?;
             Some(value)
         }
         None => None,
     };
+    // The derived WebSocket endpoint always uses `/v1/ws`; a path-bearing
+    // public URL is only coherent when the invitation names the WS endpoint.
+    if access_url.path() != "/" && ws_url.is_none() {
+        return Err(PairingError::InvalidUri);
+    }
     let token_hash_hex = sha256_hex(token.as_bytes());
 
     Ok(PairingUri {
@@ -865,6 +860,13 @@ mod tests {
             "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=http%3A%2F%2Faccess.test"
         ));
         assert!(parsed.is_err());
+        // A path-bearing public URL is coherent only with an explicit WS endpoint.
+        let parsed = parse_pairing_uri(&format!(
+            "whalerein://pair?v=1&access={}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.test%2Fv1%2Fws",
+            urlencoding("https://access.example.test/base")
+        ))
+        .unwrap();
+        assert_eq!(parsed.access_url.path(), "/base");
     }
 
     #[test]
@@ -893,10 +895,43 @@ mod tests {
             "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=h&token=",
             "whalerein://pair?v=1&access=ftp%3A%2F%2Fa.test&host=h&token=t",
             "whalerein://pair?v=1&access=https%3A%2F%2Fuser%3Apw%40a.test&host=h&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test%2Fbase&host=h&token=t",
             "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=h&token=t&v=1",
+            // Host ids are routing/bearer tokens: channel delimiters and ":" are rejected.
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=h%2Bx&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=h%23x&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=h%2Ax&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=h%2Fx&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=team%3Amac&token=t",
+            // Routing ids are URL path segments too: traversal segments and backslashes are rejected.
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=.&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=..&token=t",
+            "whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host=a%5Cb&token=t",
         ];
         for case in cases {
             assert!(parse_pairing_uri(case).is_err(), "expected reject: {case}");
+        }
+    }
+
+    #[test]
+    fn accepts_dotted_and_path_encoded_punctuation_host_ids() {
+        for host in [
+            "studio.mac",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+            "team;mac",
+        ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host={}&token=t",
+                urlencoding(ACCESS),
+                urlencoding(host)
+            );
+            assert_eq!(
+                parse_pairing_uri(&uri).unwrap().host_id,
+                host,
+                "routable Host id rejected: {host:?}"
+            );
         }
     }
 
@@ -907,6 +942,55 @@ mod tests {
             urlencoding("https://access.example.test:0")
         );
         assert!(parse_pairing_uri(&uri).is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_access_and_ws_authorities() {
+        for access in [
+            "https:///access.example.test",
+            "https://\\access.example.test",
+            "https://\\@evil.example",
+            "https://access.example.test\\@evil.example",
+            "https://access.example.test\\base",
+            "https://\taccess.example.test",
+            "https://access.example.test\n",
+        ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t",
+                urlencoding(access)
+            );
+            assert!(
+                parse_pairing_uri(&uri).is_err(),
+                "accepted ambiguous access URL {access:?}"
+            );
+        }
+        for ws in [
+            "wss:///access.example.test/v1/ws",
+            "ws://\\@evil.example/v1/ws",
+            "wss://access.example.test\\path",
+            "HTTP://access.example.test",
+            " https://access.example.test",
+            "wss://access.example.test/v1/ws\tbad",
+        ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={}",
+                urlencoding(ACCESS),
+                urlencoding(ws)
+            );
+            assert!(
+                parse_pairing_uri(&uri).is_err(),
+                "accepted ambiguous WebSocket endpoint {ws:?}"
+            );
+        }
+        let uri = format!(
+            "whalerein://pair?v=1&access={}&host=h&token=t&ws={}",
+            urlencoding(ACCESS),
+            urlencoding("wss://access.example.test/v1/ws")
+        );
+        assert_eq!(
+            parse_pairing_uri(&uri).unwrap().ws_url.as_deref(),
+            Some("wss://access.example.test/v1/ws")
+        );
     }
 
     #[test]
@@ -922,7 +1006,7 @@ mod tests {
             assert_eq!(parsed.token, "abc");
         }
 
-        let host = "h".repeat(MAX_PAIRING_HOST_ID_BYTES + 1);
+        let host = "h".repeat(whalerein_proto::IdKind::Host.max_bytes() + 1);
         let token = "a".repeat(MAX_PAIRING_TOKEN_BYTES + 1);
         let cases = [
             format!("whalerein://pair?v=1&access=https%3A%2F%2Fa.test&host={host}&token=abc"),

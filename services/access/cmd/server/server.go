@@ -137,6 +137,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Masker:         masker,
 	})
 	readiness := diagnostics.NewReadiness()
+	wsReadiness := &wsTransportReadiness{mounted: cfg.WS.Listen == ""}
 
 	releaseVersion := os.Getenv("WHALEREIN_RELEASE_VERSION")
 	if releaseVersion == "" {
@@ -432,7 +433,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// A ping-only check would keep a read-only replica or an exhausted pool in
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
-	addReadinessChecks(readiness, wsServer, storage.readiness)
+	addReadinessChecks(readiness, wsReadiness, storage.readiness)
 	if blockEnforcer != nil {
 		readiness.Add("workspace_blocks", blockSetReadiness(blockEnforcer.Ready))
 	}
@@ -455,9 +456,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			DevicePairing:         pairingService,
 			DeviceGrants:          db,
 			DeviceEnforcer:        authService,
-			HostClientGrants:      db,
 			HostClientProbe:       wsServer,
-			HostPresence:          wsServer,
 			DeviceSessions:        db,
 			DeviceSessionEnforcer: wsServer,
 			RequireDeviceSession:  cfg.External.RequireDeviceSession,
@@ -480,6 +479,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 		externalService.ConfigureRevocationFreshness(revocationClient)
 		authService.ConfigureSessionPermits(externalPermitAdmitter{service: externalService}, revocationClient)
+		// New managed sessions fail closed while the revocation cursor is not
+		// fresh. Readiness must reflect that so a rolling deploy or control
+		// outage does not keep routing logins and pairing to this node.
+		addRevocationReadiness(readiness, revocationClient.Fresh, func() time.Time { return time.Now().UTC() })
 		if revocationClient != nil && externalService != nil {
 			revocationClient.SetCommandApplier(externalService, controlClient.Trigger)
 		}
@@ -678,6 +681,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			}
 			if wsListener != nil {
 				background.Go(func() {
+					wsReadiness.setServing(true)
+					defer wsReadiness.setServing(false)
 					if err := wsServer.Serve(runCtx, wsListener); err != nil {
 						logger.Warn("ws transport stopped", "error", err.Error())
 					}
@@ -697,11 +702,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			}
 			// Transient query waiters are bounded by their own deadline even
 			// when no result and no disconnect ever arrives.
-			sweeps := []func(){func() { queryService.Sweep() }}
-			if externalService != nil {
-				sweeps = append(sweeps, externalService.SweepSessionProofs)
-			}
-			background.Go(func() { runExpirySweep(runCtx, time.Second, sweeps...) })
+			background.Go(func() { runExpirySweep(runCtx, time.Second, func() { queryService.Sweep() }) })
 			background.Go(func() {
 				ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
 			})

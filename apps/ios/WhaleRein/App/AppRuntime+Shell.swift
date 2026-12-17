@@ -27,21 +27,43 @@ extension AppRuntime {
         }
     }
 
+    /// Resolve the Host a cold launch should select. A Host auto-opened by the
+    /// Cloud restore wins over the shell's stale last-session/default fallback;
+    /// otherwise keep the established fallback order.
+    static func launchHostSelection(
+        autoOpenedHostId: String?,
+        lastSessionHostId: String?,
+        defaultHostId: String?,
+        onlineHostIds: [String],
+        firstHostId: String?
+    ) -> String? {
+        if let autoOpenedHostId, !autoOpenedHostId.isEmpty {
+            return autoOpenedHostId
+        }
+        return lastSessionHostId ?? defaultHostId ?? onlineHostIds.first ?? firstHostId
+    }
+
     func launchRestore() async {
         defer { didFinishLaunchRestore = true }
         let generation = activationGeneration
+        var autoOpenedHostId: String?
         if let cloud = cloudSignIn {
             await cloud.restore()
+            autoOpenedHostId = cloud.autoOpenedHostId
             guard generation == activationGeneration else { return }
         }
         if let bridge {
             try? await bridge.dispatch(.refreshShell)
             bridge.refresh(.shell)
             isPaired = bridge.shell?.auth == .paired
-            selectedHostId = bridge.shell?.lastSession?.hostId
-                ?? bridge.shell?.defaultHost
-                ?? bridge.shell?.hosts.first(where: \.online)?.hostId
-                ?? bridge.shell?.hosts.first?.hostId
+            let shell = bridge.shell
+            selectedHostId = AppRuntime.launchHostSelection(
+                autoOpenedHostId: autoOpenedHostId,
+                lastSessionHostId: shell?.lastSession?.hostId,
+                defaultHostId: shell?.defaultHost,
+                onlineHostIds: shell?.hosts.filter(\.online).map(\.hostId) ?? [],
+                firstHostId: shell?.hosts.first?.hostId
+            )
             bridge.selectedHostId = selectedHostId
         }
         if isPaired {

@@ -144,7 +144,8 @@ func TestChannelConstructorsAndParseChannel(t *testing.T) {
 			t.Fatalf("ParseChannel(%q): %v", ch, err)
 		}
 	}
-	if ValidID("") || ValidID("a/b") || ValidID("a+b") || !ValidID("host-1") {
+	if ValidID("") || ValidID("a/b") || ValidID("a+b") || ValidID("a#b") || ValidID("a*b") ||
+		ValidID("a|b") || ValidID("a b") || !ValidID("host-1") || !ValidID("device:1") {
 		t.Fatal("ValidID mismatch")
 	}
 }

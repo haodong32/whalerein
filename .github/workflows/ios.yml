@@ -15,8 +15,11 @@ on:
       - main
     paths:
       - "apps/ios/**"
+      - "contracts/client-environment/**"
+      - "crates/cloud-account/**"
       - "crates/core/**"
       - "crates/crypto/**"
+      - "crates/endpoint/**"
       - "proto/**"
       - "Cargo.toml"
       - "Cargo.lock"

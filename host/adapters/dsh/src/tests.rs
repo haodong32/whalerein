@@ -270,6 +270,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
     let (reader, mut writer) = tokio::io::split(socket);
     let mut lines = BufReader::new(reader).lines();
     let mut queue_revision = 0;
+    let mut pending_waits = std::collections::HashSet::new();
     while let Ok(Some(line)) = lines.next_line().await {
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["jsonrpc"], "2.0");
@@ -472,6 +473,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             }
             "session.wait" if params.get("wait_id").is_some() => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                pending_waits.insert(params["wait_id"].as_str().unwrap().to_string());
                 let idle = params["session_id"] == "wait-idle";
                 let reason = if idle {
                     "idle"
@@ -486,9 +488,20 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 json!({"state":{"running":false}})
             }
-            "session.cancel_wait" | "question.cancel" => {
+            "question.cancel" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 json!({"outcome":"cancelled"})
+            }
+            "session.cancel_wait" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                let wait_id = params.get("wait_id").and_then(Value::as_str).unwrap_or("");
+                if !wait_id.is_empty() && pending_waits.remove(wait_id) {
+                    json!({"outcome":"cancelled"})
+                } else {
+                    // Matches the plugin: waits are keyed by session and wait ID
+                    // and unknown or already-settled waits are not pending.
+                    json!({"outcome":"not_pending"})
+                }
             }
             "model.list" => json!({
                 "groups":[{"id":"fixture","models":[{"id":"model","reasoning":{"efforts":[{"id":"low"}],"defaultEffort":"low"}}]}],
@@ -1151,7 +1164,7 @@ async fn passive_wait_and_explicit_cancel_are_on_the_same_rpc_session() {
     );
     assert_eq!(
         connection.cancel_wait(&session).await.unwrap()["outcome"],
-        "cancelled"
+        "not_pending"
     );
     assert_eq!(
         connection
@@ -1160,6 +1173,52 @@ async fn passive_wait_and_explicit_cancel_are_on_the_same_rpc_session() {
             .unwrap()["outcome"],
         "cancelled"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn wait_ids_cancel_only_a_pending_wait() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let native = connect(&home.run, &home.endpoint(INCARNATION))
+        .await
+        .unwrap();
+    let incarnation = native.hello.incarnation_id.clone();
+    let cancel = |wait_id: &str| {
+        let rpc = std::sync::Arc::clone(&native.rpc);
+        let incarnation = incarnation.clone();
+        let wait_id = wait_id.to_string();
+        async move {
+            rpc.request(
+                "session.cancel_wait",
+                json!({
+                    "session_id": "session",
+                    "wait_id": wait_id,
+                    "expected_incarnation_id": incarnation,
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(cancel("absent").await["outcome"], "not_pending");
+    let waited = native
+        .rpc
+        .request(
+            "session.wait",
+            json!({
+                "session_id": "wait-running",
+                "wait_id": "pending-wait",
+                "timeout_ms": 1,
+                "expected_incarnation_id": incarnation,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited["reason"], "timeout");
+    assert_eq!(cancel("pending-wait").await["outcome"], "cancelled");
+    // A wait is settled once; a repeated cancellation is not pending.
+    assert_eq!(cancel("pending-wait").await["outcome"], "not_pending");
     server.abort();
 }
 

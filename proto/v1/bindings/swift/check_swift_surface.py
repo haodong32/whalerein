@@ -11,6 +11,9 @@ The check fails when:
   classification in ``proto/v1/bindings/swift/ios-surface.json``;
 * a recorded Swift case is absent from the hand-written extension file, or no
   longer returns the case's stable code;
+* a wire `ErrorCode` has no explicit ``ErrorCode::from_wire`` arm in
+  ``crates/core/src/app_state/error.rs``, or the arm's mapped Rust variant is
+  not returned as the recorded ``swiftCase`` by ``AppStateBridge.appErrorCode``;
 * the generated Swift module exists but a required symbol is missing.
 
 A recorded ``follow-up`` status means the current flat enum cannot express the
@@ -33,6 +36,8 @@ from pathlib import Path
 ERROR_CODES_REL = "proto/v1/error_codes.json"
 SURFACE_REL = "proto/v1/bindings/swift/ios-surface.json"
 SCHEMA = "whalerein/ios-surface/v1"
+RUST_ERROR_REL = "crates/core/src/app_state/error.rs"
+SWIFT_BRIDGE_REL = "apps/ios/WhaleRein/Bridge/AppStateBridge.swift"
 
 
 def load(root: Path) -> tuple[dict, dict]:
@@ -41,6 +46,48 @@ def load(root: Path) -> tuple[dict, dict]:
     if surface.get("schema") != SCHEMA:
         raise SystemExit(f"{SURFACE_REL} has an unexpected schema")
     return codes, surface
+
+
+def from_wire_mappings(rust_text: str) -> dict[str, str]:
+    """Parse ``ErrorCode::from_wire`` wire names into Rust variants."""
+    start = rust_text.find("pub fn from_wire(code: &str) -> Self")
+    if start == -1:
+        raise ValueError(f"{RUST_ERROR_REL} has no from_wire function")
+    body = rust_text[start:]
+    end = body.find("\n    }")
+    if end != -1:
+        body = body[:end]
+    mappings: dict[str, str] = {}
+    for names, variant in re.findall(
+        r'((?:"[a-z_]+"\s*\|\s*)*"[a-z_]+")\s*=>\s*Self::([A-Za-z0-9_]+)',
+        body,
+        re.S,
+    ):
+        for name in re.findall(r'"([a-z_]+)"', names):
+            mappings[name] = variant
+    return mappings
+
+
+def swift_variant_mappings(swift_text: str) -> dict[str, str]:
+    """Parse ``AppStateBridge.appErrorCode`` variant -> Swift case."""
+    start = swift_text.find("static func appErrorCode(_ code: ErrorCode)")
+    if start == -1:
+        raise ValueError(f"{SWIFT_BRIDGE_REL} has no appErrorCode mapping")
+    body = swift_text[start:]
+    end = body.find("static func errorKey")
+    if end != -1:
+        body = body[:end]
+    mappings: dict[str, str] = {}
+    for cases, returned in re.findall(
+        r"case\s+([^:]+):\s*return\s+\.([A-Za-z0-9_]+)", body, re.S
+    ):
+        for variant in re.findall(r"\.([A-Za-z0-9_]+)", cases):
+            mappings[variant] = returned
+    return mappings
+
+
+def lower_camel(rust_variant: str) -> str:
+    return rust_variant[:1].lower() + rust_variant[1:]
 
 
 def check(root: Path) -> dict:
@@ -71,6 +118,31 @@ def check(root: Path) -> dict:
             swift_case = entry["swiftCase"]
             if not re.search(rf"\bcase\s+{re.escape(swift_case)}\b", text):
                 problems.append(f"{name} maps to missing Swift case {swift_case}")
+
+    rust_file = root / RUST_ERROR_REL
+    bridge_file = root / SWIFT_BRIDGE_REL
+    if not rust_file.is_file():
+        problems.append(f"missing Core app error mapping {RUST_ERROR_REL}")
+    if not bridge_file.is_file():
+        problems.append(f"missing Swift error mapping {SWIFT_BRIDGE_REL}")
+    if rust_file.is_file() and bridge_file.is_file():
+        wire_map = from_wire_mappings(rust_file.read_text(encoding="utf-8"))
+        swift_map = swift_variant_mappings(bridge_file.read_text(encoding="utf-8"))
+        for name, entry in entries.items():
+            variant = wire_map.get(name)
+            if variant is None:
+                problems.append(f"{name} has no explicit from_wire mapping")
+                continue
+            swift_case = entry["swiftCase"]
+            variant_case = swift_map.get(lower_camel(variant))
+            if variant_case is None:
+                problems.append(
+                    f"{name} maps to Swift-unmapped ErrorCode variant {variant}"
+                )
+            elif variant_case != swift_case:
+                problems.append(
+                    f"{name} maps to Swift case {variant_case}, recorded {swift_case}"
+                )
 
     generated = root / surface["generatedSwiftFile"]
     generated_present = generated.is_file()

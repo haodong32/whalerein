@@ -43,7 +43,7 @@ pub(crate) use agents::display_segment;
 pub use agents::{Availability, InstanceRow};
 pub use attachments::{AttachmentObjectRow, AttachmentRow};
 use grants::mode_key;
-pub use grants::{GrantRow, InvitationRow};
+pub use grants::GrantRow;
 pub use journal::{Admission, ApprovalAdmission, JournalRow, JournalState, NewJournal};
 use migrations::sqlite_sidecar;
 pub use migrations::SCHEMA_VERSION;

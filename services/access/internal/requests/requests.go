@@ -420,6 +420,7 @@ func (s *Service) admissionStamp(ctx context.Context, input SubmitInput) (*store
 		GrantGeneration:            grant.GrantGeneration,
 		RevocationGeneration:       grant.RevocationGeneration,
 		DeviceRevocationGeneration: grant.DeviceRevocationGeneration,
+		EnrollmentGeneration:       grant.EnrollmentGeneration,
 		ResultLimitBytes:           s.resultLimitFor(input.Request),
 	}, nil
 }
@@ -651,11 +652,16 @@ func (s *Service) envelopeFor(row store.Request) *whalereinv1.HostRequest {
 	}
 	if row.Stamp != nil {
 		// Forward only durable metadata captured at admission. The device's
-		// own grant_generation is overwritten, never relayed.
+		// own grant_generation and enrollment_generation are overwritten,
+		// never relayed. Legacy rows without a persisted enrollment generation
+		// keep the zero value, which is also the Standalone generation.
+		envelope.GrantGeneration = row.Stamp.GrantGeneration
+		envelope.EnrollmentGeneration = row.Stamp.EnrollmentGeneration
 		envelope.Transport = &whalereinv1.RequestTransportMetadata{
 			ResultMaxBytes:       uint64(EncodedResultLimit(row.Stamp.ResultLimitBytes)),
 			GrantGeneration:      row.Stamp.GrantGeneration,
 			RevocationGeneration: row.Stamp.RevocationGeneration,
+			EnrollmentGeneration: row.Stamp.EnrollmentGeneration,
 		}
 	}
 	return envelope

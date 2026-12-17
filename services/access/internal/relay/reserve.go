@@ -12,6 +12,7 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -206,7 +207,7 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if err := s.checkObjectBlock(ctx, workspace); err != nil {
 		return Reservation{}, err
 	}
-	sessionID, err := s.reservationSession(ctx, req, grant)
+	sessionID, durableCommandParent, err := s.reservationSession(ctx, req, grant)
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -233,12 +234,24 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	}
 	defer release()
 	// Result objects have an admitted parent. A pre-admission command body or
-	// attachment part is identified by its own opaque message id.
+	// attachment part is identified by its own opaque message id. Every
+	// reservation records the admission grant's enrollment generation so a
+	// later Host re-enrollment fences the object; only query-scoped objects
+	// additionally bind the connection reference and its admitted login
+	// session.
 	messageID := objectID
-	var enrollment *int64
 	if req.RequestID != "" {
 		messageID = ""
-		enrollment = int64Ptr(grant.EnrollmentGeneration)
+	}
+	enrollment := int64Ptr(grant.EnrollmentGeneration)
+	connectionRef := req.ConnectionRef
+	if durableCommandParent {
+		// A Host may echo the connection that carried a durable command when
+		// it stages the result. The command row is authoritative and durable
+		// command objects never carry a query connection_ref (WIRE); storing
+		// the echo would make Fetch treat the object as an unissued query
+		// result and refuse it forever.
+		connectionRef = ""
 	}
 	object, grants, err := s.backend.Reserve(ctx, payload.ReserveInput{
 		ObjectID:                   objectID,
@@ -257,7 +270,7 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		RevocationGeneration:       int64Ptr(grant.RevocationGeneration),
 		DeviceRevocationGeneration: int64Ptr(grant.DeviceRevocationGeneration),
 		EnrollmentGeneration:       enrollment,
-		ConnectionRef:              req.ConnectionRef,
+		ConnectionRef:              connectionRef,
 		AttachmentScope:            req.AttachmentScope,
 		AttachmentFenceGeneration:  fenceGeneration,
 	}, req.PartIntents)
@@ -327,9 +340,9 @@ func earliestGrantExpiry(grants []PartGrant) int64 {
 
 func (s *Service) validateReserve(req ReserveRequest) error {
 	switch {
-	case !hostIDPattern.MatchString(req.HostID):
+	case !identifier.ValidHostID(req.HostID):
 		return fmt.Errorf("%w: host id is invalid", ErrInvalid)
-	case !deviceIDPattern.MatchString(req.DeviceID):
+	case !identifier.ValidDeviceID(req.DeviceID):
 		return fmt.Errorf("%w: device id is invalid", ErrInvalid)
 	case req.ChannelID == "":
 		return fmt.Errorf("%w: channel id is required", ErrInvalid)
@@ -443,11 +456,13 @@ func (s *Service) releaseReserveSignature(ctx context.Context, req ReserveReques
 }
 
 // reservationSession derives the stored login-session scope from the verified
-// Device identity or the original WebSocket connection of a Host result.
-func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, grant store.AdmissionGrant) (string, error) {
+// Device identity or the original WebSocket connection of a Host result. The
+// second result reports a durable COMMAND parent, whose echoed connection_ref
+// is ignored because the durable command row is authoritative.
+func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, grant store.AdmissionGrant) (string, bool, error) {
 	if req.RequestID == "" {
 		if req.ConnectionRef != "" || req.EnrollmentGeneration != 0 {
-			return "", fmt.Errorf("%w: connection scope requires a request id", ErrInvalid)
+			return "", false, fmt.Errorf("%w: connection scope requires a request id", ErrInvalid)
 		}
 		// Attachment parts are device-grant scoped. A Host reserves them while
 		// publishing an occurrence that any authorized Device may later read,
@@ -455,19 +470,19 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 		// session. Recording it as one would let the login-session revocation
 		// sweep delete a durable attachment object that no Device session owns.
 		if req.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
-			return "", nil
+			return "", false, nil
 		}
-		return req.SessionID, nil
+		return req.SessionID, false, nil
 	}
 	if req.Purpose != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT &&
 		req.Purpose != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE {
-		return "", fmt.Errorf("%w: query scope is only valid for result ciphertext", ErrInvalid)
+		return "", false, fmt.Errorf("%w: query scope is only valid for result ciphertext", ErrInvalid)
 	}
 	if err := validUTF8Component("request id", req.RequestID, 512); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := validUTF8Component("connection ref", req.ConnectionRef, 128); err != nil {
-		return "", err
+		return "", false, err
 	}
 	// A durable command is the authority for its own result object, even when
 	// the Host also echoes the connection that carried the command: that
@@ -479,31 +494,31 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 			row.Stamp.GrantGeneration != grant.GrantGeneration || row.Stamp.RevocationGeneration != grant.RevocationGeneration ||
 			row.Stamp.DeviceRevocationGeneration != grant.DeviceRevocationGeneration ||
 			req.ExpiresAtUnixMs > row.ExpiresAt.UnixMilli() || (req.SessionID != "" && req.SessionID != row.DeviceSessionID) {
-			return "", ErrForbidden
+			return "", false, ErrForbidden
 		}
-		return row.DeviceSessionID, nil
+		return row.DeviceSessionID, true, nil
 	}
 	if !errors.Is(rowErr, store.ErrNotFound) {
-		return "", rowErr
+		return "", false, rowErr
 	}
 	if req.ConnectionRef == "" {
-		return "", ErrForbidden
+		return "", false, ErrForbidden
 	}
 	if !validConnectionRef(req.ConnectionRef) {
-		return "", fmt.Errorf("%w: connection ref is invalid", ErrInvalid)
+		return "", false, fmt.Errorf("%w: connection ref is invalid", ErrInvalid)
 	}
 	if req.EnrollmentGeneration != grant.EnrollmentGeneration {
-		return "", ErrForbidden
+		return "", false, ErrForbidden
 	}
 	if s.queryScopes == nil {
-		return "", ErrForbidden
+		return "", false, ErrForbidden
 	}
 	sessionID, err := s.queryScopes.AuthorizeObjectReserve(ctx, req.HostID, req.DeviceID, req.ChannelID,
 		req.RequestID, req.ConnectionRef, req.EnrollmentGeneration, req.ExpiresAtUnixMs)
 	if err != nil || (req.SessionID != "" && req.SessionID != sessionID) {
-		return "", ErrForbidden
+		return "", false, ErrForbidden
 	}
-	return sessionID, nil
+	return sessionID, false, nil
 }
 
 // validConnectionRef checks the Access-issued <epoch>:<connection> shape.
@@ -545,7 +560,7 @@ func (s *Service) checkResultParent(ctx context.Context, object store.PayloadObj
 		GrantGeneration: uint64(*object.GrantGeneration), RevocationGeneration: uint64(*object.RevocationGeneration),
 		DeviceRevocationGeneration: uint64(*object.DeviceRevocationGeneration), EnrollmentGeneration: binding.EnrollmentGeneration,
 	}
-	session, err := s.reservationSession(ctx, binding, grant)
+	session, _, err := s.reservationSession(ctx, binding, grant)
 	if err != nil {
 		return err
 	}

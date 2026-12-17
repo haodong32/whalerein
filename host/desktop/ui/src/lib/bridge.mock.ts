@@ -42,6 +42,8 @@ interface HubMockControl {
   readonly calls: BridgeCall[];
   setPairingState(state: PairingState, detail?: string | null): void;
   finishPairingClaim(): void;
+  /** Approve or reject the pending claim from another owner surface (tray/Settings). */
+  decidePairingElsewhere(approve: boolean): void;
   setSignInState(state: SignInView['state'], error?: string | null): void;
   setNativeConfirmation(accepted: boolean): void;
   setRemoteDisableUnavailable(): void;
@@ -66,13 +68,14 @@ declare global {
 }
 
 const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
+const MOCK_PAIRING_URI =
+  'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800';
 
 export function createMockBridge(): HubBridge {
   const params = new URLSearchParams(window.location.search);
   const requested = (params.get('scenario') ?? 'default') as Scenario;
   const scenario = SCENARIOS.has(requested) ? requested : 'default';
   const requestedPairing = params.get('pairing') as PairingState | null;
-  const pairingLink = params.get('pairing') === 'link';
   const delayMs = scenario === 'loading' ? 650 : 0;
   const calls: BridgeCall[] = [];
   const startedAtUnixMs = Date.now() - 2 * 60 * 60 * 1000 - 5 * 60 * 1000;
@@ -91,7 +94,7 @@ export function createMockBridge(): HubBridge {
             requestedPairing === 'expired'
               ? 'This invitation is no longer valid.'
               : requestedPairing === 'paired'
-                ? 'Device approved.'
+                ? 'The Host activated access for the device.'
                 : requestedPairing === 'error'
                   ? 'Pairing failed while reading /Users/example/.whalerein/hub.sock (token=abc123).'
                   : null
@@ -148,7 +151,6 @@ export function createMockBridge(): HubBridge {
     expires_at: Date.now() + 60_000
   };
   let ownerClaims: (typeof claimFixture)[] = [];
-  let newGrant = false;
 
   function record(command: string, args?: Record<string, unknown>) {
     calls.push({ command, args, at: Date.now() });
@@ -282,8 +284,7 @@ export function createMockBridge(): HubBridge {
             ...client,
             connected: clients.some((row) => row.device_id === client.device_id),
             revoked: revoked.has(client.device_id)
-          })),
-          ...(newGrant ? [{ ...claimFixture, connected: false, revoked: false }] : [])
+          }))
         ],
         pairing_requests: ownerClaims
       });
@@ -309,8 +310,11 @@ export function createMockBridge(): HubBridge {
       record('decide_pairing', { claimId, approve });
       ownerClaims = ownerClaims.filter((row) => row.claim_id !== claimId);
       if (approve) {
-        newGrant = true;
+        // The backend owns the terminal outcome: an owner approval commits a
+        // paired status that every window reads through `pairing_status`.
+        activePairing = true;
         pairingState = 'paired';
+        pairingDetail = `The Host activated access for ${claimFixture.display_name}.`;
       }
     },
     async diagnosticsEndpoint() {
@@ -338,6 +342,7 @@ export function createMockBridge(): HubBridge {
       }
       service.mode = mode;
       service.cloudEnvironment = cloudEnvironment;
+      service.error = undefined;
       cloud = initialCloud(
         mode === 'standalone' && service.standaloneRelay
           ? 'standalone'
@@ -353,6 +358,7 @@ export function createMockBridge(): HubBridge {
       if (address && !isRelayAddress(address))
         throw new HubBridgeError('Enter a valid relay address.');
       service.standaloneRelay = address || null;
+      service.error = undefined;
       cloud = initialCloud(address ? 'standalone' : 'standalone-unset');
       notify();
     },
@@ -505,14 +511,22 @@ export function createMockBridge(): HubBridge {
       record('begin_standalone_pairing');
       await wait();
       ensureNetwork();
+      if (scenario === 'standalone-unset') {
+        throw new HubBridgeError(
+          'Standalone pairing requires Access. Start WhaleRein Hub with WHALEREIN_HUB_ACCESS set to your Access URL and configure the relay in Advanced, then try again.'
+        );
+      }
+      if (scenario === 'standalone-error') {
+        throw new HubBridgeError(
+          'Standalone pairing requires a configured relay. Set the relay address in Advanced, then try again.'
+        );
+      }
       activePairing = true;
       pairingState = pendingPairing?.state ?? 'waiting';
       pairingDetail = pendingPairing?.detail ?? null;
       pendingPairing = null;
       return {
-        invitation: pairingLink
-          ? 'whalerein://pair?invitation=0123456789abcdef0123456789abcdef&secret=deadbeefcafebabe0123456789abcdef'
-          : 'WRH-4K7P-9Q2M',
+        invitation: MOCK_PAIRING_URI,
         fingerprint: '4F2A9C1D77B03E58',
         expiresAtUnixMs:
           pairingState === 'expired' ? Date.now() - 1000 : Date.now() + 10 * 60 * 1000
@@ -546,6 +560,15 @@ export function createMockBridge(): HubBridge {
     calls,
     finishPairingClaim() {
       ownerClaims = [claimFixture];
+      notify();
+    },
+    decidePairingElsewhere(approve) {
+      ownerClaims = [];
+      if (approve) {
+        activePairing = true;
+        pairingState = 'paired';
+        pairingDetail = `The Host activated access for ${claimFixture.display_name}.`;
+      }
       notify();
     },
     setPairingState(state, detail = null) {

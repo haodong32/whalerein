@@ -126,6 +126,10 @@ pub struct SyntheticInstanceSpec {
     pub list_gate: Option<Gate>,
     pub execute_gate: Option<Gate>,
     pub read_gate: Option<Gate>,
+    /// Phase reported by `read_state`; Codex reports `"active"` while running.
+    pub runtime_phase: String,
+    /// One-shot barrier that makes a stale `read_state` sample deterministic.
+    pub state_gate: Option<Gate>,
     pub disconnect_after_admit: bool,
     pub read_delay: Option<Duration>,
     pub attachments: Vec<SyntheticAttachment>,
@@ -157,6 +161,8 @@ impl SyntheticInstanceSpec {
             list_gate: None,
             execute_gate: None,
             read_gate: None,
+            runtime_phase: "idle".into(),
+            state_gate: None,
             disconnect_after_admit: false,
             read_delay: None,
             attachments: Vec::new(),
@@ -297,6 +303,20 @@ impl SyntheticInstanceSpec {
         self
     }
 
+    /// Report a specific runtime phase from `read_state`.
+    pub fn with_runtime_phase(mut self, phase: &str) -> Self {
+        self.runtime_phase = phase.to_string();
+        self
+    }
+
+    /// Stall the first `read_state` after it captures the current phase. The
+    /// captured phase is returned once released, so a concurrent state change
+    /// can make the phase older than the watch revision.
+    pub fn with_state_gate(mut self, gate: Gate) -> Self {
+        self.state_gate = Some(gate);
+        self
+    }
+
     pub fn disconnect_after_admit(mut self) -> Self {
         self.disconnect_after_admit = true;
         self
@@ -337,6 +357,8 @@ struct Runtime {
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
     list_gate: Mutex<Option<Gate>>,
+    runtime_phase: Mutex<String>,
+    state_gate: Mutex<Option<Gate>>,
     create_failure: Mutex<Option<AdapterError>>,
     guards: Mutex<HashMap<String, String>>,
     resolved: Mutex<HashSet<String>>,
@@ -359,6 +381,8 @@ impl Runtime {
             sessions: Mutex::new(spec.sessions.clone()),
             inventory_mode: Mutex::new(spec.inventory_mode),
             list_gate: Mutex::new(spec.list_gate.clone()),
+            runtime_phase: Mutex::new(spec.runtime_phase.clone()),
+            state_gate: Mutex::new(spec.state_gate.clone()),
             create_failure: Mutex::new(None),
             guards: Mutex::new(guards),
             spec,
@@ -430,6 +454,30 @@ impl SyntheticAdapter {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         });
         guard.len()
+    }
+
+    /// Change the phase subsequent `read_state` calls report for one instance.
+    pub fn set_runtime_phase(&self, registration: &str, phase: &str) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .runtime_phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = phase.to_string();
+        true
+    }
+
+    /// Arm the one-shot `read_state` barrier after a watch baseline exists.
+    pub fn arm_state_gate(&self, registration: &str, gate: Gate) -> bool {
+        let Some(runtime) = self.runtime(registration) else {
+            return false;
+        };
+        *runtime
+            .state_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+        true
     }
 
     pub fn fail_next_create(&self, registration: &str, error: AdapterError) {
@@ -735,9 +783,33 @@ impl AgentConnection for SyntheticConnection {
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
+        let phase = self
+            .runtime
+            .runtime_phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let gate = self
+            .runtime
+            .state_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            gate.signal_entered();
+            gate.wait_release().await;
+            return Ok(RuntimeState {
+                session: session.clone(),
+                phase,
+                turn: None,
+                selected_model: None,
+                selected_effort: None,
+                model_read: self.runtime.spec.model_read.clone(),
+            });
+        }
         Ok(RuntimeState {
             session: session.clone(),
-            phase: "idle".to_string(),
+            phase,
             turn: None,
             selected_model: None,
             selected_effort: None,

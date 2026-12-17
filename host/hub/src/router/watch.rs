@@ -56,7 +56,8 @@ impl Hub {
         .await
         .map_err(|_| HubError::Offline)?
         .map_err(|_| HubError::Offline)?;
-        Ok(state.phase == "running")
+        // DSH reports "running" for a live turn; Codex reports "active".
+        Ok(matches!(state.phase.as_str(), "running" | "active"))
     }
 
     fn watch_target(

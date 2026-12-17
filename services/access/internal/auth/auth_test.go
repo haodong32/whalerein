@@ -336,10 +336,10 @@ func (f *fakeStore) MarkRevocationsReplayed(_ context.Context, hostID string, de
 }
 
 type fakePresence struct {
-	online      map[string]bool
-	err         error
-	connections map[string][]store.ScopeConnection
-	hostConns   map[string]store.ScopeConnection
+	online          map[string]bool
+	err             error
+	connections     map[string][]store.ScopeConnection
+	hostConnections map[string][]store.ScopeConnection
 }
 
 func (f *fakePresence) IsHostOnline(_ context.Context, hostID string) bool {
@@ -353,9 +353,16 @@ func (f *fakePresence) DeviceConnections(deviceID string) []store.ScopeConnectio
 	return append([]store.ScopeConnection(nil), f.connections[deviceID]...)
 }
 
+func (f *fakePresence) HostConnections(hostID string) []store.ScopeConnection {
+	return append([]store.ScopeConnection(nil), f.hostConnections[hostID]...)
+}
+
 func (f *fakePresence) HostScopeConnection(hostID string) (store.ScopeConnection, bool) {
-	connection, ok := f.hostConns[hostID]
-	return connection, ok
+	list := f.hostConnections[hostID]
+	if len(list) == 0 {
+		return store.ScopeConnection{}, false
+	}
+	return list[len(list)-1], true
 }
 
 // fakeAdmission mimics the bounded local grant authority.
@@ -1033,7 +1040,7 @@ func TestDisableHostScopeFencesAdmissionAndClosesTheHost(t *testing.T) {
 	hostConnection := store.ScopeConnection{
 		Ref: store.ConnectionRef{Epoch: "epoch", ID: 9}, ClientID: "whalerein-host-h1",
 	}
-	presence.hostConns = map[string]store.ScopeConnection{"h1": hostConnection}
+	presence.hostConnections = map[string][]store.ScopeConnection{"h1": {hostConnection}}
 	scope := store.RevocationScope{HostID: "h1", Grants: []store.ScopeGrant{
 		{HostID: "h1", DeviceID: "d1", GrantGeneration: 4},
 		{HostID: "h1", DeviceID: "d2", GrantGeneration: 7},
@@ -1058,12 +1065,50 @@ func TestDisableHostScopeFencesAdmissionAndClosesTheHost(t *testing.T) {
 	if enforcer.scope.HostConnection == nil || *enforcer.scope.HostConnection != hostConnection {
 		t.Fatalf("frozen Host connection lost: %+v", enforcer.scope)
 	}
+	if len(enforcer.scope.HostConnections) != 1 || enforcer.scope.HostConnections[0] != hostConnection {
+		t.Fatalf("frozen Host connection set lost: %+v", enforcer.scope.HostConnections)
+	}
+	if enforcer.scope.EnrollmentSuperseded {
+		t.Fatal("current generation removal was marked superseded")
+	}
 	if _, err := service.DisableHostScope(ctx, store.RevocationScope{}); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("an empty host id must be refused, got %v", err)
 	}
 	enforcer.err = errors.New("line unavailable")
 	if _, err := service.DisableHostScope(ctx, scope); err == nil {
 		t.Fatal("an enforcement failure must be surfaced")
+	}
+}
+
+// A reconnect overlap can leave two live Host sockets when the enrollment is
+// disabled. The frozen Host-disable scope must carry both instances so
+// enforcement closes every one of them, while keeping the newest as the
+// primary receipt reference.
+func TestDisableHostScopeFreezesEveryOverlappingHostConnection(t *testing.T) {
+	service, fs, admission, presence, _, enforcer := newServiceWithFakes(t)
+	ctx := context.Background()
+	fs.grants[grantKey("h1", "d1")] = true
+	older := store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "epoch", ID: 7}, ClientID: "host:h1"}
+	newer := store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "epoch", ID: 8}, ClientID: "host:h1"}
+	presence.hostConnections = map[string][]store.ScopeConnection{"h1": {older, newer}}
+	scope := store.RevocationScope{HostID: "h1", Grants: []store.ScopeGrant{
+		{HostID: "h1", DeviceID: "d1", GrantGeneration: 4},
+	}}
+	if _, err := service.DisableHostScope(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	if !admission.denied[grantKey("h1", "d1")] {
+		t.Fatal("local admission was not fenced")
+	}
+	if len(enforcer.scope.HostConnections) != 2 ||
+		enforcer.scope.HostConnections[0] != older || enforcer.scope.HostConnections[1] != newer {
+		t.Fatalf("frozen Host connection overlap = %+v", enforcer.scope.HostConnections)
+	}
+	if enforcer.scope.HostConnection == nil || *enforcer.scope.HostConnection != newer {
+		t.Fatalf("primary frozen Host connection = %+v, want newest %+v", enforcer.scope.HostConnection, newer)
+	}
+	if enforcer.scope.EnrollmentSuperseded {
+		t.Fatal("overlapping current-generation removal was marked superseded")
 	}
 }
 

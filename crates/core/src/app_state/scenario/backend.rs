@@ -51,6 +51,9 @@ pub struct ScenarioBehavior {
     pub paged_history: bool,
     /// Reject the first approval decision as stale, then accept the retry.
     pub approval_changed_once: bool,
+    /// After an approval conflict, the bounded approval refresh reports the
+    /// approval is gone (resolved or expired elsewhere).
+    pub approval_conflict_empty: bool,
     /// Keep an answered question batch observable briefly before removal.
     pub delay_question_removal: bool,
     /// Stream one assistant reply as soon as the conversation opens.
@@ -1379,6 +1382,15 @@ impl CoreBackend for ScenarioBackend {
         }
         let handle = self.handle(OnlineStatus::Succeeded);
         Box::pin(async move { Ok(handle) })
+    }
+
+    fn refresh_approvals(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<Vec<ApprovalInfo>>> {
+        let approvals = if self.behavior.approval_conflict_empty {
+            Vec::new()
+        } else {
+            self.scenario.approvals.clone()
+        };
+        Box::pin(async move { Ok(approvals) })
     }
 
     fn answer_questions(

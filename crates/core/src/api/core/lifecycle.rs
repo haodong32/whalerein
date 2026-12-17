@@ -522,11 +522,7 @@ impl Core {
         let override_url = self.ws_override().or_else(|| config.ws_url.clone());
         let settings = match override_url {
             Some(url) => WsSettings::parse(&url)?,
-            None => {
-                let access = Url::parse(&config.access_url)
-                    .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
-                WsSettings::from_access_url(&access)?
-            }
+            None => WsSettings::from_access_url(&config.access_url)?,
         };
         Ok(settings
             .with_ca(self.ca_pem())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -164,7 +165,7 @@ func TestManagedHostDisableAfterReAddDoesNotFenceOrCloseTheNewConnection(t *test
 	// generation is newer than the frozen removal.
 	fs.enrollments["h1"] = store.ExternalEnrollment{HostID: "h1", Generation: 2}
 	newHostConnection := store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "epoch-b", ID: 12}, ClientID: "whalerein-host-h1"}
-	presence.hostConns = map[string]store.ScopeConnection{"h1": newHostConnection}
+	presence.hostConnections = map[string][]store.ScopeConnection{"h1": {newHostConnection}}
 	presence.connections = map[string][]store.ScopeConnection{
 		"d1": {{Ref: store.ConnectionRef{Epoch: "epoch-b", ID: 13}, ClientID: "whalerein-device-d1"}},
 	}
@@ -182,10 +183,16 @@ func TestManagedHostDisableAfterReAddDoesNotFenceOrCloseTheNewConnection(t *test
 	if enforcer.scope.HostConnection != nil {
 		t.Fatalf("late cleanup closed the re-added Host connection: %+v", enforcer.scope.HostConnection)
 	}
+	if len(enforcer.scope.HostConnections) != 0 {
+		t.Fatalf("late cleanup froze re-added Host connections: %+v", enforcer.scope.HostConnections)
+	}
 	for _, grant := range enforcer.scope.Grants {
 		if len(grant.Connections) != 0 {
 			t.Fatalf("late cleanup froze a new device connection: %+v", grant.Connections)
 		}
+	}
+	if !enforcer.scope.EnrollmentSuperseded {
+		t.Fatal("late cleanup did not mark the superseded enrollment generation")
 	}
 	if len(enforcer.calls) == 0 || enforcer.calls[0] != "host:h1" {
 		t.Fatalf("the old generation was not fenced: %v", enforcer.calls)
@@ -193,7 +200,7 @@ func TestManagedHostDisableAfterReAddDoesNotFenceOrCloseTheNewConnection(t *test
 }
 
 func TestScopedGrantRetryLeavesANewerGenerationUntouched(t *testing.T) {
-	service, fs, admission, _, _, enforcer := newServiceWithFakes(t)
+	service, fs, admission, presence, transport, enforcer := newServiceWithFakes(t)
 	ctx := context.Background()
 	// A re-pair replaced the frozen grant generation before the retry.
 	fs.grants[grantKey("h1", "d1")] = true
@@ -201,9 +208,15 @@ func TestScopedGrantRetryLeavesANewerGenerationUntouched(t *testing.T) {
 		HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 9,
 	}
 	fs.enrollments["h1"] = store.ExternalEnrollment{HostID: "h1", Generation: 1}
+	// A stale pending notice for the replaced generation must not be published.
+	presence.online["h1"] = true
+	fs.pending = []store.Revocation{{
+		HostID: "h1", DeviceID: "d1", GrantGeneration: 2, RevokedAt: time.Now().UTC(),
+	}}
 	scope := consoleScope("h1", "d1", 1, 2)
 	scope.Grants[0].RevocationGeneration = 1
-	if _, err := service.EnforceRevocationScope(ctx, scope); err != nil {
+	receipt, err := service.EnforceRevocationScope(ctx, scope)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !fs.grants[grantKey("h1", "d1")] {
@@ -212,11 +225,66 @@ func TestScopedGrantRetryLeavesANewerGenerationUntouched(t *testing.T) {
 	if admission.denied[grantKey("h1", "d1")] {
 		t.Fatal("the retry fenced a newer grant generation in admission")
 	}
-	if len(enforcer.calls) != 1 {
-		t.Fatalf("enforcer calls = %v", enforcer.calls)
+	if !receipt.Absent || len(receipt.Scope.Grants) != 0 {
+		t.Fatalf("receipt = %+v, want absent with no enforced grants", receipt)
 	}
-	if enforcer.scope.Grants[0].GrantGeneration != 2 {
-		t.Fatalf("retry lost the frozen generation: %+v", enforcer.scope.Grants[0])
+	if len(enforcer.calls) != 0 {
+		t.Fatalf("replaced grant reached enforcement: %v", enforcer.calls)
+	}
+	if len(transport.awaited) != 0 {
+		t.Fatalf("stale notice sent for a replaced grant generation: %d", len(transport.awaited))
+	}
+}
+
+// A scope that mixes a revoked current grant with a replaced newer grant must
+// enforce only the revoked grant: only its admission fence, Host scope drop and
+// revocation notice are allowed.
+func TestScopedGrantRevocationEnforcesOnlyRevokedGrantsInMixedScope(t *testing.T) {
+	service, fs, admission, presence, transport, enforcer := newServiceWithFakes(t)
+	ctx := context.Background()
+	fs.enrollments["h1"] = store.ExternalEnrollment{HostID: "h1", Generation: 1}
+	fs.grants[grantKey("h1", "d1")] = true
+	fs.grantGens[grantKey("h1", "d1")] = store.AdmissionGrant{
+		HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 2,
+	}
+	fs.grants[grantKey("h1", "d2")] = true
+	fs.grantGens[grantKey("h1", "d2")] = store.AdmissionGrant{
+		HostID: "h1", DeviceID: "d2", Active: true, GrantGeneration: 9,
+	}
+	presence.online["h1"] = true
+	fs.pending = []store.Revocation{{
+		HostID: "h1", DeviceID: "d1", GrantGeneration: 2, RevokedAt: time.Now().UTC(),
+	}}
+	scope := store.RevocationScope{
+		HostID: "h1", DeviceID: "d1", EnrollmentGeneration: 1,
+		Grants: []store.ScopeGrant{
+			{HostID: "h1", DeviceID: "d1", EnrollmentGeneration: 1, GrantGeneration: 2, RevocationGeneration: 1},
+			{HostID: "h1", DeviceID: "d2", EnrollmentGeneration: 1, GrantGeneration: 2, RevocationGeneration: 1},
+		},
+	}
+	receipt, err := service.EnforceRevocationScope(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Scope.EnrollmentSuperseded {
+		t.Fatal("current-enrollment mixed revocation was marked superseded")
+	}
+	if len(enforcer.calls) != 1 || enforcer.calls[0] != "grant:h1:d1" {
+		t.Fatalf("enforcer calls = %v, want only the revoked d1 grant", enforcer.calls)
+	}
+	if len(enforcer.scope.Grants) != 1 || enforcer.scope.Grants[0].DeviceID != "d1" ||
+		enforcer.scope.Grants[0].GrantGeneration != 2 {
+		t.Fatalf("enforced grants = %+v, want only d1 generation 2", enforcer.scope.Grants)
+	}
+	if !admission.denied[grantKey("h1", "d1")] || admission.denied[grantKey("h1", "d2")] {
+		t.Fatalf("admission fences = %+v, want only d1", admission.denied)
+	}
+	if fs.grants[grantKey("h1", "d1")] || !fs.grants[grantKey("h1", "d2")] {
+		t.Fatalf("durable grants = d1:%v d2:%v, want d1 revoked and d2 intact",
+			fs.grants[grantKey("h1", "d1")], fs.grants[grantKey("h1", "d2")])
+	}
+	if len(transport.awaited) != 1 {
+		t.Fatalf("revocation notices = %d, want one for the actually revoked current grant", len(transport.awaited))
 	}
 }
 

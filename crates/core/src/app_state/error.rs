@@ -125,9 +125,11 @@ impl ErrorCode {
     /// Classify one Core or Host stable code.
     pub fn from_wire(code: &str) -> Self {
         match code {
+            "error_code_unspecified" => Self::Internal,
             "invalid_argument" => Self::InvalidInput,
             "not_found" => Self::NotFound,
             "unauthorized" => Self::Unauthorized,
+            "forbidden" => Self::Unauthorized,
             "authentication_required" => Self::AuthenticationRequired,
             "authorization_expired" => Self::AuthorizationExpired,
             "revoked" => Self::Revoked,
@@ -137,15 +139,30 @@ impl ErrorCode {
             "timeout" => Self::Timeout,
             "unknown" => Self::UnknownResult,
             "conflict" => Self::Conflict,
+            "expired" => Self::Unavailable,
             "unsupported_capability" => Self::Unsupported,
             "unsupported" => Self::Unsupported,
             "protocol_version_incompatible" => Self::ProtocolIncompatible,
+            "approval_expired"
+            | "approval_version_mismatch"
+            | "approval_already_resolved"
+            | "approval_unavailable" => Self::Conflict,
+            "snapshot_required" => Self::Unavailable,
+            "revocations_pending" => Self::Unavailable,
+            "internal" => Self::Internal,
             "selection_required" => Self::SelectionRequired,
             "instance_unavailable" => Self::InstanceUnavailable,
             "payload_digest_mismatch" => Self::ApprovalDigestMismatch,
             "cancelled" => Self::Cancelled,
             "not_paired" => Self::NotPaired,
             "channel_mismatch" => Self::ChannelMismatch,
+            "channel_replaced" => Self::Unavailable,
+            "route_stale" => Self::Unavailable,
+            "policy_denied" => Self::Unauthorized,
+            "node_unavailable" => Self::Unavailable,
+            "pairing_fenced" => Self::Cancelled,
+            "pairing_committed_unavailable" | "pairing_committed_unconfirmed" => Self::Unavailable,
+            "approval_rejected" => Self::Cancelled,
             "payload_too_large" => Self::PayloadTooLarge,
             "rate_limited" => Self::RateLimited,
             "unavailable" => Self::Unavailable,
@@ -222,6 +239,70 @@ mod tests {
             ErrorCode::ProtocolIncompatible
         );
         assert_eq!(ErrorCode::from_wire("never-seen"), ErrorCode::Other);
+    }
+
+    /// Swift surface case that `apps/ios/WhaleRein/Bridge/AppStateBridge.swift`
+    /// returns for a mapped `AppError` classification. The Python surface
+    /// checker parses that switch so the two tables cannot drift.
+    fn surface_case(code: ErrorCode) -> &'static str {
+        match code {
+            ErrorCode::InvalidInput => "invalidInput",
+            ErrorCode::NotFound => "unavailable",
+            ErrorCode::Unauthorized
+            | ErrorCode::AuthenticationRequired
+            | ErrorCode::AuthorizationExpired => "security",
+            ErrorCode::Revoked => "revoked",
+            ErrorCode::QuotaExhausted => "quotaExhausted",
+            ErrorCode::HostOffline => "hostOffline",
+            ErrorCode::HostRejected | ErrorCode::Internal | ErrorCode::Other => "internalError",
+            ErrorCode::Timeout | ErrorCode::UnknownResult => "timeout",
+            ErrorCode::Conflict | ErrorCode::StaleCatalog => "conflict",
+            ErrorCode::Unsupported => "unsupportedCapability",
+            ErrorCode::ProtocolIncompatible => "protocolVersionIncompatible",
+            ErrorCode::SelectionRequired => "invalidInput",
+            ErrorCode::InstanceUnavailable | ErrorCode::Unavailable => "unavailable",
+            ErrorCode::ApprovalDigestMismatch => "staleApproval",
+            ErrorCode::Cancelled => "cancelled",
+            ErrorCode::NotPaired => "notPaired",
+            ErrorCode::ChannelMismatch => "hostOffline",
+            ErrorCode::PayloadTooLarge => "invalidInput",
+            ErrorCode::RateLimited => "quotaExhausted",
+            ErrorCode::NotOpen | ErrorCode::UnknownScenario => "invalidInput",
+        }
+    }
+
+    #[test]
+    fn every_ios_surface_wire_code_maps_to_its_recorded_swift_case() {
+        let surface: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../proto/v1/bindings/swift/ios-surface.json"
+        )))
+        .expect("ios surface JSON");
+        let entries = surface["errorCodes"]
+            .as_object()
+            .expect("ios surface errorCodes");
+        assert_eq!(
+            entries.len(),
+            31,
+            "ios-surface must classify every wire code"
+        );
+        for (name, entry) in entries {
+            let expected = entry["swiftCase"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} has no recorded swiftCase"));
+            let mapped = ErrorCode::from_wire(name);
+            assert_ne!(
+                mapped,
+                ErrorCode::Other,
+                "wire code {name} has no explicit from_wire mapping"
+            );
+            assert_eq!(
+                surface_case(mapped),
+                expected,
+                "wire code {name} mapped to {mapped:?} which Swift surfaces as {} instead of {expected}",
+                surface_case(mapped)
+            );
+        }
     }
 
     const ALL: [ErrorCode; 27] = [

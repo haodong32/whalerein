@@ -23,7 +23,6 @@
   let timer: ReturnType<typeof setInterval> | null = null;
   let polling = false;
   let requests = $state<OwnerPairingRequest[]>([]);
-  let approvedDevice = $state<string | null>(null);
 
   const stateLabel = $derived(
     pairingLabel(
@@ -76,41 +75,44 @@
       phase = 'error';
       stopPolling();
     } else if (next.state === 'idle') {
-      phase = pairing ? 'waiting' : 'idle';
-      if (!pairing) stopPolling();
+      // The Hub clears its pending invitation when the authority, sign-in or
+      // relay selection changes. Never keep showing (and polling for) an
+      // invitation the backend no longer tracks.
+      const clearedLocalInvitation = pairing !== null;
+      pairing = null;
+      requests = [];
+      phase = 'idle';
+      stopPolling();
+      if (clearedLocalInvitation && !statusDetail) {
+        statusDetail =
+          'This invitation was cleared after the Hub account or relay settings changed. Create a new invitation to pair a device.';
+      }
     } else {
       phase = 'waiting';
     }
     return phase === 'waiting';
   }
 
-  async function pollOwner() {
-    const owner = await bridge.ownerSnapshot();
-    requests = owner.pairingRequests;
-    if (
-      approvedDevice &&
-      owner.pairedDevices.some((device) => device.deviceId === approvedDevice && !device.revoked)
-    ) {
-      applyStatus({ state: 'paired', detail: 'The Host activated access for the device.' });
-    }
+  async function refreshRequests() {
+    // The owner snapshot is the only polling input besides `pairing_status`:
+    // the terminal paired outcome is backend-owned, never inferred from
+    // diffing the paired-device list.
+    requests = (await bridge.ownerSnapshot()).pairingRequests;
   }
 
   async function onDecision(request: OwnerPairingRequest, approved: boolean) {
-    if (approved) {
-      approvedDevice = request.deviceId;
-      statusDetail = 'Approved. Waiting for the Host to activate access.';
-    }
-    await pollOwner();
+    if (approved) statusDetail = `Approved ${request.displayName}. Activating access…`;
+    // `decide_pairing` commits the terminal outcome before it returns, so the
+    // next status read observes the backend's paired state.
+    await pollStatus();
   }
 
   async function pollStatus() {
     if (polling) return;
     polling = true;
     try {
-      if (applyStatus(await bridge.pairingStatus())) {
-        if (approvedDevice) statusDetail = 'Approved. Waiting for the Host to activate access.';
-        await pollOwner();
-      }
+      const waiting = applyStatus(await bridge.pairingStatus());
+      if (waiting) await refreshRequests();
     } catch (error) {
       errorText = safeDetail(error);
       phase = 'error';
@@ -131,17 +133,14 @@
     pairing = null;
     statusDetail = null;
     requests = [];
-    approvedDevice = null;
     errorText = '';
     try {
       const info = await bridge.beginStandalonePairing();
       pairing = info;
       now = Date.now();
-      const next = await bridge.pairingStatus();
-      if (applyStatus(next)) {
-        await pollOwner();
-        startPolling();
-      }
+      const waiting = applyStatus(await bridge.pairingStatus());
+      await refreshRequests();
+      if (waiting) startPolling();
     } catch (error) {
       errorText = safeDetail(error);
       phase = 'error';
@@ -221,7 +220,8 @@
       <Notice tone="danger" title="Standalone pairing couldn't start" live>
         <p>{errorText}</p>
         <p class="remediation">
-          Check that Standalone is selected in the WhaleRein Hub tray, then try again.
+          Check that Standalone is selected and that WhaleRein Hub has a relay and
+          WHALEREIN_HUB_ACCESS configured, then try again.
         </p>
       </Notice>
       <div class="state-actions">
@@ -306,7 +306,7 @@
         </div>
       {:else if phase === 'idle'}
         <Notice tone="info" title="No active invitation">
-          Start a new invitation to pair a standalone device.
+          {statusDetail ?? 'Start a new invitation to pair a standalone device.'}
         </Notice>
         <div class="state-actions">
           <Button onclick={begin}>Create an invitation</Button>

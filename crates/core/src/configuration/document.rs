@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 use super::ConfigurationError;
 
@@ -147,21 +146,17 @@ pub(crate) fn parse_catalog(json: &str) -> Result<Catalog, ConfigurationError> {
 }
 
 /// Validate one account URL and return its origin for distinctness checks.
+///
+/// The raw string is checked by the shared Cloud account origin parser before
+/// `Url` normalization, then paths are dropped so only
+/// `scheme://host[:port]` participates in catalog distinctness checks.
 pub(crate) fn validate_url(value: &str, field: &'static str) -> Result<String, ConfigurationError> {
     if value.is_empty() || value.len() > 2048 {
         return Err(ConfigurationError::InvalidUrl { field });
     }
-    let url = Url::parse(value).map_err(|_| ConfigurationError::InvalidUrl { field })?;
-    whalerein_cloud_account::validate_api_origin(&url)
+    let origin = whalerein_endpoint::parse_origin(value)
         .map_err(|_| ConfigurationError::InvalidUrl { field })?;
-    let host = url
-        .host_str()
-        .ok_or(ConfigurationError::InvalidUrl { field })?;
-    let port = url
-        .port()
-        .map(|port| format!(":{port}"))
-        .unwrap_or_default();
-    Ok(format!("{}://{}{}", url.scheme(), host, port))
+    Ok(origin.origin().ascii_serialization())
 }
 
 #[cfg(test)]
@@ -172,5 +167,31 @@ mod tests {
     fn rejects_origins_with_zero_port() {
         assert!(validate_url("https://cloud.example.test:0", "issuer").is_err());
         assert!(validate_url("https://cloud.example.test", "issuer").is_ok());
+    }
+
+    #[test]
+    fn rejects_raw_ambiguous_origins_and_normalizes_base_paths() {
+        for value in [
+            "https:///cloud.example.test",
+            "https://\\cloud.example.test",
+            "https://\\@evil.example",
+            "https://cloud.example.test@evil.example",
+            "https://cloud.example.test\\base",
+            "https://cloud.example.test\t",
+            "https://cloud.example.test\n",
+        ] {
+            assert!(
+                validate_url(value, "api_origin").is_err(),
+                "accepted ambiguous origin {value:?}"
+            );
+        }
+        assert_eq!(
+            validate_url("https://cloud.example.test:8443/base", "api_origin").unwrap(),
+            "https://cloud.example.test:8443"
+        );
+        assert_eq!(
+            validate_url("https://cloud.example.test/oidc", "issuer").unwrap(),
+            "https://cloud.example.test"
+        );
     }
 }

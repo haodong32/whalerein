@@ -82,7 +82,7 @@ func TestHostDirectoryRouteHidesEveryInvalidInvitation(t *testing.T) {
 
 func TestHostDirectoryRouteRejectsBadHostID(t *testing.T) {
 	f := newAPIFixture(t)
-	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts/bad!/directory", nil,
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts/bad%7Cid/directory", nil,
 		map[string]string{"Authorization": "Bearer invitation-token"})
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
 	if f.directory.calls != 0 {

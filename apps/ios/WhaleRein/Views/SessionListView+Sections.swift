@@ -115,7 +115,7 @@ extension SessionListView {
         createContext = SessionCreateContext(
             hostId: host.hostId,
             agentId: remembered?.agentId,
-            cwd: remembered?.cwd ?? bridge.recentSessionFolders.compactMap(\.path).first
+            cwd: remembered?.cwd
         )
     }
 }

@@ -39,4 +39,24 @@ starts the tray without opening a window.
 `pnpm hub:ui` runs Vite in development mode, where the bridge falls back to the
 mock fixtures. Useful query parameters: `?debug=1` (environment switch),
 `?scenario=ready|codex-setup|dsh-app-server-conflict|...`, `?owner=devices` and
-`?pairing=expired|paired|error|link`.
+`?pairing=expired|paired|error`.
+
+## Standalone pairing
+
+Standalone pairing needs both halves of the Access provisioning:
+
+- `WHALEREIN_HUB_ACCESS` must name the Access base URL (`http://` is allowed
+  only for loopback) when the Hub starts.
+- A relay address must be configured in the Advanced window.
+
+`begin_standalone_pairing` refuses to mint an invitation when either is
+missing; the retired local `whalerein://pair?invitation=…` invitation is never
+produced, so the Pairing window cannot display a QR code that current devices
+cannot redeem.
+
+The window renders the Rust `pairing_status` state machine
+(`idle|waiting|paired|expired`) and polls the owner snapshot only for the
+request list. The terminal `paired` outcome is recorded by the backend when an
+owner approval commits (from the tray, Settings or the window itself) and
+cleared by a new invitation or a cancel; the window never infers it from
+paired-device diffs. (F44 residual)

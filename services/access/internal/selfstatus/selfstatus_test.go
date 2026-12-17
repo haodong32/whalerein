@@ -322,6 +322,10 @@ func TestSubmitRejectsMalformedFramesAndIdentifiers(t *testing.T) {
 		{"rejects a short challenge", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: []byte("short")}},
 		{"rejects an oversized challenge", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: make([]byte, MaxChallengeBytes+1)}},
 		{"rejects an invalid host id", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h/+", GrantID: "g1", Challenge: challenge(1)}},
+		{"rejects a colon host id", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "team:mac", GrantID: "g1", Challenge: challenge(1)}},
+		{"rejects a delimiter host id", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h+1", GrantID: "g1", Challenge: challenge(1)}},
+		{"rejects a delimiter device id", Input{DeviceID: "d+1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: challenge(1)}},
+		{"rejects a pipe device id", Input{DeviceID: "d|1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: challenge(1)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

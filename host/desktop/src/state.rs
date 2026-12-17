@@ -1,5 +1,6 @@
 //! Process-local Hub state owned by the tray.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,35 @@ pub struct Discovered {
     pub source: whalerein_hub::DiscoveredSource,
 }
 
+/// Terminal outcome of an owner-approved Standalone pairing request.
+///
+/// The Hub's `decide_pairing` only reports success or failure, so the device
+/// identity is captured from the owner snapshot before the decision commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairedOutcome {
+    /// Device that was approved, when the owner snapshot still reported it.
+    pub(crate) device_id: Option<String>,
+    /// Device-reported display name used for the window detail.
+    pub(crate) display_name: Option<String>,
+}
+
 /// Active Standalone pairing state shown by the tray UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingPairing {
     pub(crate) expires_at_unix_ms: i64,
-    pub(crate) local_invitation_id: Option<String>,
+    /// Set once an owner approval commits while this invitation is pending.
+    /// `pairing_status` reports it as the terminal `paired` state until a new
+    /// invitation or a cancel clears the attempt.
+    pub(crate) paired: Option<PairedOutcome>,
+    /// Hub pairing claims that were already pending when this invitation was
+    /// minted. Such a claim predates the invitation, so approving it must not
+    /// terminate the new window. This is an event-ordering guard, not a
+    /// cryptographic binding: the Host cannot see the Access invitation token
+    /// inside a claim, so a claim that starts after this snapshot is assumed
+    /// (conservatively) to belong to the new invitation. Exposing the Access
+    /// invitation binding to the Host is the precise fix. Claims expire, so the
+    /// set is bounded by the pending-claim count observed at mint time.
+    pub(crate) pre_mint_claim_ids: BTreeSet<String>,
 }
 
 /// Shared tray state. The Hub is absent only when startup failed; the error is
@@ -163,6 +188,47 @@ impl AppState {
         self.service().settings()
     }
 
+    /// Drop any active Standalone pairing attempt. Pairing is scoped to the
+    /// current authority and service selection, so an authority change or
+    /// sign-out must not leave a previously issued invitation observable.
+    pub(crate) fn clear_pending_pairing(&self) {
+        *self
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Whether an owner approval of `claim_id` may terminate the pending
+    /// invitation. False when no invitation is tracked, or when the claim was
+    /// already pending before the invitation was minted (an old claim that
+    /// cannot redeem the current invitation).
+    pub(crate) fn pending_invitation_accepts_claim(&self, claim_id: &str) -> bool {
+        let pending = self
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .as_ref()
+            .is_some_and(|entry| !entry.pre_mint_claim_ids.contains(claim_id))
+    }
+
+    /// Record the terminal paired outcome of the current attempt.
+    ///
+    /// Every owner approval surface routes through
+    /// `AppState::decide_owner_pairing`, so the pairing window can read the
+    /// committed result instead of inferring it from the paired-device list.
+    /// Approvals that race a cancel or a mode switch have no pending invitation
+    /// left to annotate and are ignored.
+    pub(crate) fn record_paired_outcome(&self, outcome: PairedOutcome) {
+        let mut pending = self
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = pending.as_mut() {
+            entry.paired = Some(outcome);
+        }
+    }
+
     fn selection(&self) -> Result<Selection, String> {
         let service = self.service();
         if service.installation_id.is_empty() {
@@ -237,6 +303,7 @@ impl AppState {
         if selection.config.mode != Mode::Cloud {
             return Err("The Hub is not using Cloud.".to_string());
         }
+        self.clear_pending_pairing();
         // Fence remote traffic before any potentially slow Account Service request.
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
@@ -292,6 +359,7 @@ impl AppState {
         if (selection.config.mode, selection.config.environment) == (mode, environment) {
             return Ok(self.service_settings());
         }
+        self.clear_pending_pairing();
         let runtime = self.runtime()?;
         selection.config.mode = mode;
         selection.config.environment = environment;
@@ -466,6 +534,7 @@ impl AppState {
                 credential
             }
         };
+        self.clear_pending_pairing();
         let result = runtime
             .reconfigure(&selection.installation_id, Some(&credential), None)
             .await;
@@ -485,6 +554,7 @@ impl AppState {
         runtime: &Arc<Runtime>,
         client: &AccountClient,
     ) -> Result<(), String> {
+        self.clear_pending_pairing();
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
             .await;
@@ -1829,12 +1899,25 @@ mod harness_tests {
             account: Some(crate::auth::expired_test_account("owner@example.test")),
             ..ServiceRuntime::default()
         });
+        *state
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingPairing {
+            expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 60_000,
+            paired: None,
+            pre_mint_claim_ids: Default::default(),
+        });
         state.retry_cloud(app.handle()).await.unwrap();
         let view = state.sign_in_status();
         assert_eq!(view.state, SignInState::Expired);
         assert!(view.error.is_some());
         assert!(state.service_settings().account_email.is_none());
         assert!(!state.service_settings().enrolled);
+        assert_eq!(
+            crate::commands::pairing_status(state.clone()).state,
+            "idle",
+            "an expired session must clear the pending pairing invitation"
+        );
     }
 
     #[test]

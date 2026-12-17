@@ -94,7 +94,7 @@ struct ApprovalCardView: View {
                 }
                 Section {
                     if !approval.toolName.isEmpty {
-                        LabeledContent("Tool") {
+                        LabeledContent(L10n.conversationToolFallback.key) {
                             Text(verbatim: approval.toolName).font(.body.monospaced())
                         }
                     }

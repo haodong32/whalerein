@@ -16,10 +16,12 @@ import (
 )
 
 type sessionFixture struct {
-	current     store.DeviceSession
-	endID       string
-	endRevision int64
-	refusal     error
+	current      store.DeviceSession
+	endID        string
+	endRevision  int64
+	refusal      error
+	pairingState string
+	pairingGrant string
 }
 
 func (*sessionFixture) DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error) {
@@ -51,6 +53,17 @@ func (f *sessionFixture) DeviceSessionPairingStatus(_ context.Context, permissio
 		return "", store.ErrNotFound
 	}
 	return "terminal", nil
+}
+
+func (f *sessionFixture) DeviceSessionPairingOutcome(_ context.Context, permission store.DeviceSession, _, _ string) (store.DeviceSessionPairing, error) {
+	if permission.ID != f.current.ID {
+		return store.DeviceSessionPairing{}, store.ErrNotFound
+	}
+	state := f.pairingState
+	if state == "" {
+		state = "terminal"
+	}
+	return store.DeviceSessionPairing{State: state, GrantID: f.pairingGrant}, nil
 }
 
 type sessionEnforcerFixture struct {
@@ -101,7 +114,7 @@ func TestSessionPermitVerifiesEveryScopeLocally(t *testing.T) {
 		{"region", func(a *whalereinv1.ExternalAuthorization) { a.RegionId = "other-region" }, nil},
 		{"audience", func(a *whalereinv1.ExternalAuthorization) { a.Audience = "https://other.fixture.test" }, nil},
 		{"purpose", func(a *whalereinv1.ExternalAuthorization) { a.Purpose = PurposeHostEnrollment }, nil},
-		{"session", func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "other id" }, nil},
+		{"session", func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "other|id" }, nil},
 		{"digest", func(a *whalereinv1.ExternalAuthorization) { a.Nonce = []byte("short") }, nil},
 		{"duration", func(a *whalereinv1.ExternalAuthorization) {
 			a.ExpiresAtUnixMs = a.IssuedAtUnixMs + int64(MaxDeviceSessionLifetime) + 1000
@@ -111,6 +124,8 @@ func TestSessionPermitVerifiesEveryScopeLocally(t *testing.T) {
 		{"Device key", func(a *whalereinv1.ExternalAuthorization) { a.DevicePublicKeys = nil }, nil},
 		{"proof key", func(a *whalereinv1.ExternalAuthorization) { a.SessionProofPublicKey = nil }, nil},
 		{"Host scope", func(a *whalereinv1.ExternalAuthorization) { a.HostId = "host" }, nil},
+		{"Device routing delimiter", func(a *whalereinv1.ExternalAuthorization) { a.DeviceId = "device+1" }, nil},
+		{"Device pipe", func(a *whalereinv1.ExternalAuthorization) { a.DeviceId = "device|1" }, nil},
 		// A lenient RawURLEncoding decoder accepts the padded spelling of the
 		// same signed bytes; Strict must reject it before any verification.
 		{"non-canonical base64", func(*whalereinv1.ExternalAuthorization) {}, func(s string) string { return s + "=" }},
@@ -342,6 +357,17 @@ func TestExternalEndpointsAdmitSignedPermitsOnDemand(t *testing.T) {
 	if status, err := h.service.DeviceSessionPairingStatus(ctx, permitToken, hostID, "pair-op"); err != nil || status != "terminal" {
 		t.Fatalf("cold DeviceSessionPairingStatus = %q, %v", status, err)
 	}
+	data.pairingState, data.pairingGrant = "ready", "grant_01HZX:alpha-1"
+	if outcome, err := h.service.DeviceSessionPairingOutcome(ctx, permitToken, hostID, "pair-op"); err != nil ||
+		outcome.State != "ready" || outcome.GrantID != "grant_01HZX:alpha-1" {
+		t.Fatalf("ready DeviceSessionPairingOutcome = %+v, %v", outcome, err)
+	}
+	data.pairingState, data.pairingGrant = "terminal", "stale-grant"
+	if outcome, err := h.service.DeviceSessionPairingOutcome(ctx, permitToken, hostID, "pair-op"); err != nil ||
+		outcome.State != "terminal" || outcome.GrantID != "" {
+		t.Fatalf("terminal DeviceSessionPairingOutcome = %+v, %v", outcome, err)
+	}
+	data.pairingState, data.pairingGrant = "", ""
 
 	// A cached row from a previous AuthorityRevision is rejected on cache hit.
 	data.current.AuthorityRevision = "stale-rev"

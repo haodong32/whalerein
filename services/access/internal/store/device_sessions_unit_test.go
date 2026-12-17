@@ -59,7 +59,12 @@ func TestDeviceSessionStoreReportsFencedAndCurrentPermission(t *testing.T) {
 	db.queryRowFn = func(_ context.Context, sql string, args ...any) pgx.Row {
 		switch {
 		case strings.Contains(sql, "p.claim_id=?1"):
-			return syntheticRow{fill: func(v ...any) { *v[0].(*string) = "terminal" }}
+			return syntheticRow{fill: func(v ...any) {
+				*v[0].(*string) = "terminal"
+				if len(v) > 1 {
+					*v[1].(*string) = ""
+				}
+			}}
 		case strings.Contains(sql, "r.request_id"):
 			return syntheticRow{fill: func(v ...any) { *v[0].(*bool) = true }}
 		default:
@@ -116,6 +121,32 @@ func TestDeviceSessionHostsFailsClosedOnQueryAndScanErrors(t *testing.T) {
 	}
 	if rows.closed != 1 {
 		t.Fatal("failed scan did not close rows")
+	}
+}
+
+func TestDeviceSessionPairingOutcomeExposesTheReadyGrantIdentity(t *testing.T) {
+	var query string
+	db := &fakeDB{t: t, queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+		query = sql
+		return syntheticRow{fill: func(v ...any) {
+			*v[0].(*string) = "ready"
+			*v[1].(*string) = "grant_01HZX:alpha-1"
+		}}
+	}}
+	s := newStore(db)
+	outcome, err := s.DeviceSessionPairingOutcome(context.Background(), DeviceSession{
+		DeviceID: "device", WorkspaceID: "workspace", KeyFingerprint: "fingerprint", AuthorityRevision: "authority",
+	}, "host", "claim")
+	if err != nil || outcome.State != "ready" || outcome.GrantID != "grant_01HZX:alpha-1" {
+		t.Fatalf("pairing outcome = %+v, err=%v", outcome, err)
+	}
+	if !strings.Contains(query, "o.grant_id") || !strings.Contains(query, "o.host_confirmed") {
+		t.Fatalf("pairing outcome query does not bind the committed grant: %s", query)
+	}
+	if state, err := s.DeviceSessionPairingStatus(context.Background(), DeviceSession{
+		DeviceID: "device", WorkspaceID: "workspace", KeyFingerprint: "fingerprint", AuthorityRevision: "authority",
+	}, "host", "claim"); err != nil || state != "ready" {
+		t.Fatalf("pairing status = %q, err=%v", state, err)
 	}
 }
 

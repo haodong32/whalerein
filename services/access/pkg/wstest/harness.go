@@ -5,8 +5,9 @@
 // handshake without importing services/access/internal/* — Go permits that
 // tree only to packages under services/access. Every runtime piece is the real
 // one: the node-local SQLite store and its migrations, external-mode permit
-// verification against the pinned trust keys, and the production WebSocket
-// transport. Only the durable enrollment/pairing plumbing that an ordinary
+// admission through external.Service.AdmitSessionPermit against the pinned
+// trust keys, and the production WebSocket transport. Only the durable
+// enrollment/pairing plumbing that an ordinary
 // handshake does not touch is replaced with explicit refusals.
 //
 // This package is NOT for production use. Do not import it from a server,
@@ -61,18 +62,47 @@ type Options struct {
 	AuthorizedHosts   map[string][]string
 }
 
-// storePort is the narrow durable surface the harness reads. *store.Store
-// implements it; the seam exists so the test suite can force a store failure
-// without a second database implementation.
+// storePort is the narrow durable surface the harness reads and routes permit
+// admission through. *store.Store implements it; the seam exists so the test
+// suite can force a store failure without a second database implementation.
 type storePort interface {
 	AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error
+	RevokeDeviceSession(context.Context, string, int64) error
 	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
+	DeviceSessionPairingStatus(context.Context, store.DeviceSession, string, string) (string, error)
+	DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error)
 	ActiveDeviceSession(context.Context, string, time.Time) (store.DeviceSession, error)
 	DeviceSessionAllowsHost(context.Context, store.DeviceSession, string) (bool, error)
 	AdmissionGrantFor(context.Context, string, string) (store.AdmissionGrant, error)
 	HostRelayCredential(context.Context, string) (store.EnrollmentCredential, error)
 	EnsureHost(context.Context, string) (store.Host, error)
 	Close()
+}
+
+// harnessDeviceSessions routes production permit admission through the
+// harness's current store. Tests that swap Harness.store to force durable
+// failures therefore exercise the real AdmitSessionPermit path against that
+// store instead of a parallel harness cache.
+type harnessDeviceSessions struct{ harness *Harness }
+
+func (d harnessDeviceSessions) AdmitDeviceSession(ctx context.Context, session store.DeviceSession, now time.Time) error {
+	return d.harness.store.AdmitDeviceSession(ctx, session, now)
+}
+
+func (d harnessDeviceSessions) RevokeDeviceSession(ctx context.Context, id string, revision int64) error {
+	return d.harness.store.RevokeDeviceSession(ctx, id, revision)
+}
+
+func (d harnessDeviceSessions) DeviceSessionByCredential(ctx context.Context, digest []byte, now time.Time) (store.DeviceSession, error) {
+	return d.harness.store.DeviceSessionByCredential(ctx, digest, now)
+}
+
+func (d harnessDeviceSessions) DeviceSessionPairingStatus(ctx context.Context, session store.DeviceSession, hostID, claimID string) (string, error) {
+	return d.harness.store.DeviceSessionPairingStatus(ctx, session, hostID, claimID)
+}
+
+func (d harnessDeviceSessions) DeviceSessionHosts(ctx context.Context, session store.DeviceSession) (map[string]bool, error) {
+	return d.harness.store.DeviceSessionHosts(ctx, session)
 }
 
 // Harness is one running Access endpoint backed by a real SQLite store and the
@@ -180,10 +210,8 @@ func New(opts Options) (*Harness, error) {
 		DevicePairing:         refusingDevicePairing{},
 		DeviceGrants:          data,
 		DeviceEnforcer:        noopDeviceEnforcer{},
-		HostClientGrants:      data,
 		HostClientProbe:       server,
-		HostPresence:          server,
-		DeviceSessions:        data,
+		DeviceSessions:        harnessDeviceSessions{harness: h},
 		DeviceSessionEnforcer: server,
 		RequireDeviceSession:  true,
 	})
@@ -219,21 +247,40 @@ func (h *Harness) URL() string {
 	return h.url
 }
 
-// AdmitPermit verifies one signed device_session permit with the production
-// verifier and persists its local admission record. The handshake can succeed
-// only after this call (or an equivalent first presentation).
+// AdmitPermit verifies and admits one signed device_session permit through the
+// production admission path. The handshake can succeed only after this call
+// (or an equivalent first presentation); a repeated call for an already
+// admitted permit is a cache read, not another durable write.
 func (h *Harness) AdmitPermit(token string) error {
 	if h == nil {
 		return errors.New("wstest: nil harness")
 	}
-	permission, err := h.external.VerifySessionPermit(token, h.now())
-	if err != nil {
-		return fmt.Errorf("wstest: verify permit: %w", err)
-	}
-	if err := h.store.AdmitDeviceSession(context.Background(), permission, h.now()); err != nil {
-		return fmt.Errorf("wstest: admit device session: %w", err)
+	if _, err := h.admitSessionPermit(context.Background(), token); err != nil {
+		return fmt.Errorf("wstest: admit permit: %w", err)
 	}
 	return nil
+}
+
+// errSessionEnded fences a session the harness already ended in memory, even
+// if a durable revocation could not be confirmed.
+var errSessionEnded = errors.New("wstest: device session has ended")
+
+// admitSessionPermit is the single admission path shared by AdmitPermit and the
+// transport authenticator. Production AdmitSessionPermit owns current-trust
+// verification, cache validation, revocation freshness and durable admission;
+// the harness only enforces its in-memory ended-session fence on the result.
+func (h *Harness) admitSessionPermit(ctx context.Context, token string) (store.DeviceSession, error) {
+	if h == nil || h.external == nil {
+		return store.DeviceSession{}, errors.New("wstest: nil harness")
+	}
+	permission, err := h.external.AdmitSessionPermit(ctx, token)
+	if err != nil {
+		return store.DeviceSession{}, err
+	}
+	if h.endedSession(permission.ID) {
+		return store.DeviceSession{}, errSessionEnded
+	}
+	return permission, nil
 }
 
 // EndSession applies the durable session fence and closes every live socket
@@ -276,37 +323,30 @@ func (h *Harness) Close() {
 // is unexported so Harness keeps the small test-facing API.
 type authenticator struct{ harness *Harness }
 
-// AuthenticateDeviceToken implements ws.DeviceAuthenticator with the same
-// steps as cmd/server: verify the signed permit, cache the verified claims once
-// and refuse a session the local fence already ended.
+// isTerminalAdmissionError mirrors cmd/server's external permit adapter:
+// terminal authorization refusals become ws.ErrUnauthorized, while store and
+// enforcement failures remain retryable ws.ErrUnavailable.
+func isTerminalAdmissionError(err error) bool {
+	return errors.Is(err, errSessionEnded) ||
+		errors.Is(err, external.ErrAuthorizationMismatch) ||
+		errors.Is(err, external.ErrAuthorizationSignature) ||
+		errors.Is(err, external.ErrAuthorizationExpired)
+}
+
+// AuthenticateDeviceToken implements ws.DeviceAuthenticator through the
+// production AdmitSessionPermit path (as cmd/server does), preserving the
+// harness ended-session fence and mapping admission errors the same way.
 func (a authenticator) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
 	h := a.harness
-	if strings.TrimSpace(token) == "" {
+	if h == nil || strings.TrimSpace(token) == "" {
 		return ws.DeviceIdentity{}, ws.ErrUnauthorized
 	}
-	permission, err := h.external.VerifySessionPermit(token, h.now())
+	permission, err := h.admitSessionPermit(ctx, token)
 	if err != nil {
-		return ws.DeviceIdentity{}, ws.ErrUnauthorized
-	}
-	if h.endedSession(permission.ID) {
-		return ws.DeviceIdentity{}, ws.ErrUnauthorized
-	}
-	current, err := h.store.DeviceSessionByCredential(ctx, permission.CredentialHash, h.now())
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) {
+		if isTerminalAdmissionError(err) {
 			return ws.DeviceIdentity{}, ws.ErrUnauthorized
 		}
 		return ws.DeviceIdentity{}, ws.ErrUnavailable
-	}
-	if err != nil || current.ID != permission.ID || current.DeviceID != permission.DeviceID ||
-		current.Revision != permission.Revision {
-		if err := h.store.AdmitDeviceSession(ctx, permission, h.now()); err != nil {
-			if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) ||
-				errors.Is(err, store.ErrNotFound) {
-				return ws.DeviceIdentity{}, ws.ErrUnauthorized
-			}
-			return ws.DeviceIdentity{}, ws.ErrUnavailable
-		}
 	}
 	return ws.DeviceIdentity{
 		DeviceID:  permission.DeviceID,

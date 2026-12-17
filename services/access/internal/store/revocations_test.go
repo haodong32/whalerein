@@ -102,3 +102,50 @@ func TestAdmissionRejectsExpiredOrUnboundPermits(t *testing.T) {
 		t.Fatalf("permit bound to another Device changed the row: %v", err)
 	}
 }
+
+// TestRevocationCursorProgressAndFreshnessInvalidation proves a partial drain
+// and a compaction gap keep the durable freshness marker cleared without
+// rewinding cursor progress, while a complete advance restores freshness.
+func TestRevocationCursorProgressAndFreshnessInvalidation(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	if err := s.AdvanceRevocationCursor(ctx, 5, now); err != nil {
+		t.Fatal(err)
+	}
+	if seq, syncedAt, err := s.RevocationCursor(ctx); err != nil || seq != 5 || !syncedAt.Equal(now) {
+		t.Fatalf("complete cursor = %d at %v, %v", seq, syncedAt, err)
+	}
+
+	// Partial-drain progress moves the cursor forward and clears freshness.
+	if err := s.AdvanceRevocationCursorProgress(ctx, 9); err != nil {
+		t.Fatal(err)
+	}
+	if seq, syncedAt, err := s.RevocationCursor(ctx); err != nil || seq != 9 || syncedAt.UnixMilli() > 0 {
+		t.Fatalf("after progress: cursor = %d at %v, %v", seq, syncedAt, err)
+	}
+	// Progress never rewinds the durable cursor.
+	if err := s.AdvanceRevocationCursorProgress(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	if seq, _, _ := s.RevocationCursor(ctx); seq != 9 {
+		t.Fatalf("progress rewound cursor to %d", seq)
+	}
+
+	// Completing the drain restores a fresh cursor.
+	if err := s.AdvanceRevocationCursor(ctx, 9, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, syncedAt, err := s.RevocationCursor(ctx); err != nil || !syncedAt.Equal(now) {
+		t.Fatalf("complete advance did not restore freshness: %v, %v", syncedAt, err)
+	}
+
+	// A compaction gap clears freshness without touching the cursor.
+	if err := s.InvalidateRevocationFreshness(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if seq, syncedAt, err := s.RevocationCursor(ctx); err != nil || seq != 9 || syncedAt.UnixMilli() > 0 {
+		t.Fatalf("after invalidation: cursor = %d at %v, %v", seq, syncedAt, err)
+	}
+}

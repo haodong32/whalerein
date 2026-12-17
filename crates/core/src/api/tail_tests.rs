@@ -30,7 +30,7 @@ async fn setup() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
     core.config.write().unwrap().as_mut().unwrap().ws_url = Some(format!(
         "ws://{}{}",
         listener.local_addr().unwrap(),
-        crate::access::ws::WS_PATH
+        whalerein_endpoint::WS_PATH
     ));
     // The fixture switches the transport after the initial HTTP bootstrap.
     // Stop the connection opened against the fake Access relay so the
@@ -57,7 +57,7 @@ async fn setup_cold() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
     core.config.write().unwrap().as_mut().unwrap().ws_url = Some(format!(
         "ws://{}{}",
         listener.local_addr().unwrap(),
-        crate::access::ws::WS_PATH
+        whalerein_endpoint::WS_PATH
     ));
     // The fixture switches the transport after the initial HTTP bootstrap.
     // Stop the connection opened against the fake Access relay so the

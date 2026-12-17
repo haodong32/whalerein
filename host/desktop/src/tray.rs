@@ -179,7 +179,7 @@ enum AgentEntry {
     },
 }
 
-fn agent_entries(sources: &[SourceView]) -> Vec<AgentEntry> {
+fn agent_entries(sources: &[SourceView], allow_sharing: bool) -> Vec<AgentEntry> {
     if sources.is_empty() {
         return vec![
             AgentEntry::Item {
@@ -214,7 +214,7 @@ fn agent_entries(sources: &[SourceView]) -> Vec<AgentEntry> {
                 AgentEntry::Item {
                     id: format!("{action}:{}", source.id),
                     label: format!("{name} · {label}"),
-                    enabled: source.can_toggle,
+                    enabled: source.can_toggle && (action != "share" || allow_sharing),
                 }
             } else {
                 let action = if source.remote_enabled {
@@ -225,7 +225,7 @@ fn agent_entries(sources: &[SourceView]) -> Vec<AgentEntry> {
                 AgentEntry::Check {
                     id: format!("{action}:{}", source.id),
                     label: name.to_owned(),
-                    enabled: source.can_toggle,
+                    enabled: source.can_toggle && allow_sharing,
                     checked: source.remote_enabled,
                 }
             }
@@ -343,7 +343,7 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
     }
 
     rows.push(MenuNode::Separator);
-    let entries: Vec<MenuNode> = agent_entries(&view.sources)
+    let entries: Vec<MenuNode> = agent_entries(&view.sources, view.standalone || view.signed_in)
         .into_iter()
         .map(agent_node)
         .collect();
@@ -748,7 +748,7 @@ mod tests {
 
     #[test]
     fn empty_agents_show_disabled_placeholder_and_refresh() {
-        let entries = agent_entries(&[]);
+        let entries = agent_entries(&[], true);
         assert_eq!(
             entries,
             vec![
@@ -777,7 +777,7 @@ mod tests {
         five.push(sample_source("p4", "codex", "needsSetup", false));
         assert!(!should_inline_agents(&five));
 
-        let entries = agent_entries(&five);
+        let entries = agent_entries(&five, true);
         assert!(matches!(
             entries[0],
             AgentEntry::Check {
@@ -897,7 +897,7 @@ mod harness_tests {
         setup.can_toggle = true;
         let enabled = sample_source("enabled", "dsh", "ready", true);
         let disabled = sample_source("disabled", "dsh", "off", false);
-        let entries = agent_entries(&[conflict, unstable, setup, enabled, disabled]);
+        let entries = agent_entries(&[conflict, unstable, setup, enabled, disabled], true);
         assert_eq!(
             entries[0],
             AgentEntry::Item {
@@ -1073,7 +1073,7 @@ mod harness_tests {
         let mut setup = sample_source("setup", "dsh", "needsSetup", false);
         setup.can_toggle = false;
         assert_eq!(
-            agent_entries(&[setup]),
+            agent_entries(&[setup], true),
             vec![AgentEntry::Item {
                 id: "share:setup".to_string(),
                 label: "dsh · setup · Install plugin…".to_string(),
@@ -1281,16 +1281,34 @@ mod menu_plan_tests {
         assert_eq!(
             lines[agents + 1..agents + 6],
             [
-                "  check unshare:a | dsh · a | true | true",
-                "  check share:b | dsh · b | true | false",
+                "  check unshare:a | dsh · a | false | true",
+                "  check share:b | dsh · b | false | false",
                 "  item connect:c | codex · c · Connect… | true",
-                "  check share:d | dsh · d | true | false",
-                "  check share:e | other · e | true | false",
+                "  check share:d | dsh · d | false | false",
+                "  check share:e | other · e | false | false",
             ]
         );
         assert!(lines
             .iter()
             .any(|line| line == "submenu Devices (0) | false"));
+    }
+
+    #[test]
+    fn signed_in_cloud_plan_enables_agent_sharing() {
+        let mut state = view();
+        state.signed_in = true;
+        state.email = Some("owner@example.test".to_string());
+        state.sources = vec![
+            source("a", "dsh", "ready", true),
+            source("b", "dsh", "off", false),
+        ];
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("check unshare:a | dsh · a | true | true")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("check share:b | dsh · b | true | false")));
     }
 
     #[test]

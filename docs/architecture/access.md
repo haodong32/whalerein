@@ -386,9 +386,10 @@ Access streams ciphertext in one authorized request. The object directory uses
 one dedicated quota directory per Access node. SQLite records the opaque object
 id, owning node/owner, complete scope (host, optional device/session/channel,
 exactly one request, message or event identity, purpose and part), the request,
-enrollment generation and registry connection reference for a query-scoped
-result, grant fence revisions, state, charged and exact bytes, SHA-256 digest,
-hard expiry, reader count and bounded cleanup retry state. Capacity is charged
+the admission grant's enrollment generation for every reservation, and the
+registry connection reference for a query-scoped result, grant fence revisions,
+state, charged and exact bytes, SHA-256 digest, hard expiry, reader count and
+bounded cleanup retry state. Capacity is charged
 from reservation until the file is deleted: partial, ready and expired bytes
 all count against per-object, per-host and per-node limits plus object and
 active-upload counts.
@@ -409,6 +410,11 @@ missing, and removes orphan files without live metadata in bounded batches.
 Cleanup failures remain charged and retry with a bounded backoff. The package
 emits bounded aggregate metrics only; object ids, paths, content and
 credentials never appear in logs or metrics.
+
+Every reservation records the admission grant's enrollment generation; a later
+Host re-enrollment fences the old object. A legacy row with no recorded
+generation matches only the standalone generation or the initial managed
+enrollment and is fenced by any superseding generation.
 
 ### s3
 
@@ -432,9 +438,11 @@ late results whose authorization was revoked.
 
 ## Pairing and revocation
 
-Invitations accept an admin bearer or a host signature checked against the key
-pinned from authenticated HostReady. Invalid supplied bearers do not fall through
-to signature authentication. Only token hashes are stored.
+Invitations accept only a Host signature checked against the key pinned from
+authenticated HostReady. The Host sends no bearer token; an `Authorization`
+header is never accepted, and a well-formed invitation request that carries one
+is rejected with `401 unauthorized` before signature verification. Only token
+hashes are stored.
 
 HELLO checks invitation and host presence and saves the opaque reply. Core
 creates a random transport credential, binds its SHA-256 into encrypted FINISH,

@@ -61,6 +61,12 @@ struct SessionListView: View {
     }
 
     private var sections: [AgentSessionSection] { bridge.agentSessionSections }
+    private var groupedSections: [AgentSessionSection] {
+        SessionListSections.grouped(
+            sections,
+            pinnedSessionIds: Set(activeSessions.map(\.sessionId))
+        )
+    }
     var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -145,7 +151,7 @@ struct SessionListView: View {
                     }
                 }
             } else if !bridge.sessionRows.isEmpty {
-                ForEach(sections) { section in
+                ForEach(groupedSections) { section in
                     Section {
                         ForEach(section.folders) { folder in
                             folderGroup(folder, agentId: section.agentId, isOnline: section.isOnline)

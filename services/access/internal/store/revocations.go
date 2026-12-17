@@ -62,3 +62,23 @@ func (s *Store) AdvanceRevocationCursor(ctx context.Context, seq int64, at time.
 		seq, at.UTC().UnixMilli())
 	return err
 }
+
+// AdvanceRevocationCursorProgress records cursor movement for a partially
+// drained page and clears the proven-current timestamp without rewinding the
+// cursor. Freshness stays stale until a later AdvanceRevocationCursor commits a
+// complete drain, so a failure or page-bound stop mid-drain cannot admit new
+// sessions against a cursor that is not known to cover the whole log.
+func (s *Store) AdvanceRevocationCursorProgress(ctx context.Context, seq int64) error {
+	_, err := s.db.Exec(ctx, `
+		UPDATE revocation_cursor SET seq=MAX(seq,?1), synced_at_unix_ms=0 WHERE id=1`, seq)
+	return err
+}
+
+// InvalidateRevocationFreshness clears the proven-current timestamp without
+// advancing or rewinding the durable cursor. A compaction gap sets this so the
+// node fails closed immediately and stays closed across a restart until a later
+// complete sync proves the cursor is current again.
+func (s *Store) InvalidateRevocationFreshness(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `UPDATE revocation_cursor SET synced_at_unix_ms=0 WHERE id=1`)
+	return err
+}

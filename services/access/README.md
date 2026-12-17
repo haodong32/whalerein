@@ -309,7 +309,7 @@ Endpoints:
 GET    /healthz     process liveness, always 200 while serving
 GET    /readyz      database ping plus write probe and established WebSocket transport
 GET    /metrics     Legacy Prometheus exposition (admin bearer; dedicated listener disables this route)
-POST   /v1/pairing/invitations
+POST   /v1/pairing/invitations        host signature (no bearer)
 POST   /v1/pairing/claims
 GET    /v1/hosts
 DELETE /v1/devices/{device_id}
@@ -379,8 +379,11 @@ Create the invitation from the local Hub owner view. Access accepts only a
 Host-signed invitation request and uses the signature's Host identity to
 scope the invitation.
 
-The invitation request returns 404 until the host has authenticated to
-Access at least once (`hosts` row created on first auth). The pairing URI
+The invitation request returns `401 unauthorized` until the host has
+authenticated to Access at least once and pinned its Host authorization key
+(the `hosts` row is created on first auth). A supplied `Authorization` header
+is never treated as admin bearer access: a well-formed request that carries one
+is rejected with `401 unauthorized`. The pairing URI
 contains `v`, `access`, optional `ws`, `host`, the one-time `token`, and `exp`
 (the invitation expiry in whole Unix seconds, also returned as
 `expiresAtUnixMs`, so clients can reject an expired link locally).
@@ -398,7 +401,11 @@ Frames are length-framed binary protobuf envelopes carrying a type, a channel,
 an optional correlation id, a monotonic `message_id`, a deadline and the
 existing payload message. Canonical channels are
 (`host/{h}/request`, `host/{h}/result`, `host/{h}/event`,
-`host/{h}/device/{d}/...`, `presence/{h}`). Reliable channels require an ACK
+`host/{h}/device/{d}/...`, `presence/{h}`). Channel segments use the shared
+routing identifier alphabet: printable ASCII without `/`, `#`, `+`, `*`, `|`
+or whitespace; a `host_id` also excludes `:` because the Host bearer is
+`host:<host_id>:<credential>`. Request, command, channel and correlation ids
+are opaque body/correlation values and keep the channel punctuation. Reliable channels require an ACK
 within the connection's pending-ACK budget (no same-TCP retry loop or 10-minute
 dedupe cache); channels ending in `/live` are best effort. A slow consumer is
 disconnected instead of growing an unbounded queue. Access closes a revoked
@@ -429,7 +436,7 @@ The edge proxies `/v1/ws` with HTTP/1.1 Upgrade to this listener. There is no
 
 ## Pairing and recovery
 
-1. Admin or the enrolled Host creates a one-time invitation. Access stores its
+1. The enrolled Host creates a one-time invitation. Access stores its
    hash, Host binding, expiry and failure budget.
 2. HELLO relays Noise message 1 and persists the Host's opaque message 2 reply.
    Core derives the Host fingerprint from Noise and asks for confirmation.
@@ -659,8 +666,10 @@ activation before they can carry traffic.
 An authenticated regional client can use
 `GET /v1/external/hosts/{host_id}/pairings/{operation_id}` to read a known
 pairing outcome under its current Device and workspace. The response contains
-a `state` of `pending`, `ready`, or `terminal`. An unknown operation returns
-`404`. It leaves the outcome unresolved if the original region is unavailable.
+a `state` of `pending`, `ready`, or `terminal`. A `ready` outcome also carries
+the committed Host-owned `grantId` so a recovering Device can re-establish its
+channel without replaying FINISH. An unknown operation returns `404`. It leaves
+the outcome unresolved if the original region is unavailable.
 
 Revocation is the only account-service-to-Access control channel. Access pulls
 `GET /api/v1/nodes/revocations?since=<cursor>` with its node credential,

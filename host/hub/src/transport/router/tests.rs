@@ -365,6 +365,27 @@ async fn fixture() -> (Arc<Hub>, HostRouter, Device) {
 }
 
 async fn fixture_with_limits(limits: crate::IsolationConfig) -> (Arc<Hub>, HostRouter, Device) {
+    let (hub, router, device, _receiver) = fixture_with_outbox_limits(limits).await;
+    (hub, router, device)
+}
+
+async fn fixture_with_outbox() -> (
+    Arc<Hub>,
+    HostRouter,
+    Device,
+    tokio::sync::mpsc::Receiver<super::Outbound>,
+) {
+    fixture_with_outbox_limits(crate::IsolationConfig::default()).await
+}
+
+async fn fixture_with_outbox_limits(
+    limits: crate::IsolationConfig,
+) -> (
+    Arc<Hub>,
+    HostRouter,
+    Device,
+    tokio::sync::mpsc::Receiver<super::Outbound>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::open_with_limits(HubConfig::new(dir.path().join("hub")), limits).unwrap();
     hub.set_authority(
@@ -388,11 +409,11 @@ async fn fixture_with_limits(limits: crate::IsolationConfig) -> (Arc<Hub>, HostR
     .unwrap();
     device.grant_id.clone_from(&grant.grant_id);
     let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
-    let (outbox, _receiver) = tokio::sync::mpsc::channel(512);
+    let (outbox, receiver) = tokio::sync::mpsc::channel(512);
     router.set_outbox(outbox, Arc::new(tokio::sync::Notify::new()));
     // Keep the temp dir alive for the duration of the test.
     std::mem::forget(dir);
-    (hub, router, device)
+    (hub, router, device, receiver)
 }
 
 async fn establish(router: &HostRouter, device: &mut Device) {
@@ -544,26 +565,36 @@ async fn a_replaced_device_key_fails_at_handshake_finish() {
 }
 
 async fn attach_shared(hub: &Hub, registration: &str) -> Arc<SyntheticAdapter> {
-    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
-        crate::synthetic::SyntheticInstanceSpec::new(
-            registration,
-            registration,
-            registration,
-            crate::StoreKind::Isolated,
-        )
-        .with_send()
-        .with_create()
-        .with_models()
-        .with_session(crate::synthetic::session(
-            "native-1",
-            "Session one",
-            true,
-            true,
-            None,
-        )),
-    ]));
+    attach_spec(hub, shared_spec(registration)).await
+}
+
+fn shared_spec(registration: &str) -> crate::synthetic::SyntheticInstanceSpec {
+    crate::synthetic::SyntheticInstanceSpec::new(
+        registration,
+        registration,
+        registration,
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_create()
+    .with_models()
+    .with_session(crate::synthetic::session(
+        "native-1",
+        "Session one",
+        true,
+        true,
+        None,
+    ))
+}
+
+async fn attach_spec(
+    hub: &Hub,
+    spec: crate::synthetic::SyntheticInstanceSpec,
+) -> Arc<SyntheticAdapter> {
+    let registration = spec.registration.clone();
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![spec]));
     let _ = hub.register_adapter(adapter.clone());
-    let candidate = adapter.candidate(registration).unwrap();
+    let candidate = adapter.candidate(&registration).unwrap();
     let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
     hub.set_checked(&instance.public_id, true).unwrap();
     hub.refresh_inventory(&instance.public_id).await.unwrap();
@@ -4911,7 +4942,13 @@ fn rich_history_blocks_map_to_the_wire() {
                 }],
                 outcome: crate::ToolOutcome::Succeeded,
                 failure_code: None,
-                questions: Vec::new(),
+                questions: vec![crate::ToolQuestionPrompt {
+                    id: "q1".into(),
+                    question: "Pick a color".into(),
+                    header: Some("Color".into()),
+                    options: vec!["Red".into(), "Blue".into()],
+                    multi_select: true,
+                }],
             }),
             crate::HistoryBlock::Notice(crate::NoticeContent {
                 category: crate::NoticeCategory::Retry,
@@ -4944,10 +4981,18 @@ fn rich_history_blocks_map_to_the_wire() {
         blocks[0].content,
         Some(whalerein_proto::content_block::Content::Reasoning(_))
     ));
-    assert!(matches!(
-        blocks[1].content,
-        Some(whalerein_proto::content_block::Content::ToolActivity(_))
-    ));
+    let Some(whalerein_proto::content_block::Content::ToolActivity(activity)) = &blocks[1].content
+    else {
+        panic!("tool activity block");
+    };
+    assert_eq!(activity.questions.len(), 1);
+    let prompt = &activity.questions[0];
+    assert_eq!(prompt.id, "q1");
+    assert_eq!(prompt.question, "Pick a color");
+    assert_eq!(prompt.header.as_deref(), Some("Color"));
+    assert_eq!(prompt.options.len(), 2);
+    assert_eq!(prompt.options[0].label, "Red");
+    assert!(prompt.multi_select);
     assert!(matches!(
         blocks[2].content,
         Some(whalerein_proto::content_block::Content::Notice(_))

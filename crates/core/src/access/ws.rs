@@ -24,6 +24,7 @@ use tokio_tungstenite::{
     connect_async_tls_with_config, connect_async_with_config, Connector, MaybeTlsStream,
 };
 use url::Url;
+use whalerein_endpoint::EndpointError;
 use whalerein_proto::{
     EventEnvelope, HostRequest, HostResult, RequestReceipt, RequestState, RequestStateNotice,
 };
@@ -33,8 +34,6 @@ use super::transport::{self, TransportBudget};
 use super::AccessError;
 use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
 
-/// Public WebSocket path every Access node serves.
-pub const WS_PATH: &str = "/v1/ws";
 /// The one accepted subprotocol version.
 pub const WS_SUBPROTOCOL: &str = "whalerein.v1";
 /// A hard-disconnected device must be observable promptly; the connection
@@ -187,7 +186,7 @@ impl Frame {
 /// Connection settings for the Device WebSocket transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsSettings {
-    /// Absolute `ws://` or `wss://` endpoint including [`WS_PATH`].
+    /// Absolute `ws://` or `wss://` endpoint including [`whalerein_endpoint::WS_PATH`].
     pub endpoint: Url,
     pub ca_pem: Option<Vec<u8>>,
     /// Platform anchors supplied as data when Rust cannot enumerate the
@@ -204,34 +203,13 @@ impl WsSettings {
     /// Derive the WebSocket endpoint from the Access URL.
     ///
     /// The WebSocket listener shares the public origin with HTTPS, so `https`
-    /// becomes `wss` on the same host and port with [`WS_PATH`].
-    pub fn from_access_url(access: &Url) -> Result<Self, AccessError> {
-        let host = access
-            .host_str()
-            .ok_or_else(|| AccessError::protocol("Access URL has no host"))?;
-        if access.username() != "" || access.password().is_some() {
-            return Err(AccessError::protocol(
-                "Access URL must not carry credentials",
-            ));
-        }
-        if access.port() == Some(0) {
-            return Err(AccessError::protocol("Access URL port must not be zero"));
-        }
-        let scheme = match access.scheme() {
-            "https" => "wss",
-            "http" => "ws",
-            other => {
-                return Err(AccessError::protocol(format!(
-                    "unsupported Access URL scheme {other}"
-                )))
-            }
-        };
-        let authority = match access.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        };
-        let endpoint = Url::parse(&format!("{scheme}://{authority}{WS_PATH}"))
-            .map_err(|_| AccessError::protocol("invalid WebSocket endpoint"))?;
+    /// becomes `wss` on the same host and port with [`whalerein_endpoint::WS_PATH`].
+    ///
+    /// The raw URL must name an explicit authority; hostless and
+    /// backslash-ambiguous spellings are rejected before `Url` normalization.
+    pub fn from_access_url(value: &str) -> Result<Self, AccessError> {
+        let endpoint =
+            whalerein_endpoint::websocket_from_access(value).map_err(access_url_error)?;
         Ok(Self {
             endpoint,
             ca_pem: None,
@@ -243,33 +221,12 @@ impl WsSettings {
     }
 
     /// Parse an explicit endpoint. `ws`/`wss` and `http`/`https` are accepted;
-    /// the path is always normalized to [`WS_PATH`].
+    /// the path is always normalized to [`whalerein_endpoint::WS_PATH`].
     pub fn parse(value: &str) -> Result<Self, AccessError> {
-        let mut url =
-            Url::parse(value).map_err(|_| AccessError::protocol("invalid WebSocket endpoint"))?;
-        if url.username() != "" || url.password().is_some() {
-            return Err(AccessError::protocol(
-                "WebSocket URL must not carry credentials",
-            ));
-        }
-        if url.port() == Some(0) {
-            return Err(AccessError::protocol("WebSocket URL port must not be zero"));
-        }
-        let scheme = match url.scheme() {
-            "wss" | "https" => "wss",
-            "ws" | "http" => "ws",
-            _ => return Err(AccessError::protocol("unsupported WebSocket URL scheme")),
-        };
-        if url.host_str().is_none() {
-            return Err(AccessError::protocol("WebSocket URL has no host"));
-        }
-        url.set_scheme(scheme)
-            .map_err(|_| AccessError::protocol("invalid WebSocket scheme"))?;
-        url.set_path(WS_PATH);
-        url.set_query(None);
-        url.set_fragment(None);
+        let endpoint = whalerein_endpoint::normalized_websocket_url(value)
+            .map_err(websocket_endpoint_error)?;
         Ok(Self {
-            endpoint: url,
+            endpoint,
             ca_pem: None,
             platform_roots: None,
             ping_interval: DEFAULT_PING_INTERVAL,
@@ -301,6 +258,28 @@ impl WsSettings {
     fn secure(&self) -> bool {
         self.endpoint.scheme() == "wss"
     }
+}
+
+/// Map one shared endpoint rejection into the Access URL error vocabulary.
+fn access_url_error(error: EndpointError) -> AccessError {
+    AccessError::protocol(match error {
+        EndpointError::MissingHost => "Access URL has no host",
+        EndpointError::Credentials => "Access URL must not carry credentials",
+        EndpointError::ZeroPort => "Access URL port must not be zero",
+        EndpointError::UnsupportedScheme => "unsupported Access URL scheme",
+        _ => "invalid Access URL",
+    })
+}
+
+/// Map one shared endpoint rejection into the WebSocket endpoint vocabulary.
+fn websocket_endpoint_error(error: EndpointError) -> AccessError {
+    AccessError::protocol(match error {
+        EndpointError::MissingHost => "WebSocket URL has no host",
+        EndpointError::Credentials => "WebSocket URL must not carry credentials",
+        EndpointError::ZeroPort => "WebSocket URL port must not be zero",
+        EndpointError::UnsupportedScheme => "unsupported WebSocket URL scheme",
+        _ => "invalid WebSocket endpoint",
+    })
 }
 
 /// Logical delivery class of one received envelope. The class is selected by
@@ -2270,15 +2249,40 @@ mod tests {
     #[test]
     fn ws_settings_reject_zero_port_urls() {
         assert!(WsSettings::parse("wss://access.example.test:0/v1/ws").is_err());
-        assert!(
-            WsSettings::from_access_url(&Url::parse("https://access.example.test:0").unwrap())
-                .is_err()
-        );
+        assert!(WsSettings::from_access_url("https://access.example.test:0").is_err());
         assert!(WsSettings::parse("wss://access.example.test/v1/ws").is_ok());
-        assert!(
-            WsSettings::from_access_url(&Url::parse("https://access.example.test").unwrap())
-                .is_ok()
-        );
+        assert!(WsSettings::from_access_url("https://access.example.test").is_ok());
+    }
+
+    #[test]
+    fn ws_settings_reject_hostless_and_backslash_authorities() {
+        for value in [
+            "ws:///relay.example.test/v1/ws",
+            "wss:///relay.example.test",
+            "ws://\\relay.example.test/v1/ws",
+            "ws://\\@evil.example/v1/ws",
+            "wss://relay.example.test\\path",
+            "wss://relay.example.test\t/v1/ws",
+        ] {
+            assert!(
+                WsSettings::parse(value).is_err(),
+                "accepted ambiguous WebSocket endpoint {value:?}"
+            );
+        }
+        for value in [
+            "https:///access.example.test",
+            "https://\\access.example.test",
+            "https://\\@evil.example",
+            "https://access.example.test\\path",
+            "https://access.example.test\t",
+        ] {
+            assert!(
+                WsSettings::from_access_url(value).is_err(),
+                "accepted ambiguous Access URL {value:?}"
+            );
+        }
+        assert!(WsSettings::parse("wss://relay.example.test").is_ok());
+        assert!(WsSettings::parse("ws://relay.example.test:8443/v1/ws").is_ok());
     }
 
     /// A sink that never becomes ready, standing in for a peer that stopped
@@ -3888,22 +3892,16 @@ mod tests {
     #[tokio::test]
     async fn settings_and_idle_lane_helpers_cover_derived_endpoints_and_fail_closed() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let http = Url::parse("http://access.test:8080/some/path").expect("url");
-        let settings = WsSettings::from_access_url(&http).expect("http settings");
+        let http = "http://access.test:8080/some/path";
+        let settings = WsSettings::from_access_url(http).expect("http settings");
         assert_eq!(settings.endpoint.as_str(), "ws://access.test:8080/v1/ws");
         assert!(!settings.secure());
         assert!(settings.client_config().is_ok());
-        let secure = WsSettings::from_access_url(&Url::parse("https://access.test").expect("url"))
-            .expect("https settings");
+        let secure = WsSettings::from_access_url("https://access.test").expect("https settings");
         assert_eq!(secure.endpoint.as_str(), "wss://access.test/v1/ws");
         assert!(secure.secure());
-        assert!(
-            WsSettings::from_access_url(&Url::parse("ftp://access.test").expect("url")).is_err()
-        );
-        assert!(WsSettings::from_access_url(
-            &Url::parse("https://user:password@access.test").expect("url")
-        )
-        .is_err());
+        assert!(WsSettings::from_access_url("ftp://access.test").is_err());
+        assert!(WsSettings::from_access_url("https://user:password@access.test").is_err());
 
         let client = Arc::new(DeviceWsClient::with_diagnostics(
             test_settings(),

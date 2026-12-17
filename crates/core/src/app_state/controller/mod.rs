@@ -203,9 +203,33 @@ impl Shared {
         session: &SessionRef,
         change: impl FnOnce(&mut crate::app_state::stores::conversation::ConversationStore),
     ) -> bool {
+        self.update_conversation_inner(generation, session, true, change)
+    }
+
+    /// Apply a conversation-only update (draft/history/failed open setup) that
+    /// does not yet make the conversation authoritative for the session list.
+    pub(super) fn update_conversation_quiet(
+        &self,
+        generation: u64,
+        session: &SessionRef,
+        change: impl FnOnce(&mut crate::app_state::stores::conversation::ConversationStore),
+    ) -> bool {
+        self.update_conversation_inner(generation, session, false, change)
+    }
+
+    fn update_conversation_inner(
+        &self,
+        generation: u64,
+        session: &SessionRef,
+        sync_session_list: bool,
+        change: impl FnOnce(&mut crate::app_state::stores::conversation::ConversationStore),
+    ) -> bool {
         let (applied, snapshots) = self.mutate(|state| {
             if state.conversation.is_current(generation, session) {
                 change(&mut state.conversation);
+                if sync_session_list {
+                    sync_conversation_session_list(state, session);
+                }
                 true
             } else {
                 false
@@ -1044,10 +1068,7 @@ pub(super) fn sync_session_list_from_conversation(
 ) {
     let needs_confirmation = conv.approvals.iter().any(|approval| approval.actionable)
         || conv.questions.batches.iter().any(|batch| batch.answerable);
-    let queued_prompts = conv
-        .queue
-        .as_ref()
-        .map_or(0, |queue| queue.items.len() as u32);
+    let queued_prompts = conv.queue.as_ref().map(|queue| queue.items.len() as u32);
     state.session_list.sync_live_status(
         &session.host_id,
         &session.session_id,
@@ -1055,6 +1076,16 @@ pub(super) fn sync_session_list_from_conversation(
         conv.running,
         queued_prompts,
     );
+}
+
+/// Project the open conversation's live state into the surrounding session
+/// list. An unloaded queue keeps the Host-known count instead of reporting 0.
+pub(super) fn sync_conversation_session_list(state: &mut AppState, session: &SessionRef) {
+    if state.conversation.session() != Some(session) {
+        return;
+    }
+    let conv = state.conversation.snapshot();
+    sync_session_list_from_conversation(state, session, &conv);
 }
 
 #[cfg(test)]

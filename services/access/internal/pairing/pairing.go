@@ -18,7 +18,6 @@ import (
 	"io"
 	"log/slog"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +25,7 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/proto"
 )
@@ -147,10 +147,8 @@ func pairingStatus(request *whalereinv1.PairingClaimRequest, hostID string, expi
 	}
 }
 
-var hostGrantIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-
 func validHostGrantID(value string) bool {
-	return value == "" || hostGrantIDPattern.MatchString(value)
+	return value == "" || identifier.ValidGrantID(value)
 }
 
 type Service struct {
@@ -237,7 +235,10 @@ func HashInvitationToken(token string) []byte {
 // CreateInvitation creates a one-time token bound to one host. The database
 // stores only SHA-256(token).
 func (s *Service) CreateInvitation(ctx context.Context, hostID string) (*whalereinv1.PairingInvitation, error) {
-	if strings.TrimSpace(hostID) == "" {
+	// A Host id embedded in channels and the Host bearer credential must be
+	// routable; refuse anything outside the shared routing alphabet here too,
+	// so direct callers cannot create an invitation the Host can never claim.
+	if !identifier.ValidHostID(hostID) {
 		return nil, ErrInvalidClaim
 	}
 	if _, err := s.store.GetHost(ctx, hostID); err != nil {
@@ -303,7 +304,9 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 	if request == nil {
 		return nil, ErrInvalidClaim
 	}
-	if (scope == nil && request.GetToken() == "") || len(request.Token) > 4096 || request.GetClaimId() == "" || len(request.ClaimId) > 128 || request.GetDeviceId() == "" || len(request.DeviceId) > 128 || len(request.HandshakeMessage) > 64*1024 {
+	if (scope == nil && request.GetToken() == "") || len(request.Token) > 4096 ||
+		request.GetClaimId() == "" || len(request.ClaimId) > 128 ||
+		!identifier.ValidDeviceID(request.GetDeviceId()) || len(request.HandshakeMessage) > 64*1024 {
 		return nil, ErrInvalidClaim
 	}
 	if request.GetProtocolVersion() != s.cfg.ProtocolVersion {

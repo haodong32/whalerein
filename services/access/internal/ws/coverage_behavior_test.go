@@ -177,6 +177,23 @@ func TestPublisherArgumentValidation(t *testing.T) {
 	if err := server.PublishRequestReceipt(ctx, "h", "d", &whalereinv1.RequestReceipt{RequestId: "r"}); err != nil {
 		t.Fatalf("valid receipt error = %v", err)
 	}
+	for _, requestID := range []string{"req/1", "req+1", "req#1", "req*1"} {
+		if err := server.PublishRequestReceipt(ctx, "h", "d", &whalereinv1.RequestReceipt{RequestId: requestID}); err != nil {
+			t.Fatalf("receipt request id %q = %v", requestID, err)
+		}
+		if err := server.PublishRequestState(ctx, "h", "d", &whalereinv1.RequestState{RequestId: requestID}); err != nil {
+			t.Fatalf("state request id %q = %v", requestID, err)
+		}
+	}
+	if err := server.PublishRequestReceipt(ctx, "h:1", "d", &whalereinv1.RequestReceipt{RequestId: "r"}); !errors.Is(err, ErrInvalidChannel) {
+		t.Fatalf("receipt colon Host id accepted: %v", err)
+	}
+	if err := server.PublishRequestReceipt(ctx, "h", "d+1", &whalereinv1.RequestReceipt{RequestId: "r"}); !errors.Is(err, ErrInvalidChannel) {
+		t.Fatalf("receipt delimiter Device id accepted: %v", err)
+	}
+	if err := server.PublishRequestReceipt(ctx, "h", "d", &whalereinv1.RequestReceipt{RequestId: "bad|id"}); !errors.Is(err, ErrInvalidChannel) {
+		t.Fatalf("receipt pipe request id accepted: %v", err)
+	}
 	if err := server.PublishRequestState(ctx, "h", "d", nil); !errors.Is(err, ErrInvalidChannel) {
 		t.Fatalf("nil state error = %v", err)
 	}
@@ -189,8 +206,42 @@ func TestPublisherArgumentValidation(t *testing.T) {
 	if err := server.PublishRequestStateError(ctx, "h", "d", "r", 404, ReplyHint{}); err != nil {
 		t.Fatalf("state error reply = %v", err)
 	}
-	if err := server.PublishHeartbeatAck(ctx, "h", "d", "bad/id"); !errors.Is(err, ErrInvalidChannel) {
-		t.Fatalf("heartbeat ack ids error = %v", err)
+	// request_id is the frame correlation, not a channel segment: opaque
+	// request ids keep the channel punctuation ("/", "#", "+", "*").
+	for _, requestID := range []string{"r", "req/1", "req+1", "req#1", "req*1"} {
+		if err := server.PublishHeartbeatAck(ctx, "h", "d", requestID); err != nil {
+			t.Fatalf("heartbeat ack id %q = %v", requestID, err)
+		}
+		if err := server.PublishHeartbeatAckStatus(ctx, "h", "d", requestID, 404, ReplyHint{}); err != nil {
+			t.Fatalf("heartbeat status id %q = %v", requestID, err)
+		}
+		if err := server.PublishRequestStateError(ctx, "h", "d", requestID, 409, ReplyHint{}); err != nil {
+			t.Fatalf("state error id %q = %v", requestID, err)
+		}
+		if err := server.PublishRequestReceiptError(ctx, "h", "d", requestID, 503, ReplyHint{}); err != nil {
+			t.Fatalf("receipt error id %q = %v", requestID, err)
+		}
+	}
+	// Host and Device ids are channel segments, so channel delimiters and the
+	// bearer colon remain rejected there.
+	for _, tc := range []struct {
+		name, hostID, deviceID, requestID string
+	}{
+		{"host plus", "h+1", "d", "r"},
+		{"host slash", "h/1", "d", "r"},
+		{"host colon", "h:1", "d", "r"},
+		{"device plus", "h", "d+1", "r"},
+		{"device hash", "h", "d#1", "r"},
+		{"request pipe", "h", "d", "bad|id"},
+		{"request space", "h", "d", "bad id"},
+	} {
+		if err := server.PublishHeartbeatAck(ctx, tc.hostID, tc.deviceID, tc.requestID); !errors.Is(err, ErrInvalidChannel) {
+			t.Fatalf("%s accepted: %v", tc.name, err)
+		}
+	}
+	// A device id is not part of the Host bearer, so ':' stays valid there.
+	if err := server.PublishHeartbeatAck(ctx, "h", "d:1", "req/1"); err != nil {
+		t.Fatalf("device colon + opaque request id = %v", err)
 	}
 	if err := server.PublishHeartbeatAck(ctx, "h", "d", "r"); err != nil {
 		t.Fatalf("heartbeat ack = %v", err)

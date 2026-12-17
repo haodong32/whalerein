@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
@@ -25,8 +24,8 @@ func (s *Server) handleSelfStatus(w http.ResponseWriter, r *http.Request, params
 		return
 	}
 	hostID := params["host_id"]
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validHostIDPath(hostID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	limit := s.deps.SelfStatusMaxBytes

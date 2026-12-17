@@ -10,6 +10,7 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -42,6 +43,9 @@ func pairingPrologueHash(tokenHash []byte) string {
 // ClaimCloud reuses the invitation proof and activation machinery after the
 // external account service verifies the portable authorization independently.
 func (s *Service) ClaimCloud(ctx context.Context, request *whalereinv1.PairingClaimRequest, scope CloudScope) (*whalereinv1.PairingClaimResponse, error) {
+	if !identifier.ValidHostID(scope.HostID) || !identifier.ValidDeviceID(scope.DeviceID) {
+		return nil, ErrInvalidClaim
+	}
 	if request.GetToken() != "" || request.GetClaimId() != scope.OperationID || request.GetDeviceId() != scope.DeviceID {
 		return nil, ErrInvalidClaim
 	}

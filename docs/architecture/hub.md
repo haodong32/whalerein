@@ -216,9 +216,10 @@ with the native clients.
 
 The tray starts the transport when `WHALEREIN_HUB_HOST_ID` and
 `WHALEREIN_HUB_WS_URL=wss://access.example.com/v1/ws` are set (optional
-`WHALEREIN_HUB_WS_USER`, `WHALEREIN_HUB_WS_PASSWORD`, `WHALEREIN_HUB_WS_CA` for TLS;
-`WHALEREIN_HUB_ACCESS` requests signed Access invitations instead of local
-Standalone ones).
+`WHALEREIN_HUB_WS_USER`, `WHALEREIN_HUB_WS_PASSWORD`, `WHALEREIN_HUB_WS_CA` for TLS).
+Standalone pairing additionally requires `WHALEREIN_HUB_ACCESS` (the Access base
+URL) and a configured relay; without them the Hub refuses to begin pairing
+instead of minting an unusable local link.
 
 ## Presence and Standalone owner actions
 
@@ -250,7 +251,10 @@ The Host persists `agent_count`, `connected_clients`, `summary_at_unix_ms` and
 monotonic across restarts. Access and Central evaluate freshness using their own
 observation clocks.
 
-Standalone invitations are minted locally. Only a verified Noise `FINISH`
+Standalone pairing invitations are requested from the configured Access relay
+(`WHALEREIN_HUB_ACCESS`); the Hub refuses to begin pairing when that
+provisioning is absent, so it never displays a local invitation that current
+clients cannot redeem. Only a verified Noise `FINISH`
 creates a pending request in `standalone_claims` (storing scoped IDs, public
 key, credential/FINISH/invitation hashes, device name/platform, expiry, state,
 grant ID and generation). The owner reviews device-reported name, OS and key

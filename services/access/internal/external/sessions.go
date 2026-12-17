@@ -1,6 +1,7 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"google.golang.org/protobuf/proto"
@@ -25,8 +27,11 @@ const MaxDeviceSessionLifetime = 5 * time.Minute
 // MaxSessionPermitBytes bounds one presented permit before decoding.
 const MaxSessionPermitBytes = 8 << 10
 
+// sessionField covers the remaining bounded authorization metadata fields
+// (authorization, workspace, region, revision and environment identifiers).
+// Routing identifiers (host_id, device_id) and session ids use the shared
+// contract in internal/identifier.
 var sessionField = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-var sessionIDField = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
 
 type DeviceSessionStore interface {
 	AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error
@@ -34,6 +39,21 @@ type DeviceSessionStore interface {
 	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
 	DeviceSessionPairingStatus(context.Context, store.DeviceSession, string, string) (string, error)
 	DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error)
+}
+
+// DeviceSessionPairingOutcomeReader is the extended reader that returns the
+// committed Host-owned grant identity with a ready pairing outcome. Older
+// stores implement only DeviceSessionStore; the service falls back to the
+// state-only read for them.
+type DeviceSessionPairingOutcomeReader interface {
+	DeviceSessionPairingOutcome(context.Context, store.DeviceSession, string, string) (store.DeviceSessionPairing, error)
+}
+
+// PairingStatus is the authenticated pairing outcome surfaced to the Device.
+// GrantID is empty unless State is "ready".
+type PairingStatus struct {
+	State   string
+	GrantID string
 }
 
 // RevocationFreshness reports whether the local revocation cursor is current
@@ -69,14 +89,17 @@ func (s *Service) VerifySessionPermit(token string, now time.Time) (store.Device
 		return store.DeviceSession{}, err
 	}
 	id := a.GetOperationId()
-	if !sessionIDField.MatchString(id) {
+	if !identifier.ValidSessionID(id) {
 		return store.DeviceSession{}, ErrAuthorizationMismatch
 	}
 	for _, field := range []string{a.AuthorizationId, a.WorkspaceId, a.RegionId,
-		a.DeviceId, a.EnrollmentRevision, a.Precondition} {
+		a.EnrollmentRevision, a.Precondition} {
 		if !sessionField.MatchString(field) {
 			return store.DeviceSession{}, ErrAuthorizationMismatch
 		}
+	}
+	if !identifier.ValidDeviceID(a.DeviceId) {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
 	}
 	revision, err := strconv.ParseInt(a.ExpectedRevision, 10, 64)
 	issuedAt := time.UnixMilli(a.IssuedAtUnixMs)
@@ -109,19 +132,12 @@ func (s *Service) RevokeDeviceSession(ctx context.Context, id string, revision i
 	if s.deviceSessions == nil || s.sessionEnforcer == nil {
 		return ErrEnforcementUnavailable
 	}
-	if !sessionIDField.MatchString(id) || revision <= 0 {
+	if !identifier.ValidSessionID(id) || revision <= 0 {
 		return ErrAuthorizationMismatch
 	}
 	if err := s.deviceSessions.RevokeDeviceSession(ctx, id, revision); err != nil {
 		return mapStoreError(err)
 	}
-	s.proofMu.Lock()
-	for scope := range s.sessionProofs {
-		if scope.sessionID == id {
-			delete(s.sessionProofs, scope)
-		}
-	}
-	s.proofMu.Unlock()
 	if err := s.sessionEnforcer.EndDeviceSession(ctx, id); err != nil {
 		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
 	}
@@ -173,9 +189,10 @@ func WithDeviceSessionCredential(ctx context.Context, credential string) context
 // App-session permits across Access (WebSocket auth, device HTTP routes,
 // Cloud pairing, pairing status, session proofs and authority relays).
 //
-// It enforces local revocation cursor freshness, reuses an already-admitted
-// session on a digest cache hit, and on a cache miss verifies the signed permit
-// against the pinned Cloud key and persists it through AdmitDeviceSession.
+// It enforces local revocation cursor freshness, verifies the signed permit
+// against the pinned Cloud key currently configured on this node, reuses an
+// already-admitted session on a digest cache hit, and persists the verified
+// claims through AdmitDeviceSession only on a cache miss.
 func (s *Service) AdmitSessionPermit(ctx context.Context, token string) (store.DeviceSession, error) {
 	digest, err := PermitDigest(token)
 	if err != nil {
@@ -194,9 +211,25 @@ func (s *Service) admitSessionPermit(ctx context.Context, credential string, dig
 	if s.revocationFreshness != nil && !s.revocationFreshness.Fresh(now) {
 		return store.DeviceSession{}, ErrEnforcementUnavailable
 	}
+	if credential == "" {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
+	// Verify the presented permit against the trust currently configured on
+	// this node before consulting the local cache. A cached admission row only
+	// saves the write; it can never substitute for the signature, issuer,
+	// audience, region, environment, authority-revision and time-window
+	// validation when pinned keys or serving scope changed since it was written.
+	verified, err := s.VerifySessionPermit(credential, now)
+	if err != nil {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
 	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
 	if err == nil {
-		if s.trust.SessionAuthorityRevision != "" && permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
+		if !sameAdmittedSession(permission, verified) {
+			// A digest hit whose stored claims disagree with the permit that
+			// just verified is inconsistent state: fail closed rather than
+			// serving stale or mixed scope. A renewal changes the credential
+			// digest, so it takes the cache-miss path below.
 			return store.DeviceSession{}, ErrAuthorizationMismatch
 		}
 		return permission, nil
@@ -207,13 +240,6 @@ func (s *Service) admitSessionPermit(ctx context.Context, credential string, dig
 	if !errors.Is(err, store.ErrNotFound) {
 		return store.DeviceSession{}, mapStoreError(err)
 	}
-	if credential == "" {
-		return store.DeviceSession{}, ErrAuthorizationMismatch
-	}
-	verified, err := s.VerifySessionPermit(credential, now)
-	if err != nil {
-		return store.DeviceSession{}, ErrAuthorizationMismatch
-	}
 	if err := s.deviceSessions.AdmitDeviceSession(ctx, verified, now); err != nil {
 		if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
 			return store.DeviceSession{}, ErrAuthorizationMismatch
@@ -223,17 +249,58 @@ func (s *Service) admitSessionPermit(ctx context.Context, credential string, dig
 	return verified, nil
 }
 
-func (s *Service) DeviceSessionPairingStatus(ctx context.Context, credential, hostID, claimID string) (string, error) {
+// sameAdmittedSession reports whether a cached admission row describes exactly
+// the permit that was just verified against the current trust. The cache is
+// keyed by the canonical credential digest, so a legitimate hit persists the
+// same claims; any disagreement is stale or inconsistent state and must not be
+// admitted.
+func sameAdmittedSession(cached, verified store.DeviceSession) bool {
+	return cached.ID == verified.ID &&
+		cached.WorkspaceID == verified.WorkspaceID &&
+		cached.RegionID == verified.RegionID &&
+		cached.DeviceID == verified.DeviceID &&
+		cached.KeyFingerprint == verified.KeyFingerprint &&
+		cached.AuthorityRevision == verified.AuthorityRevision &&
+		cached.Revision == verified.Revision &&
+		cached.ExpiresAt.UnixMilli() == verified.ExpiresAt.UnixMilli() &&
+		bytes.Equal(cached.ProofPublicKey, verified.ProofPublicKey)
+}
+
+// DeviceSessionPairingOutcome admits the regional permit and returns the
+// pairing state plus the committed Host-owned grant identity once the outcome
+// is ready.
+func (s *Service) DeviceSessionPairingOutcome(ctx context.Context, credential, hostID, claimID string) (PairingStatus, error) {
 	if s.deviceSessions == nil {
-		return "", ErrEnforcementUnavailable
+		return PairingStatus{}, ErrEnforcementUnavailable
 	}
 	permission, err := s.AdmitSessionPermit(ctx, credential)
 	if err != nil {
-		return "", err
+		return PairingStatus{}, err
 	}
 	if permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
-		return "", ErrAuthorizationMismatch
+		return PairingStatus{}, ErrAuthorizationMismatch
+	}
+	if detailed, ok := s.deviceSessions.(DeviceSessionPairingOutcomeReader); ok {
+		outcome, err := detailed.DeviceSessionPairingOutcome(ctx, permission, hostID, claimID)
+		if err != nil {
+			return PairingStatus{}, mapStoreError(err)
+		}
+		grantID := ""
+		if outcome.State == "ready" {
+			grantID = outcome.GrantID
+		}
+		return PairingStatus{State: outcome.State, GrantID: grantID}, nil
 	}
 	status, err := s.deviceSessions.DeviceSessionPairingStatus(ctx, permission, hostID, claimID)
-	return status, mapStoreError(err)
+	if err != nil {
+		return PairingStatus{}, mapStoreError(err)
+	}
+	return PairingStatus{State: status}, nil
+}
+
+// DeviceSessionPairingStatus returns only the pairing state for callers that
+// do not need the committed Host-owned grant identity.
+func (s *Service) DeviceSessionPairingStatus(ctx context.Context, credential, hostID, claimID string) (string, error) {
+	outcome, err := s.DeviceSessionPairingOutcome(ctx, credential, hostID, claimID)
+	return outcome.State, err
 }

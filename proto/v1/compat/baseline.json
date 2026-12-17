@@ -8255,6 +8255,14 @@
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "questions",
+          "name": "questions",
+          "number": 9,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.QuestionItem"
         }
       ]
     },

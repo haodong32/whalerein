@@ -21,7 +21,7 @@ func TestCredentialReplacementRejectsBadRequests(t *testing.T) {
 	path := "/v1/enrollments/hosts/host-1/credential"
 	proof := map[string]string{HostProofHeader: hostProofHeader(t, "host-1"), "Content-Type": "application/json"}
 
-	if recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/bad!/credential", nil, proof); recorder.Code != http.StatusBadRequest {
+	if recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/bad%7Cid/credential", nil, proof); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for an invalid Host id, got %d", recorder.Code)
 	}
 	if recorder := doRequest(t, server.PublicHandler(), http.MethodPost, path, []byte("{}"),
@@ -69,7 +69,7 @@ func TestHostEnrollmentProofStatusRejectsInvalidHostAndMapsErrors(t *testing.T) 
 	fake := &fakeExternal{hostStatusErr: external.ErrAuthorizationMismatch}
 	server := newExternalFixture(t, fake)
 	proof := map[string]string{HostProofHeader: hostProofHeader(t, "host-1")}
-	if recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/hosts/bad!/enrollment", nil, proof); recorder.Code != http.StatusBadRequest {
+	if recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/hosts/bad%7Cid/enrollment", nil, proof); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for an invalid Host id, got %d", recorder.Code)
 	}
 	if recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/hosts/host-1/enrollment", nil, proof); recorder.Code != http.StatusForbidden {
@@ -97,7 +97,7 @@ func TestOperationStatusEndpointServesSuccessAndRejectsBadRequests(t *testing.T)
 	if recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/operations/op-1", nil, nil); recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without the admin bearer, got %d", recorder.Code)
 	}
-	if recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/operations/bad!", nil, admin); recorder.Code != http.StatusBadRequest {
+	if recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/operations/bad%7Cid", nil, admin); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for an invalid operation id, got %d", recorder.Code)
 	}
 }

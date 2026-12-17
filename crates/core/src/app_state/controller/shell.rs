@@ -714,7 +714,10 @@ impl AppController {
     }
 
     pub(super) async fn connect_cloud(&self, host_id: &str) -> AppResult<()> {
-        if host_id.is_empty() || host_id.len() > 512 || host_id.chars().any(char::is_control) {
+        // Reject an un-routable Host identity before starting a connect that
+        // Access could never admit. The bound is the one shared contract
+        // (200 bytes, routing alphabet, path safe), not a local heuristic.
+        if whalerein_proto::validate_id(whalerein_proto::IdKind::Host, host_id).is_err() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let token = self.shared.mutate_mut(|state| {

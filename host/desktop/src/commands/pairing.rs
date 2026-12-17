@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 #[tauri::command]
 pub fn decide_pairing<R: tauri::Runtime>(
@@ -27,6 +28,8 @@ pub async fn begin_standalone_pairing<R: tauri::Runtime>(
 ) -> Result<PairingView, CommandError> {
     let access = std::env::var("WHALEREIN_HUB_ACCESS")
         .ok()
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
         .map(|url| (url, std::env::var("WHALEREIN_HUB_HOST_ID").ok()));
     begin_pairing(app, state, access).await
 }
@@ -36,79 +39,71 @@ pub(crate) async fn begin_pairing<R: tauri::Runtime>(
     state: State<'_, AppState>,
     access: Option<(String, Option<String>)>,
 ) -> Result<PairingView, CommandError> {
-    let hub = state.hub()?;
+    state.hub()?;
     if !state.is_standalone_mode() {
         return Err("Standalone pairing requires Standalone mode".into());
     }
-    if let Some((access_url, host_id)) = access {
-        let runtime = state.runtime()?;
-        runtime.router()?;
-        let host_id = crate::runtime::resolve_host_id(host_id, &runtime.installation_id())
-            .ok_or_else(|| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
-        let identity = state
-            .identity()
-            .ok_or_else(|| "the Host identity is unavailable".to_string())?;
-        let invitation = whalerein_hub::transport::access::AccessClient::new(access_url)
-            .create_pairing_invitation(&host_id, &identity)
-            .await
-            .map_err(|_| CommandError {
-                code: "unavailable",
-                message: "Access could not create the pairing invitation.".into(),
-            })?;
-        replace_pending_pairing(
-            &state,
-            Some(crate::state::PendingPairing {
-                expires_at_unix_ms: invitation.expires_at_unix_ms,
-                local_invitation_id: None,
-            }),
-        );
-        notify_changed(&app);
-        return Ok(PairingView {
-            invitation: invitation.pairing_uri,
-            fingerprint: identity.fingerprint(),
-            expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
+    // Only Access-issued invitations are redeemable by current devices: their
+    // URI carries the Access, Host and single-use pairing token. The legacy
+    // local ``invitation``/``secret`` link has no client parser and no
+    // production redemption path, so refuse instead of displaying a dead QR.
+    let Some((access_url, host_id)) = access else {
+        return Err(CommandError {
+            code: "unavailable",
+            message: "Standalone pairing requires Access. Start WhaleRein Hub with WHALEREIN_HUB_ACCESS set to your Access URL and configure the relay in Advanced, then try again.".into(),
         });
-    }
-    let invitation =
-        hub.create_pairing_invitation(Rights::FULL, std::time::Duration::from_secs(600))?;
-    let value = format!(
-        "whalerein://pair?invitation={}&secret={}",
-        invitation.invitation_id,
-        invitation.secret()
-    );
-    let fingerprint = state
-        .identity()
-        .ok_or_else(|| "the Host identity is unavailable".to_string())?
-        .fingerprint();
-    let view = PairingView {
-        invitation: value,
-        fingerprint,
-        expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
     };
-    replace_pending_pairing(
-        &state,
-        Some(crate::state::PendingPairing {
-            expires_at_unix_ms: invitation.expires_at_unix_ms,
-            local_invitation_id: Some(invitation.invitation_id),
-        }),
-    );
+    let runtime = state.runtime()?;
+    runtime.router().map_err(|_| CommandError {
+        code: "unavailable",
+        message: "Standalone pairing requires a configured relay. Set the relay address in Advanced, then try again.".into(),
+    })?;
+    let host_id = crate::runtime::resolve_host_id(host_id, &runtime.installation_id())
+        .ok_or_else(|| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
+    let identity = state
+        .identity()
+        .ok_or_else(|| "the Host identity is unavailable".to_string())?;
+    state.clear_pending_pairing();
+    let invitation = whalerein_hub::transport::access::AccessClient::new(access_url)
+        .create_pairing_invitation(&host_id, &identity)
+        .await
+        .map_err(|_| CommandError {
+            code: "unavailable",
+            message: "Access could not create the pairing invitation.".into(),
+        })?;
+    // Capture the claims that already existed when this invitation was minted.
+    // The device cannot have scanned the new invitation yet, so any claim
+    // visible now predates it and must not terminate the new attempt. A claim
+    // that appears after this snapshot is the only kind that can belong to the
+    // new invitation (event-ordering guard; see `PendingPairing`).
+    let pre_mint_claim_ids = pending_claim_ids(state.inner());
+    *state
+        .pending_pairing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(crate::state::PendingPairing {
+        expires_at_unix_ms: invitation.expires_at_unix_ms,
+        paired: None,
+        pre_mint_claim_ids,
+    });
     notify_changed(&app);
-    Ok(view)
+    Ok(PairingView {
+        invitation: invitation.pairing_uri,
+        fingerprint: identity.fingerprint(),
+        expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
+    })
 }
 
-fn replace_pending_pairing(state: &AppState, next: Option<crate::state::PendingPairing>) {
-    let previous = {
-        let mut pending = state
-            .pending_pairing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::replace(&mut *pending, next)
-    };
-    if let Some(invitation_id) = previous.and_then(|pending| pending.local_invitation_id) {
-        if let Ok(hub) = state.hub() {
-            let _ = hub.cancel_pairing_invitation(&invitation_id);
-        }
-    }
+fn pending_claim_ids(state: &AppState) -> BTreeSet<String> {
+    state
+        .owner_view()
+        .map(|snapshot| {
+            snapshot
+                .pairing_requests
+                .iter()
+                .map(|request| request.claim_id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -116,7 +111,7 @@ pub fn cancel_standalone_pairing<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
-    replace_pending_pairing(&state, None);
+    state.clear_pending_pairing();
     notify_changed(&app);
     Ok(())
 }
@@ -127,24 +122,44 @@ pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
         .pending_pairing
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match pending.as_ref().map(|entry| entry.expires_at_unix_ms) {
-        None => PairingStatus {
+    let Some(entry) = pending.as_ref() else {
+        return PairingStatus {
             state: "idle".to_string(),
             detail: None,
-        },
-        Some(expires_at) => {
-            if expires_at <= whalerein_hub::util::now_unix_ms() {
-                PairingStatus {
-                    state: "expired".to_string(),
-                    detail: Some("The invitation expired; create a new one.".to_string()),
-                }
-            } else {
-                PairingStatus {
-                    state: "waiting".to_string(),
-                    detail: None,
-                }
-            }
+        };
+    };
+    // A committed owner approval is terminal: it outlives the invitation
+    // deadline so the window can report the pairing even if the device commits
+    // at the expiry boundary.
+    if let Some(paired) = &entry.paired {
+        return PairingStatus {
+            state: "paired".to_string(),
+            detail: Some(paired_detail(paired)),
+        };
+    }
+    if entry.expires_at_unix_ms <= whalerein_hub::util::now_unix_ms() {
+        PairingStatus {
+            state: "expired".to_string(),
+            detail: Some("The invitation expired; create a new one.".to_string()),
         }
+    } else {
+        PairingStatus {
+            state: "waiting".to_string(),
+            detail: None,
+        }
+    }
+}
+
+fn paired_detail(outcome: &crate::state::PairedOutcome) -> String {
+    let name = outcome
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (name, outcome.device_id.as_deref()) {
+        (Some(name), _) => format!("The Host activated access for {name}."),
+        (None, Some(device_id)) => format!("The Host activated access for device {device_id}."),
+        (None, None) => "The Host activated access for the device.".to_string(),
     }
 }
 

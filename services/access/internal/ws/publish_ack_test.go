@@ -293,3 +293,124 @@ func TestPrincipalCapIsKeyedByTheAuthenticatedIdentity(t *testing.T) {
 		t.Fatal("a Host and a Device shared one principal key")
 	}
 }
+
+// waitForHostRequestDeliver reads frames until the server delivers a Host
+// request on the shared Host request channel.
+func waitForHostRequestDeliver(t *testing.T, socket *websocket.Conn, timeout time.Duration) (Frame, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		_, raw, err := socket.Read(ctx)
+		if err != nil {
+			return Frame{}, false
+		}
+		frame, decodeErr := Decode(raw, MaxFrameSize)
+		if decodeErr != nil {
+			continue
+		}
+		if frame.Type == TypeDeliver && frame.Channel == "host/h/request" {
+			return frame, true
+		}
+	}
+}
+
+// A closed socket can linger in the channel map until its read loop finishes
+// teardown. It is not a receiver, so a reliable publish must wait for the
+// reconnecting Host instead of failing immediately.
+func TestPublishAcknowledgedWaitsPastAClosedTrackedSubscriber(t *testing.T) {
+	server, url := publishAckServer(t)
+
+	dead := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 1, server.Epoch())
+	dead.server = server
+	close(dead.closed)
+	server.registry.mu.Lock()
+	server.registry.conns[dead] = struct{}{}
+	server.registry.addChannelLocked(dead, "host/h/request")
+	server.registry.notifySubscribersLocked()
+	server.registry.mu.Unlock()
+
+	published := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		published <- server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
+	}()
+
+	// Give a broken implementation time to fail fast on the closed subscriber
+	// before the replacement Host connects.
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case ok := <-published:
+		t.Fatalf("PublishAcknowledged returned %v before a live Host connected", ok)
+	default:
+	}
+
+	socket := dial(t, url, "host:h:host-credential")
+	deliver, ok := waitForHostRequestDeliver(t, socket, 2*time.Second)
+	if !ok {
+		t.Fatal("the replacement Host did not receive the Host request")
+	}
+	writeFrame(t, socket, Frame{Type: TypeAck, MessageID: deliver.MessageID})
+
+	select {
+	case ok := <-published:
+		if !ok {
+			t.Fatal("an acknowledged publish to the replacement Host reported failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PublishAcknowledged did not complete after the replacement Host acknowledged")
+	}
+}
+
+// With only a closed subscriber and no replacement, the publish waits until the
+// context deadline instead of treating the closed socket as a receiver.
+func TestPublishAcknowledgedWaitsOutContextForAClosedSubscriber(t *testing.T) {
+	server, _ := publishAckServer(t)
+
+	dead := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 1, server.Epoch())
+	dead.server = server
+	close(dead.closed)
+	server.registry.mu.Lock()
+	server.registry.conns[dead] = struct{}{}
+	server.registry.addChannelLocked(dead, "host/h/request")
+	server.registry.notifySubscribersLocked()
+	server.registry.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
+		t.Fatal("a publish with only a closed subscriber reported success")
+	}
+	if elapsed := time.Since(start); elapsed < 200*time.Millisecond {
+		t.Fatalf("publish returned after %v; a closed subscriber was treated as a receiver", elapsed)
+	}
+}
+
+// HostConnections reports every live Host connection oldest to newest and
+// excludes sockets that are already closed but not yet removed.
+func TestHostConnectionsReturnsEveryLiveConnectionOldestFirst(t *testing.T) {
+	older := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 1, "e")
+	newer := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 2, "e")
+	closedNewest := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 3, "e")
+	close(closedNewest.closed)
+	other := registryTestConn(Principal{Kind: KindHost, HostID: "h-other"}, 4, "e")
+	registry := &Registry{conns: map[*Conn]struct{}{
+		older: {}, newer: {}, closedNewest: {}, other: {},
+	}}
+
+	connections := registry.HostConnections("h")
+	if len(connections) != 2 || connections[0].Ref.ID != 1 || connections[1].Ref.ID != 2 {
+		t.Fatalf("HostConnections = %+v, want live IDs 1,2 oldest first", connections)
+	}
+	for _, connection := range connections {
+		if connection.ClientID != "host:h" {
+			t.Fatalf("HostConnections client id = %q, want host:h", connection.ClientID)
+		}
+	}
+	scope, ok := registry.HostScopeConnection("h")
+	if !ok || scope.Ref.ID != newer.id {
+		t.Fatalf("HostScopeConnection = %+v, %v; want newest live id %d", scope, ok, newer.id)
+	}
+}

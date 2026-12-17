@@ -159,6 +159,18 @@ test('AC-05/23 Session expiry preserves enabled Agents on state event', async (t
   await expect(sharing).toBeDisabled();
 });
 
+test('Signed-out Cloud pauses Agent sharing until the owner signs in', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  const sharing = page.getByRole('switch', { name: 'Remote control for DSH · Default profile' });
+  await expect(sharing).toBeVisible();
+  await expect(sharing).toBeDisabled();
+  await expect(page.getByText('Sign in to change which agents are shared.')).toBeVisible();
+  // Signing in re-enables sharing under the Cloud session.
+  await page.evaluate(() => window.__whaleReinHubMock.setSignInState('signedIn'));
+  await expect(sharing).toBeEnabled();
+  await expect(page.getByText('Sign in to change which agents are shared.')).toHaveCount(0);
+});
+
 test('AC-06/15/24 sign-out confirms live device impact and completes if disable is unavailable', async (t) => {
   const page = await windowTest(t, { scenario: 'cloud', owner: 'devices' });
   await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
@@ -252,6 +264,31 @@ test('AC-15 Standalone device revocation requires a native confirmation', async 
   await expect(page.getByText('iOS · Revoked')).toBeVisible();
 });
 
+test('Standalone Settings reports relay-unset, configured, and failed relay states', async (t) => {
+  const configured = await windowTest(t, { scenario: 'standalone', owner: 'devices' });
+  await expect(configured.getByRole('heading', { name: 'Standalone Relay' })).toBeVisible();
+  await expect(configured.getByText('Local relay configured', { exact: true })).toBeVisible();
+  await expect(configured.getByText('Relay offline', { exact: true })).toHaveCount(0);
+  await expect(configured.getByText('Relay address unset', { exact: true })).toHaveCount(0);
+  await expect(configured.locator('[aria-labelledby="relay-heading"] .status-dot')).toHaveAttribute(
+    'data-ready',
+    'true'
+  );
+  const pair = button(configured, 'Pair device');
+  await expect(pair).toBeEnabled();
+  await pair.click();
+  await waitForCall(configured, 'open_pairing_window', null);
+
+  const unset = await windowTest(t, { scenario: 'standalone-unset' });
+  await expect(unset.getByText('Relay address unset', { exact: true })).toBeVisible();
+  await expect(button(unset, 'Pair device')).toBeDisabled();
+
+  const failed = await windowTest(t, { scenario: 'standalone-error' });
+  await expect(failed.getByText('Relay offline', { exact: true })).toBeVisible();
+  await expect(failed.getByText('Could not read the configured relay CA.')).toBeVisible();
+  await expect(button(failed, 'Pair device')).toBeDisabled();
+});
+
 test('AC-16 Hub source contains no WebView alert dialog or custom appearance control', async () => {
   const sourceRoot = join(harness.packageRoot, 'src');
   const files = await readdir(sourceRoot, { recursive: true });
@@ -273,6 +310,16 @@ test('AC-19 Pairing uses a native confirmation and retains the invitation if can
   await button(page, 'Cancel pairing').click();
   await expect(page.getByText('This window is closed')).toBeVisible();
   assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 1);
+});
+
+test('Pairing window refuses to mint an invitation when Access relay provisioning is missing', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone-unset' });
+  await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Standalone pairing requires Access/)).toBeVisible();
+  await expect(page.getByText(/WHALEREIN_HUB_ACCESS configured/)).toBeVisible();
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
+  await expect(button(page, 'Try again')).toBeVisible();
+  assert.equal((await calls(page, 'pairing_status')).length, 0);
 });
 
 test('AC-19 Codex setup expands inline and supplies copyable commands', async (t) => {
@@ -451,6 +498,54 @@ test('Pairing exposes verified FINISH for local owner approval', async (t) => {
   await request.getByRole('button', { name: 'Approve', exact: true }).click();
   await waitForCall(page, 'decide_pairing', { claimId: 'claim-1', approve: true });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+});
+
+test('Pairing window observes approval and commit from the tray or Settings', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
+  // Tray "Pair <name> > Approve…" or Settings approve; the backend records the
+  // terminal paired outcome and the window reads it from pairing_status.
+  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(true));
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
+  // The detail comes from the backend status projection, not from diffing the
+  // owner snapshot's paired-device list.
+  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
+  await expect(page.getByText('Device approved', { exact: true })).toBeVisible();
+});
+
+test('Pairing window stays waiting when another surface rejects the claim', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(false));
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toHaveCount(0);
+  await page.waitForTimeout(1400);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByText('Device approved', { exact: true })).toHaveCount(0);
+});
+
+test('Pairing window clears a local invitation when the Hub reports it idle', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  // A mode switch, sign-in/sign-out or relay change clears the Hub's pending
+  // pairing while this window remains open.
+  await page.evaluate(() => window.__whaleReinHubMock.setPairingState('idle'));
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'idle', { timeout: 4000 });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
+  await expect(
+    page.getByText('Waiting for a device to approve this invitation. Keep this window open.')
+  ).toHaveCount(0);
+  await expect(page.getByText('No active invitation', { exact: true })).toBeVisible();
+  await expect(page.getByText(/This invitation was cleared after the Hub account/)).toBeVisible();
+  // Polling stops once the invitation is invalidated.
+  await page.waitForTimeout(200);
+  const before = (await calls(page, 'pairing_status')).length;
+  await page.waitForTimeout(2200);
+  assert.equal((await calls(page, 'pairing_status')).length, before);
 });
 
 test('Native Hub bridge projects wire snapshots and keeps RPC identities intact', async (t) => {
@@ -641,6 +736,98 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     ['open_pairing_window', {}],
     ['close_window', { label: 'settings' }]
   ]);
+});
+
+test('Owner and source identifier projection follows the shared wire identifier contract', async (t) => {
+  const page = await fixturePage(t);
+  await page.route('**/owner-identifiers', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/owner-identifiers');
+  const result = await page.evaluate(async (moduleUrl) => {
+    const device200 = 'd'.repeat(200);
+    const claim128 = 'c'.repeat(128);
+    const replies = {
+      owner_snapshot: {
+        clients: [
+          { device_id: 'phone-1', agents: [{ agent_id: 'agent:1' }] },
+          { device_id: 'laptop.example' },
+          { device_id: 'dev:1' },
+          { device_id: 'dev+1' },
+          { device_id: 'dev/1' },
+          { device_id: 'user@device' },
+          { device_id: device200 },
+          { device_id: device200 + 'x' },
+          { device_id: 'bad|id' },
+          { device_id: 'bad id' },
+          { device_id: 'bad\u0001id' },
+          { device_id: 'dév' }
+        ],
+        paired_devices: [{ device_id: 'laptop.example', connected: true }, { device_id: 'bad|id' }],
+        pairing_requests: [
+          { claim_id: 'claim:1', device_id: 'new.phone', key_fingerprint: 'AABBCCDD' },
+          { claim_id: claim128, device_id: 'new-phone', key_fingerprint: 'AABBCCDD' },
+          { claim_id: claim128 + 'x', device_id: 'new-phone', key_fingerprint: 'AABBCCDD' },
+          { claim_id: 'bad|claim', device_id: 'new-phone', key_fingerprint: 'AABBCCDD' }
+        ]
+      },
+      service_settings: {
+        mode: 'standalone',
+        standaloneRelay: 'relay.example.test:8443',
+        hostId: 'h'.repeat(200)
+      },
+      owner_agent_incarnation: { current_instance_id: 'inc:1', started_at_unix_ms: 42 }
+    };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback() {
+        return 1;
+      },
+      async invoke(command) {
+        return replies[command];
+      }
+    };
+    const { bridge } = await import(moduleUrl);
+    const owner = await bridge.ownerSnapshot();
+    const settings = await bridge.serviceSettings();
+    const incarnation = await bridge.ownerAgentIncarnation('agent:1');
+    replies.service_settings = { mode: 'standalone', hostId: 'bad|host' };
+    const reservedHost = await bridge.serviceSettings();
+    replies.service_settings = { mode: 'standalone', hostId: 'h'.repeat(201) };
+    const longHost = await bridge.serviceSettings();
+    replies.service_settings = { mode: 'standalone', hostId: 'studio.example.com' };
+    const dottedHost = await bridge.serviceSettings();
+    return {
+      clients: owner.clients.map((client) => client.deviceId),
+      clientAgents: owner.clients.flatMap((client) => client.agents.map((agent) => agent.agentId)),
+      paired: owner.pairedDevices.map((device) => device.deviceId),
+      claims: owner.pairingRequests.map((request) => request.claimId),
+      requestDevices: owner.pairingRequests.map((request) => request.deviceId),
+      hostId: settings.hostId,
+      reservedHost: reservedHost.hostId,
+      longHost: longHost.hostId,
+      dottedHost: dottedHost.hostId,
+      incarnation: incarnation?.currentInstanceId ?? null
+    };
+  }, '/' + harness.bridgeModule);
+
+  assert.deepEqual(result.clients, [
+    'phone-1',
+    'laptop.example',
+    'dev:1',
+    'dev+1',
+    'dev/1',
+    'user@device',
+    'd'.repeat(200)
+  ]);
+  assert.deepEqual(result.clientAgents, ['agent:1']);
+  assert.deepEqual(result.paired, ['laptop.example']);
+  assert.deepEqual(result.claims, ['claim:1', 'c'.repeat(128)]);
+  assert.deepEqual(result.requestDevices, ['new.phone', 'new-phone']);
+  assert.equal(result.hostId, 'h'.repeat(200));
+  assert.equal(result.reservedHost, null);
+  assert.equal(result.longHost, null);
+  assert.equal(result.dottedHost, 'studio.example.com');
+  assert.equal(result.incarnation, 'inc:1');
 });
 
 test('Endpoint URL projections use the shared Rust vector table', async (t) => {

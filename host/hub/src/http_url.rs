@@ -1,22 +1,33 @@
-//! Shared HTTP(S) endpoint checks for the Hub and the desktop Host.
+//! HTTP(S) endpoint checks and Host routing helpers for the Hub and desktop Host.
 //!
-//! The endpoint grammar had been re-implemented in Core, the Hub, the desktop
-//! Host and the desktop UI. The Hub is the lower crate that the desktop Host
-//! already depends on, so the authority-level checks both host runtimes share
-//! live here. Callers add their own scope rules: the Hub accepts origins only,
-//! while the desktop opener and UI also accept paths, queries and fragments.
+//! The endpoint grammar itself lives once in `whalerein-endpoint`; this module
+//! keeps the scope wrapper the two Host runtimes share: the Hub accepts origins
+//! only, while the desktop opener and UI also accept paths, queries and
+//! fragments. Callers add their own loopback policy by passing [`LoopbackHttp`].
 
 use reqwest::Url;
+use whalerein_endpoint::EndpointError;
 
-/// Which plain-HTTP loopback hosts a caller accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopbackHttp {
-    /// HTTPS only.
-    Forbidden,
-    /// Plain HTTP only for `127.0.0.1`.
-    AddressOnly,
-    /// Plain HTTP for `127.0.0.1`, `localhost` and `[::1]`.
-    Aliases,
+pub use whalerein_endpoint::{
+    encoded_endpoint, has_explicit_authority, is_loopback_host, require_no_query_or_fragment,
+    require_root_path, LoopbackHttp,
+};
+
+/// Validate one Host routing identifier against the shared wire contract.
+///
+/// The Hub, the desktop Host and Core all use the same validator so a Host id
+/// accepted at configuration or pairing time is routable in WebSocket channels,
+/// the Host bearer credential and HTTP path segments. In particular exact
+/// `.`/`..` segments and backslashes are refused, while normal dotted ids such
+/// as `studio.example` and path punctuation such as `?`, `%`, `&` and `;`
+/// remain valid (and are percent-encoded at request sites).
+pub fn validate_routing_host_id(value: &str) -> Result<(), whalerein_proto::IdError> {
+    whalerein_proto::validate_id(whalerein_proto::IdKind::Host, value)
+}
+
+/// Boolean form of [`validate_routing_host_id`].
+pub fn valid_routing_host_id(value: &str) -> bool {
+    validate_routing_host_id(value).is_ok()
 }
 
 /// Why a shared HTTP(S) endpoint check failed.
@@ -38,44 +49,16 @@ pub enum HttpUrlError {
 ///
 /// The caller owns the scope rules. This function only enforces the parts that
 /// must never drift between hosts: a well-formed authority, HTTPS or an
-/// allowed loopback HTTP host, no embedded credentials and no port 0.
+/// allowed loopback HTTP host, no embedded credentials, no port 0 and no
+/// whitespace/control bytes. Paths, queries and fragments are preserved so the
+/// Hub can require an origin while the desktop opener accepts full URLs.
 pub fn validate_http_endpoint(value: &str, loopback: LoopbackHttp) -> Result<Url, HttpUrlError> {
-    if !has_authority(value) {
-        return Err(HttpUrlError::MissingHost);
-    }
-    let url = Url::parse(value).map_err(|_| HttpUrlError::Invalid)?;
-    let host = url.host_str().ok_or(HttpUrlError::MissingHost)?;
-    let http_allowed = match loopback {
-        LoopbackHttp::Forbidden => false,
-        LoopbackHttp::AddressOnly => host == "127.0.0.1",
-        LoopbackHttp::Aliases => is_loopback_host(host),
-    };
-    if url.scheme() != "https" && !(url.scheme() == "http" && http_allowed) {
-        return Err(HttpUrlError::Insecure);
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(HttpUrlError::Credentials);
-    }
-    if url.port() == Some(0) {
-        return Err(HttpUrlError::ZeroPort);
-    }
-    Ok(url)
-}
-
-/// Whether `host` is a loopback alias accepted by a local fixture.
-pub fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-}
-
-/// Whether the raw value names an authority after `scheme://`.
-///
-/// The `url` crate normalizes `https:///path` to host `path`, so the raw
-/// string must be checked before parsing or a malformed URL silently becomes
-/// a different endpoint.
-fn has_authority(value: &str) -> bool {
-    value.split_once("://").is_some_and(|(_, rest)| {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        !authority.is_empty() && !authority.starts_with(':')
+    whalerein_endpoint::parse_http_endpoint(value, loopback).map_err(|error| match error {
+        EndpointError::Invalid | EndpointError::InvalidPort => HttpUrlError::Invalid,
+        EndpointError::Insecure => HttpUrlError::Insecure,
+        EndpointError::Credentials => HttpUrlError::Credentials,
+        EndpointError::ZeroPort => HttpUrlError::ZeroPort,
+        _ => HttpUrlError::MissingHost,
     })
 }
 
@@ -107,6 +90,8 @@ mod tests {
             ("https://", HttpUrlError::MissingHost),
             ("https:///path", HttpUrlError::MissingHost),
             ("https://:443/path", HttpUrlError::MissingHost),
+            ("https://\\example.test", HttpUrlError::MissingHost),
+            ("https://example.test\\path", HttpUrlError::MissingHost),
             ("https:/example.test", HttpUrlError::MissingHost),
             ("mailto:ops@example.test", HttpUrlError::MissingHost),
             ("https://example.test:65536", HttpUrlError::Invalid),
@@ -130,5 +115,28 @@ mod tests {
             validate_http_endpoint("http://127.0.0.1:8080", LoopbackHttp::Forbidden),
             Err(HttpUrlError::Insecure)
         );
+    }
+
+    #[test]
+    fn routing_host_ids_reject_path_traversal_and_keep_encoded_punctuation() {
+        for valid in [
+            "host-1",
+            "studio.example",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+            "team;mac",
+        ] {
+            assert!(
+                valid_routing_host_id(valid),
+                "valid Host id rejected: {valid:?}"
+            );
+        }
+        for invalid in ["", ".", "..", r"a\b", "team:mac", "host+1", "host/1"] {
+            assert!(
+                !valid_routing_host_id(invalid),
+                "path-unsafe Host id accepted: {invalid:?}"
+            );
+        }
     }
 }

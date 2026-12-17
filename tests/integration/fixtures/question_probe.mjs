@@ -17,8 +17,43 @@ const choices = {
   'approval-custom': custom,
 };
 
+// DSH 0.2.2 exposes agents.roots()/isOwnedBy() and accepts parentAgent on
+// create(). DSH 0.3 removes those helpers; derive the same fixture facts from
+// the public registry list/get and the durable parentSession lineage instead.
+function liveRoots(ctx) {
+  if (typeof ctx.agents.roots === 'function') return ctx.agents.roots();
+  if (typeof ctx.agents.list !== 'function') return [];
+  return ctx.agents.list().filter(agent => {
+    const header = agent?.session?.header;
+    return !header?.parentSession && header?.origin !== 'subagent';
+  });
+}
+
+function isLiveRoot(ctx, agent) {
+  return agent != null && liveRoots(ctx).includes(agent);
+}
+
+function isOwnedBy(ctx, agent, parent) {
+  if (typeof ctx.agents.isOwnedBy === 'function') {
+    return ctx.agents.isOwnedBy(agent.id, parent);
+  }
+  if (typeof ctx.agents.get !== 'function') return false;
+  const parentAgent = ctx.agents.get(parent.session.id);
+  if (!parentAgent) return false;
+  const seen = new Set();
+  let current = agent;
+  while (current && !seen.has(current.id)) {
+    if (current === parentAgent || current.id === parentAgent.id) return true;
+    seen.add(current.id);
+    const parentSession = current.session?.header?.parentSession;
+    if (!parentSession) return false;
+    current = ctx.agents.get(parentSession);
+  }
+  return false;
+}
+
 async function nativeRootFacts(ctx, agent) {
-  if (!ctx.agents.roots().includes(agent)) throw new Error('Fixture caller is not the live root');
+  if (!isLiveRoot(ctx, agent)) throw new Error('Fixture caller is not the live root');
   const question = { id: 'fixture-root', question: 'Fixture root question', options: [{ label: 'Yes' }] };
   let observed = 0;
   const dispose = ctx.on('user-questions/request', (request, next) => {
@@ -72,7 +107,7 @@ export function apply(ctx) {
       entry.handle = await ctx.agents.resume({
         resumeSessionId: sessionId, agentOptions: entry.options, setup: entry.setup,
       });
-      return { replaced: before !== entry.handle.agent && ctx.agents.roots().includes(entry.handle.agent) };
+      return { replaced: before !== entry.handle.agent && isLiveRoot(ctx, entry.handle.agent) };
     }
     const installed = createRequire(realpathSync(process.argv[1]));
     const { installModelSelection } = await import(installed.resolve('@deepseek-ai/dsh-agent'));
@@ -92,12 +127,13 @@ export function apply(ctx) {
       sessionId, agentOptions: options, setup, meta: { cwd: process.cwd(), agentPreset: preset },
     });
     managedRoots.set(sessionId, { handle, options, setup, synthetic: command.synthetic });
-    return { created: ctx.agents.roots().includes(handle.agent) };
+    return { created: isLiveRoot(ctx, handle.agent) };
   }
   async function probeLineage(parent, mode) {
     const sessionId = `fixture-lineage-${randomUUID()}`;
     const created = await ctx.agents.create({
-      sessionId, parentAgent: parent,
+      sessionId,
+      ...(typeof ctx.agents.roots === 'function' ? { parentAgent: parent } : {}),
       meta: { cwd: process.cwd(), parentSession: String(parent.session.id), origin: 'subagent' },
     });
     if (mode === 'resumed') {
@@ -105,7 +141,7 @@ export function apply(ctx) {
       const resumed = await ctx.agents.resume({ resumeSessionId: sessionId });
       retainedAgents.push(resumed);
       const { agent } = resumed;
-      return { sessionId, isRoot: ctx.agents.roots().includes(agent),
+      return { sessionId, isRoot: isLiveRoot(ctx, agent),
         hasParent: agent.session.header.parentSession === parent.session.id };
     }
     retainedAgents.push(created);
@@ -116,7 +152,7 @@ export function apply(ctx) {
     } catch (error) {
       code = error.code;
     }
-    return { sessionId, owned: ctx.agents.isOwnedBy(agent.id, parent), isRoot: ctx.agents.roots().includes(agent), code };
+    return { sessionId, owned: isOwnedBy(ctx, agent, parent), isRoot: isLiveRoot(ctx, agent), code };
   }
   ctx.userQuestions.attachWait = function (agent, callId, signal) {
     appendFileSync(marker + '.answer-calls', 'open\n', { mode: 0o600 });

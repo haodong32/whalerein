@@ -197,7 +197,7 @@ impl SessionListStore {
         session_id: &str,
         needs_confirmation: bool,
         running: bool,
-        queued_prompts: u32,
+        queued_prompts: Option<u32>,
     ) {
         if self.host_id != host_id {
             return;
@@ -208,6 +208,10 @@ impl SessionListStore {
             .iter_mut()
             .find(|row| row.host_id == host_id && row.session_id == session_id)
         {
+            // A conversation without a loaded QueueView cannot certify that the
+            // Host's queued-prompt count is zero; keep the last known count
+            // until the queue is actually read.
+            let queued_prompts = queued_prompts.unwrap_or(row.queued_prompts);
             let next_status = crate::app_state::policy::session_status(
                 needs_confirmation,
                 running,

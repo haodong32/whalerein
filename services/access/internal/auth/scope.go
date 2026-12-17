@@ -42,17 +42,29 @@ func (s *Service) freezeGrantConnections(scope store.RevocationScope, deviceID s
 	return scope
 }
 
-// freezeHostConnection attaches the admitted Host connection to a Host-disable
-// scope.
+// freezeHostConnection attaches every admitted Host connection to a
+// Host-disable scope. A reconnect overlap can leave several live sockets for
+// the same enrollment; enforcement must close all of them, while a connection
+// admitted after this snapshot belongs to a re-added generation and is left
+// untouched by a delayed retry.
 func (s *Service) freezeHostConnection(scope store.RevocationScope) store.RevocationScope {
 	connectionPresence, ok := s.presence.(ConnectionPresence)
 	if !ok || scope.HostID == "" {
 		return scope
 	}
-	connection, live := connectionPresence.HostScopeConnection(scope.HostID)
-	if live {
-		scope.HostConnection = &connection
+	connections := connectionPresence.HostConnections(scope.HostID)
+	frozen := make([]store.ScopeConnection, 0, len(connections))
+	for _, connection := range connections {
+		if connection.Valid() {
+			frozen = append(frozen, connection)
+		}
 	}
+	if len(frozen) == 0 {
+		return scope
+	}
+	scope.HostConnections = frozen
+	primary := frozen[len(frozen)-1]
+	scope.HostConnection = &primary
 	return scope
 }
 
@@ -75,7 +87,9 @@ func (s *Service) currentEnrollmentGeneration(ctx context.Context, hostID string
 // enforceFrozenGrant applies one frozen grant scope. When the enrollment was
 // already replaced, the old scope owns no current connection and its grant row
 // is left alone; Access still receives the generation fence so a queued or
-// delayed installation cannot restore the old authorization.
+// delayed installation cannot restore the old authorization. The scope is
+// marked superseded so enforcement returns an idempotent old-scope success
+// without denying or dropping the re-added Host's current grant or scope.
 func (s *Service) enforceFrozenGrant(ctx context.Context, scope store.RevocationScope, revoke bool) (store.EnforcementReceipt, error) {
 	frozen := scope.Frozen()
 	current, err := s.currentEnrollmentGeneration(ctx, frozen.HostID)
@@ -87,6 +101,7 @@ func (s *Service) enforceFrozenGrant(ctx context.Context, scope store.Revocation
 		frozen = s.freezeGrantConnections(frozen, frozen.DeviceID)
 	}
 	if revoke && !replaced {
+		revokedGrants := make([]store.ScopeGrant, 0, len(frozen.Grants))
 		for _, grant := range frozen.Grants {
 			revoked, err := s.store.RevokeGrantGeneration(ctx, grant.HostID, grant.DeviceID, grant.GrantGeneration, s.now())
 			if err != nil {
@@ -95,12 +110,25 @@ func (s *Service) enforceFrozenGrant(ctx context.Context, scope store.Revocation
 			if !revoked {
 				// A newer grant generation replaced the frozen one after it
 				// was captured. Leave the newer authorization, its local
-				// admission entry and its connection untouched.
+				// admission entry and its connection untouched, and keep the
+				// replaced grant out of enforcement as well.
+				s.logger.Info("grant revocation skipped a replaced grant generation",
+					"host", s.masker.Host(grant.HostID), "device", s.masker.Device(grant.DeviceID),
+					"frozen_generation", grant.GrantGeneration)
 				continue
 			}
 			s.admission.Deny(grant.HostID, grant.DeviceID)
+			revokedGrants = append(revokedGrants, grant)
+		}
+		frozen.Grants = revokedGrants
+		if len(revokedGrants) == 0 {
+			// Every frozen grant was already replaced before this retry. No
+			// current grant needs fencing or Host-scope dropping, so the old
+			// scope is an idempotent absent success and no notice is sent.
+			return store.EnforcementReceipt{Scope: frozen, Absent: true}, nil
 		}
 	}
+	frozen.EnrollmentSuperseded = replaced
 	receipt, err := s.enforcer.RevokeGrant(ctx, frozen)
 	if err != nil {
 		return store.EnforcementReceipt{Scope: frozen}, err

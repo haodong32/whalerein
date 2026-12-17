@@ -40,6 +40,15 @@ final class CloudSignInModel {
     /// clean provider sheet instead of resuming the previous account.
 
     var isConnectingHostId: String? { state.connectingHostId }
+    /// Host auto-opened or auto-connected by the latest restore/sign-in
+    /// directory load. Cold-start restore prefers this over stale shell
+    /// last-session/default fallbacks.
+    private(set) var autoOpenedHostId: String?
+    /// Invalidates in-flight connect and directory work across sign-in,
+    /// sign-out, and account-revocation boundaries.
+    private var connectionEpoch: UInt64 = 0
+    /// Invalidates an in-flight auto-connect when the user asks to see all hosts.
+    private var autoConnectGeneration: UInt64 = 0
     /// Non-nil while automatically connecting the sole online host right after sign-in.
     private(set) var autoConnectingHostName: String?
     /// Guards auto-routing so a failed auto-connect falls back to the picker without looping.
@@ -74,12 +83,23 @@ final class CloudSignInModel {
         fenceIsCurrent()
     }
 
+    private func beginConnectionEpoch() {
+        connectionEpoch &+= 1
+        autoConnectGeneration &+= 1
+    }
+
+    private func connectionIsCurrent(epoch: UInt64, account: CloudAccount) -> Bool {
+        stillCurrent() && connectionEpoch == epoch && phase.account == account
+    }
+
     // MARK: - Restore
 
     /// Restores only the locally retained session, then verifies it against
     /// Cloud. A revoked session leaves no signed-in state.
     func restore() async {
         guard phase == .signedOut else { return }
+        autoOpenedHostId = nil
+        beginConnectionEpoch()
         // A retry after an unavailable Keychain must clear the previous failure;
         // otherwise a successfully restored account would still render the old
         // error guidance.
@@ -116,6 +136,8 @@ final class CloudSignInModel {
             let code = Self.code(for: error)
             guard code == .security || code == .revoked else { return }
             guard stillCurrent() else { return }
+            autoOpenedHostId = nil
+            autoConnectingHostName = nil
             apply(.sessionRevoked)
             onSignedOut?()
         }
@@ -128,8 +150,10 @@ final class CloudSignInModel {
     /// account.
     func signIn() async {
         guard !isBusy, phase == .signedOut else { return }
+        autoOpenedHostId = nil
         hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
+        beginConnectionEpoch()
         apply(.signInStarted)
         do {
             let attempt = try await service.cloudAuthStart()
@@ -243,30 +267,34 @@ final class CloudSignInModel {
 
     func showAllHosts() {
         autoConnectingHostName = nil
+        autoConnectGeneration &+= 1
     }
 
     func loadDirectory(allowAutoRoute: Bool = false) async {
-        guard case .signedIn = phase else { return }
+        guard let account = phase.account else { return }
+        let epoch = connectionEpoch
         apply(.directoryStarted)
         do {
             let hosts = try await service.cloudHosts()
-            guard stillCurrent() else { return }
+            guard stillCurrent(), connectionEpoch == epoch, phase.account == account else { return }
             apply(.directoryLoaded(hosts))
             if allowAutoRoute && !hasAttemptedAutoRoute {
                 hasAttemptedAutoRoute = true
                 switch Self.landingRoute(for: hosts) {
                 case .openAuthorized(let host):
+                    autoOpenedHostId = host.hostId
                     onOpenHost?(host.hostId)
                 case .autoConnect(let host):
+                    let token = autoConnectGeneration
                     autoConnectingHostName = host.displayName.isEmpty ? host.hostId : host.displayName
-                    await connect(host)
+                    await connect(host, autoRouteToken: token)
                     autoConnectingHostName = nil
                 case .showPicker:
                     break
                 }
             }
         } catch {
-            guard stillCurrent() else { return }
+            guard stillCurrent(), connectionEpoch == epoch, phase.account == account else { return }
             apply(.directoryFailed(Self.code(for: error)))
         }
     }
@@ -280,22 +308,38 @@ final class CloudSignInModel {
 
     /// Connects an eligible computer through Core and opens it as soon as Core
     /// confirms enrollment and the device grant.
-    func connect(_ host: CloudDirectoryHost) async {
-        guard case .signedIn = phase, host.access == .eligible(online: true) else { return }
+    func connect(_ host: CloudDirectoryHost, autoRouteToken: UInt64? = nil) async {
+        guard case .signedIn(let account) = phase,
+              host.access == .eligible(online: true)
+        else { return }
         guard isConnectingHostId == nil else { return }
+        let epoch = connectionEpoch
         apply(.connectStarted(host.hostId))
         do {
             _ = try await service.connectCloud(hostId: host.hostId)
-            guard stillCurrent() else {
+            guard connectionIsCurrent(epoch: epoch, account: account) else {
                 apply(.connectFinished)
                 return
             }
             await loadDirectory(allowAutoRoute: false)
+            guard connectionIsCurrent(epoch: epoch, account: account) else {
+                apply(.connectFinished)
+                return
+            }
             apply(.connectFinished)
+            if let autoRouteToken, autoRouteToken != autoConnectGeneration {
+                return
+            }
+            if autoRouteToken != nil {
+                autoOpenedHostId = host.hostId
+            }
             onOpenHost?(host.hostId)
         } catch {
+            guard connectionIsCurrent(epoch: epoch, account: account) else {
+                apply(.connectFinished)
+                return
+            }
             apply(.connectFailed(Self.code(for: error)))
-            guard stillCurrent() else { return }
         }
     }
 
@@ -305,8 +349,10 @@ final class CloudSignInModel {
     /// revocation. Core already owns the pending remote sign-out record, so this
     /// only clears presentation; it never issues a second revocation.
     func markSignedOutLocally(pending: Bool) {
+        autoOpenedHostId = nil
         hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
+        beginConnectionEpoch()
         apply(.signedOutLocally(pending: pending))
     }
 
@@ -314,6 +360,8 @@ final class CloudSignInModel {
     /// remote revocation; Core retries it on the next account request.
     func signOut() async {
         guard case .signedIn = phase else { return }
+        beginConnectionEpoch()
+        autoOpenedHostId = nil
         do {
             let complete = try await service.cloudSignOut()
             guard stillCurrent() else { return }
@@ -339,157 +387,5 @@ final class CloudSignInModel {
 
     private static func code(for error: Error) -> AppErrorCode {
         (error as? SessionServiceError)?.code ?? .internalError
-    }
-}
-
-// MARK: - Screen state (platform UI flow)
-
-struct CloudState: Equatable, Sendable {
-    var phase: CloudSignInPhase = .signedOut
-    var directory: CloudDirectoryState = .idle
-    var errorCode: AppErrorCode?
-    /// Core could not confirm the remote sign-out; it retries on the next call.
-    var logoutPending = false
-    /// The system authentication sheet is on screen.
-    var authPresented = false
-    /// The last attempt ended because the user cancelled the sheet.
-    var wasCancelled = false
-    /// The computer currently being connected through Core.
-    var connectingHostId: String?
-
-    var account: CloudAccount? { phase.account }
-    var isSignedIn: Bool { phase.isSignedIn }
-}
-
-enum CloudEvent: Equatable, Sendable {
-    case restoreStarted
-    case restored(account: CloudAccount?, logoutPending: Bool)
-    case restoreFailed(AppErrorCode)
-
-    case signInStarted
-    case authorizing
-    case authSheetPresented
-    case authSheetDismissed
-    case signInCancelled
-    case signInFailed(AppErrorCode)
-
-    case completionStarted
-    case completed(CloudAccount)
-    case completionFailed(AppErrorCode)
-
-    case directoryStarted
-    case directoryLoaded([CloudDirectoryHost])
-    case directoryFailed(AppErrorCode)
-
-    case connectStarted(String)
-    case connectFinished
-    case connectFailed(AppErrorCode)
-
-    case sessionVerified(CloudAccount)
-    case sessionRevoked
-    case signedOut(pending: Bool)
-    case signedOutLocally(pending: Bool)
-    case errorRaised(AppErrorCode)
-}
-
-enum CloudReduce {
-    static func reduce(_ state: CloudState, _ event: CloudEvent) -> CloudState {
-        var state = state
-        switch event {
-        case .restoreStarted:
-            guard state.phase == .signedOut else { break }
-            state.phase = .restoring
-
-        case .restored(let account, let pending):
-            state.logoutPending = pending
-            state.phase = account.map(CloudSignInPhase.signedIn) ?? .signedOut
-            if account == nil { state.directory = .idle }
-
-        case .restoreFailed(let code):
-            state.phase = .signedOut
-            state.directory = .idle
-            state.errorCode = code
-
-        case .signInStarted:
-            state.errorCode = nil
-            state.wasCancelled = false
-            state.phase = .starting
-
-        case .authorizing:
-            state.phase = .authorizing
-            state.authPresented = true
-
-        case .authSheetPresented:
-            state.authPresented = true
-
-        case .authSheetDismissed:
-            state.authPresented = false
-
-        case .signInCancelled:
-            state.phase = .signedOut
-            state.authPresented = false
-            state.wasCancelled = true
-            state.errorCode = nil
-
-        case .signInFailed(let code):
-            state.phase = .signedOut
-            state.authPresented = false
-            state.errorCode = code
-
-        case .completionStarted:
-            state.phase = .completing
-
-        case .completed(let account):
-            state.phase = .signedIn(account)
-            state.logoutPending = false
-            state.errorCode = nil
-
-        case .completionFailed(let code):
-            state.phase = .signedOut
-            state.directory = .idle
-            state.errorCode = code
-
-        case .directoryStarted:
-            guard state.phase.isSignedIn else { break }
-            state.directory = .loading
-
-        case .directoryLoaded(let hosts):
-            state.directory = hosts.isEmpty ? .empty : .loaded(hosts)
-
-        case .directoryFailed(let code):
-            state.directory = .unavailable(code)
-
-        case .connectStarted(let hostId):
-            guard state.phase.isSignedIn, state.connectingHostId == nil else { break }
-            state.connectingHostId = hostId
-            state.errorCode = nil
-
-        case .connectFinished:
-            state.connectingHostId = nil
-
-        case .connectFailed(let code):
-            state.connectingHostId = nil
-            state.errorCode = code
-
-        case .sessionVerified(let account):
-            guard state.phase.isSignedIn else { break }
-            state.phase = .signedIn(account)
-
-        case .sessionRevoked:
-            state.logoutPending = true
-            state.phase = .signedOut
-            state.directory = .idle
-            state.errorCode = .revoked
-
-        case .errorRaised(let code):
-            state.errorCode = code
-
-        case .signedOut(let pending), .signedOutLocally(let pending):
-            state.logoutPending = pending
-            state.phase = .signedOut
-            state.directory = .idle
-            state.errorCode = nil
-        }
-        return state
     }
 }

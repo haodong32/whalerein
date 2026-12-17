@@ -112,7 +112,7 @@ struct RootView: View {
                 SessionCreateView(
                     hostId: hostId,
                     initialAgentId: nil,
-                    initialCwd: bridge.sessionHostId == hostId ? bridge.recentSessionFolders.compactMap(\.path).first : nil,
+                    initialCwd: nil,
                     bridge: bridge,
                     openConversation: { row in
                         app.openConversation(hostId: row.hostId, session: row)

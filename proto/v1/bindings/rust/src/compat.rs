@@ -487,6 +487,15 @@ pub enum IdProblem {
     ControlCharacter,
     AadSeparator,
     NonAscii,
+    /// Host and Device ids are embedded in channel segments, so they may not
+    /// contain the channel delimiters "/", "#", "+" or "*".
+    ChannelDelimiter,
+    /// Host ids are embedded in the "host:<host_id>:<credential>" bearer, so
+    /// they may not contain the bearer delimiter ":".
+    HostColon,
+    /// Host and Device ids are embedded in HTTP URL path segments, so they may
+    /// not be the traversal segments "."/".." or contain a backslash.
+    PathUnsafe,
 }
 
 /// A rejected identifier.
@@ -504,6 +513,15 @@ impl IdError {
             IdProblem::ControlCharacter => "must not contain control characters",
             IdProblem::AadSeparator => "must not contain '|' because it is an AAD separator",
             IdProblem::NonAscii => "must be printable ASCII",
+            IdProblem::ChannelDelimiter => {
+                "must not contain channel delimiters ('/', '#', '+', '*')"
+            }
+            IdProblem::HostColon => {
+                "must not contain ':' because it separates the Host bearer identity"
+            }
+            IdProblem::PathUnsafe => {
+                "must not be '.' or '..' or contain '\\' because routing ids are URL path segments"
+            }
         };
         format!("{} {problem}", self.kind.name())
     }
@@ -546,6 +564,32 @@ pub fn validate_id(kind: IdKind, value: &str) -> Result<(), IdError> {
                 problem: IdProblem::NonAscii,
             });
         }
+        // Host and Device ids are routing identifiers embedded in WebSocket
+        // channel names as "/"-delimited segments. Channel delimiters would
+        // change the parsed channel shape, and a Host id containing ":" would
+        // be indistinguishable inside the "host:<id>:<credential>" bearer.
+        if matches!(kind, IdKind::Host | IdKind::Device)
+            && matches!(character, '/' | '#' | '+' | '*')
+        {
+            return Err(IdError {
+                kind,
+                problem: IdProblem::ChannelDelimiter,
+            });
+        }
+        if kind == IdKind::Host && character == ':' {
+            return Err(IdError {
+                kind,
+                problem: IdProblem::HostColon,
+            });
+        }
+    }
+    if matches!(kind, IdKind::Host | IdKind::Device)
+        && (value == "." || value == ".." || value.contains('\\'))
+    {
+        return Err(IdError {
+            kind,
+            problem: IdProblem::PathUnsafe,
+        });
     }
     Ok(())
 }
@@ -780,6 +824,50 @@ mod tests {
             })
         );
         assert_eq!(validate_id(IdKind::Session, "sess/ü"), Ok(()));
+        // Routing identifiers exclude the channel delimiters; only Host ids
+        // exclude the bearer ":" as well.
+        for delimiter in ['/', '#', '+', '*'] {
+            for kind in [IdKind::Host, IdKind::Device] {
+                let value = format!("routing{delimiter}id");
+                assert_eq!(
+                    validate_id(kind, &value),
+                    Err(IdError {
+                        kind,
+                        problem: IdProblem::ChannelDelimiter
+                    })
+                );
+            }
+        }
+        for kind in [IdKind::Host, IdKind::Device] {
+            assert_eq!(validate_id(kind, "host-1"), Ok(()));
+            assert_eq!(validate_id(kind, "studio.example"), Ok(()));
+            assert_eq!(validate_id(kind, "team?mac"), Ok(()));
+            assert_eq!(validate_id(kind, "team%20mac"), Ok(()));
+            assert_eq!(validate_id(kind, "team&mac"), Ok(()));
+            assert_eq!(validate_id(kind, "team;mac"), Ok(()));
+            for unsafe_id in [".", "..", r"a\b"] {
+                assert_eq!(
+                    validate_id(kind, unsafe_id),
+                    Err(IdError {
+                        kind,
+                        problem: IdProblem::PathUnsafe
+                    })
+                );
+            }
+        }
+        assert_eq!(
+            validate_id(IdKind::Host, "team:mac"),
+            Err(IdError {
+                kind: IdKind::Host,
+                problem: IdProblem::HostColon
+            })
+        );
+        assert_eq!(validate_id(IdKind::Device, "device:1"), Ok(()));
+        // Request ids are correlation values, not channel segments, so channel
+        // punctuation stays valid there.
+        for value in ["req/1", "req+1", "req#1", "req*1"] {
+            assert_eq!(validate_id(IdKind::Request, value), Ok(()));
+        }
         assert!(IdKind::Request.aad_bound());
         assert!(!IdKind::Session.aad_bound());
         assert!(IdKind::Session.max_bytes() > IdKind::Request.max_bytes());
@@ -789,6 +877,90 @@ mod tests {
         }
         .message()
         .contains("request_id"));
+    }
+
+    /// One accept/reject table for the shared routing identifiers, identical to
+    /// `TestRoutingIdentifiersFollowTheSharedContractTable` in Cloud's
+    /// `backend/internal/identifier/contract_test.go`. Cloud, Access and the
+    /// clients must agree on every one of these values; a divergence here is a
+    /// split contract.
+    #[test]
+    fn routing_identifiers_follow_the_shared_contract_table() {
+        const SHARED_ACCEPT: [&str; 18] = [
+            "routing-1",
+            "studio.example",
+            "host_1",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+            "team;mac",
+            "team@mac",
+            "team=mac",
+            "team~mac",
+            "team!mac",
+            "team,mac",
+            "team(mac)",
+            "team[mac]",
+            "team{mac}",
+            "a.",
+            ".a",
+            "...",
+        ];
+        const SHARED_REJECT: [&str; 19] = [
+            "",
+            "routing|id",
+            "routing/id",
+            "routing#id",
+            "routing+id",
+            "routing*id",
+            "routing\\id",
+            ".",
+            "..",
+            "routing id",
+            " routing",
+            "routing ",
+            "routing\u{0}id",
+            "routing\nid",
+            "routing\rid",
+            "routing\tid",
+            "routing\u{7f}id",
+            "routingéid",
+            "routing→id",
+        ];
+        let at_bound = "r".repeat(IdKind::Host.max_bytes());
+        let over_bound = "r".repeat(IdKind::Host.max_bytes() + 1);
+        for kind in [IdKind::Host, IdKind::Device] {
+            for valid in SHARED_ACCEPT {
+                assert_eq!(
+                    validate_id(kind, valid),
+                    Ok(()),
+                    "{} rejected shared-contract value {valid:?}",
+                    kind.name()
+                );
+            }
+            assert_eq!(validate_id(kind, &at_bound), Ok(()));
+            for invalid in SHARED_REJECT {
+                assert!(
+                    validate_id(kind, invalid).is_err(),
+                    "{} accepted contract-violating value {invalid:?}",
+                    kind.name()
+                );
+            }
+            assert_eq!(
+                validate_id(kind, &over_bound),
+                Err(IdError {
+                    kind,
+                    problem: IdProblem::TooLong
+                })
+            );
+            assert_eq!(
+                validate_id(kind, "team:mac").is_ok(),
+                kind == IdKind::Device
+            );
+        }
+        // Both routing kinds share one 200-byte bound in every repo.
+        assert_eq!(IdKind::Host.max_bytes(), 200);
+        assert_eq!(IdKind::Device.max_bytes(), 200);
     }
 
     #[test]

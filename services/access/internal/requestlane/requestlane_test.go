@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -331,6 +332,98 @@ func TestSubmitRejectsOversizedAndMalformedBodies(t *testing.T) {
 			service.Submit(context.Background(), message)
 			if reqs.submits != 0 {
 				t.Fatalf("submits = %d", reqs.submits)
+			}
+		})
+	}
+}
+
+func TestResourceIdentifiersUseTheSharedPrintableASCIIContract(t *testing.T) {
+	for _, value := range []string{
+		"req-1",
+		"cmd_1",
+		"req@=+~!#$%&'()*,-.;:/?[]^_{}",
+		strings.Repeat("a", 128),
+	} {
+		if !validResourceID(value) {
+			t.Fatalf("validResourceID(%q) = false, want true", value)
+		}
+	}
+	for _, value := range []string{
+		"",
+		"bad|id",
+		"bad id",
+		"bad\tid",
+		"bad\nid",
+		"bad\x00id",
+		"bad\x7fid",
+		"caf\u00e9",
+		strings.Repeat("a", 129),
+	} {
+		if validResourceID(value) {
+			t.Fatalf("validResourceID(%q) = true, want false", value)
+		}
+	}
+}
+
+func TestSubmitAcceptsPunctuatedIDsAndKeepsMalformedIDReplies(t *testing.T) {
+	requestID := "req@=+~!#$%&'()*,-.;:/?[]^_{}"
+	commandID := "cmd@=+~!#$%&'()*,-.;:/?[]^_{}"
+	request := validCommand()
+	request.RequestId = requestID
+	request.CommandId = commandID
+	reqs := &fakeRequests{receipt: &whalereinv1.RequestReceipt{RequestId: requestID, Status: whalereinv1.OnlineStatus_received}}
+	pub := &fakePublisher{}
+	service := newService(t, &fakeAuth{}, reqs, nil, pub)
+	service.Submit(context.Background(), commandMessage(t, testDevice, request))
+	if reqs.submits != 1 {
+		t.Fatalf("punctuated IDs must reach the store, submits = %d", reqs.submits)
+	}
+	if reqs.lastInput.Request.GetRequestId() != requestID || reqs.lastInput.Request.GetCommandId() != commandID {
+		t.Fatalf("stored IDs = %+v", reqs.lastInput.Request)
+	}
+	if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_received {
+		t.Fatalf("receipts = %+v", pub.receipts)
+	}
+
+	for name, requestID := range map[string]string{
+		"empty":     "",
+		"pipe":      "bad|request",
+		"control":   "bad\x01request",
+		"129 bytes": strings.Repeat("r", 129),
+	} {
+		t.Run("malformed-request/"+name, func(t *testing.T) {
+			reqs := &fakeRequests{}
+			pub := &fakePublisher{}
+			service := newService(t, &fakeAuth{}, reqs, nil, pub)
+			request := validCommand()
+			request.RequestId = requestID
+			service.Submit(context.Background(), commandMessage(t, testDevice, request))
+			if reqs.submits != 0 {
+				t.Fatal("malformed request ID reached the store")
+			}
+			if len(pub.receipts) != 0 {
+				t.Fatalf("unaddressable request ID must be dropped, receipts = %+v", pub.receipts)
+			}
+		})
+	}
+
+	for name, commandID := range map[string]string{
+		"pipe":      "bad|command",
+		"control":   "bad\x01command",
+		"129 bytes": strings.Repeat("c", 129),
+	} {
+		t.Run("malformed-command/"+name, func(t *testing.T) {
+			reqs := &fakeRequests{}
+			pub := &fakePublisher{}
+			service := newService(t, &fakeAuth{}, reqs, nil, pub)
+			request := validCommand()
+			request.CommandId = commandID
+			service.Submit(context.Background(), commandMessage(t, testDevice, request))
+			if reqs.submits != 0 {
+				t.Fatal("malformed command ID reached the store")
+			}
+			if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+				t.Fatalf("rejection receipt = %+v", pub.receipts)
 			}
 		})
 	}

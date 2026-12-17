@@ -154,16 +154,10 @@ func TestCloudDeviceRevocationCompletesOnlyAfterEnforcement(t *testing.T) {
 	data := &testDeviceGrants{exists: true, fail: errors.New("line unavailable")}
 	ctx := context.Background()
 	configureDeviceGrants(h.service, nil, nil, nil)
-	if _, err := h.service.DeviceGrantStatus(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
-		t.Fatalf("unconfigured status returned %v", err)
-	}
 	if err := h.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("unconfigured revocation returned %v", err)
 	}
 	configureDeviceGrants(h.service, nil, data, data)
-	if state, err := h.service.DeviceGrantStatus(ctx, "workspace", "host", "device"); err != nil || state != "pending" {
-		t.Fatalf("expected pending status, got %q, %v", state, err)
-	}
 	data.begin = store.ErrNotFound
 	if err := h.service.RevokeDeviceGrant(ctx, "workspace", "unknown-host", "device"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("unexpected unknown host result: %v", err)
@@ -280,19 +274,16 @@ func TestManagedPairingRequiresMatchingSessionPermission(t *testing.T) {
 	a.DevicePublicKeys = [][]byte{make([]byte, identity.PublicKeySize)}
 	claim := &whalereinv1.PairingClaimRequest{ClaimId: a.OperationId, DeviceId: a.DeviceId}
 	a = h.signer.authorize(t, a)
-	// The bearer is a raw-URL base64 permit, so the fixture must be canonical.
-	const token = "cmVnaW9uYWwgZml4dHVyZSB0b2tlbg"
-	credentialHash, err := PermitDigest(token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fingerprint := identity.Fingerprint(a.DevicePublicKeys[0])
-	permission := store.DeviceSession{
-		ID: a.Precondition, DeviceID: a.DeviceId, AuthorityRevision: "serving",
-		WorkspaceID: a.WorkspaceId, RegionID: a.RegionId, KeyFingerprint: fingerprint,
-		CredentialHash: credentialHash,
-	}
+	h.service.trust.SessionEnvironment = "local"
 	h.service.trust.SessionAuthorityRevision = "serving"
+	// The paired Device presents a signed App-session permit for the same
+	// session, workspace, region, Device key and serving authority as the
+	// pairing scope.
+	token, permission := signedSessionPermit(t, h.signer, h.service.trust, signedSessionPermitClaims{
+		SessionID: a.Precondition, DeviceID: a.DeviceId, WorkspaceID: a.WorkspaceId,
+		RegionID: a.RegionId, Revision: "1", ExpiresAt: issued.Add(4 * time.Minute),
+		DeviceKey: a.DevicePublicKeys[0],
+	})
 	data := &sessionFixture{current: permission}
 	configureDeviceSessions(h.service, data, &sessionEnforcerFixture{}, true)
 	if _, err := h.service.PairDevice(ctx, a, claim); !errors.Is(err, ErrAuthorizationMismatch) {

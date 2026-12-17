@@ -47,12 +47,21 @@
   const sessionExpired = $derived(signIn?.state === 'expired');
   const waiting = $derived(signIn?.state === 'waiting');
   const email = $derived(settings?.accountEmail);
+  const relayConfigured = $derived(Boolean(settings?.standaloneRelay));
+  // Standalone always reports CloudState::Disabled; relay configuration and
+  // the runtime's service error are the available Standalone signals.
+  const standaloneReady = $derived(standalone && relayConfigured && !settings?.error);
+  const sharingPaused = $derived(sessionExpired || (!standalone && !email));
   const status = $derived.by(() => {
+    if (standalone) {
+      if (!relayConfigured) return 'Relay address unset';
+      if (settings?.error) return 'Relay offline';
+      return '';
+    }
     if (connection === 'ready') return '';
     if (connection === 'connecting') return 'Connecting…';
     if (connection === 'degraded') return 'Reconnecting…';
-    if (standalone && !settings?.standaloneRelay) return 'Relay address unset';
-    if (email || standalone) return 'Relay offline';
+    if (email) return 'Relay offline';
     return '';
   });
 
@@ -337,8 +346,8 @@
             <div class="inset-row">
               <div class="row-copy">
                 <strong>
-                  <span class="status-dot" data-ready={connection === 'ready'}></span>
-                  {connection === 'ready' ? 'Local relay active' : status || 'Local relay'}
+                  <span class="status-dot" data-ready={standaloneReady}></span>
+                  {standaloneReady ? 'Local relay configured' : status || 'Local relay'}
                 </strong>
                 {#if settings.fingerprint}<small>
                     {formatFingerprint(settings.fingerprint)}
@@ -348,7 +357,7 @@
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={connection !== 'ready'}
+                  disabled={!standaloneReady}
                   onclick={() => accountAction(() => bridge.openPairingWindow())}
                 >
                   Pair device
@@ -438,6 +447,13 @@
 
       <section aria-labelledby="agents-heading">
         <h2 id="agents-heading" class="group-heading">Agents</h2>
+        {#if sharingPaused && agents.length > 0}
+          <p class="group-detail" role="status">
+            {sessionExpired
+              ? 'Sign in again to change which agents are shared.'
+              : 'Sign in to change which agents are shared.'}
+          </p>
+        {/if}
         {#if agents.length === 0}
           <div class="inset-group inset-row">
             <span>No local agents found.</span>
@@ -450,7 +466,7 @@
             {#each agents as agent (agent.id)}
               <SourceRow
                 {agent}
-                paused={sessionExpired}
+                paused={sharingPaused}
                 busy={pendingSourceId !== null || refreshing}
                 pending={pendingSourceId === agent.id}
                 error={sourceErrors[agent.id]}

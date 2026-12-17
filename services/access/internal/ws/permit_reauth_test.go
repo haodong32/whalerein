@@ -219,7 +219,6 @@ func newPermitServer(t *testing.T) (*Server, permitIssuer, *external.Service) {
 		DevicePairing:         permitDeps{},
 		DeviceGrants:          permitDeps{},
 		DeviceEnforcer:        permitDeps{},
-		HostClientGrants:      permitDeps{},
 		HostClientProbe:       permitDeps{},
 		DeviceSessions:        permitDeps{},
 		DeviceSessionEnforcer: permitSessionEnforcer{server: server},

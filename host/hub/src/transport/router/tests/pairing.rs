@@ -433,6 +433,25 @@ async fn pairing_rejects_malformed_expired_and_out_of_phase_claims() {
         .unwrap();
     assert_eq!(response.error_code, ErrorCode::InvalidArgument as i32);
 
+    for unsafe_device in [".", "..", r"a\b"] {
+        let mut path_unsafe = claim(PairingPhase::Hello, "token-hash");
+        path_unsafe.device_id = unsafe_device.to_string();
+        let response = router
+            .handle(request(
+                "pairing-path-unsafe-device",
+                RequestKind::PairingClaim,
+                &device,
+                path_unsafe.encode_to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.error_code,
+            ErrorCode::InvalidArgument as i32,
+            "path-unsafe Device id {unsafe_device:?} reached pairing"
+        );
+    }
+
     let response = router
         .handle(request(
             "pairing-no-hello",

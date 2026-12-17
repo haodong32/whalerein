@@ -51,7 +51,7 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 			WHERE host_id=?1 AND workspace_id=?3 AND enrollment_revision=?4 AND state='enrollment_ready' AND disabled_at IS NULL)
 		AND NOT EXISTS(SELECT 1 FROM external_device_revocations r
 			WHERE r.host_id=?1 AND r.device_id=?2
-			  AND r.generation=(SELECT generation FROM external_enrollments WHERE host_id=?1))`
+			  AND (r.generation = 0 OR r.generation = (SELECT generation FROM external_enrollments WHERE host_id=?1)))`
 	if op.CloudSessionID == "" {
 		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants WHERE host_id=?1 AND device_id=?2)`
 	} else {
@@ -104,12 +104,17 @@ func (s *Store) ListCloudDeviceGrantSnapshots(ctx context.Context) ([]CloudDevic
 			UNION
 			SELECT e.workspace_id, e.host_id, e.enrollment_revision, e.generation, e.state AS enrollment_state, e.disabled_at, r.device_id
 			FROM external_enrollments e
-			JOIN external_device_revocations r ON r.host_id = e.host_id AND r.generation = e.generation
+			JOIN external_device_revocations r ON r.host_id = e.host_id AND (r.generation = e.generation OR r.generation = 0)
 		)
 		SELECT p.workspace_id, p.host_id, p.device_id, p.enrollment_revision,
 			CASE
-				WHEN r.enforced_at IS NOT NULL THEN 'revoked'
-				WHEN r.revoked_at IS NOT NULL THEN 'pending'
+				WHEN EXISTS (SELECT 1 FROM external_device_revocations r
+					WHERE r.host_id=p.host_id AND r.device_id=p.device_id
+					  AND (r.generation=p.generation OR r.generation=0)
+					  AND (r.generation=0 OR r.enforced_at IS NOT NULL)) THEN 'revoked'
+				WHEN EXISTS (SELECT 1 FROM external_device_revocations r
+					WHERE r.host_id=p.host_id AND r.device_id=p.device_id
+					  AND (r.generation=p.generation OR r.generation=0)) THEN 'pending'
 				WHEN g.revoked_at IS NOT NULL THEN 'revoked'
 				WHEN g.device_id IS NULL THEN 'revoked'
 				WHEN EXISTS (SELECT 1 FROM pairing_outcomes o
@@ -121,7 +126,10 @@ func (s *Store) ListCloudDeviceGrantSnapshots(ctx context.Context) ([]CloudDevic
 			END AS grant_state,
 			CASE
 				WHEN p.enrollment_state='enrollment_ready' AND p.disabled_at IS NULL
-					AND g.device_id IS NOT NULL AND g.revoked_at IS NULL AND r.revoked_at IS NULL
+					AND g.device_id IS NOT NULL AND g.revoked_at IS NULL
+					AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
+						WHERE r.host_id=p.host_id AND r.device_id=p.device_id
+						  AND (r.generation=p.generation OR r.generation=0))
 					AND EXISTS (SELECT 1 FROM pairing_outcomes o
 						WHERE o.host_id=p.host_id AND o.device_id=g.device_id
 						AND o.grant_generation=g.grant_generation AND o.host_confirmed
@@ -131,8 +139,6 @@ func (s *Store) ListCloudDeviceGrantSnapshots(ctx context.Context) ([]CloudDevic
 			END AS confirmed
 		FROM pairs p
 		LEFT JOIN grants g ON g.host_id=p.host_id AND g.device_id=p.device_id
-		LEFT JOIN external_device_revocations r ON r.host_id=p.host_id AND r.device_id=p.device_id
-			AND r.generation=p.generation
 		ORDER BY p.workspace_id, p.host_id, p.device_id`)
 	if err != nil {
 		return nil, fmt.Errorf("list cloud device grant snapshots: %w", err)
@@ -158,8 +164,13 @@ func (s *Store) CloudDeviceGrantStatus(ctx context.Context, workspaceID, hostID,
 	var status *string
 	err := s.db.QueryRow(ctx, `
 		SELECT CASE
-			WHEN r.enforced_at IS NOT NULL THEN 'revoked'
-			WHEN r.revoked_at IS NOT NULL THEN 'pending'
+			WHEN EXISTS (SELECT 1 FROM external_device_revocations r
+				WHERE r.host_id=e.host_id AND r.device_id=?3
+				  AND (r.generation=0 OR r.generation=e.generation)
+				  AND (r.generation=0 OR r.enforced_at IS NOT NULL)) THEN 'revoked'
+			WHEN EXISTS (SELECT 1 FROM external_device_revocations r
+				WHERE r.host_id=e.host_id AND r.device_id=?3
+				  AND (r.generation=0 OR r.generation=e.generation)) THEN 'pending'
 			WHEN g.revoked_at IS NOT NULL THEN 'revoked'
 			WHEN g.device_id IS NULL THEN NULL
 			WHEN EXISTS (SELECT 1 FROM pairing_outcomes p
@@ -171,8 +182,6 @@ func (s *Store) CloudDeviceGrantStatus(ctx context.Context, workspaceID, hostID,
 		END
 		FROM external_enrollments e
 		LEFT JOIN grants g ON g.host_id=e.host_id AND g.device_id=?3
-		LEFT JOIN external_device_revocations r ON r.host_id=e.host_id AND r.device_id=?3
-			AND r.generation=e.generation
 		WHERE e.workspace_id=?1 AND e.host_id=?2`, workspaceID, hostID, deviceID).Scan(&status)
 	if err != nil {
 		return "", wrapRequestScan(err)

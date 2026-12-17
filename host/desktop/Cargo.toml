@@ -25,6 +25,7 @@ cloud-e2e = []
 
 [dependencies]
 whalerein-cloud-account = { workspace = true, features = ["keyring"] }
+whalerein-endpoint.workspace = true
 zeroize = "=1.9.1"
 async-trait = "0.1"
 rustls.workspace = true
@@ -54,4 +55,3 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 tempfile = { workspace = true }
-

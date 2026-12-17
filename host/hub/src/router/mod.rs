@@ -37,7 +37,7 @@ use crate::adapter::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstanc
 
 use crate::authority::{AuthorityBinding, AuthorityManager};
 use crate::error::{HubError, HubResult};
-use crate::grants::{Grant, Grants, PairingInvitation, PublicKeyRef};
+use crate::grants::{Grant, Grants, PublicKeyRef};
 use crate::inventory::Inventory;
 use crate::isolation::{Isolation, IsolationConfig};
 use crate::lock::StateLock;

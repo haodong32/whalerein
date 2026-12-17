@@ -180,6 +180,7 @@ func (s *Stager) Stage(ctx context.Context, request StageRequest) (*whalereinv1.
 		input.GrantGeneration = int64Pointer(row.Stamp.GrantGeneration)
 		input.RevocationGeneration = int64Pointer(row.Stamp.RevocationGeneration)
 		input.DeviceRevocationGeneration = int64Pointer(row.Stamp.DeviceRevocationGeneration)
+		input.EnrollmentGeneration = int64Pointer(row.Stamp.EnrollmentGeneration)
 	case whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT:
 		if request.DeviceID == "" || input.ChannelID == "" || request.MessageID == "" {
 			return nil, fmt.Errorf("%w: event scope is incomplete", ErrStagingFailed)
@@ -192,6 +193,7 @@ func (s *Stager) Stage(ctx context.Context, request StageRequest) (*whalereinv1.
 		input.GrantGeneration = int64Pointer(grant.GrantGeneration)
 		input.RevocationGeneration = int64Pointer(grant.RevocationGeneration)
 		input.DeviceRevocationGeneration = int64Pointer(grant.DeviceRevocationGeneration)
+		input.EnrollmentGeneration = int64Pointer(grant.EnrollmentGeneration)
 		if input.ParentDeadline.IsZero() {
 			input.ParentDeadline = s.now().Add(s.config.Retention)
 		}
@@ -382,6 +384,9 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 		grant.GrantGeneration != uint64(*object.GrantGeneration) ||
 		grant.RevocationGeneration != uint64(*object.RevocationGeneration) ||
 		grant.DeviceRevocationGeneration != uint64(*object.DeviceRevocationGeneration) {
+		return payload.ErrForbidden
+	}
+	if !enrollmentAuthority(object, grant) {
 		return payload.ErrForbidden
 	}
 	return nil

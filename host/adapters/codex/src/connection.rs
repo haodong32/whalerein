@@ -44,6 +44,25 @@ pub(crate) const SESSION_PAGE_SIZE: u32 = 25;
 pub(crate) const MODEL_PAGE_SIZE: u32 = 50;
 const MAX_HISTORY_LIMIT: usize = 100;
 const DEFAULT_HISTORY_LIMIT: usize = 50;
+/// Messages in the baseline snapshot used to classify buffered live batches.
+///
+/// `codex-cli 0.130.0` (the pinned protocol surface in [`crate::protocol`])
+/// exposes no monotonic sequence or epoch: item/turn notifications carry only
+/// thread, turn and item ids, `ThreadItem.id` is an opaque string, and history
+/// cursors are documented as opaque page tokens. A buffered [`SourceEvent`]
+/// therefore cannot be ordered against the baseline cursor, so the only sound
+/// classification is id membership in the baseline snapshot. The snapshot is one
+/// bounded history page; this constant is that page's size.
+///
+/// Residual, deliberately not presented as a complete fix: a batch delayed past
+/// a full page of newer committed messages is not covered by the snapshot and is
+/// forwarded, which can replay an old message. The alternative (dropping
+/// unclassified batches) could silently lose a live message, so the adapter
+/// keeps the safe direction. Exact baseline truncation needs an ordering signal
+/// on the wire; if a future pinned protocol exposes one, compare against it
+/// instead of widening this window.
+const BASELINE_SNAPSHOT_MESSAGES: usize = MAX_HISTORY_LIMIT;
+const TOOL_START_CURSOR_PREFIX: &str = "tool-start:";
 
 pub(crate) struct ConnectionConfig {
     pub approval_ttl: Duration,
@@ -866,6 +885,72 @@ impl CodexConnection {
         }
     }
 
+    /// Pin the watch baseline and collect the message ids that snapshot covers.
+    ///
+    /// The event receiver is subscribed before the baseline snapshot so live
+    /// items committed while the snapshot is taken are not lost. That also
+    /// queues events whose items the snapshot already contains; reading a
+    /// bounded history page when events are waiting lets the watch drop replay
+    /// batches that name an item proven to be inside the snapshot instead of
+    /// emitting cursors behind the baseline.
+    ///
+    /// See [`BASELINE_SNAPSHOT_MESSAGES`] for why this is snapshot membership
+    /// rather than a position comparison, and for the documented residual that
+    /// comes with it.
+    async fn watch_baseline(
+        &self,
+        session: &NativeSessionId,
+        receiver: &broadcast::Receiver<SourceEvent>,
+    ) -> Result<(HistoryCursor, HashSet<String>), AdapterError> {
+        let page =
+            match whalerein_hub::AgentConnection::read_history_at(self, session, None, None, 1)
+                .await
+            {
+                Ok(page) => page,
+                Err(AdapterError::Protocol(detail))
+                    if crate::protocol::reject_code_for(&detail) == RejectCode::NotFound =>
+                {
+                    return Ok((shared_history::empty_cursor(), HashSet::new()));
+                }
+                Err(error) => return Err(error),
+            };
+        let mut baseline = page
+            .head_cursor
+            .unwrap_or_else(shared_history::empty_cursor);
+        let mut baseline_ids: HashSet<String> = page
+            .messages
+            .into_iter()
+            .map(|message| message.message_id)
+            .collect();
+        if receiver.is_empty() {
+            return Ok((baseline, baseline_ids));
+        }
+        match whalerein_hub::AgentConnection::read_history_at(
+            self,
+            session,
+            None,
+            None,
+            BASELINE_SNAPSHOT_MESSAGES,
+        )
+        .await
+        {
+            Ok(tail) => {
+                baseline = tail
+                    .head_cursor
+                    .unwrap_or_else(shared_history::empty_cursor);
+                baseline_ids = tail
+                    .messages
+                    .into_iter()
+                    .map(|message| message.message_id)
+                    .collect();
+            }
+            Err(AdapterError::Protocol(detail))
+                if crate::protocol::reject_code_for(&detail) == RejectCode::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok((baseline, baseline_ids))
+    }
+
     async fn catalog(&self) -> Result<Vec<ModelOption>, AdapterError> {
         if let Some(models) = self.models.lock().await.as_ref() {
             return Ok(models.clone());
@@ -1056,17 +1141,7 @@ impl crate::AgentConnection for CodexConnection {
                 json!({"threadId": session.0, "excludeTurns": true}),
             )
             .await;
-        let baseline = match self.read_history_at(session, None, None, 1).await {
-            Ok(page) => page
-                .head_cursor
-                .unwrap_or_else(shared_history::empty_cursor),
-            Err(AdapterError::Protocol(detail))
-                if crate::protocol::reject_code_for(&detail) == RejectCode::NotFound =>
-            {
-                shared_history::empty_cursor()
-            }
-            Err(error) => return Err(error),
-        };
+        let (baseline, baseline_ids) = self.watch_baseline(session, &receiver).await?;
         let mut cursor = baseline.clone();
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
@@ -1087,7 +1162,13 @@ impl crate::AgentConnection for CodexConnection {
                             ..
                         } = &mut event
                         {
-                            if *next == cursor {
+                            // Drop the duplicate of the batch that is already
+                            // current (`next == cursor`) and batches whose item
+                            // the baseline snapshot provably covers. The latter
+                            // is an id-membership test because the pinned
+                            // protocol has no orderable sequence; see
+                            // `BASELINE_SNAPSHOT_MESSAGES` for the residual.
+                            if *next == cursor || history_batch_in_baseline(next, &baseline_ids) {
                                 continue;
                             }
                             *from = Some(cursor.clone());
@@ -1648,7 +1729,7 @@ impl CodexConnection {
                 Ok(value) => {
                     let page: TurnsListResult = serde_json::from_value(value)
                         .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-                    for turn in &page.data {
+                    for turn in page.data.iter().filter(|turn| turn.status != "inProgress") {
                         for item in turn.items.iter().rev() {
                             if let Some(message) = item_to_message(item) {
                                 if !visit(message) {
@@ -1815,6 +1896,21 @@ fn truncate_title(title: &str) -> String {
         title = "Untitled".into();
     }
     title
+}
+
+/// Whether a live history batch names an item that the baseline snapshot
+/// provably covers.
+///
+/// This is an id-membership test, not an ordering comparison: the pinned
+/// `codex-cli 0.130.0` protocol provides no sequence or epoch that could place a
+/// batch relative to the baseline cursor. Tool preparation batches use a
+/// `tool-start:<id>` cursor but describe the same native item, so the prefix is
+/// stripped before the lookup. Batches that name an item outside the snapshot
+/// stay unclassified and are forwarded (see [`BASELINE_SNAPSHOT_MESSAGES`]).
+fn history_batch_in_baseline(cursor: &HistoryCursor, baseline: &HashSet<String>) -> bool {
+    shared_history::cursor_message_id(cursor)
+        .or_else(|| cursor.0.strip_prefix(TOOL_START_CURSOR_PREFIX))
+        .is_some_and(|item| baseline.contains(item))
 }
 
 fn event_matches(event: &SourceEvent, session: &NativeSessionId) -> bool {

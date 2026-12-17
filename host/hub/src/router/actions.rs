@@ -967,6 +967,48 @@ impl Hub {
         Ok(grant)
     }
 
+    /// Stage a synthetic Standalone pairing claim for owner-approval tests.
+    ///
+    /// Test support only: a real device reaches this state through the Noise
+    /// FINISH handshake in the transport router, which this helper bypasses on
+    /// purpose so owner-decision consumers (the desktop tray application) can
+    /// exercise the commit path end to end.
+    #[cfg(feature = "test-support")]
+    pub fn stage_test_pairing_claim(
+        &self,
+        claim_id: &str,
+        device: &DeviceId,
+        display_name: &str,
+        platform: &str,
+        expires_at_unix_ms: i64,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let claim = crate::store::presence::StandaloneClaim {
+            claim_id: claim_id.to_string(),
+            device_id: device.as_str().to_string(),
+            public_key: vec![7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+            auth_hash: vec![0u8; 32],
+            finish_hash: vec![0u8; 32],
+            token_hash: format!("test-claim-token-{claim_id}"),
+            display_name: display_name.to_string(),
+            platform: platform.to_string(),
+            expires_at: expires_at_unix_ms,
+            status: whalerein_proto::PairingClaimStatus::PendingApproval,
+            grant_id: String::new(),
+            grant_generation: 0,
+        };
+        if !self
+            .store
+            .stage_standalone_claim(binding.authority.as_str(), &claim)?
+        {
+            return Err(HubError::InvalidRequest(
+                "test pairing claim is already staged".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Read native pending approvals and assign stable public aliases even
     /// when no device is watching the session.
     pub async fn approvals(
@@ -1181,38 +1223,6 @@ impl Hub {
             .map(|instance| instance.public_id)
             .unwrap_or_default();
         routed_question(row, instance)
-    }
-
-    /// Create a Standalone invitation for one explicit pairing.
-    pub fn create_pairing_invitation(
-        &self,
-        rights: Rights,
-        ttl: Duration,
-    ) -> HubResult<PairingInvitation> {
-        self.ensure_open()?;
-        let binding = self.authority.require()?;
-        self.grants.create_invitation(&binding, rights, ttl)
-    }
-
-    /// Cancel an unredeemed Standalone invitation so it can no longer be redeemed.
-    pub fn cancel_pairing_invitation(&self, invitation_id: &str) -> HubResult<bool> {
-        self.ensure_open()?;
-        let binding = self.authority.require()?;
-        self.grants.cancel_invitation(&binding, invitation_id)
-    }
-
-    /// Redeem a Standalone invitation.
-    pub fn redeem_pairing_invitation(
-        &self,
-        invitation_id: &str,
-        secret: &str,
-        device: &DeviceId,
-        key: PublicKeyRef,
-    ) -> HubResult<Grant> {
-        self.ensure_open()?;
-        let binding = self.authority.require()?;
-        self.grants
-            .redeem_invitation(&binding, invitation_id, secret, device, key)
     }
 
     /// Resume a stored grant after proving the device key.

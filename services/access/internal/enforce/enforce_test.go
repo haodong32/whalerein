@@ -154,6 +154,211 @@ func TestHostRevocationClosesTheFrozenConnectionInstance(t *testing.T) {
 	}
 }
 
+// A superseded-generation marker makes a delayed Host-removal retry an
+// idempotent old-scope success: it must deny no grant, drop no current scope,
+// kick no Host connection, and report an absent receipt.
+func TestSupersededHostScopeSkipsAllCurrentGenerationEffects(t *testing.T) {
+	admission := &fakeAdmission{}
+	live := ws.Ref{Epoch: "e", ID: 1, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	registry := &fakeRegistry{refs: []ws.Ref{live}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID:               "h1",
+		EnrollmentGeneration: 1,
+		EnrollmentSuperseded: true,
+		HostConnections: []store.ScopeConnection{
+			{Ref: store.ConnectionRef{Epoch: "e", ID: 1}, ClientID: "host:h1"},
+		},
+		Grants: []store.ScopeGrant{{
+			HostID: "h1", DeviceID: "d1", EnrollmentGeneration: 1, GrantGeneration: 2,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !receipt.Absent || len(receipt.Applied) != 0 {
+		t.Fatalf("superseded receipt = %+v, want absent old-scope success", receipt)
+	}
+	if !receipt.Scope.EnrollmentSuperseded {
+		t.Fatal("superseded receipt lost the marker")
+	}
+	if len(admission.denied) != 0 || len(admission.deniedDev) != 0 {
+		t.Fatalf("superseded retry denied current admission: %+v", admission)
+	}
+	if len(registry.droppedScopes) != 0 {
+		t.Fatalf("superseded retry dropped current Host scope: %v", registry.droppedScopes)
+	}
+	if len(registry.kicked) != 0 {
+		t.Fatalf("superseded retry kicked current Host connection: %+v", registry.kicked)
+	}
+}
+
+// A superseded-generation marker on an exact grant revocation is also an
+// idempotent old-scope success: no grant denial, no Host-scope drop, no kick.
+func TestSupersededGrantScopeSkipsAllCurrentGenerationEffects(t *testing.T) {
+	admission := &fakeAdmission{}
+	registry := &fakeRegistry{refs: []ws.Ref{
+		{Epoch: "e", ID: 7, ClientID: "session:s1", Kind: ws.KindDevice, DeviceID: "d1"},
+	}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeGrant(context.Background(), store.RevocationScope{
+		HostID:               "h1",
+		DeviceID:             "d1",
+		EnrollmentGeneration: 1,
+		EnrollmentSuperseded: true,
+		Grants: []store.ScopeGrant{{
+			HostID: "h1", DeviceID: "d1", EnrollmentGeneration: 1, GrantGeneration: 2,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !receipt.Absent || len(receipt.Applied) != 0 {
+		t.Fatalf("superseded grant receipt = %+v, want absent old-scope success", receipt)
+	}
+	if !receipt.Scope.EnrollmentSuperseded {
+		t.Fatal("superseded grant receipt lost the marker")
+	}
+	if len(admission.denied) != 0 || len(admission.deniedDev) != 0 {
+		t.Fatalf("superseded grant retry denied current admission: %+v", admission)
+	}
+	if len(registry.droppedScopes) != 0 {
+		t.Fatalf("superseded grant retry dropped current Host scope: %v", registry.droppedScopes)
+	}
+	if len(registry.kicked) != 0 || registry.kickedM != 0 {
+		t.Fatalf("superseded grant retry closed connections: kicked=%+v calls=%d", registry.kicked, registry.kickedM)
+	}
+}
+
+// Without the superseded marker, an exact grant revocation still denies the
+// frozen grant and drops the removed Host scope without closing the Device
+// connection (other Host scopes survive).
+func TestGrantRevocationWithoutSupersededMarkerDropsScopeAndDenies(t *testing.T) {
+	admission := &fakeAdmission{}
+	registry := &fakeRegistry{refs: []ws.Ref{
+		{Epoch: "e", ID: 7, ClientID: "session:s1", Kind: ws.KindDevice, DeviceID: "d1"},
+	}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeGrant(context.Background(), store.RevocationScope{
+		HostID:               "h1",
+		DeviceID:             "d1",
+		EnrollmentGeneration: 1,
+		Grants: []store.ScopeGrant{{
+			HostID: "h1", DeviceID: "d1", EnrollmentGeneration: 1, GrantGeneration: 2,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(admission.denied) != 1 || admission.denied[0] != "h1/d1" {
+		t.Fatalf("frozen grant was not denied: %v", admission.denied)
+	}
+	if len(registry.droppedScopes) == 0 || registry.droppedScopes[0] != "h1" {
+		t.Fatalf("current grant revocation did not drop the Host scope: %v", registry.droppedScopes)
+	}
+	if len(registry.kicked) != 0 || registry.kickedM != 0 {
+		t.Fatalf("exact grant revocation closed the shared connection: kicked=%+v calls=%d", registry.kicked, registry.kickedM)
+	}
+	if !receipt.Absent || len(receipt.Applied) != 0 || receipt.Scope.EnrollmentSuperseded {
+		t.Fatalf("current grant receipt = %+v", receipt)
+	}
+}
+
+// Without the superseded marker, a current-generation Host removal still
+// denies the old grant, drops the Host scope for Devices and closes the frozen
+// Host connection.
+func TestHostRevocationWithoutSupersededMarkerDropsGrantAndScope(t *testing.T) {
+	admission := &fakeAdmission{}
+	live := ws.Ref{Epoch: "e", ID: 1, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	registry := &fakeRegistry{refs: []ws.Ref{live}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID:               "h1",
+		EnrollmentGeneration: 1,
+		HostConnections: []store.ScopeConnection{
+			{Ref: store.ConnectionRef{Epoch: "e", ID: 1}, ClientID: "host:h1"},
+		},
+		Grants: []store.ScopeGrant{{
+			HostID: "h1", DeviceID: "d1", EnrollmentGeneration: 1, GrantGeneration: 2,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(admission.denied) != 1 || admission.denied[0] != "h1/d1" {
+		t.Fatalf("current grant was not denied: %v", admission.denied)
+	}
+	if len(registry.droppedScopes) == 0 {
+		t.Fatal("current-generation Host removal did not drop the Device Host scope")
+	}
+	if len(registry.kicked) != 1 || registry.kicked[0].ID != 1 {
+		t.Fatalf("frozen Host connection was not kicked: %+v", registry.kicked)
+	}
+	if receipt.Absent || len(receipt.Applied) != 1 || receipt.Scope.EnrollmentSuperseded {
+		t.Fatalf("current-generation receipt = %+v", receipt)
+	}
+}
+
+// A reconnect overlap can leave several live Host sockets for one enrollment.
+// The frozen HostConnections set names all of them, and every frozen instance
+// must close and appear in the receipt.
+func TestHostRevocationClosesEveryFrozenHostConnection(t *testing.T) {
+	admission := &fakeAdmission{}
+	older := ws.Ref{Epoch: "e", ID: 1, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	newer := ws.Ref{Epoch: "e", ID: 2, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	registry := &fakeRegistry{refs: []ws.Ref{older, newer}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID: "h1",
+		HostConnections: []store.ScopeConnection{
+			{Ref: store.ConnectionRef{Epoch: "e", ID: 1}, ClientID: "host:h1"},
+			{Ref: store.ConnectionRef{Epoch: "e", ID: 2}, ClientID: "host:h1"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.kicked) != 2 || len(receipt.Applied) != 2 || receipt.Absent {
+		t.Fatalf("overlap receipt = %+v kicked = %+v", receipt, registry.kicked)
+	}
+}
+
+// A connection admitted after the Host-disable freeze (a re-added enrollment
+// generation) is not part of the frozen set and must survive a delayed retry.
+func TestHostRevocationLeavesAConnectionAdmittedAfterTheFreeze(t *testing.T) {
+	admission := &fakeAdmission{}
+	older := ws.Ref{Epoch: "e", ID: 1, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	newer := ws.Ref{Epoch: "e", ID: 2, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	readded := ws.Ref{Epoch: "e", ID: 3, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	registry := &fakeRegistry{refs: []ws.Ref{older, newer, readded}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID:               "h1",
+		EnrollmentGeneration: 1,
+		HostConnections: []store.ScopeConnection{
+			{Ref: store.ConnectionRef{Epoch: "e", ID: 1}, ClientID: "host:h1"},
+			{Ref: store.ConnectionRef{Epoch: "e", ID: 2}, ClientID: "host:h1"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.kicked) != 2 || len(receipt.Applied) != 2 || receipt.Absent {
+		t.Fatalf("retry receipt = %+v kicked = %+v", receipt, registry.kicked)
+	}
+	for _, kicked := range registry.kicked {
+		if kicked.ID == readded.ID {
+			t.Fatalf("delayed retry closed the re-added Host connection: %+v", kicked)
+		}
+	}
+}
+
 func TestEnforcementWithoutATransportFailsClosed(t *testing.T) {
 	enforcer := New(&fakeAdmission{})
 	if _, err := enforcer.RevokeDevice(context.Background(), store.RevocationScope{DeviceID: "d1"}); err == nil {
@@ -204,8 +409,10 @@ func TestEnforcerFailsClosedOnMissingDependenciesAndTargetsOnlyNamedInstances(t 
 		t.Fatalf("empty grant was denied: %v", admission.denied)
 	}
 
-	// A Host-wide revocation without a frozen connection targets every live
-	// Host instance of that Host.
+	// A Host-wide revocation with no frozen Host connections closes nothing:
+	// a connection admitted after the freeze may belong to a re-added
+	// enrollment generation and must survive a delayed retry. An absent
+	// connection is still a successful (retired) outcome.
 	live := []ws.Ref{
 		{Epoch: "e", ID: 1, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"},
 		{Epoch: "e", ID: 2, ClientID: "host:h2", Kind: ws.KindHost, HostID: "h2"},
@@ -217,8 +424,8 @@ func TestEnforcerFailsClosedOnMissingDependenciesAndTargetsOnlyNamedInstances(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(receipt.Applied) != 2 || registry.kicked[0].ID != 1 || registry.kicked[1].ID != 2 {
-		t.Fatalf("host-wide receipt = %+v kicked = %+v", receipt, registry.kicked)
+	if !receipt.Absent || len(receipt.Applied) != 0 || len(registry.kicked) != 0 {
+		t.Fatalf("unfrozen host-wide revocation closed live Hosts: receipt = %+v kicked = %+v", receipt, registry.kicked)
 	}
 
 	// A frozen connection instance is matched exactly; a stale ref is left

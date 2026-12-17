@@ -105,6 +105,11 @@ pub(super) fn item_cursor(message: &HistoryMessage) -> HistoryCursor {
     HistoryCursor(format!("{ITEM}{}", message.message_id))
 }
 
+/// Message id encoded in an item history cursor, when the cursor names one.
+pub(super) fn cursor_message_id(cursor: &HistoryCursor) -> Option<&str> {
+    cursor.0.strip_prefix(ITEM)
+}
+
 pub(super) struct Window<'a> {
     cut: Option<HistoryCursor>,
     reached_cut: bool,

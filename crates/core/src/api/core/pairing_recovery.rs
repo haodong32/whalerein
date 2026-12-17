@@ -473,7 +473,7 @@ impl Core {
                 .map_err(|_| CoreError::Security("invalid Standalone pairing receipt".into()))?;
             let config = self.require_config()?;
             if config.device_id != receipt.device_id
-                || config.access_url != receipt.access_url
+                || !crate::api::config::same_access_origin(&config.access_url, &receipt.access_url)
                 || receipt.operation_id.as_deref() != Some(operation_id)
                 || !self.inspect_regional_hosts().await?.iter().any(|host| {
                     host.host_id == receipt.host_id && host.fingerprint == receipt.fingerprint
@@ -548,7 +548,10 @@ impl Core {
         if let Some(current) = self.config.read().expect("config lock").as_ref() {
             if current != &pending.config
                 && (current.device_id != pending.config.device_id
-                    || current.access_url != pending.config.access_url)
+                    || !crate::api::config::same_access_origin(
+                        &current.access_url,
+                        &pending.config.access_url,
+                    ))
             {
                 return Err(CoreError::Conflict(
                     "pending pairing differs from current configuration".into(),
@@ -697,7 +700,10 @@ impl Core {
                 current
             } else {
                 if current.device_id != persisted.device_id
-                    || current.access_url != persisted.access_url
+                    || !crate::api::config::same_access_origin(
+                        &current.access_url,
+                        &persisted.access_url,
+                    )
                 {
                     return Err(CoreError::Conflict(
                         "pairing profile changed during admission".into(),
