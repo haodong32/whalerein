@@ -44,24 +44,40 @@ struct StandalonePairingPromptModifier: ViewModifier {
     let runtime: AppRuntime
 
     func body(content: Content) -> some View {
-        // Read the observable flag in the modifier body so the alert appears
-        // and disappears with it; the setter owns the pending-URL cleanup.
+        // Read the observable flags in the modifier body so alerts appear and
+        // disappear with them; the setters own pending-URL and error cleanup.
         let isPromptVisible = runtime.isStandalonePairingPromptVisible
-        content.alert(
-            L10nKey.cloudPairingLinkTitle.string,
-            isPresented: Binding(
-                get: { isPromptVisible },
-                set: { runtime.setStandalonePairingPromptVisible($0) }
-            )
-        ) {
-            Button(L10n.commonCancel.key, role: .cancel) {
-                runtime.cancelStandalonePairingLink()
+        let switchError = runtime.standaloneSwitchError
+        content
+            .alert(
+                L10nKey.cloudPairingLinkTitle.string,
+                isPresented: Binding(
+                    get: { isPromptVisible },
+                    set: { runtime.setStandalonePairingPromptVisible($0) }
+                )
+            ) {
+                Button(L10n.commonCancel.key, role: .cancel) {
+                    runtime.cancelStandalonePairingLink()
+                }
+                Button(L10n.cloudSwitchAndPair.key) {
+                    runtime.confirmStandalonePairingLink()
+                }
+            } message: {
+                Text(L10n.cloudPairingLinkMessage.key)
             }
-            Button(L10n.cloudSwitchAndPair.key) {
-                runtime.confirmStandalonePairingLink()
+            .alert(
+                L10nKey.serviceSwitchFailedTitle.string,
+                isPresented: Binding(
+                    get: { switchError != nil },
+                    set: { if !$0 { runtime.standaloneSwitchError = nil } }
+                ),
+                presenting: switchError
+            ) { _ in
+                Button(L10n.commonClose.key, role: .cancel) {
+                    runtime.standaloneSwitchError = nil
+                }
+            } message: { error in
+                Text(L10nKey.errorKey(for: error).key)
             }
-        } message: {
-            Text(L10n.cloudPairingLinkMessage.key)
-        }
     }
 }

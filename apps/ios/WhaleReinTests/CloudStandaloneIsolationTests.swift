@@ -107,8 +107,63 @@ struct CloudStandaloneIsolationTests {
         let opened = await runtime.openStandalonePairing()
 
         #expect(!opened)
+        #expect(runtime.standaloneSwitchError == .unavailable)
         #expect(runtime.activeInstance?.isStandalone == false)
         #expect(runtime.router.presented == nil)
+    }
+
+    @Test("a failed Standalone switch from a confirmed deep link records the error")
+    func failedDeepLinkSwitchRecordsError() async throws {
+        let (runtime, directory) = try makeRuntime(bridgeFactory: { _ in
+            throw SessionServiceError(.unavailable)
+        })
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await runtime.handleOpenURL(invitationURL)
+        #expect(runtime.isStandalonePairingPromptVisible)
+
+        await runtime.confirmStandalonePairingLink()?.value
+
+        #expect(runtime.standaloneSwitchError == .unavailable)
+        #expect(runtime.activeInstance?.isStandalone == false)
+        #expect(runtime.router.presented == nil)
+    }
+
+    @Test("non-pairing deep links are ignored without prompting to switch or opening pairing")
+    func nonPairingDeepLinksAreIgnored() async throws {
+        let unrelatedLinks = [
+            URL(string: "whalerein://session/abc")!,
+            URL(string: "https://example.com/sessions/abc")!,
+        ]
+
+        let (cloudRuntime, cloudDir) = try makeRuntime(activeInstance: .cloudProduction)
+        defer { try? FileManager.default.removeItem(at: cloudDir) }
+        for url in unrelatedLinks {
+            await cloudRuntime.handleOpenURL(url)
+            #expect(!cloudRuntime.isStandalonePairingPromptVisible)
+            #expect(cloudRuntime.pendingStandalonePairingURL == nil)
+            #expect(cloudRuntime.router.presented == nil)
+        }
+
+        let (standaloneRuntime, standaloneDir) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: standaloneDir) }
+        for url in unrelatedLinks {
+            await standaloneRuntime.handleOpenURL(url)
+            #expect(standaloneRuntime.router.presented == nil)
+            #expect(standaloneRuntime.pairing.invitationText.isEmpty)
+        }
+    }
+
+    @Test("a malformed pairing route still prompts in Cloud so the parse error stays reachable")
+    func malformedPairingRouteStillPromptsInCloud() async throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .cloudProduction)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let malformedPairingURL = URL(string: "whalerein://pair?token=short")!
+
+        await runtime.handleOpenURL(malformedPairingURL)
+
+        #expect(runtime.isStandalonePairingPromptVisible)
+        #expect(runtime.pendingStandalonePairingURL == malformedPairingURL)
     }
 
     @Test("a device reset on Cloud returns to the Cloud root, not invitation pairing")

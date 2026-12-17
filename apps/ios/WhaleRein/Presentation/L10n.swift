@@ -230,6 +230,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case serviceCloudLocal = "service.cloudLocal"
     case serviceStandalone = "service.standalone"
     case serviceSwitchTitle = "service.switchTitle"
+    case serviceSwitchFailedTitle = "service.switchFailedTitle"
     case serviceSwitchAction = "service.switchAction"
     case serviceSwitchMessage = "service.switchMessage"
     case serviceSwitching = "service.switching"
@@ -661,6 +662,7 @@ enum L10n {
     static let serviceCloudLocal = L10nKey.serviceCloudLocal
     static let serviceStandalone = L10nKey.serviceStandalone
     static let serviceSwitchTitle = L10nKey.serviceSwitchTitle
+    static let serviceSwitchFailedTitle = L10nKey.serviceSwitchFailedTitle
     static let serviceSwitchAction = L10nKey.serviceSwitchAction
     static let serviceSwitchMessage = L10nKey.serviceSwitchMessage
     static let serviceSwitching = L10nKey.serviceSwitching
