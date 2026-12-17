@@ -1,8 +1,8 @@
 {
   "schema": "whalerein/v1/endpoint-url-vectors",
-  "description": "Accepted and rejected endpoint strings shared by the Rust Host/Core validators and the desktop UI. Rust tests read this file with include_str!; the desktop UI test reads the same file and drives the shipped TypeScript projection so the two sides cannot drift silently.",
+  "description": "Accepted and rejected endpoint strings shared by every Rust endpoint validator and the desktop UI. The grammar is implemented once in crates/endpoint (whalerein-endpoint); Rust tests read this file with include_str! and the desktop UI test reads the same file and drives the shipped TypeScript projection, so the two sides cannot drift silently.",
   "origin": {
-    "description": "Cloud service origins validated by crates/cloud-account and the Core catalog. HTTPS is required outside loopback; paths are accepted here because both validators normalize to scheme://host[:port].",
+    "description": "Cloud service origins validated by the shared endpoint grammar (whalerein-endpoint) and consumed by crates/cloud-account, the Core catalog and the Hub. HTTPS is required outside loopback; paths are accepted here because the origin parser normalizes to scheme://host[:port]. The raw authority must be explicit: hostless and backslash-ambiguous spellings are rejected before URL normalization.",
     "accepted": [
       "https://app.whalerein.com",
       "https://app.whalerein.com/",
@@ -34,11 +34,19 @@
       "http://user@127.0.0.1:8080",
       "http://127.0.0.1:8080?x=1",
       "http://[::1]:8080/#frag",
-      "https://[::1]:0"
+      "https://[::1]:0",
+      "https:///app.whalerein.com",
+      "https://\\app.whalerein.com",
+      "https://\\@evil.example",
+      "https://app.whalerein.com\\@evil.example",
+      "https://app.whalerein.com\\base",
+      "https://app.whalerein.com@evil.example",
+      "https://\tapp.whalerein.com",
+      "https://app.whalerein.com\n"
     ]
   },
   "hub_origin": {
-    "description": "Hub Cloud configuration origins validated by host/hub. The value must be an origin only: a root path, no query and no fragment. Plain HTTP is accepted only for a loopback host when the local fixture enables it.",
+    "description": "Hub Cloud configuration origins validated by the shared endpoint grammar (whalerein-endpoint) through host/hub. The value must be an origin only: a root path, no query and no fragment. Plain HTTP is accepted only for a loopback host when the local fixture enables it.",
     "accepted": [
       "https://account.test",
       "https://account.test/",
@@ -69,11 +77,12 @@
       "https://account.test/path",
       "https://account.test/?bad=path",
       "https://account.test?x=1",
-      "https://account.test/#fragment"
+      "https://account.test/#fragment",
+      "https://\\account.test"
     ]
   },
   "openable": {
-    "description": "HTTP(S) URLs handed to the OS opener by host/desktop and projected as a sign-in link by the desktop UI. Paths, queries and fragments are allowed; plain HTTP is limited to 127.0.0.1 for the opener.",
+    "description": "HTTP(S) URLs handed to the OS opener by host/desktop and projected as a sign-in link by the desktop UI, validated by the shared endpoint grammar (whalerein-endpoint). Paths, queries and fragments are allowed; plain HTTP is limited to 127.0.0.1 for the opener.",
     "accepted": [
       "https://example.test",
       "https://example.test/",
@@ -114,7 +123,9 @@
       "http://user@127.0.0.1/",
       "https://example.test/a b",
       "https://example.test/a\tb",
-      "https://example.test/\u0000"
+      "https://example.test/\u0000",
+      "https://\\example.test/path",
+      "https://example.test\\path"
     ]
   },
   "relay": {
@@ -143,7 +154,10 @@
       "wss://relay.example.test:0/v1/ws",
       "wss://relay.example.test:65536/v1/ws",
       "wss://user@relay.example.test/v1/ws",
-      "wss://user:pass@relay.example.test/v1/ws"
+      "wss://user:pass@relay.example.test/v1/ws",
+      "ws:///relay.example.test/v1/ws",
+      "wss:///relay.example.test",
+      "ws://\\relay.example.test/v1/ws"
     ]
   }
 }

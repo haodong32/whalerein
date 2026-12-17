@@ -55,7 +55,7 @@
       "status": "mapped"
     },
     "payload_digest_mismatch": {
-      "swiftCase": "security",
+      "swiftCase": "staleApproval",
       "wireAction": "refresh",
       "status": "mapped"
     },
@@ -90,7 +90,7 @@
       "status": "mapped"
     },
     "rate_limited": {
-      "swiftCase": "unavailable",
+      "swiftCase": "quotaExhausted",
       "wireAction": "retry",
       "status": "mapped"
     },
@@ -160,7 +160,7 @@
       "status": "follow-up"
     },
     "quota_exhausted": {
-      "swiftCase": "unavailable",
+      "swiftCase": "quotaExhausted",
       "wireAction": "retry",
       "status": "mapped"
     }

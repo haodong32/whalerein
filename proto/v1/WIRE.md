@@ -90,6 +90,25 @@ diagnostic id.
 Identifiers are bounded so a peer cannot amplify logs or database rows, and no
 identifier may contain the `|` AAD separator, which would make two different
 AAD inputs ambiguous. The shared validator is `whalerein_proto::validate_id`.
+Routing identifiers (`host_id`, `device_id`) are embedded in WebSocket channel
+names as `/`-delimited segments, so they additionally exclude the channel
+delimiters `/`, `#`, `+` and `*`; a `host_id` also excludes `:` because it is
+embedded in the Host bearer credential `host:{host_id}:{transport_credential}`.
+They are also placed in HTTP URL path segments (for example
+`/v1/hosts/{host_id}/devices/{device_id}/revocation`), so exact `.` and `..`
+segments and any backslash are rejected as path-unsafe; internal dots such as
+`studio.mac` remain valid. Printable path punctuation such as `?`, `%`, `&`,
+`;`, `@`, `=`, `~`, `!` and `,` remains valid and is percent-encoded at HTTP
+request sites, so an accepted routing identifier is always representable in
+every channel and URL path. Opaque identifiers that travel only in bodies,
+headers, path segments or frame correlation fields (for example `request_id`,
+`command_id` and `channel_id`) keep `/`, `#`, `+` and `*` valid.
+This is one contract for both repositories: Cloud enforces the same table in
+`backend/internal/identifier` (`MaxHostIDBytes` and `MaxDeviceIDBytes` are both
+200), Access mirrors it in `services/access/internal/identifier`, and the Rust
+clients use `whalerein_proto::validate_id`. There is no Cloud-specific or
+client-specific shorter routing-identifier cap, so an identifier accepted by
+one side is never refused by another solely for length or alphabet reasons.
 The v1 prologue and AAD byte encoding stays stable for accepted identifiers.
 A future protocol version can use length-prefixed fields when changing this
 encoding. Hybrid verification requires both Ed25519 and ML-DSA-65 signatures
@@ -99,7 +118,8 @@ standard library verifier alongside ML-DSA-65 verification.
 | Field | Maximum encoded bytes | Allowed content |
 |---|---|---|
 | `request_id`, `command_id`, `channel_id`, `claim_id`, `approval_id`, `delivery_id`, `message_id`, `block_id`, `batch_id`, `item_id`, `call_id`, `transfer_id`, `projection_id` | 128 | printable ASCII, no `|`; `command_id` may be empty |
-| `host_id`, `device_id` | 200 | printable ASCII, no `|` |
+| `host_id` | 200 | printable ASCII, no `|`, `/`, `#`, `+`, `*`, `:` or `\`, and not `.` or `..` (channel, Host-bearer and path safe) |
+| `device_id` | 200 | printable ASCII, no `|`, `/`, `#`, `+`, `*` or `\`, and not `.` or `..` (channel and path safe) |
 | `trace_id`, `watch_id`, `wait_id` | 64 | printable ASCII, no `|` |
 | `session_id`, `part_id` | 512 | UTF-8 without control characters or `|` |
 | `attachment_ref` | 2048 | UTF-8 without control characters or `|` |
@@ -164,7 +184,10 @@ answers on the server-only `receipt`, `state` and `heartbeat-ack` channels, and
 a `WsFrame` ACK acknowledges one transport frame only. Clients subscribe
 explicitly after the handshake; wildcards are not accepted and the server
 authorizes every subscription and publish against the verified principal and
-its live grants.
+its live grants. Channel segments use the routing identifier alphabet: no
+whitespace, control characters, `|`, `#`, `+`, `*`, `/` or `\`; a `host_id`
+segment also has no `:`. Routing ids are additionally not `.` or `..` so the
+same accepted value is a safe HTTP path segment.
 
 The relay has three logical uses of the same authenticated WebSocket connection.
 The class is selected by channel and the operation that admitted the message,
@@ -236,6 +259,9 @@ host          Authorization: Bearer host:{host_id}:{transport_credential}
 device        Authorization: Bearer {signed App-session permit}
 ```
 
+The credential is split on the first two `:` characters, so a `host_id` cannot
+contain `:`; Access rejects such a Host identity at creation, enrollment and
+handshake instead of misparsing it.
 Hosts authenticate with the per-enrollment transport credential issued by the
 enrollment call; the deployment token is used only where no enrollment exists.
 A host is inserted into `hosts` on its first successful WebSocket handshake.
@@ -250,7 +276,9 @@ valid `REAUTH`.
 
 ## Pairing
 
-The local owner asks the Host to send `POST /v1/pairing/invitations`. The Host sends no bearer token.
+The local owner asks the Host to send `POST /v1/pairing/invitations`. The Host sends no bearer token;
+an `Authorization` header is never accepted, and a well-formed request that carries one is rejected
+with `401 unauthorized`.
 It signs `whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}`
 with Ed25519 and ML-DSA-65, and puts `signedAtUnixMs`, `signature` and
 `pqSignature` on `PairingInvitationRequest`. Access verifies the exact
@@ -768,7 +796,11 @@ in `pairing_outcomes.grant_id` and returns it to the Device as
 lost response or restart, without a second Host round trip. It is not derived
 from a name, account or route. An empty value means an old Host that predates
 Host-owned grants; Access preserves a previously stored value when a later
-confirmation arrives empty.
+confirmation arrives empty. A Device that reads the authenticated pairing
+outcome (`GET /v1/external/hosts/{host_id}/pairings/{operation_id}`) receives
+`state` and, for a `ready` outcome, the same `grantId`; a ready outcome that
+omits the grant identity cannot establish a channel and is rejected instead of
+producing an unusable profile.
 
 Each `(host_id, device_id)` grant has an Access-owned monotonic generation.
 Pairing COMMIT carries `PairingClaim.grant_generation`; the direct notice and
@@ -918,7 +950,7 @@ stable contract; it is not exhaustive. The authoritative route table is
 `services/access/internal/httpapi/server.go`.
 
 ```http
-POST   /v1/pairing/invitations        admin bearer or host signature
+POST   /v1/pairing/invitations        host signature (no bearer)
 POST   /v1/pairing/claims              token in body
 GET    /v1/hosts                       device bearer token
 GET    /v1/hosts/{host_id}/authority    device bearer token
@@ -1028,15 +1060,19 @@ typed failure and never a backend selector.
 The reservation binds the object to `host_id`, `device_id`, `session_id`,
 `channel_id`, `purpose`, `part_id`, `ciphertext_bytes`, `sha256`, the fixed
 `expires_at_unix_ms`, `owner_node_id`, the original `grant_generation` and
-`revocation_generation`, and a single reserved upload. A query-scoped
-reservation additionally carries `request_id = 13`, `enrollment_generation =
-14` and `connection_ref = 15`; these bind a referenced query result to the
-original admitted waiter and connection instance. They are empty for durable
-command objects and attachment objects. `sha256` and `ciphertext_bytes` describe
-the ciphertext, never plaintext. `finish` requires the uploaded bytes (or the
-provider manifest) to equal the reserved length and digest; in `s3` mode Access
-re-HEADs the completed object and requires its exact length. On every ciphertext
-release Access rechecks the active grant, both stored revisions and the exact
+`revocation_generation`, and a single reserved upload. Every reservation records
+`enrollment_generation = 14` from the admission grant, including attachment and
+event objects. A durable command result carries `request_id = 13` to bind its
+command but leaves `connection_ref = 15` empty; a Host is allowed to echo
+`connection_ref` when staging a durable command result, but Access ignores the
+echo because the command row is authoritative. A query-scoped result carries
+both `request_id` and `connection_ref`, binding it to the original admitted
+waiter and connection instance. Attachment and event objects leave both empty.
+`sha256` and `ciphertext_bytes` describe the ciphertext, never plaintext.
+`finish` requires the uploaded bytes (or the provider manifest) to equal the
+reserved length and digest; in `s3` mode Access re-HEADs the completed object
+and requires its exact length. On every ciphertext release Access rechecks the
+active grant, both stored revisions and the exact
 scope. A re-grant or revocation leaves an old reference fenced; an independently
 authorized new read can create a new object. No release decision is cached.
 
