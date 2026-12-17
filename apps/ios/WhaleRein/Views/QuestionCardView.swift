@@ -75,7 +75,7 @@ struct QuestionCardView: View {
                     Spacer(minLength: 4)
                     if isSubmitting {
                         ProgressView().controlSize(.small)
-                    } else {
+                    } else if pager == nil {
                         Image(systemName: "chevron.right")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.tertiary)

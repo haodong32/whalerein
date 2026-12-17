@@ -9,6 +9,8 @@ struct RootView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State var showsCreate = false
     @State private var management: ConversationManagement?
+    @State var forkingSessionId: String?
+    @State var forkFailure: ForkFailure?
     #if DEBUG
     @State var opensDeveloperToolsAfterSettings = false
     #endif
@@ -27,6 +29,35 @@ struct RootView: View {
             environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
             hidesDeveloperStatus: developerStatusHidden
         ))
+        .overlay(alignment: .top) {
+            if forkingSessionId != nil {
+                forkProgressBanner
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.2), value: forkingSessionId)
+        .alert(
+            L10nKey.conversationForkFailedTitle.string,
+            isPresented: Binding(
+                get: { forkFailure != nil },
+                set: { if !$0 { forkFailure = nil } }
+            ),
+            presenting: forkFailure
+        ) { failure in
+            Button(L10nKey.commonRetry.string) {
+                forkFailure = nil
+                startFork(hostId: failure.hostId, sessionId: failure.sessionId)
+            }
+            Button(L10nKey.conversationForkRefresh.string) {
+                forkFailure = nil
+                Task { await app.refreshSwitcher() }
+            }
+            Button(L10nKey.commonClose.string, role: .cancel) {
+                forkFailure = nil
+            }
+        } message: { failure in
+            Text(verbatim: failure.message)
+        }
         .task {
             runtime.exitFixtureHandler = onExitFixture
             await runtime.start()
@@ -57,7 +88,6 @@ struct RootView: View {
                 account: app.accountSettings,
                 operations: app.bridge,
                 cloud: app.cloudSignIn,
-                serviceSelection: serviceSelection,
                 appState: app.bridge,
                 reasoningVisible: app.reasoningVisible,
                 defaultRunningDelivery: app.defaultRunningDelivery,
@@ -79,26 +109,12 @@ struct RootView: View {
             if let bridge = app.bridge {
                 Group {
                     switch item {
-                    case .details(let session):
+                    case .details(let hostId, let sessionId):
                         SessionDetailsView(
-                            hostId: session.hostId,
-                            session: session,
-                            cached: app.isOfflineCached,
+                            hostId: hostId,
+                            sessionId: sessionId,
                             bridge: bridge,
-                            openConversation: { hostId, summary in
-                                app.openConversation(hostId: hostId, session: summary)
-                            },
-                            refresh: { await app.refreshSwitcher() }
-                        )
-                    case .fork(let session):
-                        SessionForkView(
-                            hostId: session.hostId,
-                            session: session,
-                            bridge: bridge,
-                            openConversation: { hostId, summary in
-                                app.openConversation(hostId: hostId, session: summary)
-                            },
-                            refresh: { await app.refreshSwitcher() }
+                            cached: app.isOfflineCached
                         )
                     }
                 }
@@ -111,8 +127,6 @@ struct RootView: View {
                let bridge = app.bridge {
                 SessionCreateView(
                     hostId: hostId,
-                    initialAgentId: nil,
-                    initialCwd: nil,
                     bridge: bridge,
                     openConversation: { row in
                         app.openConversation(hostId: row.hostId, session: row)
@@ -131,7 +145,6 @@ struct RootView: View {
             NavigationStack {
                 InvitationView(
                     pairing: app.pairing,
-                    serviceSelection: serviceSelection,
                     isModal: true,
                     onDismiss: { app.dismissInvitationSheet() }
                 )
@@ -153,11 +166,6 @@ struct RootView: View {
             Button(L10n.commonDone.key, role: .cancel) { }
         }
         #endif
-    }
-
-    private var currentScopedId: String? {
-        guard let active = app.conversation else { return nil }
-        return "\(active.hostId)/\(active.sessionId)"
     }
 
     private var runtimeContextMarker: RuntimeContextMarker {
@@ -185,6 +193,7 @@ struct RootView: View {
             RevokedDeviceView(app: app)
         } else if app.bridge != nil && !app.didFinishLaunchRestore {
             VStack(spacing: 12) {
+                WhaleReinMarkView(size: 40)
                 ProgressView()
                 Text(L10n.conversationRestoring.key).foregroundStyle(.secondary)
             }
@@ -221,7 +230,6 @@ struct RootView: View {
         } else {
             InvitationView(
                 pairing: app.pairing,
-                serviceSelection: serviceSelection,
                 onDismiss: { app.dismissInvitationSheet() }
             )
         }
@@ -240,11 +248,8 @@ struct RootView: View {
                     onRefresh: { await app.refreshSwitcher() },
                     onSelectHost: { await app.selectHostInSwitcher($0) },
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
-                    onDetails: { management = .details(summary(for: $0)) },
-                    onFork: { management = .fork(summary(for: $0)) },
-                    onQuickCreate: { agentId, cwd, folderName in
-                        Task { await app.createSessionInFolder(agentId: agentId, cwd: cwd, folderName: folderName) }
-                    },
+                    onDetails: { management = .details(hostId: $0.hostId, sessionId: $0.sessionId) },
+                    onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onAddHost: { app.openManualPairing() },
                     onSettings: { app.router.present(.settings) }
                 )
@@ -274,14 +279,10 @@ struct RootView: View {
                 isCached: app.isOfflineCached,
                 onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
                 onShowDetails: {
-                    if let summary = summary(for: active) {
-                        management = .details(summary)
-                    }
+                    management = .details(hostId: active.hostId, sessionId: active.sessionId)
                 },
                 onFork: {
-                    if let summary = summary(for: active) {
-                        management = .fork(summary)
-                    }
+                    startFork(hostId: active.hostId, sessionId: active.sessionId)
                 }
             )
             .id(active)
@@ -290,11 +291,4 @@ struct RootView: View {
         }
     }
 
-    private var developerStatusHidden: Bool {
-        #if DEBUG
-        runtime.hidesDeveloperStatus
-        #else
-        false
-        #endif
-    }
 }

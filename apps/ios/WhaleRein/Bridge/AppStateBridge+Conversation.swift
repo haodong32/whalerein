@@ -22,8 +22,10 @@ extension AppStateBridge {
     }
 
     func agentName(forRow row: SessionRow?) -> String? {
-        guard let row, let id = row.agentId else { return nil }
-        return sessionAgents.first(where: { $0.agentId == id })?.name
+        guard let row else { return nil }
+        if let name = row.agentName, !name.isEmpty { return name }
+        guard !row.instanceId.isEmpty else { return nil }
+        return sessionAgents.first(where: { $0.agentId == row.instanceId })?.name
     }
 
     func attachmentTransfer(for session: SessionRef, ref: String) -> AttachmentTransfer? {

@@ -198,16 +198,33 @@ class SessionToolsStateModel(
             }
         }
         val picker = snapshot.picker ?: return ModelsUiState.Loading
-        val choices = picker.choices.map { choice ->
-            ModelInfo(
-                modelId = choiceId(choice.provider, choice.model, choice.effort),
-                displayName = listOfNotNull(choice.modelName, choice.effortName)
-                    .joinToString(" · "),
-                current = choice.isEffective,
-            )
-        }
         val current = picker.effective?.let { effective ->
             choiceId(effective.provider, effective.model, effective.effort)
+        }
+        // The existing Android UI renders one row per model/effort pair, so
+        // expand Core's provider groups into that flat list here.
+        val choices = picker.groups.flatMap { group ->
+            group.models.flatMap { model ->
+                if (model.efforts.isEmpty()) {
+                    val id = choiceId(model.provider, model.model, null)
+                    listOf(
+                        ModelInfo(
+                            modelId = id,
+                            displayName = model.modelName,
+                            current = id == current,
+                        ),
+                    )
+                } else {
+                    model.efforts.map { effort ->
+                        val id = choiceId(model.provider, model.model, effort.id)
+                        ModelInfo(
+                            modelId = id,
+                            displayName = "${model.modelName} · ${effort.name}",
+                            current = id == current,
+                        )
+                    }
+                }
+            }
         }
         return ModelsUiState.Ready(choices, current, guard = null)
     }

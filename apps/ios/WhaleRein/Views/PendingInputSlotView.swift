@@ -14,25 +14,28 @@ struct PendingSlotPagerControls: View {
     let pager: PendingSlotPager
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 2) {
             Button(action: pager.previous) {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 24, height: 24)
+                    .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
             }
-            Text(verbatim: "\(pager.current) / \(pager.total)")
-                .font(.caption.monospacedDigit())
+            Text(verbatim: "\(pager.current)/\(pager.total)")
+                .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(.secondary)
+                .padding(.horizontal, 2)
             Button(action: pager.next) {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 24, height: 24)
+                    .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
             }
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
+        .padding(.horizontal, 2)
+        .background(Color(.tertiarySystemFill), in: Capsule())
     }
 }
 

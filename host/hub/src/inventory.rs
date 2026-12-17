@@ -101,6 +101,38 @@ impl Inventory {
         Ok(InventoryApply::unchanged(reason))
     }
 
+    /// Apply one cold first page without complete membership.
+    ///
+    /// A partial first page on a cold inventory must still expose its rows and
+    /// keep the previous membership; only a final page may replace it.
+    pub fn apply_first_page(
+        &self,
+        authority: &str,
+        instance: &InstanceRow,
+        generation: u64,
+        page: &SessionPage,
+    ) -> HubResult<InventoryApply> {
+        let applied = self.store.apply_first_inventory_page(
+            authority,
+            &instance.registration,
+            generation,
+            &instance.incarnation,
+            &page.sessions,
+        )?;
+        if applied {
+            return Ok(InventoryApply::unchanged("partial"));
+        }
+        let current = self
+            .store
+            .instance_by_public(authority, &instance.public_id)?;
+        let reason = match current {
+            Some(row) if !row.checked => "unshared",
+            Some(row) if row.visibility_generation != generation => "stale-generation",
+            _ => "partial",
+        };
+        Ok(InventoryApply::unchanged(reason))
+    }
+
     /// Authorized rows for one instance at its current generation.
     ///
     /// Rows from a shared store are disclosed only when their membership is
@@ -223,6 +255,7 @@ mod tests {
             verified_target: proved,
             running: false,
             queued_prompts: 0,
+            archived: false,
         }
     }
 

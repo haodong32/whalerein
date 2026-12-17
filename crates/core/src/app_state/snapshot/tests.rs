@@ -20,6 +20,9 @@ fn session_identity_helpers_are_stable() {
             archived: false,
             queued_prompts: 0,
             instance_id: String::new(),
+            agent_name: None,
+            agent_origin: None,
+            workspace_name: None,
             can_fork: false,
             status: SessionStatus::Idle,
         }
@@ -51,12 +54,18 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
         session_list: SessionListSnapshot {
             revision: 0,
             host_id: String::new(),
-            status: LoadStatus::Idle,
+            display_state: SessionListDisplayState::Loading,
             error: None,
             rows: Vec::new(),
-            groups: Vec::new(),
+            workspaces: Vec::new(),
+            agents: Vec::new(),
+            is_multi_agent: false,
+            agent_filter: None,
+            cwd_filter: None,
             showing_cached: false,
             complete: false,
+            has_more: false,
+            loading_more: false,
             query: String::new(),
             shows_archived: false,
             archived_count: 0,
@@ -69,6 +78,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             error: None,
             availability: ConversationAvailability::Live,
             agent_name: None,
+            agent_origin: None,
             running: false,
             working: false,
             timeline: Vec::new(),
@@ -158,8 +168,11 @@ fn approvals_are_actionable_only_while_pending() {
 }
 
 #[test]
-fn workspace_other_id_is_the_documented_sentinel() {
-    assert_eq!(WorkspaceGroupView::OTHER_GROUP_ID, "workspace.other");
+fn the_session_list_display_state_defaults_to_loading() {
+    assert_eq!(
+        SessionListDisplayState::default(),
+        SessionListDisplayState::Loading
+    );
 }
 
 #[test]

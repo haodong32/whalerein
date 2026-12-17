@@ -38,6 +38,7 @@ struct PendingQueueStrip: View {
                         .foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
+                .frame(minHeight: 44)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("queue.header")
@@ -109,6 +110,8 @@ struct PendingQueueStrip: View {
                     Task { await bridge.performQueueAction(itemId: item.itemId, action: .promote) }
                 } label: {
                     Image(systemName: "arrow.up")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel(L10n.conversationSteerNow.key)
                 .accessibilityIdentifier("queue.promote.\(item.itemId)")
@@ -119,6 +122,8 @@ struct PendingQueueStrip: View {
                     editingItem = item
                 } label: {
                     Image(systemName: "pencil")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel(L10n.conversationMessageEdit.key)
                 .accessibilityIdentifier("queue.edit.\(item.itemId)")
@@ -128,12 +133,14 @@ struct PendingQueueStrip: View {
                     Task { await bridge.performQueueAction(itemId: item.itemId, action: .remove) }
                 } label: {
                     Image(systemName: "trash")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel(L10n.conversationMessageDelete.key)
                 .accessibilityIdentifier("queue.remove.\(item.itemId)")
             }
         }
         .buttonStyle(.borderless)
-        .padding(.vertical, 2)
+        .padding(.vertical, 0)
     }
 }

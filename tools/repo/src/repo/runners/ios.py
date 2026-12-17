@@ -565,7 +565,6 @@ def run_ios_fast(runner, root, *, case_filter=None, simulator=None):
         "-destination",
         f"id={udid}",
         f"-only-testing:{only_target}",
-        "CODE_SIGNING_ALLOWED=NO",
     ]
     runner.out.info(f"ios-unit --fast ({device['name']}, {udid}): {only_target}")
     result = runner.run(argv, root, timeout=1800)

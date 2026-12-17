@@ -330,6 +330,33 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationToolAbandoned = "conversation.tool.abandoned"
     case conversationToolUnknown = "conversation.tool.unknown"
 
+    case sessionsStatusOnlineAgents = "sessions.status.onlineAgents"
+    case sessionsStatusConnecting = "sessions.status.connecting"
+    case sessionsStatusOfflineCached = "sessions.status.offlineCached"
+    case sessionsStatusError = "sessions.status.error"
+    case sessionsFilterAll = "sessions.filter.all"
+    case sessionsProjectActive = "sessions.project.active"
+    case sessionsProjectCount = "sessions.project.count"
+    case sessionsProjectEmpty = "sessions.project.empty"
+    case sessionsCreateAgentDefault = "sessions.create.agentDefault"
+    case sessionsCreateCustomPathTitle = "sessions.create.customPathTitle"
+    case sessionsCreateCustomPathApply = "sessions.create.customPathApply"
+    case sessionsCreatePathRequired = "sessions.create.pathRequired"
+    case sessionsCreateErrorTitle = "sessions.create.errorTitle"
+    case conversationConnectionTerminal = "conversation.connection.terminal"
+    case sessionsDetailsOverview = "sessions.details.overview"
+    case sessionsDetailsTechnical = "sessions.details.technical"
+    case sessionsDetailsTechnicalNote = "sessions.details.technicalNote"
+    case sessionsDetailsAgent = "sessions.details.agent"
+    case sessionsDetailsModel = "sessions.details.model"
+    case sessionsDetailsStatus = "sessions.details.status"
+    case conversationForkInProgress = "conversation.fork.inProgress"
+    case conversationForkFailedTitle = "conversation.fork.failedTitle"
+    case conversationForkRefresh = "conversation.fork.refresh"
+    case settingsConnectedComputersFooter = "settings.connectedComputers.footer"
+    case settingsBrandFooter = "settings.brand.footer"
+    case modelProviderFailed = "model.providerFailed"
+
     var key: LocalizedStringKey { LocalizedStringKey(rawValue) }
 
     var string: String { String(localized: String.LocalizationValue(rawValue)) }
@@ -337,8 +364,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsCreateUseDefaults = "sessions.create.useDefaults"
     case sessionsCreateWorkspace = "sessions.create.workspace"
     case sessionsCreateHostPath = "sessions.create.hostPath"
-    case sessionsCreatePreset = "sessions.create.preset"
-    case sessionsCreatePreferredId = "sessions.create.preferredId"
     case sessionsCreateAction = "sessions.create.action"
     case sessionsCreateLocationConflict = "sessions.create.locationConflict"
     case sessionsCreateUnsupported = "sessions.create.unsupported"
@@ -356,9 +381,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsDetailsUnavailable = "sessions.details.unavailable"
     case sessionsForkAction = "sessions.fork.action"
     case sessionsForkTitle = "sessions.fork.title"
-    case sessionsForkSharedDirectory = "sessions.fork.sharedDirectory"
-    case sessionsForkDirectoryUnavailable = "sessions.fork.directoryUnavailable"
-    case sessionsForkOpenChild = "sessions.fork.openChild"
     case sessionsReceiptSubmitted = "sessions.receipt.submitted"
     case sessionsReceiptUncertain = "sessions.receipt.uncertain"
     case sessionsReceiptFailed = "sessions.receipt.failed"
@@ -392,7 +414,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsCreateCustomPath = "sessions.create.customPath"
     case sessionsCreateCustomHint = "sessions.create.customHint"
     case sessionsCreateDirectoryNote = "sessions.create.directoryNote"
-    case sessionsCreateAdvanced = "sessions.create.advanced"
     case conversationOfflineAgent = "conversation.offline.agent"
     case conversationOfflineHost = "conversation.offline.host"
     case conversationConnecting = "conversation.connecting"
@@ -738,8 +759,6 @@ enum L10n {
     static let sessionsCreateUseDefaults = L10nKey.sessionsCreateUseDefaults
     static let sessionsCreateWorkspace = L10nKey.sessionsCreateWorkspace
     static let sessionsCreateHostPath = L10nKey.sessionsCreateHostPath
-    static let sessionsCreatePreset = L10nKey.sessionsCreatePreset
-    static let sessionsCreatePreferredId = L10nKey.sessionsCreatePreferredId
     static let sessionsCreateAction = L10nKey.sessionsCreateAction
     static let sessionsCreateLocationConflict = L10nKey.sessionsCreateLocationConflict
     static let sessionsCreateUnsupported = L10nKey.sessionsCreateUnsupported
@@ -748,7 +767,6 @@ enum L10n {
     static let sessionsCreateCustomPath = L10nKey.sessionsCreateCustomPath
     static let sessionsCreateCustomHint = L10nKey.sessionsCreateCustomHint
     static let sessionsCreateDirectoryNote = L10nKey.sessionsCreateDirectoryNote
-    static let sessionsCreateAdvanced = L10nKey.sessionsCreateAdvanced
     static let conversationOfflineAgent = L10nKey.conversationOfflineAgent
     static let conversationOfflineHost = L10nKey.conversationOfflineHost
     static let conversationConnecting = L10nKey.conversationConnecting

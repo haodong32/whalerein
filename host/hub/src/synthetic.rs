@@ -565,6 +565,13 @@ impl SyntheticAdapter {
         }
     }
 
+    /// Number of `list_sessions` calls made by one synthetic instance.
+    pub fn list_calls(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.list_calls.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
     /// Rotate the adapter-owned native guard for one native request.
     pub fn rotate_native_guard(&self, registration: &str, native_id: &str, guard: &str) {
         if let Some(runtime) = self.runtime(registration) {
@@ -1270,6 +1277,7 @@ pub fn session(
         verified_target,
         running: false,
         queued_prompts: 0,
+        archived: false,
     }
 }
 

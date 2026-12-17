@@ -1,5 +1,6 @@
-// Minimal conversation screen. Normal state shows one title line only; a short
-// subtitle appears only while connecting or when the Host/Agent is unavailable.
+// Edge-to-edge conversation screen. The transcript owns the whole canvas and
+// the composer floats in a bottom safe-area inset. The navigation subtitle is a
+// passive readout: it never duplicates the composer's recovery affordance.
 
 import SwiftUI
 import WhaleReinMobile
@@ -17,6 +18,10 @@ struct ConversationView: View {
     var onFork: () -> Void = {}
 
     @FocusState private var composerFocused: Bool
+    @State private var transcriptNearBottom = true
+    @State private var hasUnreadBelow = false
+    @State private var jumpNonce = 0
+
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
               current.session?.hostId == hostId,
@@ -25,84 +30,108 @@ struct ConversationView: View {
         return current
     }
 
+    private var row: SessionRow? {
+        bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
+    }
+
     private var resolvedTitle: String {
-        if let row = bridge.sessionRows.first(where: { $0.hostId == hostId && $0.sessionId == sessionId }),
-           !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let row, !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return row.title
         }
         return sessionTitle
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            ComposerView(
-                bridge: bridge,
-                hostId: hostId,
-                sessionId: sessionId,
-                isCached: isCached,
-                defaultRunningDelivery: defaultRunningDelivery,
-                focused: $composerFocused
-            )
-        }
-        .background(Color(.systemBackground))
-        .navigationTitle(resolvedTitle)
-        .inlineNavigationTitle()
-        .navigationSubtitleIfPresent(subtitle)
-        .toolbarTitleMenu {
-            Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
-            if canFork {
-                Button(L10n.sessionsForkAction.key, action: onFork)
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemBackground))
+            .modifier(ConversationScrollEdgeModifier())
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ComposerView(
+                    bridge: bridge,
+                    hostId: hostId,
+                    sessionId: sessionId,
+                    isCached: isCached,
+                    defaultRunningDelivery: defaultRunningDelivery,
+                    focused: $composerFocused
+                )
+                .modifier(ComposerBackdropModifier())
+                .overlay(alignment: .topTrailing) {
+                    jumpToBottomControl
+                        .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
+                }
             }
-            if let onToggleReasoning {
-                Divider()
-                Button(action: onToggleReasoning) {
-                    if reasoningVisible {
-                        Label(L10n.settingsReasoning.key, systemImage: "checkmark")
-                    } else {
-                        Text(L10n.settingsReasoning.key)
+            .navigationTitle(resolvedTitle)
+            .inlineNavigationTitle()
+            .navigationSubtitleIfPresent(subtitle)
+            .toolbarTitleMenu {
+                Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
+                if canFork {
+                    Button(L10n.sessionsForkAction.key, action: onFork)
+                }
+                if let onToggleReasoning {
+                    Divider()
+                    Button(action: onToggleReasoning) {
+                        if reasoningVisible {
+                            Label(L10n.settingsReasoning.key, systemImage: "checkmark")
+                        } else {
+                            Text(L10n.settingsReasoning.key)
+                        }
                     }
                 }
             }
-        }
     }
 
     private var canFork: Bool {
         if let conversation {
             return conversation.composer.canFork
         }
-        return bridge.sessionRows.first {
-            $0.hostId == hostId && $0.sessionId == sessionId
-        }?.canFork == true
+        return row?.canFork == true
     }
+
+    // MARK: - Passive connection readout
 
     private var subtitle: String? {
         guard let conversation else {
             return bridge.hostStatus(for: hostId, fallbackOnline: false).isOnline
                 ? nil
-                : L10n.conversationConnecting.string
+                : L10nKey.conversationConnecting.string
         }
         switch conversation.availability {
         case .live:
-            return nil
+            // A single-Agent Host keeps one quiet title line; a multi-Agent Host
+            // names the Agent that owns this conversation.
+            guard bridge.sessionList?.isMultiAgent == true else { return nil }
+            return resolvedAgentName(conversation)
         case .reconnecting:
-            return L10n.conversationConnecting.string
+            return L10nKey.conversationConnectionReconnecting.string
         case .hostOffline:
-            return L10n.conversationOfflineHost.string
+            return L10nKey.conversationOfflineHost.string
         case .agentOffline:
-            if let name = conversation.agentName, !name.isEmpty {
-                return "\(name) \(L10n.sessionsAgentOffline.string)"
+            if let name = resolvedAgentName(conversation) {
+                return "\(name) \(L10nKey.sessionsAgentOffline.string)"
             }
-            return L10n.conversationOfflineAgent.string
+            return L10nKey.conversationOfflineAgent.string
         case .sessionDeleted:
-            return L10n.errorUnavailable.string
+            return L10nKey.conversationConnectionTerminal.string
         case .unavailable:
-            return conversation.error.map {
-                L10nKey.errorKey(for: AppStateBridge.appErrorCode($0.code)).string
-            } ?? L10n.errorUnavailable.string
+            guard let error = conversation.error else {
+                return L10nKey.conversationConnectionTerminal.string
+            }
+            return L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).string
         }
     }
+
+    private func resolvedAgentName(_ conversation: ConversationSnapshot) -> String? {
+        for candidate in [conversation.agentName, row?.agentName] {
+            if let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Canvas
 
     @ViewBuilder
     private var content: some View {
@@ -116,7 +145,15 @@ struct ConversationView: View {
         } else if isEmpty {
             emptyConversation
         } else {
-            transcript
+            ConversationTranscriptView(
+                bridge: bridge,
+                reasoningVisible: reasoningVisible,
+                hostId: hostId,
+                sessionId: sessionId,
+                scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
+                isNearBottom: $transcriptNearBottom,
+                hasUnreadBelow: $hasUnreadBelow
+            )
         }
     }
 
@@ -153,9 +190,7 @@ struct ConversationView: View {
 
     private var emptyConversation: some View {
         VStack(spacing: 12) {
-            Image(systemName: "folder")
-                .font(.system(size: 30))
-                .foregroundStyle(.tertiary)
+            WhaleReinMarkView(size: 40)
             Text(verbatim: emptyContext)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -171,55 +206,48 @@ struct ConversationView: View {
     }
 
     private var emptyContext: String {
-        let row = bridge.sessionRows.first {
-            $0.hostId == hostId && $0.sessionId == sessionId
-        }
-        let folder = bridge.workspaceName(forSessionId: sessionId) ?? "~"
-        if let agent = bridge.agentName(forRow: row), !agent.isEmpty {
+        let folder = row?.workspaceName ?? "~"
+        if let agent = row?.agentName, !agent.isEmpty {
             return "\(folder) · \(agent)"
         }
         return folder
     }
 
-    private var transcript: some View {
-        VStack(spacing: 0) {
-            if let conversation, conversation.availability != .live, !isEmpty {
-                if conversation.composer.canReconnect {
-                    Button {
-                        Task { await bridge.reconnectConversation() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(L10n.conversationCachedOnly.key)
-                            Text(verbatim: "·")
-                            Text(L10n.conversationReconnect.key)
-                                .foregroundStyle(.tint)
+    // MARK: - Jump to bottom
+    //
+    // The control lives on the composer's safe-area inset, so it always floats
+    // exactly one gap above the composer regardless of the composer's height.
+
+    @ViewBuilder
+    private var jumpToBottomControl: some View {
+        if !transcriptNearBottom {
+            Button {
+                jumpNonce &+= 1
+                transcriptNearBottom = true
+                hasUnreadBelow = false
+            } label: {
+                Image(systemName: "arrow.down")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 40, height: 40)
+                    .liquidGlass(in: Circle())
+                    .overlay(alignment: .topTrailing) {
+                        if hasUnreadBelow {
+                            Circle()
+                                .fill(Color(.secondaryLabel))
+                                .frame(width: 9, height: 9)
+                                .offset(x: -1, y: 1)
+                                .accessibilityHidden(true)
                         }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("conversation.cachedBanner")
-                } else {
-                    Text(L10n.conversationCachedOnly.key)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 8)
-                        .accessibilityIdentifier("conversation.cachedBanner")
-                }
+                    .contentShape(Circle())
             }
-            ConversationTranscriptView(
-                bridge: bridge,
-                reasoningVisible: reasoningVisible,
-                hostId: hostId,
-                sessionId: sessionId
-            )
+            .buttonStyle(.plain)
+            .padding(.trailing, 16)
+            .offset(y: -48)
+            .transition(.scale.combined(with: .opacity))
+            .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
+            .accessibilityIdentifier("conversation.jumpToBottom")
         }
     }
 }

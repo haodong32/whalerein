@@ -479,7 +479,6 @@ async fn session_origin_metadata_never_replaces_the_public_cache_identity() {
     let client = routed(&access, &dir, 1, vec![online("inst-a"), online("inst-b")]).await;
     {
         let mut host = access.host.lock().unwrap();
-        host.require_session_list_agent = true;
         // Two instances expose sessions with the same display label and cwd.
         // The Hub issues distinct public session ids; the client caches and
         // addresses only those public identities.
@@ -517,10 +516,7 @@ async fn session_origin_metadata_never_replaces_the_public_cache_identity() {
         "inst-a"
     );
 
-    let filtered = client
-        .sessions_for("host-1", Some("inst-b label"))
-        .await
-        .unwrap();
+    let filtered = client.sessions_for("host-1", Some("inst-b")).await.unwrap();
     assert_eq!(filtered.sessions.len(), 1);
     assert_eq!(filtered.sessions[0].session_id, "public-b");
     assert_eq!(client.cached_sessions("host-1").unwrap().len(), 2);
@@ -540,14 +536,29 @@ async fn session_origin_metadata_never_replaces_the_public_cache_identity() {
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].session_id, "public-a");
     let offline = client
-        .cached_session_inventory("host-1", Some("inst-a"), CoreError::HostOffline)
+        .cached_session_inventory(
+            &crate::api::SessionListRequest {
+                instance_id: Some("inst-a".into()),
+                ..crate::api::SessionListRequest::first_page("host-1")
+            },
+            CoreError::HostOffline,
+        )
         .unwrap();
     assert_eq!(offline.sessions[0].instance_id, "inst-a");
     assert_eq!(offline.source, "cache");
-    assert!(matches!(
-        client.cached_session_inventory("host-1", Some("inst-b"), CoreError::HostOffline),
-        Err(CoreError::HostOffline)
-    ));
+    // The Host cache exists but this Agent has no cached rows. That is an
+    // empty Agent inventory, not a transport failure.
+    let empty_agent = client
+        .cached_session_inventory(
+            &crate::api::SessionListRequest {
+                instance_id: Some("inst-b".into()),
+                ..crate::api::SessionListRequest::first_page("host-1")
+            },
+            CoreError::HostOffline,
+        )
+        .unwrap();
+    assert!(empty_agent.sessions.is_empty());
+    assert_eq!(empty_agent.source, "cache");
 }
 
 // AC-12/AC-13 scoped catalog state

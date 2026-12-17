@@ -497,8 +497,13 @@ fn render_snapshot(snapshot: &StoreSnapshot) -> String {
             )];
             if let Some(picker) = &snapshot.picker {
                 lines.push(format!(
-                    "choices: {} effective: {}",
-                    picker.choices.len(),
+                    "groups: {} models: {} effective: {}",
+                    picker.groups.len(),
+                    picker
+                        .groups
+                        .iter()
+                        .map(|group| group.models.len())
+                        .sum::<usize>(),
                     picker
                         .effective
                         .as_ref()

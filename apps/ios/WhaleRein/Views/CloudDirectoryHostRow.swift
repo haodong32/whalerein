@@ -14,7 +14,7 @@ struct CloudDirectoryHostRow: View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: "desktopcomputer")
                 .font(.title3)
-                .foregroundStyle(isOnline ? Color.accentColor : Color.secondary)
+                .foregroundStyle(isOnline ? Color.primary : Color.secondary)
                 .frame(width: 28)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {

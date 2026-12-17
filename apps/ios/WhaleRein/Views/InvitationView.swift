@@ -5,13 +5,11 @@ import SwiftUI
 
 struct InvitationView: View {
     let pairing: PairingModel
-    let serviceSelection: ServiceSelectionContext
     var isModal = false
     var onDismiss: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
     @State private var pasteboardError: L10nKey?
-    @State private var showsAdvanced = false
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -129,12 +127,6 @@ struct InvitationView: View {
                     .accessibilityIdentifier("invitation.validating")
                 }
 
-                DisclosureGroup(L10n.onboardingConnectSelfHosted.key, isExpanded: $showsAdvanced) {
-                    ServiceSelectionView(context: serviceSelection)
-                        .padding(.top, 8)
-                }
-                .font(.footnote)
-                .accessibilityIdentifier("invitation.advanced")
             }
             .padding(24)
             .frame(maxWidth: 560, alignment: .leading)
@@ -213,18 +205,7 @@ struct InvitationView: View {
 #Preview("Invitation fixture") {
     if let scenario = ScenarioCatalog.scenario(id: "onboarding.unpaired") {
         InvitationView(
-            pairing: PairingModel(bridge: ScenarioBuilder.bridge(for: scenario)),
-            serviceSelection: ServiceSelectionContext(
-                configuration: nil,
-                activeInstance: nil,
-                actions: ServiceSelectionActions(
-                    switchToService: { _ in nil },
-                    enableLocal: { _ in nil },
-                    removeLocalCA: { nil },
-                    importStandaloneCA: { _ in nil },
-                    removeStandaloneCA: { nil }
-                )
-            )
+            pairing: PairingModel(bridge: ScenarioBuilder.bridge(for: scenario))
         )
     }
 }

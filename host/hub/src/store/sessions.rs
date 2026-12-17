@@ -32,6 +32,7 @@ pub struct SessionRow {
     pub updated_at_unix_ms: i64,
     pub running: bool,
     pub queued_prompts: u32,
+    pub archived: bool,
 }
 
 impl fmt::Debug for SessionRow {
@@ -163,6 +164,25 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether this instance already holds inventory for `generation`.
+    ///
+    /// A completed empty listing has no rows, so a cold inventory is the only
+    /// state that forces a synchronous first-page fetch; the cost of that
+    /// fetch for a legitimately empty source stays one bounded page.
+    pub fn inventory_present(
+        &self,
+        authority: &str,
+        registration: &str,
+        generation: u64,
+    ) -> StoreResult<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+             WHERE authority = ?1 AND registration = ?2 AND generation = ?3 AND active = 1)",
+            params![authority, registration, generation as i64],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Create or refresh one alias inside an open transaction.
     fn upsert_session_tx(
         tx: &Transaction<'_>,
@@ -187,7 +207,7 @@ impl Store {
                     "UPDATE sessions SET incarnation = ?4, title = ?5, cwd = ?6, active = 1,
                             stale = 0, scope_store_id = ?7, scope_proved = ?8,
                             verified_target = ?9, generation = ?10, updated_at = ?11,
-                            running = ?12, queued_prompts = ?13
+                            running = ?12, queued_prompts = ?13, archived = ?14
                      WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
                     params![
                         authority,
@@ -203,6 +223,7 @@ impl Store {
                         summary.updated_at_unix_ms,
                         summary.running as i64,
                         summary.queued_prompts as i64,
+                        summary.archived as i64,
                     ],
                 )?;
                 public_id
@@ -213,10 +234,11 @@ impl Store {
                     "INSERT INTO sessions(authority, public_id, registration, incarnation,
                                           native_id, title, cwd, active, stale, scope_store_id,
                                           scope_proved, verified_target, generation,
-                                          updated_at, created_at, agent_id, running, queued_prompts)
+                                          updated_at, created_at, agent_id, running,
+                                          queued_prompts, archived)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10, ?11, ?12, ?13,
                          (SELECT agent_id FROM agents WHERE authority_id = ?1 AND registration = ?3),
-                         ?14, ?15)",
+                         ?14, ?15, ?16)",
                     params![
                         authority,
                         public_id,
@@ -233,6 +255,7 @@ impl Store {
                         now_unix_ms(),
                         summary.running as i64,
                         summary.queued_prompts as i64,
+                        summary.archived as i64,
                     ],
                 )?;
                 public_id
@@ -357,6 +380,57 @@ impl Store {
                     params![authority, registration, summary.native_id.0],
                 )?;
             }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Insert or refresh the rows of one cold first page.
+    ///
+    /// A cold inventory has no membership to preserve, so a partial first page
+    /// must still expose its rows while the remaining pages are backfilled. It
+    /// never deactivates rows missing from the page: only a completed listing
+    /// proves deletion.
+    pub fn apply_first_inventory_page(
+        &self,
+        authority: &str,
+        registration: &str,
+        generation: u64,
+        incarnation: &str,
+        sessions: &[SessionSummary],
+    ) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM agents
+             WHERE authority_id = ?1 AND registration = ?2 AND checked = 1
+                 AND visibility_generation = ?3 AND current_instance_id = ?4
+                 AND state IN ('ready', 'stale'))",
+            params![authority, registration, generation, incarnation],
+            |row| row.get(0),
+        )?;
+        if !eligible {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE sessions SET stale = 1 WHERE authority = ?1 AND registration = ?2 AND active = 1",
+            params![authority, registration],
+        )?;
+        for summary in sessions {
+            Self::upsert_session_tx(
+                &tx,
+                authority,
+                registration,
+                incarnation,
+                summary,
+                generation,
+            )?;
+            tx.execute(
+                "UPDATE sessions SET stale = 1
+                 WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
+                params![authority, registration, summary.native_id.0],
+            )?;
         }
         tx.commit()?;
         Ok(true)
@@ -765,7 +839,7 @@ impl Store {
 
 const SESSION_SELECT: &str = "SELECT public_id, registration, incarnation, native_id, title, cwd, \
     active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id, \
-    parent_session_id, running, queued_prompts FROM sessions";
+    parent_session_id, running, queued_prompts, archived FROM sessions";
 
 const APPROVAL_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
     native_session, native_turn, native_id, native_guard, tool_name, call_id, reason, version, \
@@ -794,6 +868,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         parent_session_id: row.get(14)?,
         running: row.get::<_, i64>(15)? != 0,
         queued_prompts: row.get::<_, i64>(16)?.max(0) as u32,
+        archived: row.get::<_, i64>(17)? != 0,
     })
 }
 

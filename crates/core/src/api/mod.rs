@@ -87,6 +87,7 @@ pub use instance::{ClientConfig, ClientService};
 pub use proto_compat::{
     decode_json, protocol_incompatible, require_payload, require_protocol_version, wire_error,
 };
+pub use types::matches_session_query;
 pub use types::{
     ApprovalInfo, Cancellation, CommandDiagnostics, CommandHandle, CreateSessionInput,
     DiagnosticExportMode, DiagnosticExportTarget, DiagnosticsHost, DiagnosticsSnapshot,
@@ -98,9 +99,9 @@ pub use types::{
     QuestionFreshness, QuestionItemInfo, QuestionOptionInfo, QuestionPageInfo, QuestionReceiptInfo,
     QuestionStamp, QuestionView, RevocationOutcome, RevocationRetention, RuntimeBuild,
     RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot, RuntimeSource, RuntimeWatch,
-    SessionCapabilities, SessionEvent, SessionEventPayload, SessionList, SessionModel,
-    SessionSummary, SourceAvailability, SourceCatalog, SourceInstance, WaitInput, WaitObservation,
-    WaitReason, WaitState, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+    SessionCapabilities, SessionEvent, SessionEventPayload, SessionList, SessionListRequest,
+    SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance, WaitInput,
+    WaitObservation, WaitReason, WaitState, WorkspaceSummary, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
 };
 
 // Delivery choices are Core-owned; wire conversion stays internal.

@@ -1,4 +1,5 @@
-// Four native settings groups: account, reading, support, and security.
+// Native settings groups: account, reading, connected computers, support and
+// security. Cloud environment / standalone CA live only in Developer Tools.
 
 import SwiftUI
 import WhaleReinMobile
@@ -9,7 +10,6 @@ struct SettingsView: View {
     let account: AccountSettingsModel?
     let operations: AppStateBridge?
     let cloud: CloudSignInModel?
-    let serviceSelection: ServiceSelectionContext
     let appState: AppStateBridge?
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
@@ -23,7 +23,7 @@ struct SettingsView: View {
     @Environment(\.runtimeDisplayContext) private var runtimeDisplayContext
     @State private var reasoningErrorKey: L10nKey?
     @State private var deliveryErrorKey: L10nKey?
-    @State private var showDiagnostics = false
+    @State var showDiagnostics = false
 
     private var pendingAction: SettingsAction? { settings.state.pendingConfirmation }
     private var accountEmail: String? { cloud?.account?.email }
@@ -38,6 +38,7 @@ struct SettingsView: View {
                 deliveryGroup
                 supportGroup
                 securityGroup
+                brandFooter
             }
             .navigationTitle(L10n.settingsTitle.key)
             .inlineNavigationTitle()
@@ -101,11 +102,6 @@ struct SettingsView: View {
                     .foregroundStyle(accountEmail == nil ? .secondary : .primary)
                     .accessibilityIdentifier("settings.cloudAccount")
             }
-            LabeledContent(L10n.settingsAccountEnvironment.key) {
-                Text(environmentLabel.key)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("settings.account.environment")
-            }
             if let statusError = account?.statusError {
                 Text(L10nKey.errorKey(for: statusError).key)
                     .font(.footnote)
@@ -117,13 +113,12 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            ServiceSelectionView(showsStandaloneCA: true, context: serviceSelection)
         }
     }
 
     @ViewBuilder
     private var computersGroup: some View {
-        Section(L10n.settingsConnectedComputers.key) {
+        Section {
             if let appState, !appState.hosts.isEmpty {
                 ForEach(appState.hosts) { host in
                     Button {
@@ -165,6 +160,10 @@ struct SettingsView: View {
                 Label(L10n.settingsAddHost.key, systemImage: "plus.circle")
             }
             .accessibilityIdentifier("settings.addHost")
+        } header: {
+            Text(L10n.settingsConnectedComputers.key)
+        } footer: {
+            Text(L10nKey.settingsConnectedComputersFooter.key)
         }
     }
 
@@ -213,84 +212,21 @@ struct SettingsView: View {
             Text(L10n.settingsRunningDeliveryNote.key)
         }
     }
-    private var supportGroup: some View {
-        Section(L10n.settingsSupportGroup.key) {
-            Button {
-                showDiagnostics = true
-            } label: {
-                Label(L10n.settingsDiagnosticsOpen.key, systemImage: "stethoscope")
-            }
-            .accessibilityIdentifier("settings.diagnostics.open")
-            Button {
-                Task {
-                    await diagnostics.load()
-                    await diagnostics.share()
-                }
-            } label: {
-                Label(L10n.settingsExportDiagnostics.key, systemImage: "square.and.arrow.up")
-            }
-            .disabled(diagnostics.capture != nil && !diagnostics.canShare)
-            .accessibilityIdentifier("settings.exportDiagnostics")
-            if let errorKey = diagnostics.errorKey {
-                Text(errorKey.key).font(.footnote).foregroundStyle(.red)
-            }
-            if let url = settings.state.logExport.fileURL {
-                ShareLink(item: url) {
-                    Label(L10n.settingsShareLogs.key, systemImage: "square.and.arrow.up")
-                }
-            } else {
-                Button {
-                    Task { await settings.prepareLogExport() }
-                } label: {
-                    Label(L10n.settingsExportLogs.key, systemImage: "doc.text")
-                }
-                .disabled(settings.state.logExport == .preparing)
-                .accessibilityIdentifier("settings.exportLogs")
-            }
-            LabeledContent(L10n.settingsAppVersion.key) {
-                Text(verbatim: settings.appVersion)
+
+    private var brandFooter: some View {
+        Section {
+            HStack(spacing: 8) {
+                WhaleReinMarkView(size: 18)
+                Text(verbatim: String(format: L10nKey.settingsBrandFooter.string, settings.appVersion))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.appVersion")
             }
-            #if DEBUG
-            Button(action: onDeveloperTools) {
-                HStack {
-                    Label(L10n.settingsDeveloper.key, systemImage: "hammer")
-                    Spacer()
-                    Text("DEBUG")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .accessibilityIdentifier("settings.developer")
-            #endif
+            .frame(maxWidth: .infinity, alignment: .center)
+            .listRowBackground(Color.clear)
         }
     }
-    private var securityGroup: some View {
-        Section(L10n.settingsSecurityGroup.key) {
-            if cloud?.account != nil {
-                Button(role: .destructive, action: onSignOutCloud) { Text(L10n.cloudSignOut.key) }
-                    .accessibilityIdentifier("settings.cloudSignOut")
-                    .disabled(settings.isBusy)
-            }
-            Button(role: .destructive) { settings.requestConfirmation(.forgetDevice) } label: {
-                Text(L10n.settingsForget.key)
-            }
-            .disabled(settings.isBusy)
-            .accessibilityIdentifier("settings.forget")
-            Button(role: .destructive) { settings.requestConfirmation(.revokeDevice) } label: {
-                Text(L10n.settingsRevoke.key)
-            }
-            .disabled(settings.isBusy)
-            .accessibilityIdentifier("settings.revoke")
-            if let statusKey = settings.statusKey { Text(statusKey.key).font(.footnote).foregroundStyle(.secondary) }
-            if let errorKey = settings.errorKey { Text(errorKey.key).font(.footnote).foregroundStyle(.red) }
-        }
-    }
-    private var environmentLabel: L10nKey {
-        serviceSelection.activeInstance.map { L10nKey.settingsEnvironmentKey(for: $0.environment) }
-            ?? .settingsStatusUnavailable
-    }
+
     private var runtimeMarker: RuntimeContextMarker {
         RuntimeContextMarker(
             environment: runtimeDisplayContext.environment, isFixture: runtimeDisplayContext.isFixture,

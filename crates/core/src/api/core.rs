@@ -20,8 +20,8 @@ use super::types::{
     LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
     PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
     QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
-    RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
-    SourceInstance,
+    RevocationRetention, RuntimeSnapshot, SessionList, SessionListRequest, SessionModel,
+    SessionSummary, SourceCatalog, SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, WsSettings};
 use crate::api::{Cancellation, ConnectionSnapshot};

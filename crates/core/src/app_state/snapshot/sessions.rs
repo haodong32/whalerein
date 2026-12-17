@@ -1,8 +1,7 @@
-//! Session list and workspace grouping snapshot types.
+//! Session list and workspace summary snapshot types.
 
 use serde::{Deserialize, Serialize};
 
-use super::LoadStatus;
 use crate::app_state::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -41,6 +40,14 @@ pub struct SessionRow {
     pub archived: bool,
     pub queued_prompts: u32,
     pub instance_id: String,
+    /// Display name of the owning Agent, resolved from the checked source
+    /// catalog. Absent when the catalog did not describe this Agent.
+    pub agent_name: Option<String>,
+    /// Product presentation key of the owning Agent (`codex`, `dsh`, ...).
+    pub agent_origin: Option<String>,
+    /// Last path component of `cwd`, resolved by Core so shells never parse
+    /// Host paths. Absent when the Session has no working directory.
+    pub workspace_name: Option<String>,
     /// Fork is offered only when the Source advertised it for this session.
     pub can_fork: bool,
     /// Single Core-owned status badge for the session list.
@@ -53,20 +60,43 @@ impl SessionRow {
     }
 }
 
-/// One workspace group of the switcher.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
-pub struct WorkspaceGroupView {
-    /// Exact `cwd`, or [`WorkspaceGroupView::OTHER_GROUP_ID`] for sessions whose
-    /// Source reported no working directory.
-    pub id: String,
-    pub name: String,
-    pub path: Option<String>,
-    pub session_ids: Vec<String>,
+/// One explicit display state for the session list.
+///
+/// `Loading` is an initial load with no cached rows. `Empty` is only a
+/// confirmed ready Host with zero rows. `Failed` requires an error with no
+/// rows; an error that still has cached rows projects `Content`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum SessionListDisplayState {
+    #[default]
+    Loading,
+    Content,
+    Empty,
+    Failed,
 }
 
-impl WorkspaceGroupView {
-    pub const OTHER_GROUP_ID: &'static str = "workspace.other";
+/// One checked Agent in the session list's Agent switcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SessionListAgentSummary {
+    pub agent_id: String,
+    pub name: String,
+    pub origin: Option<String>,
+    pub is_online: bool,
+    pub needs_confirmation_count: u32,
+}
+
+/// One project row projected from the Host's workspace summaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct WorkspaceSummaryView {
+    pub cwd: String,
+    pub name: String,
+    pub instance_id: String,
+    pub session_count: u32,
+    pub active_count: u32,
+    pub latest_updated_at_unix_ms: i64,
 }
 
 /// Session switcher snapshot.
@@ -75,12 +105,18 @@ impl WorkspaceGroupView {
 pub struct SessionListSnapshot {
     pub revision: u64,
     pub host_id: String,
-    pub status: LoadStatus,
+    pub display_state: SessionListDisplayState,
     pub error: Option<AppError>,
     pub rows: Vec<SessionRow>,
-    pub groups: Vec<WorkspaceGroupView>,
+    pub workspaces: Vec<WorkspaceSummaryView>,
+    pub agents: Vec<SessionListAgentSummary>,
+    pub is_multi_agent: bool,
+    pub agent_filter: Option<String>,
+    pub cwd_filter: Option<String>,
     pub showing_cached: bool,
     pub complete: bool,
+    pub has_more: bool,
+    pub loading_more: bool,
     pub query: String,
     pub shows_archived: bool,
     pub archived_count: u32,

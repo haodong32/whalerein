@@ -341,6 +341,8 @@ impl AppController {
         host_id: &str,
         request: crate::app_state::snapshot::SessionCreateRequest,
     ) -> AppResult<()> {
+        let preferred_agent = request.instance_id.clone();
+        let created_cwd = request.cwd.clone();
         let (token, generation) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
             state.session_management.set_scope(host_id, None);
@@ -362,6 +364,7 @@ impl AppController {
                 self.shared.commit(&token, |state| {
                     state.session_management.apply_create(generation, &handle)
                 });
+                self.insert_created_row(host_id, &handle, preferred_agent.as_deref(), created_cwd);
                 Ok(())
             }
             Err(error) => {
@@ -398,6 +401,7 @@ impl AppController {
                     })
                     .unwrap_or(false);
                 if applied {
+                    self.insert_forked_row(&session.host_id, session);
                     self.load_fork_child(&token, &session.host_id, generation)
                         .await;
                 }
@@ -432,8 +436,10 @@ impl AppController {
         let child = SessionRef::new(host_id, child_id);
         match self.shared.backend.load_session_details(&child.key()).await {
             Ok(summary) => {
+                let row_summary = summary.clone();
                 let detail = AppSessionDetail::from_summary(host_id, summary);
                 self.shared.commit(scope, |state| {
+                    state.session_list.upsert_row(host_id, &row_summary, &[]);
                     state.session_management.apply_fork_child(token, detail)
                 });
             }
@@ -445,5 +451,114 @@ impl AppController {
                 });
             }
         }
+    }
+
+    /// Insert the row a confirmed create returned, without a list refresh.
+    fn insert_created_row(
+        &self,
+        host_id: &str,
+        handle: &CommandHandle,
+        preferred_agent: Option<&str>,
+        cwd: Option<String>,
+    ) {
+        let Some(receipt) = handle.lifecycle_receipt.as_ref() else {
+            return;
+        };
+        if !matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
+            || receipt.session_id.is_empty()
+        {
+            return;
+        }
+        let now = crate::util::now_unix_ms();
+        let (agent_id, agent) = self.shared.update(|state| {
+            let agent_id = state.session_list.resolve_agent_id(preferred_agent);
+            let agent = agent_id
+                .as_deref()
+                .and_then(|id| state.session_list.agent(id).cloned());
+            (agent_id, agent)
+        });
+        let summary = crate::api::SessionSummary {
+            session_id: receipt.session_id.clone(),
+            title: String::new(),
+            cwd: cwd.unwrap_or_default(),
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+            running: false,
+            agent_available: agent.as_ref().is_none_or(|agent| agent.is_online),
+            blank: true,
+            parent_session_id: String::new(),
+            origin: String::new(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: agent_id.unwrap_or_default(),
+            needs_confirmation: false,
+        };
+        self.shared.update(|state| {
+            state
+                .session_list
+                .insert_created(host_id, &summary, agent.as_ref());
+        });
+    }
+
+    /// Insert the confirmed fork child from the receipt plus the parent row.
+    ///
+    /// The follow-up details read replaces this provisional row when the source
+    /// can describe the child.
+    fn insert_forked_row(&self, host_id: &str, parent: &SessionRef) {
+        let (child_id, parent_row) = {
+            let state = self.shared.state.lock().expect("app state");
+            (
+                state.session_management.snapshot().fork.child_session_id,
+                state
+                    .session_list
+                    .row(&parent.host_id, &parent.session_id)
+                    .cloned(),
+            )
+        };
+        let Some(child_id) = child_id else {
+            return;
+        };
+        let now = crate::util::now_unix_ms();
+        let (instance_id, agent) = self.shared.update(|state| {
+            let instance_id = parent_row
+                .as_ref()
+                .map(|row| row.instance_id.clone())
+                .filter(|id| !id.is_empty())
+                .or_else(|| state.session_list.resolve_agent_id(None))
+                .unwrap_or_default();
+            let agent = state.session_list.agent(&instance_id).cloned();
+            (instance_id, agent)
+        });
+        let summary = crate::api::SessionSummary {
+            session_id: child_id,
+            title: parent_row
+                .as_ref()
+                .map(|row| row.title.clone())
+                .unwrap_or_default(),
+            cwd: parent_row
+                .as_ref()
+                .map(|row| row.cwd.clone())
+                .unwrap_or_default(),
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+            running: false,
+            agent_available: parent_row.as_ref().is_none_or(|row| row.agent_available),
+            blank: false,
+            parent_session_id: parent.session_id.clone(),
+            origin: "fork".to_owned(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id,
+            needs_confirmation: false,
+        };
+        self.shared.update(|state| {
+            state
+                .session_list
+                .insert_created(host_id, &summary, agent.as_ref());
+        });
     }
 }

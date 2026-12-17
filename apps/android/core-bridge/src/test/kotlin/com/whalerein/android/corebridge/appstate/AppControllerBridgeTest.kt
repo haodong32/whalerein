@@ -73,7 +73,8 @@ class AppControllerBridgeTest {
         try {
             bridge.refresh(StoreScope.SESSION_MANAGEMENT)
             val management = (bridge.snapshot.value as StoreSnapshot.SessionManagement).v1
-            assertEquals(3, management.picker?.choices?.size)
+            assertEquals(1, management.picker?.groups?.size)
+            assertEquals(2, management.picker?.groups?.firstOrNull()?.models?.size)
         } finally {
             bridge.close()
         }
