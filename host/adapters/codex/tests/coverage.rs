@@ -2635,11 +2635,17 @@ async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
     let older_cursor = first.next_cursor.clone().expect("reverse cursor");
     assert!(older_cursor.0.starts_with("codex-before:"));
 
-    // New live items chain from the watch baseline with codex-item cursors.
-    server.terminal_turn(&thread, "live follow-up 1").await;
-    server.terminal_turn(&thread, "live follow-up 2").await;
+    // New committed turns chain from the watch baseline with codex-item cursors.
+    let live_one = server.terminal_turn(&thread, "live follow-up 1").await;
+    server
+        .complete_turn(&thread, &live_one, "live answer 1")
+        .await;
+    let live_two = server.terminal_turn(&thread, "live follow-up 2").await;
+    server
+        .complete_turn(&thread, &live_two, "live answer 2")
+        .await;
     let mut live_batches = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..64 {
         match tokio::time::timeout(Duration::from_millis(500), watch.events.recv()).await {
             Ok(Some(SourceEvent::HistoryBatch {
                 from,
@@ -2648,7 +2654,7 @@ async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
                 ..
             })) => {
                 live_batches.push((from, messages, cursor));
-                if live_batches.len() == 2 {
+                if live_batches.len() == 4 {
                     break;
                 }
             }
@@ -2658,13 +2664,16 @@ async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
     }
     assert_eq!(
         live_batches.len(),
-        2,
-        "expected user + assistant live batches"
+        4,
+        "expected user + assistant live batches for both turns"
     );
     assert_eq!(live_batches[0].0.as_ref(), Some(&baseline));
-    assert!(live_batches[0].2 .0.starts_with("codex-item:"));
-    assert_eq!(live_batches[1].0.as_ref(), Some(&live_batches[0].2));
-    assert!(live_batches[1].2 .0.starts_with("codex-item:"));
+    for batch in &live_batches {
+        assert!(batch.2 .0.starts_with("codex-item:"));
+    }
+    for pair in live_batches.windows(2) {
+        assert_eq!(pair[1].0.as_ref(), Some(&pair[0].2));
+    }
 
     // Paging older still attests the pinned watch cut despite newer live turns.
     let older = connection
@@ -2685,8 +2694,8 @@ async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
         .await
         .unwrap();
     assert!(repair.complete);
-    assert_eq!(repair.messages.len(), 2);
-    assert_eq!(repair.head_cursor.as_ref(), Some(&live_batches[1].2));
+    assert_eq!(repair.messages.len(), 4);
+    assert_eq!(repair.head_cursor.as_ref(), Some(&live_batches[3].2));
 
     // Invalid cursors and nonexistent cuts fail closed instead of silently ignoring them.
     assert!(connection
@@ -2730,6 +2739,406 @@ async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
     assert!(empty_page.complete);
     assert!(empty_page.messages.is_empty());
     assert_eq!(empty_page.head_cursor, Some(empty_cut));
+}
+
+#[tokio::test]
+async fn watch_discards_buffered_batches_already_in_the_baseline() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    store
+        .override_method("thread/resume", Override::Delay(Duration::from_millis(250)))
+        .await;
+    let pending = tokio::spawn({
+        let connection = Arc::clone(&connection);
+        let thread = thread.clone();
+        async move {
+            connection
+                .watch(
+                    &session(&thread),
+                    Interests {
+                        conversation: true,
+                        questions: false,
+                        approvals: false,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    });
+    wait_for_log(&store, "thread/resume").await;
+    // Commit two messages while the watch is still reading its baseline.
+    let turn = server.terminal_turn(&thread, "buffered prompt").await;
+    server
+        .complete_turn(&thread, &turn, "buffered answer")
+        .await;
+    let mut watch = pending.await.unwrap();
+    let baseline = watch.baseline.clone().expect("baseline cut");
+    let snapshot = store.thread(&thread).await.expect("thread snapshot");
+    let baseline_ids: Vec<String> = snapshot
+        .turns
+        .iter()
+        .flat_map(|turn| turn.items.iter())
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(baseline
+        .0
+        .strip_prefix("codex-item:")
+        .is_some_and(|id| baseline_ids.iter().any(|known| known == id)));
+
+    // Buffered history for items already in the snapshot must not be replayed.
+    let mut replayed = Vec::new();
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        match tokio::time::timeout_at(quiet, watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                cursor, messages, ..
+            })) => replayed.push((
+                cursor.0,
+                messages
+                    .into_iter()
+                    .map(|message| message.message_id)
+                    .collect::<Vec<_>>(),
+            )),
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        replayed.is_empty(),
+        "history already in the baseline was replayed: {replayed:?}"
+    );
+
+    // New committed items still chain from the baseline in order.
+    let next_turn = server.terminal_turn(&thread, "live prompt").await;
+    server
+        .complete_turn(&thread, &next_turn, "live answer")
+        .await;
+    let mut first_history = None;
+    for _ in 0..32 {
+        match tokio::time::timeout(Duration::from_secs(2), watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                from,
+                messages,
+                cursor,
+                ..
+            })) => {
+                first_history = Some((from, messages, cursor));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let (from, messages, _) = first_history.expect("new live history");
+    assert_eq!(from.as_ref(), Some(&baseline));
+    assert!(messages
+        .iter()
+        .all(|message| !baseline_ids.contains(&message.message_id)));
+    assert!(messages.iter().any(|message| message.text == "live prompt"));
+}
+
+#[tokio::test]
+async fn watch_discards_buffered_tool_preparation_covered_by_the_baseline() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let turn_id = store.thread(&thread).await.unwrap().turns[0].id.clone();
+    let command_id = "call-buffered";
+    let item = serde_json::json!({
+        "type": "commandExecution",
+        "id": command_id,
+        "command": "ls",
+        "commandActions": [],
+        "cwd": "/tmp/project",
+        "status": "completed",
+        "aggregatedOutput": "ok",
+    });
+    store
+        .override_method("thread/resume", Override::Delay(Duration::from_millis(250)))
+        .await;
+    let pending = tokio::spawn({
+        let connection = Arc::clone(&connection);
+        let thread = thread.clone();
+        async move {
+            connection
+                .watch(
+                    &session(&thread),
+                    Interests {
+                        conversation: true,
+                        questions: false,
+                        approvals: false,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    });
+    wait_for_log(&store, "thread/resume").await;
+    // A command starts and settles while the watch is still reading its baseline.
+    {
+        let mut threads = store.threads.lock().await;
+        let turn = threads
+            .iter_mut()
+            .find(|entry| entry.id == thread)
+            .and_then(|entry| entry.turns.iter_mut().find(|turn| turn.id == turn_id))
+            .expect("seed turn");
+        turn.items.push(item.clone());
+    }
+    server
+        .notify(serde_json::json!({
+            "method": "item/started",
+            "params": {"threadId": thread, "turnId": turn_id, "item": item},
+        }))
+        .await;
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread,
+                "turnId": turn_id,
+                "item": item,
+                "completedAtMs": 1_000,
+            },
+        }))
+        .await;
+    let mut watch = pending.await.unwrap();
+    let baseline = watch.baseline.clone().expect("baseline cut");
+    assert_eq!(baseline.0, format!("codex-item:{command_id}"));
+
+    let mut replayed = Vec::new();
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        match tokio::time::timeout_at(quiet, watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                cursor, messages, ..
+            })) => replayed.push((
+                cursor.0,
+                messages
+                    .into_iter()
+                    .map(|message| message.message_id)
+                    .collect::<Vec<_>>(),
+            )),
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        replayed.is_empty(),
+        "tool preparation or settled item already in the baseline was replayed: {replayed:?}"
+    );
+}
+
+/// The replay guard covers a full history page, not a handful of events: with a
+/// thread longer than one page and a buffered batch for every message of the
+/// baseline snapshot, every replay is dropped.
+///
+/// The guard is an id-membership test because the pinned protocol has no
+/// sequence or epoch (see `BASELINE_SNAPSHOT_MESSAGES`); this test pins that it
+/// keeps covering the protocol's maximum history page.
+#[tokio::test]
+async fn watch_drops_buffered_replays_covering_a_full_history_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    // 60 completed turns = 120 committed messages, more than one history page.
+    let thread = store.seed_turns("/tmp/project", 60).await;
+    let snapshot = store.thread(&thread).await.expect("thread snapshot");
+    let mut page: Vec<(String, serde_json::Value)> = snapshot
+        .turns
+        .iter()
+        .flat_map(|turn| {
+            turn.items
+                .iter()
+                .map(|item| (turn.id.clone(), item.clone()))
+        })
+        .collect();
+    assert!(page.len() > 100);
+    // Newest first, exactly the baseline snapshot page.
+    page.reverse();
+    page.truncate(100);
+
+    store
+        .override_method("thread/resume", Override::Delay(Duration::from_millis(400)))
+        .await;
+    let pending = tokio::spawn({
+        let connection = Arc::clone(&connection);
+        let thread = thread.clone();
+        async move {
+            connection
+                .watch(
+                    &session(&thread),
+                    Interests {
+                        conversation: true,
+                        questions: false,
+                        approvals: false,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    });
+    wait_for_log(&store, "thread/resume").await;
+    // Buffer one replay per message of the baseline snapshot while the watch is
+    // still reading that snapshot.
+    for (turn_id, item) in &page {
+        server
+            .notify(serde_json::json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread,
+                    "turnId": turn_id,
+                    "item": item,
+                    "completedAtMs": 1_000,
+                },
+            }))
+            .await;
+    }
+    let mut watch = pending.await.unwrap();
+    let baseline = watch.baseline.clone().expect("baseline cut");
+    let mut replayed = Vec::new();
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        match tokio::time::timeout_at(quiet, watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                cursor, messages, ..
+            })) => replayed.push((
+                cursor.0,
+                messages
+                    .into_iter()
+                    .map(|message| message.message_id)
+                    .collect::<Vec<_>>(),
+            )),
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        replayed.is_empty(),
+        "history inside the baseline snapshot page was replayed: {replayed:?}"
+    );
+
+    // The wider guard still lets new committed items chain forward in order.
+    let turn = server.terminal_turn(&thread, "live prompt").await;
+    server.complete_turn(&thread, &turn, "live answer").await;
+    let mut live = Vec::new();
+    for _ in 0..32 {
+        match tokio::time::timeout(Duration::from_secs(2), watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                from,
+                messages,
+                cursor,
+                ..
+            })) => {
+                live.push((from, messages, cursor));
+                if live.len() == 2 {
+                    break;
+                }
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert_eq!(
+        live.len(),
+        2,
+        "expected the user and assistant live batches"
+    );
+    assert_eq!(live[0].0.as_ref(), Some(&baseline));
+    assert!(live
+        .windows(2)
+        .all(|pair| pair[1].0.as_ref() == Some(&pair[0].2)));
+}
+
+/// The pinned protocol cannot order a batch against the baseline cursor: item
+/// notifications and history cursors carry no sequence or epoch, so a batch
+/// delayed past the baseline snapshot page cannot be proven to be a replay.
+///
+/// The adapter forwards it. Replaying an old message is the documented residual
+/// (clients reconcile through the Hub history head); silently dropping a batch
+/// that might be live would lose history, so this test pins the safe direction
+/// and the edge of the provable window.
+#[tokio::test]
+async fn watch_forwards_unclassifiable_batches_beyond_the_baseline_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_turns("/tmp/project", 60).await;
+    let snapshot = store.thread(&thread).await.expect("thread snapshot");
+    let oldest_turn = snapshot.turns.first().expect("seed turn").clone();
+    let oldest = oldest_turn.items.first().expect("seed item").clone();
+    let oldest_id = oldest["id"].as_str().expect("item id").to_owned();
+    let newest_ids: Vec<String> = snapshot
+        .turns
+        .iter()
+        .flat_map(|turn| turn.items.iter())
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .rev()
+        .take(100)
+        .collect();
+    assert!(
+        !newest_ids.contains(&oldest_id),
+        "the delayed item must be outside the baseline snapshot page"
+    );
+
+    store
+        .override_method("thread/resume", Override::Delay(Duration::from_millis(400)))
+        .await;
+    let pending = tokio::spawn({
+        let connection = Arc::clone(&connection);
+        let thread = thread.clone();
+        async move {
+            connection
+                .watch(
+                    &session(&thread),
+                    Interests {
+                        conversation: true,
+                        questions: false,
+                        approvals: false,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    });
+    wait_for_log(&store, "thread/resume").await;
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread,
+                "turnId": oldest_turn.id,
+                "item": oldest,
+                "completedAtMs": 1_000,
+            },
+        }))
+        .await;
+    let mut watch = pending.await.unwrap();
+    let baseline = watch.baseline.clone().expect("baseline cut");
+    let mut forwarded = None;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(2), watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                from,
+                messages,
+                cursor,
+                ..
+            })) => {
+                forwarded = Some((from, messages, cursor));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let (from, messages, cursor) =
+        forwarded.expect("an unclassifiable batch must be forwarded rather than silently dropped");
+    assert_eq!(messages[0].message_id, oldest_id);
+    assert_eq!(
+        from.as_ref(),
+        Some(&baseline),
+        "the forwarded batch still chains from the watch baseline"
+    );
+    assert_eq!(cursor.0, format!("codex-item:{oldest_id}"));
 }
 
 #[tokio::test]

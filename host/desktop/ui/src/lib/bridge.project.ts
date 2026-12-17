@@ -123,6 +123,8 @@ const SIGN_IN_STATES = new Set<SignInView['state']>([
   'expired',
   'error'
 ]);
+const HOST_OR_DEVICE_ID_LIMIT = 200;
+const KEY_ID_LIMIT = 128;
 // Snapshots from the runtime use snake_case. Some bridge producers already
 // project them to camelCase; keep the wire field authoritative when both exist.
 function pick(value: Record<string, unknown>, ...names: string[]): unknown {
@@ -145,6 +147,14 @@ export function timestamp(value: unknown): number | null {
   return Math.trunc(number);
 }
 
+const URL_AUTHORITY = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i;
+
+function hasExplicitAuthority(value: string): boolean {
+  const authority = URL_AUTHORITY.exec(value)?.[1];
+  if (!authority || authority.startsWith(':')) return false;
+  return !/[\\\s\u0000-\u001f\u007f]/.test(authority);
+}
+
 function safeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const value = raw.trim();
@@ -155,8 +165,7 @@ function safeHttpUrl(raw: unknown): string {
   if (/[\s\u0000-\u001f\u007f]/.test(value)) return '';
   // `new URL('https:///path')` treats `path` as the host; require the raw
   // authority to be present before parsing so both runtimes agree.
-  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
-  if (!authority || authority.startsWith(':')) return '';
+  if (!hasExplicitAuthority(value)) return '';
   try {
     const url = new URL(value);
     if (
@@ -195,6 +204,7 @@ export function isRelayAddress(value: string): boolean {
   const text = value.trim();
   if (!text) return false;
   if (text.includes('://')) {
+    if (!hasExplicitAuthority(text)) return false;
     try {
       const url = new URL(text);
       return (
@@ -228,7 +238,7 @@ export function projectServiceSettings(raw: unknown): ServiceSettings {
     accountEmail: safeText(value.accountEmail, 254) || null,
     standaloneRelay: typeof relay === 'string' && isRelayAddress(relay) ? relay.trim() : null,
     hostName: safeText(value.hostName, 255) || null,
-    hostId: ownerId(value.hostId),
+    hostId: wireId(value.hostId, HOST_OR_DEVICE_ID_LIMIT),
     fingerprint: safeText(value.fingerprint, 128) || null,
     error: safeText(value.error, 200) || undefined
   };
@@ -398,7 +408,7 @@ function projectSourceControl(raw: unknown): SourceControl | null {
     canToggle: value.canToggle === true,
     ...(value.readOnly === true ? { readOnly: true } : {}),
     detail: safeText(value.detail, 220) || null,
-    agentId: ownerId(value.agentId),
+    agentId: wireId(value.agentId),
     profile: safeText(value.profile, 80) || null,
     clients: count(value.clients),
     conflict: value.conflict === true,
@@ -434,8 +444,20 @@ export function projectPairingStatus(raw: unknown): PairingStatus {
   };
 }
 
-function ownerId(value: unknown): string | null {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null;
+/**
+ * Project one opaque wire identifier according to the shared identifier
+ * contract: printable ASCII graphics except `|` (the canonical-text/AAD
+ * separator), with Host and Device ids up to 200 bytes and other opaque ids up
+ * to 128. IDs are displayed as plain text (never HTML) and stay copyable, so
+ * they are not passed through the message redactor.
+ */
+function wireId(value: unknown, limit = KEY_ID_LIMIT): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > limit) return null;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x21 || code > 0x7e || code === 0x7c) return null;
+  }
+  return value;
 }
 
 function rows<T>(value: unknown, project: (row: Record<string, unknown>) => T | null): T[] {
@@ -450,7 +472,7 @@ export function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
   const value = (raw ?? {}) as Record<string, unknown>;
   return {
     clients: rows(value.clients, (row) => {
-      const deviceId = ownerId(row.device_id);
+      const deviceId = wireId(row.device_id, HOST_OR_DEVICE_ID_LIMIT);
       if (!deviceId) return null;
       return {
         deviceId,
@@ -459,7 +481,7 @@ export function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
         connectedAt: timestamp(row.connected_at),
         lastActivity: timestamp(row.last_activity),
         agents: rows(row.agents, (agent) => {
-          const agentId = ownerId(agent.agent_id);
+          const agentId = wireId(agent.agent_id);
           return agentId ? { agentId, name: safeText(agent.name) || 'Unnamed Agent' } : null;
         }),
         sessions: count(row.sessions),
@@ -467,7 +489,7 @@ export function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
       };
     }),
     pairedDevices: rows(value.paired_devices, (row) => {
-      const deviceId = ownerId(row.device_id);
+      const deviceId = wireId(row.device_id, HOST_OR_DEVICE_ID_LIMIT);
       if (!deviceId) return null;
       return {
         deviceId,
@@ -479,8 +501,8 @@ export function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
       };
     }),
     pairingRequests: rows(value.pairing_requests, (row) => {
-      const claimId = ownerId(row.claim_id);
-      const deviceId = ownerId(row.device_id);
+      const claimId = wireId(row.claim_id);
+      const deviceId = wireId(row.device_id, HOST_OR_DEVICE_ID_LIMIT);
       if (!claimId || !deviceId) return null;
       const keyFingerprint =
         typeof row.key_fingerprint === 'string' &&
@@ -502,7 +524,7 @@ export function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
 
 export function projectIncarnation(raw: unknown): AgentIncarnation | null {
   const value = (raw ?? {}) as Record<string, unknown>;
-  const currentInstanceId = ownerId(value.current_instance_id);
+  const currentInstanceId = wireId(value.current_instance_id);
   if (!currentInstanceId) return null;
   return {
     currentInstanceId,

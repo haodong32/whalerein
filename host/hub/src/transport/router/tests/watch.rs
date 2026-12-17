@@ -2,6 +2,51 @@
 
 use super::*;
 
+async fn version_check(
+    router: &HostRouter,
+    device: &mut Device,
+    id: &str,
+    session: &str,
+) -> whalerein_proto::VersionCheck {
+    let response = query(
+        router,
+        device,
+        id,
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session.to_string(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::VersionChecks(versions) = response.payload.unwrap() else {
+        panic!("version checks");
+    };
+    versions
+        .checks
+        .into_iter()
+        .next()
+        .expect("one version check")
+}
+
+async fn wait_watch_revision(router: &HostRouter, watch_id: &str, expected: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while router
+        .channel_registry
+        .watch_state_snapshot(watch_id)
+        .map(|(revision, _)| revision)
+        != Some(expected)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watch state revision did not reach {expected}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn watch_returns_a_baseline_and_unwatch_clears_it() {
     let (hub, router, mut device) = fixture().await;
@@ -434,14 +479,33 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         "channel-1",
         ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
     ));
-    let (sender, mut published) = tokio::sync::mpsc::channel(512);
-    let (events, receiver) = tokio::sync::mpsc::channel(4);
-    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
     let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
     let key = whalerein_proto::SessionKey {
         host_id: "host-1".into(),
         session_id: session.as_str().to_string(),
     };
+    // The watch task only runs for an installed watch: register the channel and
+    // watch in the same registry the task reports into, so the run-phase state
+    // arm has an authoritative snapshot to advance.
+    let registry = Arc::new(crate::runtime::channel::ChannelRegistry::new());
+    let now = crate::util::now_unix_ms();
+    registry
+        .install("channel-1", PHONE, "grant-1".into(), Arc::clone(&channel), now)
+        .unwrap();
+    let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    registry
+        .install_watch(
+            "watch-1".into(),
+            "channel-1",
+            PHONE,
+            session.as_str(),
+            now,
+            whalerein_proto::RunPhase::Idle as i32,
+            cancel,
+        )
+        .unwrap();
+    let (sender, mut published) = tokio::sync::mpsc::channel(512);
+    let (events, receiver) = tokio::sync::mpsc::channel(4);
     tokio::spawn(super::super::run_watch(
         receiver,
         cancel_rx,
@@ -450,7 +514,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             fixture_watch_drops: Arc::default(),
             hub,
             device: crate::DeviceId::parse(PHONE).unwrap(),
-            registry: Arc::new(crate::runtime::channel::ChannelRegistry::new()),
+            registry,
             outbox: super::super::Outbox {
                 sender,
                 overflow: Arc::new(tokio::sync::Notify::new()),
@@ -623,6 +687,25 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     assert_eq!(gap_reset.reason, "overflow");
 
     events
+        .send(crate::RoutedEvent::RunPhaseChanged {
+            session: session.clone(),
+            running: true,
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
+    let payload = decrypt(&envelope);
+    let update = payload.update.unwrap();
+    assert_eq!(update.watch_id, "watch-1");
+    let whalerein_proto::session_update::Payload::State(state) = update.payload.unwrap() else {
+        panic!("run phase update");
+    };
+    assert_eq!(state.revision, 1);
+    assert_eq!(state.run_phase, whalerein_proto::RunPhase::Running as i32);
+    assert_eq!(state.live_epoch, "watch:watch-1");
+    assert_eq!(state.projection_id, "whalerein/hub/v1");
+
+    events
         .send(crate::RoutedEvent::SessionWithdrawn {
             instance: "i".into(),
             session: session.clone(),
@@ -715,6 +798,147 @@ async fn version_checks_follow_the_active_watch() {
     assert_eq!(first.watch_id, ready.watch_id);
     assert_eq!(first.projection_id, "whalerein/hub/v1");
     assert!(!first.live_epoch.is_empty());
+}
+
+/// Codex reports `RuntimeState.phase == "active"` while a turn is live. The
+/// Host must normalize that to the wire `RUNNING` phase in both the watch
+/// baseline and the periodic version check, and return to `IDLE` when the
+/// turn ends.
+#[tokio::test]
+async fn active_runtime_phase_is_running_in_watch_and_version_checks() {
+    let (hub, router, mut device, _outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(&hub, shared_spec("reg-active").with_runtime_phase("active")).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let ready = query(
+        &router,
+        &mut device,
+        "q-active-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    let watch_id = ready.watch_id.clone();
+    assert_eq!(
+        ready.state.unwrap().run_phase,
+        whalerein_proto::RunPhase::Running as i32,
+        "an active Codex thread must report RUNNING in the watch baseline"
+    );
+    let running = version_check(&router, &mut device, "q-active-check", &session).await;
+    assert_eq!(
+        running.run_phase,
+        whalerein_proto::RunPhase::Running as i32,
+        "an active Codex thread must report RUNNING in version checks"
+    );
+    assert_eq!(running.revision, 0);
+
+    assert!(adapter.set_runtime_phase("reg-active", "idle"));
+    assert_eq!(
+        adapter.emit(
+            "reg-active",
+            crate::SourceEvent::RunPhaseChanged {
+                session: crate::NativeSessionId("native-1".into()),
+                running: false,
+            },
+        ),
+        1
+    );
+    wait_watch_revision(&router, &watch_id, 1).await;
+    let idle = version_check(&router, &mut device, "q-active-idle", &session).await;
+    assert_eq!(
+        idle.run_phase,
+        whalerein_proto::RunPhase::Idle as i32,
+        "a completed Codex turn must report IDLE"
+    );
+    assert_eq!(idle.revision, 1);
+}
+
+/// A version check must report the `(revision, run phase)` pair emitted by the
+/// watch, never a revision paired with another transition's phase.
+///
+/// The registry stores the pair atomically with the revision bump, so the check
+/// reads one snapshot. The adapter `read_state` barrier is armed to prove the
+/// check does not fall back to sampling (and racing) the adapter: the old
+/// sample-retry-resample heuristic blocks here instead of answering.
+#[tokio::test]
+async fn version_checks_keep_revision_and_run_phase_coherent() {
+    let (hub, router, mut device, _outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(&hub, shared_spec("reg-race").with_runtime_phase("idle")).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-race-watch", &session).await;
+
+    // The watch baseline installs the initial pair.
+    let baseline = version_check(&router, &mut device, "q-race-baseline", &session).await;
+    assert_eq!(
+        (baseline.revision, baseline.run_phase),
+        (0, whalerein_proto::RunPhase::Idle as i32)
+    );
+
+    // A transition bumps the revision and records its phase in one registry
+    // step.
+    assert!(adapter.set_runtime_phase("reg-race", "active"));
+    assert_eq!(
+        adapter.emit(
+            "reg-race",
+            crate::SourceEvent::RunPhaseChanged {
+                session: crate::NativeSessionId("native-1".into()),
+                running: true,
+            },
+        ),
+        1
+    );
+    wait_watch_revision(&router, &watch_id, 1).await;
+
+    let gate = crate::synthetic::Gate::new();
+    assert!(adapter.arm_state_gate("reg-race", gate.clone()));
+    let check = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            check = version_check(&router, &mut device, "q-race-check", &session) => check,
+            _ = gate.wait_entered() => {
+                panic!("a version check must read the watch snapshot, not sample the adapter")
+            }
+        }
+    })
+    .await
+    .expect("a version check must not block on the adapter");
+    assert_eq!(
+        (check.revision, check.run_phase),
+        (1, whalerein_proto::RunPhase::Running as i32),
+        "the check must report the transition's own revision and phase"
+    );
+
+    // The reverse transition is equally coherent and still never samples the
+    // adapter (the one-shot barrier stays armed).
+    assert!(adapter.set_runtime_phase("reg-race", "idle"));
+    assert_eq!(
+        adapter.emit(
+            "reg-race",
+            crate::SourceEvent::RunPhaseChanged {
+                session: crate::NativeSessionId("native-1".into()),
+                running: false,
+            },
+        ),
+        1
+    );
+    wait_watch_revision(&router, &watch_id, 2).await;
+    let idle = version_check(&router, &mut device, "q-race-idle", &session).await;
+    assert_eq!(
+        (idle.revision, idle.run_phase),
+        (2, whalerein_proto::RunPhase::Idle as i32)
+    );
 }
 
 #[cfg(feature = "test-support")]

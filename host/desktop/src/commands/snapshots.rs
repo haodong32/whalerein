@@ -57,10 +57,51 @@ impl AppState {
         claim_id: &str,
         approve: bool,
     ) -> Result<(), CommandError> {
+        // Capture the claim identity before the decision commits: the Hub API
+        // reports only success/failure, and the owner snapshot stops listing
+        // the request as soon as the claim is decided.
+        //
+        // A claim that was already pending when the current invitation was
+        // minted cannot belong to it (it predates the QR being displayed), so
+        // approving it keeps the new window waiting instead of terminating it.
+        let outcome = (approve && self.pending_invitation_accepts_claim(claim_id))
+            .then(|| self.claimed_device(claim_id));
         self.runtime()?
             .router()?
             .decide_pairing(claim_id, approve)
-            .map_err(CommandError::from)
+            .map_err(CommandError::from)?;
+        if let Some(outcome) = outcome {
+            // The approval committed on a claim created after the invitation
+            // was minted, so the backend now owns the terminal `paired` outcome
+            // the pairing window reports. Rejections and old claims keep the
+            // invitation waiting.
+            self.record_paired_outcome(outcome);
+        }
+        Ok(())
+    }
+
+    /// Device identity of one pending claim, as reported by the owner snapshot.
+    ///
+    /// A claim that is no longer listed still yields an outcome: the approval
+    /// committed, only the device identity is unavailable for the detail copy.
+    fn claimed_device(&self, claim_id: &str) -> crate::state::PairedOutcome {
+        let reported = self.owner_view().ok().and_then(|snapshot| {
+            snapshot
+                .pairing_requests
+                .iter()
+                .find(|request| request.claim_id == claim_id)
+                .map(|request| (request.device_id.clone(), request.display_name.clone()))
+        });
+        match reported {
+            Some((device_id, display_name)) => crate::state::PairedOutcome {
+                device_id: Some(device_id),
+                display_name: Some(display_name),
+            },
+            None => crate::state::PairedOutcome {
+                device_id: None,
+                display_name: None,
+            },
+        }
     }
 
     pub(crate) async fn toggle_owner_agent(

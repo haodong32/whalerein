@@ -1,10 +1,6 @@
 mod common;
 
-use std::time::Duration;
-
-use whalerein_hub::{
-    AuthorityId, DeviceId, Hub, HubConfig, HubError, PairingInvitation, Rights, ServiceMode,
-};
+use whalerein_hub::{AuthorityId, DeviceId, Hub, HubConfig, HubError, Rights, ServiceMode};
 
 use common::*;
 
@@ -44,7 +40,7 @@ async fn ac07_fresh_cloud_device_receives_a_grant_and_restart_resumes_the_same_i
 }
 
 #[tokio::test]
-async fn ac07_standalone_requires_an_explicit_pairing_invitation() {
+async fn ac07_standalone_requires_an_access_pairing_claim() {
     let dir = tempfile::tempdir().expect("temp dir");
     let hub = Hub::open(HubConfig::new(dir.path())).expect("open");
     hub.set_authority(standalone_authority(), ServiceMode::Standalone)
@@ -57,37 +53,14 @@ async fn ac07_standalone_requires_an_explicit_pairing_invitation() {
         hub.catalog(&device(PHONE)),
         Err(HubError::Unauthorized)
     ));
-    let invitation: PairingInvitation = hub
-        .create_pairing_invitation(Rights::FULL, Duration::from_secs(60))
-        .expect("invitation");
-    assert!(matches!(
-        hub.redeem_pairing_invitation(
-            &invitation.invitation_id,
-            "wrong-secret",
-            &device(PHONE),
-            key(PHONE)
-        ),
-        Err(HubError::InvitationInvalid)
-    ));
+    // Access authorizes the pairing claim; the Host admits only the exact
+    // device key proved by the claim handshake.
+    let public_key = [7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN];
     let grant = hub
-        .redeem_pairing_invitation(
-            &invitation.invitation_id,
-            invitation.secret(),
-            &device(PHONE),
-            key(PHONE),
-        )
-        .expect("redeem invitation");
+        .admit_paired_device(&device(PHONE), &public_key)
+        .expect("claim admission");
     assert_eq!(grant.mode, ServiceMode::Standalone);
     assert!(hub.catalog(&device(PHONE)).is_ok());
-    assert!(matches!(
-        hub.redeem_pairing_invitation(
-            &invitation.invitation_id,
-            invitation.secret(),
-            &device("other"),
-            key("other")
-        ),
-        Err(HubError::InvitationInvalid)
-    ));
 }
 
 #[tokio::test]
@@ -159,18 +132,10 @@ async fn ac07_authority_switch_does_not_carry_the_checked_set() {
         .owner_catalog()
         .expect("owner catalog")
         .is_empty());
-    let invitation = fixture
-        .hub
-        .create_pairing_invitation(Rights::FULL, Duration::from_secs(60))
-        .expect("invitation");
+    let public_key = [7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN];
     fixture
         .hub
-        .redeem_pairing_invitation(
-            &invitation.invitation_id,
-            invitation.secret(),
-            &device(PHONE),
-            key(PHONE),
-        )
+        .admit_paired_device(&device(PHONE), &public_key)
         .expect("pair");
     assert!(fixture
         .hub

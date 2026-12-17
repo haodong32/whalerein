@@ -187,6 +187,7 @@ impl HostRouter {
                 &request.device_id,
                 session.as_str(),
                 crate::util::now_unix_ms(),
+                run_phase,
                 cancel,
             )
             .map_err(|error| {
@@ -293,13 +294,25 @@ impl HostRouter {
         } else {
             None
         };
-        let run_phase = self.session_run_phase(device, &session).await;
+        // One authoritative snapshot: the registry stores the last emitted
+        // `(revision, run phase)` pair, written together under the lock that
+        // advances the revision (`RunPhaseChanged` in `helpers.rs` and the
+        // initial pair installed above). Reading both in one call means the
+        // response never pairs a revision with another transition's phase, and
+        // the adapter no longer has to be sampled (its own read could be stale
+        // or race the event stream).
+        let Some((revision, run_phase)) = self.channel_registry.watch_state_snapshot(&watch_id)
+        else {
+            // The watch was released between the lookup above and the snapshot
+            // read. Treat it like any other no-longer-active watch.
+            return Err((ErrorCode::Expired, "watch is not active".into()));
+        };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::VersionChecks(
                 whalerein_proto::VersionChecks {
                     checks: vec![whalerein_proto::VersionCheck {
                         watch_id: watch_id.clone(),
-                        revision: self.channel_registry.watch_state_revision(&watch_id),
+                        revision,
                         run_phase,
                         live_epoch: format!("watch:{watch_id}"),
                         history_head: self

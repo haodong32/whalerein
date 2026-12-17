@@ -741,17 +741,6 @@ fn row_debug_outputs_redact_internal_facts() {
     };
     assert!(!format!("{grant:?}").contains("device-secret"));
     assert!(!format!("{grant:?}").contains("key-secret"));
-    let invitation = InvitationRow {
-        invitation_id: "i".into(),
-        secret_hash: "hash-secret".into(),
-        mode: ServiceMode::Standalone,
-        rights: Rights::FULL,
-        created_at: 1,
-        expires_at: 2,
-        redeemed_at: None,
-        redeemed_grant: None,
-    };
-    assert!(!format!("{invitation:?}").contains("hash-secret"));
     let session = SessionRow {
         agent_id: "agent".into(),
         public_id: "p".into(),
@@ -1000,31 +989,6 @@ fn installed_generation_only_moves_forward_and_survives_reopen() {
             .expect("generation"),
         Some(5)
     );
-}
-
-#[test]
-fn invitation_flow_round_trip() {
-    let (_dir, store) = store();
-    let invitation = InvitationRow {
-        invitation_id: "i-1".into(),
-        secret_hash: "hash".into(),
-        mode: ServiceMode::Standalone,
-        rights: Rights::FULL,
-        created_at: 1,
-        expires_at: 2,
-        redeemed_at: None,
-        redeemed_grant: None,
-    };
-    store
-        .insert_invitation(authority(), &invitation)
-        .expect("insert");
-    assert!(store.invitation(authority(), "i-1").expect("get").is_some());
-    assert!(store
-        .redeem_invitation(authority(), "i-1", "grant-1", 3)
-        .expect("redeem"));
-    assert!(!store
-        .redeem_invitation(authority(), "i-1", "grant-2", 4)
-        .expect("redeem again"));
 }
 
 #[test]

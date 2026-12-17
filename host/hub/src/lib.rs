@@ -39,7 +39,7 @@ pub use adapter::{
 };
 pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};
 pub use error::{HubError, HubResult};
-pub use grants::{Grant, Grants, PairingInvitation, PublicKeyRef};
+pub use grants::{Grant, Grants, PublicKeyRef};
 pub use inventory::{Inventory, InventoryApply};
 pub use isolation::{Isolation, IsolationConfig};
 pub use lock::StateLock;

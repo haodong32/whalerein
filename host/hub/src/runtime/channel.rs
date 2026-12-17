@@ -65,6 +65,11 @@ struct Watch {
     replacements: u64,
     history_head: Option<String>,
     state_revision: u64,
+    /// Wire `RunPhase` value of the state transition that produced
+    /// [`Self::state_revision`]. Written under the same lock as the revision so
+    /// the pair always describes one emitted state; `CheckVersions` reads the
+    /// pair in one snapshot instead of sampling the adapter.
+    state_run_phase: i32,
     question_interest: bool,
     cancel: oneshot::Sender<()>,
 }
@@ -320,6 +325,7 @@ impl ChannelRegistry {
     /// The channel and Device are re-checked under the same lock as insertion,
     /// so a reconnect that replaced the channel during the Hub watch setup
     /// cannot revive an observation of a dead connection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_watch(
         &self,
         watch_id: String,
@@ -327,6 +333,7 @@ impl ChannelRegistry {
         device: &str,
         session: &str,
         now: i64,
+        run_phase: i32,
         cancel: oneshot::Sender<()>,
     ) -> Result<usize, RegistryError> {
         let mut state = self.lock();
@@ -377,6 +384,7 @@ impl ChannelRegistry {
                 replacements,
                 history_head: None,
                 state_revision: 0,
+                state_run_phase: run_phase,
                 question_interest: false,
                 cancel,
             },
@@ -432,21 +440,30 @@ impl ChannelRegistry {
         self.lock().watches.get(watch_id)?.history_head.clone()
     }
 
-    pub(crate) fn next_watch_state_revision(&self, watch_id: &str) -> u64 {
+    /// Advance the watch state revision and record the run phase that the new
+    /// revision describes, under one lock.
+    ///
+    /// The revision and its phase are one unit: a reader that sees revision `n`
+    /// sees the phase emitted with `n`. Returns `None` once the watch is gone
+    /// (replaced, unwatched or revoked), so the caller never emits into, or
+    /// reports state for, a released watch.
+    pub(crate) fn advance_watch_state(&self, watch_id: &str, run_phase: i32) -> Option<u64> {
         let mut state = self.lock();
-        if let Some(watch) = state.watches.get_mut(watch_id) {
-            watch.state_revision = watch.state_revision.saturating_add(1);
-            watch.state_revision
-        } else {
-            1
-        }
+        let watch = state.watches.get_mut(watch_id)?;
+        watch.state_revision = watch.state_revision.saturating_add(1);
+        watch.state_run_phase = run_phase;
+        Some(watch.state_revision)
     }
 
-    pub(crate) fn watch_state_revision(&self, watch_id: &str) -> u64 {
+    /// Read the last emitted `(revision, run phase)` pair in one snapshot.
+    ///
+    /// Because [`Self::advance_watch_state`] writes both fields under one lock,
+    /// the pair can never mix two transitions.
+    pub(crate) fn watch_state_snapshot(&self, watch_id: &str) -> Option<(u64, i32)> {
         self.lock()
             .watches
             .get(watch_id)
-            .map_or(0, |watch| watch.state_revision)
+            .map(|watch| (watch.state_revision, watch.state_run_phase))
     }
 
     pub(crate) fn connected_client_count(&self) -> usize {
@@ -808,6 +825,7 @@ mod tests {
                 device,
                 session,
                 now,
+                whalerein_proto::RunPhase::Idle as i32,
                 cancel,
             )
             .unwrap();
@@ -1026,17 +1044,36 @@ mod tests {
     }
 
     #[test]
-    fn watch_state_revision_starts_at_zero_and_increments_on_publish() {
+    fn watch_state_snapshot_pairs_each_revision_with_its_run_phase() {
         let registry = ChannelRegistry::new();
         install(&registry, "a", "phone", 1);
         let _w = watch(&registry, "w1", "a", "phone", "s1", 1);
 
-        assert_eq!(registry.watch_state_revision("w1"), 0);
-        assert_eq!(registry.next_watch_state_revision("w1"), 1);
-        assert_eq!(registry.watch_state_revision("w1"), 1);
-        assert_eq!(registry.next_watch_state_revision("w1"), 2);
-        assert_eq!(registry.watch_state_revision("w1"), 2);
-        assert_eq!(registry.watch_state_revision("missing"), 0);
+        // The baseline install starts at revision 0 with its run phase.
+        assert_eq!(
+            registry.watch_state_snapshot("w1"),
+            Some((0, whalerein_proto::RunPhase::Idle as i32))
+        );
+        // Each advance bumps the revision and records that revision's phase.
+        assert_eq!(
+            registry.advance_watch_state("w1", whalerein_proto::RunPhase::Running as i32),
+            Some(1)
+        );
+        assert_eq!(
+            registry.watch_state_snapshot("w1"),
+            Some((1, whalerein_proto::RunPhase::Running as i32)),
+            "the revision and its phase are stored as one coherent pair"
+        );
+        assert_eq!(
+            registry.advance_watch_state("w1", whalerein_proto::RunPhase::Idle as i32),
+            Some(2)
+        );
+        assert_eq!(
+            registry.watch_state_snapshot("w1"),
+            Some((2, whalerein_proto::RunPhase::Idle as i32))
+        );
+        assert_eq!(registry.watch_state_snapshot("missing"), None);
+        assert_eq!(registry.advance_watch_state("missing", 0), None);
     }
 
     #[test]

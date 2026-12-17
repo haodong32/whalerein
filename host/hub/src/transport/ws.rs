@@ -402,12 +402,21 @@ fn outbound_message(outbound: super::router::Outbound, host_id: &str) -> Outboun
     }
 }
 
+/// Validate one Host id before it is embedded in channel names and the Host
+/// bearer credential. The Host half rejects an unroutable local configuration
+/// instead of retrying a credential Access can never accept.
+fn valid_routing_host_id(host_id: &str) -> Result<(), WsError> {
+    crate::http_url::validate_routing_host_id(host_id)
+        .map_err(|error| WsError::Protocol(format!("invalid Host id: {}", error.message())))
+}
+
 /// Run the WebSocket transport until `shutdown` changes.
 pub async fn run(
     router: Arc<HostRouter>,
     config: WsConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), WsError> {
+    valid_routing_host_id(router.host_id())?;
     let revocation_router = Arc::downgrade(&router);
     let mut revocations = tokio::task::JoinSet::new();
     revocations.spawn(async move {
@@ -1272,5 +1281,28 @@ mod config_tests {
             DEFAULT_REQUEST_CONCURRENCY
         );
         assert_eq!(parse_request_concurrency(Some("3")), 3);
+    }
+
+    #[test]
+    fn host_ids_are_routable_and_bearer_safe() {
+        for valid in [
+            "host-1",
+            "studio.mac",
+            "host_1",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+            "team;mac",
+        ] {
+            assert!(valid_routing_host_id(valid).is_ok(), "rejected {valid:?}");
+        }
+        for invalid in [
+            "", "team:mac", "host+1", "host#1", "host*1", "host/1", "host id", ".", "..", r"a\b",
+        ] {
+            assert!(
+                matches!(valid_routing_host_id(invalid), Err(WsError::Protocol(_))),
+                "accepted {invalid:?}"
+            );
+        }
     }
 }

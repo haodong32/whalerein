@@ -98,12 +98,23 @@ or the selected output directory; see [integration](../tests/integration/README.
 
 ## Standalone pairing and recovery
 
+Standalone pairing requires both an Access deployment and a relay: start the
+Hub with `WHALEREIN_HUB_ACCESS` set to the Access URL and configure the relay
+in Advanced. When either is missing the Hub refuses to mint an invitation and
+there is no local fallback (`whalerein://pair?invitation=…` is retired), so the
+Pairing window only ever displays an Access-issued invitation.
+
 Open the Hub pairing window after the Device confirms the Host fingerprint.
 The request appears after Noise FINISH proves the Device key. Review the
 device-reported name, platform, and key fingerprint before approving. A
 temporary relay disconnect after approval leaves the request pending commit.
 Reconnect the relay and let the Device continue the same claim until its
 deadline. A rejected or expired claim needs a new invitation.
+
+The backend owns the terminal outcome: an approval from the tray, Settings or
+the Pairing window records the `paired` status reported by `pairing_status`
+until a new invitation or a cancel clears it, so every surface observes the
+same result without inferring it from the paired-device list. (F44 residual)
 
 Disconnect a device to close its active connections while keeping its grant.
 Revoke a lost device to stop future connections. The Host applies that change

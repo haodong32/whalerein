@@ -81,6 +81,33 @@ async fn invitation_requests_are_signed_by_the_host_key() {
 }
 
 #[tokio::test]
+async fn revocation_path_percent_encodes_routing_identifiers() {
+    for (host_id, device_id, encoded_host, encoded_device) in [
+        ("team?mac", "dev?1", "team%3Fmac", "dev%3F1"),
+        ("team%20mac", "dev%201", "team%2520mac", "dev%25201"),
+        ("team&mac", "dev&1", "team%26mac", "dev%261"),
+        ("team;mac", "dev;1", "team%3Bmac", "dev%3B1"),
+    ] {
+        let (url, captured) = serve_once(200, "{}").await;
+        AccessClient::new(url)
+            .revoke_device(host_id, device_id, "grant-1", 1, &HostIdentity::generate())
+            .await
+            .unwrap();
+        let request = captured.await.unwrap();
+        let line = request.lines().next().unwrap_or_default();
+        assert_eq!(
+            line,
+            format!("POST /v1/hosts/{encoded_host}/devices/{encoded_device}/revocation HTTP/1.1"),
+            "raw routing identifiers were not encoded as one path segment"
+        );
+        assert!(
+            !line.contains('?'),
+            "encoded revocation request kept a query delimiter: {line}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejected_and_malformed_invitation_responses_are_typed() {
     let (url, captured) = serve_once(403, "{}").await;
     let error = AccessClient::new(url)

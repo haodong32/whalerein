@@ -36,6 +36,7 @@ export type Scenario =
   | 'sign-in-error'
   | 'standalone-unset'
   | 'standalone'
+  | 'standalone-error'
   | 'empty'
   | 'loading'
   | 'network-error'
@@ -70,6 +71,7 @@ export const SCENARIOS = new Set<Scenario>([
   'sign-in-error',
   'standalone-unset',
   'standalone',
+  'standalone-error',
   'empty',
   'loading',
   'network-error',
@@ -524,17 +526,31 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
 }
 
 export function initialServiceSettings(scenario: Scenario, debug: boolean): ServiceSettings {
-  const signedIn = ['cloud', 'cloud-disabled', 'degraded', 'connecting'].includes(scenario);
-  const standalone = scenario === 'standalone' || scenario === 'standalone-unset';
+  const standalone =
+    scenario === 'standalone' || scenario === 'standalone-unset' || scenario === 'standalone-error';
+  // Only the explicit sign-in/expiry/error scenarios are signed out; agent
+  // and diagnostic scenarios represent an owner with an active Cloud session.
+  const signedOut = [
+    'signed-out',
+    'session-expired',
+    'sign-in-error',
+    'errors',
+    'network-error'
+  ].includes(scenario);
+  const signedIn = !standalone && !signedOut;
   return projectServiceSettings({
     mode: standalone ? 'standalone' : 'cloud',
     cloudEnvironment: debug ? 'staging' : 'production',
     allowEnvironmentSelection: debug,
     accountEmail: signedIn ? 'operator@example.test' : null,
-    standaloneRelay: scenario === 'standalone' ? 'relay.example.test:8443' : null,
+    standaloneRelay:
+      scenario === 'standalone' || scenario === 'standalone-error'
+        ? 'relay.example.test:8443'
+        : null,
     hostName: 'Studio Mac',
     hostId: 'host-test-1',
-    fingerprint: 'A4F29C0188E37B1D'
+    fingerprint: 'A4F29C0188E37B1D',
+    error: scenario === 'standalone-error' ? 'Could not read the configured relay CA.' : undefined
   });
 }
 
@@ -546,7 +562,7 @@ interface MockCloud {
 }
 
 export function initialCloud(scenario: Scenario): MockCloud {
-  if (scenario === 'cloud' || scenario === 'standalone') {
+  if (scenario === 'cloud') {
     return {
       state: 'ready',
       authority: 'cloud:northwind:design',
@@ -596,8 +612,19 @@ export function initialCloud(scenario: Scenario): MockCloud {
       reconnects: 0
     };
   }
-  if (scenario === 'standalone-unset') {
-    return { state: 'disabled', authority: null, lastError: null, reconnects: 0 };
+  if (
+    scenario === 'standalone-unset' ||
+    scenario === 'standalone' ||
+    scenario === 'standalone-error'
+  ) {
+    // Standalone mode reports CloudState::Disabled even with a configured or
+    // active standalone relay.
+    return {
+      state: 'disabled',
+      authority: scenario === 'standalone-unset' ? null : 'Studio Mac',
+      lastError: null,
+      reconnects: 0
+    };
   }
   return {
     state: 'disabled',

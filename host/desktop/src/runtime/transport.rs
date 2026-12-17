@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 use whalerein_hub::cloud::RelayCredential;
+use whalerein_hub::http_url::valid_routing_host_id;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::Diagnostics;
 use whalerein_hub::transport::crypto::HostIdentity;
@@ -183,37 +184,45 @@ pub(super) fn parse_websocket_endpoint(
     value: &str,
     label: &str,
 ) -> Result<(String, u16, String, bool), String> {
-    let parsed = match reqwest::Url::parse(value) {
-        Ok(url) => url,
-        Err(error) if error.to_string().contains("invalid port") => {
-            return Err(format!("{label} WebSocket port is invalid"));
-        }
-        Err(_) => return Err(format!("{label} WebSocket URL is invalid")),
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!(
-            "{label} WebSocket URL must not contain credentials"
-        ));
-    }
-    let secure = match parsed.scheme() {
-        "wss" => true,
-        "ws" => false,
-        _ => return Err(format!("{label} WebSocket URL must be ws:// or wss://")),
-    };
-    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
-        return Err(format!("{label} WebSocket URL is missing a host"));
-    };
+    let parsed = whalerein_endpoint::parse_websocket_url(value)
+        .map_err(|error| endpoint_error(label, error))?;
+    let secure = parsed.scheme() == "wss";
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| format!("{label} WebSocket URL is missing a host"))?;
     let port = parsed
         .port_or_known_default()
         .unwrap_or(if secure { 443 } else { 80 });
-    if port == 0 {
-        return Err(format!("{label} WebSocket port is invalid"));
-    }
     let path = match parsed.path() {
         "" | "/" => "/v1/ws".to_string(),
         other => other.to_string(),
     };
     Ok((host.to_string(), port, path, secure))
+}
+
+/// Map one shared endpoint rejection into the desktop transport message.
+fn endpoint_error(label: &str, error: whalerein_endpoint::EndpointError) -> String {
+    use whalerein_endpoint::EndpointError;
+    match error {
+        EndpointError::InvalidPort | EndpointError::ZeroPort => {
+            format!("{label} WebSocket port is invalid")
+        }
+        EndpointError::Credentials => {
+            format!("{label} WebSocket URL must not contain credentials")
+        }
+        EndpointError::UnsupportedScheme => {
+            format!("{label} WebSocket URL must be ws:// or wss://")
+        }
+        EndpointError::MissingAuthority | EndpointError::MissingHost => {
+            format!("{label} WebSocket URL is missing a host")
+        }
+        EndpointError::MissingScheme
+        | EndpointError::Control
+        | EndpointError::Invalid
+        | EndpointError::Insecure
+        | EndpointError::NotAnOrigin => format!("{label} WebSocket URL is invalid"),
+    }
 }
 
 /// Resolve the WebSocket Host id: an explicit environment override wins, otherwise
@@ -222,13 +231,16 @@ pub(crate) fn resolve_host_id(
     env_host_id: Option<String>,
     installation_id: &str,
 ) -> Option<String> {
-    env_host_id
+    let selected = env_host_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .or_else(|| {
             let installation = installation_id.trim();
             (!installation.is_empty()).then(|| installation.to_string())
-        })
+        })?;
+    // Refuse an unroutable override instead of falling back to another Host
+    // identity: a Host id must be accepted by Access everywhere or nowhere.
+    valid_routing_host_id(&selected).then_some(selected)
 }
 
 #[cfg(test)]
@@ -395,6 +407,30 @@ mod tests {
             parse_websocket_endpoint("ws://relay.example.test:0", "Standalone").unwrap_err(),
             "Standalone WebSocket port is invalid"
         );
+    }
+
+    #[test]
+    fn websocket_endpoint_requires_an_explicit_authority() {
+        for value in [
+            "ws:///relay.example.test/v1/ws",
+            "wss:///relay.example.test",
+        ] {
+            assert_eq!(
+                parse_websocket_endpoint(value, "Cloud").unwrap_err(),
+                "Cloud WebSocket URL is missing a host",
+                "hostless URL was accepted: {value}"
+            );
+        }
+        for value in [
+            "ws://\\relay.example.test/v1/ws",
+            "ws://relay.example.test\\v1/ws",
+        ] {
+            assert_eq!(
+                parse_websocket_endpoint(value, "Standalone").unwrap_err(),
+                "Standalone WebSocket URL is missing a host",
+                "backslash authority was accepted: {value}"
+            );
+        }
     }
 
     fn credential() -> RelayCredential {
@@ -590,5 +626,26 @@ mod tests {
             Some("installation-host".to_string())
         );
         assert_eq!(resolve_host_id(None, "   "), None);
+        for invalid in [".", "..", r"a\b", "team:mac", "host+1"] {
+            assert_eq!(
+                resolve_host_id(Some(invalid.to_string()), "installation-host"),
+                None,
+                "unroutable override accepted: {invalid:?}"
+            );
+        }
+        assert_eq!(resolve_host_id(None, ".."), None);
+        for valid in [
+            "studio.example",
+            "team?mac",
+            "team%20mac",
+            "team&mac",
+            "team;mac",
+        ] {
+            assert_eq!(
+                resolve_host_id(Some(valid.to_string()), "installation-host"),
+                Some(valid.to_string()),
+                "routable Host id rejected: {valid:?}"
+            );
+        }
     }
 }

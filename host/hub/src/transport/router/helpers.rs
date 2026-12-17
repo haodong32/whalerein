@@ -812,10 +812,25 @@ pub(crate) async fn run_watch(
                         }
                     }
                     Some(crate::RoutedEvent::RunPhaseChanged { running, .. }) => {
+                        let run_phase = if running {
+                            whalerein_proto::RunPhase::Running as i32
+                        } else {
+                            whalerein_proto::RunPhase::Idle as i32
+                        };
                         let history_head = registry
                             .watch_history_head(&watch_id)
                             .unwrap_or_else(|| "history-start".into());
-                        let revision = registry.next_watch_state_revision(&watch_id);
+                        // Advance the revision and record the phase it describes
+                        // under one registry lock. `CheckVersions` reads that
+                        // stored pair, so it can never pair this revision with
+                        // the previous phase (and never samples the adapter).
+                        let Some(revision) = registry.advance_watch_state(&watch_id, run_phase)
+                        else {
+                            // The watch was released (unwatch, replacement or
+                            // revocation) before this queued transition was
+                            // projected; nothing is listening any more.
+                            continue;
+                        };
                         let update = whalerein_proto::SessionUpdate {
                             watch_id: watch_id.clone(),
                             session: Some(session.clone()),
@@ -825,11 +840,7 @@ pub(crate) async fn run_watch(
                                     live_epoch: live_epoch.clone(),
                                     revision,
                                     history_head,
-                                    run_phase: if running {
-                                        whalerein_proto::RunPhase::Running as i32
-                                    } else {
-                                        whalerein_proto::RunPhase::Idle as i32
-                                    },
+                                    run_phase,
                                     questions: None,
                                     projection_id: super::WATCH_PROJECTION.into(),
                                 },

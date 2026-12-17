@@ -340,7 +340,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                             whalerein_hub::ToolOutcome::Succeeded
                         },
                         failure_code: failed.then(|| "tool_error".into()),
-                        questions: Vec::new(),
+                        questions: question_prompts_from_tool_call(name, data.get("arguments")),
                     },
                 )],
                 text: String::new(),
@@ -603,12 +603,54 @@ pub(crate) fn queue_content_blocks(content: &Value) -> Vec<whalerein_hub::Histor
     decode_content_blocks(content, None)
 }
 
+const ASK_USER_QUESTION_TOOL: &str = "ask_user_question";
+const MAX_QUESTION_PROMPTS: usize = 32;
+const MAX_QUESTION_PROMPT_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_QUESTION_ID_BYTES: usize = 128;
+const MAX_QUESTION_TEXT_BYTES: usize = 4 * 1024;
+const MAX_QUESTION_HEADER_BYTES: usize = 256;
+const MAX_QUESTION_LABEL_BYTES: usize = 256;
+const MAX_QUESTION_OPTIONS: usize = 16;
+
+/// Bound one display prompt field and strip control characters. The caller's
+/// remaining prompt budget is consumed only for emitted bytes.
+fn display_text(value: &str, limit: usize, remaining: &mut usize) -> Option<String> {
+    let limit = limit.min(*remaining);
+    if limit == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut started = false;
+    for character in value.chars() {
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        if !started && character.is_whitespace() {
+            continue;
+        }
+        started = true;
+        if out.len() + character.len_utf8() > limit {
+            break;
+        }
+        out.push(character);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    *remaining = remaining.saturating_sub(trimmed.len());
+    Some(trimmed.to_owned())
+}
+
 fn question_prompts_from_tool_call(
     name: &str,
     raw_args: Option<&Value>,
 ) -> Vec<whalerein_hub::ToolQuestionPrompt> {
-    let lower = name.to_ascii_lowercase();
-    if !lower.contains("question") && !lower.contains("ask_user") {
+    // DSH exposes exactly one user-question tool. Matching arbitrary names by
+    // substring would turn unrelated raw tool arguments into display content.
+    if name != ASK_USER_QUESTION_TOOL {
         return Vec::new();
     }
     let Some(raw) = raw_args else {
@@ -629,50 +671,62 @@ fn question_prompts_from_tool_call(
     let Some(items) = obj.get("questions").and_then(Value::as_array) else {
         return Vec::new();
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id").and_then(Value::as_str)?.trim();
-            let question = item.get("question").and_then(Value::as_str)?.trim();
-            if id.is_empty() || question.is_empty() {
-                return None;
+    let mut remaining = MAX_QUESTION_PROMPT_TOTAL_BYTES;
+    let mut prompts = Vec::new();
+    for item in items.iter().take(MAX_QUESTION_PROMPTS) {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        // The ID is answer-correlation metadata rather than display text, so
+        // keep it byte-exact when it is safe; drop prompts with unsafe ids.
+        if id.trim().is_empty()
+            || id.len() > MAX_QUESTION_ID_BYTES
+            || id.chars().any(char::is_control)
+            || id.len() > remaining
+        {
+            continue;
+        }
+        remaining -= id.len();
+        let Some(question) = item
+            .get("question")
+            .and_then(Value::as_str)
+            .and_then(|value| display_text(value, MAX_QUESTION_TEXT_BYTES, &mut remaining))
+        else {
+            continue;
+        };
+        let header = item
+            .get("header")
+            .and_then(Value::as_str)
+            .and_then(|value| display_text(value, MAX_QUESTION_HEADER_BYTES, &mut remaining));
+        let mut options = Vec::new();
+        if let Some(values) = item.get("options").and_then(Value::as_array) {
+            for option in values.iter().take(MAX_QUESTION_OPTIONS) {
+                let Some(label) = option
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .or_else(|| option.as_str())
+                else {
+                    continue;
+                };
+                if let Some(label) = display_text(label, MAX_QUESTION_LABEL_BYTES, &mut remaining) {
+                    options.push(label);
+                }
             }
-            let header = item
-                .get("header")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let options = item
-                .get("options")
-                .and_then(Value::as_array)
-                .map(|opts| {
-                    opts.iter()
-                        .filter_map(|opt| {
-                            opt.get("label")
-                                .and_then(Value::as_str)
-                                .or_else(|| opt.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let multi_select = item
-                .get("multiSelect")
-                .or_else(|| item.get("multi_select"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            Some(whalerein_hub::ToolQuestionPrompt {
-                id: id.to_owned(),
-                question: question.to_owned(),
-                header,
-                options,
-                multi_select,
-            })
-        })
-        .collect()
+        }
+        let multi_select = item
+            .get("multiSelect")
+            .or_else(|| item.get("multi_select"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        prompts.push(whalerein_hub::ToolQuestionPrompt {
+            id: id.to_owned(),
+            question,
+            header,
+            options,
+            multi_select,
+        });
+    }
+    prompts
 }
 
 fn decode_content_blocks(
@@ -941,9 +995,15 @@ mod tests {
                 "id": "call-bash",
                 "name": "bash",
                 "arguments": {"command": "echo secret", "questions": [{"id": "x", "question": "ignored"}]}
+            },
+            {
+                "type": "tool-call",
+                "id": "call-search",
+                "name": "search_question_bank",
+                "arguments": {"questions": [{"id": "x", "question": "also ignored", "options": [{"label": "Option"}]}]}
             }
         ]));
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 3);
         match &blocks[0] {
             whalerein_hub::HistoryBlock::ToolActivity(activity) => {
                 assert_eq!(activity.questions.len(), 1);
@@ -961,6 +1021,151 @@ mod tests {
             }
             other => panic!("expected tool activity, got {other:?}"),
         }
+        match &blocks[2] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert!(
+                    activity.questions.is_empty(),
+                    "a tool whose name merely contains 'question' is not the question tool"
+                );
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn question_tool_prompts_are_display_safe_and_bounded() {
+        let oversized = format!("Pick\u{1b}[31m a color {}", "x".repeat(8 * 1024));
+        let blocks = content_blocks(&serde_json::json!([
+            {
+                "type": "tool-call",
+                "id": "call-q",
+                "name": "ask_user_question",
+                "arguments": serde_json::json!({
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "header": "Choice\u{7f}",
+                            "question": oversized,
+                            "options": [
+                                {"label": "Red\u{1b}[0m"},
+                                {"label": "Blue\u{0}"}
+                            ],
+                            "multi_select": true
+                        },
+                        {
+                            "id": "bad\u{1b}",
+                            "question": "this prompt has an unsafe id"
+                        },
+                        {
+                            "id": "q2",
+                            "question": "Pick another",
+                            "multi_select": true
+                        }
+                    ]
+                }).to_string()
+            }
+        ]));
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &blocks[0] else {
+            panic!("expected tool activity");
+        };
+        assert_eq!(activity.questions.len(), 2);
+        let first = &activity.questions[0];
+        assert_eq!(first.id, "q1");
+        assert!(
+            !first.question.chars().any(char::is_control),
+            "question text must not carry control characters"
+        );
+        assert!(
+            first.question.len() <= 4 * 1024,
+            "oversized question text must be bounded: {}",
+            first.question.len()
+        );
+        assert!(first.question.starts_with("Pick"));
+        assert_eq!(
+            first.header.as_deref(),
+            Some("Choice"),
+            "control characters are stripped from the header"
+        );
+        assert_eq!(first.options, vec!["Red [0m", "Blue"]);
+        assert!(first.multi_select);
+        assert_eq!(activity.questions[1].id, "q2");
+        assert!(activity.questions[1].multi_select);
+    }
+
+    #[test]
+    fn ptc_question_dispatch_forwards_prompts_only_for_the_question_tool() {
+        let arguments = serde_json::json!({
+            "questions": [{
+                "id": "q1",
+                "header": "Choice",
+                "question": "Pick one",
+                "options": [{"label": "A"}, {"label": "B"}],
+                "multiSelect": true
+            }]
+        });
+        let start = message_from_event(&event(
+            "tool/ptc-dispatch-start",
+            serde_json::json!({
+                "subCallId": "sub-1",
+                "name": "ask_user_question",
+                "arguments": arguments.clone()
+            }),
+        ))
+        .expect("ptc start");
+        let whalerein_hub::HistoryBlock::ToolActivity(start_activity) = &start.blocks[0] else {
+            panic!("expected tool activity");
+        };
+        assert_eq!(start_activity.questions.len(), 1);
+        assert_eq!(start_activity.questions[0].id, "q1");
+        assert_eq!(start_activity.questions[0].question, "Pick one");
+        assert_eq!(start_activity.questions[0].options, vec!["A", "B"]);
+        assert!(start_activity.questions[0].multi_select);
+
+        let done = message_from_event(&event(
+            "tool/ptc-dispatch",
+            serde_json::json!({
+                "subCallId": "sub-1",
+                "name": "ask_user_question",
+                "arguments": arguments.clone(),
+                "isError": false,
+                "content": [{"type": "text", "text": "{\"answers\":[{\"id\":\"q1\",\"selected\":[\"A\"]}]}"}]
+            }),
+        ))
+        .expect("ptc done");
+        let whalerein_hub::HistoryBlock::ToolActivity(done_activity) = &done.blocks[0] else {
+            panic!("expected tool activity");
+        };
+        assert_eq!(done_activity.questions.len(), 1);
+        assert_eq!(done_activity.questions[0].question, "Pick one");
+
+        let other = message_from_event(&event(
+            "tool/ptc-dispatch-start",
+            serde_json::json!({
+                "subCallId": "sub-2",
+                "name": "search_question_bank",
+                "arguments": arguments
+            }),
+        ))
+        .expect("ptc other");
+        let whalerein_hub::HistoryBlock::ToolActivity(other_activity) = &other.blocks[0] else {
+            panic!("expected tool activity");
+        };
+        assert!(other_activity.questions.is_empty());
+
+        let direct = message_from_event(&event(
+            "tool/call",
+            serde_json::json!({
+                "callId": "call-q",
+                "name": "ask_user_question",
+                "arguments": "{\"questions\":[{\"id\":\"q1\",\"question\":\"Pick one\"}]}"
+            }),
+        ))
+        .expect("direct tool call");
+        let whalerein_hub::HistoryBlock::ToolActivity(direct_activity) = &direct.blocks[0] else {
+            panic!("expected tool activity");
+        };
+        assert_eq!(direct_activity.questions.len(), 1);
+        assert_eq!(direct_activity.questions[0].question, "Pick one");
     }
 
     #[test]

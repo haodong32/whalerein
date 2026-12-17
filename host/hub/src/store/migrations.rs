@@ -34,19 +34,6 @@ CREATE UNIQUE INDEX grants_one_active_per_device
 CREATE INDEX grants_device ON grants(authority, device_id);
 
 
-CREATE TABLE invitations (
-    authority TEXT NOT NULL,
-    invitation_id TEXT NOT NULL,
-    secret_hash TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    rights INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    redeemed_at INTEGER,
-    redeemed_grant TEXT,
-    PRIMARY KEY (authority, invitation_id)
-);
-
 CREATE TABLE instances (
     authority TEXT NOT NULL,
     public_id TEXT NOT NULL,
