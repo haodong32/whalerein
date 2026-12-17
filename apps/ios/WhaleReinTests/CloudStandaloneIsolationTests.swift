@@ -130,6 +130,7 @@ struct CloudStandaloneIsolationTests {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
         defer { try? FileManager.default.removeItem(at: directory) }
         runtime.isPaired = false
+        runtime.didFinishLaunchRestore = true
 
         let opened = await runtime.openStandalonePairing()
 
@@ -143,10 +144,26 @@ struct CloudStandaloneIsolationTests {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
         defer { try? FileManager.default.removeItem(at: directory) }
         runtime.isPaired = false
+        runtime.didFinishLaunchRestore = true
 
         await runtime.handleOpenURL(invitationURL)
 
         #expect(runtime.router.presented == nil)
+        #expect(runtime.pairing.invitationText == invitationURL.absoluteString)
+    }
+
+    @Test("a Standalone deep link delivered before restore still presents pairing")
+    func coldStartStandaloneDeepLinkStillPresents() async throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The root is still the restore spinner, so the inline invitation is not
+        // on screen yet; the link must not be dropped.
+        runtime.isPaired = false
+        runtime.didFinishLaunchRestore = false
+
+        await runtime.handleOpenURL(invitationURL)
+
+        #expect(runtime.router.presented == .invitation)
         #expect(runtime.pairing.invitationText == invitationURL.absoluteString)
     }
 
