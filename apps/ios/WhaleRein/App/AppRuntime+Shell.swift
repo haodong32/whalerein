@@ -444,8 +444,65 @@ extension AppRuntime {
         await cloudSignIn?.signOut()
     }
 
+    /// Invitation pairing exists only in Standalone mode. Cloud computers are
+    /// authorized by signing in with the same account on the desktop Hub.
     func openManualPairing() {
+        guard activeInstance?.isStandalone == true else {
+            appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
+            return
+        }
         router.present(.invitation)
+    }
+
+    /// Switch to the Standalone instance when needed, then open invitation
+    /// pairing. The Cloud welcome page's secondary action uses this so the
+    /// invitation sheet is never presented while a Cloud instance is active.
+    @discardableResult
+    func openStandalonePairing() async -> Bool {
+        if activeInstance?.isStandalone != true {
+            guard let standalone = standaloneServiceOption(),
+                  await switchToService(standalone) == nil,
+                  activeInstance?.isStandalone == true else {
+                appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+                return false
+            }
+        }
+        router.present(.invitation)
+        return true
+    }
+
+    /// Confirm the prompt raised for a Standalone invitation link that arrived
+    /// in Cloud mode. The URL is consumed synchronously so the alert dismissal
+    /// cannot race the switch; pairing is presented only after the switch
+    /// succeeds.
+    @discardableResult
+    func confirmStandalonePairingLink() -> Task<Void, Never>? {
+        guard let url = pendingStandalonePairingURL else { return nil }
+        pendingStandalonePairingURL = nil
+        isStandalonePairingPromptVisible = false
+        return Task { [weak self] in
+            guard let self else { return }
+            if self.activeInstance?.isStandalone != true {
+                guard let standalone = self.standaloneServiceOption(),
+                      await self.switchToService(standalone) == nil,
+                      self.activeInstance?.isStandalone == true else {
+                    self.appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+                    return
+                }
+            }
+            self.router.present(.invitation)
+            await self.pairing.handleOpenURL(url)
+        }
+    }
+
+    /// Dismiss the Cloud-mode switch prompt and discard the pending link.
+    func cancelStandalonePairingLink() {
+        pendingStandalonePairingURL = nil
+        isStandalonePairingPromptVisible = false
+    }
+
+    private func standaloneServiceOption() -> AppServiceOption? {
+        serviceSelectionContext.options.first { $0.service == .standalone }
     }
 
     func dismissInvitationSheet() {
@@ -546,6 +603,11 @@ extension AppRuntime {
     func handleOpenURL(_ url: URL) async {
         if CloudSignInModel.isCloudCallback(url) {
             await cloudSignIn?.receiveCallback(url)
+            return
+        }
+        guard activeInstance?.isStandalone == true else {
+            pendingStandalonePairingURL = url
+            isStandalonePairingPromptVisible = true
             return
         }
         router.present(.invitation)

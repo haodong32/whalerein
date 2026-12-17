@@ -47,6 +47,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case hostsOnline = "hosts.online"
     case hostsOffline = "hosts.offline"
     case hostsEmpty = "hosts.empty"
+    case hostsEmptyCloud = "hosts.emptyCloud"
     case hostsLoadError = "hosts.loadError"
     case hostsSettings = "hosts.settings"
     case hostsSelected = "hosts.selected"
@@ -143,6 +144,9 @@ enum L10nKey: String, CaseIterable, Sendable {
     case cloudShowAllHosts = "cloud.showAllHosts"
     case cloudDirectoryAvailableToConnect = "cloud.directory.availableToConnect"
     case cloudPairSelfHosted = "cloud.pairSelfHosted"
+    case cloudPairingLinkTitle = "cloud.pairingLinkTitle"
+    case cloudPairingLinkMessage = "cloud.pairingLinkMessage"
+    case cloudSwitchAndPair = "cloud.switchAndPair"
     case sessionsPinnedActive = "sessions.pinnedActive"
     case sessionsRecentTitle = "sessions.recentTitle"
     case sessionsModeRecent = "sessions.mode.recent"
@@ -322,6 +326,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationForkFailedTitle = "conversation.fork.failedTitle"
     case conversationForkRefresh = "conversation.fork.refresh"
     case settingsConnectedComputersFooter = "settings.connectedComputers.footer"
+    case settingsConnectedComputersCloudFooter = "settings.connectedComputersCloudFooter"
     case modelProviderFailed = "model.providerFailed"
 
     var key: LocalizedStringKey { LocalizedStringKey(rawValue) }
@@ -510,6 +515,7 @@ enum L10n {
     static let hostsOnline = L10nKey.hostsOnline
     static let hostsOffline = L10nKey.hostsOffline
     static let hostsEmpty = L10nKey.hostsEmpty
+    static let hostsEmptyCloud = L10nKey.hostsEmptyCloud
     static let hostsLoadError = L10nKey.hostsLoadError
     static let hostsSettings = L10nKey.hostsSettings
     static let hostsSelected = L10nKey.hostsSelected
@@ -598,6 +604,9 @@ enum L10n {
     static let cloudShowAllHosts = L10nKey.cloudShowAllHosts
     static let cloudDirectoryAvailableToConnect = L10nKey.cloudDirectoryAvailableToConnect
     static let cloudPairSelfHosted = L10nKey.cloudPairSelfHosted
+    static let cloudPairingLinkTitle = L10nKey.cloudPairingLinkTitle
+    static let cloudPairingLinkMessage = L10nKey.cloudPairingLinkMessage
+    static let cloudSwitchAndPair = L10nKey.cloudSwitchAndPair
     static let sessionsPinnedActive = L10nKey.sessionsPinnedActive
     static let sessionsRecentTitle = L10nKey.sessionsRecentTitle
     static let sessionsModeRecent = L10nKey.sessionsModeRecent
@@ -772,6 +781,7 @@ enum L10n {
     static let onboardingConnectSelfHostedNote = L10nKey.onboardingConnectSelfHostedNote
     static let onboardingManualPairing = L10nKey.onboardingManualPairing
     static let settingsConnectedComputers = L10nKey.settingsConnectedComputers
+    static let settingsConnectedComputersCloudFooter = L10nKey.settingsConnectedComputersCloudFooter
     static let conversationResponding = L10nKey.conversationResponding
     static let conversationQuotaTitle = L10nKey.conversationQuotaTitle
     static let sessionsCollapseFolder = L10nKey.sessionsCollapseFolder

@@ -89,8 +89,18 @@ active instance's materialized `config_path`. If Core cannot initialize, the
 app shows the localized unavailable state instead of crashing.
 
 A Cloud instance shows the official hosted sign-in as the primary welcome
-action and keeps self-hosted invitation pairing as the secondary path. Swift
-opens the URL returned by Core in `ASWebAuthenticationSession` with callback
+action. Cloud mode never exposes Standalone invitation pairing: the host
+switcher, Settings, the no-Host empty state and the computer directory offer no
+"Add Host" or self-hosted pairing entry. The welcome page keeps a secondary
+self-hosted action, but it first switches the active instance to Standalone and
+opens the invitation sheet only after the switch succeeds; a failed switch
+leaves the Cloud instance active and presents no pairing. A `whalerein://pair`
+link opened while a Cloud instance is active stores the URL and raises a switch
+confirmation instead of presenting pairing; confirming switches to Standalone
+and then forwards the link, while cancelling stays in Cloud. The active
+instance's `isStandalone` flag is the only mode test; Cloud mode is never
+inferred from a missing Cloud model. Swift opens the URL returned by Core in
+`ASWebAuthenticationSession` with callback
 scheme `whalerein`; it never renders credential fields, and Passkey/email are
 handled by the hosted page. Core owns the attempt ID, PKCE S256 verifier,
 Cloud-issued state, local credential/revocation material and exchange, all
