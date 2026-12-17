@@ -565,11 +565,11 @@ mod tests {
             fn disconnect_host(&self, host_id: &str) {
                 self.inner.disconnect_host(host_id)
             }
-            fn load_sessions(
+            fn load_session_page(
                 &self,
-                host_id: &str,
+                request: &crate::api::SessionListRequest,
             ) -> BF<'_, crate::api::CoreResult<crate::api::SessionList>> {
-                self.inner.load_sessions(host_id)
+                state::CoreBackend::load_session_page(&self.inner, request)
             }
             fn load_session_capabilities(
                 &self,

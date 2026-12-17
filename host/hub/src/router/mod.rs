@@ -413,6 +413,7 @@ pub struct VisibleSession {
     pub running: bool,
     pub queued_prompts: u32,
     pub needs_confirmation: bool,
+    pub archived: bool,
 }
 
 /// Scoped session list for one instance.
@@ -470,6 +471,10 @@ pub struct Hub {
     agent_changes: tokio::sync::broadcast::Sender<String>,
     open_answers: question::OpenAnswers,
     grant_revocations: tokio::sync::watch::Sender<()>,
+    /// Last time a background inventory refresh was scheduled per checked
+    /// instance. `ListSessions` is never blocked on an adapter crawl, so a
+    /// burst of list requests coalesces into one debounced refresh.
+    inventory_refresh: Mutex<std::collections::BTreeMap<String, std::time::Instant>>,
 }
 
 impl fmt::Debug for Hub {

@@ -1,27 +1,51 @@
-//! Session list store: Host-scoped inventory, filtering and workspace grouping.
+//! Session list store: Host-scoped inventory, pagination, filters and states.
 
 use std::collections::HashMap;
 
-use crate::api::SessionList;
+use crate::api::{SessionList, SessionListRequest, SourceAvailability, SourceInstance};
 
 use crate::app_state::error::AppError;
-use crate::app_state::policy::{project_session_list, suggested_create_cwd};
-use crate::app_state::snapshot::{LoadStatus, SessionListSnapshot, SessionRow, SessionStatus};
+use crate::app_state::policy::{
+    project_workspace_summaries, session_status, sort_session_rows, suggested_create_cwd,
+};
+use crate::app_state::snapshot::{
+    SessionListAgentSummary, SessionListDisplayState, SessionListSnapshot, SessionRow,
+    SessionStatus, WorkspaceSummaryView,
+};
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
+/// Host-scoped session inventory plus the current page window and filters.
+///
+/// The store owns the cursor and every list filter. A page response describes
+/// the whole filtered inventory (`archived_count`, `workspaces`) while `rows`
+/// holds the pages loaded so far; a first page replaces the window and a
+/// load-more appends to it.
 #[derive(Default)]
 pub(crate) struct SessionListStore {
     revision: u64,
     load: OpFence,
+    more: OpFence,
     host_id: String,
-    status: LoadStatus,
+    display_state: SessionListDisplayState,
     error: Option<AppError>,
     rows: Vec<SessionRow>,
+    /// Every row this store has observed for the active Host, independent of
+    /// the current page window and filters. Opening a filtered-out session by
+    /// identity still needs its title and live status.
+    inventory: HashMap<String, SessionRow>,
     seen_at: HashMap<String, i64>,
+    workspaces: Vec<WorkspaceSummaryView>,
+    agents: Vec<SessionListAgentSummary>,
+    agent_filter: Option<String>,
+    cwd_filter: Option<String>,
     query: String,
     shows_archived: bool,
     showing_cached: bool,
     complete: bool,
+    cursor: Option<String>,
+    has_more: bool,
+    loading_more: bool,
+    archived_count: u32,
 }
 
 impl SessionListStore {
@@ -34,60 +58,274 @@ impl SessionListStore {
     }
 
     pub(crate) fn snapshot(&self) -> SessionListSnapshot {
-        let (rows, groups, archived_count) =
-            project_session_list(&self.rows, &self.query, self.shows_archived);
-        let suggested_create_cwd = suggested_create_cwd(&groups);
+        let mut rows: Vec<SessionRow> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                row.matches_filters(
+                    self.agent_filter.as_deref(),
+                    self.cwd_filter.as_deref(),
+                    &self.query,
+                    self.shows_archived,
+                )
+            })
+            .cloned()
+            .collect();
+        sort_session_rows(&mut rows);
+        let mut agents = self.agents.clone();
+        for agent in &mut agents {
+            agent.needs_confirmation_count = rows
+                .iter()
+                .filter(|row| {
+                    row.instance_id == agent.agent_id
+                        && row.status == SessionStatus::NeedsConfirmation
+                })
+                .count() as u32;
+        }
         SessionListSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
-            status: self.status,
+            display_state: self.display_state,
             error: self.error.clone(),
             rows,
-            groups,
+            workspaces: self.workspaces.clone(),
+            is_multi_agent: agents.len() > 1,
+            agents,
+            agent_filter: self.agent_filter.clone(),
+            cwd_filter: self.cwd_filter.clone(),
             showing_cached: self.showing_cached,
             complete: self.complete,
+            has_more: self.has_more,
+            loading_more: self.loading_more,
             query: self.query.clone(),
             shows_archived: self.shows_archived,
-            archived_count,
-            suggested_create_cwd,
+            archived_count: self.archived_count,
+            suggested_create_cwd: suggested_create_cwd(&self.workspaces),
         }
     }
 
     /// Resolve one row from the Host-scoped inventory regardless of the
     /// switcher's current search or archived visibility filters.
     pub(crate) fn row(&self, host_id: &str, session_id: &str) -> Option<&SessionRow> {
-        self.rows
-            .iter()
-            .find(|row| row.host_id == host_id && row.session_id == session_id)
+        self.inventory
+            .get(session_id)
+            .filter(|row| row.host_id == host_id)
+    }
+
+    pub(crate) fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// One Agent summary by id, if the catalog projected it.
+    pub(crate) fn agent(&self, agent_id: &str) -> Option<&SessionListAgentSummary> {
+        self.agents.iter().find(|agent| agent.agent_id == agent_id)
+    }
+
+    /// Resolve the Agent a create/fork should attribute a new row to.
+    pub(crate) fn resolve_agent_id(&self, preferred: Option<&str>) -> Option<String> {
+        preferred
+            .map(str::to_owned)
+            .or_else(|| self.agent_filter.clone())
+            .or_else(|| (self.agents.len() == 1).then(|| self.agents[0].agent_id.clone()))
+    }
+
+    /// Build a page request for the store's current cursor and filters.
+    pub(crate) fn page_request(&self, host_id: &str) -> SessionListRequest {
+        SessionListRequest {
+            host_id: host_id.to_owned(),
+            instance_id: self.agent_filter.clone(),
+            cursor: self.cursor.clone(),
+            limit: crate::app_state::stores::SESSION_PAGE_LIMIT,
+            query: self.query.clone(),
+            include_archived: self.shows_archived,
+            cwd: self.cwd_filter.clone(),
+        }
     }
 
     pub(crate) fn begin_load(&mut self, host_id: &str) -> OpToken {
         let token = self.load.begin();
+        self.more.invalidate();
+        self.loading_more = false;
+        // A reload always starts at page 1; the previous cursor cannot be
+        // resumed once a newer page-one request is in flight.
+        self.cursor = None;
+        self.has_more = false;
         if self.host_id != host_id {
             self.rows.clear();
+            self.inventory.clear();
             self.seen_at.clear();
             self.error = None;
             self.showing_cached = false;
             self.complete = false;
+            self.cursor = None;
+            self.has_more = false;
+            self.workspaces.clear();
+            self.agents.clear();
+            self.archived_count = 0;
+            // Agent ids are Host-scoped; project and search filters are not.
+            self.agent_filter = None;
+            self.cwd_filter = None;
             self.host_id = host_id.to_owned();
         }
-        self.status = LoadStatus::Loading;
+        self.display_state = if self.rows.is_empty() {
+            SessionListDisplayState::Loading
+        } else {
+            SessionListDisplayState::Content
+        };
         self.error = None;
         self.bump();
         token
+    }
+
+    /// Project cached SQLite rows before the network page arrives.
+    pub(crate) fn apply_cached(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        cached: &[crate::api::SessionSummary],
+        persisted_seen: &HashMap<String, i64>,
+        agents: &[SessionListAgentSummary],
+    ) {
+        if !self.load.accepts(token) || self.host_id != host_id {
+            return;
+        }
+        self.absorb_seen(persisted_seen);
+        if !agents.is_empty() {
+            self.agents = agents.to_vec();
+        }
+        let mut rows: Vec<SessionRow> = cached
+            .iter()
+            .map(|summary| {
+                let seen_at = *self
+                    .seen_at
+                    .entry(summary.session_id.clone())
+                    .or_insert(summary.updated_at_unix_ms);
+                SessionRow::from_summary(host_id, summary, seen_at)
+            })
+            .collect();
+        decorate_rows(&mut rows, &self.agents);
+        self.inventory = rows
+            .iter()
+            .cloned()
+            .map(|row| (row.session_id.clone(), row))
+            .collect();
+        self.rows = rows;
+        self.showing_cached = !self.rows.is_empty();
+        self.complete = false;
+        self.cursor = None;
+        self.has_more = false;
+        self.loading_more = false;
+        self.error = None;
+        self.recompute_local_summaries();
+        if !self.rows.is_empty() {
+            self.display_state = SessionListDisplayState::Content;
+        }
+        self.bump();
+    }
+
+    /// Apply one page response. `append` is true for a load-more page.
+    pub(crate) fn apply_page(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        list: &SessionList,
+        persisted_seen: &HashMap<String, i64>,
+        agents: &[SessionListAgentSummary],
+        append: bool,
+    ) {
+        if append {
+            if !self.more.accepts(token) || self.host_id != host_id {
+                return;
+            }
+        } else if !self.load.accepts(token) || self.host_id != host_id {
+            return;
+        }
+        self.absorb_seen(persisted_seen);
+        if !agents.is_empty() {
+            self.agents = agents.to_vec();
+        }
+        let incoming: Vec<SessionRow> = list
+            .sessions
+            .iter()
+            .map(|summary| {
+                // First time this store sees a session without a persisted
+                // watermark, baseline it to `updated_at_unix_ms` so cold start
+                // does not flood historical sessions as unread.
+                let seen_at = *self
+                    .seen_at
+                    .entry(summary.session_id.clone())
+                    .or_insert(summary.updated_at_unix_ms);
+                SessionRow::from_summary(host_id, summary, seen_at)
+            })
+            .collect();
+        if append {
+            for row in incoming {
+                if let Some(existing) = self.rows.iter_mut().find(|current| {
+                    current.host_id == row.host_id && current.session_id == row.session_id
+                }) {
+                    *existing = row;
+                } else {
+                    self.rows.push(row);
+                }
+            }
+        } else {
+            self.rows = incoming;
+        }
+        decorate_rows(&mut self.rows, &self.agents);
+        let window = self.rows.clone();
+        self.remember_rows(&window);
+        self.workspaces = list
+            .workspaces
+            .iter()
+            .map(|workspace| WorkspaceSummaryView {
+                cwd: workspace.cwd.clone(),
+                name: workspace.name.clone(),
+                instance_id: workspace.instance_id.clone(),
+                session_count: workspace.session_count,
+                active_count: workspace.active_count,
+                latest_updated_at_unix_ms: workspace.latest_updated_at_unix_ms,
+            })
+            .collect();
+        self.archived_count = list.archived_count;
+        self.cursor = list.next_cursor.clone();
+        self.has_more = self.cursor.is_some();
+        self.complete = list.complete;
+        self.showing_cached = matches!(list.source.as_str(), "cache" | "mixed");
+        self.loading_more = false;
+        self.error = None;
+        self.display_state = if self.rows.is_empty() {
+            if list.complete {
+                SessionListDisplayState::Empty
+            } else {
+                SessionListDisplayState::Content
+            }
+        } else {
+            SessionListDisplayState::Content
+        };
+        self.bump();
     }
 
     /// Drop every identity-scoped row and fence in-flight loads so a result
     /// from the previous account cannot populate the next account's list.
     pub(crate) fn reset_identity(&mut self) {
         self.load.invalidate();
+        self.more.invalidate();
         self.host_id.clear();
-        self.status = LoadStatus::Idle;
+        self.display_state = SessionListDisplayState::Loading;
         self.error = None;
         self.rows.clear();
+        self.inventory.clear();
         self.seen_at.clear();
+        self.workspaces.clear();
+        self.agents.clear();
+        self.agent_filter = None;
+        self.cwd_filter = None;
         self.showing_cached = false;
         self.complete = false;
+        self.cursor = None;
+        self.has_more = false;
+        self.loading_more = false;
+        self.archived_count = 0;
         self.bump();
     }
 
@@ -104,66 +342,11 @@ impl SessionListStore {
         let before = self.rows.len();
         self.rows
             .retain(|row| !removed_hosts.iter().any(|host| host == &row.host_id));
+        self.inventory
+            .retain(|_, row| !removed_hosts.iter().any(|host| host == &row.host_id));
         if self.rows.len() != before {
             self.bump();
         }
-    }
-
-    pub(crate) fn apply(
-        &mut self,
-        token: OpToken,
-        host_id: &str,
-        list: &SessionList,
-        persisted_seen: &HashMap<String, i64>,
-    ) {
-        if !self.load.accepts(token) {
-            return;
-        }
-        if self.host_id != host_id {
-            self.host_id = host_id.to_owned();
-            self.seen_at.clear();
-        }
-        for (session_id, &seen_at) in persisted_seen {
-            if seen_at > 0 {
-                let entry = self.seen_at.entry(session_id.clone()).or_insert(0);
-                *entry = (*entry).max(seen_at);
-            }
-        }
-        let incoming: Vec<SessionRow> = list
-            .sessions
-            .iter()
-            .map(|summary| {
-                // First time this store sees a session without a persisted
-                // watermark, baseline it to `updated_at_unix_ms` so cold start
-                // does not flood historical sessions as unread.
-                let seen_at = *self
-                    .seen_at
-                    .entry(summary.session_id.clone())
-                    .or_insert(summary.updated_at_unix_ms);
-                SessionRow::from_summary(host_id, summary, seen_at)
-            })
-            .collect();
-        if list.complete || self.rows.is_empty() {
-            // Only a complete listing proves that rows absent from it were
-            // deleted. An incomplete aggregate must retain the inventory from
-            // unavailable sources so offline Agents do not make sessions vanish.
-            self.rows = incoming;
-        } else {
-            for row in incoming {
-                if let Some(existing) = self.rows.iter_mut().find(|current| {
-                    current.host_id == row.host_id && current.session_id == row.session_id
-                }) {
-                    *existing = row;
-                } else {
-                    self.rows.push(row);
-                }
-            }
-        }
-        self.showing_cached = matches!(list.source.as_str(), "cache" | "mixed");
-        self.complete = list.complete;
-        self.error = None;
-        self.status = LoadStatus::Ready;
-        self.bump();
     }
 
     /// Advance the seen watermark for one session on the active Host and clear
@@ -187,6 +370,11 @@ impl SessionListStore {
                 self.bump();
             }
         }
+        if let Some(row) = self.inventory.get_mut(session_id) {
+            if row.status == SessionStatus::Unread && seen_at_unix_ms >= row.updated_at_unix_ms {
+                row.status = SessionStatus::Idle;
+            }
+        }
     }
 
     /// Synchronize one open session's live status into the cached list row so
@@ -203,31 +391,42 @@ impl SessionListStore {
             return;
         }
         let seen_at = self.seen_at.get(session_id).copied().unwrap_or(0);
-        if let Some(row) = self
+        let changed = self
             .rows
-            .iter_mut()
-            .find(|row| row.host_id == host_id && row.session_id == session_id)
-        {
-            // A conversation without a loaded QueueView cannot certify that the
-            // Host's queued-prompt count is zero; keep the last known count
-            // until the queue is actually read.
-            let queued_prompts = queued_prompts.unwrap_or(row.queued_prompts);
-            let next_status = crate::app_state::policy::session_status(
-                needs_confirmation,
-                running,
-                queued_prompts,
-                row.updated_at_unix_ms,
-                seen_at,
-            );
-            if row.running != running
-                || row.queued_prompts != queued_prompts
-                || row.status != next_status
-            {
-                row.running = running;
-                row.queued_prompts = queued_prompts;
-                row.status = next_status;
-                self.bump();
-            }
+            .iter()
+            .position(|row| row.host_id == host_id && row.session_id == session_id)
+            .map(|index| {
+                let row = &mut self.rows[index];
+                // A conversation without a loaded QueueView cannot certify that
+                // the Host's queued-prompt count is zero; keep the last known
+                // count until the queue is actually read.
+                let queued_prompts = queued_prompts.unwrap_or(row.queued_prompts);
+                let next_status = session_status(
+                    needs_confirmation,
+                    running,
+                    queued_prompts,
+                    row.updated_at_unix_ms,
+                    seen_at,
+                );
+                let changed = row.running != running
+                    || row.queued_prompts != queued_prompts
+                    || row.status != next_status;
+                if changed {
+                    row.running = running;
+                    row.queued_prompts = queued_prompts;
+                    row.status = next_status;
+                }
+                let updated = row.clone();
+                if let Some(inventory) = self.inventory.get_mut(session_id) {
+                    inventory.running = updated.running;
+                    inventory.queued_prompts = updated.queued_prompts;
+                    inventory.status = updated.status;
+                }
+                changed
+            })
+            .unwrap_or(false);
+        if changed {
+            self.bump();
         }
     }
 
@@ -235,23 +434,253 @@ impl SessionListStore {
         if !self.load.accepts(token) {
             return;
         }
-        self.status = LoadStatus::Failed;
+        self.loading_more = false;
         self.error = Some(error);
+        self.display_state = if self.rows.is_empty() {
+            SessionListDisplayState::Failed
+        } else {
+            SessionListDisplayState::Content
+        };
         self.bump();
     }
 
-    pub(crate) fn set_query(&mut self, query: &str) {
-        if self.query != query {
-            self.query = query.to_owned();
-            self.bump();
+    /// Begin one load-more page when a cursor exists.
+    pub(crate) fn begin_load_more(&mut self, host_id: &str) -> Option<OpToken> {
+        if self.host_id != host_id || !self.has_more || self.loading_more {
+            return None;
+        }
+        let token = self.more.begin();
+        self.loading_more = true;
+        self.bump();
+        Some(token)
+    }
+
+    /// Invalidate the page cursor after `SnapshotRequired` so the controller
+    /// can transparently reload page 1.
+    pub(crate) fn reset_cursor(&mut self) {
+        self.reset_page();
+        self.bump();
+    }
+
+    pub(crate) fn fail_load_more(&mut self, token: OpToken, error: AppError) {
+        if !self.more.accepts(token) {
+            return;
+        }
+        self.loading_more = false;
+        self.error = Some(error);
+        self.display_state = SessionListDisplayState::Content;
+        self.bump();
+    }
+
+    /// Set the search filter. Returns true when it actually changed.
+    pub(crate) fn set_query(&mut self, query: &str) -> bool {
+        if self.query == query {
+            return false;
+        }
+        self.query = query.to_owned();
+        self.reset_page();
+        self.bump();
+        true
+    }
+
+    /// Set the archived visibility filter. Returns true when it changed.
+    pub(crate) fn set_shows_archived(&mut self, shows: bool) -> bool {
+        if self.shows_archived == shows {
+            return false;
+        }
+        self.shows_archived = shows;
+        self.reset_page();
+        self.bump();
+        true
+    }
+
+    /// Set the Agent filter. Returns true when it changed.
+    pub(crate) fn set_agent_filter(&mut self, agent_id: Option<&str>) -> bool {
+        let agent_id = agent_id.map(str::to_owned);
+        if self.agent_filter == agent_id {
+            return false;
+        }
+        self.agent_filter = agent_id;
+        self.reset_page();
+        self.recompute_local_summaries();
+        self.bump();
+        true
+    }
+
+    /// Set the exact workspace filter. Returns true when it changed.
+    pub(crate) fn set_cwd_filter(&mut self, cwd: Option<&str>) -> bool {
+        let cwd = cwd.map(str::to_owned);
+        if self.cwd_filter == cwd {
+            return false;
+        }
+        self.cwd_filter = cwd;
+        self.reset_page();
+        self.recompute_local_summaries();
+        self.bump();
+        true
+    }
+
+    /// Insert a Session created on this Host without waiting for a refresh.
+    pub(crate) fn insert_created(
+        &mut self,
+        host_id: &str,
+        summary: &crate::api::SessionSummary,
+        agent: Option<&SessionListAgentSummary>,
+    ) {
+        if self.host_id != host_id {
+            return;
+        }
+        if let Some(agent) = agent {
+            if !self
+                .agents
+                .iter()
+                .any(|known| known.agent_id == agent.agent_id)
+            {
+                self.agents.push(agent.clone());
+            }
+        }
+        let seen_at = summary.updated_at_unix_ms;
+        self.seen_at.insert(summary.session_id.clone(), seen_at);
+        let mut row = SessionRow::from_summary(host_id, summary, seen_at);
+        decorate_rows(std::slice::from_mut(&mut row), &self.agents);
+        if let Some(existing) = self
+            .rows
+            .iter()
+            .find(|current| current.session_id == row.session_id)
+        {
+            // A details read does not carry the Agent catalog; keep the
+            // metadata already resolved for this row.
+            if row.agent_name.is_none() {
+                row.agent_name = existing.agent_name.clone();
+                row.agent_origin = existing.agent_origin.clone();
+            }
+        }
+        if let Some(existing) = self
+            .rows
+            .iter_mut()
+            .find(|current| current.session_id == row.session_id)
+        {
+            *existing = row;
+        } else {
+            self.rows.push(row);
+        }
+        let window = self.rows.clone();
+        self.remember_rows(&window);
+        if self.display_state != SessionListDisplayState::Content {
+            self.display_state = SessionListDisplayState::Content;
+        }
+        self.bump();
+    }
+
+    /// Replace one row with a freshly read summary (for example a fork child).
+    pub(crate) fn upsert_row(
+        &mut self,
+        host_id: &str,
+        summary: &crate::api::SessionSummary,
+        agents: &[SessionListAgentSummary],
+    ) {
+        if self.host_id != host_id {
+            return;
+        }
+        if !agents.is_empty() {
+            self.agents = agents.to_vec();
+        }
+        let seen_at = self
+            .seen_at
+            .get(&summary.session_id)
+            .copied()
+            .unwrap_or(summary.updated_at_unix_ms);
+        let mut row = SessionRow::from_summary(host_id, summary, seen_at);
+        decorate_rows(std::slice::from_mut(&mut row), &self.agents);
+        if let Some(existing) = self
+            .rows
+            .iter_mut()
+            .find(|current| current.session_id == row.session_id)
+        {
+            *existing = row;
+        } else {
+            self.rows.push(row);
+        }
+        let window = self.rows.clone();
+        self.remember_rows(&window);
+        self.bump();
+    }
+
+    fn absorb_seen(&mut self, persisted_seen: &HashMap<String, i64>) {
+        for (session_id, &seen_at) in persisted_seen {
+            if seen_at > 0 {
+                let entry = self.seen_at.entry(session_id.clone()).or_insert(0);
+                *entry = (*entry).max(seen_at);
+            }
         }
     }
 
-    pub(crate) fn set_shows_archived(&mut self, shows: bool) {
-        if self.shows_archived != shows {
-            self.shows_archived = shows;
-            self.bump();
+    fn reset_page(&mut self) {
+        self.cursor = None;
+        self.has_more = false;
+        self.complete = false;
+        self.loading_more = false;
+        self.more.invalidate();
+    }
+
+    fn remember_rows(&mut self, rows: &[SessionRow]) {
+        for row in rows {
+            self.inventory.insert(row.session_id.clone(), row.clone());
         }
+    }
+
+    /// Local counts for the cache-first paint: the Host projection is not
+    /// loaded yet, so summarize the same pre-archive filtered rows locally.
+    fn recompute_local_summaries(&mut self) {
+        let pre_archive: Vec<SessionRow> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                self.agent_filter
+                    .as_deref()
+                    .is_none_or(|agent| row.instance_id == agent)
+                    && self.cwd_filter.as_deref().is_none_or(|cwd| row.cwd == cwd)
+            })
+            .filter(|row| {
+                let needle = self.query.trim().to_lowercase();
+                needle.is_empty()
+                    || row.title.to_lowercase().contains(&needle)
+                    || row.cwd.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        self.archived_count = pre_archive.iter().filter(|row| row.archived).count() as u32;
+        self.workspaces = project_workspace_summaries(&pre_archive);
+    }
+}
+
+/// Project the checked source catalog into Agent switcher summaries.
+pub(crate) fn agent_summaries(agents: &[SourceInstance]) -> Vec<SessionListAgentSummary> {
+    agents
+        .iter()
+        .map(|agent| SessionListAgentSummary {
+            agent_id: agent.agent_id.clone(),
+            name: agent.name.clone(),
+            origin: (!agent.product.is_empty()).then(|| agent.product.clone()),
+            is_online: agent.availability == SourceAvailability::Online,
+            needs_confirmation_count: 0,
+        })
+        .collect()
+}
+
+fn decorate_rows(rows: &mut [SessionRow], agents: &[SessionListAgentSummary]) {
+    for row in rows {
+        if !agents.is_empty() {
+            if let Some(agent) = agents
+                .iter()
+                .find(|agent| agent.agent_id == row.instance_id)
+            {
+                row.agent_name = Some(agent.name.clone());
+                row.agent_origin = agent.origin.clone();
+            }
+        }
+        row.workspace_name =
+            (!row.cwd.trim().is_empty()).then(|| crate::app_state::policy::display_name(&row.cwd));
     }
 }
 
@@ -282,21 +711,37 @@ mod tests {
         }
     }
 
-    fn list(sessions: Vec<SessionSummary>, source: &str) -> SessionList {
+    fn list(sessions: Vec<SessionSummary>, source: &str, complete: bool) -> SessionList {
         SessionList {
             sessions,
             source: source.into(),
-            complete: true,
+            complete,
+            next_cursor: None,
+            archived_count: 0,
+            workspaces: Vec::new(),
+        }
+    }
+
+    fn agent(id: &str, name: &str, online: bool) -> SessionListAgentSummary {
+        SessionListAgentSummary {
+            agent_id: id.into(),
+            name: name.into(),
+            origin: Some("dsh".into()),
+            is_online: online,
+            needs_confirmation_count: 0,
         }
     }
 
     #[test]
-    fn load_applies_rows_and_grouping() {
+    fn a_page_replaces_rows_and_projects_content() {
         let mut store = SessionListStore::default();
-        let gen = store.begin_load("host");
-        assert_eq!(store.snapshot().status, LoadStatus::Loading);
-        store.apply(
-            gen,
+        let token = store.begin_load("host");
+        assert_eq!(
+            store.snapshot().display_state,
+            SessionListDisplayState::Loading
+        );
+        store.apply_page(
+            token,
             "host",
             &list(
                 vec![
@@ -304,149 +749,181 @@ mod tests {
                     summary("b", "/work/two", 20, false),
                 ],
                 "remote",
+                true,
             ),
             &HashMap::new(),
+            &[agent("agent", "DSH", true)],
+            false,
         );
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.status, LoadStatus::Ready);
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
         assert_eq!(snapshot.rows.len(), 2);
         assert_eq!(snapshot.rows[0].session_id, "b");
         assert_eq!(snapshot.rows[0].status, SessionStatus::Idle);
-        assert_eq!(snapshot.groups.len(), 2);
+        assert_eq!(snapshot.rows[0].agent_name.as_deref(), Some("DSH"));
+        assert_eq!(snapshot.rows[0].agent_origin.as_deref(), Some("dsh"));
+        assert_eq!(snapshot.rows[0].workspace_name.as_deref(), Some("two"));
         assert!(!snapshot.showing_cached);
+        assert_eq!(snapshot.agents.len(), 1);
+        assert!(!snapshot.is_multi_agent);
     }
 
     #[test]
-    fn cached_lists_are_marked_and_failures_keep_rows() {
+    fn cache_first_paint_shows_content_and_marks_the_source() {
         let mut store = SessionListStore::default();
-        let gen = store.begin_load("host");
-        store.apply(
-            gen,
+        let token = store.begin_load("host");
+        store.apply_cached(
+            token,
             "host",
-            &list(vec![summary("a", "/w", 1, false)], "cache"),
+            &[summary("a", "/w", 1, false)],
             &HashMap::new(),
+            &[agent("agent", "DSH", true)],
         );
-        assert!(store.snapshot().showing_cached);
-        let fail_gen = store.begin_load("host");
-        store.fail(fail_gen, AppError::from_code("host_offline"));
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.status, LoadStatus::Failed);
-        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
         assert!(snapshot.showing_cached);
-    }
-
-    #[test]
-    fn an_incomplete_listing_keeps_rows_from_missing_sources() {
-        let mut store = SessionListStore::default();
-        let complete = store.begin_load("host");
-        store.apply(
-            complete,
-            "host",
-            &list(
-                vec![
-                    summary("a", "/work/one", 10, false),
-                    summary("b", "/work/two", 20, false),
-                ],
-                "remote",
-            ),
-            &HashMap::new(),
-        );
-
-        // Another Agent is unavailable, so this Host listing contains only
-        // one source and is explicitly incomplete.
-        let partial = store.begin_load("host");
-        let mut incomplete = list(vec![summary("a", "/work/one", 30, false)], "remote");
-        incomplete.complete = false;
-        store.apply(partial, "host", &incomplete, &HashMap::new());
-
-        let snapshot = store.snapshot();
+        assert_eq!(snapshot.rows.len(), 1);
         assert!(!snapshot.complete);
-        assert_eq!(snapshot.rows.len(), 2);
+        assert!(!snapshot.has_more);
+        assert_eq!(snapshot.archived_count, 0);
+        assert_eq!(snapshot.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn a_confirmed_empty_page_is_empty_and_an_empty_load_is_loading() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
         assert_eq!(
-            snapshot
-                .rows
-                .iter()
-                .map(|row| row.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "b"]
+            store.snapshot().display_state,
+            SessionListDisplayState::Loading
         );
-        assert_eq!(snapshot.rows[0].updated_at_unix_ms, 30);
-
-        // Only a complete listing may prove that the absent row was deleted.
-        let complete = store.begin_load("host");
-        store.apply(
-            complete,
+        store.apply_page(
+            token,
             "host",
-            &list(vec![summary("a", "/work/one", 30, false)], "remote"),
+            &list(Vec::new(), "remote", true),
             &HashMap::new(),
+            &[],
+            false,
         );
-        let snapshot = store.snapshot();
-        assert!(snapshot.complete);
-        assert_eq!(snapshot.rows.len(), 1);
-        assert_eq!(snapshot.rows[0].session_id, "a");
+        assert_eq!(
+            store.snapshot().display_state,
+            SessionListDisplayState::Empty
+        );
     }
 
     #[test]
-    fn a_new_host_drops_the_previous_rows_and_ignores_stale_results() {
+    fn failure_without_rows_is_failed_and_with_rows_stays_content() {
         let mut store = SessionListStore::default();
-        let gen_a = store.begin_load("host-a");
-        store.apply(
-            gen_a,
-            "host-a",
-            &list(vec![summary("a", "/w", 1, false)], "remote"),
-            &HashMap::new(),
-        );
-        let gen_b = store.begin_load("host-b");
+        let token = store.begin_load("host");
+        store.fail(token, AppError::from_code("host_offline"));
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.host_id, "host-b");
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Failed);
         assert!(snapshot.rows.is_empty());
-        assert_eq!(snapshot.status, LoadStatus::Loading);
 
-        // A late result or failure from host-a must not overwrite host-b.
-        store.apply(
-            gen_a,
-            "host-a",
-            &list(vec![summary("stale", "/w", 2, false)], "remote"),
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![summary("a", "/w", 1, false)], "cache", false),
             &HashMap::new(),
+            &[],
+            false,
         );
-        store.fail(gen_a, AppError::from_code("host_offline"));
-        assert_eq!(store.snapshot().host_id, "host-b");
-        assert!(store.snapshot().rows.is_empty());
-        assert_eq!(store.snapshot().status, LoadStatus::Loading);
-
-        store.apply(
-            gen_b,
-            "host-b",
-            &list(vec![summary("b", "/w", 3, false)], "remote"),
-            &HashMap::new(),
-        );
-        assert_eq!(store.snapshot().host_id, "host-b");
-        assert_eq!(store.snapshot().rows.len(), 1);
-        assert_eq!(store.snapshot().rows[0].session_id, "b");
+        let token = store.begin_load("host");
+        store.fail(token, AppError::from_code("host_offline"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
+        assert!(snapshot.showing_cached);
+        assert_eq!(snapshot.rows.len(), 1);
     }
 
     #[test]
-    fn query_and_archive_toggles_bump_only_once() {
+    fn filters_reset_the_page_window_and_filter_rows() {
         let mut store = SessionListStore::default();
-        let gen = store.begin_load("host");
-        store.apply(
-            gen,
-            "host",
-            &list(vec![summary("a", "/w", 1, true)], "remote"),
-            &HashMap::new(),
+        let token = store.begin_load("host");
+        let mut page = list(
+            vec![
+                summary("a", "/work/alpha", 10, false),
+                summary("b", "/work/beta", 20, false),
+            ],
+            "remote",
+            false,
         );
-        let revision = store.revision();
-        store.set_query("a");
-        store.set_query("a");
-        assert_eq!(store.revision(), revision + 1);
-        store.set_shows_archived(true);
-        store.set_shows_archived(true);
-        assert_eq!(store.revision(), revision + 2);
+        page.next_cursor = Some("next".into());
+        store.apply_page(token, "host", &page, &HashMap::new(), &[], false);
+        assert!(store.snapshot().has_more);
+
+        assert!(store.set_agent_filter(Some("agent")));
+        assert!(!store.set_agent_filter(Some("agent")));
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.rows.len(), 1);
-        assert_eq!(snapshot.archived_count, 1);
-        assert_eq!(snapshot.query, "a");
-        assert!(snapshot.shows_archived);
+        assert!(!snapshot.has_more);
+        assert_eq!(snapshot.agent_filter.as_deref(), Some("agent"));
+        // The local Agent filter still hides rows from other Agents.
+        assert_eq!(snapshot.rows.len(), 2);
+
+        assert!(store.set_cwd_filter(Some("/work/beta")));
+        assert_eq!(store.snapshot().rows.len(), 1);
+        assert!(!store.set_cwd_filter(Some("/work/beta")));
+
+        assert!(store.set_query("beta"));
+        assert!(!store.set_query("beta"));
+        assert!(store.set_shows_archived(true));
+        assert!(!store.set_shows_archived(true));
+    }
+
+    #[test]
+    fn load_more_appends_and_failure_keeps_rows() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut first = list(vec![summary("a", "/w", 10, false)], "remote", false);
+        first.next_cursor = Some("next".into());
+        store.apply_page(token, "host", &first, &HashMap::new(), &[], false);
+        let more = store.begin_load_more("host").expect("more");
+        assert!(store.snapshot().loading_more);
+        store.apply_page(
+            more,
+            "host",
+            &list(vec![summary("b", "/w", 20, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            true,
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.rows.len(), 2);
+        assert!(!snapshot.loading_more);
+        assert!(!snapshot.has_more);
+        assert!(snapshot.complete);
+    }
+
+    #[test]
+    fn a_created_row_is_inserted_with_agent_metadata() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[agent("agent-b", "Codex", true)],
+            false,
+        );
+        let mut created = summary("created", "/work/new", 99, false);
+        created.blank = true;
+        created.instance_id = "agent-b".into();
+        let created_agent = SessionListAgentSummary {
+            agent_id: "agent-b".into(),
+            name: "Codex".into(),
+            origin: Some("codex".into()),
+            is_online: true,
+            needs_confirmation_count: 0,
+        };
+        store.insert_created("host", &created, Some(&created_agent));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
+        assert_eq!(snapshot.rows[0].session_id, "created");
+        assert!(snapshot.rows[0].blank);
+        assert_eq!(snapshot.rows[0].agent_name.as_deref(), Some("Codex"));
+        assert_eq!(snapshot.rows[0].workspace_name.as_deref(), Some("new"));
     }
 
     #[test]
@@ -471,12 +948,14 @@ mod tests {
         persisted_seen.insert("unread".into(), 150);
         persisted_seen.insert("idle".into(), 100);
 
-        let gen = store.begin_load("host");
-        store.apply(
-            gen,
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
             "host",
-            &list(vec![confirm, running, queued, unread, idle], "remote"),
+            &list(vec![confirm, running, queued, unread, idle], "remote", true),
             &persisted_seen,
+            &[],
+            false,
         );
         let statuses: HashMap<String, SessionStatus> = store
             .snapshot()
@@ -505,5 +984,139 @@ mod tests {
         // Re-marking with the same or older timestamp is a no-op.
         store.mark_seen("host", "unread", 200);
         assert_eq!(store.revision(), rev_before + 1);
+    }
+
+    #[test]
+    fn archived_rows_are_counted_before_visibility_filtering() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut page = list(
+            vec![
+                summary("live", "/w", 10, false),
+                summary("old", "/w", 20, true),
+            ],
+            "remote",
+            true,
+        );
+        page.archived_count = 1;
+        page.workspaces = vec![crate::api::WorkspaceSummary {
+            cwd: "/w".into(),
+            name: "w".into(),
+            instance_id: "agent".into(),
+            session_count: 2,
+            active_count: 0,
+            latest_updated_at_unix_ms: 20,
+        }];
+        store.apply_page(token, "host", &page, &HashMap::new(), &[], false);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.archived_count, 1);
+        assert_eq!(snapshot.workspaces.len(), 1);
+        assert!(store.set_shows_archived(true));
+        store.recompute_local_summaries();
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.rows.len(), 2);
+    }
+
+    #[test]
+    fn a_new_host_drops_the_previous_rows_and_ignores_stale_results() {
+        let mut store = SessionListStore::default();
+        let token_a = store.begin_load("host-a");
+        store.apply_page(
+            token_a,
+            "host-a",
+            &list(vec![summary("a", "/w", 1, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let token_b = store.begin_load("host-b");
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.host_id, "host-b");
+        assert!(snapshot.rows.is_empty());
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Loading);
+
+        // A late result or failure from host-a must not overwrite host-b.
+        store.apply_page(
+            token_a,
+            "host-a",
+            &list(vec![summary("stale", "/w", 2, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        store.fail(token_a, AppError::from_code("host_offline"));
+        assert_eq!(store.snapshot().host_id, "host-b");
+        assert!(store.snapshot().rows.is_empty());
+        assert_eq!(
+            store.snapshot().display_state,
+            SessionListDisplayState::Loading
+        );
+
+        store.apply_page(
+            token_b,
+            "host-b",
+            &list(vec![summary("b", "/w", 3, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(store.snapshot().rows.len(), 1);
+        assert_eq!(store.snapshot().rows[0].session_id, "b");
+    }
+
+    #[test]
+    fn multiple_agents_project_metadata_flags_and_confirmation_counts() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut codex = summary("codex-session", "/work/codex", 10, false);
+        codex.instance_id = "agent-codex".into();
+        codex.needs_confirmation = true;
+        let mut dsh = summary("dsh-session", "/work/dsh", 20, false);
+        dsh.instance_id = "agent-dsh".into();
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![codex, dsh], "remote", true),
+            &HashMap::new(),
+            &[
+                SessionListAgentSummary {
+                    agent_id: "agent-codex".into(),
+                    name: "Codex".into(),
+                    origin: Some("codex".into()),
+                    is_online: true,
+                    needs_confirmation_count: 0,
+                },
+                SessionListAgentSummary {
+                    agent_id: "agent-dsh".into(),
+                    name: "DSH".into(),
+                    origin: Some("dsh".into()),
+                    is_online: false,
+                    needs_confirmation_count: 0,
+                },
+            ],
+            false,
+        );
+        let snapshot = store.snapshot();
+        assert!(snapshot.is_multi_agent);
+        assert_eq!(snapshot.agents.len(), 2);
+        assert_eq!(
+            snapshot
+                .agents
+                .iter()
+                .map(|agent| (
+                    agent.name.as_str(),
+                    agent.is_online,
+                    agent.needs_confirmation_count
+                ))
+                .collect::<Vec<_>>(),
+            vec![("Codex", true, 1), ("DSH", false, 0)]
+        );
+        // Active-first ordering puts the confirmation row before the newer idle
+        // row, and each row carries its own Agent metadata.
+        assert_eq!(snapshot.rows[0].session_id, "codex-session");
+        assert_eq!(snapshot.rows[0].agent_name.as_deref(), Some("Codex"));
+        assert_eq!(snapshot.rows[1].agent_origin.as_deref(), Some("dsh"));
+        assert_eq!(snapshot.rows[1].workspace_name.as_deref(), Some("dsh"));
     }
 }

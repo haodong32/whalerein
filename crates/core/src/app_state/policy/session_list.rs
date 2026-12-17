@@ -1,7 +1,7 @@
-//! Session list filtering, sorting, and workspace grouping policy.
+//! Session list filtering, sorting, and workspace summary policy.
 
 use crate::api::SessionSummary;
-use crate::app_state::snapshot::{SessionRow, SessionStatus, WorkspaceGroupView};
+use crate::app_state::snapshot::{SessionRow, SessionStatus, WorkspaceSummaryView};
 
 // ---------------------------------------------------------------------------
 // Session list projection
@@ -56,6 +56,9 @@ impl SessionRow {
             archived: summary.archived,
             queued_prompts: summary.queued_prompts,
             instance_id: summary.instance_id.clone(),
+            agent_name: None,
+            agent_origin: None,
+            workspace_name: (!summary.cwd.trim().is_empty()).then(|| display_name(&summary.cwd)),
             can_fork: summary
                 .source_capabilities
                 .as_ref()
@@ -65,42 +68,7 @@ impl SessionRow {
     }
 }
 
-/// Most recent activity first, then stable id order.
-fn newer_first(left: &SessionRow, right: &SessionRow) -> std::cmp::Ordering {
-    right
-        .updated_at_unix_ms
-        .cmp(&left.updated_at_unix_ms)
-        .then_with(|| left.session_id.cmp(&right.session_id))
-}
-
-fn is_windows_drive_prefix(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn workspace_key(cwd: &str) -> String {
-    let trimmed = cwd.trim();
-    if trimmed.is_empty() {
-        return WorkspaceGroupView::OTHER_GROUP_ID.to_owned();
-    }
-    // A trailing separator names the same directory; without normalizing it
-    // the switcher renders duplicate groups for one workspace. Preserve root
-    // directories (`/` and Windows drive roots like `C:\`) so a root is never
-    // collapsed into an empty string or drive-relative `C:`.
-    let stripped = trimmed.trim_end_matches(['/', '\\']);
-    if stripped.is_empty() {
-        if trimmed.starts_with('/') {
-            return "/".to_owned();
-        }
-        return trimmed.to_owned();
-    }
-    if trimmed.len() > 2 && is_windows_drive_prefix(stripped) {
-        return format!("{stripped}\\");
-    }
-    stripped.to_owned()
-}
-
-pub(super) fn display_name(path: &str) -> String {
+pub(crate) fn display_name(path: &str) -> String {
     // A Project path can come from a Windows Host even when this client runs
     // on Unix, so both separators name the last component.
     let separator = |character: char| character == '/' || character == '\\';
@@ -111,82 +79,96 @@ pub(super) fn display_name(path: &str) -> String {
     }
 }
 
-impl WorkspaceGroupView {
-    fn from_members(key: String, members: &[&SessionRow]) -> Self {
-        let (name, path) = if key == Self::OTHER_GROUP_ID {
-            ("Other".to_owned(), None)
-        } else {
-            (display_name(&key), Some(key.clone()))
-        };
-        Self {
-            id: key,
-            name,
-            path,
-            session_ids: members.iter().map(|row| row.session_id.clone()).collect(),
+impl SessionRow {
+    /// Whether one row passes every store-level filter.
+    ///
+    /// The Host applies the same query/cwd/archive filters before slicing, but
+    /// the cached-first paint and the offline fallback still filter locally.
+    pub(crate) fn matches_filters(
+        &self,
+        agent_filter: Option<&str>,
+        cwd_filter: Option<&str>,
+        query: &str,
+        shows_archived: bool,
+    ) -> bool {
+        if agent_filter.is_some_and(|agent| self.instance_id != agent) {
+            return false;
         }
-    }
-
-    fn latest(&self, rows: &[SessionRow]) -> i64 {
-        self.session_ids
-            .iter()
-            .filter_map(|id| rows.iter().find(|row| &row.session_id == id))
-            .map(|row| row.updated_at_unix_ms)
-            .max()
-            .unwrap_or(i64::MIN)
+        if cwd_filter.is_some_and(|cwd| self.cwd != cwd) {
+            return false;
+        }
+        if !shows_archived && self.archived {
+            return false;
+        }
+        crate::api::matches_session_query(&self.title, &self.cwd, query)
     }
 }
 
-/// Apply the archived/query filter, sort and group for the switcher.
-pub(crate) fn project_session_list(
-    rows: &[SessionRow],
-    query: &str,
-    shows_archived: bool,
-) -> (Vec<SessionRow>, Vec<WorkspaceGroupView>, u32) {
-    let archived_count = rows.iter().filter(|row| row.archived).count() as u32;
-    let needle = query.trim().to_lowercase();
-    let mut visible: Vec<SessionRow> = rows
-        .iter()
-        .filter(|row| shows_archived || !row.archived)
-        .filter(|row| {
-            needle.is_empty()
-                || row.title.to_lowercase().contains(&needle)
-                || row.cwd.to_lowercase().contains(&needle)
-                || row.session_id.to_lowercase().contains(&needle)
-        })
-        .cloned()
-        .collect();
-    visible.sort_by(newer_first);
-
-    let mut order: Vec<String> = Vec::new();
-    for row in &visible {
-        let key = workspace_key(&row.cwd);
-        if !order.contains(&key) {
-            order.push(key);
-        }
-    }
-    let mut groups: Vec<WorkspaceGroupView> = order
-        .iter()
-        .map(|key| {
-            let members: Vec<&SessionRow> = visible
-                .iter()
-                .filter(|row| &workspace_key(&row.cwd) == key)
-                .collect();
-            WorkspaceGroupView::from_members(key.clone(), &members)
-        })
-        .collect();
-    groups.sort_by(|left, right| {
-        if left.id == WorkspaceGroupView::OTHER_GROUP_ID {
-            return std::cmp::Ordering::Greater;
-        }
-        if right.id == WorkspaceGroupView::OTHER_GROUP_ID {
-            return std::cmp::Ordering::Less;
-        }
-        right
-            .latest(&visible)
-            .cmp(&left.latest(&visible))
-            .then_with(|| left.name.cmp(&right.name))
+/// Active first, then most recently updated, then stable id.
+pub(crate) fn sort_session_rows(rows: &mut [SessionRow]) {
+    rows.sort_by(|left, right| {
+        let left_active = left.status == SessionStatus::NeedsConfirmation
+            || left.status == SessionStatus::Running;
+        let right_active = right.status == SessionStatus::NeedsConfirmation
+            || right.status == SessionStatus::Running;
+        right_active
+            .cmp(&left_active)
+            .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
+            .then_with(|| left.session_id.cmp(&right.session_id))
     });
-    (visible, groups, archived_count)
+}
+
+/// Locally project workspace summaries from cached rows.
+///
+/// Used for the cache-first paint; page responses replace it with the Host's
+/// authoritative projection.
+pub(crate) fn project_workspace_summaries(rows: &[SessionRow]) -> Vec<WorkspaceSummaryView> {
+    use std::collections::BTreeMap;
+
+    struct Accumulator {
+        session_count: u32,
+        active_count: u32,
+        latest: i64,
+    }
+
+    let mut grouped: BTreeMap<(String, String), Accumulator> = BTreeMap::new();
+    for row in rows {
+        let cwd = row.cwd.trim();
+        if cwd.is_empty() {
+            continue;
+        }
+        let accumulator = grouped
+            .entry((row.instance_id.clone(), cwd.to_string()))
+            .or_insert(Accumulator {
+                session_count: 0,
+                active_count: 0,
+                latest: i64::MIN,
+            });
+        accumulator.session_count += 1;
+        if row.status == SessionStatus::NeedsConfirmation || row.status == SessionStatus::Running {
+            accumulator.active_count += 1;
+        }
+        accumulator.latest = accumulator.latest.max(row.updated_at_unix_ms);
+    }
+    let mut summaries: Vec<WorkspaceSummaryView> = grouped
+        .into_iter()
+        .map(|((instance_id, cwd), accumulator)| WorkspaceSummaryView {
+            name: display_name(&cwd),
+            cwd,
+            instance_id,
+            session_count: accumulator.session_count,
+            active_count: accumulator.active_count,
+            latest_updated_at_unix_ms: accumulator.latest,
+        })
+        .collect();
+    summaries.sort_by(|left, right| {
+        right
+            .latest_updated_at_unix_ms
+            .cmp(&left.latest_updated_at_unix_ms)
+            .then_with(|| left.instance_id.cmp(&right.instance_id))
+            .then_with(|| left.cwd.cmp(&right.cwd))
+    });
+    summaries
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,11 +322,11 @@ pub(super) fn common_parent_path(paths: &[&str]) -> String {
     format_parent(&first, &common)
 }
 
-/// Suggest a create-session base directory from the most recent workspace groups.
-pub(crate) fn suggested_create_cwd(groups: &[WorkspaceGroupView]) -> String {
-    let recent: Vec<&str> = groups
+/// Suggest a create-session base directory from the most recent workspaces.
+pub(crate) fn suggested_create_cwd(workspaces: &[WorkspaceSummaryView]) -> String {
+    let recent: Vec<&str> = workspaces
         .iter()
-        .filter_map(|group| group.path.as_deref())
+        .map(|workspace| workspace.cwd.as_str())
         .take(8)
         .collect();
     common_parent_path(&recent)

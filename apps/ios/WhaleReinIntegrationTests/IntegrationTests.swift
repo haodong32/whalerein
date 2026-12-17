@@ -152,7 +152,7 @@ final class IntegrationTests: XCTestCase {
         try await live.pairFreshInvitation()
 
         await live.bridge.loadSessions(hostId: env.hostId)
-        XCTAssertEqual(live.bridge.sessionList?.status, .ready)
+        XCTAssertEqual(live.bridge.sessionList?.displayState, .content)
         XCTAssertTrue(live.bridge.sessionRows.contains(where: { $0.sessionId == env.sessionId }))
 
         await live.bridge.openConversation(hostId: env.hostId, sessionId: env.sessionId, title: "Integration")

@@ -3744,6 +3744,30 @@
           "number": 3,
           "repeated": false,
           "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "query",
+          "name": "query",
+          "number": 4,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "includeArchived",
+          "name": "include_archived",
+          "number": 5,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "cwd",
+          "name": "cwd",
+          "number": 6,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -7455,6 +7479,21 @@
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "archivedCount",
+          "name": "archived_count",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "workspaces",
+          "name": "workspaces",
+          "number": 4,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.WorkspaceSummary"
         }
       ]
     },
@@ -8539,6 +8578,52 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ObservationInterests"
+        }
+      ]
+    },
+    "WorkspaceSummary": {
+      "fields": [
+        {
+          "json_name": "cwd",
+          "name": "cwd",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "sessionCount",
+          "name": "session_count",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "activeCount",
+          "name": "active_count",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "latestUpdatedAtUnixMs",
+          "name": "latest_updated_at_unix_ms",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },

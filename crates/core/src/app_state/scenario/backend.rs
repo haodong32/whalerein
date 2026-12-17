@@ -630,18 +630,59 @@ impl CoreBackend for ScenarioBackend {
 
     fn disconnect_host(&self, _host_id: &str) {}
 
-    fn load_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>> {
+    fn load_session_page(
+        &self,
+        request: &SessionListRequest,
+    ) -> BoxFuture<'_, CoreResult<SessionList>> {
+        let request = request.clone();
+        let sessions = self.scenario.sessions.clone();
+        Box::pin(async move {
+            if request.host_id != self.scenario.host_id {
+                return Err(CoreError::NotFound("host".into()));
+            }
+            let cwd = request
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty());
+            let instance = request
+                .instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let mut matching: Vec<SessionSummary> = sessions
+                .into_iter()
+                .filter(|session| instance.is_none_or(|id| session.instance_id == id))
+                .filter(|session| cwd.is_none_or(|cwd| session.cwd == cwd))
+                .filter(|session| {
+                    crate::api::matches_session_query(&session.title, &session.cwd, &request.query)
+                })
+                .collect();
+            let archived_count = matching.iter().filter(|session| session.archived).count() as u32;
+            let workspaces = crate::cache::workspace_summaries(&matching);
+            if !request.include_archived {
+                matching.retain(|session| !session.archived);
+            }
+            crate::cache::sort_sessions(&mut matching);
+            Ok(SessionList {
+                sessions: matching,
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count,
+                workspaces,
+            })
+        })
+    }
+
+    fn cached_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<Vec<SessionSummary>>> {
         let host_id = host_id.to_owned();
         let sessions = self.scenario.sessions.clone();
         Box::pin(async move {
             if host_id != self.scenario.host_id {
                 return Err(CoreError::NotFound("host".into()));
             }
-            Ok(SessionList {
-                sessions,
-                source: "remote".to_owned(),
-                complete: true,
-            })
+            Ok(sessions)
         })
     }
 

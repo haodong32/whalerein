@@ -81,6 +81,7 @@ pub(crate) struct ConversationStore {
     error: Option<AppError>,
     availability: ConversationAvailability,
     agent_name: Option<String>,
+    agent_origin: Option<String>,
     capabilities: Option<SessionCapabilities>,
     turn: Turn,
     /// Submissions for the open conversation, in submission order. Terminal
@@ -115,6 +116,7 @@ impl Default for ConversationStore {
             error: None,
             availability: ConversationAvailability::Live,
             agent_name: None,
+            agent_origin: None,
             capabilities: None,
             turn: Turn::default(),
             sends: Vec::new(),
@@ -288,6 +290,7 @@ impl ConversationStore {
             error: self.error.clone(),
             availability: self.availability,
             agent_name: self.agent_name.clone(),
+            agent_origin: self.agent_origin.clone(),
             running,
             working,
             timeline: self.timeline.clone(),
@@ -336,6 +339,7 @@ impl ConversationStore {
         self.error = None;
         self.availability = ConversationAvailability::Live;
         self.agent_name = None;
+        self.agent_origin = None;
         self.capabilities = None;
         self.turn = Turn::default();
         self.sends.clear();
@@ -382,6 +386,15 @@ impl ConversationStore {
         let name = name.filter(|name| !name.trim().is_empty());
         if self.agent_name != name {
             self.agent_name = name;
+            self.bump();
+        }
+    }
+
+    /// Record the Agent product key without changing reachability.
+    pub(crate) fn set_agent_origin(&mut self, origin: Option<String>) {
+        let origin = origin.filter(|origin| !origin.trim().is_empty());
+        if self.agent_origin != origin {
+            self.agent_origin = origin;
             self.bump();
         }
     }
@@ -1426,6 +1439,7 @@ impl ConversationStore {
         self.error = None;
         self.availability = ConversationAvailability::Live;
         self.agent_name = None;
+        self.agent_origin = None;
         self.capabilities = None;
         self.turn = Turn::default();
         self.sends.clear();

@@ -1331,18 +1331,88 @@ fn session_aad(key: &SessionKey) -> Vec<u8> {
         .expect("string tuple")
 }
 
-/// One order for remote and cached session listings.
-///
-/// Most recently updated sessions come first, with the session identity as a
-/// deterministic tie-break. Without a shared order a cache-only view would sort
-/// by identity and the list would visibly jump when the Host reconnects.
+/// One order for remote and cached session listings: active sessions first,
+/// then most recently updated, with the session identity as a deterministic
+/// tie-break. Without a shared order a cache-only view would sort by identity
+/// and visibly jump when the Host reconnects.
 pub(crate) fn sort_sessions(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|left, right| {
-        right
-            .updated_at_unix_ms
-            .cmp(&left.updated_at_unix_ms)
+        let left_active = left.needs_confirmation || left.running;
+        let right_active = right.needs_confirmation || right.running;
+        right_active
+            .cmp(&left_active)
+            .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
+}
+
+/// Last path component of a workspace path, accepting both separators.
+fn workspace_name(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    match trimmed
+        .rsplit(['/', '\\'])
+        .find(|component| !component.is_empty())
+    {
+        Some(component) => component.to_string(),
+        None => cwd.trim().to_string(),
+    }
+}
+
+/// Project workspace summaries from cached sessions.
+///
+/// The same `cwd` on two Agents is two Workspaces. Sessions without a working
+/// directory are not projects.
+pub(crate) fn workspace_summaries(
+    sessions: &[SessionSummary],
+) -> Vec<crate::api::WorkspaceSummary> {
+    use std::collections::BTreeMap;
+
+    struct Accumulator {
+        session_count: u32,
+        active_count: u32,
+        latest: i64,
+    }
+
+    let mut grouped: BTreeMap<(String, String), Accumulator> = BTreeMap::new();
+    for session in sessions {
+        let cwd = session.cwd.trim();
+        if cwd.is_empty() {
+            continue;
+        }
+        let accumulator = grouped
+            .entry((session.instance_id.clone(), cwd.to_string()))
+            .or_insert(Accumulator {
+                session_count: 0,
+                active_count: 0,
+                latest: i64::MIN,
+            });
+        accumulator.session_count += 1;
+        if session.needs_confirmation || session.running {
+            accumulator.active_count += 1;
+        }
+        accumulator.latest = accumulator.latest.max(session.updated_at_unix_ms);
+    }
+    let mut summaries: Vec<crate::api::WorkspaceSummary> = grouped
+        .into_iter()
+        .map(
+            |((instance_id, cwd), accumulator)| crate::api::WorkspaceSummary {
+                name: workspace_name(&cwd),
+                cwd,
+                instance_id,
+                session_count: accumulator.session_count,
+                active_count: accumulator.active_count,
+                latest_updated_at_unix_ms: accumulator.latest,
+            },
+        )
+        .collect();
+    summaries.sort_by(|left, right| {
+        right
+            .latest_updated_at_unix_ms
+            .cmp(&left.latest_updated_at_unix_ms)
+            .then_with(|| left.instance_id.cmp(&right.instance_id))
+            .then_with(|| left.cwd.cmp(&right.cwd))
+    });
+    summaries
 }
 
 #[cfg(test)]

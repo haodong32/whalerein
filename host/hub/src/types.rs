@@ -323,6 +323,10 @@ pub struct SessionSummary {
     /// Number of queued follow-up prompts waiting on this session.
     #[serde(default)]
     pub queued_prompts: u32,
+    /// True when the source's own default listing hides this session. It stays
+    /// in the inventory so the client can offer an archived view.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

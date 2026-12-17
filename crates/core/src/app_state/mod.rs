@@ -56,20 +56,7 @@ pub use scenario::{
     scenario_attempt, scenario_by_id, scenario_summaries, Scenario, ScenarioBackend,
     ScenarioSummary,
 };
-pub use snapshot::{
-    AllStoresSnapshot, AppCommandStatus, AppCommandView, AppDeliveryChoice, AppExportOutcome,
-    AppModelCatalogView, AppModelChoiceView, AppModelEffortView, AppModelEntryView,
-    AppModelProviderFailureView, AppModelProviderView, AppPairingOutcome, AppPairingPrompt,
-    AppQuestionBatchView, AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView,
-    AppQuestionsView, ApprovalItem, AttachmentSummary, AttachmentTransfer, AttachmentsSnapshot,
-    AuthState, BlockPayload, CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo,
-    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, ComposerCapabilities,
-    ConversationAvailability, ConversationSnapshot, CreateSessionView, DeliverySelection,
-    DiagnosticsSnapshot, EffectiveModelView, ForkSessionView, HistoryView, HostRow, ItemRole,
-    ItemState, LastSessionRef, LivePreview, LoadStatus, ModelPickerChoice, ModelPickerView,
-    ModelSelectionView, MutationStatus, PairingSnapshot, PreviewBlock, PreviewKind,
-    QuestionAnswerInput, QueueItemAction, QueueItemView, QueueView, RecoverySignal,
-    SessionCreateRequest, SessionListSnapshot, SessionManagementSnapshot, SessionRef, SessionRow,
-    SessionStatus, ShellSnapshot, StoreScope, StoreSnapshot, TimelineBlock, TimelineItem,
-    ToolRunState, ToolView, TransferDirection, TransferState, WatchView, WorkspaceGroupView,
-};
+// Snapshot records are the public, UI-ready surface. Re-export the entire
+// module so adding a projection type cannot leave a shell without its
+// definition; the module itself owns what is public.
+pub use snapshot::*;

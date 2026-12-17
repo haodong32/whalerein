@@ -679,8 +679,23 @@ before disclosure or dispatch.
   resolves the exact logical Agent before native dispatch.
 - `ListSessions.instance_id`, `SelectSessionModel.instance_id`, and
   `Approval.instance_id` refer to the logical Agent where those fields are
-  present. `ListSessions` without a selector requires exactly one
-  checked Agent. With several Agents, it returns `selection_required`.
+  present. `ListSessions` without a selector aggregates every checked Agent
+  the caller may read; naming an unknown, unchecked or unshared Agent returns
+  `instance_unavailable`. `limit == 0` means 50 and non-zero values clamp to
+  `1..=200`.
+- `ListSessions.query` is a case-insensitive title/cwd filter, `cwd` is an
+  exact workspace filter, and `include_archived` controls archived visibility.
+  `SessionList.archived_count` and `SessionList.workspaces` always describe the
+  query/cwd-filtered inventory before archive filtering, so a client can show
+  an accurate project list and archive affordance from page 1.
+- A session page cursor is opaque and bound to the full filter scope and the
+  ordered inventory it came from. A changed filter scope or inventory returns
+  `snapshot_required`; the client reloads page 1 rather than resuming at a
+  shifted position. Page order is active first (`needs_confirmation` or
+  `running`), then `updated_at_unix_ms` descending, then stable session id.
+- `ListSessions` never blocks on a full adapter crawl. Existing inventory is
+  served immediately with a debounced background refresh; a cold inventory
+  fetches one page synchronously and backfills older pages asynchronously.
 - `SourceCapabilities` describes what the selected instance can prove.
   Capability discovery grants no read, mutation or approval right; the Host
   grant and the owner's checked set are intersected separately.

@@ -489,11 +489,22 @@ extension TranscriptCollectionView {
             collectionView.setContentOffset(CGPoint(x: 0, y: targetY), animated: animated)
         }
 
+        /// Distance from the visible bottom edge to the end of the content.
+        ///
+        /// Only `adjustedContentInset.bottom` participates: UIKit folds the
+        /// composer safe-area inset, the home indicator and any explicit content
+        /// inset into it, so the transcript never re-derives the composer height.
+        private func distanceFromBottom(in scrollView: UIScrollView) -> CGFloat {
+            let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
+            let contentBottom = scrollView.contentSize.height + scrollView.adjustedContentInset.bottom
+            return max(0, contentBottom - visibleBottom)
+        }
+
         private func bottomOffsetY(for scrollView: UIScrollView) -> CGFloat {
-            max(
-                -scrollView.adjustedContentInset.top,
-                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
-            )
+            let maxY = scrollView.contentSize.height
+                - scrollView.bounds.height
+                + scrollView.adjustedContentInset.bottom
+            return max(-scrollView.adjustedContentInset.top, maxY)
         }
 
         func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
@@ -509,24 +520,21 @@ extension TranscriptCollectionView {
             withVelocity velocity: CGPoint,
             targetContentOffset: UnsafeMutablePointer<CGPoint>
         ) {
-            let targetY = targetContentOffset.pointee.y
-            let maxY = bottomOffsetY(for: scrollView)
-            if velocity.y < 0 || maxY - targetY > 40 {
-                isPinnedToBottom = false
-            } else {
-                isPinnedToBottom = true
-            }
+            let targetVisibleBottom = targetContentOffset.pointee.y + scrollView.bounds.height
+            let targetDistance = scrollView.contentSize.height
+                + scrollView.adjustedContentInset.bottom
+                - targetVisibleBottom
+            isPinnedToBottom = velocity.y >= 0 && targetDistance <= 40
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard !isApplyingUpdate, didInitialScrollToBottom else { return }
-            let maxY = bottomOffsetY(for: scrollView)
-            let distanceFromBottom = maxY - scrollView.contentOffset.y
-            let nearBottom = distanceFromBottom <= 40
+            let distance = distanceFromBottom(in: scrollView)
+            let nearBottom = distance <= 40
             if scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking {
                 isPinnedToBottom = nearBottom
             }
-            reportNearBottom(distanceFromBottom <= 100)
+            reportNearBottom(distance <= 100)
             if nearBottom {
                 reportUnreadBelow(false)
             }

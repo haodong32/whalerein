@@ -427,6 +427,8 @@ fn converts_proto_session_list_with_source_and_completeness() {
                 session_id: "s".into(),
                 ..Default::default()
             }],
+            archived_count: 0,
+            workspaces: Vec::new(),
         },
         "dsh",
         true,
@@ -434,4 +436,5 @@ fn converts_proto_session_list_with_source_and_completeness() {
     assert_eq!(list.sessions.len(), 1);
     assert_eq!(list.source, "dsh");
     assert!(list.complete);
+    assert!(list.next_cursor.is_none());
 }

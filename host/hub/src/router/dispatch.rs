@@ -1257,6 +1257,7 @@ impl Hub {
                 verified_target: true,
                 running: false,
                 queued_prompts: 0,
+                archived: false,
             };
             let generation = resolved.instance.visibility_generation;
             match self.store.upsert_created_session(
@@ -1345,6 +1346,7 @@ impl Hub {
                 verified_target: true,
                 running: false,
                 queued_prompts: 0,
+                archived: false,
             };
             let generation = resolved.instance.visibility_generation;
             match self.store.upsert_created_session(

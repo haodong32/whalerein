@@ -49,6 +49,7 @@ impl Hub {
             agent_changes: tokio::sync::broadcast::channel(32).0,
             open_answers: question::OpenAnswers::default(),
             grant_revocations: tokio::sync::watch::channel(()).0,
+            inventory_refresh: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -815,6 +816,7 @@ impl Hub {
                 running: online && session.running,
                 queued_prompts: if online { session.queued_prompts } else { 0 },
                 needs_confirmation: needing_confirmation.contains(&session.public_id),
+                archived: session.archived,
             });
         }
         Ok(SessionList {
@@ -825,12 +827,64 @@ impl Hub {
         })
     }
 
+    /// True when this instance already has an inventory at its live generation.
+    ///
+    /// `ListSessions` uses this to decide between serving the current
+    /// projection immediately and synchronously fetching one cold page.
+    pub fn inventory_present(&self, instance: &str) -> HubResult<bool> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        Ok(self.store.inventory_present(
+            binding.authority.as_str(),
+            &row.registration,
+            row.visibility_generation,
+        )?)
+    }
+
     /// Fetch and reconcile the inventory of one checked instance.
     ///
     /// A complete final page replaces membership, including empty. A partial
     /// page or timeout keeps the previous membership marked stale. A page
     /// captured before an uncheck or recheck is ignored.
     pub async fn refresh_inventory(&self, instance: &str) -> HubResult<InventoryRefresh> {
+        let max_pages = self.isolation.config().max_inventory_pages;
+        self.refresh_inventory_pages(instance, max_pages, false)
+            .await
+    }
+
+    /// Fetch only the first inventory page of one checked instance.
+    ///
+    /// `ListSessions` uses this for a cold inventory: one bounded page is
+    /// applied and served, and the remaining pages are backfilled in the
+    /// background. A page that is already final replaces membership.
+    pub async fn refresh_inventory_first_page(
+        &self,
+        instance: &str,
+    ) -> HubResult<InventoryRefresh> {
+        let refresh = self.refresh_inventory_pages(instance, 1, true).await?;
+        if refresh.reason == "partial" {
+            // One live page proves the Agent is reachable even though its
+            // membership is not complete yet. Keeping it `Stale` would hide
+            // running/confirmation state from the cold page while the backfill
+            // runs, contradicting the active-first page we just served.
+            let binding = self.authority.require()?;
+            let row = self.registry.instance_row(&binding.authority, instance)?;
+            self.store.set_inventory_state(
+                binding.authority.as_str(),
+                &row,
+                Availability::Online,
+            )?;
+        }
+        Ok(refresh)
+    }
+
+    async fn refresh_inventory_pages(
+        &self,
+        instance: &str,
+        max_pages: usize,
+        insert_first_page: bool,
+    ) -> HubResult<InventoryRefresh> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let row = self.registry.instance_row(&binding.authority, instance)?;
@@ -851,7 +905,7 @@ impl Hub {
         let mut pages = 0usize;
         let mut cursor: Option<String> = None;
         loop {
-            if pages >= self.isolation.config().max_inventory_pages {
+            if pages >= max_pages {
                 break;
             }
             let call = attached.connection.list_sessions(cursor.clone());
@@ -880,9 +934,13 @@ impl Hub {
                 crate::types::Completeness::Partial
             },
         };
-        let apply =
+        let apply = if insert_first_page && !complete {
             self.inventory
-                .apply_page(binding.authority.as_str(), &row, generation, &page)?;
+                .apply_first_page(binding.authority.as_str(), &row, generation, &page)?
+        } else {
+            self.inventory
+                .apply_page(binding.authority.as_str(), &row, generation, &page)?
+        };
         let observed = if apply.replaced {
             Availability::Online
         } else {
@@ -897,6 +955,41 @@ impl Hub {
             pages,
             reason: apply.reason.to_string(),
         })
+    }
+
+    /// Schedule one debounced background inventory refresh per instance.
+    ///
+    /// A request that already has inventory is answered from the current
+    /// projection; this coalesces a burst of list calls into one adapter crawl
+    /// and never holds the Hub alive after the process closes.
+    pub fn schedule_inventory_refresh(self: &Arc<Self>, instances: &[String]) {
+        const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        for instance in instances {
+            {
+                let mut scheduled = self
+                    .inventory_refresh
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if scheduled
+                    .get(instance)
+                    .is_some_and(|last| now.duration_since(*last) < DEBOUNCE)
+                {
+                    continue;
+                }
+                scheduled.insert(instance.clone(), now);
+            }
+            let weak = Arc::downgrade(self);
+            let instance = instance.clone();
+            runtime.spawn(async move {
+                if let Some(hub) = weak.upgrade() {
+                    let _ = hub.refresh_inventory(&instance).await;
+                }
+            });
+        }
     }
 
     /// Mark one instance unreachable. Membership stays visible but stale.

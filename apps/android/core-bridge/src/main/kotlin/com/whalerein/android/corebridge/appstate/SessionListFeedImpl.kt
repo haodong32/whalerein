@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
-import com.whalerein.android.corebridge.LoadStatus
+import com.whalerein.android.corebridge.SessionListDisplayState
 import com.whalerein.android.corebridge.SessionListSnapshot as AppSessionListSnapshot
 import com.whalerein.android.corebridge.StoreSnapshot
 
@@ -71,15 +71,15 @@ class SessionListFeedImpl(
         _state.update {
             SessionListFeedState(
                 host = scoped,
-                status = when (snapshot.status) {
-                    LoadStatus.LOADING -> SessionListStatus.Loading
-                    LoadStatus.IDLE -> SessionListStatus.Idle
-                    LoadStatus.READY -> if (snapshot.showingCached) {
+                status = when (snapshot.displayState) {
+                    SessionListDisplayState.LOADING -> SessionListStatus.Loading
+                    SessionListDisplayState.CONTENT -> if (snapshot.showingCached) {
                         SessionListStatus.Cached
                     } else {
                         SessionListStatus.Ready
                     }
-                    LoadStatus.FAILED -> SessionListStatus.Failed
+                    SessionListDisplayState.EMPTY -> SessionListStatus.Ready
+                    SessionListDisplayState.FAILED -> SessionListStatus.Failed
                 },
                 sessions = snapshot.rows.map { row ->
                     SessionSummary(

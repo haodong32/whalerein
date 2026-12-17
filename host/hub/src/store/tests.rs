@@ -93,6 +93,7 @@ fn session(native: &str) -> SessionSummary {
         verified_target: true,
         running: false,
         queued_prompts: 0,
+        archived: false,
     }
 }
 
@@ -759,6 +760,7 @@ fn row_debug_outputs_redact_internal_facts() {
         updated_at_unix_ms: 1,
         running: false,
         queued_prompts: 0,
+        archived: false,
     };
     assert!(!format!("{session:?}").contains("native-secret"));
     let approval = ApprovalRow {

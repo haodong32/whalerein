@@ -1,4 +1,4 @@
-// Regressions for one-row-per-session composition in the workbench.
+// Regressions for one-row-per-session composition and Multi-Agent chips.
 
 import Foundation
 import Testing
@@ -10,13 +10,15 @@ struct SessionListCompositionTests {
     private func row(
         id: String,
         status: SessionStatus,
-        agentId: String = "agent-a"
+        agentId: String = "agent-a",
+        agentName: String? = "DSH",
+        workspaceName: String? = "alpha"
     ) -> SessionRow {
         SessionRow(
             hostId: "host-a",
             sessionId: id,
             title: id,
-            cwd: "/work/a",
+            cwd: "/work/alpha",
             createdAtUnixMs: 1,
             updatedAtUnixMs: 2,
             running: status == .running,
@@ -25,57 +27,92 @@ struct SessionListCompositionTests {
             archived: false,
             queuedPrompts: 0,
             instanceId: agentId,
+            agentName: agentName,
+            agentOrigin: "dsh",
+            workspaceName: workspaceName,
             canFork: false,
             status: status
         )
     }
 
-    private func section(
-        agentId: String,
-        name: String,
-        sessions: [SessionRow]
-    ) -> AgentSessionSection {
-        AgentSessionSection(
-            id: agentId,
-            agentId: agentId,
-            name: name,
-            isOnline: true,
-            folders: [
-                SessionFolderGroup(
-                    id: "workspace-\(agentId)",
-                    name: "Workspace",
-                    path: "/work/a",
-                    sessions: sessions
-                ),
-            ]
-        )
-    }
-
-    @Test("Projects sections exclude sessions owned by the pinned active section")
-    func projectsSectionsExcludePinnedActiveSessions() {
-        let running = row(id: "session-running", status: .running)
-        let needsConfirmation = row(id: "session-confirm", status: .needsConfirmation)
-        let idle = row(id: "session-idle", status: .idle)
-        let sections = [
-            section(agentId: "agent-a", name: "DSH", sessions: [running, idle]),
-            section(agentId: "agent-b", name: "Codex", sessions: [needsConfirmation]),
+    @Test("pinned rows are exactly Core's needsConfirmation and running rows")
+    func pinnedRowsMatchCoreStatus() {
+        let rows = [
+            row(id: "running", status: .running),
+            row(id: "idle", status: .idle),
+            row(id: "confirm", status: .needsConfirmation),
+            row(id: "queued", status: .queued),
         ]
-        let pinned = Set([running.sessionId, needsConfirmation.sessionId])
 
-        let grouped = SessionListSections.grouped(sections, pinnedSessionIds: pinned)
+        let pinned = AppStateBridge.pinnedRows(rows)
 
-        #expect(grouped.count == 1)
-        #expect(grouped.flatMap { $0.folders.flatMap(\.sessions) }.map(\.sessionId) == ["session-idle"])
-        #expect(grouped.flatMap { $0.folders.flatMap(\.sessions) }.allSatisfy { !pinned.contains($0.sessionId) })
+        #expect(pinned.map(\.sessionId) == ["running", "confirm"])
     }
 
-    @Test("sections without pinned sessions are unchanged")
-    func sectionsWithoutPinnedSessionsAreUnchanged() {
-        let idle = row(id: "session-idle", status: .idle)
-        let sections = [section(agentId: "agent-a", name: "DSH", sessions: [idle])]
+    @Test("recent rows exclude the pinned section so every session renders once")
+    func recentRowsExcludePinned() {
+        let rows = [
+            row(id: "running", status: .running),
+            row(id: "idle", status: .idle),
+            row(id: "confirm", status: .needsConfirmation),
+            row(id: "queued", status: .queued),
+        ]
 
-        let grouped = SessionListSections.grouped(sections, pinnedSessionIds: [])
+        let pinned = AppStateBridge.pinnedRows(rows)
+        let recent = AppStateBridge.recentRows(rows)
+        let all = pinned + recent
 
-        #expect(grouped == sections)
+        #expect(recent.map(\.sessionId) == ["idle", "queued"])
+        #expect(Set(all.map(\.sessionId)) == Set(rows.map(\.sessionId)))
+        #expect(all.count == rows.count)
+    }
+
+    @Test("Multi-Agent chips mirror Core agents, filters and needs-confirmation")
+    func agentChipsMirrorCore() {
+        let agents = [
+            SessionListAgentSummary(
+                agentId: "dsh", name: "DSH", origin: "dsh",
+                isOnline: true, needsConfirmationCount: 2
+            ),
+            SessionListAgentSummary(
+                agentId: "codex", name: "Codex", origin: "codex",
+                isOnline: false, needsConfirmationCount: 1
+            ),
+        ]
+
+        let chips = AppStateBridge.agentChips(
+            agents: agents,
+            agentFilter: "codex",
+            isMultiAgent: true,
+            allTitle: "All"
+        )
+
+        #expect(chips.map(\.id) == [SessionAgentChip.allId, "dsh", "codex"])
+        #expect(chips.map(\.title) == ["All", "DSH", "Codex"])
+        #expect(chips[0].isAll)
+        #expect(chips[0].isSelected == false)
+        #expect(chips[1].isOnline)
+        #expect(chips[1].needsAttention)
+        #expect(chips[2].isSelected)
+        #expect(chips[2].needsAttention == false)
+    }
+
+    @Test("single-Agent hosts expose no filter chips")
+    func singleAgentHasNoChips() {
+        let agents = [
+            SessionListAgentSummary(
+                agentId: "dsh", name: "DSH", origin: "dsh",
+                isOnline: true, needsConfirmationCount: 1
+            ),
+        ]
+
+        let chips = AppStateBridge.agentChips(
+            agents: agents,
+            agentFilter: nil,
+            isMultiAgent: false,
+            allTitle: "All"
+        )
+
+        #expect(chips.isEmpty)
     }
 }

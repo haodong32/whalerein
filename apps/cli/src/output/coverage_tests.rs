@@ -755,6 +755,9 @@ fn session_rows_name_untitled_sessions_and_prefer_a_catalog_display_name() {
         ],
         source: "remote".into(),
         complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: vec![],
     };
     let text = render_sessions(&list, 2, Some(&catalog));
     assert!(text.contains("Untitled\tNamed Agent\trunning"), "{text}");

@@ -19,181 +19,173 @@ impl Core {
         Ok(())
     }
 
-    pub async fn sessions(&self, host_id: &str) -> CoreResult<SessionList> {
-        self.sessions_for(host_id, None).await
+    /// Request exactly one page of the unified session list.
+    ///
+    /// This is the only listing entry point. The Host owns cross-Agent
+    /// aggregation, active-first ordering, query/cwd/archive filtering and
+    /// workspace summaries; Core forwards the opaque cursor unchanged and
+    /// persists the returned page.
+    pub async fn sessions_page(&self, request: &SessionListRequest) -> CoreResult<SessionList> {
+        self.ensure_authorized_host(&request.host_id)?;
+        let host_id = request.host_id.as_str();
+        let instance_id = request
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if instance_id.is_some() {
+            // A named Agent is a routed-source selector. A peer without the
+            // routed contract cannot answer it; aggregate listing stays a base
+            // operation that every peer serves.
+            self.ensure_routing_version(&request.host_id).await?;
+        }
+        let cursor = request
+            .cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
+        let query = request.query.trim();
+        let cwd = request
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty());
+        let payload = RequestPayload {
+            payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
+                ListSessions {
+                    instance_id: instance_id.map(str::to_owned),
+                    cursor: cursor.clone(),
+                    limit: request.limit,
+                    query: (!query.is_empty()).then(|| query.to_owned()),
+                    include_archived: Some(request.include_archived),
+                    cwd: cwd.map(str::to_owned),
+                },
+            )),
+        };
+        match self.query(host_id, payload).await {
+            Ok(response) => {
+                let list = match response.payload {
+                    Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
+                    _ => return Err(CoreError::Internal("unexpected query response".into())),
+                };
+                if instance_id.is_some_and(|agent_id| {
+                    list.sessions
+                        .iter()
+                        .any(|session| session.instance_id != agent_id)
+                }) {
+                    return Err(CoreError::Internal(
+                        "session inventory crossed Agent scope".into(),
+                    ));
+                }
+                let complete = list
+                    .next_cursor
+                    .as_deref()
+                    .is_none_or(|cursor| cursor.is_empty());
+                let page = SessionList::from_proto(list, "remote", complete);
+                // Persist the page. Only a single complete page that covers the
+                // whole Host inventory may replace cached membership: `complete`
+                // alone only means "no next cursor", so the final page of a
+                // multi-page listing must merge. A filtered or archive-hidden
+                // page also merges so the offline view keeps the sessions this
+                // page did not describe.
+                // "Full inventory" means the request describes every workspace
+                // and every search: a filtered page can never prove that a row
+                // outside its filter scope was deleted.
+                let full_inventory = query.is_empty() && cwd.is_none();
+                let cache = self.cache()?;
+                if cursor.is_none() && complete && full_inventory {
+                    match instance_id {
+                        Some(agent_id) => cache.replace_sessions_for(
+                            host_id,
+                            Some(agent_id),
+                            &page.sessions,
+                            "remote",
+                            true,
+                        )?,
+                        None => cache.replace_sessions(host_id, &page.sessions, "remote", true)?,
+                    }
+                } else {
+                    self.sync_service()?.store_sessions(
+                        host_id,
+                        &page.sessions,
+                        "remote",
+                        complete,
+                    )?;
+                }
+                Ok(page)
+            }
+            Err(error) if cursor.is_none() && session_inventory_unavailable(&error) => {
+                self.cached_session_inventory(request, error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// List sessions, optionally filtered to one shared instance. The filter
-    /// is resolved and validated before the request leaves the device; the
-    /// cache still keys rows by `(host_id, public session_id)`.
+    /// First-page convenience: exactly one `ListSessions` request, no drain.
+    pub async fn sessions(&self, host_id: &str) -> CoreResult<SessionList> {
+        self.sessions_page(&SessionListRequest::first_page(host_id))
+            .await
+    }
+
+    /// First-page convenience for one explicitly selected Agent.
     pub async fn sessions_for(
         &self,
         host_id: &str,
         instance_id: Option<&str>,
     ) -> CoreResult<SessionList> {
-        self.ensure_authorized_host(host_id)?;
-        if let Some(selector) = instance_id {
-            let id = match self.list_sources(host_id).await {
-                Ok(catalog) => catalog.resolve_agent(selector)?.agent_id.clone(),
-                Err(error) if session_inventory_unavailable(&error) => {
-                    let cached_id = self.cached_sources(host_id).and_then(|catalog| {
-                        catalog
-                            .resolve_agent(selector)
-                            .ok()
-                            .map(|agent| agent.agent_id.clone())
-                    });
-                    return self.cached_session_inventory(
-                        host_id,
-                        cached_id.as_deref().or(Some(selector)),
-                        error,
-                    );
-                }
-                Err(error) => return Err(error),
-            };
-            return self.query_sessions(host_id, Some(&id)).await;
-        }
-        match self.query_sessions(host_id, None).await {
-            Err(error) if matches!(error.code(), "selection_required" | "instance_unavailable") => {
-                let catalog = self.list_sources(host_id).await?;
-                let mut sessions = Vec::new();
-                let mut complete = true;
-                let mut remote = false;
-                let mut cached = false;
-                for instance in &catalog.instances {
-                    match self.query_sessions(host_id, Some(&instance.agent_id)).await {
-                        Ok(list) => {
-                            remote |= list.source == "remote";
-                            cached |= list.source == "cache";
-                            complete &= list.complete;
-                            sessions.extend(list.sessions);
-                        }
-                        Err(error)
-                            if session_inventory_unavailable(&error)
-                                || error.code() == "instance_unavailable" =>
-                        {
-                            complete = false
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                if !remote && !cached && !complete {
-                    return Err(CoreError::Unavailable(
-                        "No Agent session inventory could be read".into(),
-                    ));
-                }
-                crate::cache::sort_sessions(&mut sessions);
-                let source = match (remote, cached) {
-                    (true, true) => "mixed",
-                    (false, true) => "cache",
-                    _ => "remote",
-                };
-                Ok(SessionList {
-                    sessions,
-                    source: source.into(),
-                    complete,
-                })
-            }
-            result => result,
-        }
+        let mut request = SessionListRequest::first_page(host_id);
+        request.instance_id = instance_id.map(str::to_owned);
+        self.sessions_page(&request).await
     }
 
+    /// Offline fallback: project cached rows and re-apply the page filters.
     pub(super) fn cached_session_inventory(
         &self,
-        host_id: &str,
-        agent_id: Option<&str>,
+        request: &SessionListRequest,
         error: CoreError,
     ) -> CoreResult<SessionList> {
+        let host_id = request.host_id.as_str();
         let mut sessions = self.sync_service()?.load_sessions(host_id)?;
-        if let Some(agent_id) = agent_id {
-            sessions.retain(|session| session.instance_id == agent_id);
-        }
+        // Only a Host/Agent with no cached inventory at all is a transport
+        // failure. A query that filters existing cache to zero rows is a
+        // normal empty result, not an offline error.
         if sessions.is_empty() {
             return Err(error);
         }
+        let instance_id = request
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(agent_id) = instance_id {
+            sessions.retain(|session| session.instance_id == agent_id);
+        }
+        let cwd = request
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty());
+        sessions.retain(|session| {
+            cwd.is_none_or(|cwd| session.cwd == cwd)
+                && crate::api::matches_session_query(&session.title, &session.cwd, &request.query)
+        });
+        // Counts and project summaries describe the filtered inventory before
+        // the archive visibility filter, exactly like the Host projection.
+        let archived_count = sessions.iter().filter(|session| session.archived).count() as u32;
+        let workspaces = crate::cache::workspace_summaries(&sessions);
+        if !request.include_archived {
+            sessions.retain(|session| !session.archived);
+        }
+        crate::cache::sort_sessions(&mut sessions);
         Ok(SessionList {
             sessions,
             source: "cache".into(),
             complete: false,
+            next_cursor: None,
+            archived_count,
+            workspaces,
         })
-    }
-
-    async fn query_sessions(
-        &self,
-        host_id: &str,
-        instance_filter: Option<&str>,
-    ) -> CoreResult<SessionList> {
-        let mut all_sessions = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut first_page = true;
-        for _ in 0..100 {
-            let payload = RequestPayload {
-                payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
-                    ListSessions {
-                        instance_id: instance_filter.map(str::to_owned),
-                        cursor: cursor.clone(),
-                        limit: 200,
-                    },
-                )),
-            };
-            match self.query(host_id, payload).await {
-                Ok(response) => {
-                    let list = match response.payload {
-                        Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
-                        _ => return Err(CoreError::Internal("unexpected query response".into())),
-                    };
-                    if instance_filter.is_some_and(|agent_id| {
-                        list.sessions
-                            .iter()
-                            .any(|session| session.instance_id != agent_id)
-                    }) {
-                        return Err(CoreError::Internal(
-                            "session inventory crossed Agent scope".into(),
-                        ));
-                    }
-                    all_sessions.extend(list.sessions.into_iter().map(Into::into));
-                    let next = list.next_cursor.filter(|next| {
-                        !next.is_empty() && cursor.as_deref() != Some(next.as_str())
-                    });
-                    match next {
-                        Some(next) => {
-                            cursor = Some(next);
-                            first_page = false;
-                        }
-                        None => {
-                            let mut sessions: Vec<SessionSummary> = all_sessions;
-                            crate::cache::sort_sessions(&mut sessions);
-                            // A complete remote listing replaces the cached one, so
-                            // deleted/archived sessions cannot survive offline.
-                            let cache = self.cache()?;
-                            match instance_filter {
-                                Some(agent_id) => cache.replace_sessions_for(
-                                    host_id,
-                                    Some(agent_id),
-                                    &sessions,
-                                    "remote",
-                                    true,
-                                )?,
-                                None => {
-                                    cache.replace_sessions(host_id, &sessions, "remote", true)?
-                                }
-                            }
-                            return Ok(SessionList {
-                                sessions,
-                                source: "remote".into(),
-                                complete: true,
-                            });
-                        }
-                    }
-                }
-                Err(error) if first_page && session_inventory_unavailable(&error) => {
-                    return self.cached_session_inventory(host_id, instance_filter, error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(CoreError::Internal(
-            "session list pagination did not converge".into(),
-        ))
     }
 
     /// Alias kept for the architecture's `listSessions()` shape.

@@ -83,6 +83,19 @@ pub enum AppAction {
 
     /// Reload one Host's session inventory.
     LoadSessions { host_id: String },
+    /// Load the next page of the current filtered session list.
+    LoadMoreSessions { host_id: String },
+    /// Filter the session list to one Agent, or every Agent when absent.
+    SetSessionAgentFilter {
+        host_id: String,
+        agent_id: Option<String>,
+    },
+    /// Filter the session list to one exact workspace, or every workspace when
+    /// absent.
+    SetSessionWorkspaceFilter {
+        host_id: String,
+        cwd: Option<String>,
+    },
     /// Filter the switcher rows.
     SearchSessions { query: String },
     /// Show or hide archived sessions.

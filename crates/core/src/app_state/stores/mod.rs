@@ -22,6 +22,9 @@ use crate::app_state::snapshot::{
     SessionListSnapshot, SessionManagementSnapshot, ShellSnapshot, StoreScope, StoreSnapshot,
 };
 
+/// Page size Core asks the Host for; the Host clamps to its own limits.
+pub(crate) const SESSION_PAGE_LIMIT: u32 = 50;
+
 /// Every store in one value.
 #[derive(Default)]
 pub(crate) struct AppState {
@@ -274,15 +277,20 @@ mod tests {
             ..ShellStatus::default()
         });
         let load = state.session_list.begin_load("host");
-        state.session_list.apply(
+        state.session_list.apply_page(
             load,
             "host",
             &SessionList {
                 sessions: vec![summary("session")],
                 source: "remote".to_owned(),
                 complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
             },
             &std::collections::HashMap::new(),
+            &[],
+            false,
         );
         let session = SessionRef::new("host", "session");
         state.conversation.open(&session);
@@ -363,15 +371,20 @@ mod tests {
         assert!(snap.hosts[0].in_cloud_directory);
 
         let load = state.session_list.begin_load("host-cloud");
-        state.session_list.apply(
+        state.session_list.apply_page(
             load,
             "host-cloud",
             &SessionList {
                 sessions: vec![summary("session-a")],
                 source: "remote".to_owned(),
                 complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
             },
             &std::collections::HashMap::new(),
+            &[],
+            false,
         );
         let session = SessionRef::new("host-cloud", "session-a");
         state.conversation.open(&session);
@@ -410,15 +423,20 @@ mod tests {
         assert!(state.attachments.snapshot().transfers.is_empty());
 
         // Late session load from account A cannot repopulate account B.
-        state.session_list.apply(
+        state.session_list.apply_page(
             late_load,
             "host-cloud",
             &SessionList {
                 sessions: vec![summary("stale-a")],
                 source: "remote".to_owned(),
                 complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
             },
             &std::collections::HashMap::new(),
+            &[],
+            false,
         );
         assert!(state.session_list.snapshot().rows.is_empty());
 
@@ -465,15 +483,20 @@ mod tests {
         assert!(before.hosts[0].in_cloud_directory);
 
         let load = state.session_list.begin_load("host-local");
-        state.session_list.apply(
+        state.session_list.apply_page(
             load,
             "host-local",
             &SessionList {
                 sessions: vec![summary("session-local")],
                 source: "remote".to_owned(),
                 complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
             },
             &std::collections::HashMap::new(),
+            &[],
+            false,
         );
         let session = SessionRef::new("host-local", "session-local");
         state.conversation.open(&session);

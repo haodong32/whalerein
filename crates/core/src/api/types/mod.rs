@@ -435,6 +435,72 @@ pub struct SessionList {
     pub sessions: Vec<SessionSummary>,
     pub source: String,
     pub complete: bool,
+    /// Opaque cursor for the next page, absent on the final page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Archived sessions in the query/cwd-filtered inventory, before the
+    /// archive visibility filter.
+    pub archived_count: u32,
+    /// Workspaces in the query/cwd-filtered inventory, before the archive
+    /// visibility filter.
+    pub workspaces: Vec<WorkspaceSummary>,
+}
+
+/// One page request for the unified session list.
+///
+/// The Host owns aggregation, ordering, filtering and workspace summaries; the
+/// cursor is opaque and bound to this exact filter scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListRequest {
+    pub host_id: String,
+    pub instance_id: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: u32,
+    pub query: String,
+    pub include_archived: bool,
+    pub cwd: Option<String>,
+}
+
+impl SessionListRequest {
+    /// A first page for one Host with no filters and the contract default limit.
+    pub fn first_page(host_id: impl Into<String>) -> Self {
+        Self {
+            host_id: host_id.into(),
+            instance_id: None,
+            cursor: None,
+            limit: 50,
+            query: String::new(),
+            include_archived: false,
+            cwd: None,
+        }
+    }
+}
+
+/// Case-insensitive, whitespace-separated session search.
+///
+/// Every term must appear in the title or the working directory (`AND`
+/// semantics). An empty or whitespace-only query matches every session.
+pub fn matches_session_query(title: &str, cwd: &str, query: &str) -> bool {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if terms.is_empty() {
+        return true;
+    }
+    let title = title.to_lowercase();
+    let cwd = cwd.to_lowercase();
+    terms
+        .iter()
+        .all(|term| title.contains(term) || cwd.contains(term))
+}
+
+/// Lightweight project overview projected from the Host inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    pub cwd: String,
+    pub name: String,
+    pub instance_id: String,
+    pub session_count: u32,
+    pub active_count: u32,
+    pub latest_updated_at_unix_ms: i64,
 }
 
 impl SessionList {
@@ -443,6 +509,20 @@ impl SessionList {
             sessions: value.sessions.into_iter().map(Into::into).collect(),
             source: source.to_owned(),
             complete,
+            next_cursor: value.next_cursor.filter(|cursor| !cursor.is_empty()),
+            archived_count: value.archived_count,
+            workspaces: value
+                .workspaces
+                .into_iter()
+                .map(|workspace| WorkspaceSummary {
+                    cwd: workspace.cwd,
+                    name: workspace.name,
+                    instance_id: workspace.instance_id,
+                    session_count: workspace.session_count,
+                    active_count: workspace.active_count,
+                    latest_updated_at_unix_ms: workspace.latest_updated_at_unix_ms,
+                })
+                .collect(),
         }
     }
 }
