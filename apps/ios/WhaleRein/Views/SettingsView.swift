@@ -269,44 +269,31 @@ struct SettingsView: View {
     private var securityGroup: some View {
         Section(L10n.settingsSecurityGroup.key) {
             if cloud?.account != nil {
-                Button(role: .destructive, action: onSignOutCloud) {
-                    Text(L10n.cloudSignOut.key)
-                }
-                .accessibilityIdentifier("settings.cloudSignOut")
-                .disabled(settings.isBusy)
+                Button(role: .destructive, action: onSignOutCloud) { Text(L10n.cloudSignOut.key) }
+                    .accessibilityIdentifier("settings.cloudSignOut")
+                    .disabled(settings.isBusy)
             }
-            Button(role: .destructive) {
-                settings.requestConfirmation(.forgetDevice)
-            } label: {
+            Button(role: .destructive) { settings.requestConfirmation(.forgetDevice) } label: {
                 Text(L10n.settingsForget.key)
             }
             .disabled(settings.isBusy)
             .accessibilityIdentifier("settings.forget")
-            Button(role: .destructive) {
-                settings.requestConfirmation(.revokeDevice)
-            } label: {
+            Button(role: .destructive) { settings.requestConfirmation(.revokeDevice) } label: {
                 Text(L10n.settingsRevoke.key)
             }
             .disabled(settings.isBusy)
             .accessibilityIdentifier("settings.revoke")
-            if let statusKey = settings.statusKey {
-                Text(statusKey.key).font(.footnote).foregroundStyle(.secondary)
-            }
-            if let errorKey = settings.errorKey {
-                Text(errorKey.key).font(.footnote).foregroundStyle(.red)
-            }
+            if let statusKey = settings.statusKey { Text(statusKey.key).font(.footnote).foregroundStyle(.secondary) }
+            if let errorKey = settings.errorKey { Text(errorKey.key).font(.footnote).foregroundStyle(.red) }
         }
     }
     private var environmentLabel: L10nKey {
-        guard let instance = serviceSelection.activeInstance else {
-            return .settingsStatusUnavailable
-        }
-        return L10nKey.settingsEnvironmentKey(for: instance.environment)
+        serviceSelection.activeInstance.map { L10nKey.settingsEnvironmentKey(for: $0.environment) }
+            ?? .settingsStatusUnavailable
     }
     private var runtimeMarker: RuntimeContextMarker {
         RuntimeContextMarker(
-            environment: runtimeDisplayContext.environment,
-            isFixture: runtimeDisplayContext.isFixture,
+            environment: runtimeDisplayContext.environment, isFixture: runtimeDisplayContext.isFixture,
             hidesDeveloperStatus: runtimeDisplayContext.hidesDeveloperStatus
         )
     }

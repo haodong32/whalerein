@@ -490,7 +490,13 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     let registry = Arc::new(crate::runtime::channel::ChannelRegistry::new());
     let now = crate::util::now_unix_ms();
     registry
-        .install("channel-1", PHONE, "grant-1".into(), Arc::clone(&channel), now)
+        .install(
+            "channel-1",
+            PHONE,
+            "grant-1".into(),
+            Arc::clone(&channel),
+            now,
+        )
         .unwrap();
     let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
     registry

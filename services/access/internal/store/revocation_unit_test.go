@@ -22,7 +22,7 @@ func TestRevocationScopeFreezesGenerationsAndConnections(t *testing.T) {
 			RevocationGeneration: 4, DeviceRevocationGeneration: 5,
 			Connections: []ScopeConnection{connection},
 		}},
-		HostConnections:   []ScopeConnection{hostConnection},
+		HostConnections:      []ScopeConnection{hostConnection},
 		EnrollmentSuperseded: true,
 	}
 	frozen := scope.Frozen()

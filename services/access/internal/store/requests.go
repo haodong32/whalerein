@@ -362,7 +362,7 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		           AND r.revocation_generation = g.revocation_generation
 		           AND r.device_revocation_generation = d.revocation_generation, false)
 		           OR (g.host_id IS NULL AND COALESCE(r.device_session_id, '') <> ''
-		               AND ` + sessionFallbackRequestStampSQL + `)),
+		               AND `+sessionFallbackRequestStampSQL+`)),
 		       COALESCE(r.bodies_cleared, false),
 		       COALESCE(r.result_limit_bytes IS NOT NULL
 		           AND octet_length(r.result_body) <= r.result_limit_bytes, false),
