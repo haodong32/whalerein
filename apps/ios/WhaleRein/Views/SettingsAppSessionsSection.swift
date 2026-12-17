@@ -11,27 +11,50 @@ struct SettingsAppSessionsSection: View {
     @ViewBuilder
     var body: some View {
         Section(L10n.settingsAppSessionsTitle.key) {
-            ForEach(model.sessions) { session in
-                appSessionRow(session, model: model)
-            }
-            if model.sessions.isEmpty {
-                Text(
-                    model.sessionsError != nil
-                        ? L10n.settingsAppSessionsUnavailable.key
-                        : L10n.settingsAppSessionsEmpty.key
-                )
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("settings.appSessions.empty")
+            switch model.sessionsPresentation {
+            case .loading:
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(L10n.commonLoading.key)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("settings.appSessions.loading")
+            case .empty:
+                Text(L10n.settingsAppSessionsEmpty.key)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.appSessions.empty")
+            case .failed(let code):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.settingsAppSessionsUnavailable.key)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text(L10nKey.errorKey(for: code).key)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    Button(L10n.commonRetry.key) {
+                        Task { await model.loadSessions() }
+                    }
+                    .disabled(model.isBusy)
+                    .accessibilityIdentifier("settings.appSessions.retry")
+                }
+                .accessibilityIdentifier("settings.appSessions.error")
+            case .list(let sessions):
+                ForEach(sessions) { session in
+                    appSessionRow(session, model: model)
+                }
             }
 
-            Button(role: .destructive) {
-                pendingScope = .all
-            } label: {
-                Text(L10n.settingsAppSessionsRevokeAll.key)
+            if !model.sessions.isEmpty {
+                Button(role: .destructive) {
+                    pendingScope = .all
+                } label: {
+                    Text(L10n.settingsAppSessionsRevokeAll.key)
+                }
+                .disabled(model.isBusy)
+                .accessibilityIdentifier("settings.appSession.revokeAll")
             }
-            .disabled(model.isBusy || model.sessions.isEmpty)
-            .accessibilityIdentifier("settings.appSession.revokeAll")
 
             if model.revokingScope != nil {
                 ProgressView()
@@ -43,22 +66,17 @@ struct SettingsAppSessionsSection: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.appSession.revocation")
             }
-            if let error = model.sessionsError {
+            if let error = model.revocationError {
                 Text(L10nKey.errorKey(for: error).key)
                     .font(.footnote)
                     .foregroundStyle(.red)
-                    .accessibilityIdentifier("settings.appSessions.error")
+                    .accessibilityIdentifier("settings.appSessions.revokeError")
             }
             if let statusKey = model.statusKey {
                 Text(statusKey.key)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.appSession.status")
-            }
-        }
-        .task {
-            if model.state.sessions == .idle {
-                await model.loadSessions()
             }
         }
         .alert(

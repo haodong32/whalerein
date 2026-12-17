@@ -440,6 +440,27 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsExportDiagnostics = "settings.exportDiagnostics"
     case sessionsCollapseFolder = "sessions.folder.collapse"
     case sessionsExpandFolder = "sessions.folder.expand"
+    case conversationMessageSelectText = "conversation.message.selectText"
+    case conversationWorkCollapse = "conversation.working.collapse"
+    case conversationWorkExpand = "conversation.working.expand"
+    case conversationQuestionWaiting = "conversation.question.waiting"
+    case conversationQuestionAnswered = "conversation.question.answered"
+    case conversationQuestionCancelled = "conversation.question.cancelled"
+    case conversationQuestionNotSelected = "conversation.question.notSelected"
+    case conversationToolFallback = "conversation.tool.fallback"
+}
+
+extension L10nKey {
+    /// Localized label for the Settings account "Environment" row. Kept in the
+    /// key space so views never hardcode English environment names.
+    static func settingsEnvironmentKey(for environment: AppCloudEnvironment?) -> L10nKey {
+        switch environment {
+        case .production: return .serviceCloudProduction
+        case .staging: return .serviceCloudStaging
+        case .local: return .serviceCloudLocal
+        case nil: return .serviceStandalone
+        }
+    }
 }
 
 enum L10n {
@@ -823,4 +844,16 @@ extension L10n {
     static let settingsDiagnosticsTitle = L10nKey.settingsDiagnosticsTitle
     static let settingsDiagnosticsBody = L10nKey.settingsDiagnosticsBody
     static let settingsDiagnosticsOpen = L10nKey.settingsDiagnosticsOpen
+}
+
+// Transcript actions and question/tool presentation strings.
+extension L10n {
+    static let conversationMessageSelectText = L10nKey.conversationMessageSelectText
+    static let conversationWorkCollapse = L10nKey.conversationWorkCollapse
+    static let conversationWorkExpand = L10nKey.conversationWorkExpand
+    static let conversationQuestionWaiting = L10nKey.conversationQuestionWaiting
+    static let conversationQuestionAnswered = L10nKey.conversationQuestionAnswered
+    static let conversationQuestionCancelled = L10nKey.conversationQuestionCancelled
+    static let conversationQuestionNotSelected = L10nKey.conversationQuestionNotSelected
+    static let conversationToolFallback = L10nKey.conversationToolFallback
 }

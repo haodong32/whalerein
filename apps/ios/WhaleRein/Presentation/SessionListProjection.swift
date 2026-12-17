@@ -21,6 +21,39 @@ struct AgentSessionSection: Identifiable, Equatable {
     let folders: [SessionFolderGroup]
 }
 
+/// Section composition for the workbench list.
+enum SessionListSections {
+    /// Grouped sections shown alongside the pinned active section. Recent mode
+    /// removes pinned IDs from its rows; Projects mode must remove them from
+    /// the Agent/folder groups for the same one-row-per-session invariant.
+    static func grouped(
+        _ sections: [AgentSessionSection],
+        pinnedSessionIds: Set<String>
+    ) -> [AgentSessionSection] {
+        guard !pinnedSessionIds.isEmpty else { return sections }
+        return sections.compactMap { section in
+            let folders = section.folders.compactMap { folder -> SessionFolderGroup? in
+                let sessions = folder.sessions.filter { !pinnedSessionIds.contains($0.sessionId) }
+                guard !sessions.isEmpty else { return nil }
+                return SessionFolderGroup(
+                    id: folder.id,
+                    name: folder.name,
+                    path: folder.path,
+                    sessions: sessions
+                )
+            }
+            guard !folders.isEmpty else { return nil }
+            return AgentSessionSection(
+                id: section.id,
+                agentId: section.agentId,
+                name: section.name,
+                isOnline: section.isOnline,
+                folders: folders
+            )
+        }
+    }
+}
+
 extension AppStateBridge {
     /// Agent-first sections with folder disclosure groups, online Agents first.
     var agentSessionSections: [AgentSessionSection] {

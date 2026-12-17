@@ -32,6 +32,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 accountGroup
+                appSessionsGroup
                 computersGroup
                 reasoningGroup
                 deliveryGroup
@@ -80,8 +81,19 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.confirm")
             }
+            .task(id: account.map { ObjectIdentifier($0) }) {
+                await account?.load()
+            }
         }
     }
+
+    @ViewBuilder
+    private var appSessionsGroup: some View {
+        if let account, account.showsAppSessions {
+            SettingsAppSessionsSection(model: account)
+        }
+    }
+
     private var accountGroup: some View {
         Section(L10n.settingsAccountGroup.key) {
             LabeledContent(L10n.settingsStatusAccount.key) {
@@ -90,8 +102,15 @@ struct SettingsView: View {
                     .accessibilityIdentifier("settings.cloudAccount")
             }
             LabeledContent(L10n.settingsAccountEnvironment.key) {
-                Text(verbatim: environmentLabel)
+                Text(environmentLabel.key)
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.account.environment")
+            }
+            if let statusError = account?.statusError {
+                Text(L10nKey.errorKey(for: statusError).key)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("settings.account.statusError")
             }
             if cloud?.logoutPending == true {
                 Text(L10n.cloudSignOutPending.key)
@@ -278,16 +297,11 @@ struct SettingsView: View {
             }
         }
     }
-    private var environmentLabel: String {
+    private var environmentLabel: L10nKey {
         guard let instance = serviceSelection.activeInstance else {
-            return L10n.settingsStatusUnavailable.string
+            return .settingsStatusUnavailable
         }
-        switch instance.environment {
-        case .production: return "Production"
-        case .staging: return "Staging"
-        case .local: return "Local"
-        case nil: return L10n.serviceStandalone.string
-        }
+        return L10nKey.settingsEnvironmentKey(for: instance.environment)
     }
     private var runtimeMarker: RuntimeContextMarker {
         RuntimeContextMarker(

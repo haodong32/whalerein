@@ -51,7 +51,7 @@ struct MessageRowView: View {
                 Button {
                     showsSelectText = true
                 } label: {
-                    Label("选择文本", systemImage: "text.cursor")
+                    Label(L10n.conversationMessageSelectText.key, systemImage: "text.cursor")
                 }
             }
         }
@@ -64,7 +64,7 @@ struct MessageRowView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
                 }
-                .navigationTitle("选择文本")
+                .navigationTitle(L10n.conversationMessageSelectText.key)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -430,7 +430,7 @@ private struct CollapsibleReasoningStep: View {
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     if trimmed.count > 100 || trimmed.contains("\n") {
-                        Text(isExpanded ? "收起" : "展开")
+                        Text(isExpanded ? L10n.conversationWorkCollapse.key : L10n.conversationWorkExpand.key)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.tertiary)
                     }
@@ -526,18 +526,20 @@ struct ToolLine: View {
             let title: String
             switch state {
             case .preparing, .running:
-                title = "等待回答"
+                title = L10n.conversationQuestionWaiting.string
             case .succeeded:
-                title = "已回答"
+                title = L10n.conversationQuestionAnswered.string
             case .failed, .interrupted, .abandoned, .unknown:
-                title = "已取消"
+                title = L10n.conversationQuestionCancelled.string
             }
             return hasUsefulSummary ? "\(title) · \(trimmedSummary)" : title
         }
         if hasUsefulSummary {
             return trimmedName.isEmpty ? trimmedSummary : "\(trimmedName) · \(trimmedSummary)"
         }
-        return trimmedName.isEmpty ? (callId.isEmpty ? "Tool" : callId) : trimmedName
+        return trimmedName.isEmpty
+            ? (callId.isEmpty ? L10n.conversationToolFallback.string : callId)
+            : trimmedName
     }
 
     var body: some View {
@@ -600,7 +602,7 @@ struct ToolLine: View {
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                 } else if item.selected.isEmpty {
-                                    Text("未选择")
+                                    Text(L10n.conversationQuestionNotSelected.key)
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                 }

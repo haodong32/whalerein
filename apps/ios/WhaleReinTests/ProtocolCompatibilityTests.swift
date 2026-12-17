@@ -15,6 +15,14 @@ struct ProtocolCompatibilityTests {
         #expect(AppStateBridge.appErrorCode(.unsupported) == .unsupportedCapability)
     }
 
+    @Test("AppStateBridge keeps selection, rate-limit, quota, and digest classifications")
+    func errorSurfaceMappings() {
+        #expect(AppStateBridge.appErrorCode(.selectionRequired) == .invalidInput)
+        #expect(AppStateBridge.appErrorCode(.rateLimited) == .quotaExhausted)
+        #expect(AppStateBridge.appErrorCode(.quotaExhausted) == .quotaExhausted)
+        #expect(AppStateBridge.appErrorCode(.approvalDigestMismatch) == .staleApproval)
+    }
+
     @Test("session row accessibility labels include the Host identity")
     func sessionAccessibilityLabelIncludesHost() {
         let label = SessionAccessibility.rowLabel(
