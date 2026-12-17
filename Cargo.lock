@@ -6502,6 +6502,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "whalerein-endpoint",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -6547,6 +6548,7 @@ dependencies = [
  "webpki-roots 1.0.11",
  "whalerein-cloud-account",
  "whalerein-crypto",
+ "whalerein-endpoint",
  "whalerein-proto",
  "zeroize",
 ]
@@ -6568,6 +6570,14 @@ dependencies = [
  "whalerein-proto",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "whalerein-endpoint"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -6605,6 +6615,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "whalerein-crypto",
+ "whalerein-endpoint",
  "whalerein-hub",
  "whalerein-proto",
  "windows-sys 0.61.2",
@@ -6641,6 +6652,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "whalerein-cloud-account",
+ "whalerein-endpoint",
  "whalerein-hub",
  "whalerein-hub-codex",
  "whalerein-hub-dsh",

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use whalerein_endpoint::LoopbackHttp;
 
 use super::{CoreError, CoreResult};
 
@@ -49,6 +50,54 @@ pub struct PersistedConfig {
     /// persisted Access route back.
     #[serde(default)]
     pub route_generation: u64,
+}
+
+/// Parse and validate one persisted Access URL.
+///
+/// Malformed raw authorities (hostless, backslash, control/whitespace,
+/// userinfo) are rejected before `Url` normalization can turn them into a
+/// different host by the shared endpoint grammar. A loopback HTTP deployment
+/// is accepted; other HTTP origins must use HTTPS. A path-bearing HTTP base is
+/// only meaningful when an explicit WebSocket endpoint is also configured
+/// because the derived endpoint always uses `/v1/ws`.
+pub(crate) fn persisted_access_url(value: &str) -> CoreResult<url::Url> {
+    if value.is_empty() || value.len() > 2048 {
+        return Err(CoreError::Config("invalid Access URL".into()));
+    }
+    let parsed = whalerein_endpoint::parse_raw(value)
+        .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
+    whalerein_endpoint::validate_origin_url(&parsed, LoopbackHttp::Aliases)
+        .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
+    Ok(parsed)
+}
+
+/// Parse one Access origin used by Central route/pairing authority checks.
+pub(crate) fn access_origin(value: &str) -> CoreResult<url::Url> {
+    let parsed = persisted_access_url(value)?;
+    whalerein_endpoint::require_root_path(&parsed)
+        .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
+    Ok(whalerein_endpoint::canonical_origin(parsed))
+}
+
+/// Whether two persisted/route Access URLs name the same origin.
+///
+/// Scheme, host and port are compared through the shared endpoint grammar, so
+/// a missing trailing slash, default port, host case or self-hosted base path
+/// does not look like another region.
+pub(crate) fn same_access_origin(left: &str, right: &str) -> bool {
+    whalerein_endpoint::same_origin(left, right)
+}
+
+/// Canonical WebSocket endpoint form persisted from a route or pairing.
+pub(crate) fn canonical_ws_url(value: &str) -> CoreResult<String> {
+    whalerein_endpoint::normalized_websocket_url(value)
+        .map(|endpoint| endpoint.to_string())
+        .map_err(|_| CoreError::Config("invalid WebSocket URL".into()))
+}
+
+/// Whether two WebSocket endpoint spellings resolve to the same endpoint.
+pub(crate) fn same_ws_endpoint(left: &str, right: &str) -> bool {
+    whalerein_endpoint::same_websocket_endpoint(left, right)
 }
 
 impl PersistedConfig {
@@ -142,16 +191,8 @@ impl PersistedConfig {
                 "invalid additional Host grant identity".into(),
             ));
         }
-        let url = url::Url::parse(&self.access_url)
-            .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
-        if !matches!(url.scheme(), "https" | "http")
-            || url.host_str().is_none()
-            || url.port() == Some(0)
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
+        let access = persisted_access_url(&self.access_url)?;
+        if self.ws_url.is_none() && access.path() != "/" {
             return Err(CoreError::Config("invalid Access URL".into()));
         }
         if let Some(ws) = &self.ws_url {
@@ -377,6 +418,61 @@ mod tests {
         let mut value = config(Path::new("."));
         value.access_url = "https://access.test:0".into();
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_path_bearing_access_urls() {
+        let mut value = config(Path::new("."));
+        for rejected in [
+            "",
+            "not a url",
+            "ftp://access.test",
+            "https://",
+            "https:///app.whalerein.com",
+            "https://\\app.whalerein.com",
+            "https://\\@evil.example",
+            "https://app.whalerein.com\\@evil.example",
+            "https://app.whalerein.com\\base",
+            "https://app.whalerein.com@evil.example",
+            "https://app.whalerein.com\t",
+            "https://app.whalerein.com\n",
+            "https://access.test/base",
+            "https://access.test//",
+            "https://access.test?x=1",
+            "https://access.test#frag",
+            "http://app.whalerein.com",
+        ] {
+            value.access_url = rejected.into();
+            assert!(
+                value.validate().is_err(),
+                "accepted invalid Access URL {rejected:?}"
+            );
+        }
+        for accepted in [
+            "https://access.test",
+            "https://access.test/",
+            "https://access.test:8443",
+            "https://access.test:443",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            value.access_url = accepted.into();
+            assert!(
+                value.validate().is_ok(),
+                "rejected valid Access URL {accepted:?}"
+            );
+        }
+        // A self-hosted HTTP base path is allowed with an explicit WebSocket
+        // endpoint; without one the derived endpoint would silently drop it.
+        value.ws_url = Some("wss://access.test/v1/ws".into());
+        for accepted in ["https://access.test/base", "http://127.0.0.1:8080/base"] {
+            value.access_url = accepted.into();
+            assert!(
+                value.validate().is_ok(),
+                "rejected path-bearing Access URL with explicit ws {accepted:?}"
+            );
+        }
     }
 
     #[test]

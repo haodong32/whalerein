@@ -9,22 +9,29 @@ use super::{Core, CoreError, CoreResult};
 fn apply_route(
     latest: &mut crate::api::config::PersistedConfig,
     route: &crate::route::HostRoute,
-) -> bool {
+) -> CoreResult<bool> {
     if route.route_generation < latest.route_generation {
-        return false;
+        return Ok(false);
     }
-    let target_ws = (!route.ws_url.is_empty()).then(|| route.ws_url.clone());
-    let same_https =
-        latest.access_url.trim_end_matches('/') == route.https_url.trim_end_matches('/');
-    let same_ws = latest.ws_url == target_ws;
+    let target_access = crate::api::config::access_origin(&route.https_url)?;
+    let target_access = target_access.to_string();
+    let target_ws = (!route.ws_url.is_empty())
+        .then(|| crate::api::config::canonical_ws_url(&route.ws_url))
+        .transpose()?;
+    let same_https = crate::api::config::same_access_origin(&latest.access_url, &target_access);
+    let same_ws = match (latest.ws_url.as_deref(), target_ws.as_deref()) {
+        (None, None) => true,
+        (Some(left), Some(right)) => crate::api::config::same_ws_endpoint(left, right),
+        _ => false,
+    };
     if same_https && same_ws {
         latest.route_generation = latest.route_generation.max(route.route_generation);
-        return false;
+        return Ok(false);
     }
-    latest.access_url = route.https_url.clone();
+    latest.access_url = target_access;
     latest.ws_url = target_ws;
     latest.route_generation = route.route_generation;
-    true
+    Ok(true)
 }
 
 impl Core {
@@ -136,7 +143,7 @@ impl Core {
             return Ok(false);
         };
         let previous_generation = latest.route_generation;
-        let changed = apply_route(&mut latest, &route);
+        let changed = apply_route(&mut latest, &route)?;
         if !changed && latest.route_generation == previous_generation {
             return Ok(false);
         }
@@ -287,10 +294,7 @@ mod tests {
         latest.ws_url = Some("wss://new/v1/ws".into());
         let host_id = latest.host_id.clone();
         let device_id = latest.device_id.clone();
-        assert!(!apply_route(
-            &mut latest,
-            &route(8, "https://old/", "wss://old/v1/ws")
-        ));
+        assert!(!apply_route(&mut latest, &route(8, "https://old/", "wss://old/v1/ws")).unwrap());
         assert_eq!(latest.access_url, "https://new/");
         assert_eq!(latest.ws_url.as_deref(), Some("wss://new/v1/ws"));
         assert_eq!(latest.route_generation, 9);
@@ -303,10 +307,7 @@ mod tests {
     fn a_newer_route_generation_patches_only_route_fields() {
         let mut latest = config();
         latest.host_grant_id = Some("grant-1".into());
-        assert!(apply_route(
-            &mut latest,
-            &route(10, "https://b/", "wss://b/v1/ws")
-        ));
+        assert!(apply_route(&mut latest, &route(10, "https://b/", "wss://b/v1/ws")).unwrap());
         assert_eq!(latest.access_url, "https://b/");
         assert_eq!(latest.ws_url.as_deref(), Some("wss://b/v1/ws"));
         assert_eq!(latest.route_generation, 10);
@@ -314,20 +315,45 @@ mod tests {
         assert_eq!(latest.host_id, "h-1");
         assert_eq!(latest.device_id, "d-1");
         // The same generation with the same endpoints is not another migration.
-        assert!(!apply_route(
-            &mut latest,
-            &route(10, "https://b/", "wss://b/v1/ws")
-        ));
+        assert!(!apply_route(&mut latest, &route(10, "https://b/", "wss://b/v1/ws")).unwrap());
     }
 
     #[test]
     fn a_newer_generation_with_identical_endpoints_still_advances_the_fence() {
         let mut latest = config();
         latest.route_generation = 3;
-        assert!(!apply_route(&mut latest, &route(4, "https://a/", "")));
+        assert!(!apply_route(&mut latest, &route(4, "https://a/", "")).unwrap());
         assert_eq!(
             latest.route_generation, 4,
             "an older generation must not win a later refresh"
         );
+    }
+
+    #[test]
+    fn route_origins_are_normalized_and_slashless_endpoints_are_equivalent() {
+        let mut latest = config();
+        assert!(apply_route(&mut latest, &route(5, "https://b", "wss://b")).unwrap());
+        assert_eq!(latest.access_url, "https://b/");
+        assert_eq!(latest.ws_url.as_deref(), Some("wss://b/v1/ws"));
+        assert_eq!(latest.route_generation, 5);
+
+        // Equivalent spellings are not a route migration and keep the fence.
+        assert!(!apply_route(&mut latest, &route(5, "https://b/", "wss://b/v1/ws")).unwrap());
+        assert_eq!(latest.access_url, "https://b/");
+        assert_eq!(latest.route_generation, 5);
+
+        // A legacy slashless persisted origin still compares against the
+        // normalized advertised route without a false migration.
+        let mut legacy = config();
+        legacy.access_url = "https://a".into();
+        legacy.route_generation = 4;
+        assert!(!apply_route(&mut legacy, &route(5, "https://a/", "")).unwrap());
+        assert_eq!(legacy.route_generation, 5);
+
+        // A path-bearing advertised route is not a valid Access origin.
+        let mut latest = config();
+        assert!(apply_route(&mut latest, &route(6, "https://b/base", "wss://b")).is_err());
+        assert_eq!(latest.access_url, "https://a/");
+        assert_eq!(latest.route_generation, 0);
     }
 }

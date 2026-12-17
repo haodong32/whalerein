@@ -897,7 +897,7 @@ fn signed_headers_accept_the_matching_part_length_and_refuse_unsafe_values() {
 }
 
 #[test]
-fn object_transport_reasons_keep_their_numeric_codes() {
+fn request_scoped_object_reasons_keep_their_numeric_codes() {
     for (status, code, reason, expected) in [
         (
             409,
@@ -912,9 +912,57 @@ fn object_transport_reasons_keep_their_numeric_codes() {
             ErrorCode::Conflict,
         ),
         (
+            409,
+            ErrorCode::Conflict,
+            "wrong_owner_path",
+            ErrorCode::Conflict,
+        ),
+        (
+            429,
+            ErrorCode::RateLimited,
+            "quota_exceeded",
+            ErrorCode::RateLimited,
+        ),
+        (
+            429,
+            ErrorCode::RateLimited,
+            "too_many_inflight_objects",
+            ErrorCode::RateLimited,
+        ),
+        (
+            429,
+            ErrorCode::RateLimited,
+            "fence_rate_limited",
+            ErrorCode::RateLimited,
+        ),
+        (
+            429,
+            ErrorCode::RateLimited,
+            "verify_rate_limited",
+            ErrorCode::RateLimited,
+        ),
+        (
+            429,
+            ErrorCode::RateLimited,
+            "admission_limit",
+            ErrorCode::RateLimited,
+        ),
+        (
             503,
             ErrorCode::Unavailable,
             "provider_unavailable",
+            ErrorCode::Unavailable,
+        ),
+        (
+            503,
+            ErrorCode::Unavailable,
+            "storage_pressure",
+            ErrorCode::Unavailable,
+        ),
+        (
+            503,
+            ErrorCode::Unavailable,
+            "verification_pending",
             ErrorCode::Unavailable,
         ),
     ] {
@@ -928,8 +976,67 @@ fn object_transport_reasons_keep_their_numeric_codes() {
             reset_at: None,
             retry_after_ms: None,
         };
-        assert!(error.terminal_authority_reason().is_none());
+        assert!(
+            error.terminal_authority_reason().is_none(),
+            "{reason} must stay request-scoped"
+        );
         let mapped = crate::api::CoreError::from(error);
         assert_eq!(mapped.code(), error_code_name(expected), "{reason}");
+        assert_eq!(
+            mapped.exit_code(),
+            crate::api::error_code_exit_code(expected),
+            "{reason}"
+        );
+        assert_eq!(
+            mapped.action(),
+            crate::api::error_code_action(expected),
+            "{reason}"
+        );
+        assert!(!mapped.device_authorization_lost(), "{reason}");
     }
+}
+
+#[test]
+fn authority_reasons_remain_the_only_terminal_closure() {
+    for reason in TERMINAL_AUTHORITY_REASONS {
+        let (status, code) = if reason == "authority_unavailable" {
+            (503, ErrorCode::Unavailable)
+        } else {
+            (403, ErrorCode::Forbidden)
+        };
+        let error = AccessError {
+            kind: AccessErrorKind::Http,
+            status: Some(status),
+            code: Some(code),
+            message: "denied".into(),
+            reason: reason.into(),
+            meter: None,
+            reset_at: None,
+            retry_after_ms: None,
+        };
+        assert_eq!(error.terminal_authority_reason(), Some(reason));
+        let mapped = crate::api::CoreError::from(error);
+        assert!(
+            matches!(&mapped, crate::api::CoreError::AuthorityClosed(actual) if actual == reason),
+            "{reason} mapped to {mapped:?}"
+        );
+        assert_eq!(mapped.exit_code(), 4, "{reason}");
+        assert_eq!(mapped.action(), "reauth", "{reason}");
+    }
+    // A request-scoped reason on an otherwise forbidden response is not an
+    // authority closure; only the documented terminal reasons are.
+    let error = AccessError {
+        kind: AccessErrorKind::Http,
+        status: Some(403),
+        code: Some(ErrorCode::Forbidden),
+        message: "denied".into(),
+        reason: "wrong_owner_path".into(),
+        meter: None,
+        reset_at: None,
+        retry_after_ms: None,
+    };
+    assert!(error.terminal_authority_reason().is_none());
+    let mapped = crate::api::CoreError::from(error);
+    assert_eq!(mapped.code(), "forbidden");
+    assert!(!matches!(mapped, crate::api::CoreError::AuthorityClosed(_)));
 }

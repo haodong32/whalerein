@@ -16,9 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use chacha20poly1305::aead::Payload as AeadPayload;
-#[cfg(test)]
+use chacha20poly1305::aead::{Aead, KeyInit, Payload as AeadPayload};
 use chacha20poly1305::ChaCha20Poly1305;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,10 +24,10 @@ use tokio::sync::Notify;
 use whalerein_crypto::attachment_stream::FrameDecryptor;
 use whalerein_proto::{
     request_payload, response_payload, ErrorCode, IdKind, OpenAttachment, OpenAttachmentResult,
-    RequestPayload, ResponsePayload,
+    PayloadReference, RequestPayload, ResponsePayload,
 };
 
-use crate::access::RelayObjectStreamError;
+use crate::access::{AccessClient, RelayObjectStreamError};
 use crate::api::{Cancellation, Core, CoreError, CoreResult};
 use crate::diagnostics::journal::DiagnosticKind;
 use crate::session::SessionKey;
@@ -636,7 +634,12 @@ fn validate_metadata(
         .object
         .as_ref()
         .ok_or_else(|| CoreError::Security("attachment object from the Host is missing".into()))?;
-    if object.key.len() != 32 || object.nonce.len() != 7 {
+    if object.key.len() != 32
+        || !matches!(
+            object.nonce.len(),
+            STREAM_NONCE_BYTES | LEGACY_OBJECT_NONCE_BYTES
+        )
+    {
         return Err(CoreError::Security(
             "attachment object key material is invalid".into(),
         ));
@@ -649,6 +652,11 @@ fn validate_metadata(
     if object.object.is_none() {
         return Err(CoreError::Security(
             "attachment object reference is missing".into(),
+        ));
+    }
+    if metadata.size != 0 && metadata.size != object.plaintext_bytes {
+        return Err(digest_mismatch(
+            "attachment metadata declared size does not match the object plaintext length",
         ));
     }
     if metadata.expires_at_unix_ms <= 0 {
@@ -685,6 +693,17 @@ fn attachment_stream_aad(nonce: &[u8], plaintext_bytes: u64) -> Vec<u8> {
     )
     .into_bytes()
 }
+
+fn attachment_legacy_aad(attachment_ref: &str, plaintext_bytes: u64) -> Vec<u8> {
+    format!("whalerein/attachment/v2|{attachment_ref}|{plaintext_bytes}").into_bytes()
+}
+
+/// Nonce length for the current fragmented STREAM object profile.
+const STREAM_NONCE_BYTES: usize = 7;
+/// Nonce length for the legacy whole-object profile.
+const LEGACY_OBJECT_NONCE_BYTES: usize = 12;
+/// ChaCha20-Poly1305 tag bytes in the legacy whole-object profile.
+const LEGACY_OBJECT_TAG_BYTES: usize = 16;
 
 /// STREAM AEAD tag bytes appended to every frame ciphertext.
 const STREAM_FRAME_TAG_BYTES: usize = 16;
@@ -873,10 +892,115 @@ impl FrameReader {
     }
 }
 
+/// Decode one legacy whole-object attachment profile record.
+///
+/// The legacy profile uses a 12-byte nonce, one ChaCha20-Poly1305 record over
+/// the whole ciphertext and the v2 AAD. It is selected only by a 12-byte nonce
+/// on a required `AttachmentObject`.
+fn decode_legacy_attachment_object(
+    key: &[u8],
+    nonce: &[u8],
+    attachment_ref: &str,
+    ciphertext: &[u8],
+    expected_plaintext_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    let key: [u8; 32] = key
+        .try_into()
+        .map_err(|_| CoreError::Security("attachment object key is invalid".into()))?;
+    let nonce: [u8; LEGACY_OBJECT_NONCE_BYTES] = nonce
+        .try_into()
+        .map_err(|_| CoreError::Security("attachment object nonce is invalid".into()))?;
+    let expected_ciphertext_bytes = expected_plaintext_bytes
+        .checked_add(LEGACY_OBJECT_TAG_BYTES as u64)
+        .ok_or_else(|| {
+            digest_mismatch("attachment object length does not match the declared size")
+        })?;
+    if (ciphertext.len() as u64) < expected_ciphertext_bytes {
+        return Err(digest_mismatch("attachment object ciphertext is truncated"));
+    }
+    if (ciphertext.len() as u64) > expected_ciphertext_bytes {
+        return Err(digest_mismatch("attachment object has trailing ciphertext"));
+    }
+    let aad = attachment_legacy_aad(attachment_ref, expected_plaintext_bytes);
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let plaintext = cipher
+        .decrypt(
+            (&nonce).into(),
+            AeadPayload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::Security("attachment object authentication failed".into()))?;
+    if plaintext.len() as u64 != expected_plaintext_bytes {
+        return Err(digest_mismatch(
+            "attachment object length does not match the declared size",
+        ));
+    }
+    Ok(plaintext)
+}
+
 /// How one bounded relay-object read ended.
-enum StreamEnd {
-    Done(Result<(), RelayObjectStreamError>),
+enum AttachmentReadOutcome {
+    Finished,
     TimedOut,
+}
+
+/// Drive one relay-object read under the transfer's cancellation, idle and
+/// overall deadlines. Sink and Access failures map to the same Core errors the
+/// transfer surfaces; timeouts are returned for the caller's diagnostics.
+async fn read_attachment_object_stream<F>(
+    client: &AccessClient,
+    reference: &PayloadReference,
+    cancellation: &Cancellation,
+    policy: &EffectivePolicy,
+    overall_deadline: Instant,
+    last_activity: &Arc<Mutex<Instant>>,
+    mut sink: F,
+) -> CoreResult<AttachmentReadOutcome>
+where
+    F: FnMut(&[u8]) -> CoreResult<()>,
+{
+    let stream = client.stream_relay_object(reference, |chunk| {
+        if cancellation.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        sink(chunk)?;
+        *last_activity.lock().expect("attachment activity mutex") = Instant::now();
+        Ok(())
+    });
+    tokio::pin!(stream);
+    loop {
+        let now = Instant::now();
+        if now >= overall_deadline {
+            return Ok(AttachmentReadOutcome::TimedOut);
+        }
+        let idle_at = (*last_activity.lock().expect("attachment activity mutex") + policy.idle)
+            .min(overall_deadline);
+        tokio::select! {
+            _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle_at)) => {
+                let now = Instant::now();
+                if now >= overall_deadline {
+                    return Ok(AttachmentReadOutcome::TimedOut);
+                }
+                if now.duration_since(
+                    *last_activity
+                        .lock()
+                        .expect("attachment activity mutex"),
+                ) >= policy.idle {
+                    return Ok(AttachmentReadOutcome::TimedOut);
+                }
+            }
+            result = &mut stream => {
+                return match result {
+                    Ok(()) => Ok(AttachmentReadOutcome::Finished),
+                    Err(RelayObjectStreamError::Sink(error)) => Err(error),
+                    Err(RelayObjectStreamError::Access(error)) => Err(relay_error(error)),
+                };
+            }
+        }
+    }
 }
 
 impl Core {
@@ -1117,19 +1241,6 @@ impl Core {
         let effective_total = if metadata.size == 0 {
             object.plaintext_bytes
         } else {
-            if object.plaintext_bytes != metadata.size {
-                let error =
-                    digest_mismatch("attachment object length does not match the declared size");
-                self.attachment_diagnostic(
-                    "download_admission",
-                    "failed",
-                    Some(code_for(&error)),
-                    metadata.size,
-                    None,
-                    None,
-                );
-                return Err(error);
-            }
             metadata.size
         };
         self.attachment_diagnostic(
@@ -1273,7 +1384,66 @@ impl Core {
             .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
         let expected_sha = object.plaintext_sha256.clone();
         let client = self.access_client().await?;
-        let (received, parts, digest) = {
+        // The nonce length selects the object profile. A 12-byte nonce is the
+        // legacy whole-object v2 compatibility profile; anything else that
+        // passed validation is the current 7-byte STREAM v4 profile.
+        let (received, parts, digest) = if object.nonce.len() == LEGACY_OBJECT_NONCE_BYTES {
+            let expected_ciphertext_bytes = effective_total
+                .checked_add(LEGACY_OBJECT_TAG_BYTES as u64)
+                .ok_or_else(|| {
+                    digest_mismatch("attachment object length does not match the declared size")
+                })?;
+            if reference.ciphertext_bytes != expected_ciphertext_bytes {
+                return Err(digest_mismatch(
+                    "attachment object length does not match the declared size",
+                ));
+            }
+            let mut ciphertext = Vec::new();
+            let chunk_bound = usize::try_from(policy.chunk).unwrap_or(usize::MAX).max(1);
+            let last_activity = Arc::new(Mutex::new(Instant::now()));
+            let outcome = read_attachment_object_stream(
+                &client,
+                &reference,
+                cancellation,
+                &policy,
+                policy_overall_deadline,
+                &last_activity,
+                |chunk| {
+                    for part in chunk.chunks(chunk_bound) {
+                        ciphertext.extend_from_slice(part);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            if matches!(outcome, AttachmentReadOutcome::TimedOut) {
+                let error = CoreError::Timeout;
+                self.attachment_diagnostic(
+                    "download_verify",
+                    "failed",
+                    Some("timeout"),
+                    0,
+                    Some(duration_ms(policy.overall)),
+                    None,
+                );
+                return Err(error);
+            }
+            let plaintext = decode_legacy_attachment_object(
+                &object.key,
+                &object.nonce,
+                &request.reference.attachment_ref,
+                &ciphertext,
+                effective_total,
+            )?;
+            staging.write_all(&plaintext)?;
+            let received = plaintext.len() as u64;
+            progress(DownloadProgress {
+                received,
+                total: effective_total,
+            });
+            let digest: [u8; 32] = Sha256::digest(&plaintext).into();
+            (received, 1u32, digest)
+        } else {
             let aad = attachment_stream_aad(&object.nonce, effective_total);
             let mut reader = FrameReader::new(
                 &object.key,
@@ -1288,12 +1458,14 @@ impl Core {
             // effective chunk is applied as the per-read bound: each network
             // chunk is split before it reaches the frame decoder.
             let chunk_bound = usize::try_from(policy.chunk).unwrap_or(usize::MAX).max(1);
-            let outcome = {
-                let activity = last_activity.clone();
-                let stream = client.stream_relay_object(&reference, |chunk| {
-                    if cancellation.is_cancelled() {
-                        return Err(CoreError::Cancelled);
-                    }
+            let outcome = read_attachment_object_stream(
+                &client,
+                &reference,
+                cancellation,
+                &policy,
+                policy_overall_deadline,
+                &last_activity,
+                |chunk| {
                     for part in chunk.chunks(chunk_bound) {
                         reader.feed(part, &mut |plaintext| {
                             if plaintext.is_empty() {
@@ -1316,56 +1488,21 @@ impl Core {
                             Ok(())
                         })?;
                     }
-                    *activity.lock().expect("attachment activity mutex") = Instant::now();
                     Ok(())
-                });
-                tokio::pin!(stream);
-                loop {
-                    let now = Instant::now();
-                    if now >= policy_overall_deadline {
-                        break StreamEnd::TimedOut;
-                    }
-                    let idle_at = (*last_activity.lock().expect("attachment activity mutex")
-                        + policy.idle)
-                        .min(policy_overall_deadline);
-                    tokio::select! {
-                        _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle_at)) => {
-                            let now = Instant::now();
-                            if now >= policy_overall_deadline {
-                                break StreamEnd::TimedOut;
-                            }
-                            if now.duration_since(
-                                *last_activity.lock().expect("attachment activity mutex"),
-                            ) >= policy.idle
-                            {
-                                break StreamEnd::TimedOut;
-                            }
-                        }
-                        result = &mut stream => break StreamEnd::Done(result),
-                    }
-                }
-            };
-            match outcome {
-                StreamEnd::TimedOut => {
-                    // Dropping the response aborts the HTTP body read; the
-                    // relay has no application-level close route to send.
-                    let error = CoreError::Timeout;
-                    self.attachment_diagnostic(
-                        "download_verify",
-                        "failed",
-                        Some("timeout"),
-                        received,
-                        Some(duration_ms(policy.overall)),
-                        None,
-                    );
-                    return Err(error);
-                }
-                StreamEnd::Done(Ok(())) => {}
-                StreamEnd::Done(Err(RelayObjectStreamError::Sink(error))) => return Err(error),
-                StreamEnd::Done(Err(RelayObjectStreamError::Access(error))) => {
-                    return Err(relay_error(error))
-                }
+                },
+            )
+            .await?;
+            if matches!(outcome, AttachmentReadOutcome::TimedOut) {
+                let error = CoreError::Timeout;
+                self.attachment_diagnostic(
+                    "download_verify",
+                    "failed",
+                    Some("timeout"),
+                    received,
+                    Some(duration_ms(policy.overall)),
+                    None,
+                );
+                return Err(error);
             }
             let summary = reader.finish()?;
             (

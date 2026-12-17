@@ -42,7 +42,9 @@ impl Core {
             latest.access_url = origin.into();
             latest.ws_url = None;
             self.config_store().save(&latest)?;
-        } else if latest.device_id != expected.device_id || latest.access_url != origin {
+        } else if latest.device_id != expected.device_id
+            || !crate::api::config::same_access_origin(&latest.access_url, origin)
+        {
             return Err(CoreError::Conflict(
                 "the active regional route changed".into(),
             ));
@@ -216,7 +218,11 @@ impl Core {
                 // A signed invitation on the same Access origin starts a
                 // fresh proof. The Host decides whether its old grant is
                 // active, even while Access is awaiting the revocation.
-                Ok(_) if parsed.access_url.as_str() == config.access_url => {}
+                Ok(_)
+                    if crate::api::config::same_access_origin(
+                        parsed.access_url.as_str(),
+                        &config.access_url,
+                    ) => {}
                 Ok(_) => return Err(CoreError::Conflict("client is already paired".into())),
                 Err(CoreError::Revoked | CoreError::RevokedRetentionUnverified) => {
                     self.runtime.accept_pairing()
@@ -256,8 +262,10 @@ impl Core {
             .await
             .unwrap_or_else(|_| HostDirectoryPreview::default());
         if let Some(pending) = self.load_pending_pairing(&device_id)? {
-            if pending.config.access_url != parsed.access_url.as_str()
-                || pending.config.host_id != parsed.host_id
+            if !crate::api::config::same_access_origin(
+                &pending.config.access_url,
+                parsed.access_url.as_str(),
+            ) || pending.config.host_id != parsed.host_id
             {
                 return Err(CoreError::Conflict(
                     "a pairing is pending; resume it before pairing elsewhere".into(),

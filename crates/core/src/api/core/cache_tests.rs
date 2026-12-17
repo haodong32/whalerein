@@ -58,7 +58,7 @@ async fn returns_runtime_state_and_populates_host_session_and_event_cache() {
     let settings = core.ws_settings(&config).unwrap();
     let ws_url = url::Url::parse(&access.ws.url()).unwrap();
     assert_eq!(settings.endpoint.port(), ws_url.port());
-    assert_eq!(settings.endpoint.path(), crate::access::ws::WS_PATH);
+    assert_eq!(settings.endpoint.path(), whalerein_endpoint::WS_PATH);
     assert!(!settings.endpoint.scheme().eq("wss"));
     let session = core.get_session(&key("host-1", "session-1")).await.unwrap();
     assert_eq!(session.title, "test session");

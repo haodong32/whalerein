@@ -3,9 +3,9 @@ use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
     AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState, LoadStatus,
-    MutationStatus, QueueItemAction, QuotaState, ShellSnapshot, TransferState,
+    MutationStatus, QueueItemAction, QuotaState, SessionStatus, ShellSnapshot, TransferState,
 };
-use crate::conversation::ViewUpdate;
+use crate::conversation::{RunPhase, SessionState, ViewUpdate};
 use std::time::Duration;
 
 fn all(controller: &AppController) -> crate::app_state::snapshot::AllStoresSnapshot {
@@ -4605,6 +4605,31 @@ async fn open_conversation_immediately_resets_session_management_scope() {
 #[tokio::test]
 async fn resolving_approvals_and_questions_syncs_session_list_needs_confirmation() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    let row = |controller: &AppController| {
+        all(controller)
+            .session_list
+            .rows
+            .into_iter()
+            .find(|row| row.session_id == session.session_id)
+    };
+
+    // The Host-known confirmation badge is synced from the observed approval
+    // and question batch; the seeded scenario starts without a session-list
+    // sync, so opening the conversation establishes it.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open session");
+    wait_until(&controller, |controller| {
+        let open = conversation(controller);
+        !open.approvals.is_empty()
+            && !open.questions.batches.is_empty()
+            && row(controller).is_some_and(|row| row.status == SessionStatus::NeedsConfirmation)
+    })
+    .await;
     let open = conversation(&controller);
     assert!(
         !open.approvals.is_empty(),
@@ -4621,6 +4646,11 @@ async fn resolving_approvals_and_questions_syncs_session_list_needs_confirmation
         })
         .await
         .expect("approve");
+    assert_eq!(
+        row(&controller).expect("row after approve").status,
+        SessionStatus::NeedsConfirmation,
+        "the pending question still requires confirmation"
+    );
     controller
         .dispatch(AppAction::AnswerQuestions {
             batch_id: "batch-1".to_owned(),
@@ -4633,17 +4663,142 @@ async fn resolving_approvals_and_questions_syncs_session_list_needs_confirmation
         .await
         .expect("answer");
 
-    let session = open.session.expect("open session");
-    let list = all(&controller).session_list;
-    if let Some(row) = list
-        .rows
-        .iter()
-        .find(|r| r.host_id == session.host_id && r.session_id == session.session_id)
-    {
-        assert_ne!(
-            row.status,
-            crate::app_state::snapshot::SessionStatus::NeedsConfirmation,
-            "session list row should clear NeedsConfirmation after resolving approvals and questions"
-        );
-    }
+    let row = row(&controller).expect("open session row");
+    assert_ne!(
+        row.status,
+        SessionStatus::NeedsConfirmation,
+        "session list row should clear NeedsConfirmation after resolving approvals and questions"
+    );
+    assert!(conversation(&controller).approvals.is_empty());
+    assert!(conversation(&controller).questions.batches.is_empty());
+}
+
+#[tokio::test]
+async fn approval_conflict_refresh_clears_session_list_needs_confirmation() {
+    let mut scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    scenario.questions.clear();
+    let backend = Arc::new(ScenarioBackend::new_with_behavior(
+        scenario.clone(),
+        crate::app_state::scenario::ScenarioBehavior {
+            approval_changed_once: true,
+            approval_conflict_empty: true,
+            ..Default::default()
+        },
+    ));
+    let controller = AppController::with_parts(
+        backend,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    let row = |controller: &AppController| {
+        all(controller)
+            .session_list
+            .rows
+            .into_iter()
+            .find(|row| row.session_id == session.session_id)
+    };
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open session");
+    wait_until(&controller, |controller| {
+        !conversation(controller).approvals.is_empty()
+            && row(controller).is_some_and(|row| row.status == SessionStatus::NeedsConfirmation)
+    })
+    .await;
+
+    let error = controller
+        .dispatch(AppAction::Approve {
+            approval_id: "approval-1".to_owned(),
+        })
+        .await
+        .expect_err("approval changed elsewhere");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        conversation(&controller).approvals.is_empty(),
+        "bounded approval refresh must drop the stale approval"
+    );
+    assert_ne!(
+        row(&controller).expect("row after conflict refresh").status,
+        SessionStatus::NeedsConfirmation,
+        "session list row must follow the refreshed approval state"
+    );
+}
+
+#[tokio::test]
+async fn opening_a_running_session_preserves_host_known_queued_prompts() {
+    let mut scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.running-tools").expect("scenario");
+    scenario
+        .sessions
+        .iter_mut()
+        .find(|session| session.session_id == "session-running")
+        .expect("running session")
+        .queued_prompts = 2;
+    scenario.queue.running = false;
+    let backend = Arc::new(ScenarioBackend::new(scenario.clone()));
+    let controller = AppController::with_parts(
+        backend.clone(),
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.running-tools".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-running");
+    let row = |controller: &AppController| {
+        all(controller)
+            .session_list
+            .rows
+            .into_iter()
+            .find(|row| row.session_id == session.session_id)
+    };
+    assert_eq!(row(&controller).expect("seeded row").queued_prompts, 2);
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open running session");
+    wait_until(&controller, |controller| {
+        conversation(controller).status == LoadStatus::Ready && conversation(controller).running
+    })
+    .await;
+    let opened = row(&controller).expect("row after open");
+    assert_eq!(
+        opened.queued_prompts, 2,
+        "opening a session must not erase the Host-reported queue count before the queue loads"
+    );
+    assert_eq!(opened.status, SessionStatus::Running);
+
+    // The Host ends the turn; the queued prompts are still known to the list.
+    assert!(backend.push_view_update(
+        &session.key(),
+        ViewUpdate::State(SessionState {
+            session: Some(session.key()),
+            live_epoch: "scenario".to_owned(),
+            revision: 2,
+            history_head: String::new(),
+            projection_id: "projection".to_owned(),
+            run_phase: RunPhase::Idle,
+            approvals: Vec::new(),
+        }),
+    ));
+    wait_until(&controller, |controller| !conversation(controller).running).await;
+    let idle = row(&controller).expect("row after idle");
+    assert_eq!(idle.queued_prompts, 2);
+    assert_eq!(idle.status, SessionStatus::Queued);
+
+    // Loading the queue makes its count authoritative (the fixture queue is empty).
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load queue");
+    let loaded = row(&controller).expect("row after queue load");
+    assert_eq!(loaded.queued_prompts, 0);
+    assert_eq!(loaded.status, SessionStatus::Idle);
 }

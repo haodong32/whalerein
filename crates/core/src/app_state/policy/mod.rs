@@ -257,18 +257,9 @@ pub(crate) fn committed_block_payload(
             let raw_output = if output_parts.is_empty() {
                 None
             } else {
-                let joined = output_parts.join("\n");
-                const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
-                if joined.len() > MAX_TOOL_OUTPUT_BYTES {
-                    let mut end = MAX_TOOL_OUTPUT_BYTES;
-                    while end > 0 && !joined.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    Some(format!("{}…", &joined[..end]))
-                } else {
-                    Some(joined)
-                }
+                Some(output_parts.join("\n"))
             };
+            let bounded_output = raw_output.as_deref().map(bounded_tool_output);
             let mut questions: Vec<crate::app_state::snapshot::ToolQuestion> = activity
                 .questions
                 .iter()
@@ -282,41 +273,58 @@ pub(crate) fn committed_block_payload(
                     multi_select: q.multi_select,
                 })
                 .collect();
-            let (summary, output) = if let Some((formatted_summary, formatted_output, answers)) =
-                raw_output
-                    .as_deref()
-                    .and_then(parse_question_answers_output)
-            {
-                if questions.is_empty() {
-                    questions = answers
-                        .into_iter()
-                        .map(|a| crate::app_state::snapshot::ToolQuestion {
-                            id: a.id,
-                            question: String::new(),
-                            header: None,
-                            options: Vec::new(),
-                            selected: a.selected,
-                            custom: a.custom,
-                            multi_select: false,
-                        })
-                        .collect();
-                } else {
-                    merge_question_answers(&mut questions, &answers);
-                }
-                let summary = match activity.summary.as_deref() {
-                    Some(existing) if !is_generic_tool_summary(existing, &activity.name) => {
-                        Some(existing.to_owned())
-                    }
-                    _ => formatted_summary.or_else(|| activity.summary.clone()),
-                };
-                (summary, formatted_output)
-            } else {
-                let summary = activity
+            // Only ask-tool results carry the structured answers envelope. A
+            // result row may have a generic `Tool` name, so coalescing supplies
+            // the prompt block's question context when it merges the result.
+            let is_question =
+                !activity.questions.is_empty() || is_question_tool_name(&activity.name);
+            let parsed_answers = raw_output
+                .as_deref()
+                .and_then(parse_question_answers_output);
+            let plain_summary = || {
+                activity
                     .summary
                     .as_deref()
                     .filter(|s| !is_generic_tool_summary(s, &activity.name))
-                    .map(str::to_owned);
-                (summary, raw_output)
+                    .map(str::to_owned)
+            };
+            let (summary, output) = if is_question {
+                if let Some((formatted_summary, formatted_output, answers)) = parsed_answers {
+                    if questions.is_empty() {
+                        questions = answers
+                            .into_iter()
+                            .map(|a| crate::app_state::snapshot::ToolQuestion {
+                                id: a.id,
+                                question: String::new(),
+                                header: None,
+                                options: Vec::new(),
+                                selected: a.selected,
+                                custom: a.custom,
+                                multi_select: false,
+                            })
+                            .collect();
+                    } else {
+                        merge_question_answers(&mut questions, &answers);
+                    }
+                    let summary = match activity.summary.as_deref() {
+                        Some(existing) if !is_generic_tool_summary(existing, &activity.name) => {
+                            Some(existing.to_owned())
+                        }
+                        _ => formatted_summary,
+                    };
+                    (summary, formatted_output)
+                } else {
+                    (plain_summary(), bounded_output)
+                }
+            } else if parsed_answers.is_some()
+                && (activity.name.trim().is_empty() || activity.name == "Tool")
+            {
+                // A generic `Tool` result row may carry the answer envelope for
+                // a prompt block elsewhere in the page. Preserve the complete
+                // envelope for coalescing; an unused row is bounded after merge.
+                (plain_summary(), raw_output)
+            } else {
+                (plain_summary(), bounded_output)
             };
             BlockPayload::Tool {
                 call_id: activity.id.call_id.clone(),
@@ -366,6 +374,30 @@ pub(crate) fn is_generic_tool_summary(summary: &str, name: &str) -> bool {
         trimmed.to_ascii_lowercase().as_str(),
         "tool" | "tool completed" | "tool failed" | "tool interrupted" | "tool abandoned"
     )
+}
+
+fn is_question_tool_name(name: &str) -> bool {
+    // Exact known ask-tool names only. Real question calls also carry prompt
+    // context in `activity.questions`, which is checked separately.
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "ask_user_question" | "question" | "user_question"
+    )
+}
+
+/// Bound raw tool output for display; question-answer payloads are parsed from
+/// the complete text before this cap is applied.
+pub(crate) fn bounded_tool_output(joined: &str) -> String {
+    const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+    if joined.len() > MAX_TOOL_OUTPUT_BYTES {
+        let mut end = MAX_TOOL_OUTPUT_BYTES;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &joined[..end])
+    } else {
+        joined.to_owned()
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -431,7 +463,7 @@ pub(crate) fn format_question_answers_output(
     Some((summary, detail))
 }
 
-fn parse_question_answers_output(
+pub(crate) fn parse_question_answers_output(
     raw: &str,
 ) -> Option<(Option<String>, Option<String>, Vec<QuestionAnswerEntry>)> {
     let trimmed = raw.trim();

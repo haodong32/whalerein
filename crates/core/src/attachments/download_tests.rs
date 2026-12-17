@@ -1,11 +1,28 @@
 use super::*;
-use crate::api::test_support::{FakeAccess, FakeAttachmentObject};
+use crate::api::test_support::{FakeAccess, FakeAttachmentObject, FakeSealedAttachment};
 use crate::api::{ClientConfig, ClientService, Core, MemorySecretStore, PairingDecision};
 use crate::diagnostics::journal::CapturingSink;
 use std::sync::Arc;
 
 fn attachment(session: &str, reference: &str, name: &str, bytes: Vec<u8>) -> FakeAttachmentObject {
     FakeAttachmentObject::new(session, reference, name, bytes)
+}
+
+fn legacy_v2_golden() -> (String, Vec<u8>, FakeSealedAttachment) {
+    let raw = include_str!("../../../../proto/v1/testdata/attachment_stream_v4.json");
+    let document: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let legacy = &document["legacy_v2"];
+    let reference = legacy["attachment_ref"].as_str().unwrap().to_owned();
+    let plaintext = hex::decode(legacy["plaintext_hex"].as_str().unwrap()).unwrap();
+    let sealed = FakeSealedAttachment {
+        key: hex::decode(legacy["key_hex"].as_str().unwrap()).unwrap(),
+        nonce: hex::decode(legacy["nonce_hex"].as_str().unwrap()).unwrap(),
+        ciphertext: hex::decode(legacy["ciphertext_hex"].as_str().unwrap()).unwrap(),
+        plaintext_sha256: hex::decode(legacy["plaintext_sha256_hex"].as_str().unwrap()).unwrap(),
+        plaintext_bytes: legacy["plaintext_bytes"].as_u64().unwrap(),
+    };
+    assert_eq!(sealed.nonce.len(), 12);
+    (reference, plaintext, sealed)
 }
 
 async fn paired() -> (tempfile::TempDir, Core, FakeAccess) {
@@ -571,6 +588,202 @@ fn golden_stream_vector_decodes_with_the_independent_implementation() {
 }
 
 #[tokio::test]
+async fn legacy_v2_whole_object_downloads_when_access_does_not_stream() {
+    let (directory, core, access) = paired().await;
+    let bytes = (0..4096)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = false;
+        host.put_attachment(attachment(
+            "session-1",
+            "attachment-1",
+            "legacy-v2.bin",
+            bytes.clone(),
+        ));
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let outcome = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(outcome.bytes, bytes.len() as u64);
+    assert_eq!(outcome.sha256, crate::util::sha256_hex(&bytes));
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+    no_staging(&destination);
+    assert!(access.host.lock().unwrap().relay_object_reads > 0);
+}
+
+#[tokio::test]
+async fn legacy_v2_golden_vector_downloads_end_to_end() {
+    let (attachment_ref, plaintext, sealed) = legacy_v2_golden();
+    let (directory, core, access) = paired().await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = false;
+        host.put_attachment(
+            FakeAttachmentObject::new(
+                "session-1",
+                attachment_ref.as_str(),
+                "legacy.txt",
+                plaintext.clone(),
+            )
+            .with_sealed(sealed),
+        );
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let reference = AttachmentReference::new(
+        SessionKey::new("host-1", "session-1").unwrap(),
+        attachment_ref.as_str(),
+    );
+    let outcome = core
+        .download_attachment(
+            DownloadRequest::new(reference, &destination),
+            &Cancellation::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.name, "legacy.txt");
+    assert_eq!(outcome.bytes, 37);
+    assert_eq!(
+        outcome.sha256,
+        "a916d60fd81b5253471772765465cff54e9f32b1e3b64fbaccc3350e13e83648"
+    );
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), plaintext);
+    no_staging(&destination);
+    assert!(access.host.lock().unwrap().relay_object_reads > 0);
+}
+
+#[tokio::test]
+async fn tampered_legacy_v2_record_fails_authentication_and_cleans_up() {
+    let (attachment_ref, plaintext, mut sealed) = legacy_v2_golden();
+    let last = sealed.ciphertext.last_mut().unwrap();
+    *last ^= 1;
+    let (directory, core, access) = paired().await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = false;
+        host.put_attachment(
+            FakeAttachmentObject::new(
+                "session-1",
+                attachment_ref.as_str(),
+                "legacy-tampered.txt",
+                plaintext,
+            )
+            .with_sealed(sealed),
+        );
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let reference = AttachmentReference::new(
+        SessionKey::new("host-1", "session-1").unwrap(),
+        attachment_ref.as_str(),
+    );
+    let error = core
+        .download_attachment(
+            DownloadRequest::new(reference, &destination),
+            &Cancellation::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Security(message) if message.contains("authentication failed")),
+        "tampered legacy record must fail authentication: {error:?}"
+    );
+    assert_eq!(error.code(), "security_error");
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+    assert!(access.host.lock().unwrap().relay_object_reads > 0);
+}
+
+#[tokio::test]
+async fn legacy_v2_record_with_mismatched_declared_length_is_rejected_before_reading() {
+    let (attachment_ref, plaintext, mut sealed) = legacy_v2_golden();
+    // The whole-object profile has one 16-byte tag; the 37-byte declared
+    // plaintext implies 53 ciphertext bytes, but the object has only 52.
+    sealed.ciphertext.pop();
+    let (directory, core, access) = paired().await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = false;
+        host.put_attachment(
+            FakeAttachmentObject::new(
+                "session-1",
+                attachment_ref.as_str(),
+                "legacy-short.txt",
+                plaintext,
+            )
+            .with_sealed(sealed),
+        );
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let reference = AttachmentReference::new(
+        SessionKey::new("host-1", "session-1").unwrap(),
+        attachment_ref.as_str(),
+    );
+    let error = core
+        .download_attachment(
+            DownloadRequest::new(reference, &destination),
+            &Cancellation::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "payload_digest_mismatch");
+    assert_eq!(
+        access.host.lock().unwrap().relay_object_reads,
+        0,
+        "legacy length mismatch must fail before reading ciphertext"
+    );
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+}
+
+#[tokio::test]
+async fn legacy_v2_record_with_wrong_plaintext_digest_is_rejected() {
+    let (attachment_ref, plaintext, mut sealed) = legacy_v2_golden();
+    sealed.plaintext_sha256 = vec![0u8; 32];
+    let (directory, core, access) = paired().await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = false;
+        host.put_attachment(
+            FakeAttachmentObject::new(
+                "session-1",
+                attachment_ref.as_str(),
+                "legacy-wrong-digest.txt",
+                plaintext,
+            )
+            .with_sealed(sealed),
+        );
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let reference = AttachmentReference::new(
+        SessionKey::new("host-1", "session-1").unwrap(),
+        attachment_ref.as_str(),
+    );
+    let error = core
+        .download_attachment(
+            DownloadRequest::new(reference, &destination),
+            &Cancellation::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "payload_digest_mismatch");
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+    assert!(access.host.lock().unwrap().relay_object_reads > 0);
+}
+
+#[tokio::test]
 async fn an_oversized_attachment_reference_is_rejected_before_any_host_call() {
     let (directory, core, access) = paired().await;
     let destination = directory.path().join("downloads");
@@ -1121,6 +1334,37 @@ async fn metadata_is_readable_from_the_reference_alone() {
     assert!(descriptor.available);
     // Metadata never consumes the object bytes or starts a transfer.
     assert_eq!(access.host.lock().unwrap().attachment_open_calls, 1);
+}
+
+#[tokio::test]
+async fn metadata_rejects_nonzero_declared_size_that_disagrees_with_object_length() {
+    let (_directory, core, access) = paired().await;
+    let mut object = attachment(
+        "session-1",
+        "attachment-1",
+        "mismatch.pdf",
+        b"payload".to_vec(),
+    );
+    object.metadata_size = Some(6);
+    access.host.lock().unwrap().put_attachment(object);
+    let error = core.attachment_metadata(&reference()).await.unwrap_err();
+    assert_eq!(error.code(), "payload_digest_mismatch");
+    assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+}
+
+#[tokio::test]
+async fn metadata_uses_object_length_when_declared_size_is_zero() {
+    let (_directory, core, access) = paired().await;
+    let mut object = attachment(
+        "session-1",
+        "attachment-1",
+        "unknown.pdf",
+        b"payload".to_vec(),
+    );
+    object.metadata_size = Some(0);
+    access.host.lock().unwrap().put_attachment(object);
+    let descriptor = core.attachment_metadata(&reference()).await.unwrap();
+    assert_eq!(descriptor.size, 7);
 }
 
 #[tokio::test]

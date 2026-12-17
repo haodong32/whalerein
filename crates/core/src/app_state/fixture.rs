@@ -498,6 +498,7 @@ impl AppController {
             short_history: spec.short_history,
             paged_history: spec.paged_history,
             approval_changed_once: spec.approval_changed_once,
+            approval_conflict_empty: false,
             delay_question_removal: spec.delay_question_removal,
             stream_on_open: spec.stream_on_open,
             watch_ended_on_open: spec.watch_ended_on_open,

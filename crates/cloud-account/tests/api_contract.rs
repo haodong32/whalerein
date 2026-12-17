@@ -9,8 +9,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use whalerein_cloud_account::{
-    valid_session_id, validate_api_origin, validate_session, AccountApi, AccountError,
-    AccountSessionState, CloudEnvironment, MAX_BODY,
+    has_explicit_authority, parse_api_origin, valid_session_id, validate_session, AccountApi,
+    AccountError, AccountSessionState, CloudEnvironment, MAX_BODY,
 };
 
 /// Install the crypto provider the workspace's no-provider rustls backend
@@ -135,37 +135,51 @@ fn only_timeout_and_unavailable_are_retryable() {
 
 #[test]
 fn origin_validation_pins_secure_and_loopback_rules() {
+    // The shared grammar is pinned by whalerein-endpoint's vector suite; this
+    // keeps the account client's public wrapper on a representative sample.
     let accepted = [
         "https://app.whalerein.com",
         "https://app.whalerein.com:8443/base",
         "http://127.0.0.1",
         "http://localhost:8080",
         "http://[::1]:8080",
-        "http://[0:0:0:0:0:0:0:1]:8080",
     ];
     let rejected = [
         "http://app.whalerein.com",
         "http://user@127.0.0.1:8080",
         "https://user@app.whalerein.com",
-        "https://user:pass@app.whalerein.com",
         "https://app.whalerein.com:0",
         "https://app.whalerein.com?x=1",
-        "https://app.whalerein.com#frag",
         "ftp://app.whalerein.com",
         "mailto:ops@whalerein.com",
+        "https:///app.whalerein.com",
+        "https://\\app.whalerein.com",
+        "https://app.whalerein.com@evil.example",
+        "https://\tapp.whalerein.com",
     ];
     for value in accepted {
-        let url = Url::parse(value).unwrap();
-        assert!(validate_api_origin(&url).is_ok(), "rejected {value}");
+        let origin = parse_api_origin(value).unwrap_or_else(|error| {
+            panic!("rejected accepted origin {value:?}: {error}");
+        });
+        assert_eq!(origin.path(), "/", "accepted origin {value} must normalize");
     }
     for value in rejected {
-        let url = Url::parse(value).unwrap();
         assert!(
-            matches!(
-                validate_api_origin(&url),
-                Err(AccountError::InvalidInput(_))
-            ),
+            matches!(parse_api_origin(value), Err(AccountError::InvalidInput(_))),
             "accepted {value}"
+        );
+    }
+    let base = parse_api_origin("https://app.whalerein.com:8443/base").unwrap();
+    assert_eq!(base.as_str(), "https://app.whalerein.com:8443/");
+    assert!(has_explicit_authority("https://app.whalerein.com:8443"));
+    for value in [
+        "https:///app.whalerein.com",
+        "https://\\app.whalerein.com",
+        "https://app.whalerein.com@evil.example",
+    ] {
+        assert!(
+            !has_explicit_authority(value),
+            "accepted raw authority {value:?}"
         );
     }
 }
@@ -180,6 +194,21 @@ fn account_api_construction_applies_origin_validation() {
         AccountApi::new(reqwest::Client::new(), insecure),
         Err(AccountError::InvalidInput(_))
     ));
+}
+
+#[tokio::test]
+async fn account_api_normalizes_base_path_origins_before_joining_endpoints() {
+    for suffix in ["/base", "/base/"] {
+        let (origin, request) = respond_once("200 OK", "", br#"{"sessions":[]}"#.to_vec()).await;
+        let base = Url::parse(&format!("{origin}{suffix}")).unwrap();
+        assert!(api(base).sessions("token-value").await.unwrap().is_empty());
+        let request = request.recv().unwrap();
+        assert_eq!(
+            request.lines().next().unwrap(),
+            "GET /api/v1/client/sessions HTTP/1.1",
+            "base path origin {suffix} must resolve from the origin root"
+        );
+    }
 }
 
 #[test]

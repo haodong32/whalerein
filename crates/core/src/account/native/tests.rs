@@ -1124,6 +1124,100 @@ async fn terminal_revocation_responses_remove_pending_signouts() {
 }
 
 #[tokio::test]
+async fn retry_remote_signout_accepts_202_revoked_and_keeps_nonterminal_responses_pending() {
+    let server = MockServer::start(Arc::new(|request| {
+        let id = request
+            .path
+            .strip_prefix("/api/v1/client/sessions/")
+            .and_then(|path| path.strip_suffix("/revoke"))
+            .unwrap_or_default();
+        match id {
+            "ok-200" => MockResponse::json(200, &json!({"state": "revoked"})),
+            "accepted-202" => MockResponse::json(202, &json!({"state": "revoked"})),
+            "pending-202" => MockResponse::json(202, &json!({"state": "pending"})),
+            "unauthorized" => MockResponse::empty(401),
+            "missing" => MockResponse::empty(404),
+            "failed-500" => MockResponse::empty(500),
+            "unavailable-503" => MockResponse::empty(503),
+            "malformed-202" => MockResponse::empty(202),
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let pending = [
+        "ok-200",
+        "accepted-202",
+        "pending-202",
+        "unauthorized",
+        "missing",
+        "failed-500",
+        "unavailable-503",
+        "malformed-202",
+    ];
+    client
+        .save(&AccountState {
+            logouts: pending
+                .into_iter()
+                .map(|id| Logout {
+                    id: id.into(),
+                    revocation: "fixture".into(),
+                })
+                .collect(),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    client.retry_remote_signout().await.unwrap();
+
+    let state = load_state(&secrets).unwrap();
+    let remaining: Vec<&str> = state
+        .logouts
+        .iter()
+        .map(|logout| logout.id.as_str())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![
+            "pending-202",
+            "failed-500",
+            "unavailable-503",
+            "malformed-202"
+        ],
+        "200/202 revoked and 401/404 are terminal; pending, server failures and unreadable 202 bodies stay pending"
+    );
+}
+
+#[tokio::test]
+async fn retry_remote_signout_keeps_pending_logout_when_transport_fails() {
+    let server = MockServer::start(Arc::new(|_| MockResponse::empty(503))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            logouts: vec![Logout {
+                id: "network".into(),
+                revocation: "fixture".into(),
+            }],
+            ..AccountState::default()
+        })
+        .unwrap();
+    server.stop();
+
+    assert!(
+        !client.logout().await.unwrap(),
+        "a transport failure must not report remote sign-out complete"
+    );
+    let state = load_state(&secrets).unwrap();
+    assert_eq!(state.logouts.len(), 1);
+    assert_eq!(state.logouts[0].id, "network");
+    assert!(AccountClient::local_logout_pending(&secrets).unwrap());
+}
+
+#[tokio::test]
 async fn account_signout_status_does_not_clear_a_new_session() {
     let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
         "/api/v1/client/me" => MockResponse::empty(401),
@@ -1321,6 +1415,35 @@ fn account_endpoints_reject_untrusted_browser_origins_and_credentials() {
     ] {
         assert!(!same_authority(&Url::parse(invalid).unwrap(), &issuer));
     }
+}
+
+#[test]
+fn configured_origin_requires_explicit_authority_and_strips_base_paths() {
+    assert!(matches!(configured_url(None), Err(CoreError::Config(_))));
+    assert!(matches!(
+        configured_url(Some("")),
+        Err(CoreError::Config(_))
+    ));
+    for raw in [
+        "https:///cloud.example.test",
+        "https://\\cloud.example.test",
+        "https://\\@evil.example",
+        "https://cloud.example.test@evil.example",
+        "https://cloud.example.test\\base",
+        "https://cloud.example.test\t",
+        "https://cloud.example.test\n",
+    ] {
+        assert!(
+            matches!(configured_url(Some(raw)), Err(CoreError::Config(_))),
+            "accepted ambiguous account origin {raw:?}"
+        );
+    }
+    let origin = configured_url(Some("https://cloud.example.test:8443/base")).unwrap();
+    assert_eq!(origin.as_str(), "https://cloud.example.test:8443/");
+    assert!(matches!(
+        configured_url(Some("http://cloud.example.test")),
+        Err(CoreError::Config(_))
+    ));
 }
 
 // MARK: - Native iOS authorization-code flow

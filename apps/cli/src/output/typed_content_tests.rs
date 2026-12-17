@@ -115,3 +115,43 @@ fn state_json_carries_approval_digest_version_and_typed_status() {
     assert!(text.contains("target: Sources/App.swift"), "{text}");
     assert!(text.contains("approval approve a --host host-1"), "{text}");
 }
+
+#[test]
+fn tool_json_and_human_output_carry_question_prompts() {
+    use whalerein_core::conversation::{
+        ToolActivity, ToolActivityId, ToolOutcome, ToolQuestionPrompt, ToolStage, ToolState,
+    };
+    let activity = ToolActivity {
+        id: ToolActivityId {
+            call_id: "call-q".into(),
+        },
+        name: "ask_user_question".into(),
+        summary: Some("Pick a color".into()),
+        order: 1,
+        state: ToolState::Running,
+        stages: vec![ToolStage::Preparation],
+        progress: None,
+        failure_code: None,
+        result: Vec::new(),
+        outcome: ToolOutcome::Unspecified,
+        attempt: None,
+        call_missing: false,
+        questions: vec![ToolQuestionPrompt {
+            id: "q1".into(),
+            question: "Pick a color".into(),
+            header: Some("Color".into()),
+            options: vec!["Red".into(), "Blue".into()],
+            multi_select: false,
+        }],
+    };
+    let value = tool_activity_json(&activity);
+    assert_eq!(value["questions"][0]["id"], "q1");
+    assert_eq!(value["questions"][0]["question"], "Pick a color");
+    assert_eq!(value["questions"][0]["header"], "Color");
+    assert_eq!(value["questions"][0]["options"][1], "Blue");
+    assert_eq!(value["questions"][0]["multi_select"], false);
+
+    let text = render_tool_activity(&activity);
+    assert!(text.contains("[question Color] Pick a color"), "{text}");
+    assert!(text.contains("[question options] Red · Blue"), "{text}");
+}

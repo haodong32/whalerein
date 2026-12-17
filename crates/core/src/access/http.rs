@@ -86,6 +86,17 @@ pub enum AccessErrorKind {
 /// It is the one documented non-credential terminal reason.
 pub const QUOTA_EXHAUSTED_REASON: &str = "quota_exhausted";
 
+/// The closed set of `ErrorResponse.reason` values that prove authority ended
+/// for a long-lived observation. Every other documented reason is a
+/// request-scoped relay/object outcome and must keep its numeric `ErrorCode`.
+pub(crate) const TERMINAL_AUTHORITY_REASONS: [&str; 5] = [
+    "session_revoked",
+    "grant_revoked",
+    "host_removed",
+    "host_disabled",
+    "authority_unavailable",
+];
+
 #[derive(Debug, Clone)]
 pub struct AccessError {
     pub kind: AccessErrorKind,
@@ -199,17 +210,9 @@ impl AccessError {
     /// `quota_exhausted` is excluded because it keeps the pairing and resumes
     /// at its reset time instead of ending authority.
     pub(crate) fn terminal_authority_reason(&self) -> Option<&str> {
-        if self.reason.is_empty()
-            || self.reason == QUOTA_EXHAUSTED_REASON
-            || matches!(
-                self.reason.as_str(),
-                "backend_mismatch" | "contract_mismatch" | "provider_unavailable"
-            )
-        {
-            None
-        } else {
-            Some(self.reason.as_str())
-        }
+        TERMINAL_AUTHORITY_REASONS
+            .contains(&self.reason.as_str())
+            .then_some(self.reason.as_str())
     }
 }
 
@@ -915,16 +918,18 @@ impl AccessClient {
         &self,
         host: &str,
         operation: &str,
-    ) -> Result<CloudPairingState, AccessError> {
+    ) -> Result<(CloudPairingState, String), AccessError> {
         #[derive(serde::Deserialize)]
         struct Outcome {
             state: CloudPairingState,
+            #[serde(default, rename = "grantId")]
+            grant_id: String,
         }
         let url = self.endpoint(&["v1", "external", "hosts", host, "pairings", operation])?;
         let outcome: Outcome = self
             .send(self.request(reqwest::Method::GET, url, None))
             .await?;
-        Ok(outcome.state)
+        Ok((outcome.state, outcome.grant_id))
     }
 
     pub async fn pair_cloud_claim(

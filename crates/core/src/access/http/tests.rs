@@ -173,7 +173,7 @@ fn a_quota_refusal_keeps_its_meter_and_reset_instant() {
     ));
     assert_eq!(mapped.code(), "quota_exhausted");
     assert_eq!(mapped.action(), "retry");
-    assert_eq!(mapped.exit_code(), 5);
+    assert_eq!(mapped.exit_code(), 8);
     assert_eq!(mapped.source_layer(), "access");
     assert!(!mapped.device_authorization_lost());
 }

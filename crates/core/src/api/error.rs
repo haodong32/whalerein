@@ -225,7 +225,7 @@ impl CoreError {
             | Self::RevokedRetentionUnverified
             | Self::AuthorityClosed(_)
             | Self::NotPaired => 4,
-            Self::QuotaExhausted { .. } => 5,
+            Self::QuotaExhausted { .. } => 8,
             Self::HostOffline | Self::Unavailable(_) => 5,
             Self::HostRejected => 6,
             Self::Timeout | Self::UnknownResult => 7,
@@ -720,6 +720,15 @@ mod tests {
         assert_eq!(CoreError::Timeout.exit_code(), 7);
         assert_eq!(CoreError::UnknownResult.exit_code(), 7);
         assert_eq!(CoreError::Conflict("x".into()).exit_code(), 8);
+        assert_eq!(
+            CoreError::QuotaExhausted {
+                meter: Some("relay".into()),
+                reset_at: None,
+                retry_after_ms: None,
+            }
+            .exit_code(),
+            error_code_exit_code(ErrorCode::QuotaExhausted)
+        );
         assert_eq!(CoreError::Unsupported.exit_code(), 9);
         assert_eq!(CoreError::ProtocolIncompatible.exit_code(), 9);
         assert_eq!(CoreError::PairingCancelled.exit_code(), 2);

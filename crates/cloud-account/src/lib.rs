@@ -14,6 +14,7 @@ use std::time::Duration;
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
+use whalerein_endpoint::{EndpointError, LoopbackHttp};
 use zeroize::Zeroizing;
 
 /// Largest accepted Cloud response body.
@@ -184,31 +185,53 @@ pub fn validate_session(session_id: &str, expires_at: u64, now: u64) -> Result<(
     Ok(())
 }
 
-/// Validate the configured Cloud API origin before any request is made.
+/// Whether `value` names an explicit authority after `scheme://`.
+///
+/// Re-exported from the shared endpoint grammar so existing callers keep one
+/// import path while the implementation lives in `whalerein-endpoint`.
+pub use whalerein_endpoint::has_explicit_authority;
+
+/// Parse and canonicalize a raw Cloud API origin before it reaches a client.
+///
+/// The raw string must name an explicit authority; hostless and
+/// backslash-ambiguous spellings are rejected before the URL parser can
+/// normalize them into a different host. Paths are accepted for compatibility
+/// with the shared vectors and normalized to the root origin so relative
+/// endpoint joins are deterministic. Control characters and whitespace are
+/// rejected before parsing.
+pub fn parse_api_origin(value: &str) -> Result<Url, AccountError> {
+    if value.is_empty() || value.len() > 2048 {
+        return Err(AccountError::InvalidInput(
+            "account API origin must have an explicit secure authority".into(),
+        ));
+    }
+    whalerein_endpoint::parse_origin(value).map_err(|error| match error {
+        EndpointError::MissingScheme
+        | EndpointError::MissingAuthority
+        | EndpointError::Control
+        | EndpointError::Credentials => AccountError::InvalidInput(
+            "account API origin must have an explicit secure authority".into(),
+        ),
+        EndpointError::Invalid | EndpointError::InvalidPort | EndpointError::MissingHost => {
+            AccountError::InvalidInput("account API origin is not a valid URL".into())
+        }
+        _ => AccountError::InvalidInput("account API origin must be a secure origin".into()),
+    })
+}
+
+/// Validate an already parsed Cloud API origin.
 ///
 /// The origin is HTTPS except for a loopback HTTP deployment, and it never
 /// carries credentials, an explicit port 0, a query or a fragment. This
-/// mirrors Core's catalog validator so a configured environment cannot
-/// disagree with the shared account client.
+/// delegates to the shared endpoint grammar so a configured environment cannot
+/// disagree with Core, the Hub or the desktop Host. Raw configuration strings
+/// must be checked with [`parse_api_origin`] (or the shared raw check) first
+/// because this function cannot see malformed authority spellings that
+/// `Url::parse` already normalized.
 pub fn validate_api_origin(api: &Url) -> Result<(), AccountError> {
-    let loopback = matches!(
-        api.host_str(),
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-    );
-    let secure = api.scheme() == "https" || (api.scheme() == "http" && loopback);
-    if api.cannot_be_a_base()
-        || !secure
-        || api.port() == Some(0)
-        || !api.username().is_empty()
-        || api.password().is_some()
-        || api.query().is_some()
-        || api.fragment().is_some()
-    {
-        return Err(AccountError::InvalidInput(
-            "account API origin must be a secure origin".into(),
-        ));
-    }
-    Ok(())
+    whalerein_endpoint::validate_origin_url(api, LoopbackHttp::Aliases).map_err(|_| {
+        AccountError::InvalidInput("account API origin must be a secure origin".into())
+    })
 }
 
 /// Read-only Cloud client for the endpoints both clients share.
@@ -222,8 +245,13 @@ pub struct AccountApi {
 }
 
 impl AccountApi {
+    /// Construct a client for one validated origin.
+    ///
+    /// An accepted path origin is reduced to `scheme://host[:port]` so
+    /// relative endpoint paths always resolve from the origin root.
     pub fn new(http: Client, api: Url) -> Result<Self, AccountError> {
         validate_api_origin(&api)?;
+        let api = whalerein_endpoint::canonical_origin(api);
         Ok(Self { http, api })
     }
 
@@ -372,43 +400,29 @@ mod tests {
         assert!(!valid_session_id(""));
     }
 
-    #[derive(serde::Deserialize)]
-    struct UrlVectors {
-        origin: UrlSection,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct UrlSection {
-        accepted: Vec<String>,
-        loopback_http: Vec<String>,
-        rejected: Vec<String>,
-    }
-
     #[test]
-    fn api_origin_vectors_match_the_shared_table() {
-        let vectors: UrlVectors =
-            serde_json::from_str(include_str!("../../../proto/v1/endpoint_url_vectors.json"))
-                .unwrap();
-        for value in vectors
-            .origin
-            .accepted
-            .iter()
-            .chain(&vectors.origin.loopback_http)
-        {
-            let url = Url::parse(value)
-                .unwrap_or_else(|error| panic!("vector {value:?} does not parse: {error}"));
+    fn api_origin_parsing_keeps_the_shared_grammar() {
+        // The grammar itself is pinned by whalerein-endpoint's vector suite;
+        // this asserts the account client's public wrapper and canonical form.
+        let base = parse_api_origin("https://app.whalerein.com:8443/base").unwrap();
+        assert_eq!(base.as_str(), "https://app.whalerein.com:8443/");
+        assert_eq!(
+            parse_api_origin("http://localhost:8080").unwrap().as_str(),
+            "http://localhost:8080/"
+        );
+        for rejected in [
+            "https:///app.whalerein.com",
+            "https://\\app.whalerein.com",
+            "https://user@app.whalerein.com",
+            "https://app.whalerein.com:0",
+            "http://app.whalerein.com",
+        ] {
             assert!(
-                validate_api_origin(&url).is_ok(),
-                "shared origin vector was rejected: {value:?}"
-            );
-        }
-        for value in &vectors.origin.rejected {
-            let result = Url::parse(value)
-                .map_err(|_| AccountError::InvalidInput(String::new()))
-                .and_then(|url| validate_api_origin(&url));
-            assert!(
-                matches!(result, Err(AccountError::InvalidInput(_))),
-                "shared origin vector was accepted: {value:?}"
+                matches!(
+                    parse_api_origin(rejected),
+                    Err(AccountError::InvalidInput(_))
+                ),
+                "accepted invalid origin {rejected:?}"
             );
         }
     }

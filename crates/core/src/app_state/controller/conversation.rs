@@ -163,13 +163,13 @@ impl AppController {
             let _ = self.shared.backend.mark_session_seen(&key, seen_at).await;
         }
         self.shared
-            .update_conversation(generation, session, |conv| conv.set_agent_name(agent_name));
+            .update_conversation_quiet(generation, session, |conv| conv.set_agent_name(agent_name));
         // Cached history is local-only and must be visible before the network
         // observation starts. An offline Agent therefore opens instantly.
         if let Ok(Some(messages)) = self.shared.backend.load_cached_history(&key).await {
             if !messages.is_empty() {
                 self.shared
-                    .update_conversation(generation, session, |conv| {
+                    .update_conversation_quiet(generation, session, |conv| {
                         conv.apply_cached_history(&messages);
                     });
             }
@@ -263,7 +263,7 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update_conversation(generation, session, |conv| {
+                    .update_conversation_quiet(generation, session, |conv| {
                         let has_cache = !conv.snapshot().timeline.is_empty();
                         if has_cache {
                             conv.mark_unavailable(
@@ -288,7 +288,7 @@ impl AppController {
             state.conversation.history_continuation()
         };
         self.shared
-            .update_conversation(generation, &session, |conv| conv.begin_older_history());
+            .update_conversation_quiet(generation, &session, |conv| conv.begin_older_history());
         match self
             .shared
             .backend
@@ -297,7 +297,7 @@ impl AppController {
         {
             Ok(page) => {
                 self.shared
-                    .update_conversation(generation, &session, |conv| {
+                    .update_conversation_quiet(generation, &session, |conv| {
                         conv.apply_older_page(&page);
                     });
                 Ok(())
@@ -305,7 +305,7 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update_conversation(generation, &session, |conv| {
+                    .update_conversation_quiet(generation, &session, |conv| {
                         conv.fail_older_history(error.clone());
                     });
                 Err(error)
@@ -324,13 +324,13 @@ impl AppController {
         let Some(messages) = messages.filter(|messages| !messages.is_empty()) else {
             let error = AppError::new(ErrorCode::NotFound);
             self.shared
-                .update_conversation(generation, &session, |conv| {
+                .update_conversation_quiet(generation, &session, |conv| {
                     conv.fail_cached_history(error.clone());
                 });
             return Err(error);
         };
         self.shared
-            .update_conversation(generation, &session, |conv| {
+            .update_conversation_quiet(generation, &session, |conv| {
                 conv.apply_cached_history(&messages);
             });
         Ok(())
@@ -474,6 +474,7 @@ impl AppController {
                     });
                     if state.conversation.session() == Some(&reference.session) {
                         state.conversation.apply_recovered_reply(&message);
+                        super::sync_conversation_session_list(state, &reference.session);
                     }
                 });
                 Ok(())
@@ -512,6 +513,7 @@ impl AppController {
             } else if let Some(error) = result.read_error.clone() {
                 state.conversation.set_reply_error(error);
             }
+            super::sync_conversation_session_list(state, session);
             let command = state.conversation.command_view().clone();
             Some((
                 state.conversation.command_status(),
@@ -639,10 +641,12 @@ impl AppController {
                             state
                                 .conversation
                                 .fail_send_quota(&client_id, &error, retry_at, text);
+                            super::sync_conversation_session_list(state, &session);
                             true
                         }
                         None => {
                             state.conversation.fail_send(&client_id, &error);
+                            super::sync_conversation_session_list(state, &session);
                             false
                         }
                     }
@@ -682,6 +686,7 @@ impl AppController {
                 return None;
             }
             state.conversation.apply_command_receipt(&handle);
+            super::sync_conversation_session_list(state, &session);
             Some(state.conversation.command_status())
         });
         if let Some(status) = status {
@@ -753,6 +758,7 @@ impl AppController {
                 return None;
             }
             state.conversation.apply_command_receipt(handle);
+            super::sync_conversation_session_list(state, session);
             Some(state.conversation.command_status())
         });
         if let Some(status) = status {

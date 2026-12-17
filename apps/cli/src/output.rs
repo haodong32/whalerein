@@ -210,6 +210,35 @@ fn render_tool_activity(activity: &ToolActivity) -> String {
     {
         out.push_str(&format!("\n[tool failure] {}", sanitize_field(code)));
     }
+    for question in &activity.questions {
+        match question
+            .header
+            .as_deref()
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+        {
+            Some(header) => out.push_str(&format!(
+                "\n[question {}] {}",
+                sanitize_field(header),
+                sanitize_field(&question.question)
+            )),
+            None => out.push_str(&format!(
+                "\n[question] {}",
+                sanitize_field(&question.question)
+            )),
+        }
+        if !question.options.is_empty() {
+            out.push_str(&format!(
+                "\n[question options] {}",
+                question
+                    .options
+                    .iter()
+                    .map(|option| sanitize_field(option))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
+    }
     for part in &activity.result {
         match part {
             ToolResultPart::Text(text) if !text.is_empty() => {
@@ -250,6 +279,17 @@ fn tool_activity_json(activity: &ToolActivity) -> Value {
         "progress": activity.progress,
         "failure_code": activity.failure_code,
         "result": activity.result.iter().map(tool_result_json).collect::<Vec<_>>(),
+        "questions": activity
+            .questions
+            .iter()
+            .map(|question| json!({
+                "id": question.id,
+                "question": question.question,
+                "header": question.header,
+                "options": question.options,
+                "multi_select": question.multi_select,
+            }))
+            .collect::<Vec<_>>(),
         "call_missing": activity.call_missing,
     })
 }

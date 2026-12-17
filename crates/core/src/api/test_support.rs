@@ -253,6 +253,16 @@ pub enum LifecycleReply {
     },
 }
 
+/// A pre-sealed attachment object used by golden-vector compatibility tests.
+#[derive(Clone)]
+pub struct FakeSealedAttachment {
+    pub key: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub plaintext_sha256: Vec<u8>,
+    pub plaintext_bytes: u64,
+}
+
 /// One Source attachment occurrence served by the fake Host.
 #[derive(Clone)]
 pub struct FakeAttachmentObject {
@@ -268,6 +278,8 @@ pub struct FakeAttachmentObject {
     pub metadata_size: Option<u64>,
     /// Emits transfer-only metadata (no `object`) to exercise the retired path.
     pub transfer_only: bool,
+    /// Pre-sealed object bytes used as-is instead of sealing `bytes`.
+    pub sealed: Option<FakeSealedAttachment>,
 }
 
 impl FakeAttachmentObject {
@@ -292,7 +304,15 @@ impl FakeAttachmentObject {
             },
             metadata_size: None,
             transfer_only: false,
+            sealed: None,
         }
+    }
+
+    /// Serve a pre-sealed object (for example a shared golden vector) instead
+    /// of sealing `bytes` with the fake Host's generated key and nonce.
+    pub fn with_sealed(mut self, sealed: FakeSealedAttachment) -> Self {
+        self.sealed = Some(sealed);
+        self
     }
 }
 
@@ -753,45 +773,66 @@ impl FakeHost {
                 return Err(ErrorCode::NotFound);
             }
         };
+        let plaintext_bytes = attachment
+            .sealed
+            .as_ref()
+            .map_or(attachment.bytes.len() as u64, |sealed| {
+                sealed.plaintext_bytes
+            });
         if attachment.policy.max_total_bytes > 0
-            && attachment.bytes.len() as u64 > attachment.policy.max_total_bytes
+            && plaintext_bytes > attachment.policy.max_total_bytes
         {
             return Err(ErrorCode::PayloadTooLarge);
         }
-        let mut key = [7u8; 32];
-        key[0] = (self.attachment_counter & 0xff) as u8;
-        let (nonce, mut ciphertext) = if self.attachment_streaming {
-            let mut nonce = [9u8; 7];
-            nonce[0] = (self.attachment_counter & 0xff) as u8;
-            let aad = format!(
-                "whalerein/attachment/v4|{}|{}",
-                hex::encode(nonce),
-                attachment.bytes.len()
-            );
-            (
-                nonce.to_vec(),
-                encrypt_attachment_frames(&key, &nonce, aad.as_bytes(), &attachment.bytes),
-            )
-        } else {
-            let mut nonce = [9u8; 12];
-            nonce[0] = (self.attachment_counter & 0xff) as u8;
-            let aad = format!(
-                "whalerein/attachment/v2|{}|{}",
-                open.attachment_ref,
-                attachment.bytes.len()
-            );
-            let cipher = ChaCha20Poly1305::new((&key).into());
-            let ciphertext = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce),
-                    AeadPayload {
-                        msg: &attachment.bytes,
-                        aad: aad.as_bytes(),
-                    },
+        let (key, nonce, mut ciphertext, plaintext_sha256) =
+            if let Some(sealed) = &attachment.sealed {
+                (
+                    sealed.key.clone(),
+                    sealed.nonce.clone(),
+                    sealed.ciphertext.clone(),
+                    sealed.plaintext_sha256.clone(),
                 )
-                .unwrap();
-            (nonce.to_vec(), ciphertext)
-        };
+            } else {
+                let mut key = [7u8; 32];
+                key[0] = (self.attachment_counter & 0xff) as u8;
+                let (nonce, ciphertext) = if self.attachment_streaming {
+                    let mut nonce = [9u8; 7];
+                    nonce[0] = (self.attachment_counter & 0xff) as u8;
+                    let aad = format!(
+                        "whalerein/attachment/v4|{}|{}",
+                        hex::encode(nonce),
+                        attachment.bytes.len()
+                    );
+                    (
+                        nonce.to_vec(),
+                        encrypt_attachment_frames(&key, &nonce, aad.as_bytes(), &attachment.bytes),
+                    )
+                } else {
+                    let mut nonce = [9u8; 12];
+                    nonce[0] = (self.attachment_counter & 0xff) as u8;
+                    let aad = format!(
+                        "whalerein/attachment/v2|{}|{}",
+                        open.attachment_ref,
+                        attachment.bytes.len()
+                    );
+                    let cipher = ChaCha20Poly1305::new((&key).into());
+                    let ciphertext = cipher
+                        .encrypt(
+                            Nonce::from_slice(&nonce),
+                            AeadPayload {
+                                msg: &attachment.bytes,
+                                aad: aad.as_bytes(),
+                            },
+                        )
+                        .unwrap();
+                    (nonce.to_vec(), ciphertext)
+                };
+                let plaintext_sha256 = self
+                    .attachment_plaintext_sha256
+                    .clone()
+                    .unwrap_or_else(|| Sha256::digest(&attachment.bytes).to_vec());
+                (key.to_vec(), nonce, ciphertext, plaintext_sha256)
+            };
         if let Some(keep) = self.attachment_truncate_ciphertext {
             ciphertext.truncate(keep.min(ciphertext.len()));
         }
@@ -802,13 +843,7 @@ impl FakeHost {
             (ciphertext.clone(), self.attachment_relay_delay_ms),
         );
         self.attachment_counter += 1;
-        let plaintext_sha256 = self
-            .attachment_plaintext_sha256
-            .clone()
-            .unwrap_or_else(|| Sha256::digest(&attachment.bytes).to_vec());
-        let declared_size = attachment
-            .metadata_size
-            .unwrap_or(attachment.bytes.len() as u64);
+        let declared_size = attachment.metadata_size.unwrap_or(plaintext_bytes);
         let expires_at_unix_ms = self
             .object_expires_at_unix_ms
             .unwrap_or_else(|| crate::util::now_unix_ms() + 120_000);
@@ -821,10 +856,10 @@ impl FakeHost {
                 expires_at_unix_ms,
                 purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
             }),
-            key: key.to_vec(),
-            nonce: nonce.to_vec(),
+            key,
+            nonce,
             plaintext_sha256,
-            plaintext_bytes: attachment.bytes.len() as u64,
+            plaintext_bytes,
         });
         let transfer_id = if attachment.transfer_only {
             "transfer-1".to_owned()
@@ -2687,7 +2722,7 @@ impl FakeWs {
         let url = format!(
             "ws://{}{}",
             listener.local_addr().unwrap(),
-            crate::access::ws::WS_PATH
+            whalerein_endpoint::WS_PATH
         );
         let shared = Arc::new(WsShared {
             host,

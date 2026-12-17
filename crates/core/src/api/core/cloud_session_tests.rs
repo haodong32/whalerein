@@ -8,6 +8,7 @@ struct RegionalFixture {
     host: FakeHost,
     drop_finish_reply: bool,
     outcome: &'static str,
+    ready_grant_id: String,
     original_operation: Option<String>,
     failed_hello: Option<(String, u16)>,
 }
@@ -72,7 +73,11 @@ impl RegionalFixture {
             if self.outcome == "missing" {
                 return MockResponse::empty(404);
             }
-            return MockResponse::json(200, &json!({"state": self.outcome}));
+            let mut body = json!({"state": self.outcome});
+            if self.outcome == "ready" && !self.ready_grant_id.is_empty() {
+                body["grantId"] = json!(self.ready_grant_id);
+            }
+            return MockResponse::json(200, &body);
         }
         if request
             .path
@@ -241,6 +246,7 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         host,
         drop_finish_reply: true,
         outcome: "pending",
+        ready_grant_id: "grant-1".into(),
         original_operation: None,
         failed_hello: None,
     }));
@@ -412,8 +418,28 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         Err(CoreError::Security(_))
     ));
     regional.lock().unwrap().host.hide_primary_from_hosts = false;
+    // A ready outcome without the Host grant identity cannot establish a
+    // channel; it must fail rather than commit an unusable profile.
+    regional.lock().unwrap().ready_grant_id.clear();
+    assert!(matches!(
+        core.recover_cloud_pairing(partial).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert_eq!(core.pending_cloud_pairings().unwrap(), pending);
+    regional.lock().unwrap().ready_grant_id = "grant-1".into();
     let recovered = core.recover_cloud_pairing(partial).await.unwrap();
     assert_eq!(recovered.operation_id.as_ref(), Some(partial));
+    assert_eq!(recovered.host_grant_id.as_deref(), Some("grant-1"));
+    assert_eq!(
+        core.current_config()
+            .unwrap()
+            .host_grant_id_for(&recovered.host_id),
+        Some("grant-1")
+    );
+    // The recovered grant is not only recorded: the Host accepts a fresh
+    // channel handshake carrying it.
+    core.ensure_channel(&recovered.host_id, true).await.unwrap();
+    assert_eq!(regional.lock().unwrap().host.last_hello_grant_id, "grant-1");
     assert_eq!(
         core.recover_cloud_pairing(partial).await.unwrap().device_id,
         recovered.device_id

@@ -383,6 +383,183 @@ fn metadata_validation_rejects_each_malformed_field() {
 }
 
 #[test]
+fn metadata_validation_accepts_legacy_twelve_byte_nonce_but_no_other_length() {
+    let reference = metadata_reference();
+    for nonce_len in [7usize, 12] {
+        let mut metadata = valid_metadata();
+        metadata.object.as_mut().unwrap().nonce = vec![2; nonce_len];
+        validate_metadata(&metadata, &reference).unwrap();
+    }
+    for nonce_len in [0usize, 6, 11, 13, 16] {
+        let mut metadata = valid_metadata();
+        metadata.object.as_mut().unwrap().nonce = vec![2; nonce_len];
+        let error = validate_metadata(&metadata, &reference).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Security(message) if message.contains("key material is invalid")),
+            "nonce length {nonce_len}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn metadata_validation_rejects_nonzero_declared_size_that_disagrees_with_object_length() {
+    let reference = metadata_reference();
+    let mut metadata = valid_metadata();
+    metadata.size = 9; // object.plaintext_bytes is 10
+    let error = validate_metadata(&metadata, &reference).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            CoreError::Api {
+                code: Some(ErrorCode::PayloadDigestMismatch),
+                message,
+            } if message.contains("declared size") && message.contains("plaintext")
+        ),
+        "nonzero size mismatch = {error:?}"
+    );
+    // Zero means the Host could not report a native byte count; the object's
+    // plaintext length remains authoritative.
+    metadata.size = 0;
+    validate_metadata(&metadata, &reference).unwrap();
+    metadata.size = 10;
+    validate_metadata(&metadata, &reference).unwrap();
+}
+
+fn legacy_v2_vector() -> (String, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, u64) {
+    let raw = include_str!("../../../../proto/v1/testdata/attachment_stream_v4.json");
+    let document: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let legacy = &document["legacy_v2"];
+    (
+        legacy["attachment_ref"].as_str().unwrap().to_owned(),
+        hex::decode(legacy["plaintext_hex"].as_str().unwrap()).unwrap(),
+        hex::decode(legacy["key_hex"].as_str().unwrap()).unwrap(),
+        hex::decode(legacy["nonce_hex"].as_str().unwrap()).unwrap(),
+        hex::decode(legacy["ciphertext_hex"].as_str().unwrap()).unwrap(),
+        legacy["plaintext_bytes"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn legacy_v2_decoder_accepts_golden_vector_and_rejects_bad_aad_length_or_tag() {
+    let (attachment_ref, plaintext, key, nonce, ciphertext, plaintext_bytes) = legacy_v2_vector();
+    assert_eq!(nonce.len(), 12);
+    assert_eq!(ciphertext.len() as u64, plaintext_bytes + 16);
+    assert_eq!(
+        attachment_legacy_aad(&attachment_ref, plaintext_bytes),
+        b"whalerein/attachment/v2|attachment-legacy-1|37"
+    );
+    let decoded = decode_legacy_attachment_object(
+        &key,
+        &nonce,
+        &attachment_ref,
+        &ciphertext,
+        plaintext_bytes,
+    )
+    .unwrap();
+    assert_eq!(decoded, plaintext);
+
+    let wrong_ref = decode_legacy_attachment_object(
+        &key,
+        &nonce,
+        "attachment-legacy-2",
+        &ciphertext,
+        plaintext_bytes,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&wrong_ref, CoreError::Security(message) if message.contains("authentication failed")),
+        "attachment_ref must be bound into the v2 AAD: {wrong_ref:?}"
+    );
+
+    let mut wrong_key = key.clone();
+    wrong_key[0] ^= 1;
+    let wrong_key = decode_legacy_attachment_object(
+        &wrong_key,
+        &nonce,
+        &attachment_ref,
+        &ciphertext,
+        plaintext_bytes,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &wrong_key,
+        CoreError::Security(message) if message.contains("authentication failed")
+    ));
+
+    let mut tampered = ciphertext.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    let tampered =
+        decode_legacy_attachment_object(&key, &nonce, &attachment_ref, &tampered, plaintext_bytes)
+            .unwrap_err();
+    assert!(matches!(
+        &tampered,
+        CoreError::Security(message) if message.contains("authentication failed")
+    ));
+
+    let mut truncated = ciphertext.clone();
+    truncated.pop();
+    let truncated =
+        decode_legacy_attachment_object(&key, &nonce, &attachment_ref, &truncated, plaintext_bytes)
+            .unwrap_err();
+    assert!(
+        matches!(&truncated, CoreError::Api { code: Some(ErrorCode::PayloadDigestMismatch), message } if message.contains("truncated")),
+        "short record must be a digest/length failure: {truncated:?}"
+    );
+
+    let mut trailing = ciphertext.clone();
+    trailing.push(0);
+    let trailing =
+        decode_legacy_attachment_object(&key, &nonce, &attachment_ref, &trailing, plaintext_bytes)
+            .unwrap_err();
+    assert!(
+        matches!(&trailing, CoreError::Api { code: Some(ErrorCode::PayloadDigestMismatch), message } if message.contains("trailing")),
+        "trailing bytes must be a digest/length failure: {trailing:?}"
+    );
+
+    // The declared plaintext length is part of the v2 AAD. Extending the
+    // ciphertext so the length check passes still fails authentication.
+    let mut extended = ciphertext.clone();
+    extended.push(0);
+    let length_bound = decode_legacy_attachment_object(
+        &key,
+        &nonce,
+        &attachment_ref,
+        &extended,
+        plaintext_bytes + 1,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&length_bound, CoreError::Security(message) if message.contains("authentication failed")),
+        "plaintext_bytes must be bound into the v2 AAD: {length_bound:?}"
+    );
+
+    let short_nonce = decode_legacy_attachment_object(
+        &key,
+        &nonce[..11],
+        &attachment_ref,
+        &ciphertext,
+        plaintext_bytes,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &short_nonce,
+        CoreError::Security(message) if message.contains("nonce is invalid")
+    ));
+    let short_key = decode_legacy_attachment_object(
+        &key[..31],
+        &nonce,
+        &attachment_ref,
+        &ciphertext,
+        plaintext_bytes,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &short_key,
+        CoreError::Security(message) if message.contains("key is invalid")
+    ));
+}
+
+#[test]
 fn attachment_extensions_cover_each_supported_media_type() {
     for (media_type, extension) in [
         ("image/png", "png"),

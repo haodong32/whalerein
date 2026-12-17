@@ -33,7 +33,7 @@ async fn setup(sync_history: bool) -> (tempfile::TempDir, Core, FakeAccess, TcpL
     core.config.write().unwrap().as_mut().unwrap().ws_url = Some(format!(
         "ws://{}{}",
         listener.local_addr().unwrap(),
-        crate::access::ws::WS_PATH
+        whalerein_endpoint::WS_PATH
     ));
     // The fixture switches the transport after the initial HTTP bootstrap.
     // Stop the connection opened against the fake Access relay so the
@@ -1456,7 +1456,7 @@ async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
         let settings = WsSettings::parse(&format!(
             "ws://{}{}",
             listener.local_addr().unwrap(),
-            crate::access::ws::WS_PATH
+            whalerein_endpoint::WS_PATH
         ))
         .unwrap();
         let client = DeviceWsClient::new(settings, "host", "device", "fixture");

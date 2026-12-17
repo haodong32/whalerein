@@ -760,12 +760,14 @@ impl AccountClient {
             || permission.permit.is_empty()
             || permission.permit.len() > 8192
             || permission.region.is_empty()
-            || permission.access_origin.scheme() != "https"
-            || !permission.access_origin.username().is_empty()
-            || permission.access_origin.password().is_some()
-            || permission.access_origin.fragment().is_some()
-            || permission.access_origin.query().is_some()
-            || permission.access_origin.path() != "/"
+            // A regional permit names a Cloud origin, never a loopback or
+            // path-bearing Access base; the shared grammar owns those rules.
+            || whalerein_endpoint::validate_origin_url(
+                &permission.access_origin,
+                whalerein_endpoint::LoopbackHttp::Forbidden,
+            )
+            .is_err()
+            || whalerein_endpoint::require_root_path(&permission.access_origin).is_err()
         {
             return Err(CoreError::ProtocolIncompatible);
         }
@@ -1457,7 +1459,13 @@ impl AccountClient {
                 .send()
                 .await;
             let complete = match response {
-                Ok(response) if response.status() == StatusCode::OK => {
+                // Mirror the shared account client contract: both 200 and 202
+                // decode a RevocationStatus body. Only an explicit "revoked"
+                // state retires the pending local logout; "pending", an empty
+                // 202 body, and server failures remain retryable.
+                Ok(response)
+                    if matches!(response.status(), StatusCode::OK | StatusCode::ACCEPTED) =>
+                {
                     decode::<RevocationStatus>(response)
                         .await
                         .is_ok_and(|status| status.state == AccountSessionState::Revoked)
@@ -1695,9 +1703,11 @@ fn verify_bound_scope(instance: &Instance, account: &SignedInAccount) -> CoreRes
 }
 
 fn configured_url(value: Option<&str>) -> CoreResult<Url> {
-    let url = value
-        .and_then(|value| Url::parse(value).ok())
+    let value = value
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| CoreError::Config("select an account environment to sign in".into()))?;
+    let url = whalerein_cloud_account::parse_api_origin(value)
+        .map_err(|_| CoreError::Config("account environment URL is invalid".into()))?;
     if url.scheme() != "https" {
         return Err(CoreError::Config("account sign-in requires HTTPS".into()));
     }

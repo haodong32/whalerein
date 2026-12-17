@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use whalerein_proto::{ErrorCode, ExternalAuthorization, PairingClaimRequest};
+use whalerein_proto::{validate_id, ErrorCode, ExternalAuthorization, IdKind, PairingClaimRequest};
 
 use super::*;
 use crate::{
@@ -236,6 +236,11 @@ impl Core {
         if host_id.is_empty() {
             return Err(CoreError::InvalidInput("Host identity missing".into()));
         }
+        if validate_id(IdKind::Host, host_id).is_err() {
+            return Err(CoreError::InvalidInput(
+                "Host identity is not routable".into(),
+            ));
+        }
         self.require_cloud_account()?;
         self.ensure_instance_state()?;
         let _host = self.cloud_pairing_lock(host_id)?;
@@ -369,6 +374,11 @@ impl Core {
 
     /// Submit or recover the original Cloud revocation intent for this Host and Device.
     pub async fn revoke_cloud(&self, host_id: &str) -> CoreResult<CloudRevocationOutcome> {
+        if validate_id(IdKind::Host, host_id).is_err() {
+            return Err(CoreError::InvalidInput(
+                "Host identity is not routable".into(),
+            ));
+        }
         self.require_cloud_account()?;
         let _guard = self.identity_lock()?;
         self.refresh_regional_state()?;
@@ -775,7 +785,7 @@ impl Core {
             ));
         }
         let access = self.regional_access(route.access.clone(), region)?;
-        let state = match access
+        let (state, grant_id) = match access
             .cloud_pairing_outcome(&operation.host, &operation.id)
             .await
         {
@@ -787,7 +797,7 @@ impl Core {
             }) if operation.finish.is_none() => {
                 // A failed HELLO may leave no Access record. With no retained
                 // FINISH there is no grant whose outcome we need to recover.
-                CloudPairingState::Terminal
+                (CloudPairingState::Terminal, String::new())
             }
             outcome => outcome?,
         };
@@ -809,14 +819,20 @@ impl Core {
                         "Recovered Host grant identity could not be confirmed".into(),
                     ));
                 }
-                // A recovered grant has no FINISH reply to read the Host-owned
-                // grant identity from; it stays unset rather than being derived.
+                // A recovered grant still needs the exact Host-owned grant
+                // identity. Access returns it with the ready outcome; a peer
+                // that omits it cannot establish a channel for this profile.
+                if !crate::pairing::is_valid_host_grant_id(&grant_id) {
+                    return Err(CoreError::Conflict(
+                        "Recovered pairing outcome did not include a valid Host grant identity; upgrade Access or repeat pairing".into(),
+                    ));
+                }
                 self.commit_cloud_pairing(
                     operation,
                     route.host_fingerprint.clone(),
                     route.access.to_string(),
                     access.cloud_session_id(),
-                    None,
+                    Some(&grant_id),
                 )
             }
         }
@@ -891,7 +907,10 @@ impl Core {
             current.device_id != receipt.device_id
                 || current.fingerprint != receipt.fingerprint
                 || (self.cloud_session_id().ok().flatten().is_none()
-                    && current.access_url != receipt.access_url)
+                    && !crate::api::config::same_access_origin(
+                        &current.access_url,
+                        &receipt.access_url,
+                    ))
         }) {
             return Err(CoreError::Revoked);
         }
@@ -962,10 +981,9 @@ impl Core {
         {
             return Err(invalid());
         }
-        if self
-            .current_config()
-            .is_some_and(|config| config.access_url != url.as_str())
-        {
+        if self.current_config().is_some_and(|config| {
+            !crate::api::config::same_access_origin(&config.access_url, url.as_str())
+        }) {
             return Err(CoreError::Conflict(
                 "Host is assigned to another regional authority".into(),
             ));
@@ -1214,6 +1232,17 @@ mod tests {
             core.connect_cloud("").await,
             Err(CoreError::InvalidInput(_))
         ));
+        for host in [
+            "team:mac", "host+1", "host#1", "host*1", "host/1", ".", "..", r"a\b",
+        ] {
+            assert!(
+                matches!(
+                    core.connect_cloud(host).await,
+                    Err(CoreError::InvalidInput(_))
+                ),
+                "unroutable Host id was accepted: {host:?}"
+            );
+        }
         assert!(matches!(
             core.connect_cloud("host-a").await,
             Err(CoreError::Unauthorized)
@@ -1405,6 +1434,14 @@ mod tests {
             route.host_fingerprint,
             crate::security::fingerprint(host_key.public_key())
         );
+        // A slashless persisted origin names the same regional authority.
+        *core.config.write().expect("config lock") = Some(PersistedConfig::new(
+            "https://access.fixture.test".into(),
+            None,
+            operation.host.clone(),
+            operation.device.clone(),
+        ));
+        assert!(core.validate_cloud_pairing(&operation, &authorized).is_ok());
         let uri = PairingUri {
             access_url: route.access,
             ws_url: None,

@@ -1203,3 +1203,50 @@ async fn additional_host_pairing_preserves_primary_and_confirmed_pins_after_rest
         second.fingerprint
     );
 }
+
+#[tokio::test]
+async fn additional_host_pairing_and_lost_finish_recovery_accept_a_slashless_origin() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, secrets) = core(dir.path());
+    let first = core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // A route refresh may persist Central's slashless origin spelling.
+    let mut config = core.config_store().load().unwrap().unwrap();
+    assert!(config.access_url.ends_with('/'));
+    config.access_url = config.access_url.trim_end_matches('/').to_string();
+    let slashless_origin = config.access_url.clone();
+    core.config_store().save(&config).unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.host_id = "host-2".into();
+        host.identity = crate::security::StaticIdentity::generate();
+        host.drop_pair_finish_once = true;
+    }
+    assert!(core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .is_err());
+    assert_eq!(core.current_config().unwrap().host_id, "host-1");
+    access.host.lock().unwrap().drop_pair_finish_once = false;
+    drop(core);
+    let reopened = Core::new(CoreOptions {
+        data_dir: dir.path().to_path_buf(),
+        secrets,
+    })
+    .unwrap();
+    let second = reopened.resume_pairing().await.unwrap();
+    assert_eq!(second.host_id, "host-2");
+    let config = reopened.current_config().unwrap();
+    assert_eq!(
+        config.host_fingerprint.as_deref(),
+        Some(first.fingerprint.as_str())
+    );
+    assert_eq!(
+        config.host_fingerprints.get("host-2"),
+        Some(&second.fingerprint)
+    );
+    assert_eq!(config.access_url, slashless_origin);
+}
