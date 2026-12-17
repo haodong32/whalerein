@@ -22,6 +22,9 @@ protocol-testing = ["whalerein-crypto/protocol-testing"]
 # policy wrappers). Mobile builds enable this; the CLI and unit tests use plain
 # Rust values.
 ffi = ["dep:uniffi", "dep:stream-markdown-core"]
+# Optional Rust-side offline LaTeX math renderer (MiTeX + Typst). Enabled by
+# Android builds; iOS keeps this disabled and uses native SwiftMath instead.
+math-render = ["dep:stream-markdown-math"]
 # Bindings generator entry point; only needed when producing Swift/Kotlin sources.
 bindgen = ["ffi", "uniffi/cli"]
 
@@ -53,6 +56,7 @@ tokio-util = { workspace = true }
 url = { version = "2", features = ["serde"] }
 uniffi = { version = "0.29", optional = true }
 stream-markdown-core = { workspace = true, optional = true, features = ["preset-common"] }
+stream-markdown-math = { workspace = true, optional = true }
 
 # The WebSocket transport shares the same explicitly selected hybrid TLS
 # provider as HTTPS.

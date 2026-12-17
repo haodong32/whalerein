@@ -105,7 +105,7 @@ fun RenderedPreview(item: RenderedPreviewItem, modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (item.block.visible) {
-                BlockContent(item.block)
+                BlockContent(item.block, isStreaming = !item.incomplete)
             }
             if (item.incomplete) {
                 Text(
@@ -123,6 +123,7 @@ fun BlockContent(
     block: RenderedBlock,
     onSaveAttachment: (String) -> Unit = {},
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
 ) {
     when (block.kind) {
         MessageBlockKind.Code -> CodeBlock(block, modifier)
@@ -141,18 +142,23 @@ fun BlockContent(
         MessageBlockKind.Text,
         MessageBlockKind.Reasoning,
         MessageBlockKind.Tool,
-        -> MarkdownBlock(block, modifier)
+        -> MarkdownBlock(block, modifier, isStreaming = isStreaming)
     }
 }
 
 @Composable
-fun MarkdownBlock(block: RenderedBlock, modifier: Modifier = Modifier) {
+fun MarkdownBlock(
+    block: RenderedBlock,
+    modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
+) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (block.markdown && !block.rawHtmlAsText) {
             // StreamMarkdown scrolls per block: only wide tables, code and math
             // scroll sideways, never the whole message content.
             StreamMarkdown(
                 text = block.text,
+                isStreaming = isStreaming,
                 theme = StreamMarkdownTheme.fromMaterial3(MaterialTheme.colorScheme),
                 config = rememberConversationMarkdownConfig(),
                 modifier = Modifier.fillMaxWidth(),
@@ -212,6 +218,7 @@ private fun rememberConversationMarkdownConfig(): StreamMarkdownConfig {
         StreamMarkdownConfig(
             copy = copy,
             parser = RustMarkdownParser,
+            mathRenderer = RustMathRenderer,
             fallbackHighlighter = RustMarkdownParser::highlight,
             onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
             onCopyCode = { code ->

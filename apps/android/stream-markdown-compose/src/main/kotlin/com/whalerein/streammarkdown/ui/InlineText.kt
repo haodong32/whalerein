@@ -1,9 +1,13 @@
 package com.whalerein.streammarkdown.ui
 
+import android.graphics.Paint
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -14,6 +18,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -70,6 +76,37 @@ object InlineTextModelBuilder {
         theme: StreamMarkdownTheme,
         config: StreamMarkdownConfig,
         placeholderPrefix: String = "math",
+    ): InlineTextModel = buildInternal(
+        spans = spans,
+        theme = theme,
+        config = config,
+        placeholderPrefix = placeholderPrefix,
+        renderMathAsPlaceholder = true,
+    )
+
+    /**
+     * Variant used at render time when no [com.whalerein.streammarkdown.math.MathRenderer]
+     * is installed: inline math is appended directly as styled monospace text so
+     * it wraps naturally and is never clipped by a fixed-width placeholder.
+     */
+    internal fun buildWithoutMathPlaceholders(
+        spans: List<MarkdownInlineSpan>,
+        theme: StreamMarkdownTheme,
+        config: StreamMarkdownConfig,
+    ): InlineTextModel = buildInternal(
+        spans = spans,
+        theme = theme,
+        config = config,
+        placeholderPrefix = "math",
+        renderMathAsPlaceholder = false,
+    )
+
+    private fun buildInternal(
+        spans: List<MarkdownInlineSpan>,
+        theme: StreamMarkdownTheme,
+        config: StreamMarkdownConfig,
+        placeholderPrefix: String,
+        renderMathAsPlaceholder: Boolean,
     ): InlineTextModel {
         val placeholders = ArrayList<InlineMathPlaceholder>()
         val annotated = buildAnnotatedString {
@@ -92,10 +129,18 @@ object InlineTextModelBuilder {
                         onOpenLink = config.onOpenLink,
                     )
 
-                    is MarkdownInlineKind.Math -> {
+                    is MarkdownInlineKind.Math -> if (renderMathAsPlaceholder) {
                         val placeholderId = "$placeholderPrefix:$index"
                         placeholders.add(InlineMathPlaceholder(placeholderId, kind.latex))
                         appendInlineContent(placeholderId, kind.latex)
+                    } else {
+                        appendStyled(
+                            span,
+                            kind.latex,
+                            theme,
+                            inlineCode = true,
+                            onOpenLink = config.onOpenLink,
+                        )
                     }
 
                     is MarkdownInlineKind.Image -> {
@@ -111,7 +156,6 @@ object InlineTextModelBuilder {
                         footnote = true,
                         onOpenLink = config.onOpenLink,
                     )
-
                 }
             }
         }
@@ -205,7 +249,13 @@ fun InlineText(
         "InlineText must be used inside StreamMarkdown"
     }
     val config = LocalStreamMarkdownConfig.current
-    val model = remember(spans, theme, config) { InlineTextModelBuilder.build(spans, theme, config) }
+    val model = remember(spans, theme, config) {
+        if (config.mathRenderer == null) {
+            InlineTextModelBuilder.buildWithoutMathPlaceholders(spans, theme, config)
+        } else {
+            InlineTextModelBuilder.build(spans, theme, config)
+        }
+    }
     if (!model.hasInlineMath) {
         Text(
             text = model.annotated,
@@ -245,22 +295,27 @@ private fun RememberInlineMathContent(
         MathRenderRequest(
             fontSizePx = fontSize.toPx(),
             fontScale = density.fontScale,
+            color = if (style.color != androidx.compose.ui.graphics.Color.Unspecified) {
+                style.color
+            } else {
+                theme.colorScheme.onSurface
+            },
             inline = true,
         )
     }
     val renderer = config.mathRenderer
     val result = remember(placeholder.latex, request, renderer) {
-        if (renderer == null) null else renderer.render(placeholder.latex, request)
+        renderer?.render(placeholder.latex, request)
     }
     val bitmapResult = (result as? MathRenderResult.Bitmap)
         ?.takeIf { MathFallbackPolicy.isUsable(it) }
     if (bitmapResult == null) {
         val fallbackText = placeholder.latex
-        val widthEm = (fallbackText.length.coerceAtLeast(1) * 0.55f).em
+        val widthEm = (fallbackText.length.coerceAtLeast(1) * 0.72f + 0.4f).em
         return InlineTextContent(
             Placeholder(
                 width = widthEm,
-                height = 1.2.em,
+                height = 1.3.em,
                 placeholderVerticalAlign = PlaceholderVerticalAlign.TextBottom,
             ),
         ) {
@@ -271,24 +326,77 @@ private fun RememberInlineMathContent(
             )
         }
     }
-    val widthDp = with(density) { bitmapResult.image.width.toDp() }
-    val heightDp = with(density) { bitmapResult.image.height.toDp() }
+    val bitmapWidthPx = bitmapResult.image.width.toFloat()
+    val bitmapHeightPx = bitmapResult.image.height.toFloat()
+    val centerAboveBaselinePx = remember(request.fontSizePx) {
+        val fm = Paint().apply { textSize = request.fontSizePx }.fontMetrics
+        -(fm.ascent + fm.descent) / 2f
+    }
+    val placement = remember(bitmapHeightPx, bitmapResult.baselineFraction, centerAboveBaselinePx) {
+        computeInlineMathPlacement(
+            bitmapHeightPx = bitmapHeightPx,
+            baselineFraction = bitmapResult.baselineFraction,
+            textCenterAboveBaselinePx = centerAboveBaselinePx,
+        )
+    }
+    val widthDp = with(density) { bitmapWidthPx.toDp() }
+    val heightDp = with(density) { bitmapHeightPx.toDp() }
+    val boxHeightDp = with(density) { placement.boxHeightPx.toDp() }
+    val topOffsetPx = placement.topOffsetPx.roundToInt()
     return InlineTextContent(
         Placeholder(
             width = with(density) { widthDp.toSp() },
-            height = with(density) { heightDp.toSp() },
-            placeholderVerticalAlign = PlaceholderVerticalAlign.TextBottom,
+            height = with(density) { boxHeightDp.toSp() },
+            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
         ),
     ) {
-        Image(
-            bitmap = bitmapResult.image,
-            contentDescription = placeholder.latex,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .size(widthDp, heightDp)
-                .semantics { contentDescription = placeholder.latex },
-        )
+        Box(modifier = Modifier.fillMaxSize()) {
+            Image(
+                bitmap = bitmapResult.image,
+                contentDescription = placeholder.latex,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .offset { IntOffset(0, topOffsetPx) }
+                    .size(widthDp, heightDp)
+                    .semantics { contentDescription = placeholder.latex },
+            )
+        }
     }
+}
+
+/**
+ * Pure geometry for aligning an inline math bitmap's typographic baseline to
+ * the surrounding text's alphabetic baseline inside Compose's
+ * [PlaceholderVerticalAlign.TextCenter] slot.
+ *
+ * Compose's `TextCenter` places the placeholder's vertical center at
+ * `baseline - textCenterAboveBaselinePx` and expands both ascent and descent
+ * symmetrically so tall formulas never clip or collide with adjacent lines.
+ */
+internal data class InlineMathPlacement(
+    val boxHeightPx: Float,
+    val topOffsetPx: Float,
+)
+
+internal fun computeInlineMathPlacement(
+    bitmapHeightPx: Float,
+    baselineFraction: Float,
+    textCenterAboveBaselinePx: Float,
+): InlineMathPlacement {
+    val clampedFraction = baselineFraction.coerceIn(0.05f, 1.0f)
+    val formulaAscentPx = bitmapHeightPx * clampedFraction
+    val formulaDescentPx = bitmapHeightPx * (1f - clampedFraction)
+    val upFromCenterPx = (formulaAscentPx - textCenterAboveBaselinePx).coerceAtLeast(0f)
+    val downFromCenterPx = (formulaDescentPx + textCenterAboveBaselinePx).coerceAtLeast(0f)
+    val halfHeightPx = maxOf(upFromCenterPx, downFromCenterPx, bitmapHeightPx / 2f)
+    val boxHeightPx = halfHeightPx * 2f
+    val maxTopOffset = (boxHeightPx - bitmapHeightPx).coerceAtLeast(0f)
+    val topOffsetPx = (halfHeightPx + textCenterAboveBaselinePx - formulaAscentPx)
+        .coerceIn(0f, maxTopOffset)
+    return InlineMathPlacement(
+        boxHeightPx = boxHeightPx,
+        topOffsetPx = topOffsetPx,
+    )
 }
 
 /**
@@ -307,8 +415,8 @@ internal fun SelectableInlineText(
     textAlign: TextAlign? = null,
 ) {
     val config = LocalStreamMarkdownConfig.current
-    val containsMath = spans.any { it.kind is MarkdownInlineKind.Math }
-    if (config.selectableText && !containsMath) {
+    val containsMathPlaceholder = config.mathRenderer != null && spans.any { it.kind is MarkdownInlineKind.Math }
+    if (config.selectableText && !containsMathPlaceholder) {
         SelectionContainer(modifier = modifier) {
             InlineText(spans = spans, style = style, textAlign = textAlign)
         }

@@ -16,9 +16,12 @@ import com.whalerein.android.corebridge.MarkdownTableAlignment as FfiTableAlignm
 import com.whalerein.android.corebridge.defaultMarkdownParseOptions
 import com.whalerein.android.corebridge.highlightCode
 import com.whalerein.android.corebridge.parseMarkdown
+import com.whalerein.android.corebridge.warmUpMath
+import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.whalerein.streammarkdown.model.CachingMarkdownParser
 import com.whalerein.streammarkdown.model.MarkdownAlertKind
 import com.whalerein.streammarkdown.model.MarkdownBlock
 import com.whalerein.streammarkdown.model.MarkdownBlockKind
@@ -48,12 +51,43 @@ import com.whalerein.streammarkdown.model.MarkdownTableAlignment
  * its highlight registry (a one-time cost); [warmUp] moves that cost to app
  * startup so it cannot land on the first transcript frame.
  */
-object RustMarkdownParser : MarkdownParser {
+object RustMarkdownParser : CachingMarkdownParser {
 
-    private val warmedUp = AtomicBoolean(false)
+    private const val DOCUMENT_CACHE_CAPACITY = 128
 
-    override fun parse(text: String, options: MarkdownParseOptions): MarkdownDocument =
-        parseMarkdown(text, options.toProjection()).toIr()
+    private val warmUpStarted = AtomicBoolean(false)
+    private val readyForSync = AtomicBoolean(false)
+    private val cacheLock = Any()
+    private val documentCache = object : LinkedHashMap<CacheKey, MarkdownDocument>(
+        DOCUMENT_CACHE_CAPACITY,
+        0.75f,
+        true,
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, MarkdownDocument>?): Boolean =
+            size > DOCUMENT_CACHE_CAPACITY
+    }
+
+    private data class CacheKey(val text: String, val options: MarkdownParseOptions)
+
+    override val isReadyForSyncParse: Boolean
+        get() = readyForSync.get()
+
+    override fun cached(text: String, options: MarkdownParseOptions): MarkdownDocument? {
+        if (options.streaming || text.isEmpty()) return null
+        return synchronized(cacheLock) { documentCache[CacheKey(text, options)] }
+    }
+
+    override fun parse(text: String, options: MarkdownParseOptions): MarkdownDocument {
+        if (!options.streaming && text.isNotEmpty()) {
+            synchronized(cacheLock) { documentCache[CacheKey(text, options)] }?.let { return it }
+        }
+        val document = parseMarkdown(text, options.toProjection()).toIr()
+        readyForSync.set(true)
+        if (!options.streaming && text.isNotEmpty()) {
+            synchronized(cacheLock) { documentCache[CacheKey(text, options)] = document }
+        }
+        return document
+    }
 
     /** Host highlighter used when a parsed block carries no spans (unknown language). */
     fun highlight(code: String, language: String?): List<MarkdownHighlightSpan> =
@@ -69,9 +103,13 @@ object RustMarkdownParser : MarkdownParser {
      * renderer degrades to raw text.
      */
     suspend fun warmUp() {
-        if (!warmedUp.compareAndSet(false, true)) return
+        if (!warmUpStarted.compareAndSet(false, true)) return
         withContext(Dispatchers.Default) {
-            runCatching { parseMarkdown("", defaultMarkdownParseOptions()) }
+            runCatching {
+                parseMarkdown("", defaultMarkdownParseOptions())
+                warmUpMath()
+                readyForSync.set(true)
+            }
         }
     }
 }

@@ -23,10 +23,11 @@ pub use controller::{AppStateObserver, MobileAppController};
 pub use diagnostics::{CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView};
 pub use error::FfiError;
 pub use markdown::{
-    default_markdown_parse_options, highlight_code, parse_markdown, MarkdownAlertKind,
-    MarkdownBlock, MarkdownBlockKind, MarkdownDocument, MarkdownHighlightKind,
+    default_markdown_parse_options, highlight_code, parse_markdown, render_math, warm_up_math,
+    MarkdownAlertKind, MarkdownBlock, MarkdownBlockKind, MarkdownDocument, MarkdownHighlightKind,
     MarkdownHighlightSpan, MarkdownInlineKind, MarkdownInlineLink, MarkdownInlineSpan,
-    MarkdownInlineStyle, MarkdownListItem, MarkdownParseOptions, MarkdownTableAlignment,
+    MarkdownInlineStyle, MarkdownListItem, MarkdownMathRenderOptions, MarkdownParseOptions,
+    MarkdownRenderedMath, MarkdownTableAlignment,
 };
 pub use policy::{
     android_redirect_uri, core_revision, delivery_modes, resolved_effort, resolved_effort_name,

@@ -97,10 +97,22 @@ val hostTag = when {
     else -> "linux-x86_64"
 }
 val toolchainBin = ndkDir.resolve("toolchains/llvm/prebuilt/$hostTag/bin")
-val androidAbis = listOf(
+val allAndroidAbis = listOf(
     Triple("arm64-v8a", "aarch64-linux-android", "aarch64-linux-android31-clang"),
     Triple("x86_64", "x86_64-linux-android", "x86_64-linux-android31-clang"),
 )
+val requestedAbis: Set<String>? = providers.gradleProperty("whalerein.androidAbis")
+    .orNull
+    ?.split(",")
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?.toSet()
+val androidAbis = if (requestedAbis.isNullOrEmpty()) {
+    allAndroidAbis
+} else {
+    allAndroidAbis.filter { (abi, _, _) -> abi in requestedAbis }
+        .ifEmpty { allAndroidAbis }
+}
 val llvmAr = toolchainBin.resolve("llvm-ar")
 val llvmRanlib = toolchainBin.resolve("llvm-ranlib")
 
@@ -131,6 +143,9 @@ val rustInputs = files(
     repoRoot.resolve("crates/core/Cargo.toml"),
     fileTree(repoRoot.resolve("crates/crypto")) { include("src/**/*.rs", "Cargo.toml") },
     fileTree(repoRoot.resolve("crates/stream-markdown-core")) {
+        include("src/**/*.rs", "Cargo.toml")
+    },
+    fileTree(repoRoot.resolve("crates/stream-markdown-math")) {
         include("src/**/*.rs", "Cargo.toml")
     },
     repoRoot.resolve("contracts/client-environment/catalog.json"),
@@ -202,7 +217,7 @@ fun registerCargoBuild(
             add("--lib")
             add("--no-default-features")
             add("--features")
-            add("ffi")
+            add("ffi,math-render")
             add("--target")
             add(target)
             if (release) {

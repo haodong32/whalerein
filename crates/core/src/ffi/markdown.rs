@@ -610,6 +610,64 @@ pub fn default_markdown_parse_options() -> MarkdownParseOptions {
     smk::ParseOptions::default().into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct MarkdownMathRenderOptions {
+    pub font_size_pt: f32,
+    pub scale: f32,
+    pub color_rgba: u32,
+    pub display_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MarkdownRenderedMath {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub descent_pt: f32,
+    pub baseline_fraction: f32,
+    pub rgba: Vec<u8>,
+}
+
+/// Pre-initializes the optional Rust math typesetter (`math-render` feature).
+/// No-op on targets that omit `math-render` (such as iOS, which uses SwiftMath).
+#[uniffi::export]
+pub fn warm_up_math() {
+    #[cfg(feature = "math-render")]
+    stream_markdown_math::warm_up();
+}
+
+/// Typesets and rasterizes a LaTeX math expression into premultiplied RGBA8888.
+/// Returns `None` when `math-render` is disabled or on invalid LaTeX.
+#[uniffi::export]
+pub fn render_math(
+    latex: String,
+    options: MarkdownMathRenderOptions,
+) -> Option<MarkdownRenderedMath> {
+    #[cfg(feature = "math-render")]
+    {
+        let rendered = stream_markdown_math::render_math(
+            &latex,
+            stream_markdown_math::MathRenderOptions {
+                font_size_pt: options.font_size_pt,
+                scale: options.scale,
+                color_rgba: options.color_rgba,
+                display_mode: options.display_mode,
+            },
+        )?;
+        Some(MarkdownRenderedMath {
+            width_px: rendered.width_px,
+            height_px: rendered.height_px,
+            descent_pt: rendered.descent_pt,
+            baseline_fraction: rendered.baseline_fraction,
+            rgba: rendered.rgba,
+        })
+    }
+    #[cfg(not(feature = "math-render"))]
+    {
+        let _ = (latex, options);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
