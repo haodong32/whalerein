@@ -516,10 +516,17 @@ extension AppRuntime {
         serviceSelectionContext.options.first { $0.service == .standalone }
     }
 
-    /// An unpaired Standalone instance already renders `InvitationView` inline,
-    /// so presenting the route as well would stack a second invitation surface.
+    /// An unpaired Standalone instance renders `InvitationView` inline once the
+    /// launch restore completes, so presenting the route as well would stack a
+    /// second invitation surface. Before the restore finishes the root is still
+    /// a spinner, so a link delivered during startup must still present the
+    /// sheet or it would be dropped silently.
+    private var showsInlineInvitation: Bool {
+        didFinishLaunchRestore && !isPaired && cloudSignIn == nil
+    }
+
     private func presentInvitationIfNeeded() {
-        guard isPaired else { return }
+        guard !showsInlineInvitation else { return }
         router.present(.invitation)
     }
 
