@@ -20,8 +20,8 @@ use super::types::{
     LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
     PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
     QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
-    RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
-    SourceInstance,
+    RevocationRetention, RuntimeSnapshot, SessionList, SessionListRequest, SessionModel,
+    SessionSummary, SourceCatalog, SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, WsSettings};
 use crate::api::{Cancellation, ConnectionSnapshot};
@@ -240,6 +240,10 @@ pub struct Core {
     /// Renewal instants of Cloud-signed authorities already relayed to a Host,
     /// keyed by App session and Host.
     authority_deliveries: Arc<Mutex<std::collections::HashMap<String, (u64, i64)>>>,
+    /// Per-`(session_id, host_id)` async gate serializing authority mint+relay
+    /// so concurrent callers coalesce instead of racing duplicate authorities.
+    authority_delivery_locks:
+        Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     instance: Option<Arc<Instance>>,
     /// Platform anchors supplied as data by a client that must extract them
     /// from a store Rust cannot enumerate. System mode uses them instead of

@@ -2,10 +2,10 @@ use super::model::effective_effort;
 use super::session_list::{common_parent_path, display_name};
 use super::*;
 use crate::api::{
-    ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider, SessionCapabilities,
-    SessionModel,
+    ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider, ModelProviderFailure,
+    SessionCapabilities, SessionModel,
 };
-use crate::app_state::snapshot::SessionRow;
+use crate::app_state::snapshot::{SessionRow, SessionStatus};
 
 fn capabilities(modes: &[&str], _running: bool) -> SessionCapabilities {
     SessionCapabilities {
@@ -69,6 +69,64 @@ fn catalog() -> ModelCatalog {
     }
 }
 
+fn model(id: &str, name: &str, efforts: &[(&str, &str)], default_effort: &str) -> ModelEntry {
+    ModelEntry {
+        id: id.into(),
+        name: name.into(),
+        efforts: efforts
+            .iter()
+            .map(|(id, name)| ModelEffort {
+                id: (*id).into(),
+                name: (*name).into(),
+            })
+            .collect(),
+        default_effort: default_effort.into(),
+    }
+}
+
+fn provider(id: &str, name: &str, models: Vec<ModelEntry>) -> ModelProvider {
+    ModelProvider {
+        id: id.into(),
+        name: name.into(),
+        models,
+    }
+}
+
+fn multi_provider_catalog() -> ModelCatalog {
+    ModelCatalog {
+        default_selection: Some(ModelChoice {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: Some("high".into()),
+        }),
+        groups: vec![
+            provider(
+                "openai",
+                "OpenAI",
+                vec![model(
+                    "gpt",
+                    "GPT",
+                    &[("low", "Low"), ("high", "High")],
+                    "high",
+                )],
+            ),
+            provider(
+                "anthropic",
+                "Anthropic",
+                vec![model(
+                    "claude",
+                    "Claude",
+                    &[("balanced", "Balanced")],
+                    "balanced",
+                )],
+            ),
+        ],
+        failures: vec![],
+        effect_scope: "session".into(),
+        complete: true,
+    }
+}
+
 fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
     SessionRow {
         host_id: "host".into(),
@@ -83,8 +141,11 @@ fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
         archived,
         queued_prompts: 0,
         instance_id: "agent".into(),
+        agent_name: None,
+        agent_origin: None,
+        workspace_name: None,
         can_fork: true,
-        status: crate::app_state::snapshot::SessionStatus::Idle,
+        status: SessionStatus::Idle,
     }
 }
 
@@ -235,7 +296,7 @@ fn choice_containment_checks_model_and_effort() {
 }
 
 #[test]
-fn picker_flattens_models_and_marks_the_effective_choice() {
+fn picker_groups_models_once_and_marks_the_effective_model() {
     let catalog = catalog();
     let session = SessionModel {
         pending: None,
@@ -250,34 +311,62 @@ fn picker_flattens_models_and_marks_the_effective_choice() {
         pending_known: true,
     };
     let picker = picker_view(&catalog, Some(&session), false);
-    assert_eq!(picker.choices.len(), 3);
+    assert!(!picker.show_groups);
+    assert!(!picker.stale);
+    assert!(picker.failures.is_empty());
+    assert_eq!(picker.groups.len(), 1);
+    let group = &picker.groups[0];
+    assert_eq!(group.id, "openai");
+    assert_eq!(group.name, "OpenAI");
+    assert!(group.is_effective);
+    assert_eq!(group.models.len(), 2);
     assert_eq!(
-        picker
-            .choices
+        group
+            .models
             .iter()
-            .filter(|choice| choice.is_effective)
-            .map(|choice| choice.effort.clone())
+            .map(|model| model.model.as_str())
             .collect::<Vec<_>>(),
-        vec![Some("low".to_owned())]
+        vec!["gpt", "plain"]
     );
+    let gpt = &group.models[0];
+    assert_eq!(gpt.provider, "openai");
+    assert_eq!(gpt.provider_name, "OpenAI");
+    assert_eq!(gpt.model_name, "GPT");
+    assert_eq!(gpt.default_effort, "high");
+    assert_eq!(gpt.efforts.len(), 2);
+    assert_eq!(gpt.efforts[0].id, "low");
+    assert_eq!(gpt.efforts[1].name, "High");
+    assert!(gpt.is_effective);
+    assert!(gpt.is_default);
+    assert!(!gpt.disambiguate_provider);
+    let plain = &group.models[1];
+    assert!(plain.efforts.is_empty());
+    assert!(!plain.is_effective);
+    assert!(!plain.is_default);
     assert_eq!(
-        picker
-            .choices
+        group
+            .models
             .iter()
-            .filter(|choice| choice.is_default)
-            .count(),
-        1
+            .filter(|model| model.is_effective)
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gpt"]
     );
     let effective = picker.effective.expect("effective");
+    assert_eq!(effective.provider, "openai");
+    assert_eq!(effective.provider_name.as_deref(), Some("OpenAI"));
+    assert_eq!(effective.model, "gpt");
     assert_eq!(effective.effort.as_deref(), Some("low"));
     assert_eq!(effective.effort_name.as_deref(), Some("Low"));
     assert_eq!(effective.model_name, "GPT");
+    assert!(!effective.disambiguate_provider);
     assert!(!effective.is_fallback);
+    assert!(!effective.pending);
     assert_eq!(picker.default_note.as_deref(), Some("GPT · Low"));
 }
 
 #[test]
-fn picker_marks_the_catalog_default_effort_for_an_implicit_choice() {
+fn picker_marks_the_catalog_default_model_with_an_implicit_effort() {
     let mut catalog = catalog();
     catalog.default_selection = Some(ModelChoice {
         provider: "openai".into(),
@@ -285,17 +374,82 @@ fn picker_marks_the_catalog_default_effort_for_an_implicit_choice() {
         effort: None,
     });
     let picker = picker_view(&catalog, None, false);
-    let effective = picker
-        .choices
-        .iter()
-        .filter(|choice| choice.is_effective)
-        .collect::<Vec<_>>();
-    assert_eq!(effective.len(), 1);
-    assert_eq!(effective[0].effort.as_deref(), Some("high"));
+    assert_eq!(picker.groups.len(), 1);
+    assert_eq!(picker.groups[0].models.len(), 2);
+    assert!(picker.groups[0].models[0].is_default);
+    assert!(picker.groups[0].models[0].is_effective);
+    let effective = picker.effective.expect("effective");
+    assert_eq!(effective.model, "gpt");
+    assert_eq!(effective.effort.as_deref(), Some("high"));
+    assert_eq!(effective.effort_name.as_deref(), Some("High"));
+    assert_eq!(picker.default_note.as_deref(), Some("GPT · High"));
+}
+
+#[test]
+fn picker_marks_a_default_model_without_an_effort() {
+    let mut catalog = catalog();
+    catalog.default_selection = Some(ModelChoice {
+        provider: "openai".into(),
+        model: "plain".into(),
+        effort: None,
+    });
+    let picker = picker_view(&catalog, None, false);
+    let group = &picker.groups[0];
     assert_eq!(
-        picker.effective.expect("effective").effort.as_deref(),
-        Some("high")
+        group
+            .models
+            .iter()
+            .filter(|model| model.is_default)
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["plain"]
     );
+    assert_eq!(
+        group
+            .models
+            .iter()
+            .filter(|model| model.is_effective)
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["plain"]
+    );
+    let effective = picker.effective.expect("effective");
+    assert_eq!(effective.effort, None);
+    assert_eq!(effective.effort_name, None);
+    assert_eq!(effective.model_name, "Plain");
+    assert_eq!(picker.default_note, None);
+}
+
+#[test]
+fn picker_marks_default_and_effective_models_independently() {
+    let mut catalog = catalog();
+    catalog.default_selection = Some(ModelChoice {
+        provider: "openai".into(),
+        model: "plain".into(),
+        effort: None,
+    });
+    let session = SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: catalog.default_selection.clone(),
+        default_is_fallback: true,
+        next: Some(ModelChoice {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: Some("low".into()),
+        }),
+        pending_known: true,
+    };
+    let picker = picker_view(&catalog, Some(&session), false);
+    let models = &picker.groups[0].models;
+    assert!(models[0].is_effective);
+    assert!(!models[0].is_default);
+    assert!(!models[1].is_effective);
+    assert!(models[1].is_default);
+    let effective = picker.effective.expect("effective");
+    assert_eq!(effective.model, "gpt");
+    assert_eq!(effective.effort.as_deref(), Some("low"));
+    assert_eq!(picker.default_note.as_deref(), Some("GPT · Low"));
 }
 
 #[test]
@@ -317,81 +471,113 @@ fn picker_marks_a_fallback_default() {
     let effective = picker.effective.expect("effective");
     assert!(effective.is_fallback);
     assert!(effective.pending);
+    assert_eq!(effective.effort.as_deref(), Some("high"));
+    assert_eq!(effective.effort_name.as_deref(), Some("High"));
     assert!(picker.stale);
+    assert!(picker.groups[0].is_effective);
+    assert!(picker.groups[0].models[0].is_effective);
 }
 
 #[test]
-fn session_list_sorts_filters_and_groups() {
-    let rows = vec![
+fn session_list_sorts_active_rows_before_recency_and_filters_locally() {
+    let mut rows = vec![
         row("a", "/work/alpha", 30, false),
         row("b", "/work/alpha", 50, false),
         row("c", "/work/beta", 10, false),
-        row("d", "", 99, true),
         row("e", "", 20, false),
+        row("archived", "/work/beta", 100, true),
     ];
-    let (visible, groups, archived) = project_session_list(&rows, "", false);
-    assert_eq!(archived, 1);
+    let mut active = row("active", "", 1, false);
+    active.status = SessionStatus::Running;
+    rows.push(active);
+
+    sort_session_rows(&mut rows);
     assert_eq!(
-        visible
-            .iter()
+        rows.iter()
             .map(|row| row.session_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["b", "a", "e", "c"]
-    );
-    assert_eq!(groups.last().expect("other").id, "workspace.other");
-    assert_eq!(
-        groups
-            .iter()
-            .map(|group| group.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["alpha", "beta", "Other"]
+        vec!["active", "archived", "b", "a", "e", "c"]
     );
 
-    let (filtered, _, _) = project_session_list(&rows, "BETA", false);
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].session_id, "c");
-    let (all, _, _) = project_session_list(&rows, "", true);
-    assert_eq!(all.len(), 5);
-    let (by_id, _, _) = project_session_list(&rows, "d", true);
-    assert_eq!(by_id.len(), 1);
+    let visible = rows
+        .iter()
+        .filter(|row| row.matches_filters(None, None, "", false))
+        .map(|row| row.session_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, vec!["active", "b", "a", "e", "c"]);
+
+    let beta = rows
+        .iter()
+        .filter(|row| row.matches_filters(None, None, "BETA", false))
+        .collect::<Vec<_>>();
+    assert_eq!(beta.len(), 1);
+    assert_eq!(beta[0].session_id, "c");
+
+    // Whitespace-separated terms use AND semantics across title and cwd.
+    let multiword = rows
+        .iter()
+        .filter(|row| row.matches_filters(None, None, "TITLE alpha", false))
+        .map(|row| row.session_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(multiword, vec!["b", "a"]);
+    let no_cross_row_and = rows
+        .iter()
+        .filter(|row| row.matches_filters(None, None, "title alpha beta", false))
+        .count();
+    assert_eq!(no_cross_row_and, 0);
+
+    let alpha = rows
+        .iter()
+        .filter(|row| row.matches_filters(None, Some("/work/alpha"), "", false))
+        .map(|row| row.session_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(alpha, vec!["b", "a"]);
+
+    let all = rows
+        .iter()
+        .filter(|row| row.matches_filters(None, None, "", true))
+        .count();
+    assert_eq!(all, rows.len());
 }
 
 #[test]
-fn ties_break_on_session_id_and_paths_name_their_last_component() {
-    let rows = vec![row("z", "/w", 10, false), row("a", "/w", 10, false)];
-    let (visible, _, _) = project_session_list(&rows, "", false);
-    assert_eq!(visible[0].session_id, "a");
+fn workspace_summaries_group_by_instance_and_exact_cwd() {
+    let mut rows = vec![
+        row("a", "/work/alpha", 30, false),
+        row("b", "/work/alpha", 50, false),
+        row("c", "/work/beta", 10, false),
+        row("empty", "", 90, false),
+    ];
+    let mut active = row("active", "/work/alpha", 20, false);
+    active.status = SessionStatus::Running;
+    rows.push(active);
+    let mut other_agent = row("other", "/work/alpha", 5, false);
+    other_agent.instance_id = "agent-2".into();
+    rows.push(other_agent);
+
+    let summaries = project_workspace_summaries(&rows);
+    assert_eq!(summaries.len(), 3);
+    let alpha = &summaries[0];
+    assert_eq!(alpha.cwd, "/work/alpha");
+    assert_eq!(alpha.name, "alpha");
+    assert_eq!(alpha.instance_id, "agent");
+    assert_eq!(alpha.session_count, 3);
+    assert_eq!(alpha.active_count, 1);
+    assert_eq!(alpha.latest_updated_at_unix_ms, 50);
+    assert_eq!(summaries[1].cwd, "/work/beta");
+    assert_eq!(summaries[1].session_count, 1);
+    assert_eq!(summaries[2].instance_id, "agent-2");
+    assert_eq!(summaries[2].session_count, 1);
+    assert!(summaries.iter().all(|summary| !summary.cwd.is_empty()));
+}
+
+#[test]
+fn paths_name_their_last_component() {
     assert_eq!(display_name("/work/alpha/"), "alpha");
     assert_eq!(display_name("/"), "/");
     assert_eq!(display_name(r"C:\Users\me\project"), "project");
     assert_eq!(display_name(r"C:\Users\me\project\"), "project");
     assert_eq!(display_name(r"\\server\share"), "share");
-}
-
-#[test]
-fn a_trailing_separator_does_not_split_one_workspace_into_two_groups() {
-    let rows = vec![
-        row("plain", "/work/alpha", 10, false),
-        row("trailing", "/work/alpha/", 9, false),
-    ];
-    let (_, groups, _) = project_session_list(&rows, "", false);
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].name, "alpha");
-    assert_eq!(groups[0].session_ids.len(), 2);
-}
-
-#[test]
-fn root_directories_preserve_their_separator_when_grouped() {
-    let rows = vec![
-        row("win-back", r"C:\", 10, false),
-        row("win-slash", "C:/", 9, false),
-        row("posix-root", "/", 8, false),
-    ];
-    let (_, groups, _) = project_session_list(&rows, "", false);
-    assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].path.as_deref(), Some(r"C:\"));
-    assert_eq!(groups[0].session_ids.len(), 2);
-    assert_eq!(groups[1].path.as_deref(), Some("/"));
 }
 
 #[test]
@@ -477,21 +663,213 @@ fn delivery_modes_follow_capabilities_and_run_state() {
 }
 
 #[test]
-fn picker_marks_default_choice_using_model_default_effort_when_effort_omitted() {
-    let mut catalog = catalog();
-    catalog.default_selection = Some(ModelChoice {
-        provider: "openai".into(),
-        model: "gpt".into(),
-        effort: None,
-    });
-    let view = picker_view(&catalog, None, false);
-    let default_rows: Vec<_> = view
-        .choices
+fn picker_keeps_catalog_group_order_with_one_group_per_provider() {
+    let catalog = multi_provider_catalog();
+    let picker = picker_view(&catalog, None, false);
+    assert!(picker.show_groups);
+    assert_eq!(
+        picker
+            .groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["openai", "anthropic"]
+    );
+    assert!(picker.groups[0].is_effective);
+    assert!(!picker.groups[1].is_effective);
+    assert_eq!(picker.groups[1].name, "Anthropic");
+    assert_eq!(picker.groups[1].models.len(), 1);
+    assert!(!picker.groups[1].models[0].is_default);
+    assert_eq!(
+        picker
+            .groups
+            .iter()
+            .flat_map(|group| group.models.iter())
+            .filter(|model| model.is_effective)
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gpt"]
+    );
+}
+
+#[test]
+fn picker_shows_groups_only_for_multiple_providers_or_failures() {
+    let single = picker_view(&catalog(), None, false);
+    assert!(!single.show_groups);
+
+    let multi = picker_view(&multi_provider_catalog(), None, false);
+    assert!(multi.show_groups);
+
+    let mut failed = catalog();
+    failed.failures = vec![ModelProviderFailure {
+        id: "anthropic".into(),
+        name: "Anthropic".into(),
+        code: "unsupported_capability".into(),
+    }];
+    let view = picker_view(&failed, None, false);
+    assert!(view.show_groups);
+    assert_eq!(view.groups.len(), 1);
+    assert_eq!(view.failures.len(), 1);
+    assert_eq!(view.failures[0].id, "anthropic");
+    assert_eq!(view.failures[0].name, "Anthropic");
+    assert_eq!(view.failures[0].code, "unsupported_capability");
+}
+
+#[test]
+fn picker_shows_groups_when_only_a_failure_is_visible() {
+    let catalog = ModelCatalog {
+        default_selection: None,
+        groups: vec![],
+        failures: vec![ModelProviderFailure {
+            id: "anthropic".into(),
+            name: "Anthropic".into(),
+            code: "timeout".into(),
+        }],
+        effect_scope: "session".into(),
+        complete: false,
+    };
+    let picker = picker_view(&catalog, None, false);
+    assert!(picker.groups.is_empty());
+    assert!(picker.effective.is_none());
+    assert_eq!(picker.failures.len(), 1);
+    assert!(picker.show_groups);
+}
+
+#[test]
+fn picker_disambiguates_model_names_shared_across_providers() {
+    let catalog = ModelCatalog {
+        default_selection: Some(ModelChoice {
+            provider: "openai".into(),
+            model: "shared".into(),
+            effort: None,
+        }),
+        groups: vec![
+            provider("openai", "OpenAI", vec![model("shared", "Shared", &[], "")]),
+            provider(
+                "azure",
+                "Azure",
+                vec![model("shared-azure", "Shared", &[], "")],
+            ),
+            provider("local", "Local", vec![model("unique", "Unique", &[], "")]),
+            provider(
+                "solo",
+                "Solo",
+                vec![
+                    model("twin-a", "Twin", &[], ""),
+                    model("twin-b", "Twin", &[], ""),
+                ],
+            ),
+        ],
+        failures: vec![],
+        effect_scope: "session".into(),
+        complete: true,
+    };
+    let picker = picker_view(&catalog, None, false);
+    assert_eq!(picker.groups.len(), 4);
+    assert!(picker.groups[0].models[0].disambiguate_provider);
+    assert!(picker.groups[1].models[0].disambiguate_provider);
+    assert!(!picker.groups[2].models[0].disambiguate_provider);
+    // Two models with the same display name inside one provider are not a
+    // cross-provider clash.
+    assert!(picker.groups[3]
+        .models
         .iter()
-        .filter(|choice| choice.is_default)
-        .collect();
-    assert_eq!(default_rows.len(), 1);
-    assert_eq!(default_rows[0].provider, "openai");
-    assert_eq!(default_rows[0].model, "gpt");
-    assert_eq!(default_rows[0].effort.as_deref(), Some("high"));
+        .all(|model| !model.disambiguate_provider));
+    let effective = picker.effective.expect("effective");
+    assert_eq!(effective.model, "shared");
+    assert!(effective.disambiguate_provider);
+    assert_eq!(effective.provider_name.as_deref(), Some("OpenAI"));
+    assert!(picker.show_groups);
+}
+
+#[test]
+fn effective_model_view_resolves_without_a_catalog() {
+    let session = SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: None,
+        default_is_fallback: false,
+        next: Some(ModelChoice {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: Some("low".into()),
+        }),
+        pending_known: true,
+    };
+    let view = effective_model_view(None, Some(&session)).expect("effective");
+    assert_eq!(view.provider, "openai");
+    assert_eq!(view.provider_name, None);
+    assert_eq!(view.model, "gpt");
+    assert_eq!(view.model_name, "gpt");
+    assert_eq!(view.effort.as_deref(), Some("low"));
+    assert_eq!(view.effort_name.as_deref(), Some("low"));
+    assert!(!view.disambiguate_provider);
+    assert!(!view.is_fallback);
+    assert!(!view.pending);
+    assert!(effective_model_view(None, None).is_none());
+}
+
+#[test]
+fn picker_group_is_effective_only_when_it_contains_the_effective_model() {
+    let catalog = catalog();
+    let session = SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: catalog.default_selection.clone(),
+        default_is_fallback: false,
+        next: Some(ModelChoice {
+            provider: "openai".into(),
+            model: "missing".into(),
+            effort: None,
+        }),
+        pending_known: true,
+    };
+    let picker = picker_view(&catalog, Some(&session), true);
+    assert!(picker.stale);
+    assert!(!picker.groups[0].is_effective);
+    assert!(picker.groups[0]
+        .models
+        .iter()
+        .all(|model| !model.is_effective));
+    let effective = picker.effective.expect("effective");
+    assert_eq!(effective.model, "missing");
+    assert_eq!(effective.model_name, "missing");
+    assert_eq!(effective.effort, None);
+    assert_eq!(picker.default_note, None);
+}
+
+#[test]
+fn effective_model_view_falls_back_to_the_catalog_default() {
+    let catalog = catalog();
+    let view = effective_model_view(Some(&catalog), None).expect("effective");
+    assert_eq!(view.provider, "openai");
+    assert_eq!(view.provider_name.as_deref(), Some("OpenAI"));
+    assert_eq!(view.model_name, "GPT");
+    assert_eq!(view.effort.as_deref(), Some("high"));
+    assert_eq!(view.effort_name.as_deref(), Some("High"));
+}
+
+#[test]
+fn effective_model_view_tolerates_an_unknown_provider_or_model() {
+    let catalog = catalog();
+    let session = SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: None,
+        default_is_fallback: false,
+        next: Some(ModelChoice {
+            provider: "other".into(),
+            model: "missing".into(),
+            effort: Some("max".into()),
+        }),
+        pending_known: true,
+    };
+    let view = effective_model_view(Some(&catalog), Some(&session)).expect("effective");
+    assert_eq!(view.provider, "other");
+    assert_eq!(view.provider_name, None);
+    assert_eq!(view.model_name, "missing");
+    // The explicit effort id survives even when the catalog cannot name it.
+    assert_eq!(view.effort.as_deref(), Some("max"));
+    assert_eq!(view.effort_name, None);
+    assert!(!view.disambiguate_provider);
 }

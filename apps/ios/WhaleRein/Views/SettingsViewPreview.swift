@@ -23,17 +23,6 @@ import SwiftUI
         account: nil,
         operations: bridge,
         cloud: nil,
-        serviceSelection: ServiceSelectionContext(
-            configuration: nil,
-            activeInstance: nil,
-            actions: ServiceSelectionActions(
-                switchToService: { _ in nil },
-                enableLocal: { _ in nil },
-                removeLocalCA: { nil },
-                importStandaloneCA: { _ in nil },
-                removeStandaloneCA: { nil }
-            )
-        ),
         appState: bridge,
         reasoningVisible: false,
         defaultRunningDelivery: .queue,

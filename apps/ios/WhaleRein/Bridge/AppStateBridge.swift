@@ -53,9 +53,8 @@ final class AppStateBridge {
 
     /// App-owned root directory for staged attachment downloads on the active instance.
     var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()
-    /// UI-only host and agent filters in the session switcher.
+    /// UI-only Host selection; the Agent filter is owned by Core.
     var selectedHostId: String?
-    var selectedAgentId: String?
     var hostsLoadStatus: LoadStatus = .idle
     var hostsLoadError: AppErrorCode?
 

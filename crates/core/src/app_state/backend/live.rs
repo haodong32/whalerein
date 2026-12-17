@@ -9,7 +9,8 @@ use crate::api::{
     CoreResult, CreateSessionInput, DeliveryMode, DiagnosticsSnapshot, DownloadOutcome,
     DownloadProgress, DownloadRequest, ExportManifest, ForkOutcome, HostInfo, ModelCatalog,
     ObservationInterests, PendingQueue, PendingQueueAction, QuestionAnswer, QuestionBatchInfo,
-    SessionCapabilities, SessionKey, SessionList, SessionModel, SessionSummary, SourceInstance,
+    SessionCapabilities, SessionKey, SessionList, SessionListRequest, SessionModel, SessionSummary,
+    SourceInstance,
 };
 use crate::conversation::ConversationMessage;
 use crate::history::{HistoryPage, HistoryPageRequest};
@@ -280,9 +281,17 @@ impl CoreBackend for LiveCoreBackend {
         })
     }
 
-    fn load_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>> {
+    fn load_session_page(
+        &self,
+        request: &SessionListRequest,
+    ) -> BoxFuture<'_, CoreResult<SessionList>> {
+        let request = request.clone();
+        Box::pin(async move { self.core.sessions_page(&request).await })
+    }
+
+    fn cached_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<Vec<SessionSummary>>> {
         let host_id = host_id.to_owned();
-        Box::pin(async move { self.core.sessions(&host_id).await })
+        Box::pin(async move { self.core.cached_sessions(&host_id) })
     }
 
     fn session_seen_marks(
@@ -307,14 +316,7 @@ impl CoreBackend for LiveCoreBackend {
         key: &SessionKey,
     ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
         let key = key.clone();
-        Box::pin(async move {
-            let list = self.core.sessions(&key.host_id).await?;
-            Ok(list
-                .sessions
-                .into_iter()
-                .find(|session| session.session_id == key.session_id)
-                .and_then(|session| session.source_capabilities))
-        })
+        Box::pin(async move { Ok(self.core.get_session(&key).await?.source_capabilities) })
     }
 
     fn load_model_catalog(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
@@ -330,8 +332,17 @@ impl CoreBackend for LiveCoreBackend {
     fn load_session_agents(&self, host_id: &str) -> BoxFuture<'_, CoreResult<Vec<SourceInstance>>> {
         let host_id = host_id.to_owned();
         Box::pin(async move {
-            let catalog = self.core.list_sources(&host_id).await?;
-            Ok(catalog.instances)
+            match self.core.list_sources(&host_id).await {
+                Ok(catalog) => Ok(catalog.instances),
+                // An offline Host still has the in-process checked catalog that
+                // resolved these Agent names; use it instead of dropping display
+                // metadata from the cached rows.
+                Err(error) => self
+                    .core
+                    .cached_sources(&host_id)
+                    .map(|catalog| catalog.instances)
+                    .ok_or(error),
+            }
         })
     }
 
@@ -1177,7 +1188,10 @@ mod tests {
 
         assert!(backend.connect_host("host-1").await.is_err());
         backend.disconnect_host("host-1");
-        assert!(backend.load_sessions("host-1").await.is_err());
+        assert!(backend
+            .load_session_page(&SessionListRequest::first_page("host-1"))
+            .await
+            .is_err());
         assert!(backend.load_session_capabilities(&key).await.is_err());
         assert!(backend.load_model_catalog(&key).await.is_err());
         assert!(backend.read_session_model(&key).await.is_err());

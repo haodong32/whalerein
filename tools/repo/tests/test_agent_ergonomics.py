@@ -141,7 +141,9 @@ def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
     assert data["ok"] is True
     assert calls[1][0:2] == ["xcodebuild", "test"]
     assert "-only-testing:WhaleReinTests/AppStateBridgeTests" in calls[1]
-    assert "CODE_SIGNING_ALLOWED=NO" in calls[1]
+    # Simulator builds must keep their ad-hoc signature: iOS 27 rejects
+    # unsigned apps that access the Keychain with errSecMissingEntitlement.
+    assert "CODE_SIGNING_ALLOWED=NO" not in calls[1]
 
 
 def test_unit_runner_executes_distinct_languages_in_parallel_with_opt_in(

@@ -122,11 +122,14 @@ struct MessageRowView: View {
                     if !fullText.isEmpty {
                         Text(verbatim: fullText)
                             .font(.body)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.primary)
                             .textSelection(.enabled)
                             .padding(.horizontal, 15)
                             .padding(.vertical, 10)
-                            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .background(
+                                Color(.secondarySystemFill),
+                                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            )
                             .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
                     }
                 }
@@ -236,7 +239,7 @@ struct MessageRowView: View {
                 } label: {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.caption2)
-                        .foregroundStyle(copied ? Color.accentColor : Color(.tertiaryLabel))
+                        .foregroundStyle(copied ? Color.green : Color.secondary)
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
@@ -652,7 +655,7 @@ struct ToolLine: View {
                             } label: {
                                 Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
                                     .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(copiedOutput ? Color.accentColor : Color(.secondaryLabel))
+                                    .foregroundStyle(copiedOutput ? Color.green : Color.secondary)
                                     .frame(width: 24, height: 24)
                                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     .contentShape(Rectangle())

@@ -103,7 +103,7 @@ func (s *Service) publishHostRequest(
 	defer cancel()
 	result, err := s.hostClientProbe.PublishAndAwait(probeCtx, hostID, request, timeout)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
 	}
 	if result.GetRequestId() != request.RequestId || result.GetHostId() != hostID ||
 		result.GetStatus() != whalereinv1.OnlineStatus_succeeded {

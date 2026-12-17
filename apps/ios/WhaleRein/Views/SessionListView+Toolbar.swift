@@ -4,21 +4,6 @@ import SwiftUI
 import WhaleReinMobile
 
 extension SessionListView {
-    var hostSubtitle: String? {
-        switch hostConnectionStatus {
-        case .connected, .degraded:
-            return nil
-        case .unknown, .connecting:
-            return L10n.conversationConnectionConnecting.string
-        case .reconnecting:
-            return L10n.conversationConnectionReconnecting.string
-        case .disconnected, .offline:
-            return L10n.cloudHostOffline.string
-        case .unavailable(let code):
-            return L10nKey.hostConnectionErrorKey(for: code).string
-        }
-    }
-
     var hostDisplayTitle: String {
         cleanHostName(host?.displayName ?? L10n.switcherTitle.string)
     }
@@ -34,20 +19,17 @@ extension SessionListView {
     var hostSwitcherMenuContent: some View {
         Section(L10n.hostsTitle.key) {
             ForEach(bridge.hosts) { candidate in
-                let online = bridge.hostStatus(for: candidate.hostId, fallbackOnline: candidate.online).isOnline
+                let statusKey = bridge.hostStatus(for: candidate.hostId, fallbackOnline: candidate.online).presenceKey
                 Button {
                     Task { await onSelectHost(candidate.hostId) }
                 } label: {
-                    let name = cleanHostName(candidate.displayName)
-                    let label = online
-                        ? name
-                        : "\(name) (\(L10n.cloudHostOffline.string))"
+                    Text(verbatim: cleanHostName(candidate.displayName))
+                    Text(statusKey.key)
                     if candidate.hostId == host?.hostId {
-                        Label(label, systemImage: "checkmark")
-                    } else {
-                        Text(verbatim: label)
+                        Image(systemName: "checkmark")
                     }
                 }
+                .accessibilityIdentifier("sessions.hostMenu.\(candidate.hostId)")
             }
         }
 
@@ -91,7 +73,7 @@ extension SessionListView {
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
-                .disabled(!isHostOnline)
+                .disabled(!hostIsOnline)
                 .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
                 .accessibilityIdentifier("sessions.create")
             }

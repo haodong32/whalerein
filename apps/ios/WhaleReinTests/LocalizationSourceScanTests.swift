@@ -67,15 +67,21 @@ struct LocalizationSourceScanTests {
         }
     }
 
-    @Test("Settings environment labels resolve through localized keys")
-    func settingsEnvironmentLabelsAreLocalized() throws {
+    @Test("Developer environment labels resolve through localized keys")
+    func developerEnvironmentLabelsAreLocalized() throws {
         let root = try #require(Self.appSourceRoot(), "app source root not found from #filePath")
         let settings = try String(
             contentsOf: root.appendingPathComponent("Views/SettingsView.swift"),
             encoding: .utf8
         )
-        #expect(settings.contains("Text(environmentLabel.key)"))
-        #expect(!settings.contains("Text(verbatim: environmentLabel)"))
+        // Cloud environment and Standalone CA setup live only in Developer Tools.
+        #expect(!settings.contains("ServiceSelectionView("))
+        #expect(!settings.contains("settingsAccountEnvironment"))
+        let developer = try String(
+            contentsOf: root.appendingPathComponent("Debug/DeveloperToolsView.swift"),
+            encoding: .utf8
+        )
+        #expect(developer.contains("ServiceSelectionView("))
         for raw in ["\"Production\"", "\"Staging\"", "\"Local\""] {
             #expect(
                 !settings.contains(raw),

@@ -69,9 +69,11 @@ CommandLineTools-only selection cannot build or test the app.
 
 ```bash
 # iPad
+# Keep the simulator's ad-hoc signature. Unsigned simulator apps cannot access
+# the Keychain on iOS 27 and later and fail with errSecMissingEntitlement (-34018).
 xcodebuild build -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
   -destination 'platform=iOS Simulator,name=<installed iPad simulator>' \
-  -derivedDataPath .data/ios-derived/ipad CODE_SIGNING_ALLOWED=NO
+  -derivedDataPath .data/ios-derived/ipad
 
 # Mac Catalyst (compile/link only; no signing identity required)
 xcodebuild build -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \

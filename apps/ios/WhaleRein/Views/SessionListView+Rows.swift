@@ -1,79 +1,149 @@
-// Session rows and relative time labels for the Agent/folder list.
+// Session and project row rendering for the workbench.
+//
+// Rows render Core projections only: Agent and folder names come from
+// `SessionRow.agentName` / `SessionRow.workspaceName`, never from parsing `cwd`.
 
 import SwiftUI
 import WhaleReinMobile
 
-extension SessionListView {
-    func sessionRow(_ session: SessionRow, showContext: Bool = false) -> some View {
+/// Relative timestamp labels shared by session and project rows.
+enum SessionTimeLabel {
+    static func text(_ milliseconds: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+        if Date().timeIntervalSince(date) > 7 * 24 * 60 * 60 {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(.relative(presentation: .named))
+    }
+}
+
+/// One session row. `multiAgent` selects the `Agent · Folder` subtitle shape.
+struct SessionRowCell: View {
+    let row: SessionRow
+    var multiAgent: Bool = false
+    var showsContext: Bool = true
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(verbatim: session.title)
+                Text(verbatim: title)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                Text(verbatim: dateText(session.updatedAtUnixMs))
+                Text(verbatim: SessionTimeLabel.text(row.updatedAtUnixMs))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-            let context = contextSubtitle(for: session, showContext: showContext)
-            if !context.isEmpty || session.status != .idle {
+            if subtitle != nil || row.status != .idle || !row.agentAvailable {
                 HStack(alignment: .center, spacing: 8) {
-                    if !context.isEmpty {
-                        Text(verbatim: context)
+                    if let subtitle {
+                        Text(verbatim: subtitle)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 6)
-                    sessionStatusBadge(session.status)
+                    if !row.agentAvailable {
+                        Text(L10nKey.sessionsAgentOffline.key)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    SessionStatusBadge(status: row.status)
                 }
             }
         }
         .padding(.vertical, 3)
-        .accessibilityIdentifier("session.row.\(session.sessionId)")
+        .opacity(row.agentAvailable ? 1 : 0.55)
+        .accessibilityIdentifier("session.row.\(row.sessionId)")
     }
 
-    private func contextSubtitle(for session: SessionRow, showContext: Bool) -> String {
-        guard showContext else { return "" }
+    private var title: String {
+        row.title.isEmpty ? L10nKey.sessionsCreateTitle.string : row.title
+    }
+
+    private var subtitle: String? {
+        guard showsContext else { return nil }
         var parts: [String] = []
-        if let folder = bridge.workspaceName(forSessionId: session.sessionId), !folder.isEmpty {
-            parts.append(folder)
-        }
-        if let agent = bridge.agentName(forRow: session), !agent.isEmpty {
+        if multiAgent, let agent = row.agentName, !agent.isEmpty {
             parts.append(agent)
         }
-        return parts.joined(separator: " · ")
+        if let folder = row.workspaceName, !folder.isEmpty {
+            parts.append(folder)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Navigation row with the shared fork/details affordances.
+struct SessionNavigationRow: View {
+    let row: SessionRow
+    var multiAgent: Bool = false
+    var showsContext: Bool = true
+    let onSelect: (SessionRow) -> Void
+    let onDetails: (SessionRow) -> Void
+    let onFork: (SessionRow) -> Void
+
+    var body: some View {
+        NavigationLink(value: scopedId) {
+            SessionRowCell(row: row, multiAgent: multiAgent, showsContext: showsContext)
+        }
+        .tag(scopedId)
+        .simultaneousGesture(TapGesture().onEnded {
+            onSelect(row)
+        })
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if row.canFork {
+                Button {
+                    onFork(row)
+                } label: {
+                    Label(L10nKey.sessionsForkAction.key, systemImage: "arrow.triangle.branch")
+                }
+                .tint(.indigo)
+            }
+        }
+        .contextMenu {
+            Button(L10nKey.sessionsDetailsTitle.key) { onDetails(row) }
+            if row.canFork {
+                Button(L10nKey.sessionsForkAction.key) { onFork(row) }
+            }
+        }
     }
 
-    @ViewBuilder
-    func sessionStatusBadge(_ status: SessionStatus) -> some View {
+    private var scopedId: String { "\(row.hostId)/\(row.sessionId)" }
+}
+
+/// Core-owned status badge for one session row.
+struct SessionStatusBadge: View {
+    let status: SessionStatus
+
+    var body: some View {
         switch status {
         case .needsConfirmation:
-            statusPill(
-                label: L10n.sessionsNeedsConfirmation.key,
+            pill(
+                label: L10nKey.sessionsNeedsConfirmation.key,
                 symbol: "exclamationmark.circle.fill",
                 tint: .orange,
                 accessibilityId: "session.status.needsConfirmation"
             )
         case .running:
-            statusPill(
-                label: L10n.sessionsRunning.key,
+            pill(
+                label: L10nKey.sessionsRunning.key,
                 symbol: "circle.fill",
                 tint: .accentColor,
                 accessibilityId: "session.status.running"
             )
         case .queued:
-            statusPill(
-                label: L10n.sessionsQueued.key,
+            pill(
+                label: L10nKey.sessionsQueued.key,
                 symbol: "clock.fill",
                 tint: .orange,
                 accessibilityId: "session.status.queued"
             )
         case .unread:
-            statusPill(
-                label: L10n.sessionsUnread.key,
+            pill(
+                label: L10nKey.sessionsUnread.key,
                 symbol: "circle.fill",
                 tint: .blue,
                 accessibilityId: "session.status.unread"
@@ -83,7 +153,7 @@ extension SessionListView {
         }
     }
 
-    private func statusPill(
+    private func pill(
         label: LocalizedStringKey,
         symbol: String,
         tint: Color,
@@ -103,40 +173,58 @@ extension SessionListView {
         .fixedSize()
         .accessibilityIdentifier(accessibilityId)
     }
+}
 
-    func dateText(_ milliseconds: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
-        if Date().timeIntervalSince(date) > 7 * 24 * 60 * 60 {
-            return date.formatted(.dateTime.month(.abbreviated).day())
-        }
-        return date.formatted(.relative(presentation: .named))
-    }
+/// One project row in Projects mode.
+struct SessionProjectRow: View {
+    let project: WorkspaceSummaryView
 
-    var archivedEntry: some View {
-        Section {
-            Button {
-                bridge.setShowsArchived(!(bridge.sessionList?.showsArchived ?? false))
-            } label: {
-                let title = bridge.sessionList?.showsArchived == true
-                    ? L10n.sessionsHideArchived.key
-                    : L10n.sessionsShowArchived.key
-                HStack(spacing: 8) {
-                    Image(systemName: "archivebox")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(verbatim: "\(bridge.sessionList?.archivedCount ?? 0)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.tertiary)
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "folder")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(verbatim: project.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if project.activeCount > 0 {
+                        Text(L10nKey.sessionsProjectActive.key)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                            .accessibilityIdentifier("sessions.project.active")
+                    }
                 }
-                .contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Text(verbatim: project.cwd)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(verbatim: "·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(verbatim: SessionTimeLabel.text(project.latestUpdatedAtUnixMs))
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("sessions.archivedToggle")
+            Spacer(minLength: 6)
+            Text(verbatim: String(format: L10nKey.sessionsProjectCount.string, Int64(project.sessionCount)))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("sessions.project.\(project.cwd)")
     }
-
 }

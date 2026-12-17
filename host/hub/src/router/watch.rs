@@ -561,6 +561,7 @@ mod tests {
                         },
                         running: false,
                         queued_prompts: 0,
+                        archived: false,
                     },
                     None,
                 )

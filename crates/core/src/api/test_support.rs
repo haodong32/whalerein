@@ -59,6 +59,18 @@ impl MockResponse {
     }
 }
 
+/// The unified Host's deterministic wire order for fake listings.
+fn sort_wire_sessions(sessions: &mut [whalerein_proto::SessionSummary]) {
+    sessions.sort_by(|left, right| {
+        let left_active = left.needs_confirmation || left.running;
+        let right_active = right.needs_confirmation || right.running;
+        right_active
+            .cmp(&left_active)
+            .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+}
+
 type Handler = Arc<dyn Fn(MockRequest) -> MockResponse + Send + Sync>;
 
 pub struct MockServer {
@@ -591,7 +603,9 @@ pub struct FakeHost {
     pub list_sources_calls: usize,
     /// Instance filter received by the latest `ListSessions`.
     pub last_list_sessions_instance: Option<String>,
-    pub require_session_list_agent: bool,
+    /// When non-empty, `ListSessions` serves these pages in order using
+    /// `page-{index}` cursors. Used to exercise multi-page listings.
+    pub session_pages: Vec<Vec<whalerein_proto::SessionSummary>>,
     /// Instance selector received by the latest `ListModels`.
     pub last_list_models_instance: Option<String>,
     /// Instance selector received by the latest `SelectSessionModel`.
@@ -992,7 +1006,7 @@ impl FakeHost {
             list_sources_error: None,
             list_sources_calls: 0,
             last_list_sessions_instance: None,
-            require_session_list_agent: false,
+            session_pages: Vec::new(),
             last_list_models_instance: None,
             last_select_model_instance: None,
             last_hello_receive: None,
@@ -1803,27 +1817,63 @@ impl FakeHost {
         let response = match payload.payload {
             Some(Payload::ListSessions(list)) => {
                 self.last_list_sessions_instance = list.instance_id.clone();
-                if self.require_session_list_agent && list.instance_id.is_none() {
-                    return Err(ErrorCode::SelectionRequired);
+                if !self.session_pages.is_empty() {
+                    let index = list
+                        .cursor
+                        .as_deref()
+                        .and_then(|cursor| cursor.strip_prefix("page-"))
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        .min(self.session_pages.len() - 1);
+                    let mut sessions: Vec<whalerein_proto::SessionSummary> = self.session_pages
+                        [index]
+                        .iter()
+                        .cloned()
+                        .map(|session| self.session_with_capabilities(session))
+                        .collect();
+                    sort_wire_sessions(&mut sessions);
+                    let next = (index + 1 < self.session_pages.len())
+                        .then(|| format!("page-{}", index + 1));
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::SessionList(
+                            SessionList {
+                                sessions,
+                                next_cursor: next,
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    });
                 }
+                // The unified Host aggregates every checked Agent when no
+                // instance is named; it never demands a selection for listing.
+                let mut sessions: Vec<whalerein_proto::SessionSummary> = if host_id == "host-2" {
+                    vec![self.extra_host_summary()]
+                } else {
+                    self.sessions
+                        .clone()
+                        .into_iter()
+                        .filter(|session| {
+                            list.instance_id
+                                .as_deref()
+                                .is_none_or(|id| id.is_empty() || session.instance_id == id)
+                        })
+                        .map(|session| self.session_with_capabilities(session))
+                        .collect()
+                };
+                // Mimic the unified Host's deterministic order: active first,
+                // then most recent, then stable id.
+                sort_wire_sessions(&mut sessions);
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::SessionList(
                         SessionList {
                             next_cursor: None,
-                            sessions: if host_id == "host-2" {
-                                vec![self.extra_host_summary()]
-                            } else {
-                                self.sessions
-                                    .clone()
-                                    .into_iter()
-                                    .filter(|session| {
-                                        list.instance_id.as_deref().is_none_or(|id| {
-                                            id.is_empty() || session.instance_id == id
-                                        })
-                                    })
-                                    .map(|session| self.session_with_capabilities(session))
-                                    .collect()
-                            },
+                            archived_count: sessions
+                                .iter()
+                                .filter(|session| session.archived)
+                                .count() as u32,
+                            workspaces: Vec::new(),
+                            sessions,
                         },
                     )),
                     ..Default::default()

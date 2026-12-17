@@ -70,41 +70,176 @@ pub(crate) fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::Mo
     }
 }
 
-/// Opaque pagination cursor: a snapshot digest plus the last emitted session.
-/// The digest binds the cursor to the exact ordered inventory it was produced
-/// from, so an inventory reorder between pages returns `snapshot_required`
-/// instead of silently starting a later page from a shifted position.
-pub(crate) fn encode_session_cursor(snapshot: &str, last_session: &str) -> String {
-    format!("v1.{snapshot}.{last_session}")
+/// Opaque pagination cursor: the filter scope, the inventory snapshot digest
+/// and the last emitted session. The scope digest rejects a cursor produced
+/// under different filters; the snapshot digest rejects a page whose ordered
+/// inventory changed, instead of silently starting from a shifted position.
+pub(crate) fn encode_session_cursor(scope: &str, snapshot: &str, last_session: &str) -> String {
+    format!("v2.{scope}.{snapshot}.{last_session}")
 }
 
-pub(crate) fn decode_session_cursor(cursor: &str) -> Option<(String, String)> {
-    let rest = cursor.strip_prefix("v1.")?;
-    let (snapshot, last) = rest.split_once('.')?;
-    if snapshot.len() != 64
-        || !snapshot.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || last.is_empty()
-        || last.contains('.')
-    {
+pub(crate) fn decode_session_cursor(cursor: &str) -> Option<(String, String, String)> {
+    let rest = cursor.strip_prefix("v2.")?;
+    let mut parts = rest.split('.');
+    let scope = parts.next()?;
+    let snapshot = parts.next()?;
+    let last = parts.next()?;
+    if parts.next().is_some() {
         return None;
     }
-    Some((snapshot.to_string(), last.to_string()))
+    let hex64 =
+        |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !hex64(scope) || !hex64(snapshot) || last.is_empty() {
+        return None;
+    }
+    Some((scope.to_string(), snapshot.to_string(), last.to_string()))
 }
 
-/// Stable digest of the ordered visible session ids for one instance.
-pub(crate) fn session_snapshot_digest(
-    instance_id: &str,
-    sessions: &[crate::VisibleSession],
+/// Stable digest of the complete filter scope for one session page.
+pub(crate) fn session_filter_scope(
+    instance_id: Option<&str>,
+    query: &str,
+    cwd: Option<&str>,
+    include_archived: bool,
 ) -> String {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"whalerein/hub/session-page/v1");
+    hasher.update(b"whalerein/hub/session-scope/v2");
     hasher.update([0u8]);
-    hasher.update(instance_id.as_bytes());
-    for session in sessions {
+    hasher.update(instance_id.unwrap_or("*").as_bytes());
+    hasher.update([0u8]);
+    // The Hub evaluates the query case-insensitively and treats any run of
+    // whitespace as one separator, so equivalent spellings share one scope.
+    let normalized_query = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    hasher.update(normalized_query.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(cwd.unwrap_or("").as_bytes());
+    hasher.update([0u8, include_archived as u8]);
+    hex::encode(hasher.finalize())
+}
+
+/// Stable digest of the ordered page inventory: instance id plus session id.
+pub(crate) fn session_page_digest(sessions: &[(&str, &str)]) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"whalerein/hub/session-page/v2");
+    for (instance, session) in sessions {
         hasher.update([0u8]);
-        hasher.update(session.session_id.as_str().as_bytes());
+        hasher.update(instance.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(session.as_bytes());
     }
     hex::encode(hasher.finalize())
+}
+
+/// One visible session tagged with the Agent that owns it for one list page.
+pub(crate) struct SessionListEntry {
+    pub instance_id: String,
+    pub operations: Vec<String>,
+    pub agent_available: bool,
+    pub session: crate::VisibleSession,
+}
+
+impl SessionListEntry {
+    /// Every whitespace-separated query term must appear in the title or cwd;
+    /// cwd is exact. The caller lowercases the needle once.
+    pub(crate) fn matches(&self, needle: &str, cwd: Option<&str>) -> bool {
+        if let Some(cwd) = cwd {
+            if self.session.cwd.as_deref() != Some(cwd) {
+                return false;
+            }
+        }
+        let terms: Vec<&str> = needle.split_whitespace().collect();
+        if terms.is_empty() {
+            return true;
+        }
+        let title = self.session.title.to_lowercase();
+        let cwd = self.session.cwd.as_deref().unwrap_or("").to_lowercase();
+        terms
+            .iter()
+            .all(|term| title.contains(term) || cwd.contains(term))
+    }
+
+    /// A session is active when it needs confirmation or is running.
+    pub(crate) fn active(&self) -> bool {
+        self.session.needs_confirmation || self.session.running
+    }
+}
+
+/// Last path component of a workspace path, accepting both separators.
+pub(crate) fn workspace_name(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    let component = trimmed
+        .rsplit(['/', '\\'])
+        .find(|component| !component.is_empty());
+    match component {
+        Some(component) => component.to_string(),
+        None => cwd.trim().to_string(),
+    }
+}
+
+/// Project per-workspace summaries over the query/cwd-filtered inventory.
+///
+/// The same `cwd` on two Agents is two Workspaces because it is two distinct
+/// project roots with independent session counts. Empty `cwd` rows are not
+/// workspaces.
+pub(crate) fn workspace_summaries(
+    entries: &[SessionListEntry],
+) -> Vec<whalerein_proto::WorkspaceSummary> {
+    use std::collections::BTreeMap;
+
+    struct Accumulator {
+        session_count: u32,
+        active_count: u32,
+        latest: i64,
+    }
+
+    let mut grouped: BTreeMap<(String, String), Accumulator> = BTreeMap::new();
+    for entry in entries {
+        let Some(cwd) = entry
+            .session
+            .cwd
+            .as_deref()
+            .filter(|cwd| !cwd.trim().is_empty())
+        else {
+            continue;
+        };
+        let accumulator = grouped
+            .entry((entry.instance_id.clone(), cwd.to_string()))
+            .or_insert(Accumulator {
+                session_count: 0,
+                active_count: 0,
+                latest: i64::MIN,
+            });
+        accumulator.session_count += 1;
+        if entry.active() {
+            accumulator.active_count += 1;
+        }
+        accumulator.latest = accumulator.latest.max(entry.session.updated_at_unix_ms);
+    }
+    let mut summaries: Vec<whalerein_proto::WorkspaceSummary> = grouped
+        .into_iter()
+        .map(
+            |((instance_id, cwd), accumulator)| whalerein_proto::WorkspaceSummary {
+                name: workspace_name(&cwd),
+                cwd,
+                instance_id,
+                session_count: accumulator.session_count,
+                active_count: accumulator.active_count,
+                latest_updated_at_unix_ms: accumulator.latest,
+            },
+        )
+        .collect();
+    summaries.sort_by(|left, right| {
+        right
+            .latest_updated_at_unix_ms
+            .cmp(&left.latest_updated_at_unix_ms)
+            .then_with(|| left.instance_id.cmp(&right.instance_id))
+            .then_with(|| left.cwd.cmp(&right.cwd))
+    });
+    summaries
 }
 
 pub(crate) fn proto_session(
@@ -132,6 +267,7 @@ pub(crate) fn proto_session(
         instance_id: instance_id.to_string(),
         source_capabilities: Some(source_capabilities(operations)),
         needs_confirmation: session.needs_confirmation,
+        archived: session.archived,
         ..Default::default()
     }
 }
@@ -1572,22 +1708,37 @@ mod tests {
 
     #[test]
     fn session_cursors_round_trip_and_reject_malformed_values() {
+        let scope = session_filter_scope(None, "query", Some("/work"), false);
         let digest = "a".repeat(64);
-        let cursor = encode_session_cursor(&digest, "session-1");
+        let cursor = encode_session_cursor(&scope, &digest, "session-1");
         assert_eq!(
             decode_session_cursor(&cursor),
-            Some((digest.clone(), "session-1".into()))
+            Some((scope.clone(), digest.clone(), "session-1".into()))
         );
         for malformed in [
             "v2.digest.session".to_string(),
-            format!("v1.{digest}"),
-            format!("v1.{}", "a".repeat(63)),
-            format!("v1.{digest}."),
-            format!("v1.{digest}.session.1"),
-            format!("v1.{}", "z".repeat(64)),
+            format!("v1.{scope}.{digest}"),
+            format!("v2.{scope}.{}", "a".repeat(63)),
+            format!("v2.{scope}.{digest}."),
+            format!("v2.{scope}.{digest}.session.1"),
+            format!("v2.{}.{digest}", "z".repeat(64)),
         ] {
             assert_eq!(decode_session_cursor(&malformed), None, "{malformed:?}");
         }
+    }
+
+    #[test]
+    fn session_filter_scope_normalizes_query_whitespace_and_case() {
+        let compact = session_filter_scope(None, "Alpha   project", Some("/work"), false);
+        let spaced = session_filter_scope(None, "  alpha project  ", Some("/work"), false);
+        assert_eq!(
+            compact, spaced,
+            "equivalent query spellings must share one cursor scope"
+        );
+        assert_ne!(
+            compact,
+            session_filter_scope(None, "alpha beta", Some("/work"), false)
+        );
     }
 
     #[test]

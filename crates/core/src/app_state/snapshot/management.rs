@@ -67,20 +67,33 @@ pub struct AppModelCatalogView {
     pub fingerprint: String,
 }
 
-/// One row the model picker renders, already flattened and annotated.
+/// One model row inside a provider group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
-pub struct ModelPickerChoice {
+pub struct ModelPickerModelView {
     pub provider: String,
     pub provider_name: String,
     pub model: String,
     pub model_name: String,
-    pub effort: Option<String>,
-    pub effort_name: Option<String>,
+    pub efforts: Vec<AppModelEffortView>,
+    pub default_effort: String,
     /// Matches the catalog's source default.
     pub is_default: bool,
-    /// Matches the choice the next turn will use.
+    /// Matches the model the next turn will use.
     pub is_effective: bool,
+    /// The display name is shared by more than one provider.
+    pub disambiguate_provider: bool,
+}
+
+/// One provider group the model picker renders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ModelPickerGroupView {
+    pub id: String,
+    pub name: String,
+    /// The group contains the model the next turn will use.
+    pub is_effective: bool,
+    pub models: Vec<ModelPickerModelView>,
 }
 
 /// Resolved badge describing the model the next turn will use.
@@ -88,10 +101,13 @@ pub struct ModelPickerChoice {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct EffectiveModelView {
     pub provider: String,
+    pub provider_name: Option<String>,
     pub model: String,
     pub model_name: String,
     pub effort: Option<String>,
     pub effort_name: Option<String>,
+    /// The display name is shared by more than one provider.
+    pub disambiguate_provider: bool,
     /// The source fell back to its default instead of an explicit choice.
     pub is_fallback: bool,
     /// A selection is pending in the source.
@@ -102,8 +118,12 @@ pub struct EffectiveModelView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct ModelPickerView {
-    pub choices: Vec<ModelPickerChoice>,
+    pub groups: Vec<ModelPickerGroupView>,
     pub effective: Option<EffectiveModelView>,
+    pub failures: Vec<AppModelProviderFailureView>,
+    /// Provider names are meaningful only when more than one group or a
+    /// failed provider is visible.
+    pub show_groups: bool,
     /// The loaded catalog no longer contains the attempted choice.
     pub stale: bool,
     /// Model name shown when the source is on its default effort.

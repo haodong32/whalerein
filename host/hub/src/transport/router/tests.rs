@@ -1163,52 +1163,552 @@ async fn a_query_before_handshake_is_rejected() {
     device.keys = None;
 }
 
-#[tokio::test]
-async fn list_sessions_requires_a_selection_with_two_instances() {
-    let (hub, router, mut device) = fixture().await;
-    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
-        crate::synthetic::SyntheticInstanceSpec::new(
-            "reg-a",
-            "reg-a",
-            "reg-a",
-            crate::StoreKind::Isolated,
-        )
-        .with_session(crate::synthetic::session("a", "A", true, true, None)),
-        crate::synthetic::SyntheticInstanceSpec::new(
-            "reg-b",
-            "reg-b",
-            "reg-b",
-            crate::StoreKind::Isolated,
-        )
-        .with_session(crate::synthetic::session("b", "B", true, true, None)),
-    ]));
+fn list_session(
+    native: &str,
+    title: &str,
+    cwd: Option<&str>,
+    updated: i64,
+    running: bool,
+    archived: bool,
+) -> crate::types::SessionSummary {
+    let mut session = crate::synthetic::session(native, title, true, true, None);
+    session.cwd = cwd.map(str::to_string);
+    session.updated_at_unix_ms = updated;
+    session.running = running;
+    session.archived = archived;
+    session
+}
+
+async fn session_page(
+    router: &HostRouter,
+    device: &mut Device,
+    id: &str,
+    request: ListSessions,
+) -> whalerein_proto::SessionList {
+    let response = query(
+        router,
+        device,
+        id,
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(request)),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(list) = response.payload.unwrap() else {
+        panic!("session list");
+    };
+    list
+}
+
+async fn attach_two(
+    hub: &Hub,
+    specs: Vec<crate::synthetic::SyntheticInstanceSpec>,
+) -> (Arc<SyntheticAdapter>, Vec<String>) {
+    let adapter = Arc::new(SyntheticAdapter::new(specs));
     let _ = hub.register_adapter(adapter.clone());
+    let mut instances = Vec::new();
     for registration in ["reg-a", "reg-b"] {
         let candidate = adapter.candidate(registration).unwrap();
         let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
         hub.set_checked(&instance.public_id, true).unwrap();
         hub.refresh_inventory(&instance.public_id).await.unwrap();
+        instances.push(instance.public_id);
     }
+    (adapter, instances)
+}
+
+#[tokio::test]
+async fn list_sessions_aggregates_agents_with_active_first_ordering() {
+    let (hub, router, mut device) = fixture().await;
+    let (_, instances) = attach_two(
+        &hub,
+        vec![
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-a",
+                "reg-a",
+                "reg-a",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(list_session(
+                "a-old",
+                "Old project",
+                Some("/work/alpha"),
+                10,
+                false,
+                false,
+            ))
+            .with_session(list_session(
+                "a-active",
+                "Active project",
+                Some("/work/alpha"),
+                5,
+                true,
+                false,
+            )),
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-b",
+                "reg-b",
+                "reg-b",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(list_session(
+                "b-latest",
+                "Latest archived",
+                Some("/work/beta"),
+                20,
+                false,
+                true,
+            )),
+        ],
+    )
+    .await;
     establish(&router, &mut device).await;
-    let expires = crate::util::now_unix_ms() + 30_000;
-    let aad = aad(&device, "q-many", expires);
-    let frame = device.seal(
-        &aad,
-        &RequestPayload {
+
+    // Omitting instance_id aggregates every checked Agent instead of demanding
+    // a selection. Archived rows stay hidden by default; archived_count still
+    // reports them.
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-aggregate",
+        ListSessions {
+            instance_id: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Active project", "Old project"]
+    );
+    assert_eq!(page.sessions[0].instance_id, instances[0]);
+    assert_eq!(page.archived_count, 1);
+    assert!(page.next_cursor.is_none());
+    // Workspaces are projected before archive filtering: beta is still a
+    // project with one (archived) session.
+    assert_eq!(
+        page.workspaces
+            .iter()
+            .map(|workspace| (
+                workspace.cwd.as_str(),
+                workspace.name.as_str(),
+                workspace.session_count,
+                workspace.active_count,
+            ))
+            .collect::<Vec<_>>(),
+        vec![("/work/beta", "beta", 1, 0), ("/work/alpha", "alpha", 2, 1),]
+    );
+
+    // Active-first: running is pinned ahead of a newer idle session.
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-with-archived",
+        ListSessions {
+            instance_id: None,
+            include_archived: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Active project", "Latest archived", "Old project"]
+    );
+    assert!(page.sessions[1].archived);
+}
+
+#[tokio::test]
+async fn list_sessions_filters_by_query_and_exact_cwd() {
+    let (hub, router, mut device) = fixture().await;
+    attach_two(
+        &hub,
+        vec![
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-a",
+                "reg-a",
+                "reg-a",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(list_session(
+                "a-one",
+                "Alpha project",
+                Some("/work/alpha"),
+                10,
+                false,
+                false,
+            ))
+            .with_session(list_session(
+                "a-two",
+                "Beta project",
+                Some("/work/beta"),
+                20,
+                false,
+                false,
+            ))
+            .with_session(list_session(
+                "a-three",
+                "Model settings",
+                Some("/work/whalerein"),
+                40,
+                false,
+                false,
+            )),
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-b",
+                "reg-b",
+                "reg-b",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(list_session(
+                "b-one",
+                "Gamma",
+                Some("/srv/gamma"),
+                30,
+                false,
+                false,
+            )),
+        ],
+    )
+    .await;
+    establish(&router, &mut device).await;
+
+    // Case-insensitive substring over title and cwd.
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-query-title",
+        ListSessions {
+            query: Some("ALPHA".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alpha project"]
+    );
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-query-cwd",
+        ListSessions {
+            query: Some("GAMMA".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Gamma"]
+    );
+    // Whitespace-separated terms use AND semantics and may be satisfied by
+    // different fields: `whalerein` comes from cwd, `model` from the title.
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-query-multiword-cross-field",
+        ListSessions {
+            query: Some("WHALEREIN   model".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Model settings"]
+    );
+    // Every term must match; a title-only hit for one Agent cannot satisfy a
+    // term that belongs to another.
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-query-multiword-and",
+        ListSessions {
+            query: Some("alpha gamma".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(page.sessions.is_empty());
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-query-none",
+        ListSessions {
+            query: Some("missing".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(page.sessions.is_empty());
+    assert!(page.workspaces.is_empty());
+
+    // `cwd` is an exact workspace filter, not a prefix.
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-cwd",
+        ListSessions {
+            cwd: Some("/work/beta".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Beta project"]
+    );
+    assert_eq!(page.workspaces.len(), 1);
+}
+
+#[tokio::test]
+async fn list_sessions_binds_cursors_to_the_filter_scope_and_inventory() {
+    let (hub, router, mut device) = fixture().await;
+    let (adapter, instances) = attach_two(
+        &hub,
+        vec![
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-a",
+                "reg-a",
+                "reg-a",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(list_session(
+                "a-new",
+                "New",
+                Some("/work/alpha"),
+                20,
+                false,
+                false,
+            ))
+            .with_session(list_session(
+                "a-old",
+                "Old",
+                Some("/work/alpha"),
+                10,
+                false,
+                false,
+            )),
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-b",
+                "reg-b",
+                "reg-b",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(list_session(
+                "b-only",
+                "Only",
+                Some("/work/beta"),
+                5,
+                false,
+                false,
+            )),
+        ],
+    )
+    .await;
+    establish(&router, &mut device).await;
+
+    let first = session_page(
+        &router,
+        &mut device,
+        "q-page-1",
+        ListSessions {
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(first.sessions.len(), 1);
+    assert_eq!(first.sessions[0].title, "New");
+    let cursor = first.next_cursor.expect("more sessions");
+
+    // A different filter scope cannot resume this cursor.
+    let host_result = query_host(
+        &router,
+        &mut device,
+        "q-scope-mismatch",
+        RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
-                instance_id: None,
+                cursor: Some(cursor.clone()),
+                query: Some("old".into()),
                 ..Default::default()
             })),
         },
+    )
+    .await;
+    assert_eq!(
+        host_result.status,
+        whalerein_proto::OnlineStatus::Failed as i32
     );
-    let mut raw = request("q-many", RequestKind::Query, &device, frame.encode_to_vec());
-    raw.expires_at_unix_ms = expires;
-    let result = router.handle(raw).await.unwrap();
+    assert_eq!(
+        host_result.error_code,
+        whalerein_proto::ErrorCode::SnapshotRequired as i32
+    );
+
+    // The same scope resumes exactly where page 1 stopped.
+    let second = session_page(
+        &router,
+        &mut device,
+        "q-page-2",
+        ListSessions {
+            cursor: Some(cursor),
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(second.sessions.len(), 1);
+    assert_eq!(second.sessions[0].title, "Old");
+    let cursor = second.next_cursor.expect("third session");
+
+    // A changed inventory digest rejects the cursor instead of shifting it.
+    adapter.set_inventory(
+        "reg-a",
+        vec![
+            list_session("a-new", "New", Some("/work/alpha"), 20, false, false),
+            list_session("a-old", "Old", Some("/work/alpha"), 30, false, false),
+        ],
+    );
+    hub.refresh_inventory(&instances[0]).await.unwrap();
+    let host_result = query_host(
+        &router,
+        &mut device,
+        "q-inventory-mismatch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                cursor: Some(cursor),
+                limit: 1,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    assert_eq!(
+        host_result.error_code,
+        whalerein_proto::ErrorCode::SnapshotRequired as i32
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_instance_is_unavailable_for_a_listing() {
+    let (hub, router, mut device) = fixture().await;
+    let _ = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-unknown-instance",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some("not-a-checked-agent".into()),
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
     assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
     assert_eq!(
         result.error_code,
-        whalerein_proto::ErrorCode::SelectionRequired as i32
+        whalerein_proto::ErrorCode::InstanceUnavailable as i32
     );
+}
+
+#[tokio::test]
+async fn a_cold_inventory_serves_page_one_and_backfills_in_the_background() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(list_session(
+            "native-1",
+            "Cold",
+            Some("/work/alpha"),
+            10,
+            true,
+            false,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    // The adapter reports a partial first page and a complete second page.
+    adapter.set_inventory_mode("reg-a", crate::synthetic::InventoryMode::StallAfterFirst);
+    assert!(!hub.inventory_present(&instance.public_id).unwrap());
+    establish(&router, &mut device).await;
+
+    let page = session_page(
+        &router,
+        &mut device,
+        "q-cold",
+        ListSessions {
+            instance_id: Some(instance.public_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(page.sessions.len(), 1);
+    assert_eq!(page.sessions[0].title, "Cold");
+    assert_eq!(adapter.list_calls("reg-a"), 1);
+
+    // The cold page is never a reason to block the request on the remaining
+    // pages; the background refresh eventually observes the second page.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while adapter.list_calls("reg-a") < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        adapter.list_calls("reg-a") >= 2,
+        "background inventory backfill never ran"
+    );
+}
+
+#[tokio::test]
+async fn a_listing_with_inventory_never_waits_on_the_adapter() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let gate = crate::Gate::new();
+    adapter.set_list_gate("reg-a", Some(gate.clone()));
+    let page = tokio::time::timeout(
+        Duration::from_secs(2),
+        session_page(
+            &router,
+            &mut device,
+            "q-non-blocking",
+            ListSessions {
+                instance_id: None,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("a warm inventory must be served without an adapter crawl");
+    assert_eq!(page.sessions.len(), 1);
+    gate.release();
 }
 
 #[tokio::test]

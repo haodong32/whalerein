@@ -119,7 +119,7 @@ extension AppRuntime {
 
         await bridge?.loadSessions(hostId: host.hostId)
         guard generation == activationGeneration, isPaired else { return }
-        if bridge?.sessionList?.status == .failed,
+        if bridge?.sessionList?.displayState == .failed,
            let error = bridge?.sessionList?.error {
             let code = AppStateBridge.appErrorCode(error.code)
             if code == .revoked {
@@ -132,7 +132,7 @@ extension AppRuntime {
             return
         }
 
-        let sessions = bridge?.visibleSessions ?? []
+        let sessions = bridge?.sessionRows ?? []
         guard !sessions.isEmpty else {
             pendingDeepLink = nil
             rootState = .empty(.noSessions)
@@ -182,10 +182,10 @@ extension AppRuntime {
             Task {
                 if selectedHostId != hostId {
                     await selectHostInSwitcher(hostId)
-                } else if bridge?.visibleSessions.isEmpty != false {
+                } else if bridge?.sessionRows.isEmpty != false {
                     await bridge?.loadSessions(hostId: hostId)
                 }
-                if let row = bridge?.visibleSessions.first(where: {
+                if let row = bridge?.sessionRows.first(where: {
                     $0.hostId == hostId && $0.sessionId == sessionId
                 }) {
                     pendingDeepLink = nil
@@ -348,50 +348,6 @@ extension AppRuntime {
     func selectSessionInSwitcher(_ session: SessionSummary) {
         guard let hostId = selectedHostId ?? bridge?.sessionHostId, !hostId.isEmpty else { return }
         openConversation(hostId: hostId, session: session)
-    }
-
-    /// Create directly from one folder header without opening the create sheet.
-    func createSessionInFolder(agentId: String, cwd: String, folderName: String = "") async {
-        guard let bridge,
-              let hostId = selectedHostId ?? bridge.hosts.first?.hostId,
-              bridge.canCreateSession(hostId: hostId)
-        else { return }
-        let request = SessionCreateRequest(
-            cwd: cwd.isEmpty ? nil : cwd,
-            workspaceId: nil,
-            agentPreset: nil,
-            preferredSessionId: nil,
-            instanceId: agentId
-        )
-        guard let sessionId = await bridge.createSession(hostId: hostId, request: request) else {
-            appLog.log(
-                .error,
-                .runtime,
-                "session.quickCreate.failed",
-                fields: ["code": bridge.lastErrorCode.map { AppStateBridge.appErrorCode($0).rawValue } ?? AppErrorCode.internalError.rawValue]
-            )
-            return
-        }
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let trimmedName = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let row = SessionRow(
-            hostId: hostId,
-            sessionId: sessionId,
-            title: trimmedName.isEmpty ? L10n.sessionsCreateTitle.string : trimmedName,
-            cwd: cwd,
-            createdAtUnixMs: now,
-            updatedAtUnixMs: now,
-            running: false,
-            agentAvailable: true,
-            blank: true,
-            archived: false,
-            queuedPrompts: 0,
-            instanceId: agentId,
-            canFork: false,
-            status: .idle
-        )
-        openConversation(hostId: hostId, session: row)
-        Task { await bridge.loadSessions(hostId: hostId) }
     }
 
     func finishPairing(hostId: String) {

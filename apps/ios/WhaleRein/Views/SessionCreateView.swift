@@ -1,300 +1,123 @@
-// Half-sheet quick new-conversation flow: recent project chips, remembered
-// Agent/folder per host, and optional custom path / advanced settings.
+// Native new-conversation sheet: Agent picker (Multi-Agent only) and a vertical
+// directory list. Cancel/Create live in the navigation bar; there is no sticky
+// bottom bar, no Advanced section, and no duplicate quick-create path.
+//
+// Sections and submission live in `SessionCreateView+AgentSection.swift`,
+// `+DirectorySection.swift`, and `+Submit.swift` to keep the file thin.
 
 import SwiftUI
 import WhaleReinMobile
 
 struct SessionCreateView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss) var dismiss
 
     let hostId: String
-    var initialAgentId: String?
-    var initialCwd: String?
     let bridge: AppStateBridge?
     let openConversation: (SessionRow) -> Void
 
-    @State private var agentId: String?
-    @State private var directoryMode: DirectoryMode = .folder
-    @State private var folderPath = ""
-    @State private var customPath = ""
-    @State private var advancedExpanded = false
-    @State private var agentPreset = ""
-    @State private var preferredSessionId = ""
-    @State private var isSubmitting = false
-    @State private var errorKey: L10nKey?
+    @State var agentId: String?
+    @State var directory: DirectoryChoice
+    @State var showsCustomPath = false
+    @State var draftPath = ""
+    @State var showsPathRequired = false
+    @State var isSubmitting = false
+    @State var errorKey: L10nKey?
+    @FocusState var customPathFocused: Bool
 
-    private enum DirectoryMode: Hashable {
-        case folder
+    enum DirectoryChoice: Equatable {
+        case recent(String)
         case agentDefault
-        case custom
+        case custom(String)
     }
 
-    private var agents: [AppSessionAgent] {
-        (bridge?.agents(for: hostId) ?? []).filter { $0.availability == "online" }
-    }
-    private var recentFolders: [SessionFolderGroup] {
-        guard bridge?.sessionHostId == hostId else { return [] }
-        return (bridge?.recentSessionFolders ?? []).filter { $0.path != nil }
-    }
-    static func resolveAgentId(
-        selected: String?,
-        initial: String?,
-        onlineAgentIds: [String]
-    ) -> String? {
-        if let selected, onlineAgentIds.contains(selected) {
-            return selected
-        }
-        if let initial, onlineAgentIds.contains(initial) {
-            return initial
-        }
-        return onlineAgentIds.count == 1 ? onlineAgentIds[0] : nil
+    struct AgentOption: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let isOnline: Bool
     }
 
-    private var effectiveAgentId: String? {
-        Self.resolveAgentId(
-            selected: agentId,
-            initial: initialAgentId,
-            onlineAgentIds: agents.map(\.agentId)
+    init(
+        hostId: String,
+        initialAgentId: String? = nil,
+        initialCwd: String? = nil,
+        bridge: AppStateBridge?,
+        openConversation: @escaping (SessionRow) -> Void
+    ) {
+        self.hostId = hostId
+        self.bridge = bridge
+        self.openConversation = openConversation
+
+        let onlineIds = Self.onlineAgentIds(bridge: bridge, hostId: hostId)
+        let remembered = SessionCreateMemory.load(hostId: hostId)
+        let resolved = Self.resolveAgentId(
+            selected: bridge?.agentFilter,
+            initial: initialAgentId ?? remembered?.agentId,
+            onlineAgentIds: onlineIds
         )
-    }
-    private var canSubmit: Bool {
-        guard !isSubmitting, bridge?.canCreateSession(hostId: hostId) == true else { return false }
-        guard effectiveAgentId != nil else { return false }
-        if directoryMode == .custom {
-            return !customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        _agentId = State(initialValue: resolved)
+
+        let recentCwds = bridge?.recentWorkspaces(prioritizing: resolved).map(\.cwd) ?? []
+        let rememberedChoice = SessionCreateMemory.resolveDirectory(
+            remembered: remembered,
+            explicitCwd: initialCwd,
+            recentCwds: recentCwds
+        )
+        switch rememberedChoice {
+        case .folder(let cwd):
+            _directory = State(initialValue: recentCwds.contains(cwd) ? .recent(cwd) : .custom(cwd))
+        case .agentDefault:
+            _directory = State(initialValue: .agentDefault)
         }
-        if directoryMode == .folder {
-            return !folderPath.isEmpty
-        }
-        return true
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                if agents.count != 1 {
+                if showsAgentSection {
                     agentSection
                 }
                 directorySection
-                advancedSection
-                if let errorKey {
-                    Section {
-                        Label(errorKey.key, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.red)
-                            .accessibilityIdentifier("create.error")
-                    }
-                }
             }
-            .safeAreaInset(edge: .bottom) {
-                Button {
-                    Task { await submit() }
-                } label: {
-                    HStack(spacing: 8) {
+            .navigationTitle(L10nKey.sessionsCreateTitle.key)
+            .inlineNavigationTitle()
+            .navigationSubtitleIfPresent(agentSubtitle)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10nKey.commonCancel.key) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await submit() }
+                    } label: {
                         if isSubmitting {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(.white)
+                        } else {
+                            Text(L10nKey.sessionsCreateAction.key)
+                                .fontWeight(.semibold)
                         }
-                        Text(L10n.sessionsCreateAction.key)
-                            .fontWeight(.semibold)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                }
-                .glassButtonStyle(prominent: true, controlSize: .large)
-                .disabled(!canSubmit)
-                .accessibilityIdentifier("create.submit")
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .background(.bar)
-            }
-            .navigationTitle(L10n.sessionsCreateTitle.key)
-            .inlineNavigationTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.commonCancel.key) { dismiss() }
+                    .disabled(!canSubmit)
+                    .accessibilityIdentifier("create.submit")
                 }
             }
-            .task {
-                await bridge?.loadCreateSupport(hostId: hostId)
-                let remembered = SessionCreateMemory.load(hostId: hostId)
-                if agentId == nil {
-                    agentId = Self.resolveAgentId(
-                        selected: nil,
-                        initial: initialAgentId ?? remembered?.agentId,
-                        onlineAgentIds: agents.map(\.agentId)
-                    ) ?? agents.first?.agentId
-                }
-                if folderPath.isEmpty {
-                    let recentCwds = recentFolders.compactMap(\.path)
-                    switch SessionCreateMemory.resolveDirectory(
-                        remembered: remembered,
-                        explicitCwd: initialCwd,
-                        recentCwds: recentCwds
-                    ) {
-                    case .folder(let cwd):
-                        folderPath = cwd
-                        directoryMode = .folder
-                    case .agentDefault:
-                        directoryMode = .agentDefault
-                    }
-                }
-                if customPath.isEmpty {
-                    customPath = commonParent()
-                }
+            .task { await loadSupportIfNeeded() }
+            .alert(
+                Text(L10nKey.sessionsCreateErrorTitle.key),
+                isPresented: Binding(
+                    get: { errorKey != nil },
+                    set: { if !$0 { errorKey = nil } }
+                )
+            ) {
+                Button(L10nKey.commonDone.key, role: .cancel) {}
+            } message: {
+                Text(errorKey?.key ?? L10nKey.errorInternal.key)
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-        }
-    }
-
-    private var agentSection: some View {
-        Section(L10n.sessionsCreateAgent.key) {
-            if agents.isEmpty {
-                Text(L10n.sessionsAgentOffline.key).foregroundStyle(.secondary)
-            } else {
-                Picker(L10n.sessionsCreateAgent.key, selection: $agentId) {
-                    ForEach(agents) { agent in
-                        Text(verbatim: agent.name).tag(Optional(agent.agentId))
-                    }
-                }
-                .accessibilityIdentifier("create.agent")
+            .sheet(isPresented: $showsCustomPath) {
+                customPathSheet
             }
         }
-    }
-
-    private var directorySection: some View {
-        Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(recentFolders) { folder in
-                        if let path = folder.path {
-                            projectChip(
-                                title: folder.name,
-                                systemImage: "folder",
-                                selected: directoryMode == .folder && folderPath == path
-                            ) {
-                                folderPath = path
-                                directoryMode = .folder
-                            }
-                        }
-                    }
-                    projectChip(
-                        title: L10n.sessionsCreateUseDefaults.string,
-                        systemImage: "sparkles",
-                        selected: directoryMode == .agentDefault
-                    ) {
-                        directoryMode = .agentDefault
-                    }
-                    projectChip(
-                        title: L10n.sessionsCreateCustomPath.string,
-                        systemImage: "plus",
-                        selected: directoryMode == .custom
-                    ) {
-                        directoryMode = .custom
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-
-            if directoryMode == .folder, !folderPath.isEmpty {
-                Text(verbatim: folderPath)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else if directoryMode == .custom {
-                TextField(L10n.sessionsCreateHostPath.key, text: $customPath)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.callout.monospaced())
-                    .accessibilityIdentifier("create.cwd")
-            }
-        } header: {
-            Text(L10n.sessionsCreateWorkspace.key)
-        } footer: {
-            Text(L10n.sessionsCreateDirectoryNote.key)
-        }
-    }
-
-    private func projectChip(title: String, systemImage: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.subheadline.weight(selected ? .semibold : .regular))
-                .lineLimit(1)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .foregroundStyle(selected ? Color.white : Color.primary)
-                .background(selected ? Color.accentColor : Color(.secondarySystemFill), in: Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var advancedSection: some View {
-        DisclosureGroup(L10n.sessionsCreateAdvanced.string, isExpanded: $advancedExpanded) {
-            TextField(L10n.sessionsCreatePreset.key, text: $agentPreset)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            TextField(L10n.sessionsCreatePreferredId.key, text: $preferredSessionId)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-        }
-    }
-
-    private func submit() async {
-        guard let bridge, let agentId = effectiveAgentId else { return }
-        isSubmitting = true
-        errorKey = nil
-        defer { isSubmitting = false }
-        let cwd: String?
-        switch directoryMode {
-        case .folder: cwd = folderPath.isEmpty ? nil : folderPath
-        case .agentDefault: cwd = nil
-        case .custom:
-            cwd = customPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let request = SessionCreateRequest(
-            cwd: cwd,
-            workspaceId: nil,
-            agentPreset: trimmed(agentPreset),
-            preferredSessionId: trimmed(preferredSessionId),
-            instanceId: agentId
-        )
-        guard let sessionId = await bridge.createSession(hostId: hostId, request: request) else {
-            errorKey = bridge.lastErrorCode.map { L10nKey.errorKey(for: AppStateBridge.appErrorCode($0)) } ?? .errorInternal
-            return
-        }
-        SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: cwd)
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let row = SessionRow(
-            hostId: hostId,
-            sessionId: sessionId,
-            title: SessionCreateMemory.initialTitle(forCwd: cwd),
-            cwd: cwd ?? "",
-            createdAtUnixMs: now,
-            updatedAtUnixMs: now,
-            running: false,
-            agentAvailable: true,
-            blank: true,
-            archived: false,
-            queuedPrompts: 0,
-            instanceId: agentId,
-            canFork: false,
-            status: .idle
-        )
-        openConversation(row)
-        Task { await bridge.loadSessions(hostId: hostId) }
-        dismiss()
-    }
-
-    private func trimmed(_ value: String) -> String? {
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
-    }
-
-    private func commonParent() -> String {
-        guard bridge?.sessionHostId == hostId else { return "/" }
-        return bridge?.suggestedCreateCwd ?? "/"
     }
 }

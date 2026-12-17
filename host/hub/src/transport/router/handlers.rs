@@ -1561,43 +1561,136 @@ impl HostRouter {
         request: ListSessions,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
-        let instance = match request.instance_id.as_deref() {
+        // Omitting `instance_id` aggregates every checked, readable Agent.
+        // A named instance must be in the caller's checked catalog: unknown,
+        // unshared and unchecked Agents are all `InstanceUnavailable`.
+        let selector = request
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let instances = match selector {
             Some(id) => catalog
                 .instances
-                .iter()
+                .into_iter()
                 .find(|instance| instance.public_id == id)
+                .map(|instance| vec![instance])
                 .ok_or((
                     ErrorCode::InstanceUnavailable,
                     "instance unavailable".into(),
                 ))?,
-            None => match catalog.instances.len() {
-                0 => return Err((ErrorCode::InstanceUnavailable, "no instance".into())),
-                1 => &catalog.instances[0],
-                _ => {
-                    return Err((
-                        ErrorCode::SelectionRequired,
-                        "multiple instances require a selection".into(),
-                    ));
+            None => {
+                if catalog.instances.is_empty() {
+                    return Err((ErrorCode::InstanceUnavailable, "no instance".into()));
                 }
-            },
+                catalog.instances
+            }
         };
-        let public_id = instance.public_id.clone();
-        let capabilities = instance.capabilities.clone();
-        // A remote query must not return a stale, never-populated inventory.
-        // Refresh the checked instance before reading the cached projection;
-        // a transient refresh failure still serves the last known page.
-        let _ = self.hub.refresh_inventory(&public_id).await;
-        let list = self.hub.sessions(device, &public_id).map_err(hub_error)?;
-        // Keep one page comfortably inside the encrypted WebSocket packet budget.
+        let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+        let cwd_filter = request
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty());
+        let include_archived = request.include_archived.unwrap_or(false);
+        // Keep one page comfortably inside the encrypted WebSocket packet
+        // budget. Zero is the contract default of 50.
         let limit = match request.limit {
-            0 => 200usize,
+            0 => 50usize,
             value => (value as usize).clamp(1, 200),
         };
-        // Inventory order follows `updated_at`, so a source event between two
-        // pages can resequence the list. A cursor therefore carries the digest
-        // of the exact snapshot it came from; a changed snapshot is reported
-        // instead of resuming at a shifted position and omitting sessions.
-        let snapshot = session_snapshot_digest(&public_id, &list.sessions);
+
+        // Never block on an adapter crawl. A cold inventory fetches exactly one
+        // page synchronously so the caller has content; every involved instance
+        // is then refreshed in the background (debounced) to backfill the rest.
+        let mut involved = Vec::with_capacity(instances.len());
+        for instance in &instances {
+            if !self
+                .hub
+                .inventory_present(&instance.public_id)
+                .unwrap_or(false)
+            {
+                let _ = self
+                    .hub
+                    .refresh_inventory_first_page(&instance.public_id)
+                    .await;
+            }
+            involved.push(instance.public_id.clone());
+        }
+        let mut entries = Vec::new();
+        for instance in &instances {
+            let list = match self.hub.sessions(device, &instance.public_id) {
+                Ok(list) => list,
+                // The checked set can change between the catalog read and this
+                // row's read. An Agent that is no longer readable simply
+                // contributes no rows instead of failing the whole aggregate.
+                Err(crate::HubError::NotChecked)
+                | Err(crate::HubError::InstanceNotFound)
+                | Err(crate::HubError::InstanceUnavailable) => continue,
+                Err(error) => return Err(hub_error(error)),
+            };
+            let agent_available = list.availability == Availability::Online;
+            entries.extend(list.sessions.into_iter().map(|session| SessionListEntry {
+                instance_id: instance.public_id.clone(),
+                operations: instance.capabilities.clone(),
+                agent_available,
+                session,
+            }));
+        }
+        self.hub.schedule_inventory_refresh(&involved);
+
+        // `archived_count` and `workspaces` describe the query/cwd-filtered
+        // inventory before the archive visibility filter, so the client can
+        // offer an accurate toggle and project list.
+        let filtered: Vec<SessionListEntry> = entries
+            .into_iter()
+            .filter(|entry| entry.matches(&needle, cwd_filter))
+            .collect();
+        let archived_count = filtered
+            .iter()
+            .filter(|entry| entry.session.archived)
+            .count() as u32;
+        let workspaces = workspace_summaries(&filtered);
+
+        // Active-first ordering guarantees running/confirmation sessions are on
+        // page 1. The id tiebreak makes the order stable across equal clocks.
+        let mut pageable: Vec<SessionListEntry> = filtered
+            .into_iter()
+            .filter(|entry| include_archived || !entry.session.archived)
+            .collect();
+        pageable.sort_by(|left, right| {
+            right
+                .active()
+                .cmp(&left.active())
+                .then_with(|| {
+                    right
+                        .session
+                        .updated_at_unix_ms
+                        .cmp(&left.session.updated_at_unix_ms)
+                })
+                .then_with(|| {
+                    left.session
+                        .session_id
+                        .as_str()
+                        .cmp(right.session.session_id.as_str())
+                })
+        });
+
+        // A cursor is bound to the full filter scope plus the exact ordered
+        // inventory it came from. A changed snapshot or different filters is
+        // `SnapshotRequired`, never a silently shifted page.
+        let scope = session_filter_scope(selector, &needle, cwd_filter, include_archived);
+        let inventory = session_page_digest(
+            &pageable
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.instance_id.as_str(),
+                        entry.session.session_id.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         let start = match request
             .cursor
             .as_deref()
@@ -1605,22 +1698,29 @@ impl HostRouter {
         {
             None => 0,
             Some(cursor) => {
-                let Some((cursor_snapshot, last_session)) = decode_session_cursor(cursor) else {
+                let Some((cursor_scope, cursor_inventory, last_session)) =
+                    decode_session_cursor(cursor)
+                else {
                     return Err((
                         ErrorCode::SnapshotRequired,
                         "session page cursor is stale".into(),
                     ));
                 };
-                if cursor_snapshot != snapshot {
+                if cursor_scope != scope {
+                    return Err((
+                        ErrorCode::SnapshotRequired,
+                        "session filters changed between pages".into(),
+                    ));
+                }
+                if cursor_inventory != inventory {
                     return Err((
                         ErrorCode::SnapshotRequired,
                         "session inventory changed between pages".into(),
                     ));
                 }
-                let Some(position) = list
-                    .sessions
+                let Some(position) = pageable
                     .iter()
-                    .position(|session| session.session_id.as_str() == last_session)
+                    .position(|entry| entry.session.session_id.as_str() == last_session)
                 else {
                     return Err((
                         ErrorCode::SnapshotRequired,
@@ -1630,24 +1730,32 @@ impl HostRouter {
                 position + 1
             }
         };
-        let end = start.saturating_add(limit).min(list.sessions.len());
-        let page = &list.sessions[start.min(list.sessions.len())..end];
-        let next_cursor = if end < list.sessions.len() {
-            page.last()
-                .map(|session| encode_session_cursor(&snapshot, session.session_id.as_str()))
+        let end = start.saturating_add(limit).min(pageable.len());
+        let page = &pageable[start.min(pageable.len())..end];
+        let next_cursor = if end < pageable.len() {
+            page.last().map(|entry| {
+                encode_session_cursor(&scope, &inventory, entry.session.session_id.as_str())
+            })
         } else {
             None
         };
-        let agent_available = list.availability == crate::Availability::Online;
         let sessions = page
             .iter()
-            .cloned()
-            .map(|session| proto_session(&public_id, &capabilities, agent_available, session))
+            .map(|entry| {
+                proto_session(
+                    &entry.instance_id,
+                    &entry.operations,
+                    entry.agent_available,
+                    entry.session.clone(),
+                )
+            })
             .collect();
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::SessionList(SessionList {
                 sessions,
                 next_cursor,
+                archived_count,
+                workspaces,
             })),
             ..Default::default()
         })

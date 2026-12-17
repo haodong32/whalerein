@@ -53,4 +53,37 @@ struct SettingsAppSessionsWiringTests {
         #expect(section.contains("await model.revoke(session:"))
         #expect(section.contains("await model.revokeAllSessions()"))
     }
+
+    @Test("Settings and Invitation keep Cloud environment inside Developer Tools")
+    func cloudEnvironmentIsDeveloperOnly() throws {
+        let root = try #require(Self.appSourceRoot())
+        let settings = try String(
+            contentsOf: root.appendingPathComponent("Views/SettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(
+            !settings.contains("ServiceSelectionView"),
+            "ServiceSelectionView belongs to Developer Tools only"
+        )
+        #expect(
+            !settings.contains("settingsAccountEnvironment"),
+            "The account Environment row must be removed from Settings"
+        )
+        #expect(
+            settings.contains("settingsConnectedComputersFooter"),
+            "Connected Computers must explain default-Host selection"
+        )
+        #expect(
+            settings.contains("WhaleReinMarkView(size: 18)")
+                && settings.contains("settingsBrandFooter"),
+            "Settings must end with the restrained brand footer and app version"
+        )
+
+        let invitation = try String(
+            contentsOf: root.appendingPathComponent("Views/InvitationView.swift"),
+            encoding: .utf8
+        )
+        #expect(!invitation.contains("ServiceSelectionView"))
+        #expect(!invitation.contains("onboardingConnectSelfHosted"))
+    }
 }

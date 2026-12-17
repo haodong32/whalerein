@@ -60,62 +60,163 @@ impl AppController {
     }
 
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
-        let (token, generation) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
-            (token, state.session_list.begin_load(host_id))
+        let (scope, page_token, request) = self.shared.mutate_mut(|state| {
+            let scope = state.identity_scope();
+            let page_token = state.session_list.begin_load(host_id);
+            let request = state.session_list.page_request(host_id);
+            (scope, page_token, request)
         });
-        match self.shared.backend.load_sessions(host_id).await {
+        // Cache-first paint: project cached SQLite rows before the network so
+        // the list has content immediately. The page then replaces them.
+        let cached = self
+            .shared
+            .backend
+            .cached_sessions(host_id)
+            .await
+            .unwrap_or_default();
+        let seen_marks = self
+            .shared
+            .backend
+            .session_seen_marks(host_id)
+            .await
+            .unwrap_or_default();
+        if !cached.is_empty() {
+            self.shared.commit(&scope, |state| {
+                state
+                    .session_list
+                    .apply_cached(page_token, host_id, &cached, &seen_marks, &[]);
+            });
+        }
+        let (page, agents) = tokio::join!(
+            self.shared.backend.load_session_page(&request),
+            self.shared.backend.load_session_agents(host_id)
+        );
+        let agents =
+            crate::app_state::stores::session_list::agent_summaries(&agents.unwrap_or_default());
+        match page {
             Ok(list) => {
-                let mut seen_marks = self
-                    .shared
-                    .backend
-                    .session_seen_marks(host_id)
-                    .await
-                    .unwrap_or_default();
-                let open_session_id = {
-                    let state = self.shared.state.lock().expect("app state");
-                    state
-                        .conversation
-                        .session()
-                        .filter(|open| open.host_id == host_id)
-                        .map(|open| open.session_id.clone())
-                };
-                if let Some(open_id) = open_session_id {
-                    if let Some(summary) = list
-                        .sessions
-                        .iter()
-                        .find(|summary| summary.session_id == open_id)
-                    {
-                        if summary.updated_at_unix_ms > 0 {
-                            let entry = seen_marks.entry(open_id.clone()).or_insert(0);
-                            *entry = (*entry).max(summary.updated_at_unix_ms);
-                            let key = crate::api::SessionKey {
-                                host_id: host_id.to_owned(),
-                                session_id: open_id,
-                            };
-                            let _ = self
-                                .shared
-                                .backend
-                                .mark_session_seen(&key, summary.updated_at_unix_ms)
-                                .await;
-                        }
-                    }
-                }
-                self.shared.commit(&token, |state| {
-                    state
-                        .session_list
-                        .apply(generation, host_id, &list, &seen_marks);
+                let mut seen_marks = seen_marks;
+                self.absorb_open_session_seen(host_id, &list, &mut seen_marks)
+                    .await;
+                self.shared.commit(&scope, |state| {
+                    state.session_list.apply_page(
+                        page_token,
+                        host_id,
+                        &list,
+                        &seen_marks,
+                        &agents,
+                        false,
+                    );
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.commit(&token, |state| {
-                    state.session_list.fail(generation, error.clone());
+                self.shared.commit(&scope, |state| {
+                    state.session_list.fail(page_token, error.clone());
                 });
                 Err(error)
             }
         }
+    }
+
+    /// Load the next page of the currently filtered session list.
+    pub(super) async fn load_more_sessions(&self, host_id: &str) -> AppResult<()> {
+        let (scope, token, request) = self.shared.mutate_mut(|state| {
+            let scope = state.identity_scope();
+            let token = state.session_list.begin_load_more(host_id);
+            let request = token.map(|_| state.session_list.page_request(host_id));
+            (scope, token, request)
+        });
+        let (Some(token), Some(request)) = (token, request) else {
+            return Ok(());
+        };
+        match self.shared.backend.load_session_page(&request).await {
+            Ok(list) => {
+                let seen_marks = self
+                    .shared
+                    .backend
+                    .session_seen_marks(host_id)
+                    .await
+                    .unwrap_or_default();
+                let agents = crate::app_state::stores::session_list::agent_summaries(
+                    &self
+                        .shared
+                        .backend
+                        .load_session_agents(host_id)
+                        .await
+                        .unwrap_or_default(),
+                );
+                self.shared.commit(&scope, |state| {
+                    state.session_list.apply_page(
+                        token,
+                        host_id,
+                        &list,
+                        &seen_marks,
+                        &agents,
+                        true,
+                    );
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if error.code() == "snapshot_required" {
+                    // The Host changed the inventory or filter scope between
+                    // pages. Reload page 1 transparently instead of showing a
+                    // pagination failure to the user.
+                    self.shared
+                        .update(|state| state.session_list.reset_cursor());
+                    return self.load_sessions(host_id).await;
+                }
+                let error = AppError::from(error);
+                self.shared.commit(&scope, |state| {
+                    state.session_list.fail_load_more(token, error.clone());
+                });
+                Err(error)
+            }
+        }
+    }
+
+    /// Advance the open conversation's seen watermark when the new page names
+    /// it, so the list never paints the open session as unread.
+    async fn absorb_open_session_seen(
+        &self,
+        host_id: &str,
+        list: &crate::api::SessionList,
+        seen_marks: &mut std::collections::HashMap<String, i64>,
+    ) {
+        let open_session_id = {
+            let state = self.shared.state.lock().expect("app state");
+            state
+                .conversation
+                .session()
+                .filter(|open| open.host_id == host_id)
+                .map(|open| open.session_id.clone())
+        };
+        let Some(open_id) = open_session_id else {
+            return;
+        };
+        let Some(summary) = list
+            .sessions
+            .iter()
+            .find(|summary| summary.session_id == open_id)
+        else {
+            return;
+        };
+        if summary.updated_at_unix_ms <= 0 {
+            return;
+        }
+        let entry = seen_marks.entry(open_id.clone()).or_insert(0);
+        *entry = (*entry).max(summary.updated_at_unix_ms);
+        let key = crate::api::SessionKey {
+            host_id: host_id.to_owned(),
+            session_id: open_id,
+        };
+        let _ = self
+            .shared
+            .backend
+            .mark_session_seen(&key, summary.updated_at_unix_ms)
+            .await;
     }
 
     pub(super) async fn open_conversation(&self, session: &SessionRef) -> AppResult<()> {
@@ -129,7 +230,7 @@ impl AppController {
             state.conversation.generation()
         });
         let key = session.key();
-        let (title, agent_name, seen_at, running) = {
+        let (title, agent_name, agent_origin, seen_at, running) = {
             let state = self.shared.state.lock().expect("app state");
             let row = state
                 .session_list
@@ -141,18 +242,30 @@ impl AppController {
                 .map(|row| row.title.clone())
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or_else(|| session.session_id.clone());
-            let agent_name = state
-                .session_management
-                .snapshot()
-                .agents
-                .into_iter()
-                .find(|agent| {
-                    row.as_ref().is_some_and(|row| {
-                        !row.instance_id.is_empty() && row.instance_id == agent.agent_id
-                    })
-                })
-                .map(|agent| agent.name);
-            (title, agent_name, seen_at, running)
+            let catalog_agent =
+                state
+                    .session_management
+                    .snapshot()
+                    .agents
+                    .into_iter()
+                    .find(|agent| {
+                        row.as_ref().is_some_and(|row| {
+                            !row.instance_id.is_empty() && row.instance_id == agent.agent_id
+                        })
+                    });
+            let agent_name = row
+                .as_ref()
+                .and_then(|row| row.agent_name.clone())
+                .or_else(|| catalog_agent.as_ref().map(|agent| agent.name.clone()));
+            let agent_origin = row
+                .as_ref()
+                .and_then(|row| row.agent_origin.clone())
+                .or_else(|| {
+                    catalog_agent
+                        .map(|agent| agent.product)
+                        .filter(|product| !product.trim().is_empty())
+                });
+            (title, agent_name, agent_origin, seen_at, running)
         };
         if seen_at > 0 {
             self.shared.update(|state| {
@@ -163,7 +276,10 @@ impl AppController {
             let _ = self.shared.backend.mark_session_seen(&key, seen_at).await;
         }
         self.shared
-            .update_conversation_quiet(generation, session, |conv| conv.set_agent_name(agent_name));
+            .update_conversation_quiet(generation, session, |conv| {
+                conv.set_agent_name(agent_name);
+                conv.set_agent_origin(agent_origin);
+            });
         // Cached history is local-only and must be visible before the network
         // observation starts. An offline Agent therefore opens instantly.
         if let Ok(Some(messages)) = self.shared.backend.load_cached_history(&key).await {
@@ -457,7 +573,7 @@ impl AppController {
     ) -> AppResult<()> {
         let core_reference = reference
             .to_core()
-            .map_err(|()| AppError::new(ErrorCode::InvalidInput))?;
+            .ok_or_else(|| AppError::new(ErrorCode::InvalidInput))?;
         let result = self
             .shared
             .backend

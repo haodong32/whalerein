@@ -1,68 +1,8 @@
+// One model picker for the whole app: reasoning effort first, then the adaptive
+// provider-grouped model list rendered straight from Core's projection.
+
 import SwiftUI
 import WhaleReinMobile
-
-struct ComposerOptionsBar: View {
-    let bridge: AppStateBridge
-    let hostId: String
-    let sessionId: String
-    let open: () -> Void
-
-    private var effective: EffectiveModelView? {
-        guard let mgmt = bridge.sessionManagement,
-              mgmt.session?.hostId == hostId,
-              mgmt.session?.sessionId == sessionId
-        else { return nil }
-        return mgmt.effectiveModel
-    }
-
-    @ViewBuilder
-    var body: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 6) {
-                optionsScroll
-            }
-        } else {
-            optionsScroll
-        }
-        #else
-        optionsScroll
-        #endif
-    }
-
-    private var optionsScroll: some View {
-        let canSelect = bridge.conversation?.composer.canSelectModel == true
-        return HStack {
-            Button(action: open) {
-                HStack(spacing: 5) {
-                    Text(verbatim: effective?.modelName ?? effective?.model ?? L10nKey.modelTitle.string)
-                        .lineLimit(1)
-                    if let effort = effective?.effortName ?? effective?.effort, !effort.isEmpty {
-                        Text(verbatim: "·")
-                            .foregroundStyle(.tertiary)
-                        Text(verbatim: effort)
-                            .foregroundStyle(.secondary)
-                    }
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .liquidGlass(in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSelect)
-            .opacity(canSelect ? 1 : 0.55)
-            .accessibilityIdentifier("composer.model")
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 2)
-    }
-}
 
 struct ComposerOptionsView: View {
     @Environment(\.dismiss) private var dismiss
@@ -70,25 +10,27 @@ struct ComposerOptionsView: View {
     let hostId: String
     let sessionId: String
 
-    private var management: SessionManagementSnapshot? { bridge.sessionManagement }
-    private var catalog: AppModelCatalogView? { management?.catalog }
-    private var effective: EffectiveModelView? { management?.picker?.effective }
-    private var isModelLoading: Bool {
+    var management: SessionManagementSnapshot? { bridge.sessionManagement }
+    var picker: ModelPickerView? { management?.picker }
+    private var effective: EffectiveModelView? { picker?.effective ?? management?.effectiveModel }
+    var isModelLoading: Bool {
         management?.catalogStatus == .loading || management?.sessionModelStatus == .loading
     }
-    private var isSubmitting: Bool { management?.selection.status == .submitting }
+    var isSubmitting: Bool { management?.selection.status == .submitting }
 
-    private var selectedModel: AppModelEntryView? {
+    /// The catalog row backing the effective model, used for its effort list.
+    private var effectiveRow: ModelPickerModelView? {
         guard let effective else { return nil }
-        return catalog?.providers.first { $0.id == effective.provider }?
-            .models.first { $0.id == effective.model }
+        return picker?.groups
+            .flatMap(\.models)
+            .first { $0.provider == effective.provider && $0.model == effective.model }
     }
 
     var body: some View {
         NavigationStack {
             List {
-                modelSection
                 effortSection
+                modelSections
                 selectionStatus
             }
             .listStyle(.insetGrouped)
@@ -107,112 +49,85 @@ struct ComposerOptionsView: View {
         .presentationDragIndicator(.visible)
     }
 
-    private var modelSection: some View {
-        Section {
-            if isModelLoading && catalog == nil {
-                ProgressView()
-            } else if let catalog {
-                ForEach(catalog.providers) { provider in
-                    ForEach(provider.models) { model in
-                        let isSelected = effective?.provider == provider.id && effective?.model == model.id
-                        Button {
-                            select(provider: provider.id, model: model.id, effort: model.defaultEffort)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: model.name)
-                                        .foregroundStyle(.primary)
-                                    if catalog.providers.filter({ candidate in
-                                        candidate.models.contains { $0.name == model.name }
-                                    }).count > 1 {
-                                        Text(verbatim: provider.name)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .fontWeight(.semibold)
-                                        .foregroundStyle(.tint)
-                                        .accessibilityHidden(true)
-                                }
-                            }
-                        }
-                        .disabled(isModelLoading || isSubmitting)
-                        .accessibilityLabel(Text("\(provider.name), \(model.name)"))
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        .accessibilityIdentifier("composer.model.\(provider.id).\(model.id)")
+    // MARK: - Reasoning effort (top)
+
+    @ViewBuilder
+    private var effortSection: some View {
+        if let effective, let model = effectiveRow {
+            // Models without an effort catalog have nothing to choose; an
+            // isolated "Default effort" row would be misleading.
+            if !model.efforts.isEmpty {
+                Section {
+                    ForEach(model.efforts) { effort in
+                        effortRow(
+                            provider: effective.provider,
+                            model: effective.model,
+                            effortId: effort.id,
+                            label: effort.name,
+                            selected: effective.effort == effort.id
+                        )
+                    }
+                    effortRow(
+                        provider: effective.provider,
+                        model: effective.model,
+                        effortId: nil,
+                        label: defaultEffortLabel(model),
+                        selected: effective.effort == nil
+                    )
+                } header: {
+                    Text("composer.reasoning")
+                } footer: {
+                    if let note = picker?.defaultNote {
+                        Text(verbatim: note)
                     }
                 }
-                if !catalog.complete {
-                    Text(L10nKey.modelPartial.key).foregroundStyle(.secondary)
-                }
-            } else {
-                let errorKey = management?.catalogError.map {
-                    L10nKey.errorKey(for: AppStateBridge.appErrorCode($0.code))
-                } ?? .modelUnavailable
-                Text(errorKey.string)
-                    .foregroundStyle(.secondary)
-                Button(L10nKey.modelReload.key) { reload() }
             }
-        } header: {
-            Text(L10nKey.modelTitle.key)
-        } footer: {
-            Text(L10nKey.modelDefaultEffectDisclosure.key)
+        } else {
+            Section {
+                Text("composer.reasoningUnavailable")
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("composer.reasoning")
+            }
         }
     }
 
-    private var effortSection: some View {
-        Section("composer.reasoning") {
-            if let effective, let model = selectedModel, !model.efforts.isEmpty {
-                ForEach(model.efforts) { effort in
-                    Button {
-                        select(provider: effective.provider, model: effective.model, effort: effort.id)
-                    } label: {
-                        HStack {
-                            Text(verbatim: effort.name)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if effective.effort == effort.id {
-                                Image(systemName: "checkmark")
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(.tint)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                    }
-                    .disabled(isModelLoading || isSubmitting)
-                    .accessibilityAddTraits(effective.effort == effort.id ? .isSelected : [])
-                    .accessibilityIdentifier("composer.effort.\(effort.id)")
-                }
-                Button {
-                    select(provider: effective.provider, model: effective.model, effort: nil)
-                } label: {
-                    HStack {
-                        if let defaultName = model.defaultEffortDisplayName {
-                            Text(verbatim: "\(L10nKey.modelDefaultEffort.string) (\(defaultName))")
-                                .foregroundStyle(.primary)
-                        } else {
-                            Text(L10nKey.modelDefaultEffort.key)
-                                .foregroundStyle(.primary)
-                        }
-                        Spacer()
-                        if effective.effort == nil {
-                            Image(systemName: "checkmark")
-                                .fontWeight(.semibold)
-                                .foregroundStyle(.tint)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                }
-                .disabled(isModelLoading || isSubmitting)
-                .accessibilityAddTraits(effective.effort == nil ? .isSelected : [])
-            } else {
-                Text("composer.reasoningUnavailable").foregroundStyle(.secondary)
-            }
+    private func defaultEffortLabel(_ model: ModelPickerModelView) -> String {
+        guard let name = model.efforts.first(where: { $0.id == model.defaultEffort })?.name else {
+            return L10nKey.modelDefaultEffort.string
         }
+        return "\(L10nKey.modelDefaultEffort.string) (\(name))"
     }
+
+    private func effortRow(
+        provider: String,
+        model: String,
+        effortId: String?,
+        label: String,
+        selected: Bool
+    ) -> some View {
+        Button {
+            select(provider: provider, model: model, effort: effortId)
+        } label: {
+            HStack {
+                Text(verbatim: label)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .disabled(isModelLoading || isSubmitting)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("composer.effort.\(effortId ?? "default")")
+    }
+
+    // MARK: - Selection lifecycle
 
     @ViewBuilder
     private var selectionStatus: some View {
@@ -221,23 +136,28 @@ struct ComposerOptionsView: View {
             case .idle:
                 EmptyView()
             case .submitting:
-                ProgressView()
+                Section {
+                    ProgressView()
+                }
             case .failed:
-                if management?.picker?.stale == true {
+                // A stale catalog is rendered once by `modelSections`; here
+                // only the non-stale selection error is surfaced.
+                if picker?.stale != true, let error = selection.error {
                     Section {
-                        Text(L10nKey.modelStale.key)
-                        Button(L10nKey.modelReload.key) { reload() }
+                        Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
+                            .foregroundStyle(.red)
                     }
-                } else if let error = selection.error {
-                    Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
-                        .foregroundStyle(.red)
                 }
             case .confirmed, .uncertain:
-                let unconfirmedDefault = selection.defaultPersistence != nil && !selection.defaultPersistenceConfirmed
+                let unconfirmedDefault = selection.defaultPersistence != nil
+                    && !selection.defaultPersistenceConfirmed
                 if selection.status == .uncertain || unconfirmedDefault {
                     Section {
                         if selection.status == .uncertain {
-                            MutationReceiptView(status: selection.status, operationId: selection.command?.commandId)
+                            MutationReceiptView(
+                                status: selection.status,
+                                operationId: selection.command?.commandId
+                            )
                         }
                         if unconfirmedDefault {
                             Text(L10nKey.modelDefaultUnconfirmed.key)
@@ -250,7 +170,7 @@ struct ComposerOptionsView: View {
         }
     }
 
-    private func select(provider: String, model: String, effort: String?) {
+    func select(provider: String, model: String, effort: String?) {
         Task {
             await bridge.selectModel(
                 hostId: hostId,
@@ -262,7 +182,7 @@ struct ComposerOptionsView: View {
         }
     }
 
-    private func reload() {
+    func reload() {
         Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, forceCatalog: true) }
     }
 }
