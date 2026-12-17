@@ -49,6 +49,7 @@ class LocaleThemeTest {
                     WelcomeScreen(
                         state = WelcomeUiState(loading = false),
                         onContinue = {},
+                        onChoose = {},
                         onNavigate = {},
                     )
                 }

@@ -1,5 +1,6 @@
 package com.whalerein.android.state.access
 
+import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.InstanceKind
 import com.whalerein.android.state.core.Outcome
@@ -86,6 +87,78 @@ class WelcomeViewModelTest : AccessTest() {
             )))
             assertEquals("route_not_available", expiredModel.state.value.error?.code)
         }
+
+    @Test
+    @DisplayName("AC-26.standalone-choice activates a cloud-active profile before navigating")
+    fun ac26StandaloneChoiceActivatesACloudActiveProfileBeforeNavigating() = runTest(dispatcher) {
+        val profiles = FakeProfilePort()
+        profiles.listedProfiles += profile("cloud-1", active = true)
+        profiles.listedProfiles += profile("standalone-1", kind = InstanceKind.Standalone)
+        profiles.activeProfile = profiles.listedProfiles.first()
+        val viewModel = newViewModel(profiles, FakeStartupPort())
+        advanceUntilIdle()
+
+        viewModel.choose(Route.StandaloneSetup)
+        advanceUntilIdle()
+
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+        assertEquals(listOf(InstanceId("standalone-1")), profiles.activationCalls)
+        assertNull(viewModel.state.value.error)
+    }
+
+    @Test
+    @DisplayName("AC-26.standalone-choice does not re-activate an active standalone profile")
+    fun ac26StandaloneChoiceDoesNotReactivateAnActiveStandaloneProfile() = runTest(dispatcher) {
+        val profiles = FakeProfilePort()
+        profiles.listedProfiles += profile("standalone-1", kind = InstanceKind.Standalone, active = true)
+        profiles.activeProfile = profiles.listedProfiles.first()
+        val viewModel = newViewModel(profiles, FakeStartupPort())
+        advanceUntilIdle()
+
+        viewModel.choose(Route.StandaloneSetup)
+        advanceUntilIdle()
+
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+        assertTrue(profiles.activationCalls.isEmpty())
+    }
+
+    @Test
+    @DisplayName("AC-26.standalone-choice activation failure blocks navigation and reports an error")
+    fun ac26StandaloneChoiceActivationFailureBlocksNavigation() = runTest(dispatcher) {
+        val profiles = FakeProfilePort()
+        profiles.listedProfiles += profile("cloud-1", active = true)
+        profiles.listedProfiles += profile("standalone-1", kind = InstanceKind.Standalone)
+        profiles.activeProfile = profiles.listedProfiles.first()
+        profiles.activationResults.addLast(
+            Outcome.Failure(CoreFailure("activation_io", "io", retryable = true)),
+        )
+        val viewModel = newViewModel(profiles, FakeStartupPort())
+        advanceUntilIdle()
+
+        viewModel.choose(Route.StandaloneSetup)
+        advanceUntilIdle()
+
+        assertNull(viewModel.state.value.destination)
+        assertEquals("standalone_profile_activation_failed", viewModel.state.value.error?.code)
+        assertTrue(viewModel.state.value.error?.retryable == true)
+    }
+
+    @Test
+    @DisplayName("AC-26.standalone-choice without a standalone profile reports it as unavailable")
+    fun ac26StandaloneChoiceWithoutAStandaloneProfileIsUnavailable() = runTest(dispatcher) {
+        val profiles = FakeProfilePort()
+        profiles.listedProfiles += profile("cloud-1", active = true)
+        profiles.activeProfile = profiles.listedProfiles.first()
+        val viewModel = newViewModel(profiles, FakeStartupPort())
+        advanceUntilIdle()
+
+        viewModel.choose(Route.StandaloneSetup)
+        advanceUntilIdle()
+
+        assertNull(viewModel.state.value.destination)
+        assertEquals("standalone_profile_unavailable", viewModel.state.value.error?.code)
+        assertTrue(profiles.activationCalls.isEmpty())
+    }
 
     private fun newViewModel(
         profiles: FakeProfilePort,
