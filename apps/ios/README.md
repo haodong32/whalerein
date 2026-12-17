@@ -59,6 +59,25 @@ Simulator builds need only the Simulator Rust target. Mac Catalyst builds
 also add the Catalyst slice. Build scripts and native `./repo test` targets
 generate the project as needed and use the same Xcode hook.
 
+### Device signing
+
+Simulator and Mac Catalyst builds need no signing identity. A physical device
+does, so the development team lives in a git-ignored local configuration that
+the generated project reads as the app target's base configuration:
+
+```sh
+cp apps/ios/Config/Local.xcconfig.example apps/ios/Config/Local.xcconfig
+# set DEVELOPMENT_TEAM = <team identifier>
+./repo generate ios
+```
+
+`./repo generate ios` creates `Config/Local.xcconfig` from its example on first
+use, and the team survives regeneration; a team selected in Xcode's Signing &
+Capabilities editor does not. `com.whalerein.ios` must be unique for the team,
+so set `PRODUCT_BUNDLE_IDENTIFIER` in the same file when it is already taken.
+`CODE_SIGN_STYLE` stays `Automatic`, and a free personal team produces
+seven-day profiles.
+
 The project has a `WhaleReinMobile` framework target that compiles the generated
 `WhaleReinMobile.swift` and links `Vendor/WhaleReinMobile.xcframework`.
 The app and integration test targets link that framework and

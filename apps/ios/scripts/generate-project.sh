@@ -29,4 +29,11 @@ except OSError as error:
 PY
 fi
 
+# The development team is personal, so it lives in a git-ignored xcconfig that
+# this script creates on first use. Device builds fail signing without it.
+local_xcconfig="$ios_dir/Config/Local.xcconfig"
+if [[ ! -f "$local_xcconfig" ]]; then
+  cp "$ios_dir/Config/Local.xcconfig.example" "$local_xcconfig"
+fi
+
 "$xcodegen" generate --spec "$ios_dir/project.yml" --use-cache

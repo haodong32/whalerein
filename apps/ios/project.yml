@@ -52,6 +52,11 @@ targets:
     sources:
       - path: WhaleRein
         type: syncedFolder
+    # Personal signing settings. The file is git-ignored and created empty by
+    # `./repo generate ios`; copy Config/Local.xcconfig.example to set a team.
+    configFiles:
+      Debug: Config/Local.xcconfig
+      Release: Config/Local.xcconfig
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.whalerein.ios

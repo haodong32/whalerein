@@ -57,8 +57,32 @@ GATE = {
 }
 
 
-@pytest.mark.parametrize("action,label", [("synchronize", "run-full-ci"), ("labeled", "other")])
-def test_ordinary_pr_never_checks_out_or_builds_ios(tmp_path, action, label):
+def test_ios_pull_request_builds_the_unit_plan_for_ios_changes(tmp_path):
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\nprintf 'apps/ios/WhaleRein/App/WhaleReinApp.swift\\n'\n")
+    git.chmod(0o755)
+    code, outputs = execute(
+        tmp_path,
+        "ios.yml",
+        "Compare the tested revision",
+        EVENT="pull_request",
+        ACTION="synchronize",
+        LABEL="",
+        BASE_SHA="base",
+        HEAD_SHA="head",
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+    )
+    assert code == 0
+    assert outputs["build"] == "true"
+    assert outputs["integration"] == "false"
+    assert [job["target"] for job in json.loads(outputs["matrix"])["include"]] == ["ios-unit"]
+
+
+@pytest.mark.parametrize("action,label", [("synchronize", ""), ("labeled", "other")])
+def test_ios_pull_request_skips_native_for_unrelated_changes(tmp_path, action, label):
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\nprintf 'docs/testing.md\\n'\n")
+    git.chmod(0o755)
     code, outputs = execute(
         tmp_path,
         "ios.yml",
@@ -66,6 +90,9 @@ def test_ordinary_pr_never_checks_out_or_builds_ios(tmp_path, action, label):
         EVENT="pull_request",
         ACTION=action,
         LABEL=label,
+        BASE_SHA="base",
+        HEAD_SHA="head",
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
     )
     assert code == 0
     assert outputs == {

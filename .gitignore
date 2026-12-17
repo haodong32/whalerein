@@ -63,5 +63,8 @@ certs/
 apps/ios/WhaleRein.xcodeproj/
 apps/ios/Vendor/
 
+# Personal iOS signing settings; see apps/ios/Config/Local.xcconfig.example.
+apps/ios/Config/Local.xcconfig
+
 # Local release surface scan build output.
 apps/ios/.release-scan/

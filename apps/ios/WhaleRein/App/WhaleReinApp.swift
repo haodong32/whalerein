@@ -26,9 +26,7 @@ struct WhaleReinApp: App {
         WindowGroup {
             Group {
                 if let runtime {
-                    RootView(runtime: runtime) { openDeveloperTools in
-                        await exitFixtureToLive(openDeveloperTools: openDeveloperTools)
-                    }
+                    RootView(runtime: runtime, onExitFixture: fixtureExitAction)
                         .environment(runtime)
                         .id(runtime.activationGeneration)
                         .modifier(DynamicTypeOverride(
@@ -121,6 +119,17 @@ struct WhaleReinApp: App {
             }
             await runtime.handleOpenURL(url)
         }
+    }
+
+    /// Release builds never enter a fixture, so the exit hook stays absent.
+    private var fixtureExitAction: ((Bool) async -> Void)? {
+        #if DEBUG
+        return { openDeveloperTools in
+            await exitFixtureToLive(openDeveloperTools: openDeveloperTools)
+        }
+        #else
+        return nil
+        #endif
     }
 
     #if DEBUG

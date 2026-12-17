@@ -60,7 +60,9 @@ struct RootView: View {
         }
         .modifier(StandalonePairingPromptModifier(runtime: runtime))
         .task {
+            #if DEBUG
             runtime.exitFixtureHandler = onExitFixture
+            #endif
             await runtime.start()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
