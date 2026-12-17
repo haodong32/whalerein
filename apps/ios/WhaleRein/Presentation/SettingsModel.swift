@@ -67,11 +67,6 @@ struct SettingsState: Equatable, Sendable {
 @MainActor
 @Observable
 final class SettingsModel {
-    enum Confirmation: Equatable {
-        case forget
-        case revoke
-    }
-
     private(set) var state = SettingsState()
 
     var isBusy: Bool { state.isBusy }
@@ -129,7 +124,11 @@ final class SettingsModel {
         // finished share can be retried from a single tap.
         guard state.logExport != .preparing else { return }
         state.logExport = .preparing
-        if let url = try? await appLog.exportSnapshot() {
+        let exported = try? await appLog.exportSnapshot()
+        // If the view disappeared and dismissed while export was in flight,
+        // drop the stale result instead of presenting a share sheet later.
+        guard state.logExport == .preparing else { return }
+        if let url = exported {
             state.logExport = .ready(url)
         } else {
             state.logExport = .failed
@@ -145,10 +144,6 @@ final class SettingsModel {
     /// Called when the share sheet is dismissed; resets the export phase.
     func dismissLogShare() {
         state.logExport = .idle
-    }
-
-    func perform(_ confirmation: Confirmation) async {
-        await perform(confirmation == .forget ? .forgetDevice : .revokeDevice)
     }
 
     func perform(_ action: SettingsAction) async {

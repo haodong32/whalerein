@@ -84,7 +84,8 @@ struct SettingsLayoutWiringTests {
             "settingsSignOutConfirmTitle",
             "settingsServiceModeRow",
             "settingsGroupPreferences",
-            "onSignOutCloud"
+            "onSignOutCloud",
+            "loadOverview()"
         ]
         for marker in required {
             #expect(settings.contains(marker), "SettingsView must contain \(marker)")

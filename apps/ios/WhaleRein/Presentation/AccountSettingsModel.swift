@@ -152,6 +152,15 @@ final class AccountSettingsModel {
         await loadSessions()
     }
 
+    /// Loads instance status and connected computers without fetching Cloud app
+    /// sessions, for Settings screens that do not render the session list.
+    func loadOverview() async {
+        state.revocation = .idle
+        state.statusKey = nil
+        await loadStatus()
+        await loadHosts()
+    }
+
     func loadStatus() async {
         guard let statusService else {
             state = AccountReduce.reduce(state, .statusFailed(.unavailable))

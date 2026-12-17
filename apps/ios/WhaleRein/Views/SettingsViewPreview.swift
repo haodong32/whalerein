@@ -11,9 +11,7 @@ private func previewServiceSelection() -> ServiceSelectionContext {
         actions: ServiceSelectionActions(
             switchToService: { _ in nil },
             enableLocal: { _ in nil },
-            removeLocalCA: { nil },
-            importStandaloneCA: { _ in nil },
-            removeStandaloneCA: { nil }
+            removeLocalCA: { nil }
         )
     )
 }
@@ -44,7 +42,6 @@ private func previewSettings(
             stagingDirectory: directory
         ),
         account: nil,
-        operations: bridge,
         cloud: nil,
         serviceSelection: previewServiceSelection(),
         appState: bridge,
@@ -68,7 +65,6 @@ private func previewSettings(
             stagingDirectory: directory
         ),
         account: nil,
-        operations: nil,
         cloud: nil,
         serviceSelection: previewServiceSelection(),
         appState: nil,

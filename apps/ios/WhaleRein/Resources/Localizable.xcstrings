@@ -4848,91 +4848,6 @@
         }
       }
     },
-    "service.standaloneCA" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Standalone private CA"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "独立部署私有 CA"
-          }
-        }
-      }
-    },
-    "service.standaloneCAImport" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Import CA certificate"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导入 CA 证书"
-          }
-        }
-      }
-    },
-    "service.standaloneCAImported" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Private CA imported"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已导入私有 CA"
-          }
-        }
-      }
-    },
-    "service.standaloneCANone" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "System trust"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "系统信任"
-          }
-        }
-      }
-    },
-    "service.standaloneCARemove" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Remove CA certificate"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "移除 CA 证书"
-          }
-        }
-      }
-    },
     "service.switchAction" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6562,125 +6477,6 @@
         }
       }
     },
-    "settings.appSessions.confirmAllMessage" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This signs out every Cloud app session for this account, including this app."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "将退出该账号下的所有云服务应用会话，包括当前应用。"
-          }
-        }
-      }
-    },
-    "settings.appSessions.confirmAllTitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign out all app sign-ins?"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出所有应用登录？"
-          }
-        }
-      }
-    },
-    "settings.appSessions.confirmOneMessage" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This signs out only the selected Cloud app session for this account."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仅退出该账号下选中的云服务应用会话。"
-          }
-        }
-      }
-    },
-    "settings.appSessions.confirmOneTitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign out this app sign-in?"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出此应用登录？"
-          }
-        }
-      }
-    },
-    "settings.appSessions.current" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This app"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "当前应用"
-          }
-        }
-      }
-    },
-    "settings.appSessions.empty" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No Cloud app sign-ins."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有云服务应用登录。"
-          }
-        }
-      }
-    },
-    "settings.appSessions.other" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Other app"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "其他应用"
-          }
-        }
-      }
-    },
     "settings.appSessions.pending" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6715,40 +6511,6 @@
         }
       }
     },
-    "settings.appSessions.revoke" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign out"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出"
-          }
-        }
-      }
-    },
-    "settings.appSessions.revokeAll" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign out all apps"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "退出所有应用"
-          }
-        }
-      }
-    },
     "settings.appSessions.revoked" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6779,40 +6541,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已撤销"
-          }
-        }
-      }
-    },
-    "settings.appSessions.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App sign-ins"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "应用登录"
-          }
-        }
-      }
-    },
-    "settings.appSessions.unavailable" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App sign-ins unavailable"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "应用登录不可用"
           }
         }
       }
@@ -7174,23 +6902,6 @@
         }
       }
     },
-    "settings.diagnostics.body" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preview a redacted report, then choose whether to share it with support."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "预览脱敏报告，再决定是否分享给支持团队。"
-          }
-        }
-      }
-    },
     "settings.diagnostics.open" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7208,23 +6919,6 @@
         }
       }
     },
-    "settings.diagnostics.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diagnostics"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "诊断"
-          }
-        }
-      }
-    },
     "settings.exportLogs.failed" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7238,23 +6932,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "日志导出失败，请重试。"
-          }
-        }
-      }
-    },
-    "settings.exportLogsNote" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Contains only redacted app and Core events. Nothing is uploaded automatically."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仅包含已脱敏的应用与 Core 事件，不会自动上传。"
           }
         }
       }
@@ -7374,125 +7051,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "支持与关于"
-          }
-        }
-      }
-    },
-    "settings.operations" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Operation recovery"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "操作恢复"
-          }
-        }
-      }
-    },
-    "settings.operationsEmpty" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No retained operations"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有保留的操作"
-          }
-        }
-      }
-    },
-    "settings.operationsRead" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Read exact reply"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "读取确切回复"
-          }
-        }
-      }
-    },
-    "settings.operationsReadFailed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Content read failed"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "内容读取失败"
-          }
-        }
-      }
-    },
-    "settings.operationsRecover" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Recover"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "恢复"
-          }
-        }
-      }
-    },
-    "settings.operationsRefresh" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Refresh"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "刷新"
-          }
-        }
-      }
-    },
-    "settings.operationsUnavailable" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Operation recovery is unavailable for this service"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此服务不提供操作恢复"
           }
         }
       }

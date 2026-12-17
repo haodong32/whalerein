@@ -8,7 +8,6 @@ struct SettingsView: View {
     let settings: SettingsModel
     let diagnostics: DiagnosticsModel
     let account: AccountSettingsModel?
-    let operations: AppStateBridge?
     let cloud: CloudSignInModel?
     let serviceSelection: ServiceSelectionContext
     let appState: AppStateBridge?
@@ -56,7 +55,7 @@ struct SettingsView: View {
                 Text(L10n.settingsSignOutConfirmMessage.string)
             }
             .task(id: account.map { ObjectIdentifier($0) }) {
-                await account?.load()
+                await account?.loadOverview()
             }
         }
     }

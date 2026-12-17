@@ -299,12 +299,6 @@ final class AppRuntime {
                 },
                 removeLocalCA: { [weak self] in
                     await self?.removeLocalCA()
-                },
-                importStandaloneCA: { [weak self] pem in
-                    await self?.importStandaloneCA(pem)
-                },
-                removeStandaloneCA: { [weak self] in
-                    await self?.removeStandaloneCA()
                 }
             ),
             retryConfiguration: { [weak self] in
