@@ -4933,6 +4933,23 @@
         }
       }
     },
+    "service.switchFailedTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn't switch service"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法切换服务"
+          }
+        }
+      }
+    },
     "service.switchMessage" : {
       "extractionState" : "manual",
       "localizations" : {
