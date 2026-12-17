@@ -94,7 +94,9 @@ switcher, Settings, the no-Host empty state and the computer directory offer no
 "Add Host" or self-hosted pairing entry. The welcome page keeps a secondary
 self-hosted action, but it first switches the active instance to Standalone and
 opens the invitation sheet only after the switch succeeds; a failed switch
-leaves the Cloud instance active and presents no pairing. A `whalerein://pair`
+leaves the Cloud instance active and presents no pairing. Landing on an unpaired
+Standalone instance shows the inline invitation entry, and no second invitation
+sheet is presented. A `whalerein://pair`
 link opened while a Cloud instance is active stores the URL and raises a switch
 confirmation instead of presenting pairing; confirming switches to Standalone
 and then forwards the link, while cancelling stays in Cloud. The active
