@@ -215,12 +215,16 @@ struct SettingsView: View {
                 Label(L10n.settingsSupportTitle.key, systemImage: "stethoscope")
             }
             .accessibilityIdentifier("settings.support")
-            NavigationLink {
-                SettingsDeviceManagementView(settings: settings)
-            } label: {
-                Label(L10n.settingsDeviceManagement.key, systemImage: "laptopcomputer.and.iphone")
+            // Forget/revoke are Standalone device-trust actions. Cloud
+            // computers are managed from the account and the directory.
+            if isStandalone {
+                NavigationLink {
+                    SettingsDeviceManagementView(settings: settings)
+                } label: {
+                    Label(L10n.settingsDeviceManagement.key, systemImage: "laptopcomputer.and.iphone")
+                }
+                .accessibilityIdentifier("settings.deviceManagement")
             }
-            .accessibilityIdentifier("settings.deviceManagement")
             LabeledContent(L10n.settingsAppVersion.key) {
                 Text(verbatim: settings.appVersion)
                     .foregroundStyle(.secondary)

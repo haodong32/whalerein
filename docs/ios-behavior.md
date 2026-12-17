@@ -99,7 +99,9 @@ link opened while a Cloud instance is active stores the URL and raises a switch
 confirmation instead of presenting pairing; confirming switches to Standalone
 and then forwards the link, while cancelling stays in Cloud. The active
 instance's `isStandalone` flag is the only mode test; Cloud mode is never
-inferred from a missing Cloud model. Swift opens the URL returned by Core in
+inferred from a missing Cloud model. Cloud Settings hides the device-management
+forget/revoke page, and a device reset can never route a Cloud instance into
+invitation pairing. Swift opens the URL returned by Core in
 `ASWebAuthenticationSession` with callback
 scheme `whalerein`; it never renders credential fields, and Passkey/email are
 handled by the hosted page. Core owns the attempt ID, PKCE S256 verifier,

@@ -111,6 +111,53 @@ struct CloudStandaloneIsolationTests {
         #expect(runtime.router.presented == nil)
     }
 
+    @Test("a device reset on Cloud returns to the Cloud root, not invitation pairing")
+    func cloudDeviceResetDoesNotPreferInvitation() throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        runtime.deviceDidReset()
+
+        #expect(runtime.activeInstance?.isStandalone == false)
+        #expect(!runtime.prefersInvitationAfterDeviceReset)
+    }
+
+    @Test("a device reset on Standalone still prefers invitation pairing")
+    func standaloneDeviceResetPrefersInvitation() throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        runtime.deviceDidReset()
+
+        #expect(runtime.activeInstance?.isStandalone == true)
+        #expect(runtime.prefersInvitationAfterDeviceReset)
+    }
+
+    @Test("revocation repair is a no-op on Cloud and leaves Cloud active")
+    func cloudRevocationRepairIsNoOp() throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.isRevoked = true
+
+        runtime.beginRepairAfterRevocation()
+
+        #expect(runtime.isRevoked)
+        #expect(!runtime.prefersInvitationAfterDeviceReset)
+        #expect(runtime.activeInstance?.isStandalone == false)
+    }
+
+    @Test("revocation repair still opens invitation pairing on Standalone")
+    func standaloneRevocationRepairPrefersInvitation() throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.isRevoked = true
+
+        runtime.beginRepairAfterRevocation()
+
+        #expect(!runtime.isRevoked)
+        #expect(runtime.prefersInvitationAfterDeviceReset)
+    }
+
     @Test("a Standalone pairing link in Cloud stores the URL and prompts without presenting")
     func cloudDeepLinkPromptsInsteadOfPresenting() async throws {
         let (runtime, directory) = try makeRuntime()
@@ -188,6 +235,18 @@ struct CloudStandaloneIsolationTests {
         #expect(settings.contains("let onAddHost: (() -> Void)?"))
         #expect(settings.contains("if let onAddHost"))
         #expect(settings.contains("settingsConnectedComputersCloudFooter"))
+        let standaloneGate = try #require(
+            settings.range(of: "if isStandalone"),
+            "Settings device management must be gated on Standalone"
+        )
+        let deviceManagement = try #require(
+            settings.range(of: "SettingsDeviceManagementView(settings: settings)"),
+            "Settings device management page must still exist"
+        )
+        #expect(
+            standaloneGate.lowerBound < deviceManagement.lowerBound,
+            "Device management must render inside the `if isStandalone` gate"
+        )
 
         let directory = try source("Views/CloudDirectoryView.swift")
         #expect(!directory.contains("onPairSelfHosted"), "Cloud directory must not offer pairing")

@@ -371,7 +371,9 @@ extension AppRuntime {
         SessionCreateMemory.clearAll()
         isPaired = false
         isRevoked = false
-        prefersInvitationAfterDeviceReset = true
+        // A reset can only route into invitation pairing from Standalone. A
+        // Cloud instance returns to the account welcome/directory root.
+        prefersInvitationAfterDeviceReset = activeInstance?.isStandalone == true
         didBootstrap = false
         rootState = .restoring
         dismissSheet()
@@ -401,6 +403,7 @@ extension AppRuntime {
     }
 
     func beginRepairAfterRevocation() {
+        guard activeInstance?.isStandalone == true else { return }
         isRevoked = false
         isPaired = false
         prefersInvitationAfterDeviceReset = true
