@@ -29,6 +29,7 @@ ANDROID_STATE_INPUTS = (
 ANDROID_DEVICE_INPUTS = (
     "apps/android/",
     "crates/stream-markdown-core/",
+    "crates/stream-markdown-math/",
     "proto/",
     "tools/repo/src/repo/runners/android.py",
     "tools/repo/src/repo/runners/kotlin.py",
