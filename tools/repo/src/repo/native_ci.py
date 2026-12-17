@@ -27,9 +27,13 @@ PROTOC = {
         "5a1b5350308309c9729ce4484a798981f281c10909144c4bdefd6a37688e4b1f",
     ),
 }
-KEYCHAIN_CASE = (
-    "security::secrets::keyring_manual::stores_loads_and_deletes_binary_secrets_in_macos_keychain"
-)
+KEYCHAIN_PACKAGE = "whalerein-cloud-account"
+# The macOS keychain roundtrip test moved from `whalerein-core` to the shared
+# account crate in #140. Its module is private to that crate and it is compiled
+# only with the crate's non-default `keyring` feature, so the command must name
+# both the package and the feature or Cargo runs zero tests.
+KEYCHAIN_FEATURE = "keyring"
+KEYCHAIN_CASE = "secrets::keyring_manual::stores_loads_and_deletes_binary_secrets_in_macos_keychain"
 
 
 def download_verified(url, checksum):
@@ -88,7 +92,9 @@ def verify_keychain(output):
                     "cargo",
                     "test",
                     "--package",
-                    "whalerein-core",
+                    KEYCHAIN_PACKAGE,
+                    "--features",
+                    KEYCHAIN_FEATURE,
                     "--lib",
                     KEYCHAIN_CASE,
                     "--",

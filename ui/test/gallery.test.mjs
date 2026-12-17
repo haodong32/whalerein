@@ -522,6 +522,116 @@ test('AC-01.gallery every reviewed component renders from the built gallery', as
   }
 });
 
+async function visit(page, component) {
+  await page.goto(`${harness.baseURL}/?library-review=${component}&theme=light`);
+  await page.getByTestId('library-review').waitFor({ state: 'visible' });
+}
+
+test('AC-01.overlays interactive components render their floating surface', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Popover');
+    await page.getByRole('button', { name: 'Workspace details' }).click();
+    await page.getByText('Hosts used: 1 of 3').waitFor();
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'DropdownMenu');
+    await page.getByRole('button', { name: 'Workspace actions' }).click();
+    await page.getByRole('menuitem', { name: 'Rename' }).waitFor();
+    await page.getByRole('menuitem', { name: 'Rename' }).click();
+
+    await visit(page, 'Tooltip');
+    await page.getByRole('button', { name: 'About removal' }).hover();
+    await page.getByText('Only confirmed enforcement revokes access.').waitFor();
+
+    await visit(page, 'AlertDialog');
+    await page.getByRole('button', { name: 'Open alert dialog' }).click();
+    await page.getByRole('alertdialog').waitFor();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: 'Open alert dialog' }).click();
+    await page.getByRole('button', { name: 'Remove Device' }).click();
+
+    await visit(page, 'Dialog');
+    await page.getByRole('button', { name: 'Open dialog' }).click();
+    await page.getByRole('dialog').waitFor();
+    await page.getByRole('button', { name: 'Save changes' }).click();
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.inputs combobox, date pickers and file upload expose their states', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Combobox');
+    await page.getByRole('combobox', { name: 'Find workspace' }).click();
+    await page.keyboard.type('team');
+    await page.getByRole('option', { name: 'Design team' }).click();
+    await page.getByRole('button', { name: 'Find workspace' }).click();
+    await page.keyboard.type('missing');
+    await page.getByText('No matching workspace').waitFor();
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'DatePicker');
+    await page.getByRole('button', { name: 'Start date' }).click();
+    await page.getByRole('button', { name: 'Next month' }).click();
+    await page.getByRole('button', { name: 'Previous month' }).click();
+    await page.locator('.wr-date-popover [role="button"][data-value="2026-05-15"]').click();
+
+    await visit(page, 'DateRangePicker');
+    await page.getByRole('button', { name: 'Date range' }).click();
+    await page.getByRole('button', { name: 'Next month' }).click();
+    await page.getByRole('button', { name: 'Previous month' }).click();
+    await page.locator('.wr-date-popover [role="button"][data-value="2026-05-10"]').click();
+    await page.locator('.wr-date-popover [role="button"][data-value="2026-05-14"]').click();
+
+    await visit(page, 'FileUpload');
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: 'workspace.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('fixture')
+      });
+    await page.getByText('workspace.pdf').waitFor();
+    await page.getByRole('button', { name: 'Clear files' }).click();
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.toasts success, error and loading toasts render and dismiss', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Toaster');
+    await page.getByRole('button', { name: 'Success toast' }).click();
+    await page.getByText('Changes saved').waitFor();
+    await page.getByRole('button', { name: 'View details' }).click();
+    await page.waitForTimeout(400);
+
+    await page.getByRole('button', { name: 'Error toast' }).click();
+    await page.getByText('Changes could not be saved').waitFor();
+    await page.waitForTimeout(300);
+    await page.locator('[data-close-button]').first().click({ force: true });
+    await page.waitForTimeout(400);
+
+    await page.getByRole('button', { name: 'Loading toast' }).click();
+    await page.getByText('Removing Device…').first().waitFor();
+    assert.equal((await page.getByText('Removing Device…').count()) > 0, true);
+    await page.waitForTimeout(300);
+  } finally {
+    await context.close();
+  }
+});
+
 const VISUAL_MANIFEST = JSON.parse(
   await readFile(new URL('./visual/goldens/button/manifest.json', import.meta.url), 'utf8')
 );
