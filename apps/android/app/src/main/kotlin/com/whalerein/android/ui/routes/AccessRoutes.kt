@@ -245,6 +245,9 @@ fun DirectoryRoute(
         val destination = state.destination ?: return@LaunchedEffect
         onNavigate(destination)
         viewModel.consumeDestination()
+        // Activation changed the active Core instance; rebind this directory so
+        // a Back press does not return to a view model bound to the old profile.
+        if (destination == Route.StandaloneSetup) viewModel.syncActiveProfile()
     }
     DirectoryScreen(
         state = state,

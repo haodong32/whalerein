@@ -43,12 +43,19 @@ data class DirectoryUiState(
  * a denial never silently substitutes another Host.
  */
 class DirectoryViewModel(
-    private val instance: InstanceId,
+    instance: InstanceId,
     private val directory: DirectoryPort,
     private val profiles: ProfilePort,
     private val diagnostics: DiagnosticSink,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ScreenModel<DirectoryUiState>(DirectoryUiState()) {
+
+    @Volatile
+    private var instance: InstanceId = instance
+
+    /** Set before launch so a second tap cannot start another activation. */
+    @Volatile
+    private var standaloneRequestInFlight = false
 
     init {
         scope.launch(dispatcher) {
@@ -58,7 +65,22 @@ class DirectoryViewModel(
 
     fun refresh() {
         scope.launch(dispatcher) {
+            rebindToActiveProfile()
             loadInternal()
+        }
+    }
+
+    /**
+     * Rebinds this directory to the active profile when it changed underneath.
+     *
+     * A successful Standalone activation switches the Core instance while this
+     * entry is still alive. Returning to it must not keep showing the previous
+     * Cloud directory, so a changed active profile clears the old hosts,
+     * session, default and pending destination before the next read.
+     */
+    fun syncActiveProfile() {
+        scope.launch(dispatcher) {
+            if (rebindToActiveProfile()) loadInternal()
         }
     }
 
@@ -190,24 +212,30 @@ class DirectoryViewModel(
      * reports the failure instead of navigating into a rejected pairing.
      */
     fun openStandalone() {
+        if (standaloneRequestInFlight) return
+        standaloneRequestInFlight = true
         scope.launch(dispatcher) {
-            setState(state.value.copy(error = null, deniedHostId = null))
-            val failure = ensureStandaloneProfileActive(profiles, diagnostics)
-            if (failure == null) {
-                setState(
-                    state.value.copy(
-                        destination = Route.StandaloneSetup,
-                        error = null,
-                    ),
-                )
-            } else {
-                diagnostics.accessEvent(
-                    level = DiagnosticLevel.Warn,
-                    event = "directory_standalone_activation_failed",
-                    stage = AccessStage.Profile,
-                    code = failure.code,
-                )
-                setState(state.value.copy(destination = null, error = failure))
+            try {
+                setState(state.value.copy(error = null, deniedHostId = null))
+                val failure = ensureStandaloneProfileActive(profiles, diagnostics)
+                if (failure == null) {
+                    setState(
+                        state.value.copy(
+                            destination = Route.StandaloneSetup,
+                            error = null,
+                        ),
+                    )
+                } else {
+                    diagnostics.accessEvent(
+                        level = DiagnosticLevel.Warn,
+                        event = "directory_standalone_activation_failed",
+                        stage = AccessStage.Profile,
+                        code = failure.code,
+                    )
+                    setState(state.value.copy(destination = null, error = failure))
+                }
+            } finally {
+                standaloneRequestInFlight = false
             }
         }
     }
@@ -220,6 +248,28 @@ class DirectoryViewModel(
      */
     fun consumeDestination() {
         setState(state.value.copy(destination = null))
+    }
+
+    /** Returns true when the directory was rebound to a different profile. */
+    private suspend fun rebindToActiveProfile(): Boolean {
+        val active = guardedPortCall(
+            diagnostics,
+            AccessStage.Profile,
+            "directory_active_profile",
+            instance,
+        ) {
+            profiles.active()
+        }.valueOrNull() ?: return false
+        if (active.instance == instance) return false
+        instance = active.instance
+        setState(DirectoryUiState(loading = true))
+        diagnostics.accessEvent(
+            level = DiagnosticLevel.Info,
+            event = "directory_instance_rebound",
+            stage = AccessStage.Profile,
+            instanceId = active.instance,
+        )
+        return true
     }
 
     private suspend fun loadInternal() {

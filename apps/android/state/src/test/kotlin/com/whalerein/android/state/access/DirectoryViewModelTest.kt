@@ -13,6 +13,7 @@ import com.whalerein.android.state.fixtures.access.RecordingDiagnosticSink
 import com.whalerein.android.state.fixtures.access.hostView
 import com.whalerein.android.state.fixtures.access.cloudSession
 import com.whalerein.android.state.fixtures.access.profile
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -314,6 +315,51 @@ class DirectoryViewModelTest : AccessTest() {
         viewModel.consumeDestination()
 
         assertNull(viewModel.state.value.destination)
+    }
+
+    @Test
+    @DisplayName("AC-26.refresh rebinds a directory left on the previous Cloud instance")
+    fun ac26RefreshRebindsADirectoryLeftOnThePreviousCloudInstance() = runTest(dispatcher) {
+        val profiles = cloudActiveProfilesWithStandalone()
+        val directory = FakeDirectoryPort()
+        directory.listedHosts += hostView("host-cloud", availability = HostAvailability.Ready)
+        val viewModel = newViewModel(directory, profiles)
+        advanceUntilIdle()
+        assertEquals(listOf(instance), directory.listInstances)
+        assertTrue(viewModel.state.value.hosts.isNotEmpty())
+
+        viewModel.openStandalone()
+        advanceUntilIdle()
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+
+        directory.listedHosts.clear()
+        viewModel.refresh()
+        advanceUntilIdle()
+
+        assertEquals(InstanceId("standalone-1"), directory.listInstances.last())
+        assertNull(viewModel.state.value.destination)
+        assertTrue(viewModel.state.value.hosts.isEmpty())
+    }
+
+    @Test
+    @DisplayName("AC-26.open-standalone ignores a second tap while activation is in flight")
+    fun ac26OpenStandaloneIgnoresASecondTapWhileActivationIsInFlight() = runTest(dispatcher) {
+        val profiles = cloudActiveProfilesWithStandalone()
+        val gate = CompletableDeferred<Unit>()
+        profiles.activateGate = gate
+        val viewModel = newViewModel(signedOutDirectory(), profiles)
+        advanceUntilIdle()
+
+        viewModel.openStandalone()
+        viewModel.openStandalone()
+        advanceUntilIdle()
+        assertEquals(1, profiles.activationCalls.size)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, profiles.activationCalls.size)
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
     }
 
     private fun signedOutDirectory(): FakeDirectoryPort = FakeDirectoryPort().apply {

@@ -4,6 +4,7 @@ import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.DiagnosticLevel
 import com.whalerein.android.state.core.DiagnosticSink
 import com.whalerein.android.state.core.InstanceId
+import com.whalerein.android.state.core.InstanceKind
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.Route
 import com.whalerein.android.state.core.ScreenModel
@@ -108,7 +109,17 @@ class StartupViewModel(
 
     private fun decide(snapshot: StartupSnapshot): StartupDestination = when (snapshot.authorization) {
         StartupAuthorization.SignedOut -> StartupDestination(Route.Directory, StartupEvidence.SignedOut)
-        StartupAuthorization.Unpaired -> StartupDestination(Route.Directory, StartupEvidence.Unpaired)
+        StartupAuthorization.Unpaired -> StartupDestination(
+            // An unpaired Standalone profile has no Cloud directory to show;
+            // its only meaningful next step is invitation-code setup. A Cloud
+            // profile keeps the directory even when it has no grant yet.
+            if (snapshot.kind == InstanceKind.Standalone) {
+                Route.StandaloneSetup
+            } else {
+                Route.Directory
+            },
+            StartupEvidence.Unpaired,
+        )
         StartupAuthorization.Revoked -> StartupDestination(Route.Directory, StartupEvidence.Revoked)
         StartupAuthorization.Expired -> StartupDestination(Route.Directory, StartupEvidence.Expired)
         StartupAuthorization.Unavailable -> StartupDestination(

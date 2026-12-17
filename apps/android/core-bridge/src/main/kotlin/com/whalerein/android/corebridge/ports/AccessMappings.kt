@@ -110,6 +110,7 @@ internal data class StartupRestoreEvidence(
 internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
     if (evidence.kind == InstanceKind.Cloud && !evidence.signedIn) {
         return StartupSnapshot(
+            kind = evidence.kind,
             target = null,
             host = null,
             authorization = StartupAuthorization.SignedOut,
@@ -118,6 +119,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
     }
     val paired = evidence.pairedHostIds
         ?: return StartupSnapshot(
+            kind = evidence.kind,
             target = null,
             host = null,
             authorization = StartupAuthorization.Unavailable,
@@ -125,6 +127,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
         )
     if (evidence.kind == InstanceKind.Standalone && paired.isEmpty() && !evidence.signedIn) {
         return StartupSnapshot(
+            kind = evidence.kind,
             target = null,
             host = null,
             authorization = StartupAuthorization.Unpaired,
@@ -135,6 +138,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
     if (last == null) {
         val hostId = evidence.defaultHostId?.takeIf { it in paired } ?: paired.firstOrNull()
         return StartupSnapshot(
+            kind = evidence.kind,
             target = null,
             host = hostId?.let { HostRef(evidence.instance, HostId(it)) },
             authorization = StartupAuthorization.Authorized,
@@ -144,6 +148,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
     val hostRef = HostRef(last.host.instance, last.host.hostId)
     if (last.host.hostId.value !in paired || evidence.hostRevoked) {
         return StartupSnapshot(
+            kind = evidence.kind,
             target = null,
             host = null,
             authorization = StartupAuthorization.Revoked,
@@ -155,6 +160,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
         val cached = last.sessionId.value in evidence.cachedSessionIds ||
             evidence.cachedMessageCount > 0
         return StartupSnapshot(
+            kind = evidence.kind,
             target = last,
             host = hostRef,
             authorization = StartupAuthorization.Authorized,
@@ -165,6 +171,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
     }
     if (last.sessionId.value !in sessionIds) {
         return StartupSnapshot(
+            kind = evidence.kind,
             target = null,
             host = hostRef,
             authorization = StartupAuthorization.Authorized,
@@ -173,6 +180,7 @@ internal fun decideStartup(evidence: StartupRestoreEvidence): StartupSnapshot {
         )
     }
     return StartupSnapshot(
+        kind = evidence.kind,
         target = last,
         host = hostRef,
         authorization = StartupAuthorization.Authorized,
