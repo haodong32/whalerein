@@ -1,0 +1,98 @@
+[package]
+name = "stream-markdown-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+description = "Streaming Markdown parsing and syntax-highlighting kernel for StreamMarkdown"
+publish = false
+
+[features]
+default = ["highlight", "math"]
+# Markdown math extensions (\(...\) / \[...\]) and math IR.
+math = []
+# Pluggable LanguageRegistry plus tree-sitter highlight dispatch. The kernel
+# never enables a grammar by default; hosts pick languages through the lang-*
+# features or register their own.
+highlight = []
+
+# Per-language grammar features. Disabled by default so the kernel ships no
+# grammar and the host decides what goes into the binary.
+lang-rust = ["dep:tree-sitter-rust"]
+lang-swift = ["dep:tree-sitter-swift"]
+lang-typescript = ["dep:tree-sitter-typescript"]
+lang-javascript = ["dep:tree-sitter-javascript"]
+lang-python = ["dep:tree-sitter-python"]
+lang-go = ["dep:tree-sitter-go"]
+lang-c = ["dep:tree-sitter-c"]
+lang-cpp = ["dep:tree-sitter-cpp"]
+lang-java = ["dep:tree-sitter-java"]
+lang-kotlin = ["dep:tree-sitter-kotlin-sg"]
+lang-bash = ["dep:tree-sitter-bash"]
+lang-json = ["dep:tree-sitter-json"]
+lang-toml = ["dep:tree-sitter-toml-ng"]
+lang-yaml = ["dep:tree-sitter-yaml"]
+lang-html = ["dep:tree-sitter-html"]
+lang-css = ["dep:tree-sitter-css"]
+lang-sql = ["dep:tree-sitter-sequel"]
+
+# Convenience preset used by the WhaleRein host: every bundled grammar.
+preset-common = [
+    "lang-rust",
+    "lang-swift",
+    "lang-typescript",
+    "lang-javascript",
+    "lang-python",
+    "lang-go",
+    "lang-c",
+    "lang-cpp",
+    "lang-java",
+    "lang-kotlin",
+    "lang-bash",
+    "lang-json",
+    "lang-toml",
+    "lang-yaml",
+    "lang-html",
+    "lang-css",
+    "lang-sql",
+]
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+tree-sitter = "0.25"
+tree-sitter-highlight = "0.25"
+
+# Grammar crates. Kept optional; `cargo add` resolved the versions below from
+# crates.io. Maintained forks are used where the canonical crate is stale:
+# tree-sitter-kotlin-sg (tree-sitter-kotlin pins an incompatible tree-sitter
+# 0.20 and ships no packaged query), tree-sitter-toml-ng (tree-sitter-toml also
+# pins an old tree-sitter) and tree-sitter-sequel (tree-sitter-sql is a 0.0.2
+# placeholder). Aliases keep the plain ids working for hosts.
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-swift = { version = "0.7", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-javascript = { version = "0.25", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-go = { version = "0.25", optional = true }
+tree-sitter-c = { version = "0.24", optional = true }
+tree-sitter-cpp = { version = "0.23", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-kotlin-sg = { version = "0.4", optional = true }
+tree-sitter-bash = { version = "0.25", optional = true }
+tree-sitter-json = { version = "0.24", optional = true }
+tree-sitter-toml-ng = { version = "0.7", optional = true }
+tree-sitter-yaml = { version = "0.7", optional = true }
+tree-sitter-html = { version = "0.23", optional = true }
+tree-sitter-css = { version = "0.25", optional = true }
+tree-sitter-sequel = { version = "0.3", optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+# Criterion benchmarks (plan section 8.2 layer 1). `criterion` is a
+# dev-dependency only: it never enters the kernel or the mobile binaries.
+[[bench]]
+name = "markdown_bench"
+harness = false

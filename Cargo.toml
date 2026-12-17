@@ -6,6 +6,7 @@ members = [
   "crates/core",
   "crates/crypto",
   "crates/endpoint",
+  "crates/stream-markdown-core",
   "apps/cli",
   "host/hub",
   "host/adapters/jsonrpc",
@@ -27,6 +28,7 @@ whalerein-core = { path = "crates/core" }
 whalerein-crypto = { path = "crates/crypto" }
 whalerein-cloud-account = { path = "crates/cloud-account" }
 whalerein-endpoint = { path = "crates/endpoint" }
+stream-markdown-core = { path = "crates/stream-markdown-core" }
 base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = { version = "0.10", features = ["stream"] }

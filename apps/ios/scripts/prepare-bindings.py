@@ -22,6 +22,7 @@ INPUTS = (
     "crates/core",
     "crates/crypto",
     "crates/endpoint",
+    "crates/stream-markdown-core",
     "proto",
     "apps/ios/scripts/build-catalyst-slice.sh",
 )

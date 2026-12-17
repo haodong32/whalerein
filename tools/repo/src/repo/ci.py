@@ -28,6 +28,7 @@ ANDROID_STATE_INPUTS = (
 # filter unless the run-full-ci label event requests the heavy tier.
 ANDROID_DEVICE_INPUTS = (
     "apps/android/",
+    "crates/stream-markdown-core/",
     "proto/",
     "tools/repo/src/repo/runners/android.py",
     "tools/repo/src/repo/runners/kotlin.py",
@@ -40,6 +41,7 @@ IOS_BUILD_INPUTS = (
     "apps/ios/",
     "contracts/client-environment/",
     "crates/cloud-account/",
+    "crates/stream-markdown-core/",
     "proto/",
     "Cargo.toml",
     "Cargo.lock",

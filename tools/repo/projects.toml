@@ -16,8 +16,13 @@ path = "crates/cloud-account"
 kind = "rust"
 
 [[projects]]
+id = "stream-markdown"
+path = "crates/stream-markdown-core"
+kind = "rust"
+
+[[projects]]
 id = "core"
-depends_on = ["proto", "crypto", "cloud-account", "endpoint"]
+depends_on = ["proto", "crypto", "cloud-account", "endpoint", "stream-markdown"]
 path = "crates/core"
 kind = "rust"
 

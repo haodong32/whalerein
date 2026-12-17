@@ -69,6 +69,7 @@ ROOT = Path(__file__).resolve().parents[3]
                 "hub-dsh",
                 "hub-app",
                 "cloud-account",
+                "stream-markdown",
             },
         ),
         (
@@ -323,6 +324,7 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "hub-ui",
         "proto",
         "repo",
+        "stream-markdown",
         "ui",
     }
 

@@ -130,6 +130,9 @@ val rustInputs = files(
     fileTree(repoRoot.resolve("crates/core/src")) { include("**/*.rs") },
     repoRoot.resolve("crates/core/Cargo.toml"),
     fileTree(repoRoot.resolve("crates/crypto")) { include("src/**/*.rs", "Cargo.toml") },
+    fileTree(repoRoot.resolve("crates/stream-markdown-core")) {
+        include("src/**/*.rs", "Cargo.toml")
+    },
     repoRoot.resolve("contracts/client-environment/catalog.json"),
     fileTree(repoRoot.resolve("proto")) { include("**/*.rs", "**/*.proto", "Cargo.toml") },
     fileTree(crateDir.resolve("src")) { include("**/*.rs") },

@@ -8,6 +8,7 @@ mod app_config;
 mod controller;
 mod diagnostics;
 mod error;
+mod markdown;
 mod policy;
 mod runtime;
 mod secret;
@@ -21,6 +22,12 @@ pub use app_config::{
 pub use controller::{AppStateObserver, MobileAppController};
 pub use diagnostics::{CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView};
 pub use error::FfiError;
+pub use markdown::{
+    default_markdown_parse_options, highlight_code, parse_markdown, MarkdownAlertKind,
+    MarkdownBlock, MarkdownBlockKind, MarkdownDocument, MarkdownHighlightKind,
+    MarkdownHighlightSpan, MarkdownInlineKind, MarkdownInlineLink, MarkdownInlineSpan,
+    MarkdownInlineStyle, MarkdownListItem, MarkdownParseOptions, MarkdownTableAlignment,
+};
 pub use policy::{
     android_redirect_uri, core_revision, delivery_modes, resolved_effort, resolved_effort_name,
 };
