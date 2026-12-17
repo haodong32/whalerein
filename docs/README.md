@@ -7,6 +7,7 @@
 | Repository tasks | [Commands and architecture](../tools/repo/README.md) (start with `./repo plan`), [Agent skill](../.agents/skills/whalerein-repo/SKILL.md), module rules in the nearest `AGENTS.md`, [commit rules](commits.md), [pull request rules](pull-requests.md) |
 | Validation | [Testing policy](testing.md), [integration environment](../tests/integration/README.md) |
 | iOS client | [Architecture](architecture/ios.md), [build, test plans and limits](ios.md), [behavior and contracts](ios-behavior.md) |
+| StreamMarkdown renderer | [Architecture, arena IR, performance model and extraction guide](stream-markdown.md), [Rust kernel](../crates/stream-markdown-core/README.md), [iOS component](../apps/ios/WhaleRein/StreamMarkdown/README.md), [Android component](../apps/android/stream-markdown-compose/README.md) |
 | Troubleshooting | [Failure diagnosis](troubleshooting.md) |
 | Security | [Trust, credentials, revocation](security.md) |
 | Protocol | [Binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |

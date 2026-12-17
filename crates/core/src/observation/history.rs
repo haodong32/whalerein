@@ -109,7 +109,7 @@ impl PagedHistory {
                 });
             if same_full_head {
                 let (page, cursor) = core.full_cache_window(&self.request)?;
-                if cursor.as_deref() == Some(&recent.cut_cursor)
+                if cursor.as_deref() == Some(recent.cut_cursor.as_str())
                     && page.projection == recent.projection_id
                 {
                     self.position = Some(Position {

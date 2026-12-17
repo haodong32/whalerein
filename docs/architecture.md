@@ -27,6 +27,7 @@ flowchart LR
 | App state | `crates/core/src/app_state/` | [Cross-platform state machine and policy](architecture/app-state.md) |
 | CLI | `apps/cli/` | [Arguments, dispatch, output](architecture/cli.md) |
 | Mobile | `apps/ios/`, `apps/android/`, `crates/core/src/ffi/` | [iOS guide](ios.md) |
+| StreamMarkdown | `crates/stream-markdown-core/`, `apps/ios/WhaleRein/StreamMarkdown/`, `apps/android/stream-markdown-compose/` | [Arena IR, rendering and performance](stream-markdown.md) |
 | Access | `services/access/` | [Authorization, persistence, relay](architecture/access.md) |
 | Benchmark observation | `contracts/latency/` | [Boundaries, outlets, joins](architecture/latency-observation.md) |
 
@@ -48,6 +49,15 @@ concerns: environment catalogue, HTTP calls, session validation, the
 policy. Core re-exports its secret store and delegates renewal to it, and the
 desktop uses the same store instead of a private keychain implementation, so
 credential handling and renewal timing cannot drift between clients.
+
+`crates/stream-markdown-core` is the one shared Markdown parse/highlight kernel.
+It is a plain Rust library with no WhaleRein, UI, IO or network dependency; Core
+exposes it to the mobile shells through a UniFFI projection and each shell
+renders the same flat arena IR with its own native component
+(`StreamMarkdown` on iOS, `:stream-markdown-compose` on Android). Colours,
+fonts, spacing, localisation, clipboard and link navigation stay in the
+components, so the kernel and both renderers can be extracted into independent
+packages. See [StreamMarkdown](stream-markdown.md).
 
 ## Repository boundaries
 

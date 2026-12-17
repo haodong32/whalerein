@@ -6,6 +6,8 @@ members = [
   "crates/core",
   "crates/crypto",
   "crates/endpoint",
+  "crates/stream-markdown-core",
+  "crates/stream-markdown-math",
   "apps/cli",
   "host/hub",
   "host/adapters/jsonrpc",
@@ -27,6 +29,8 @@ whalerein-core = { path = "crates/core" }
 whalerein-crypto = { path = "crates/crypto" }
 whalerein-cloud-account = { path = "crates/cloud-account" }
 whalerein-endpoint = { path = "crates/endpoint" }
+stream-markdown-core = { path = "crates/stream-markdown-core" }
+stream-markdown-math = { path = "crates/stream-markdown-math" }
 base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
@@ -50,3 +54,64 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+
+# Keep Typst/MiTeX math layout fast and free of multi-hundred-MB DWARF debuginfo in dev builds.
+[profile.dev.package.typst]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-layout]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-eval]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-library]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-realize]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-render]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-syntax]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-svg]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-html]
+opt-level = 2
+debug = false
+
+[profile.dev.package.typst-utils]
+opt-level = 2
+debug = false
+
+[profile.dev.package.mitex]
+opt-level = 2
+debug = false
+
+[profile.dev.package.mitex-parser]
+opt-level = 2
+debug = false
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+debug = false
+
+[profile.dev.package.ttf-parser]
+opt-level = 2
+debug = false
+
+[profile.dev.package.rustybuzz]
+opt-level = 2
+debug = false

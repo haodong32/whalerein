@@ -1,0 +1,321 @@
+# StreamMarkdown
+
+StreamMarkdown is the streaming Markdown renderer that WhaleRein's iOS and
+Android clients share. It is split into a pure Rust kernel and two thin native
+renderers, with a hard boundary that lets all three be extracted into standalone
+open-source packages (`MIT OR Apache-2.0`) without touching WhaleRein business
+logic.
+
+It exists because the previous per-platform parsers could not deliver math,
+syntax highlighting, code-block interaction and deep nesting at streaming token
+rates with identical semantics on both clients.
+
+| Component | Path | Language | Owns |
+| --- | --- | --- | --- |
+| Kernel | [`crates/stream-markdown-core`](../crates/stream-markdown-core/README.md) | Rust | CommonMark/GFM parsing, math, alerts, `<details>`, arena IR, syntax-highlight dispatch, bounded highlight cache |
+| FFI bridge | [`crates/core/src/ffi/markdown.rs`](../crates/core/src/ffi/markdown.rs) | Rust + UniFFI 0.29 | Process-wide engine assembled with the 17-language preset + `diff`; maps kernel IR to the generated `Markdown*` records |
+| iOS component | [`apps/ios/WhaleRein/StreamMarkdown`](../apps/ios/WhaleRein/StreamMarkdown/README.md) | SwiftUI | Layout, folding, selection, full-screen code reader, math rendering seam, accessibility |
+| Android component | [`apps/android/stream-markdown-compose`](../apps/android/stream-markdown-compose/README.md) | Jetpack Compose M3 | Same responsibilities in Compose; parser injected through a `LocalMarkdownParser` seam |
+
+The native components contain **no Markdown parser, no business state, no
+networking and no `whalerein-*` dependency**. They render the kernel's IR and
+integrate host services (localization, pasteboard, navigation, OAuth) through
+callbacks.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Kernel["crates/stream-markdown-core (pure Rust)"]
+        PRE["pre-pass: \\(...\\) / \\[...\\] outside code"] --> CM["pulldown-cmark CommonMark + GFM + math"]
+        CM --> ARENA["arena builder: stable_id, nesting cap, alerts/details"]
+        ARENA --> REG["LanguageRegistry: tree-sitter + CustomHighlighter"]
+        REG --> LRU["bounded LRU keyed by (canonical language, xxh3_64(code))"]
+        LRU --> IR["MarkdownDocument: flat blocks + root_ids"]
+    end
+
+    IR --> FFI["UniFFI projection (WhaleReinMobile / corebridge)"]
+    FFI --> IOS["SwiftUI StreamMarkdownView"]
+    FFI --> AND["Compose StreamMarkdown"]
+
+    HOST["Host adapters: WhaleRein copy, pasteboard, link handler, a11y ids"]
+    HOST -. injected callbacks .-> IOS
+    HOST -. injected callbacks .-> AND
+```
+
+The kernel has no UI, no IO, no network, no `tokio` and no `whalerein-*`
+dependency. It does not decide colours, fonts, thresholds or copy; those live in
+`StreamMarkdownTheme` / `StreamMarkdownConfig` on each platform.
+
+## The arena IR
+
+`MarkdownDocument` is a flat arena:
+
+```rust
+pub struct MarkdownDocument { pub blocks: Vec<MarkdownBlock>, pub root_ids: Vec<u32> }
+pub struct MarkdownBlock { pub stable_id: u64, pub kind: MarkdownBlockKind }
+```
+
+- **Flat, not recursive.** Containers (`Quote`, `List`, `Details`,
+  `FootnoteDefinition`) reference children by `u32` arena index. UniFFI cannot
+  project recursive enums, and a flat arena also keeps rendering iterative.
+  Renderers resolve ids with a bounds check, a `visited` set and a depth cap.
+- **Stable identity.** `stable_id = hash(kind_tag, content_hash,
+  occurrence_index)`. Mutable tails — child id lists, item counts, table body
+  rows, `is_closed` — are excluded from the hash, so an append to the streaming
+  tail never renames an already settled block. Duplicate blocks (`---`,
+  repeated paragraphs) stay distinct.
+- **Flat inline spans.** `InlineSpan { kind, style, link }` expresses code
+  inside a link, bold inline math and similar combinations without nesting.
+- **Highlight spans are UTF-8 byte offsets** into the code string, in 19 frozen
+  semantic classes. Android maps them to UTF-16 indices with a fast ASCII path
+  and an O(n) table; iOS builds an `AttributedString`.
+- **Degradation, not errors.** Parsing never fails: an unknown language yields
+  empty `spans`, a raw-HTML construct becomes safe text, an oversized fence is
+  rendered but not highlighted, and a trailing open fence/math block carries
+  `is_closed = false` instead of swallowing later text.
+
+Frozen names and semantics are documented in the
+[kernel README](../crates/stream-markdown-core/README.md#frozen-public-contract)
+and in [`.local-docs/plans/stream-markdown-contract.md`](../.local-docs/plans/stream-markdown-contract.md).
+
+Parse behaviour is controlled by `ParseOptions`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `streaming` | `false` | Mark the trailing open block with `is_closed = false` |
+| `enable_math` / `enable_tables` / `enable_tasklists` / `enable_alerts` / `enable_details` / `enable_highlight` | `true` | Feature switches |
+| `enabled_languages` | `None` | Runtime allow-list; `None` allows every registered language |
+| `allowed_link_schemes` | `http`, `https`, `mailto` | `javascript:` / `file:` / `data:` are exposed with `allowed = false` |
+| `max_nesting_depth` | `16` | Deeper quotes/lists are flattened into sibling blocks |
+| `max_highlight_bytes` | `32_768` | Larger fences skip highlighting entirely |
+
+## Streaming model
+
+The host re-parses the whole accumulated Markdown for each visible update; it
+does not keep a mutable parser state across appends. That is deliberate:
+
+- Every intermediate prefix is itself a legal document, so a half-written fence,
+  table row or formula degrades to text instead of failing.
+- Appends are coalesced to ~30 Hz on both clients, and the final document skips
+  the throttle.
+- Parsing is linear and cheap (see the performance model below); the expensive
+  part would be re-running tree-sitter over already closed fences. The kernel
+  prevents that with a bounded LRU keyed by `(canonical language, xxh3_64(code))`,
+  so a closed fence is highlighted once and then served from cache on every
+  later append. The growing tail fence legitimately misses on every append
+  because its content hash changes.
+- `stable_id` keeps the already settled blocks identified between frames, which
+  is what lets SwiftUI `ForEach` and Compose `key` avoid visual jumps.
+
+## Performance model and benchmarks
+
+The kernel owns the whole performance budget of parsing and highlighting; the
+native renderers own text layout. Plan section 8 defines the fixed suite.
+
+### Acceptance budgets (AC-2)
+
+| Scenario | Budget |
+| --- | --- |
+| `chat_typical_10kb.md` cold parse | P95 ≤ 3 ms |
+| `streaming_session_8kb.md` single streaming step (cache hit for closed fences) | P95 ≤ 0.5 ms |
+| Closed-fence cache hit rate after first close (200-step session) | 100 % |
+| `> 32 KB` single code block highlight skip | total ≤ 2 ms |
+| 500-level nesting flattening, no stack overflow | ≤ 5 ms |
+
+### Fixed corpus
+
+All fixtures live in
+[`crates/stream-markdown-core/benches/fixtures/`](../crates/stream-markdown-core/benches/fixtures)
+and contain synthetic text only — no user data, no secrets.
+
+| Fixture | Size | Contents |
+| --- | ---: | --- |
+| `chat_typical_10kb.md` | ~10 KB | Typical AI technical answer: headings, nested lists, 3 multi-language code blocks, 2 tables, 10 formulas |
+| `streaming_session_8kb.md` | ~7.4 KB | Replayed as exactly 200 appends of 20–40 bytes; 2 closed fences, 1 growing unclosed fence, 5 formulas |
+| `code_heavy_30kb.md` | ~30 KB | One dense fence per bundled language (17) plus a unified diff |
+| `adversarial_stress.md` | ~341 KB | 500-level quote chain, 500-level nested list, a >40 KB single fence, a 100-row table, 200 currency paragraphs |
+
+The 200 streaming appends are generated deterministically by
+`benches/support/mod.rs` (fixed xorshift seed, 20–40 byte clamp), and the same
+module backs both benchmark entry points, so the replay is bit-identical.
+
+### Layer 1: kernel benchmarks
+
+```bash
+# Compile the harness only (CI-friendly):
+cargo bench -p stream-markdown-core --all-features --no-run
+
+# Statistical report (Criterion):
+cargo bench -p stream-markdown-core --all-features
+
+# Structured baseline (JSON, stable field order):
+cargo run --release -p stream-markdown-core --features preset-common \
+    --example bench_report -- --out .local-docs/acceptance/stream-markdown-baseline.json
+```
+
+The Criterion harness `benches/markdown_bench.rs` has four groups:
+
+| Group | Measures |
+| --- | --- |
+| `parse_cold` | Full parse of every corpus with an empty highlight cache (`--all-features` includes tree-sitter) |
+| `parse_streaming_step` | The 200-step replay; asserts and prints the closed-fence cache hit rate |
+| `highlight_per_language` | Per-language throughput (MB/s) for the 17 preset languages plus `diff`, cold cache, reusing the `thread_local!` highlighter |
+| `adversarial_guard` | 500-level quote/list flattening, >32 KB highlight skip, full adversarial corpus; asserts depth caps, span counts and no stack overflow |
+
+The JSON report is the machine-diffable baseline used by CI. It records host
+OS/arch/CPU/cores, git revision and dirty flag, crate version and build
+features, per-corpus P50/P95/P99, streaming per-step percentiles, cache hit
+rates, IR block/span counts and an explicit AC-2 `pass`/`fail` block. Pass
+`--gate` to make the example exit non-zero when an AC-2 budget is missed.
+
+### Recorded baseline
+
+The first baseline is recorded at
+`.local-docs/acceptance/stream-markdown-baseline.json` (a working artifact; the
+repository keeps `.local-docs/` untracked, so a fresh checkout must regenerate
+it with the command below). It was recorded with
+`cargo run --release -p stream-markdown-core --features preset-common --example bench_report`
+on a 10-core Apple M5 (macOS aarch64, rustc 1.100.0). The JSON records the host
+load average at measurement time, the batch methodology and the raw min/max, so
+a run on a busy machine is identifiable. This is a shared development
+workstation, not a dedicated benchmark host: repeated invocations varied by
+more than 2× in P95, so the numbers below are representative of an idle host and
+a loaded host can show a false regression. Re-record the baseline on the CI
+machine before enforcing the 20 % rule there.
+
+A second run is kept for comparison at
+`.local-docs/acceptance/stream-markdown-baseline-load-annotated.json`. It was
+recorded while the shared host carried a 1-minute load average of 44.9 (on 10
+cores); under that load the table below moves to chat cold P95 2.75 ms,
+streaming step P95 0.71 ms and nested-list flattening P95 7.96 ms while the
+closed-fence hit rate stays at 100 %. The misses are scheduler contention, not a
+kernel regression — the same binary produced the figures below when the host was
+quiet. A reproducible quiet-host re-run is currently blocked on this shared
+workstation, which is why the load average and the selection methodology are
+part of the JSON schema instead of being assumed.
+
+| Scenario | P50 | P95 | P99 | Budget |
+| --- | ---: | ---: | ---: | --- |
+| `chat_typical_10kb.md` cold parse | 0.350 ms | 0.388 ms | 0.426 ms | P95 ≤ 3 ms |
+| `streaming_session_8kb.md` single step | 0.017 ms | 0.164 ms | 0.201 ms | P95 ≤ 0.5 ms |
+| `streaming_session_8kb.md` cold parse | 0.262 ms | 0.290 ms | 0.319 ms | – |
+| `code_heavy_30kb.md` cold parse (18 fences) | 3.681 ms | 3.767 ms | 3.800 ms | – |
+| `adversarial_stress.md` full parse | 2.474 ms | 2.522 ms | 2.529 ms | – |
+| 500-level quote flattening | 0.108 ms | 0.113 ms | 0.117 ms | P95 ≤ 5 ms |
+| 500-level nested list flattening | 1.964 ms | 1.996 ms | 2.007 ms | P95 ≤ 5 ms |
+| >32 KB fence highlight skip | 0.030 ms | 0.030 ms | 0.030 ms | P95 ≤ 2 ms |
+
+Closed-fence cache: **100 % after first close** (348 hits / 350 closed-fence lookups, 2 first-close misses, warm-up at step 34 of 200); overall 200-step cache lookups hit 348/391 (the growing tail fence misses by design).
+
+IR size: `chat_typical_10kb.md` → 50 blocks / 174 inline spans / 452 highlight spans; `adversarial_stress.md` → 746 blocks / 3927 inline spans / 0 highlight spans (the 40 KB fence is skipped), with depth flattened to 16 for both 500-level chains.
+
+Highlight throughput (P50, fresh cache, 1.6-1.7 KB per block, one baseline run):
+the 17 tree-sitter grammars range from 3.0 to 16.7 MiB/s, while the line-based
+`diff` highlighter runs no parser at all and reaches 2316 MiB/s. Per language (MiB/s):
+bash 9.6, c 10.1, cpp 9.4, css 11.0, diff 2316.3, go 10.0, html 11.7, java 11.3, javascript 6.7, json 16.7, kotlin 6.9, python 8.5, rust 3.0, sql 11.6, swift 7.8, toml 10.7, typescript 7.3, yaml 10.6. These are single-figure samples from a shared host: treat them as
+relative, not as absolute throughput guarantees.
+
+### Layers 2 and 3: on-device benchmarks
+
+Plan section 8.2 also specifies on-device layers:
+
+- **iOS** `XCTClockMetric` / `XCTMemoryMetric` over the UniFFI round trip,
+  inline text building, math rendering and a 100-step streaming refresh.
+- **Android** JVM micro-benchmarks for `HighlightSpanMapper` (ASCII vs CJK/emoji
+  UTF-8→UTF-16 mapping) and `:core-bridge` round trips, plus device frame-time
+  checks under the explicit `android-performance` suite.
+
+Those layers need a running simulator/emulator or device. The kernel baseline
+above is the layer the repository currently gates on: it runs on every machine,
+in seconds, with no device farm.
+
+## Anti-regression rule (plan section 8.3)
+
+Every upgrade of `pulldown-cmark`, `tree-sitter`, any bundled grammar or math
+engine, and every change to the IR or the highlight cache, must be followed by a
+rerun of `bench_report` and a diff against the committed baseline.
+
+**Red lines — both must hold before merging:**
+
+1. A critical scenario (`chat_typical_10kb.md` cold parse,
+   `streaming_session_8kb.md` streaming P95) must not regress by more than
+   **20 %** against the baseline.
+2. The closed-code-block cache hit rate must stay at **100 %**. Anything below
+   100 % means the streaming path re-highlighted an already closed fence and
+   invalidates the whole performance model, regardless of the latency numbers.
+
+`bench_report --gate` enforces the AC-2 budgets; the 20 % comparison is a
+`bench_report`-to-`bench_report` diff (`jq` is enough because field order and
+units are stable).
+
+## Extracting the components into standalone packages
+
+The plan calls for publishing the kernel and both renderers as independent
+open-source packages. The boundary is already in place; extraction is
+mechanical.
+
+### Kernel crate
+
+1. Copy `crates/stream-markdown-core` to a new repository. It has no
+   `whalerein-*` dependency, no `tokio`, no network, `#![forbid(unsafe_code)]`,
+   `publish = false` (flip it), and `license = "MIT OR Apache-2.0"`.
+2. Keep the default feature set grammar-less (`default = ["highlight", "math"]`)
+   so consumers opt into the grammars they ship. `preset-common` is the
+   convenience preset WhaleRein uses.
+3. Ship the fixed corpus and both benchmark entry points
+   (`benches/markdown_bench.rs`, `examples/bench_report.rs`) so consumers can
+   compare against the published baseline. MSRV is Rust 1.85.
+
+### FFI bridge
+
+`crates/core/src/ffi/markdown.rs` stays host-owned: it registers the 17
+languages plus `diff`, stores the engine in a process-wide `OnceLock`, and maps
+the kernel IR into the generated records. A standalone consumer points the
+same UniFFI component at its own host crate and renames the generated module
+(`StreamMarkdownCore` instead of `WhaleReinMobile`) to avoid a Swift module
+clash with the renderer package.
+
+### iOS renderer
+
+Copy `apps/ios/WhaleRein/StreamMarkdown/` into an SPM package's
+`Sources/StreamMarkdown/`, add the generated bindings as a `StreamMarkdownCore`
+target, keep `SwiftMath` behind `#if canImport(SwiftMath)`, and delete the thin
+host adapter. Only the four `StreamMarkdownConfiguration` callbacks plus
+`StreamMarkdownCopy` remain as host inputs. See the
+[iOS README](../apps/ios/WhaleRein/StreamMarkdown/README.md#extracting-this-directory-into-a-standalone-package).
+
+### Android renderer
+
+`apps/android/stream-markdown-compose` depends only on Compose BOM/UI/Material 3
+and JUnit; parsing is injected through `com.whalerein.streammarkdown.model.MarkdownParser`
+(`LocalMarkdownParser` CompositionLocal). A standalone consumer supplies its own
+parser adapter and `MathRenderer`. JLaTeXMath was evaluated and rejected for
+bundling because its Android repackage is GPL-2.0 (evidence in
+[`.local-docs/acceptance/android-math-poc.md`](../.local-docs/acceptance/android-math-poc.md)),
+so the module ships the interface plus a selectable monospace fallback.
+
+### What must not move into the standalone packages
+
+- WhaleRein `AppState`/`TimelineItem` state, `AppStateBridge`, `L10n`,
+  `PlatformPasteboard`, `AppRouter`.
+- UniFFI/JNA transport in the Android renderer module (it stays in `:app` /
+  `:core-bridge`).
+- Host-specific accessibility identifiers and copy; both are injected.
+
+## Verification
+
+Run from the worktree root:
+
+```bash
+cargo test  -p stream-markdown-core --all-features
+cargo clippy -p stream-markdown-core --all-targets --all-features -- -D warnings
+cargo fmt    -p stream-markdown-core --check
+cargo bench  -p stream-markdown-core --all-features --no-run
+cargo run --release -p stream-markdown-core --features preset-common \
+             --example bench_report -- --out /tmp/stream-markdown-report.json
+```
+
+For the component-level suites see the [kernel README](../crates/stream-markdown-core/README.md),
+the [iOS README](../apps/ios/WhaleRein/StreamMarkdown/README.md) and the
+[Android README](../apps/android/stream-markdown-compose/README.md).

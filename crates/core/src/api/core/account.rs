@@ -166,7 +166,7 @@ impl Core {
             .await?
             .regional_session_for_origin(&identity, desired_origin.as_deref())
             .await?;
-        if self.cloud_session_id()?.as_deref() != Some(&region.id) {
+        if self.cloud_session_id()?.as_deref() != Some(region.id.as_str()) {
             return Err(CoreError::AuthenticationRequired);
         }
         self.runtime.bind_cloud_session(&region.id);

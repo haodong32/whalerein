@@ -1,0 +1,1015 @@
+//! pulldown-cmark event stream to arena IR.
+//!
+//! The builder walks the event stream once, materialising blocks at their
+//! closing event (document order) so `stable_id` allocation stays append-only.
+//! Containers keep their open state on an explicit stack, which is also where
+//! the nesting-depth cap flattens over-deep quotes and lists into sibling
+//! blocks instead of recursing.
+
+pub(crate) mod alerts;
+pub(crate) mod details;
+pub(crate) mod math;
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::cache::HighlightCache;
+use crate::highlight::LanguageRegistry;
+use crate::ir::{
+    AlertKind, HighlightSpan, InlineKind, InlineLink, InlineSpan, InlineStyle, MarkdownBlock,
+    MarkdownBlockKind, MarkdownDocument, MarkdownListItem, TableAlignment,
+};
+use crate::options::ParseOptions;
+use crate::stable_id::StableIdAllocator;
+
+/// Parse Markdown into the arena IR. Never fails.
+pub(crate) fn parse_markdown(
+    text: &str,
+    options: &ParseOptions,
+    registry: &LanguageRegistry,
+    cache: &mut HighlightCache,
+) -> MarkdownDocument {
+    let mut ids = StableIdAllocator::new();
+    parse_fragment(text, options, registry, cache, &mut ids, 0, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_fragment(
+    source: &str,
+    options: &ParseOptions,
+    registry: &LanguageRegistry,
+    cache: &mut HighlightCache,
+    ids: &mut StableIdAllocator,
+    base_depth: u16,
+    details_depth: u8,
+) -> MarkdownDocument {
+    let unclosed_code = options.streaming && math::ends_in_open_fence(source);
+    let preprocessed = math::preprocess(source, options, details_depth);
+    let mut builder = Builder {
+        options,
+        registry,
+        cache,
+        ids,
+        blocks: Vec::new(),
+        roots: Vec::new(),
+        frames: Vec::new(),
+        fragments: preprocessed.details,
+        base_depth,
+        details_depth,
+        inline: None,
+        code: None,
+        html_block: None,
+        images: Vec::new(),
+        emphasis_bold: 0,
+        emphasis_italic: 0,
+        emphasis_strike: 0,
+        link: None,
+    };
+    builder.process(&preprocessed.text);
+    builder.finish(unclosed_code)
+}
+
+/// What a run of inline events is being collected into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineTarget {
+    Paragraph,
+    Heading(u8),
+    TableCell,
+}
+
+struct InlineState {
+    target: InlineTarget,
+    spans: Vec<InlineSpan>,
+    /// A paragraph pulldown did not wrap in `Paragraph` tags (tight list item).
+    implicit: bool,
+}
+
+impl InlineState {
+    fn new(target: InlineTarget) -> Self {
+        Self {
+            target,
+            spans: Vec::new(),
+            implicit: false,
+        }
+    }
+
+    fn implicit(target: InlineTarget) -> Self {
+        Self {
+            target,
+            spans: Vec::new(),
+            implicit: true,
+        }
+    }
+}
+
+struct ImageAlt {
+    url: String,
+    alt: String,
+}
+
+struct CodeState {
+    language: Option<String>,
+    content: String,
+}
+
+struct TableState {
+    alignments: Vec<TableAlignment>,
+    headers: Vec<Vec<InlineSpan>>,
+    rows: Vec<Vec<Vec<InlineSpan>>>,
+    row: Vec<Vec<InlineSpan>>,
+}
+
+enum Frame {
+    Quote {
+        alert: Option<AlertKind>,
+        flattened: bool,
+        children: Vec<u32>,
+    },
+    List {
+        ordered: bool,
+        start_index: u32,
+        flattened: bool,
+        items: Vec<MarkdownListItem>,
+        children: Vec<u32>,
+    },
+    Item {
+        checked: Option<bool>,
+        flattened: bool,
+        children: Vec<u32>,
+    },
+    Footnote {
+        label: String,
+        flattened: bool,
+        children: Vec<u32>,
+    },
+    Table(TableState),
+}
+
+impl Frame {
+    /// Containers that consume one level of the nesting budget.
+    fn counts_toward_nesting(&self) -> bool {
+        matches!(
+            self,
+            Frame::Quote { .. } | Frame::List { .. } | Frame::Footnote { .. }
+        )
+    }
+
+    fn is_flattened(&self) -> bool {
+        match self {
+            Frame::Quote { flattened, .. }
+            | Frame::List { flattened, .. }
+            | Frame::Item { flattened, .. }
+            | Frame::Footnote { flattened, .. } => *flattened,
+            Frame::Table(_) => false,
+        }
+    }
+
+    fn children_mut(&mut self) -> Option<&mut Vec<u32>> {
+        match self {
+            Frame::Quote { children, .. }
+            | Frame::List { children, .. }
+            | Frame::Item { children, .. }
+            | Frame::Footnote { children, .. } => Some(children),
+            Frame::Table(_) => None,
+        }
+    }
+}
+
+struct Builder<'a> {
+    options: &'a ParseOptions,
+    registry: &'a LanguageRegistry,
+    cache: &'a mut HighlightCache,
+    ids: &'a mut StableIdAllocator,
+    blocks: Vec<MarkdownBlock>,
+    roots: Vec<u32>,
+    frames: Vec<Frame>,
+    fragments: Vec<details::DetailFragment>,
+    base_depth: u16,
+    details_depth: u8,
+    inline: Option<InlineState>,
+    code: Option<CodeState>,
+    html_block: Option<String>,
+    images: Vec<ImageAlt>,
+    emphasis_bold: u32,
+    emphasis_italic: u32,
+    emphasis_strike: u32,
+    link: Option<InlineLink>,
+}
+
+impl<'a> Builder<'a> {
+    fn process(&mut self, text: &str) {
+        let events: Vec<Event<'static>> = Parser::new_ext(text, self.pulldown_options())
+            .map(Event::into_static)
+            .collect();
+        for (index, event) in events.iter().enumerate() {
+            // `is_closed = false` only applies to the trailing, unterminated
+            // block, so the paragraph handler needs to know it is last.
+            let last_content = events[index + 1..]
+                .iter()
+                .all(|event| matches!(event, Event::End(_)));
+            self.handle(event, last_content);
+        }
+    }
+
+    fn pulldown_options(&self) -> Options {
+        let mut options = Options::empty();
+        options.insert(Options::ENABLE_STRIKETHROUGH);
+        options.insert(Options::ENABLE_FOOTNOTES);
+        if self.options.enable_tables {
+            options.insert(Options::ENABLE_TABLES);
+        }
+        if self.options.enable_tasklists {
+            options.insert(Options::ENABLE_TASKLISTS);
+        }
+        if self.options.enable_alerts {
+            options.insert(Options::ENABLE_GFM);
+        }
+        if cfg!(feature = "math") && self.options.enable_math {
+            options.insert(Options::ENABLE_MATH);
+        }
+        options
+    }
+
+    fn handle(&mut self, event: &Event<'static>, last_content: bool) {
+        match event {
+            Event::Start(tag) => self.start_tag(tag),
+            Event::End(end) => self.end_tag(end, last_content),
+            Event::Text(text) => self.text(text),
+            Event::Code(code) => self.push_inline(InlineKind::Code {
+                value: code.to_string(),
+            }),
+            Event::InlineMath(latex) => self.push_inline(InlineKind::Math {
+                latex: latex.to_string(),
+            }),
+            Event::DisplayMath(latex) => self.display_math(latex),
+            Event::Html(html) => match &mut self.html_block {
+                Some(buffer) => buffer.push_str(html),
+                None => self.push_inline(InlineKind::Text {
+                    value: html.to_string(),
+                }),
+            },
+            Event::InlineHtml(html) => {
+                if details::is_br_tag(html) {
+                    self.push_inline(InlineKind::HardBreak);
+                } else {
+                    self.push_inline(InlineKind::Text {
+                        value: html.to_string(),
+                    });
+                }
+            }
+            Event::FootnoteReference(label) => self.push_inline(InlineKind::FootnoteRef {
+                label: label.to_string(),
+            }),
+            Event::SoftBreak => self.push_inline(InlineKind::SoftBreak),
+            Event::HardBreak => self.push_inline(InlineKind::HardBreak),
+            Event::Rule => {
+                self.flush_implicit_paragraph();
+                self.emit_block(MarkdownBlockKind::Rule);
+            }
+            Event::TaskListMarker(checked) => {
+                if self.options.enable_tasklists {
+                    if let Some(Frame::Item { checked: slot, .. }) = self.frames.last_mut() {
+                        *slot = Some(*checked);
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_tag(&mut self, tag: &Tag<'static>) {
+        match tag {
+            Tag::Paragraph => {
+                self.flush_implicit_paragraph();
+                self.inline = Some(InlineState::new(InlineTarget::Paragraph));
+            }
+            Tag::Heading { level, .. } => {
+                self.flush_implicit_paragraph();
+                self.inline = Some(InlineState::new(InlineTarget::Heading(heading_level(
+                    *level,
+                ))));
+            }
+            Tag::BlockQuote(kind) => {
+                self.flush_implicit_paragraph();
+                let alert = if self.options.enable_alerts {
+                    alerts::alert_from_kind(*kind)
+                } else {
+                    None
+                };
+                self.frames.push(Frame::Quote {
+                    alert,
+                    flattened: self.at_nesting_capacity(),
+                    children: Vec::new(),
+                });
+            }
+            Tag::List(start) => {
+                self.flush_implicit_paragraph();
+                self.frames.push(Frame::List {
+                    ordered: start.is_some(),
+                    start_index: start
+                        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+                        .unwrap_or(1),
+                    flattened: self.at_nesting_capacity(),
+                    items: Vec::new(),
+                    children: Vec::new(),
+                });
+            }
+            Tag::Item => {
+                self.flush_implicit_paragraph();
+                let flattened = matches!(
+                    self.frames.last(),
+                    Some(Frame::List {
+                        flattened: true,
+                        ..
+                    })
+                );
+                self.frames.push(Frame::Item {
+                    checked: None,
+                    flattened,
+                    children: Vec::new(),
+                });
+            }
+            Tag::FootnoteDefinition(label) => {
+                self.flush_implicit_paragraph();
+                self.frames.push(Frame::Footnote {
+                    label: label.to_string(),
+                    flattened: self.at_nesting_capacity(),
+                    children: Vec::new(),
+                });
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush_implicit_paragraph();
+                let language = match kind {
+                    CodeBlockKind::Fenced(info) => fence_language(info),
+                    CodeBlockKind::Indented => None,
+                };
+                self.code = Some(CodeState {
+                    language,
+                    content: String::new(),
+                });
+            }
+            Tag::HtmlBlock => {
+                self.flush_implicit_paragraph();
+                self.html_block = Some(String::new());
+            }
+            Tag::Table(alignments) => {
+                self.flush_implicit_paragraph();
+                self.frames.push(Frame::Table(TableState {
+                    alignments: alignments
+                        .iter()
+                        .map(|value| table_alignment(*value))
+                        .collect(),
+                    headers: Vec::new(),
+                    rows: Vec::new(),
+                    row: Vec::new(),
+                }));
+            }
+            Tag::TableHead => {}
+            Tag::TableRow => {
+                if let Some(Frame::Table(table)) = self.frames.last_mut() {
+                    table.row.clear();
+                }
+            }
+            Tag::TableCell => {
+                self.inline = Some(InlineState::new(InlineTarget::TableCell));
+            }
+            Tag::Emphasis => self.emphasis_italic += 1,
+            Tag::Strong => self.emphasis_bold += 1,
+            Tag::Strikethrough => self.emphasis_strike += 1,
+            Tag::Link { dest_url, .. } => {
+                self.ensure_paragraph();
+                self.link = Some(InlineLink {
+                    url: dest_url.to_string(),
+                    allowed: link_allowed(dest_url, &self.options.allowed_link_schemes),
+                });
+            }
+            Tag::Image { dest_url, .. } => {
+                self.ensure_paragraph();
+                self.images.push(ImageAlt {
+                    url: dest_url.to_string(),
+                    alt: String::new(),
+                });
+            }
+            // Metadata blocks, definition lists and other disabled extensions
+            // never reach the builder with the option set above.
+            _ => {}
+        }
+    }
+
+    fn end_tag(&mut self, end: &TagEnd, last_content: bool) {
+        match end {
+            TagEnd::Paragraph => self.end_paragraph(last_content),
+            TagEnd::Heading(_) => self.finish_inline(),
+            TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::FootnoteDefinition => {
+                self.flush_implicit_paragraph();
+                if let Some(frame) = self.frames.pop() {
+                    self.close_frame(frame);
+                }
+            }
+            TagEnd::Item => {
+                self.flush_implicit_paragraph();
+                if let Some(frame) = self.frames.pop() {
+                    self.close_frame(frame);
+                }
+            }
+            TagEnd::CodeBlock => self.finish_code_block(),
+            TagEnd::HtmlBlock => self.finish_html_block(),
+            TagEnd::Table => {
+                if let Some(Frame::Table(table)) = self.frames.pop() {
+                    self.emit_block(MarkdownBlockKind::Table {
+                        alignments: table.alignments,
+                        headers: table.headers,
+                        rows: table.rows,
+                    });
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(Frame::Table(table)) = self.frames.last_mut() {
+                    table.headers = std::mem::take(&mut table.row);
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(Frame::Table(table)) = self.frames.last_mut() {
+                    let row = std::mem::take(&mut table.row);
+                    table.rows.push(row);
+                }
+            }
+            TagEnd::TableCell => self.finish_inline(),
+            TagEnd::Emphasis => self.emphasis_italic = self.emphasis_italic.saturating_sub(1),
+            TagEnd::Strong => self.emphasis_bold = self.emphasis_bold.saturating_sub(1),
+            TagEnd::Strikethrough => {
+                self.emphasis_strike = self.emphasis_strike.saturating_sub(1);
+            }
+            TagEnd::Link => self.link = None,
+            TagEnd::Image => {
+                if let Some(image) = self.images.pop() {
+                    self.push_inline(InlineKind::Image {
+                        alt: image.alt,
+                        url: image.url,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end_paragraph(&mut self, last_content: bool) {
+        let Some(state) = self.inline.take() else {
+            return;
+        };
+        if state.target != InlineTarget::Paragraph {
+            return;
+        }
+        #[cfg(feature = "math")]
+        if last_content && self.options.streaming && self.options.enable_math {
+            if let Some((prefix, latex)) = math::split_trailing_unclosed_math(&state.spans) {
+                if !prefix.is_empty() {
+                    self.emit_block(MarkdownBlockKind::Paragraph { inlines: prefix });
+                }
+                self.emit_block(MarkdownBlockKind::MathBlock {
+                    latex,
+                    is_closed: false,
+                });
+                return;
+            }
+        }
+        let _ = last_content;
+        if !state.spans.is_empty() {
+            self.emit_block(MarkdownBlockKind::Paragraph {
+                inlines: state.spans,
+            });
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if let Some(code) = &mut self.code {
+            code.content.push_str(text);
+            return;
+        }
+        if let Some(buffer) = &mut self.html_block {
+            buffer.push_str(text);
+            return;
+        }
+        self.push_inline(InlineKind::Text {
+            value: text.to_string(),
+        });
+    }
+
+    fn display_math(&mut self, latex: &str) {
+        if !self.images.is_empty() {
+            self.push_inline(InlineKind::Math {
+                latex: latex.to_string(),
+            });
+            return;
+        }
+        let target = self.inline.as_ref().map(|state| state.target);
+        match target {
+            Some(InlineTarget::TableCell) | Some(InlineTarget::Heading(_)) => {
+                self.push_inline(InlineKind::Math {
+                    latex: latex.to_string(),
+                });
+            }
+            Some(InlineTarget::Paragraph) => {
+                self.finish_inline();
+                self.emit_block(MarkdownBlockKind::MathBlock {
+                    latex: latex.to_string(),
+                    is_closed: true,
+                });
+                // The enclosing `Paragraph` tag still has to be closed.
+                self.inline = Some(InlineState::new(InlineTarget::Paragraph));
+            }
+            None => {
+                self.emit_block(MarkdownBlockKind::MathBlock {
+                    latex: latex.to_string(),
+                    is_closed: true,
+                });
+            }
+        }
+    }
+
+    fn push_inline(&mut self, kind: InlineKind) {
+        if let Some(image) = self.images.last_mut() {
+            match &kind {
+                InlineKind::Text { value } | InlineKind::Code { value } => {
+                    image.alt.push_str(value);
+                }
+                InlineKind::Math { latex } => image.alt.push_str(latex),
+                InlineKind::Image { alt, .. } => image.alt.push_str(alt),
+                InlineKind::FootnoteRef { label } => {
+                    image.alt.push_str("[^");
+                    image.alt.push_str(label);
+                    image.alt.push(']');
+                }
+                InlineKind::SoftBreak | InlineKind::HardBreak => image.alt.push(' '),
+            }
+            return;
+        }
+        self.ensure_paragraph();
+        let style = InlineStyle {
+            bold: self.emphasis_bold > 0,
+            italic: self.emphasis_italic > 0,
+            strikethrough: self.emphasis_strike > 0,
+        };
+        let link = self.link.clone();
+        if let Some(state) = &mut self.inline {
+            state.spans.push(InlineSpan { kind, style, link });
+        }
+    }
+
+    fn ensure_paragraph(&mut self) {
+        if self.inline.is_none()
+            && self.code.is_none()
+            && self.html_block.is_none()
+            && self.images.is_empty()
+        {
+            self.inline = Some(InlineState::implicit(InlineTarget::Paragraph));
+        }
+    }
+
+    fn flush_implicit_paragraph(&mut self) {
+        if self.inline.as_ref().is_some_and(|state| state.implicit) {
+            self.finish_inline();
+        }
+    }
+
+    fn finish_inline(&mut self) {
+        let Some(state) = self.inline.take() else {
+            return;
+        };
+        match state.target {
+            InlineTarget::Paragraph => {
+                if !state.spans.is_empty() {
+                    self.emit_block(MarkdownBlockKind::Paragraph {
+                        inlines: state.spans,
+                    });
+                }
+            }
+            InlineTarget::Heading(level) => self.emit_block(MarkdownBlockKind::Heading {
+                level,
+                inlines: state.spans,
+            }),
+            InlineTarget::TableCell => {
+                if let Some(Frame::Table(table)) = self.frames.last_mut() {
+                    table.row.push(state.spans);
+                }
+            }
+        }
+    }
+
+    fn finish_code_block(&mut self) {
+        let Some(code) = self.code.take() else {
+            return;
+        };
+        if self.options.enable_details {
+            if let Some(index) = code
+                .language
+                .as_deref()
+                .and_then(details::placeholder_index)
+            {
+                if let Some(fragment) = self.fragments.get(index).cloned() {
+                    self.emit_details(&fragment);
+                    return;
+                }
+            }
+        }
+        let spans = self.highlight_block(&code.content, code.language.as_deref());
+        self.emit_block(MarkdownBlockKind::Code {
+            language: code.language,
+            content: code.content,
+            spans,
+            is_closed: true,
+        });
+    }
+
+    fn emit_details(&mut self, fragment: &details::DetailFragment) {
+        let summary = self.parse_summary(&fragment.summary);
+        let nested = if fragment.body.trim().is_empty() {
+            MarkdownDocument::default()
+        } else {
+            let base_depth = self.depth().saturating_add(1);
+            parse_fragment(
+                &fragment.body,
+                self.options,
+                self.registry,
+                self.cache,
+                self.ids,
+                base_depth,
+                self.details_depth.saturating_add(1),
+            )
+        };
+        let index = u32::try_from(self.blocks.len()).expect("arena length fits u32");
+        let offset = index.saturating_add(1);
+        let mut child_block_ids = Vec::with_capacity(nested.root_ids.len());
+        child_block_ids.extend(nested.root_ids.iter().map(|root| root + offset));
+        let kind = MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        };
+        let stable_id = self.ids.allocate(&kind);
+        self.blocks.push(MarkdownBlock { stable_id, kind });
+        for mut block in nested.blocks {
+            remap_block_ids(&mut block.kind, offset);
+            self.blocks.push(block);
+        }
+        self.push_block_id(index);
+    }
+
+    fn parse_summary(&mut self, source: &str) -> Vec<InlineSpan> {
+        let source = source.trim();
+        if source.is_empty() {
+            return Vec::new();
+        }
+        let mut scratch = StableIdAllocator::new();
+        let document = parse_fragment(
+            source,
+            self.options,
+            self.registry,
+            self.cache,
+            &mut scratch,
+            0,
+            self.details_depth.saturating_add(1),
+        );
+        let mut inlines = Vec::new();
+        for block in &document.blocks {
+            match &block.kind {
+                MarkdownBlockKind::Paragraph {
+                    inlines: block_inlines,
+                }
+                | MarkdownBlockKind::Heading {
+                    inlines: block_inlines,
+                    ..
+                } => inlines.extend(block_inlines.iter().cloned()),
+                MarkdownBlockKind::Code { content, .. } => inlines.push(InlineSpan {
+                    kind: InlineKind::Text {
+                        value: content.clone(),
+                    },
+                    style: InlineStyle::default(),
+                    link: None,
+                }),
+                MarkdownBlockKind::MathBlock { latex, .. } => inlines.push(InlineSpan {
+                    kind: InlineKind::Math {
+                        latex: latex.clone(),
+                    },
+                    style: InlineStyle::default(),
+                    link: None,
+                }),
+                _ => {}
+            }
+        }
+        if inlines.is_empty() {
+            inlines.push(InlineSpan {
+                kind: InlineKind::Text {
+                    value: source.to_string(),
+                },
+                style: InlineStyle::default(),
+                link: None,
+            });
+        }
+        inlines
+    }
+
+    fn finish_html_block(&mut self) {
+        let Some(raw) = self.html_block.take() else {
+            return;
+        };
+        let text = raw.trim_end_matches(['\n', '\r']).trim_end().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.emit_block(MarkdownBlockKind::Paragraph {
+            inlines: vec![InlineSpan {
+                kind: InlineKind::Text { value: text },
+                style: InlineStyle::default(),
+                link: None,
+            }],
+        });
+    }
+
+    fn highlight_block(&mut self, content: &str, language: Option<&str>) -> Vec<HighlightSpan> {
+        if !self.options.enable_highlight {
+            return Vec::new();
+        }
+        if content.len() > usize::try_from(self.options.max_highlight_bytes).unwrap_or(usize::MAX) {
+            return Vec::new();
+        }
+        let Some(language) = language else {
+            return Vec::new();
+        };
+        if let Some(whitelist) = &self.options.enabled_languages {
+            let canonical = self.registry.canonical(language);
+            let permitted = canonical.is_some_and(|canonical| {
+                whitelist.iter().any(|wanted| {
+                    wanted.eq_ignore_ascii_case(canonical)
+                        || self.registry.canonical(wanted) == Some(canonical)
+                })
+            });
+            if !permitted {
+                return Vec::new();
+            }
+        }
+        self.registry
+            .highlight_with_cache(content, Some(language), self.cache)
+    }
+
+    fn close_frame(&mut self, frame: Frame) {
+        match frame {
+            Frame::Quote {
+                alert,
+                flattened,
+                children,
+            } => {
+                if flattened {
+                    self.promote(children);
+                } else {
+                    self.emit_block(MarkdownBlockKind::Quote {
+                        alert,
+                        child_block_ids: children,
+                    });
+                }
+            }
+            Frame::List {
+                ordered,
+                start_index,
+                flattened,
+                items,
+                children,
+            } => {
+                if flattened {
+                    let mut promoted = children;
+                    for item in items {
+                        promoted.extend(item.child_block_ids);
+                    }
+                    self.promote(promoted);
+                } else {
+                    self.emit_block(MarkdownBlockKind::List {
+                        ordered,
+                        start_index,
+                        items,
+                    });
+                }
+            }
+            Frame::Item {
+                checked,
+                flattened,
+                children,
+            } => {
+                if flattened {
+                    self.promote(children);
+                } else if let Some(Frame::List { items, .. }) = self.frames.last_mut() {
+                    items.push(MarkdownListItem {
+                        checked,
+                        child_block_ids: children,
+                    });
+                } else {
+                    self.promote(children);
+                }
+            }
+            Frame::Footnote {
+                label,
+                flattened,
+                children,
+            } => {
+                if flattened {
+                    self.promote(children);
+                } else {
+                    self.emit_block(MarkdownBlockKind::FootnoteDefinition {
+                        label,
+                        child_block_ids: children,
+                    });
+                }
+            }
+            Frame::Table(_) => {}
+        }
+    }
+
+    fn promote(&mut self, ids: Vec<u32>) {
+        for id in ids {
+            self.push_block_id(id);
+        }
+    }
+
+    fn emit_block(&mut self, kind: MarkdownBlockKind) {
+        let stable_id = self.ids.allocate(&kind);
+        let index = u32::try_from(self.blocks.len()).expect("arena length fits u32");
+        self.blocks.push(MarkdownBlock { stable_id, kind });
+        self.push_block_id(index);
+    }
+
+    fn push_block_id(&mut self, index: u32) {
+        match self.frames.last_mut() {
+            Some(frame) => {
+                if let Some(children) = frame.children_mut() {
+                    children.push(index);
+                }
+            }
+            None => self.roots.push(index),
+        }
+    }
+
+    /// Container nesting depth of the current position.
+    fn depth(&self) -> u16 {
+        let open = self
+            .frames
+            .iter()
+            .filter(|frame| frame.counts_toward_nesting() && !frame.is_flattened())
+            .count();
+        self.base_depth
+            .saturating_add(u16::try_from(open).unwrap_or(u16::MAX))
+    }
+
+    fn at_nesting_capacity(&self) -> bool {
+        self.depth() >= u16::from(self.options.max_nesting_depth)
+    }
+
+    fn finish(mut self, unclosed_code: bool) -> MarkdownDocument {
+        self.flush_implicit_paragraph();
+        while let Some(frame) = self.frames.pop() {
+            self.close_frame(frame);
+        }
+        if unclosed_code {
+            if let Some(block) = self
+                .blocks
+                .iter_mut()
+                .rev()
+                .find(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))
+            {
+                if let MarkdownBlockKind::Code { is_closed, .. } = &mut block.kind {
+                    *is_closed = false;
+                }
+            }
+        }
+        MarkdownDocument {
+            blocks: self.blocks,
+            root_ids: self.roots,
+        }
+    }
+}
+
+fn heading_level(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+fn table_alignment(alignment: Alignment) -> TableAlignment {
+    match alignment {
+        Alignment::None => TableAlignment::None,
+        Alignment::Left => TableAlignment::Left,
+        Alignment::Center => TableAlignment::Center,
+        Alignment::Right => TableAlignment::Right,
+    }
+}
+
+/// First token of a fenced code block info string, raw (never lower cased).
+fn fence_language(info: &str) -> Option<String> {
+    let token = info.split_whitespace().next()?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Whether the host may open `url` under the configured scheme allow-list.
+///
+/// A destination without a scheme (relative path, anchor, protocol-relative
+/// URL) is treated as allowed: it cannot make the kernel or host contact an
+/// arbitrary protocol handler on its own. `javascript:`, `file:` and `data:`
+/// are rejected because their scheme is not in the list by default.
+fn link_allowed(url: &str, allowed_schemes: &[String]) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
+    let Some(colon) = url.find(':') else {
+        return true;
+    };
+    let candidate = &url[..colon];
+    if candidate.contains('/') || candidate.contains('?') || candidate.contains('#') {
+        return true;
+    }
+    allowed_schemes
+        .iter()
+        .any(|scheme| scheme.eq_ignore_ascii_case(candidate))
+}
+
+fn remap_block_ids(kind: &mut MarkdownBlockKind, offset: u32) {
+    match kind {
+        MarkdownBlockKind::Quote {
+            child_block_ids, ..
+        }
+        | MarkdownBlockKind::Details {
+            child_block_ids, ..
+        }
+        | MarkdownBlockKind::FootnoteDefinition {
+            child_block_ids, ..
+        } => {
+            for id in child_block_ids {
+                *id = id.saturating_add(offset);
+            }
+        }
+        MarkdownBlockKind::List { items, .. } => {
+            for item in items {
+                for id in &mut item.child_block_ids {
+                    *id = id.saturating_add(offset);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fence_language, link_allowed, table_alignment};
+    use crate::ir::TableAlignment;
+    use pulldown_cmark::Alignment;
+
+    fn schemes() -> Vec<String> {
+        vec![
+            "http".to_string(),
+            "https".to_string(),
+            "mailto".to_string(),
+        ]
+    }
+
+    #[test]
+    fn fence_language_keeps_first_token_verbatim() {
+        assert_eq!(fence_language("Rust"), Some("Rust".to_string()));
+        assert_eq!(fence_language("  python  "), Some("python".to_string()));
+        assert_eq!(fence_language("rust title=\"x\""), Some("rust".to_string()));
+        assert_eq!(fence_language(""), None);
+        assert_eq!(fence_language("   "), None);
+    }
+
+    #[test]
+    fn link_policy_allows_configured_schemes_only() {
+        assert!(link_allowed("https://example.com/a", &schemes()));
+        assert!(link_allowed("HTTPS://example.com", &schemes()));
+        assert!(link_allowed("mailto:a@b.c", &schemes()));
+        assert!(!link_allowed("javascript:alert(1)", &schemes()));
+        assert!(!link_allowed("file:///etc/passwd", &schemes()));
+        assert!(!link_allowed("data:text/html,<b>", &schemes()));
+        assert!(!link_allowed("", &schemes()));
+        // No scheme: relative and anchor destinations are structurally safe.
+        assert!(link_allowed("/docs/page", &schemes()));
+        assert!(link_allowed("#anchor", &schemes()));
+        assert!(link_allowed("?q=1", &schemes()));
+        assert!(link_allowed("//cdn.example.com/x", &schemes()));
+        // A custom allow-list is honoured.
+        let custom = vec!["slack".to_string()];
+        assert!(link_allowed("slack://channel", &custom));
+        assert!(!link_allowed("https://example.com", &custom));
+    }
+
+    #[test]
+    fn alignments_map_one_to_one() {
+        assert_eq!(table_alignment(Alignment::None), TableAlignment::None);
+        assert_eq!(table_alignment(Alignment::Left), TableAlignment::Left);
+        assert_eq!(table_alignment(Alignment::Center), TableAlignment::Center);
+        assert_eq!(table_alignment(Alignment::Right), TableAlignment::Right);
+    }
+}

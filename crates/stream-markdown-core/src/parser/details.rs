@@ -1,0 +1,229 @@
+//! `<details><summary>` blocks and `<br>` normalisation.
+//!
+//! `pulldown-cmark` treats `<details>` as an HTML block (it ends at the first
+//! blank line), which cannot express the recursive Markdown body a folded block
+//! needs. The source pre-pass therefore cuts complete `<details>...</details>`
+//! regions out and replaces each one with a self-delimiting fenced placeholder;
+//! the parser turns the placeholder back into a [`crate::MarkdownBlockKind::Details`]
+//! block whose body is parsed recursively. Every other raw HTML tag is passed
+//! through as safe text.
+
+/// Reserved fence language prefix for a details placeholder.
+pub(crate) const PLACEHOLDER_PREFIX: &str = "__smkd_details_";
+
+/// One extracted `<details>` region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DetailFragment {
+    /// Markdown source of the summary.
+    pub(crate) summary: String,
+    /// Markdown source of the folded body.
+    pub(crate) body: String,
+}
+
+/// Fenced placeholder language for the `index`-th extracted details block.
+pub(crate) fn placeholder_language(index: usize) -> String {
+    format!("{PLACEHOLDER_PREFIX}{index}__")
+}
+
+/// Reverse of [`placeholder_language`].
+pub(crate) fn placeholder_index(language: &str) -> Option<usize> {
+    let language = language.trim();
+    let rest = language.strip_prefix(PLACEHOLDER_PREFIX)?;
+    let rest = rest.strip_suffix("__")?;
+    rest.parse().ok()
+}
+
+/// Source text that replaces a details block in the parsed document.
+pub(crate) fn placeholder_fence(index: usize) -> String {
+    format!("```{}\n```\n", placeholder_language(index))
+}
+
+/// True for `<br>`, `<br/>`, `<br />` and `</br>` in any case.
+pub(crate) fn is_br_tag(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.eq_ignore_ascii_case("<br>")
+        || trimmed.eq_ignore_ascii_case("<br/>")
+        || trimmed.eq_ignore_ascii_case("<br />")
+        || trimmed.eq_ignore_ascii_case("</br>")
+}
+
+/// ASCII case-insensitive substring search.
+pub(crate) fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Offset of a line-start `<details` opening tag in `line`.
+pub(crate) fn find_open_tag(line: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(offset) = find_ci(&line[from..], "<details") {
+        let position = from + offset;
+        let after = line.as_bytes().get(position + "<details".len()).copied();
+        if after.is_none_or(|byte| byte == b'>' || byte.is_ascii_whitespace() || byte == b'/') {
+            return Some(position);
+        }
+        from = position + 1;
+    }
+    None
+}
+
+/// Extract one balanced `<details>...</details>` region starting at `start`.
+///
+/// Returns the byte offset one past the closing tag and the summary/body
+/// sources. Nested details are counted so the outer region ends at the matching
+/// closing tag.
+pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragment)> {
+    let rest = source.get(start..)?;
+    if !rest
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<details"))
+    {
+        return None;
+    }
+    let opening_end = start + rest.find('>')? + 1;
+    let body = &source[opening_end..];
+    let mut depth = 1usize;
+    let mut cursor = 0usize;
+    let (close_start, close_end) = loop {
+        let next_open = find_ci(&body[cursor..], "<details").map(|offset| cursor + offset);
+        let next_close = find_ci(&body[cursor..], "</details").map(|offset| cursor + offset);
+        match (next_open, next_close) {
+            (Some(open), Some(close)) if open < close => {
+                depth += 1;
+                cursor = open + "<details".len();
+            }
+            (_, Some(close)) => {
+                depth -= 1;
+                if depth == 0 {
+                    break (
+                        opening_end + close,
+                        opening_end + close + "</details>".len(),
+                    );
+                }
+                cursor = close + "</details>".len();
+            }
+            (Some(open), None) => {
+                depth += 1;
+                cursor = open + "<details".len();
+            }
+            (None, None) => return None,
+        }
+    };
+    let inner = &source[opening_end..close_start];
+    let (summary, body_source) = match find_ci(inner, "<summary") {
+        Some(summary_open) => {
+            let tag_end = summary_open + inner[summary_open..].find('>')? + 1;
+            let summary_close = find_ci(&inner[tag_end..], "</summary>")
+                .map(|offset| tag_end + offset)
+                .unwrap_or(tag_end);
+            let summary = inner[tag_end..summary_close].trim().to_string();
+            let body_start = (summary_close + "</summary>".len()).min(inner.len());
+            (summary, inner[body_start..].trim().to_string())
+        }
+        None => (String::new(), inner.trim().to_string()),
+    };
+    Some((
+        close_end,
+        DetailFragment {
+            summary,
+            body: body_source,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        extract, find_ci, find_open_tag, is_br_tag, placeholder_fence, placeholder_index,
+        placeholder_language, DetailFragment,
+    };
+
+    #[test]
+    fn placeholder_round_trips() {
+        let language = placeholder_language(7);
+        assert_eq!(placeholder_index(&language), Some(7));
+        assert_eq!(placeholder_index(language.trim()), Some(7));
+        assert_eq!(placeholder_index("rust"), None);
+        assert_eq!(placeholder_index("__smkd_details_x__"), None);
+        assert!(placeholder_fence(1).contains("__smkd_details_1__"));
+    }
+
+    #[test]
+    fn br_tags_are_recognised() {
+        assert!(is_br_tag("<br>"));
+        assert!(is_br_tag("<BR/>"));
+        assert!(is_br_tag("<br />"));
+        assert!(is_br_tag("</br>"));
+        assert!(!is_br_tag("<b>"));
+        assert!(!is_br_tag("<break>"));
+    }
+
+    #[test]
+    fn find_ci_is_ascii_case_insensitive() {
+        assert_eq!(find_ci("xDeTailSy", "details"), Some(1));
+        assert_eq!(find_ci("abc", "z"), None);
+        assert_eq!(find_ci("abc", ""), None);
+        assert_eq!(find_ci("ab", "abc"), None);
+    }
+
+    #[test]
+    fn find_open_tag_requires_a_tag_boundary() {
+        assert_eq!(find_open_tag("<details>"), Some(0));
+        assert_eq!(find_open_tag("  <DETAILS open>"), Some(2));
+        assert_eq!(find_open_tag("<detailsx>"), None);
+        assert_eq!(find_open_tag("<notdetails>"), None);
+        assert_eq!(find_open_tag("<detailsx><details>"), Some(10));
+        assert_eq!(find_open_tag("no tag"), None);
+    }
+
+    #[test]
+    fn extracts_single_line_details() {
+        let source = "<details><summary>Sum</summary>Body **bold**</details> tail";
+        let (end, fragment) = extract(source, 0).expect("details");
+        assert_eq!(fragment.summary, "Sum");
+        assert_eq!(fragment.body, "Body **bold**");
+        assert_eq!(&source[end..], " tail");
+    }
+
+    #[test]
+    fn extracts_multiline_details_without_summary() {
+        let source = "<details open>\nbody\nline\n</details>\n";
+        let (end, fragment) = extract(source, 0).expect("details");
+        assert_eq!(fragment.summary, "");
+        assert_eq!(fragment.body, "body\nline");
+        assert_eq!(end, source.len() - 1);
+    }
+
+    #[test]
+    fn extracts_nested_details_region() {
+        let source = "<details><summary>Outer</summary>A<details><summary>Inner</summary>B</details>C</details>";
+        let (end, fragment) = extract(source, 0).expect("details");
+        assert_eq!(fragment.summary, "Outer");
+        assert_eq!(
+            fragment.body,
+            "A<details><summary>Inner</summary>B</details>C"
+        );
+        assert_eq!(end, source.len());
+    }
+
+    #[test]
+    fn unclosed_details_is_not_extracted() {
+        assert!(extract("<details>never closed", 0).is_none());
+        assert!(extract("not details", 0).is_none());
+    }
+
+    #[test]
+    fn extraction_reports_plain_fragments() {
+        let fragment = DetailFragment {
+            summary: "s".to_string(),
+            body: "b".to_string(),
+        };
+        assert_eq!(fragment.body, "b");
+    }
+}

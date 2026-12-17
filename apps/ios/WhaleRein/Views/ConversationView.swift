@@ -61,6 +61,7 @@ struct ConversationView: View {
                         .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
                 }
             }
+            .task { StreamMarkdownEngine.warmUp() }
             .navigationTitle(resolvedTitle)
             .inlineNavigationTitle()
             .navigationSubtitleIfPresent(subtitle)

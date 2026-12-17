@@ -7,6 +7,7 @@ struct DeveloperToolsView: View {
     let serviceSelection: ServiceSelectionContext
     var onExitFixture: ((Bool) async -> Void)? = nil
     @State private var showsGallery = false
+    @State private var showsMarkdownShowcase = false
     @State private var showsDiagnostics = false
     @State private var confirmsReset = false
     @State private var resetFailed = false
@@ -42,6 +43,12 @@ struct DeveloperToolsView: View {
                     }
                     .accessibilityIdentifier("developer.gallery")
                     Button {
+                        showsMarkdownShowcase = true
+                    } label: {
+                        Label("StreamMarkdown Showcase", systemImage: "doc.richtext")
+                    }
+                    .accessibilityIdentifier("developer.markdownShowcase")
+                    Button {
                         showsDiagnostics = true
                     } label: {
                         Label(L10n.diagnosticsTitle.key, systemImage: "stethoscope")
@@ -71,6 +78,9 @@ struct DeveloperToolsView: View {
                         isFixture: runtime.environment.usesFixtures,
                         hidesDeveloperStatus: runtime.hidesDeveloperStatus
                     ))
+            }
+            .sheet(isPresented: $showsMarkdownShowcase) {
+                StreamMarkdownShowcaseView()
             }
             .sheet(isPresented: $showsDiagnostics) {
                 DiagnosticsView(model: runtime.diagnostics)

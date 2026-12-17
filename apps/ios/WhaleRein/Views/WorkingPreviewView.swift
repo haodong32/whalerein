@@ -97,7 +97,7 @@ struct WorkingPreviewView: View {
 
             if !live.text.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    MarkdownView(text: live.text, messageId: "live")
+                    MarkdownView(text: live.text, messageId: "live", isStreaming: isActivelyStreaming)
                     if isActivelyStreaming {
                         HStack(spacing: 6) {
                             PulsingDot()

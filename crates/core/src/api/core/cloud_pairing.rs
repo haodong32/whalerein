@@ -615,7 +615,7 @@ impl Core {
         }
 
         let region = client.regional_session(identity).await?;
-        if operation.session_id.as_deref() != Some(&region.id) {
+        if operation.session_id.as_deref() != Some(region.id.as_str()) {
             return Err(CoreError::AuthenticationRequired);
         }
         let authorization: AuthorizedPairing = match client

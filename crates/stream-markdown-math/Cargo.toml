@@ -1,0 +1,16 @@
+[package]
+name = "stream-markdown-math"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.87"
+description = "Cross-platform offline LaTeX math typesetter (MiTeX + Typst) for StreamMarkdown"
+publish = false
+
+[dependencies]
+mitex = "0.2.4"
+typst = "0.15.1"
+typst-assets = { version = "0.15.1", features = ["fonts"] }
+typst-layout = "0.15.1"
+typst-render = "0.15.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
