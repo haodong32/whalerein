@@ -190,6 +190,14 @@ impl AppController {
     /// shell transition; the confirmed prompt arrives later through the shell
     /// projection because Core's decision callback is synchronous.
     pub(super) async fn pairing_start(&self, invitation: &str) -> AppResult<()> {
+        // Invitation pairing is Standalone-only. Reject a Cloud instance before
+        // validating the invitation, arming the prompt supervisor, or spawning
+        // the backend future, so a Cloud shell never observes a pairing
+        // transition. Core's pairing facade keeps the same guard as the second
+        // line of defense.
+        if self.shared.backend.service() != crate::api::ClientService::Standalone {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
         crate::app_state::policy::validate_invitation(invitation)?;
         let invitation = invitation.to_owned();
         let clock = Arc::clone(&self.shared.clock);

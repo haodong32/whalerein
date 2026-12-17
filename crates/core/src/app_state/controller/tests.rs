@@ -3281,6 +3281,40 @@ async fn pairing_expected_fingerprint_mismatch_is_reported() {
 }
 
 #[tokio::test]
+async fn pairing_start_rejects_a_cloud_instance_before_any_transition() {
+    let mut backend = BarrierBackend::new();
+    backend.service = crate::api::ClientService::WhaleReinCloud;
+    let controller = AppController::new(Arc::new(backend));
+
+    let error = controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect_err("a Cloud instance cannot pair from an invitation");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+
+    // Let any supervisor the dispatch may have spawned run: the rejection must
+    // not publish a pairing transition, prompt or terminal outcome.
+    tokio::task::yield_now().await;
+    let snapshot = pairing(&controller);
+    assert!(!snapshot.loading);
+    assert!(snapshot.prompt.is_none());
+    assert!(snapshot.outcome.is_none());
+
+    // No attempt was registered, so a decision reports the idle conflict
+    // instead of answering a phantom prompt.
+    let error = controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: None,
+        })
+        .await
+        .expect_err("no attempt was started");
+    assert_eq!(error.code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
 async fn fixed_clock_and_scenario_backend_are_exposed() {
     let controller = AppController::for_scenario("conversation.idle-ready").expect("controller");
     controller
@@ -3299,6 +3333,7 @@ async fn fixed_clock_and_scenario_backend_are_exposed() {
 }
 
 struct BarrierBackend {
+    service: crate::api::ClientService,
     shell_entered: Option<Arc<tokio::sync::Notify>>,
     shell_release: Option<Arc<tokio::sync::Notify>>,
     shell_first: Option<crate::app_state::backend::ShellStatus>,
@@ -3349,6 +3384,7 @@ struct BarrierBackend {
 impl BarrierBackend {
     fn new() -> Self {
         Self {
+            service: crate::api::ClientService::Standalone,
             shell_entered: None,
             shell_release: None,
             shell_first: None,
@@ -3396,6 +3432,10 @@ impl BarrierBackend {
 }
 
 impl CoreBackend for BarrierBackend {
+    fn service(&self) -> crate::api::ClientService {
+        self.service
+    }
+
     fn load_shell(
         &self,
     ) -> crate::app_state::backend::BoxFuture<
