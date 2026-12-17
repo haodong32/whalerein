@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,11 +21,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
-
-// resourceIDPattern is the cross-component identifier contract: the same
-// bound the Host runtime applies to WebSocket channel ids. Anything else would reach
-// SQL as an unbounded value and fail as an internal error.
-var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 const (
 	maxControlBodyBytes = 128 << 10
@@ -49,9 +43,9 @@ func (s *Server) handleInvitation(w http.ResponseWriter, r *http.Request, _ map[
 		s.writeError(w, r, err)
 		return
 	}
-	hostID := strings.TrimSpace(request.GetHostId())
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	hostID := request.GetHostId()
+	if !validHostID(hostID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	// Only the Host may request an invitation on behalf of its local owner.
@@ -80,8 +74,8 @@ func (s *Server) handleInvitation(w http.ResponseWriter, r *http.Request, _ map[
 func (s *Server) handleHostRevocation(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	hostID := params["host_id"]
 	deviceID := params["device_id"]
-	if !validResourceID(hostID) || !validResourceID(deviceID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validHostIDPath(hostID) || !validDeviceIDPath(deviceID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	var request whalereinv1.HostGrantRevocation
@@ -89,7 +83,11 @@ func (s *Server) handleHostRevocation(w http.ResponseWriter, r *http.Request, pa
 		s.writeError(w, r, err)
 		return
 	}
-	if !validResourceID(request.GetGrantId()) || request.GetGrantGeneration() == 0 {
+	if !validGrantID(request.GetGrantId()) {
+		s.writeError(w, r, errInvalidID)
+		return
+	}
+	if request.GetGrantGeneration() == 0 {
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
@@ -111,10 +109,6 @@ func (s *Server) handleHostRevocation(w http.ResponseWriter, r *http.Request, pa
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func validResourceID(value string) bool {
-	return resourceIDPattern.MatchString(value)
 }
 
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -183,8 +177,8 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request, _ map[strin
 // 404 so the route cannot be used to probe host existence or token state.
 func (s *Server) handleHostDirectory(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	hostID := params["host_id"]
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validHostIDPath(hostID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	token, err := bearerToken(r)
@@ -234,8 +228,8 @@ func hostListBounds(r *http.Request) (int, int, error) {
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	deviceID := params["device_id"]
-	if !validResourceID(deviceID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validDeviceIDPath(deviceID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	token, err := bearerToken(r)
@@ -274,8 +268,8 @@ func (s *Server) handleHostAuthority(w http.ResponseWriter, r *http.Request, par
 		return
 	}
 	hostID := params["host_id"]
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validHostIDPath(hostID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {

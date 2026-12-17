@@ -15,6 +15,11 @@ import (
 
 var requestColumnsR = prefixColumns(requestColumns, "r.")
 
+// sessionFallbackRequestStampSQL matches the grant-stamp shape recorded when a
+// request was admitted through the managed App-session fallback (no local grant
+// row): grant generation 1 with zeroed revocation generations.
+const sessionFallbackRequestStampSQL = `r.grant_generation = 1 AND r.revocation_generation = 0 AND r.device_revocation_generation = 0`
+
 func prefixColumns(columns, prefix string) string {
 	parts := strings.Split(columns, ",")
 	for i := range parts {
@@ -145,12 +150,13 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 		req.NoticePublishedAt,
 		noticeStatusName(req.NoticeStatus),
 		req.NoticeUpdatedAt,
+		stampEnrollmentGeneration(req),
 	}
 
 	if req.CommandID != "" {
 		insertSQL := `
 			INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
-			VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,true)
+			VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,true)
 			ON CONFLICT (host_id, device_id, command_id) WHERE command_id <> '' DO NOTHING
 			RETURNING ` + requestColumns
 		row := queryRow(ctx, insertSQL, args...)
@@ -176,7 +182,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 
 	insertSQL := `
 		INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
-		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,true)
+		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,true)
 		RETURNING ` + requestColumns
 	row := queryRow(ctx, insertSQL, args...)
 	inserted, err := scanRequest(row)
@@ -206,7 +212,7 @@ func validateGrantStamp(req Request) error {
 		return fmt.Errorf("%w: invalid result bound", ErrMissingGrantStamp)
 	}
 	if stamp.GrantGeneration > math.MaxInt64 || stamp.RevocationGeneration > math.MaxInt64 ||
-		stamp.DeviceRevocationGeneration > math.MaxInt64 {
+		stamp.DeviceRevocationGeneration > math.MaxInt64 || stamp.EnrollmentGeneration > math.MaxInt64 {
 		return fmt.Errorf("%w: revision out of range", ErrMissingGrantStamp)
 	}
 	return nil
@@ -231,6 +237,13 @@ func stampDeviceRevocationGeneration(req Request) any {
 		return nil
 	}
 	return int64(req.Stamp.DeviceRevocationGeneration)
+}
+
+func stampEnrollmentGeneration(req Request) any {
+	if req.Stamp == nil {
+		return nil
+	}
+	return int64(req.Stamp.EnrollmentGeneration)
 }
 
 func stampResultLimitBytes(req Request) any {
@@ -349,7 +362,7 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		           AND r.revocation_generation = g.revocation_generation
 		           AND r.device_revocation_generation = d.revocation_generation, false)
 		           OR (g.host_id IS NULL AND COALESCE(r.device_session_id, '') <> ''
-		               AND r.grant_generation = 1 AND r.revocation_generation = 0 AND r.device_revocation_generation = 0)),
+		               AND ` + sessionFallbackRequestStampSQL + `)),
 		       COALESCE(r.bodies_cleared, false),
 		       COALESCE(r.result_limit_bytes IS NOT NULL
 		           AND octet_length(r.result_body) <= r.result_limit_bytes, false),

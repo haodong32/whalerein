@@ -27,6 +27,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
@@ -80,7 +81,12 @@ var (
 	ErrReplay = errors.New("self-status: challenge already used")
 )
 
-var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+// grantIDPattern matches the Host-owned grant identity accepted by pairing.
+var grantIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+// Host and Device ids use the shared routing alphabet in internal/identifier:
+// printable ASCII up to 200 bytes, excluding the channel delimiters
+// ("/", "#", "+", "*"), the canonical "|" separator and (for Host ids) ":".
 
 // Presence is the WebSocket-derived Host directory. known=false means Access has
 // no reconciled view, never that the Host is online.
@@ -240,7 +246,7 @@ func (s *Service) MaxFrameSize() int { return s.cfg.MaxFrameBytes }
 // ValidateFrame enforces the exact status-frame contract on a decoded
 // SelfStatusRequest: a bounded opaque grant claim and a fresh challenge.
 func ValidateFrame(grantID string, challenge []byte) error {
-	if !resourceIDPattern.MatchString(grantID) {
+	if !grantIDPattern.MatchString(grantID) {
 		return fmt.Errorf("%w: grant id", ErrInvalid)
 	}
 	if len(challenge) < MinChallengeBytes || len(challenge) > MaxChallengeBytes {
@@ -253,7 +259,7 @@ func ValidateFrame(grantID string, challenge []byte) error {
 // It never synthesizes a status: only a matching Host reply yields a value.
 func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfStatus, error) {
 	started := s.cfg.Now()
-	if !resourceIDPattern.MatchString(input.HostID) {
+	if !identifier.ValidHostID(input.HostID) {
 		return nil, fmt.Errorf("%w: host id", ErrInvalid)
 	}
 	if err := ValidateExchange(input.GrantID, input.Challenge, input.DeviceID, input.HandshakeFrame, input.Finish); err != nil {
@@ -505,7 +511,7 @@ func ValidateExchange(grantID string, challenge []byte, deviceID string, frame [
 	if finish {
 		minimum, maximum = 5373, 12*1024
 	}
-	if !resourceIDPattern.MatchString(deviceID) || len(frame) < minimum || len(frame) > maximum {
+	if !identifier.ValidDeviceID(deviceID) || len(frame) < minimum || len(frame) > maximum {
 		return ErrInvalid
 	}
 	return nil

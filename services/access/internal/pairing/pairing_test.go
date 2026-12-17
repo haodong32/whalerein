@@ -380,6 +380,13 @@ func TestCreateInvitationStoresOnlyHashAndReturnsBoundToken(t *testing.T) {
 	if _, err := f.service.CreateInvitation(context.Background(), " "); !errors.Is(err, ErrInvalidClaim) {
 		t.Fatalf("empty host = %v", err)
 	}
+	// A Host id embedded in channels and the Host bearer must be routable;
+	// channel delimiters and the bearer ":" are refused at creation.
+	for _, hostID := range []string{"h+1", "h#1", "h*1", "h/1", "team:mac", "h|1"} {
+		if _, err := f.service.CreateInvitation(context.Background(), hostID); !errors.Is(err, ErrInvalidClaim) {
+			t.Fatalf("unroutable Host id %q = %v", hostID, err)
+		}
+	}
 	f.store.createErr = errors.New("db down")
 	if _, err := f.service.CreateInvitation(context.Background(), "h1"); err == nil {
 		t.Fatal("expected create error")
@@ -488,6 +495,10 @@ func TestClaimRejectsInvalidExpiredUsedInvitationsAndUnconfirmedFinish(t *testin
 		"rejects claim without invitation token":               func(r *whalereinv1.PairingClaimRequest) { r.Token = "" },
 		"rejects claim without claim ID":                       func(r *whalereinv1.PairingClaimRequest) { r.ClaimId = "" },
 		"rejects claim without device ID":                      func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = "" },
+		"rejects delimiter device ID":                          func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = "d+1" },
+		"rejects path device ID":                               func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = "d/1" },
+		"rejects pipe device ID":                               func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = "d|1" },
+		"rejects oversized device ID":                          func(r *whalereinv1.PairingClaimRequest) { r.DeviceId = strings.Repeat("d", 201) },
 		"rejects pairing claim without Noise message":          func(r *whalereinv1.PairingClaimRequest) { r.HandshakeMessage = nil },
 		"rejects unspecified pairing phase":                    func(r *whalereinv1.PairingClaimRequest) { r.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_UNSPECIFIED },
 		"rejects client claim using host-only authorize phase": func(r *whalereinv1.PairingClaimRequest) { r.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE },

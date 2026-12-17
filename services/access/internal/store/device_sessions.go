@@ -18,6 +18,15 @@ type DeviceSession struct {
 	ExpiresAt                                                              time.Time
 }
 
+// DeviceSessionPairing is the durable state of one pairing bound to the
+// current Device session. GrantID is populated only for a ready outcome whose
+// Host-owned grant is still active; a terminal or pending outcome never
+// exposes a stale grant identity.
+type DeviceSessionPairing struct {
+	State   string
+	GrantID string
+}
+
 // AdmitDeviceSession caches the verified claims of one signed permit. The
 // permit is the single source of authority; this row is only the local
 // admission record that request and pairing transactions can read. A newer
@@ -123,11 +132,12 @@ func (s *Store) DeviceSessionAllowsHost(ctx context.Context, permission DeviceSe
 	return allowed, err
 }
 
-// DeviceSessionPairingStatus reports only a pairing bound to the current
-// Device, workspace and requested Host. A missing outcome is distinct from a
+// DeviceSessionPairingOutcome reports the pairing bound to the current Device,
+// workspace and requested Host, together with the committed Host-owned grant
+// identity when the outcome is ready. A missing outcome is distinct from a
 // durable terminal fence, even when a renewal or response is in flight.
-func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission DeviceSession, hostID, claimID string) (string, error) {
-	var state string
+func (s *Store) DeviceSessionPairingOutcome(ctx context.Context, permission DeviceSession, hostID, claimID string) (DeviceSessionPairing, error) {
+	var state, grantID string
 	err := s.poolQueryRow(ctx, `
 		SELECT CASE
 			WHEN e.disabled_at IS NOT NULL OR e.state='enrollment_disabled'
@@ -136,18 +146,32 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 				AND o.grant_generation=g.grant_generation AND g.revoked_at IS NULL THEN 'ready'
 			WHEN p.expires_at <= (unixepoch()*1000) OR prior.revoked
 				OR p.authority_revision<>?6 OR prior.authority_revision<>p.authority_revision THEN 'terminal'
-			ELSE 'pending' END
+			ELSE 'pending' END,
+			COALESCE(o.grant_id,'')
 		FROM pairing_device_sessions p
 		JOIN device_sessions prior ON prior.session_id=p.session_id
 		JOIN external_enrollments e ON e.host_id=p.host_id AND e.workspace_id=p.workspace_id
 		LEFT JOIN pairing_outcomes o ON o.claim_id=p.claim_id
 		LEFT JOIN grants g ON g.host_id=p.host_id AND g.device_id=p.device_id
 		LEFT JOIN external_device_revocations r ON r.host_id=p.host_id AND r.device_id=p.device_id
-			AND r.generation=e.generation
+			AND (r.generation=e.generation OR r.generation=0)
 		WHERE p.claim_id=?1 AND p.host_id=?2 AND p.device_id=?3 AND p.workspace_id=?4
 		AND prior.key_fingerprint=?5`, claimID, hostID, permission.DeviceID, permission.WorkspaceID,
-		permission.KeyFingerprint, permission.AuthorityRevision).Scan(&state)
-	return state, wrapRequestScan(err)
+		permission.KeyFingerprint, permission.AuthorityRevision).Scan(&state, &grantID)
+	if err != nil {
+		return DeviceSessionPairing{}, wrapRequestScan(err)
+	}
+	if state != "ready" {
+		grantID = ""
+	}
+	return DeviceSessionPairing{State: state, GrantID: grantID}, nil
+}
+
+// DeviceSessionPairingStatus reports only the state of a pairing bound to the
+// current Device, workspace and requested Host.
+func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission DeviceSession, hostID, claimID string) (string, error) {
+	outcome, err := s.DeviceSessionPairingOutcome(ctx, permission, hostID, claimID)
+	return outcome.State, err
 }
 
 // lockActiveDeviceSession serializes admitting new work with explicit

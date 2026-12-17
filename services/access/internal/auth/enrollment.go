@@ -53,6 +53,10 @@ func (s *Service) DisableHostScope(ctx context.Context, scope store.RevocationSc
 		}
 		frozen = s.freezeHostConnection(frozen)
 	}
+	// Mark a superseded generation so enforcement treats the delayed retry as
+	// an idempotent old-scope success and does not drop the re-added Host's
+	// current Device subscriptions or grants.
+	frozen.EnrollmentSuperseded = replaced
 	receipt, err := s.enforcer.RevokeHost(ctx, frozen)
 	if err != nil {
 		return receipt, fmt.Errorf("revoke host policy: %w", err)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 )
 
 // Config bounds the WebSocket transport.
@@ -241,8 +242,16 @@ func (s *Server) authenticate(r *http.Request) (Principal, time.Time, error) {
 	if err != nil {
 		return Principal{}, time.Time{}, err
 	}
+	// Channel names embed both identifiers. Refuse a credential that cannot be
+	// routed instead of admitting a connection whose channels can never parse.
+	if !identifier.ValidDeviceID(identity.DeviceID) {
+		return Principal{}, time.Time{}, ErrUnauthorized
+	}
 	hostID := strings.TrimSpace(r.URL.Query().Get("host_id"))
 	if hostID != "" {
+		if !identifier.ValidHostID(hostID) {
+			return Principal{}, time.Time{}, ErrForbidden
+		}
 		if err := s.authenticator.AuthorizeHost(r.Context(), identity, hostID); err != nil {
 			return Principal{}, time.Time{}, err
 		}
@@ -257,6 +266,12 @@ func (s *Server) authenticateHost(ctx context.Context, token string) (Principal,
 		return Principal{}, ErrUnauthorized
 	}
 	hostID, credential := parts[1], parts[2]
+	// Host ids may not contain ":" because this bearer splits on the first two
+	// colons; reject any other out-of-contract identity before touching the
+	// authority store.
+	if !identifier.ValidHostID(hostID) {
+		return Principal{}, ErrUnauthorized
+	}
 	identity, err := s.hosts.AuthenticateHost(ctx, hostID, credential)
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) {

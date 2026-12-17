@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -136,6 +137,145 @@ func TestCountActiveWorkspaceObjectsTracksReservationLifecycle(t *testing.T) {
 	}
 	if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 0 {
 		t.Fatalf("count after cancel = %d, %v", count, err)
+	}
+}
+
+// seedSessionOnlyWorkspace creates a migrated Host that is authorized only by
+// a live managed Device session: a ready enrollment exists, but no local grant
+// row does.
+func seedSessionOnlyWorkspace(t *testing.T, db *Store, workspace, host, device string) (time.Time, DeviceSession) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(ctx, `INSERT INTO external_enrollments
+		(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
+		 host_pq_public_key, relay_credential_hash, operation_id, state)
+		VALUES (?1, ?2, '1', 1, X'', X'', X'', ?3, 'enrollment_ready')`,
+		host, workspace, "op-"+host); err != nil {
+		t.Fatal(err)
+	}
+	session := DeviceSession{
+		ID: "session-" + device, WorkspaceID: workspace, RegionID: "region", DeviceID: device,
+		KeyFingerprint: "fingerprint", AuthorityRevision: "authority",
+		CredentialHash: bytes.Repeat([]byte{9}, 32), Revision: 1, ExpiresAt: now.Add(time.Minute),
+	}
+	if err := db.AdmitDeviceSession(ctx, session, now); err != nil {
+		t.Fatal(err)
+	}
+	return now, session
+}
+
+// reserveSessionOnlyObject writes one session-authorized attachment reservation:
+// grant fields (1,0,0), empty app_session_id, and a legacy omitted enrollment
+// generation. New relay reservations also record the admission grant's
+// enrollment generation; the legacy shape must keep counting for the initial
+// managed enrollment.
+func reserveSessionOnlyObject(t *testing.T, db *Store, ctx context.Context, now time.Time, objectID, host, device string) {
+	t.Helper()
+	length := int64(10)
+	gen, rev, devRev := int64(1), int64(0), int64(0)
+	admission, err := db.ReservePayload(ctx, PayloadReservation{
+		ObjectID: objectID, NodeID: "node-1", OwnerID: "node-1", HostID: host, DeviceID: device,
+		Purpose: "PAYLOAD_PURPOSE_ATTACHMENT_PART", PartID: "part-1", MessageID: "message-" + objectID,
+		Length: length, ReservedBytes: length, Digest: bytes.Repeat([]byte{7}, 32),
+		ExpiresAt:       now.Add(time.Hour),
+		GrantGeneration: &gen, RevocationGeneration: &rev, DeviceRevocationGeneration: &devRev,
+		AttachmentScope: "conversation-1",
+	}, PayloadLimits{
+		MaxObjectBytes: 1024, MaxHostBytes: 1024, MaxNodeBytes: 1024,
+		MaxObjects: 8, MaxActiveUploads: 8,
+	})
+	if err != nil || admission.Reason != "" {
+		t.Fatalf("reserve %s = %+v, err=%v", objectID, admission, err)
+	}
+}
+
+func TestCountActiveWorkspaceObjectsIncludesSessionOnlyReservations(t *testing.T) {
+	db := openWorkspaceStore(t)
+	ctx := context.Background()
+	now, session := seedSessionOnlyWorkspace(t, db, "workspace-1", "session-host", "session-device")
+	seedWorkspaceGrant(t, db, "grant-host", "grant-device", "workspace-1", false)
+	insertTestPayload(t, db, "grant-object", "grant-host", "grant-device", PayloadReserved, now.Add(time.Hour))
+	reserveSessionOnlyObject(t, db, ctx, now, "session-object", "session-host", "session-device")
+
+	if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 2 {
+		t.Fatalf("count = %d, err=%v, want 2 (grant + session reservation)", count, err)
+	}
+	// A second live session for the same Device must not double-count the same
+	// session-only object.
+	second := session
+	second.ID = "session-second"
+	second.CredentialHash = bytes.Repeat([]byte{10}, 32)
+	if err := db.AdmitDeviceSession(ctx, second, now); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 2 {
+		t.Fatalf("count with two live sessions = %d, err=%v, want 2", count, err)
+	}
+	// Cancel releases the session-only reservation slot.
+	if _, err := db.db.Exec(ctx, `UPDATE temporary_ciphertext_objects SET state='expired' WHERE object_id='session-object'`); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 1 {
+		t.Fatalf("count after session object cancel = %d, err=%v, want 1", count, err)
+	}
+	// Finish releases the grant-based reservation slot.
+	if _, err := db.db.Exec(ctx, `UPDATE temporary_ciphertext_objects SET state='ready' WHERE object_id='grant-object'`); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 0 {
+		t.Fatalf("count after grant object finish = %d, err=%v, want 0", count, err)
+	}
+}
+
+func TestCountActiveWorkspaceObjectsReleasesSessionObjectOnExpiryOrSessionLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		expire func(t *testing.T, db *Store, ctx context.Context, now time.Time, session DeviceSession)
+	}{
+		{
+			name: "object expired",
+			expire: func(t *testing.T, db *Store, ctx context.Context, now time.Time, _ DeviceSession) {
+				if _, err := db.db.Exec(ctx, `UPDATE temporary_ciphertext_objects SET expires_at=?2 WHERE object_id=?1`,
+					"session-object", now.Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "session expired",
+			expire: func(t *testing.T, db *Store, ctx context.Context, now time.Time, session DeviceSession) {
+				if _, err := db.db.Exec(ctx, `UPDATE device_sessions SET expires_at=?2 WHERE session_id=?1`,
+					session.ID, now.Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "session revoked",
+			expire: func(t *testing.T, db *Store, ctx context.Context, _ time.Time, session DeviceSession) {
+				if err := db.RevokeDeviceSession(ctx, session.ID, session.Revision+1); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openWorkspaceStore(t)
+			ctx := context.Background()
+			now, session := seedSessionOnlyWorkspace(t, db, "workspace-1", "session-host", "session-device")
+			reserveSessionOnlyObject(t, db, ctx, now, "session-object", "session-host", "session-device")
+			if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 1 {
+				t.Fatalf("initial count = %d, err=%v, want 1", count, err)
+			}
+			tc.expire(t, db, ctx, now, session)
+			if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 0 {
+				t.Fatalf("count after %s = %d, err=%v, want 0", tc.name, count, err)
+			}
+		})
 	}
 }
 

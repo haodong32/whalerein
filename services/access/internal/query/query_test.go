@@ -511,6 +511,78 @@ func TestQueryResultReferenceIssuance(t *testing.T) {
 	}
 }
 
+func TestQueryResultReferenceRequiresMatchingPurpose(t *testing.T) {
+	objectID := "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name      string
+		stored    whalereinv1.PayloadPurpose
+		reference whalereinv1.PayloadPurpose
+		issued    bool
+	}{
+		{"result object and result reference", whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, true},
+		{"history page object and history page reference", whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE, whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE, true},
+		{"result object with history page reference", whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE, false},
+		{"history page object with result reference", whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE, whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			enrollment := int64(3)
+			grant, revocation, deviceRevocation := int64(7), int64(2), int64(1)
+			readyAt := h.now.Add(-time.Second)
+			h.store.objects[objectID] = store.PayloadObject{
+				ObjectID: objectID, HostID: testHost, DeviceID: testDevice,
+				ChannelID: "channel-1", RequestID: "request-1",
+				Purpose: whalereinv1.PayloadPurpose_name[int32(tc.stored)],
+				State:   store.PayloadReady, ExpiresAt: h.now.Add(20 * time.Second), ReadyAt: &readyAt,
+				GrantGeneration: &grant, RevocationGeneration: &revocation,
+				DeviceRevocationGeneration: &deviceRevocation,
+				EnrollmentGeneration:       &enrollment,
+				ConnectionRef:              testRef.String(),
+			}
+			h.store.issueOK = true
+			if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err != nil {
+				t.Fatal(err)
+			}
+			result := &whalereinv1.HostResult{
+				RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
+				Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
+				ResultReference: &whalereinv1.PayloadReference{
+					ObjectId: objectID,
+					Purpose:  tc.reference,
+				},
+			}
+			if !h.service.Complete(context.Background(), testHost, ws.ServerMessage{
+				Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result),
+			}) {
+				t.Fatal("reference result was not handled")
+			}
+			if !tc.issued {
+				if len(h.store.issued) != 0 {
+					t.Fatalf("mismatched reference was issued: %+v", h.store.issued)
+				}
+				if len(h.publisher.snapshot()) != 1 {
+					t.Fatal("mismatched reference reply was published")
+				}
+				return
+			}
+			if len(h.store.issued) != 1 || h.store.issued[0].Purpose != whalereinv1.PayloadPurpose_name[int32(tc.stored)] {
+				t.Fatalf("issued scopes = %+v", h.store.issued)
+			}
+			messages := h.publisher.snapshot()
+			if len(messages) != 2 {
+				t.Fatalf("published messages = %d", len(messages))
+			}
+			var reply whalereinv1.HostResult
+			if err := proto.Unmarshal(messages[1].Body, &reply); err != nil {
+				t.Fatal(err)
+			}
+			if reply.GetResultReference().GetPurpose() != tc.reference {
+				t.Fatalf("reply reference purpose = %v, want %v", reply.GetResultReference().GetPurpose(), tc.reference)
+			}
+		})
+	}
+}
+
 func TestQueryRejectsUnboundResultReference(t *testing.T) {
 	cases := []struct {
 		name   string

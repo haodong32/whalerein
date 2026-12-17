@@ -15,6 +15,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -637,7 +638,7 @@ func (s *Service) Fence(ctx context.Context, req FenceRequest) error {
 	if req.RelayVersion != Epoch {
 		return ErrEpoch
 	}
-	if !hostIDPattern.MatchString(req.HostID) {
+	if !identifier.ValidHostID(req.HostID) {
 		return fmt.Errorf("%w: host id is invalid", ErrInvalid)
 	}
 	if err := validUTF8Component("attachment scope", req.Scope, 256); err != nil {
@@ -734,6 +735,20 @@ func (s *Service) activeGrant(ctx context.Context, hostID, deviceID string) (sto
 	return grant, nil
 }
 
+// enrollmentAuthority reports whether an object's frozen enrollment generation
+// still matches the live admission grant. New reservations always record the
+// admission grant's generation. A NULL value is a legacy row and matches only
+// the standalone generation (0) or the initial managed enrollment (1); any
+// superseded managed enrollment (>1) fences it so a legacy row cannot outlive
+// a Host re-enrollment.
+func enrollmentAuthority(object store.PayloadObject, grant store.AdmissionGrant) bool {
+	if object.EnrollmentGeneration == nil {
+		return grant.EnrollmentGeneration <= 1
+	}
+	return *object.EnrollmentGeneration >= 0 &&
+		uint64(*object.EnrollmentGeneration) == grant.EnrollmentGeneration
+}
+
 // checkGrant rechecks the current revisions on every ciphertext release. A
 // mismatch means the original grant was revoked or re-granted; the old
 // reference stays fenced and no bytes are released.
@@ -757,8 +772,7 @@ func (s *Service) checkGrant(ctx context.Context, object store.PayloadObject) er
 		grant.DeviceRevocationGeneration != uint64(*object.DeviceRevocationGeneration) {
 		return ErrForbidden
 	}
-	if object.EnrollmentGeneration != nil &&
-		(*object.EnrollmentGeneration < 0 || uint64(*object.EnrollmentGeneration) != grant.EnrollmentGeneration) {
+	if !enrollmentAuthority(object, grant) {
 		return ErrForbidden
 	}
 	return nil

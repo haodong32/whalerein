@@ -51,8 +51,8 @@ func (s *Server) handleOperationStatus(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	operationID := params["operation_id"]
-	if !validResourceID(operationID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validOpaqueIDPath(operationID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	if err := s.externalReadAuth(r); err != nil {
@@ -77,8 +77,8 @@ func (s *Server) handleHostEnrollmentProofStatus(w http.ResponseWriter, r *http.
 		return
 	}
 	hostID := params["host_id"]
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validHostIDPath(hostID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	proof, err := requireHostProof(r)
@@ -103,8 +103,8 @@ func (s *Server) handleCredentialReplacement(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	hostID := params["host_id"]
-	if !validResourceID(hostID) {
-		s.writeError(w, r, auth.ErrBadRequest)
+	if !validHostIDPath(hostID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	proof, err := requireHostProof(r)

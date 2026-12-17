@@ -254,6 +254,17 @@ func TestHostProofRejectsAReplayedProofForAnotherOperation(t *testing.T) {
 	}
 }
 
+func TestHostProofRejectsUnroutableHostIDs(t *testing.T) {
+	for _, hostID := range []string{"team:mac", "host+1", "host#1", "host*1", "host/1", "host id"} {
+		_, auth, request := enrollmentFixture(t)
+		auth.HostId = hostID
+		request.HostId = hostID
+		if err := VerifyHostProof(auth, request); !errors.Is(err, ErrAuthorizationMismatch) {
+			t.Fatalf("unroutable Host id %q: %v", hostID, err)
+		}
+	}
+}
+
 func TestHostProofRejectsMismatchedIdentifierAndKeySizes(t *testing.T) {
 	for name, mutate := range map[string]func(*whalereinv1.HostEnrollmentRequest){
 		"host id":      func(r *whalereinv1.HostEnrollmentRequest) { r.HostId = "host-2" },

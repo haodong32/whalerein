@@ -7,6 +7,7 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/proto"
 )
@@ -84,7 +85,7 @@ func (s *Server) PublishRequest(ctx context.Context, hostID string, request *wha
 	if request == nil {
 		return errors.New("ws: request is required")
 	}
-	if !ValidID(hostID) {
+	if !identifier.ValidHostID(hostID) {
 		return ErrInvalidChannel
 	}
 	if request.GetHostId() != "" && request.GetHostId() != hostID {
@@ -110,7 +111,7 @@ func (s *Server) PublishDeviceEvent(_ context.Context, hostID, deviceID string, 
 	if s == nil {
 		return ErrUnavailable
 	}
-	if !ValidID(hostID) || !ValidID(deviceID) {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) {
 		return ErrInvalidChannel
 	}
 	var event whalereinv1.EventEnvelope
@@ -134,7 +135,7 @@ func (s *Server) PublishValidatedDeviceEvent(_ context.Context, hostID, deviceID
 	if s == nil {
 		return ErrUnavailable
 	}
-	if !ValidID(hostID) || !ValidID(deviceID) {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) {
 		return ErrInvalidChannel
 	}
 	s.Publish(DeviceEventChannel(hostID, deviceID), payload, "", true, time.Time{})
@@ -147,7 +148,7 @@ func (s *Server) PublishDeviceNotice(_ context.Context, hostID, deviceID string,
 	if s == nil {
 		return ErrUnavailable
 	}
-	if !ValidID(hostID) || !ValidID(deviceID) {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) {
 		return ErrInvalidChannel
 	}
 	if notice == nil || notice.GetRequestId() == "" {
@@ -180,7 +181,8 @@ func (s *Server) PublishDeviceNotice(_ context.Context, hostID, deviceID string,
 // PublishRequestReceipt sends an authoritative submission receipt on the
 // Device's server-only receipt channel.
 func (s *Server) PublishRequestReceipt(_ context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error {
-	if !ValidID(hostID) || !ValidID(deviceID) || receipt == nil || receipt.GetRequestId() == "" {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) ||
+		receipt == nil || !identifier.ValidOpaqueID(receipt.GetRequestId(), identifier.MaxOpaqueIDBytes) {
 		return ErrInvalidChannel
 	}
 	payload, err := proto.Marshal(receipt)
@@ -193,7 +195,10 @@ func (s *Server) PublishRequestReceipt(_ context.Context, hostID, deviceID strin
 // PublishRequestReceiptError answers a submission with a status code and no
 // payload, preserving the retryability of temporary failures.
 func (s *Server) PublishRequestReceiptError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ReplyHint) error {
-	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
+	// requestID is the frame correlation, not a channel segment: it keeps the
+	// opaque identifier alphabet ("/", "#", "+", "*" are valid).
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) ||
+		!identifier.ValidOpaqueID(requestID, identifier.MaxOpaqueIDBytes) || errorCode == 0 {
 		return ErrInvalidChannel
 	}
 	return s.publishDeviceReply(DeviceReceiptChannel(hostID, deviceID), requestID, nil, errorCode, hint)
@@ -202,7 +207,8 @@ func (s *Server) PublishRequestReceiptError(_ context.Context, hostID, deviceID,
 // PublishRequestState sends an authoritative request state on the Device's
 // server-only state channel.
 func (s *Server) PublishRequestState(_ context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error {
-	if !ValidID(hostID) || !ValidID(deviceID) || state == nil || state.GetRequestId() == "" {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) ||
+		state == nil || !identifier.ValidOpaqueID(state.GetRequestId(), identifier.MaxOpaqueIDBytes) {
 		return ErrInvalidChannel
 	}
 	payload, err := proto.Marshal(state)
@@ -214,7 +220,8 @@ func (s *Server) PublishRequestState(_ context.Context, hostID, deviceID string,
 
 // PublishRequestStateError answers a read with a status code and no payload.
 func (s *Server) PublishRequestStateError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ReplyHint) error {
-	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) ||
+		!identifier.ValidOpaqueID(requestID, identifier.MaxOpaqueIDBytes) || errorCode == 0 {
 		return ErrInvalidChannel
 	}
 	return s.publishDeviceReply(DeviceStateChannel(hostID, deviceID), requestID, nil, errorCode, hint)
@@ -223,7 +230,8 @@ func (s *Server) PublishRequestStateError(_ context.Context, hostID, deviceID, r
 // PublishHeartbeatAck confirms one renewed client lease on the Device's
 // server-only heartbeat-ack channel.
 func (s *Server) PublishHeartbeatAck(_ context.Context, hostID, deviceID, requestID string) error {
-	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) ||
+		!identifier.ValidOpaqueID(requestID, identifier.MaxOpaqueIDBytes) {
 		return ErrInvalidChannel
 	}
 	return s.publishDeviceReply(DeviceHeartbeatAckChannel(hostID, deviceID), requestID, nil, 0, ReplyHint{})
@@ -231,7 +239,8 @@ func (s *Server) PublishHeartbeatAck(_ context.Context, hostID, deviceID, reques
 
 // PublishHeartbeatAckStatus answers a heartbeat with a status code and no payload.
 func (s *Server) PublishHeartbeatAckStatus(_ context.Context, hostID, deviceID, requestID string, errorCode uint32, hint ReplyHint) error {
-	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
+	if !identifier.ValidHostID(hostID) || !identifier.ValidDeviceID(deviceID) ||
+		!identifier.ValidOpaqueID(requestID, identifier.MaxOpaqueIDBytes) || errorCode == 0 {
 		return ErrInvalidChannel
 	}
 	return s.publishDeviceReply(DeviceHeartbeatAckChannel(hostID, deviceID), requestID, nil, errorCode, hint)
@@ -299,6 +308,15 @@ func (s *Server) DeviceConnectionSession(deviceID string, ref store.ConnectionRe
 		return "", false
 	}
 	return s.registry.DeviceConnectionSession(deviceID, ref)
+}
+
+// HostConnections returns every live connection of one Host ordered oldest to
+// newest so revocation can freeze the complete reconnect-overlap set.
+func (s *Server) HostConnections(hostID string) []store.ScopeConnection {
+	if s == nil {
+		return nil
+	}
+	return s.registry.HostConnections(hostID)
 }
 
 func (s *Server) HostScopeConnection(hostID string) (store.ScopeConnection, bool) {

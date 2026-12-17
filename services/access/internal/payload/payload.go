@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -643,42 +642,8 @@ func (s *Service) discardStaged(objectID string) {
 // DirEntryIDs extracts valid object ids from the managed directories so
 // reconciliation can compare files with metadata.
 func (s *Service) scanManagedFiles(limit int) ([]managedFile, error) {
-	var files []managedFile
-	read := func(dir string, match func(string) (string, bool)) error {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-		for _, entry := range entries {
-			if entry.IsDir() || len(files) >= limit {
-				continue
-			}
-			if id, ok := match(entry.Name()); ok {
-				files = append(files, managedFile{ObjectID: id, Path: filepath.Join(dir, entry.Name())})
-			}
-		}
-		return nil
-	}
-	if err := read(s.tmp, matchTemporaryName); err != nil {
-		return nil, err
-	}
-	subdirs, err := os.ReadDir(s.objects)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	for _, sub := range subdirs {
-		if !sub.IsDir() || len(files) >= limit {
-			continue
-		}
-		if err := read(filepath.Join(s.objects, sub.Name()), matchObjectName); err != nil {
-			return nil, err
-		}
-	}
-	return files, nil
+	files, _, _, err := s.scanManagedFilesPage(managedScanCursor{}, limit)
+	return files, err
 }
 
 type managedFile struct {

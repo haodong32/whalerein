@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -113,9 +113,7 @@ type Dependencies struct {
 	DevicePairing         DevicePairing
 	DeviceGrants          DeviceGrantStore
 	DeviceEnforcer        DeviceGrantEnforcer
-	HostClientGrants      HostClientGrants
 	HostClientProbe       HostClientProbe
-	HostPresence          HostPresence
 	DeviceSessions        DeviceSessionStore
 	DeviceSessionEnforcer DeviceSessionEnforcer
 
@@ -140,11 +138,7 @@ type Service struct {
 	devicePairing      DevicePairing
 	deviceGrants       DeviceGrantStore
 	deviceEnforcer     DeviceGrantEnforcer
-	hostClientGrants   HostClientGrants
 	hostClientProbe    HostClientProbe
-	hostPresence       HostPresence
-	proofMu            sync.Mutex
-	sessionProofs      map[sessionProofScope]cachedSessionProof
 }
 
 // Validate checks the complete external-mode construction contract. It is
@@ -161,7 +155,6 @@ func (d Dependencies) Validate() error {
 	require("device pairing", d.DevicePairing != nil)
 	require("device grants", d.DeviceGrants != nil)
 	require("device grant enforcer", d.DeviceEnforcer != nil)
-	require("host client grants", d.HostClientGrants != nil)
 	require("host client probe", d.HostClientProbe != nil)
 	require("device session store", d.DeviceSessions != nil)
 	require("device session enforcer", d.DeviceSessionEnforcer != nil)
@@ -191,9 +184,7 @@ func New(deps Dependencies) (*Service, error) {
 		devicePairing:        deps.DevicePairing,
 		deviceGrants:         deps.DeviceGrants,
 		deviceEnforcer:       deps.DeviceEnforcer,
-		hostClientGrants:     deps.HostClientGrants,
 		hostClientProbe:      deps.HostClientProbe,
-		hostPresence:         deps.HostPresence,
 		deviceSessions:       deps.DeviceSessions,
 		sessionEnforcer:      deps.DeviceSessionEnforcer,
 		requireDeviceSession: deps.RequireDeviceSession,
@@ -385,6 +376,9 @@ func (s *Service) EnrollmentStatusForHost(ctx context.Context, hostID string, pr
 // credential is returned exactly once; a same-payload replay returns a
 // credential-free receipt, and a changed payload is a conflict.
 func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *whalereinv1.ExternalAuthorization, proof HostOwnershipProof) (*CredentialReplacement, error) {
+	if !identifier.ValidHostID(hostID) {
+		return nil, ErrAuthorizationMismatch
+	}
 	if err := s.trust.Verify(auth, PurposeHostCredentialRecovery, s.now()); err != nil {
 		return nil, err
 	}
@@ -719,6 +713,12 @@ func mapStoreError(err error) error {
 		return errors.Join(ErrNotFound, err)
 	case errors.Is(err, store.ErrCloudGrantMissing):
 		return errors.Join(ErrDeviceGrantMissing, err)
+	case errors.Is(err, store.ErrUnavailable), errors.Is(err, store.ErrStorageFull), errors.Is(err, store.ErrCorrupt):
+		// A busy, full or corrupt local store is retryable infrastructure, not
+		// an authorization refusal. Preserve the store detail for logs while
+		// classifying it as enforcement unavailable so every admission endpoint
+		// and the WebSocket adapter answer 503 instead of 403/500.
+		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
 	default:
 		return err
 	}

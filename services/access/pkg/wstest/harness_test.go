@@ -29,6 +29,7 @@ type fixture struct {
 	harness *Harness
 	public  ed25519.PublicKey
 	private ed25519.PrivateKey
+	dbPath  string
 }
 
 func newFixture(t *testing.T, authorized map[string][]string) *fixture {
@@ -37,8 +38,9 @@ func newFixture(t *testing.T, authorized map[string][]string) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dbPath := filepath.Join(t.TempDir(), "access.db")
 	harness, err := New(Options{
-		DatabasePath: filepath.Join(t.TempDir(), "access.db"),
+		DatabasePath: dbPath,
 		Trust: Trust{
 			Issuer: "https://issuer.test", ServiceIdentity: "https://access.test", Region: "region",
 			Keys: []VerificationKey{{ID: "key-1", PublicKey: public}},
@@ -49,18 +51,25 @@ func newFixture(t *testing.T, authorized map[string][]string) *fixture {
 		t.Fatalf("new harness: %v", err)
 	}
 	t.Cleanup(harness.Close)
-	return &fixture{harness: harness, public: public, private: private}
+	return &fixture{harness: harness, public: public, private: private, dbPath: dbPath}
 }
 
 type permitSpec struct {
-	session   string
-	device    string
-	workspace string
-	revision  int64
-	issued    time.Time
-	expires   time.Time
-	deviceKey []byte
-	proofKey  []byte
+	session           string
+	device            string
+	workspace         string
+	revision          int64
+	issued            time.Time
+	expires           time.Time
+	deviceKey         []byte
+	proofKey          []byte
+	issuer            string
+	audience          string
+	region            string
+	environment       string
+	authorityRevision string
+	keyID             string
+	signer            ed25519.PrivateKey
 }
 
 func (f *fixture) permit(t *testing.T, spec permitSpec) string {
@@ -96,20 +105,42 @@ func (f *fixture) permit(t *testing.T, spec permitSpec) string {
 		}
 		spec.proofKey = []byte(proof)
 	}
+	if spec.issuer == "" {
+		spec.issuer = "https://issuer.test"
+	}
+	if spec.audience == "" {
+		spec.audience = "https://access.test"
+	}
+	if spec.region == "" {
+		spec.region = "region"
+	}
+	if spec.environment == "" {
+		spec.environment = "local"
+	}
+	if spec.authorityRevision == "" {
+		spec.authorityRevision = "rev-1"
+	}
+	if spec.keyID == "" {
+		spec.keyID = "key-1"
+	}
+	signer := spec.signer
+	if signer == nil {
+		signer = f.private
+	}
 	claim := &whalereinv1.ExternalAuthorization{
 		AuthVersion: external.AuthVersion, AuthorizationId: "authorization-" + spec.session,
-		Issuer: "https://issuer.test", Audience: "https://access.test",
-		Purpose: external.PurposeDeviceSession, WorkspaceId: spec.workspace, RegionId: "region",
-		OperationId: spec.session, EnrollmentRevision: "rev-1", Precondition: "local",
+		Issuer: spec.issuer, Audience: spec.audience,
+		Purpose: external.PurposeDeviceSession, WorkspaceId: spec.workspace, RegionId: spec.region,
+		OperationId: spec.session, EnrollmentRevision: spec.authorityRevision, Precondition: spec.environment,
 		ExpectedRevision: strconv.FormatInt(spec.revision, 10), DeviceId: spec.device,
 		DevicePublicKeys:      [][]byte{spec.deviceKey},
 		IssuedAtUnixMs:        spec.issued.UnixMilli(),
 		ExpiresAtUnixMs:       spec.expires.UnixMilli(),
 		Nonce:                 make([]byte, sha256.Size),
 		SessionProofPublicKey: spec.proofKey,
-		KeyId:                 "key-1",
+		KeyId:                 spec.keyID,
 	}
-	claim.Signature = ed25519.Sign(f.private, []byte(external.CanonicalInput(claim)))
+	claim.Signature = ed25519.Sign(signer, []byte(external.CanonicalInput(claim)))
 	raw, err := proto.Marshal(claim)
 	if err != nil {
 		t.Fatal(err)
@@ -222,6 +253,9 @@ func TestDeviceTokenAdmission(t *testing.T) {
 	}
 	if err := f.harness.EndSession("session-1"); err != nil {
 		t.Fatalf("end session: %v", err)
+	}
+	if err := f.harness.AdmitPermit(token); err == nil {
+		t.Fatal("an ended session admitted its permit")
 	}
 	if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
 		t.Fatalf("ended session token = %v", err)
@@ -402,18 +436,22 @@ func TestNonHandshakeDependenciesRefuse(t *testing.T) {
 // transport must translate into an unavailable or forbidden result.
 type faultyStore struct {
 	*store.Store
-	credentialErr error
-	admitErr      error
-	allowsHostErr error
-	grantErr      error
-	grant         *store.AdmissionGrant
-	ensureHostErr error
-	allowHost     bool
+	credentialErr      error
+	credentialOverride *store.DeviceSession
+	admitErr           error
+	allowsHostErr      error
+	grantErr           error
+	grant              *store.AdmissionGrant
+	ensureHostErr      error
+	allowHost          bool
 }
 
 func (f *faultyStore) DeviceSessionByCredential(ctx context.Context, digest []byte, now time.Time) (store.DeviceSession, error) {
 	if f.credentialErr != nil {
 		return store.DeviceSession{}, f.credentialErr
+	}
+	if f.credentialOverride != nil {
+		return *f.credentialOverride, nil
 	}
 	return f.Store.DeviceSessionByCredential(ctx, digest, now)
 }
@@ -577,4 +615,215 @@ func seedEnrollment(ctx context.Context, data *store.Store, workspace, hostID st
 		return "", err
 	}
 	return credential, nil
+}
+
+// openHarnessAt opens a harness on an explicit database path and trust scope so
+// tests can reopen the same durable store under a changed configured trust.
+func openHarnessAt(t *testing.T, dbPath string, public ed25519.PublicKey, env, region, authority string, authorized map[string][]string) *Harness {
+	t.Helper()
+	h, err := New(Options{
+		DatabasePath: dbPath,
+		Trust: Trust{
+			Issuer: "https://issuer.test", ServiceIdentity: "https://access.test", Region: region,
+			Keys: []VerificationKey{{ID: "key-1", PublicKey: public}},
+		},
+		Environment: env, AuthorityRevision: authority, AuthorizedHosts: authorized,
+	})
+	if err != nil {
+		t.Fatalf("open harness: %v", err)
+	}
+	t.Cleanup(h.Close)
+	return h
+}
+
+func dialHarness(t *testing.T, h *Harness, token, query string) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	return websocket.Dial(ctx, h.URL()+query, &websocket.DialOptions{
+		Subprotocols: []string{ws.Subprotocol},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + token}},
+	})
+}
+
+func TestFreshAndAdmittedPermitsHandshake(t *testing.T) {
+	for name, admitFirst := range map[string]bool{
+		"fresh permit handshakes without prior admission": false,
+		"AdmitPermit then handshake":                      true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
+			token := f.permit(t, permitSpec{})
+			if admitFirst {
+				f.admit(t, token)
+			}
+			socket, response, err := dialHarness(t, f.harness, token, "?host_id=host-1")
+			if err != nil {
+				status := 0
+				if response != nil {
+					status = response.StatusCode
+				}
+				t.Fatalf("handshake: %v (status %d)", err, status)
+			}
+			_ = socket.CloseNow()
+		})
+	}
+}
+
+func TestPermitAdmissionRefusesInvalidForeignExpiredAndOutOfScope(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
+	_, foreignPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, f.permit(t, permitSpec{})); err != nil {
+		t.Fatalf("baseline valid permit refused: %v", err)
+	}
+	now := time.Now().UTC()
+	expired := now.Add(-10 * time.Minute)
+	for name, token := range map[string]string{
+		"invalid token":            "not-a-permit",
+		"foreign signature":        f.permit(t, permitSpec{signer: foreignPrivate}),
+		"unknown key id":           f.permit(t, permitSpec{keyID: "key-unknown"}),
+		"expired permit":           f.permit(t, permitSpec{issued: expired, expires: expired.Add(4 * time.Minute)}),
+		"wrong audience":           f.permit(t, permitSpec{audience: "https://other-access.test"}),
+		"wrong region":             f.permit(t, permitSpec{region: "other-region"}),
+		"wrong environment":        f.permit(t, permitSpec{environment: "other"}),
+		"wrong authority revision": f.permit(t, permitSpec{authorityRevision: "rev-2"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := f.harness.AdmitPermit(token); err == nil {
+				t.Fatal("AdmitPermit accepted a refused permit")
+			}
+			if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
+				t.Fatalf("AuthenticateDeviceToken = %v, want Unauthorized", err)
+			}
+			_, response, dialErr := dialHarness(t, f.harness, token, "")
+			if dialErr == nil {
+				t.Fatal("handshake accepted a refused permit")
+			}
+			if response == nil || response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("handshake status = %v, want 401", response)
+			}
+		})
+	}
+}
+
+func TestPermitAdmittedBeforeTrustChangeIsRefusedAfterRestart(t *testing.T) {
+	f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
+	token := f.permit(t, permitSpec{})
+	f.admit(t, token)
+	f.harness.Close()
+	rotatedPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		public      ed25519.PublicKey
+		env, region string
+		authority   string
+		allowed     bool
+	}{
+		{"unchanged trust still accepts", f.public, "local", "region", "rev-1", true},
+		{"environment changed", f.public, "staging", "region", "rev-1", false},
+		{"region changed", f.public, "local", "region-2", "rev-1", false},
+		{"authority revision changed", f.public, "local", "region", "rev-2", false},
+		{"signing key rotated", rotatedPublic, "local", "region", "rev-1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := openHarnessAt(t, f.dbPath, tc.public, tc.env, tc.region, tc.authority,
+				map[string][]string{"device-1": {"host-1"}})
+			ctx := context.Background()
+			admitErr := h.AdmitPermit(token)
+			_, authErr := (authenticator{harness: h}).AuthenticateDeviceToken(ctx, token)
+			if tc.allowed {
+				if admitErr != nil {
+					t.Fatalf("unchanged trust refused cached admission: %v", admitErr)
+				}
+				if authErr != nil {
+					t.Fatalf("unchanged trust refused authentication: %v", authErr)
+				}
+				socket, _, dialErr := dialHarness(t, h, token, "?host_id=host-1")
+				if dialErr != nil {
+					t.Fatalf("unchanged trust handshake: %v", dialErr)
+				}
+				_ = socket.CloseNow()
+				return
+			}
+			if admitErr == nil {
+				t.Fatal("AdmitPermit accepted a permit admitted under the previous trust")
+			}
+			if !errors.Is(authErr, ws.ErrUnauthorized) {
+				t.Fatalf("AuthenticateDeviceToken = %v, want Unauthorized", authErr)
+			}
+			_, response, dialErr := dialHarness(t, h, token, "")
+			if dialErr == nil {
+				t.Fatal("handshake served a permit admitted under the previous trust")
+			}
+			if response == nil || response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("handshake status = %v, want 401", response)
+			}
+		})
+	}
+}
+
+// A digest hit whose stored claims disagree with the presented permit is
+// inconsistent state. Production AdmitSessionPermit fails closed; the harness
+// must exercise that validation instead of re-admitting the verified claims.
+func TestHarnessAdmissionUsesProductionCacheValidation(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
+	token := f.permit(t, permitSpec{})
+	f.admit(t, token)
+	live, err := f.harness.external.VerifySessionPermit(token, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("verify admitted permit: %v", err)
+	}
+	stale := live
+	stale.ProofPublicKey = append([]byte(nil), live.ProofPublicKey...)
+	stale.ProofPublicKey[0] ^= 0xFF
+	realStore := f.data(t)
+	f.harness.store = &faultyStore{Store: realStore, credentialOverride: &stale}
+
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, token); !errors.Is(err, ws.ErrUnauthorized) {
+		t.Fatalf("inconsistent cached admission accepted by auth: %v", err)
+	}
+	if err := f.harness.AdmitPermit(token); err == nil {
+		t.Fatal("AdmitPermit accepted an inconsistent cached admission")
+	}
+	_, response, dialErr := dialHarness(t, f.harness, token, "")
+	if dialErr == nil {
+		t.Fatal("handshake served an inconsistent cached admission")
+	}
+	if response == nil || response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("handshake status = %v, want 401", response)
+	}
+}
+
+// Production admission reuses a matching cached row without rewriting it; a
+// repeated AdmitPermit must therefore succeed even when admission writes fail,
+// while a new permit still needs the write and surfaces unavailable.
+func TestHarnessAdmitPermitCacheHitDoesNotRequireAdmissionWrite(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, map[string][]string{"device-1": {"host-1"}})
+	token := f.permit(t, permitSpec{})
+	f.admit(t, token)
+	realStore := f.data(t)
+	f.harness.store = &faultyStore{Store: realStore, admitErr: errors.New("store down")}
+
+	if err := f.harness.AdmitPermit(token); err != nil {
+		t.Fatalf("cached AdmitPermit required an admission write: %v", err)
+	}
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, token); err != nil {
+		t.Fatalf("cached authentication required an admission write: %v", err)
+	}
+	fresh := f.permit(t, permitSpec{session: "session-2"})
+	if err := f.harness.AdmitPermit(fresh); err == nil {
+		t.Fatal("new permit admitted while the store rejected writes")
+	}
+	if _, err := f.authn().AuthenticateDeviceToken(ctx, fresh); !errors.Is(err, ws.ErrUnavailable) {
+		t.Fatalf("new permit with failed admission = %v, want Unavailable", err)
+	}
 }

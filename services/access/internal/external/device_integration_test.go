@@ -265,9 +265,6 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 
 	path := "/v1/enrollments/hosts/host/devices/device"
 	webRequest(t, server.URL, http.MethodGet, path+"?workspaceId=workspace", "", nil, http.StatusNotFound)
-	if _, err := service.DeviceGrantStatus(ctx, "another-workspace", "host", "device"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("foreign workspace status err = %v, want store.ErrNotFound", err)
-	}
 	if err := service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); err != nil {
 		t.Fatalf("RevokeDeviceGrant(device) = %v", err)
 	}

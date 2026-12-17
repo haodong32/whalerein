@@ -71,11 +71,13 @@ func (s *Store) PruneObjectDownloadCharges(ctx context.Context, now time.Time) (
 	return cmd.RowsAffected(), nil
 }
 
-// CountActiveWorkspaceObjects counts live reservations whose Host/Device grant
-// still resolves to workspaceID. It is the durable initialization for the
-// relay's per-workspace in-flight cap: a reservation leaves the count at
-// Finish (state ready), Cancel, or expiry, and an expired row is excluded even
-// before the cleanup tick transitions it.
+// CountActiveWorkspaceObjects counts reserved objects whose Host/Device grant
+// or live managed Device session resolves to workspaceID. It is the durable
+// initialization for the relay's per-workspace in-flight cap: a reservation
+// leaves the count at Finish (state ready), Cancel, or expiry, and an expired
+// row is excluded even before the cleanup tick transitions it. The session
+// branch mirrors the payload liveness predicate so migrated/session-only
+// reservations consume their workspace slot.
 func (s *Store) CountActiveWorkspaceObjects(ctx context.Context, workspaceID string, now time.Time) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, ErrUnavailable
@@ -85,11 +87,20 @@ func (s *Store) CountActiveWorkspaceObjects(ctx context.Context, workspaceID str
 	}
 	var count int
 	if err := s.db.QueryRow(ctx, `
-		SELECT COUNT(DISTINCT o.object_id)
-		FROM temporary_ciphertext_objects o
-		JOIN grant_authority g ON g.host_id = o.host_id AND g.device_id = o.device_id
-		JOIN external_enrollments e ON e.host_id = g.host_id
-		WHERE e.workspace_id = ?1 AND o.state = 'reserved' AND o.expires_at > ?2`,
+		SELECT COUNT(*) FROM (
+			SELECT o.object_id
+			FROM temporary_ciphertext_objects o
+			JOIN grant_authority g ON g.host_id = o.host_id AND g.device_id = o.device_id
+			JOIN external_enrollments e ON e.host_id = g.host_id
+			WHERE e.workspace_id = ?1 AND o.state = 'reserved' AND o.expires_at > ?2
+			UNION
+			SELECT o.object_id
+			FROM temporary_ciphertext_objects o
+			WHERE o.state = 'reserved' AND o.expires_at > ?2
+			  AND `+payloadSessionFallbackSQL+`
+			  AND EXISTS (SELECT 1 FROM external_enrollments ew
+			              WHERE ew.host_id = o.host_id AND ew.workspace_id = ?1)
+		) AS active_objects`,
 		workspaceID, now.UTC()).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count workspace objects: %w", err)
 	}

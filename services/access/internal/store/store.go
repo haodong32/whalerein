@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -203,12 +204,17 @@ const (
 )
 
 // GrantStamp is the durable grant revision bound to a request at submission.
-// All four values are written together; a partially written stamp cannot be
-// interpreted as current authority.
+// New rows write all revision values together; a partially written stamp
+// cannot be interpreted as current authority. Rows created before the
+// enrollment-generation migration carry enrollment generation zero.
 type GrantStamp struct {
 	GrantGeneration            uint64
 	RevocationGeneration       uint64
 	DeviceRevocationGeneration uint64
+	// EnrollmentGeneration is the managed Host enrollment captured with the
+	// grant at admission. Zero is the Standalone generation and the value
+	// retained for rows created before the enrollment-generation migration.
+	EnrollmentGeneration uint64
 	// ResultLimitBytes is the validated raw ciphertext allowance for this
 	// request. The encoded HTTPS bound is derived when forwarding.
 	ResultLimitBytes int64
@@ -304,7 +310,7 @@ var requestInsertColumns = `request_id, host_id, device_id, command_id, payload_
 	grant_generation, revocation_generation, device_revocation_generation, result_limit_bytes,
 	relay_version, body_reference, result_reference,
 	notice_pending, notice_attempts, notice_next_attempt, notice_published_at,
-	notice_status, notice_updated_at`
+	notice_status, notice_updated_at, enrollment_generation`
 
 var requestColumns = requestInsertColumns + `, device_session_id`
 
@@ -321,6 +327,7 @@ type requestScan struct {
 	revocationGeneration       *int64
 	deviceRevocationGeneration *int64
 	resultLimitBytes           *int64
+	enrollmentGeneration       *int64
 	relayVersion               int32
 	noticeStatus               string
 	noticeUpdatedAt            *time.Time
@@ -366,6 +373,7 @@ func (s *requestScan) targets() []any {
 		&s.req.NoticePublishedAt,
 		&s.noticeStatus,
 		&s.noticeUpdatedAt,
+		&s.enrollmentGeneration,
 		&s.deviceSessionID,
 	}
 }
@@ -384,12 +392,16 @@ func (s *requestScan) finish() Request {
 	req.NoticeStatus = parseStatus(s.noticeStatus)
 	req.NoticeUpdatedAt = s.noticeUpdatedAt
 	if s.grantGeneration != nil && s.revocationGeneration != nil && s.deviceRevocationGeneration != nil && s.resultLimitBytes != nil {
-		req.Stamp = &GrantStamp{
+		stamp := &GrantStamp{
 			GrantGeneration:            uint64(*s.grantGeneration),
 			RevocationGeneration:       uint64(*s.revocationGeneration),
 			DeviceRevocationGeneration: uint64(*s.deviceRevocationGeneration),
 			ResultLimitBytes:           *s.resultLimitBytes,
 		}
+		if s.enrollmentGeneration != nil {
+			stamp.EnrollmentGeneration = uint64(*s.enrollmentGeneration)
+		}
+		req.Stamp = stamp
 	}
 	return req
 }
@@ -438,8 +450,18 @@ func StatusName(value whalereinv1.OnlineStatus) string {
 }
 
 func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	// SQLite has no pgconn error type. normalizeSQLiteError folds constraint
+	// failures into ErrConflict while retaining the driver message; recognize
+	// the unique-constraint spelling so callers still distinguish a duplicate
+	// key from other conflicts, whether or not the error was normalized first.
+	return strings.Contains(strings.ToLower(err.Error()), "unique constraint failed")
 }
 
 func wrapRequestScan(err error) error {

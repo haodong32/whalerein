@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -465,49 +466,78 @@ func (s *Service) Recover(ctx context.Context) error {
 			repairs++
 		}
 	}
-	page, err := s.store.ReadyPayloadPage(ctx, ownerID, "", batch)
-	if err != nil {
-		errs = append(errs, err)
-	}
-	for _, object := range page {
-		if !s.owns(object) {
-			continue
+	// Every pass pages through all ready rows so a missing-file row with a high
+	// object id is reached even when the first page is full of healthy rows.
+	afterID := ""
+	for {
+		page, pageErr := s.store.ReadyPayloadPage(ctx, ownerID, afterID, batch)
+		if pageErr != nil {
+			errs = append(errs, pageErr)
+			break
 		}
-		if _, statErr := os.Stat(s.finalPath(object.ObjectID)); errors.Is(statErr, os.ErrNotExist) {
-			if _, cancelErr := s.store.CancelPayload(ctx, store.PayloadReadScope{ObjectID: object.ObjectID, OwnerID: ownerID}, now); cancelErr != nil {
-				errs = append(errs, cancelErr)
-			} else {
-				repairs++
+		if len(page) == 0 {
+			break
+		}
+		for _, object := range page {
+			if !s.owns(object) {
+				continue
+			}
+			if _, statErr := os.Stat(s.finalPath(object.ObjectID)); errors.Is(statErr, os.ErrNotExist) {
+				if _, cancelErr := s.store.CancelPayload(ctx, store.PayloadReadScope{ObjectID: object.ObjectID, OwnerID: ownerID}, now); cancelErr != nil {
+					errs = append(errs, cancelErr)
+				} else {
+					repairs++
+				}
 			}
 		}
+		lastID := page[len(page)-1].ObjectID
+		if lastID <= afterID {
+			// Defensive stop for a store that does not advance the cursor.
+			break
+		}
+		afterID = lastID
+		if len(page) < batch {
+			break
+		}
 	}
-	files, err := s.scanManagedFiles(batch * 4)
-	if err != nil {
-		errs = append(errs, err)
-	}
+	// The managed-file directory has no durable cursor, so scan it in bounded
+	// pages until the lexicographic end. Repeated calls would otherwise revisit
+	// the same lowest-id files forever and never reach a high-id orphan.
+	scanCursor := managedScanCursor{}
 	orphans := 0
-	for _, file := range files {
-		object, getErr := s.store.GetPayload(ctx, file.ObjectID)
-		switch {
-		case errors.Is(getErr, store.ErrNotFound):
-			if removeErr := removeCommittedFiles(file.Path); removeErr != nil {
-				errs = append(errs, removeErr)
-				continue
-			}
-			orphans++
-		case getErr != nil:
-			errs = append(errs, getErr)
-		case !s.owns(object):
-			// Another node's metadata must not cause this node to delete a
-			// file from its own root.
-			continue
-		case object.State == store.PayloadDeleted:
-			if removeErr := removeCommittedFiles(file.Path); removeErr != nil {
-				errs = append(errs, removeErr)
-				continue
-			}
-			orphans++
+	for {
+		files, nextCursor, done, scanErr := s.scanManagedFilesPage(scanCursor, batch*4)
+		if scanErr != nil {
+			errs = append(errs, scanErr)
+			break
 		}
+		for _, file := range files {
+			object, getErr := s.store.GetPayload(ctx, file.ObjectID)
+			switch {
+			case errors.Is(getErr, store.ErrNotFound):
+				if removeErr := removeCommittedFiles(file.Path); removeErr != nil {
+					errs = append(errs, removeErr)
+					continue
+				}
+				orphans++
+			case getErr != nil:
+				errs = append(errs, getErr)
+			case !s.owns(object):
+				// Another node's metadata must not cause this node to delete a
+				// file from its own root.
+				continue
+			case object.State == store.PayloadDeleted:
+				if removeErr := removeCommittedFiles(file.Path); removeErr != nil {
+					errs = append(errs, removeErr)
+					continue
+				}
+				orphans++
+			}
+		}
+		if done || nextCursor == scanCursor {
+			break
+		}
+		scanCursor = nextCursor
 	}
 	if s.metrics != nil {
 		s.metrics.PayloadReconcile("repairs", repairs)
@@ -518,6 +548,92 @@ func (s *Service) Recover(ctx context.Context) error {
 		s.logger.Info("payload storage reconciled", "repairs", repairs, "orphans", orphans)
 	}
 	return errors.Join(errs...)
+}
+
+// managedScanCursor is the lexicographic continuation for one bounded pass over
+// the managed ciphertext directory. Phase zero walks staged temp files; phase
+// one walks committed object files in subdirectory order. The zero cursor
+// starts a full scan. Both phases are ordered by object id so every pass makes
+// forward progress and high-id files are eventually reached.
+type managedScanCursor struct {
+	phase int
+	dir   string
+	after string
+}
+
+// scanManagedFilesPage returns at most limit managed files strictly after the
+// cursor. It keeps the per-call memory bounded while still exposing a
+// continuation for the remaining files. A nil error with done=true means the
+// lexicographic end was reached.
+func (s *Service) scanManagedFilesPage(cursor managedScanCursor, limit int) ([]managedFile, managedScanCursor, bool, error) {
+	if limit <= 0 {
+		return nil, cursor, true, nil
+	}
+	files := make([]managedFile, 0, limit)
+	position := cursor
+	objectDir, objectAfter := "", ""
+	if cursor.phase == 0 {
+		entries, err := os.ReadDir(s.tmp)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, cursor, false, err
+		}
+		if err == nil {
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			for _, entry := range entries {
+				if entry.IsDir() || entry.Name() <= cursor.after {
+					continue
+				}
+				id, ok := matchTemporaryName(entry.Name())
+				if !ok {
+					continue
+				}
+				if len(files) >= limit {
+					return files, position, false, nil
+				}
+				files = append(files, managedFile{ObjectID: id, Path: filepath.Join(s.tmp, entry.Name())})
+				position = managedScanCursor{phase: 0, after: entry.Name()}
+			}
+		}
+	} else {
+		objectDir, objectAfter = cursor.dir, cursor.after
+	}
+	subdirs, err := os.ReadDir(s.objects)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return files, position, true, nil
+		}
+		return nil, cursor, false, err
+	}
+	sort.Slice(subdirs, func(i, j int) bool { return subdirs[i].Name() < subdirs[j].Name() })
+	for _, sub := range subdirs {
+		if !sub.IsDir() || sub.Name() < objectDir {
+			continue
+		}
+		after := ""
+		if sub.Name() == objectDir {
+			after = objectAfter
+		}
+		entries, err := os.ReadDir(filepath.Join(s.objects, sub.Name()))
+		if err != nil {
+			return nil, cursor, false, err
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			if entry.IsDir() || entry.Name() <= after {
+				continue
+			}
+			id, ok := matchObjectName(entry.Name())
+			if !ok {
+				continue
+			}
+			if len(files) >= limit {
+				return files, position, false, nil
+			}
+			files = append(files, managedFile{ObjectID: id, Path: filepath.Join(s.objects, sub.Name(), entry.Name())})
+			position = managedScanCursor{phase: 1, dir: sub.Name(), after: entry.Name()}
+		}
+	}
+	return files, position, true, nil
 }
 
 // Cleanup expires elapsed objects, deletes files with no active reader,

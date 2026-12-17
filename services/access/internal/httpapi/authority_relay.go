@@ -35,8 +35,12 @@ func (s *Server) handleRelayAuthority(w http.ResponseWriter, r *http.Request, pa
 		return
 	}
 	var body authorityRelayBody
-	if err := json.Unmarshal(data, &body); err != nil || !validResourceID(params["host_id"]) {
+	if err := json.Unmarshal(data, &body); err != nil {
 		s.writeError(w, r, errInvalidBody)
+		return
+	}
+	if !validHostIDPath(params["host_id"]) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	raw, decodeErr := base64.RawURLEncoding.DecodeString(body.Authority)

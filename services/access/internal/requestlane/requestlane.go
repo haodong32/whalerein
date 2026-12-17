@@ -10,23 +10,20 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"regexp"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
-// resourceIDPattern mirrors the cross-component identifier contract used by the
-// HTTP request lane so both transports persist exactly the same key space.
-var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-
 const (
-	maxChannelIdentifierBytes = 128
-	maxTraceIdentifierBytes   = 64
+	maxResourceIdentifierBytes = identifier.MaxOpaqueIDBytes
+	maxChannelIdentifierBytes  = identifier.MaxChannelIDBytes
+	maxTraceIdentifierBytes    = 64
 )
 
 // Reply status codes carried by the frame error code on the server-only state
@@ -403,19 +400,17 @@ func (s *Service) logf(message string, err error) {
 	s.deps.Logger.Warn(fmt.Sprintf("%s: %v", message, err))
 }
 
+// validResourceID enforces the shared opaque identifier contract: non-empty
+// printable ASCII without the canonical "|" separator, bounded to 128 bytes.
+// Request and command IDs travel in message bodies and frame correlation
+// fields, never as channel segments, so channel punctuation ("/", "#", "+",
+// "*") remains valid here.
 func validResourceID(value string) bool {
-	return resourceIDPattern.MatchString(value)
+	return identifier.ValidOpaqueID(value, maxResourceIdentifierBytes)
 }
 
+// validWireIdentifier applies the same shared opaque alphabet to optional
+// request fields (channel_id, trace_id) where an absent value is allowed.
 func validWireIdentifier(value string, maxBytes int) bool {
-	if len(value) > maxBytes {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		character := value[i]
-		if character < 0x21 || character > 0x7e || character == '|' {
-			return false
-		}
-	}
-	return true
+	return identifier.ValidOpaqueField(value, maxBytes)
 }

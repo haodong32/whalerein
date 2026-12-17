@@ -331,7 +331,19 @@ func (c *Conn) handle(frame Frame) bool {
 		c.reauthInFlight.Add(1)
 		defer c.reauthInFlight.Add(-1)
 		refreshed, err := c.server.authenticator.AuthenticateDeviceToken(c.context(), string(frame.Body))
-		if err != nil || refreshed.ExpiresAt.IsZero() || !refreshed.ExpiresAt.After(time.Now()) {
+		if err != nil {
+			// An unavailable authority store or stale revocation cursor is
+			// retryable infrastructure, not proof that the permit is bad. Report
+			// it as 1011 so the client treats it like other service outages
+			// instead of starting permit refresh/reconnect churn.
+			if errors.Is(err, ErrUnavailable) {
+				c.closeWith(int(websocket.StatusInternalError), "authority is unavailable")
+				return false
+			}
+			c.closeWith(CloseReauthFailed, "permit refresh failed")
+			return false
+		}
+		if refreshed.ExpiresAt.IsZero() || !refreshed.ExpiresAt.After(time.Now()) {
 			c.closeWith(CloseReauthFailed, "permit refresh failed")
 			return false
 		}

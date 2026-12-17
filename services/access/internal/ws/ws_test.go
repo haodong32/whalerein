@@ -68,7 +68,8 @@ func TestParseChannelAcceptsExactlyTheDocumentedNames(t *testing.T) {
 		"host/h/svc/self-status/request", "host/h/svc/self-status/reply",
 		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/live",
 		"host/h/device/d/query", "host/h/device/d/reply",
-		"presence/h", "presence/device/d",
+		"host/h/device/d:1/event", "presence/h", "presence/device/d",
+		"presence/device/d:1",
 	}
 	for _, channel := range valid {
 		if _, err := parseChannel(channel); err != nil {
@@ -78,7 +79,11 @@ func TestParseChannelAcceptsExactlyTheDocumentedNames(t *testing.T) {
 	for _, channel := range []string{
 		"", "host", "host/h", "host/h/unknown", "host/h/device", "host/h/device/d/unknown",
 		"host/+/request", "host/h/#", "presence", "presence/", "presence/device",
-		"whalerein/v1/h/h/request", strings.Repeat("a", maxChannelLength+1),
+		"host/h+1/request", "host/h:1/request", "host/team:mac/request",
+		"host/h|1/request", "host/h /request", "host/h/device/d+1/event",
+		"host/h/device/d#1/event", "host/h/device/d/event/", "host/h/device//event",
+		"presence/h+1", "presence/h:1", "presence/a|b", "presence/device/d+1",
+		"presence/device/d|1", "whalerein/v1/h/h/request", strings.Repeat("a", maxChannelLength+1),
 	} {
 		if _, err := parseChannel(channel); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("invalid channel %q accepted", channel)
@@ -557,7 +562,30 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 		}
 		return out
 	}
-	first := usageByReference()
+	// The outbound counter is added after socket.Write returns, so a client
+	// can read an acknowledgement before the server-side drain observes those
+	// bytes. Wait for the cumulative accounting instead of assuming immediate
+	// visibility after the read; live samples remain in every drain.
+	waitUsage := func(ready func(map[string]UsageSample) bool) map[string]UsageSample {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			usage := usageByReference()
+			if ready(usage) || !time.Now().Before(deadline) {
+				return usage
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	first := waitUsage(func(usage map[string]UsageSample) bool {
+		if len(usage) != 1 {
+			return false
+		}
+		for _, sample := range usage {
+			return sample.InBytes > 0 && sample.OutBytes > 0
+		}
+		return false
+	})
 	if len(first) != 1 {
 		t.Fatalf("usage = %+v", first)
 	}
@@ -579,7 +607,10 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 
 	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 2, Channel: "host/h/device/d/live"})
 	_ = readFrame(t, device, TypeAck)
-	grown := usageByReference()
+	grown := waitUsage(func(usage map[string]UsageSample) bool {
+		sample, ok := usage[reference]
+		return ok && sample.InBytes > firstSample.InBytes && sample.OutBytes > firstSample.OutBytes
+	})
 	// The live sample is keyed by the connection reference. Match the same
 	// instance by its stable identity fields instead of re-reading the exact
 	// key, so a concurrent drain cannot turn a healthy sample into a zero
@@ -621,7 +652,9 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 	waitConnections(t, server, 1)
 	writeFrame(t, reconnected, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
 	_ = readFrame(t, reconnected, TypeAck)
-	next := usageByReference()
+	next := waitUsage(func(usage map[string]UsageSample) bool {
+		return len(usage) == 1
+	})
 	if len(next) != 1 {
 		t.Fatalf("reconnect usage = %+v", next)
 	}

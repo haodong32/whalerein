@@ -9,6 +9,7 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
@@ -19,9 +20,8 @@ type DevicePairing interface {
 	ClaimCloud(context.Context, *whalereinv1.PairingClaimRequest, pairing.CloudScope) (*whalereinv1.PairingClaimResponse, error)
 }
 
-// DeviceGrantStore observes and revokes one Cloud-scoped regional grant.
+// DeviceGrantStore revokes one Cloud-scoped regional grant.
 type DeviceGrantStore interface {
-	CloudDeviceGrantStatus(context.Context, string, string, string) (string, error)
 	BeginCloudDeviceRevocation(context.Context, string, string, string, time.Time) (store.CloudDeviceRevocation, error)
 	CompleteCloudDeviceRevocationAt(context.Context, string, string, int64, *store.ConnectionRef, time.Time) error
 }
@@ -68,6 +68,12 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 			return nil, ErrAuthorizationMismatch
 		}
 	}
+	// The Device grant is addressed through WebSocket channels and the Host
+	// bearer credential, so a Cloud authorization outside the routing alphabet
+	// cannot establish a usable pairing.
+	if !identifier.ValidHostID(a.HostId) || !identifier.ValidDeviceID(a.DeviceId) {
+		return nil, ErrAuthorizationMismatch
+	}
 	if permission.ID != "" {
 		fingerprint := identity.Fingerprint(a.DevicePublicKeys[0])
 		if permission.ID != a.Precondition || permission.DeviceID != a.DeviceId ||
@@ -109,14 +115,6 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 // ErrDeviceGrantMissing means the exact Host is known in the requested scope
 // and has no grant for this Device.
 var ErrDeviceGrantMissing = errors.New("cloud device grant is missing")
-
-func (s *Service) DeviceGrantStatus(ctx context.Context, workspaceID, hostID, deviceID string) (string, error) {
-	if s.deviceGrants == nil {
-		return "", ErrEnforcementUnavailable
-	}
-	state, err := s.deviceGrants.CloudDeviceGrantStatus(ctx, workspaceID, hostID, deviceID)
-	return state, mapStoreError(err)
-}
 
 // RevokeDeviceGrant leaves a pending fence if live enforcement is unavailable.
 // The receipt freezes the grant and enrollment generations, so a retry never

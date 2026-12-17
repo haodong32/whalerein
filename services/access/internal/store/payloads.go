@@ -67,12 +67,23 @@ type PayloadObject struct {
 	GrantGeneration            *int64
 	RevocationGeneration       *int64
 	DeviceRevocationGeneration *int64
-	// EnrollmentGeneration, ConnectionRef and IssuedAt bind query-lane
-	// ciphertext to its admitted connection scope. They stay nil/empty for
-	// durable command and attachment objects.
+	// EnrollmentGeneration is the Host enrollment generation captured from the
+	// admission grant for every reservation. ConnectionRef and IssuedAt bind
+	// query-lane ciphertext to its admitted connection scope; they stay
+	// empty/nil for durable command, attachment/event and other
+	// pre-admission objects.
 	EnrollmentGeneration *int64
-	ConnectionRef        string
-	IssuedAt             *time.Time
+	// EnrollmentGenerationLegacy marks a reservation created before the
+	// admission grant's enrollment generation was recorded. It replaces the
+	// former NULL sentinel in the session and stale-sweep authority predicates.
+	EnrollmentGenerationLegacy bool
+	// AuthMode records the authority shape admitted with the reservation:
+	// "session" is the session-only fallback shape, "grant" every other
+	// admission. The predicates read it instead of re-deriving the hardcoded
+	// grant tuple.
+	AuthMode      string
+	ConnectionRef string
+	IssuedAt      *time.Time
 	// Backend is the deployment-fixed object transport that owns the bytes:
 	// "access-http" or "s3". UploadID, UploadKey and Destination identify the
 	// provider multipart attempt for restart reconciliation. PartManifest is
@@ -113,9 +124,10 @@ type PayloadReservation struct {
 	GrantGeneration            *int64
 	RevocationGeneration       *int64
 	DeviceRevocationGeneration *int64
-	// EnrollmentGeneration and ConnectionRef are set only for query-scoped
-	// ciphertext. The connection reference is the Access-stamped instance that
-	// submitted the original query.
+	// EnrollmentGeneration is the Host enrollment generation captured from the
+	// admission grant for every reservation. ConnectionRef is set only for
+	// query-scoped ciphertext; it is the Access-stamped instance that submitted
+	// the original query.
 	EnrollmentGeneration *int64
 	ConnectionRef        string
 	// Backend defaults to "access-http" when empty, so existing callers keep
@@ -184,9 +196,9 @@ const payloadColumns = `object_id, node_id, owner_id, host_id, device_id, app_se
 	reserved_bytes, length_bytes, digest, expires_at, created_at, updated_at,
 	ready_at, reader_count, cleanup_attempts, next_attempt_at,
 	grant_generation, revocation_generation, device_revocation_generation,
-	enrollment_generation, connection_ref, issued_at, backend, upload_id,
-	upload_key, destination, part_manifest, attachment_scope,
-	attachment_fence_generation`
+	enrollment_generation, enrollment_generation_legacy, auth_mode,
+	connection_ref, issued_at, backend, upload_id, upload_key, destination,
+	part_manifest, attachment_scope, attachment_fence_generation`
 
 func scanPayload(row pgx.Row) (PayloadObject, error) {
 	var object PayloadObject
@@ -201,7 +213,8 @@ func scanPayload(row pgx.Row) (PayloadObject, error) {
 		&object.ExpiresAt, &object.CreatedAt, &object.UpdatedAt,
 		&object.ReadyAt, &object.ReaderCount, &object.CleanupTries,
 		&object.NextAttempt, &grant, &revocation, &deviceRevocation,
-		&enrollment, &object.ConnectionRef, &issuedAt,
+		&enrollment, &object.EnrollmentGenerationLegacy, &object.AuthMode,
+		&object.ConnectionRef, &issuedAt,
 		&object.Backend, &object.UploadID, &object.UploadKey,
 		&object.Destination, &object.PartManifest,
 		&object.AttachmentScope, &object.AttachmentFenceGeneration,
@@ -263,17 +276,28 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 		return PayloadAdmission{Reason: reason}, nil
 	}
 	now := time.Now().UTC()
+	// The explicit authority columns are derived here, at the only place that
+	// creates reservations: auth mode is the old session-fallback shape (the
+	// (1,0,0) generation tuple with no local grant row) made durable, and the
+	// legacy marker records an omitted enrollment generation without relying on
+	// a NULL sentinel at read time.
 	_, err = tx.Exec(ctx, `INSERT INTO temporary_ciphertext_objects (
 			object_id, node_id, owner_id, host_id, device_id, app_session_id,
 			channel_id, request_id, message_id, event_id, purpose, part_id,
 			state, reserved_bytes, length_bytes, digest, expires_at, created_at,
 			updated_at, grant_generation, revocation_generation,
-			device_revocation_generation, enrollment_generation, connection_ref,
-			backend, upload_id, upload_key, destination, part_manifest,
+			device_revocation_generation, enrollment_generation,
+			enrollment_generation_legacy, auth_mode, connection_ref, backend,
+			upload_id, upload_key, destination, part_manifest,
 			attachment_scope, attachment_fence_generation)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-			'reserved', ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22,
-			?23, ?24, ?25, ?26, ?27, ?28, ?29)`,
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+			'reserved', ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21,
+			CASE WHEN ?21 IS NULL THEN 1 ELSE 0 END,
+			CASE WHEN ?18 = 1 AND ?19 = 0 AND ?20 = 0
+			          AND NOT EXISTS (SELECT 1 FROM grants sg
+			                          WHERE sg.host_id = ?4 AND sg.device_id = ?5)
+			     THEN 'session' ELSE 'grant' END,
+			?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29`,
 		reservation.ObjectID, reservation.NodeID, reservation.OwnerID, reservation.HostID,
 		reservation.DeviceID, reservation.AppSession, reservation.ChannelID,
 		reservation.RequestID, reservation.MessageID, reservation.EventID,
@@ -829,6 +853,43 @@ func (s *Store) MarkPayloadIssued(ctx context.Context, scope PayloadIssueScope, 
 	return tag.RowsAffected() > 0, nil
 }
 
+// payloadSessionAuthoritySQL constrains a live Device session s in its Host
+// enrollment e for one session-only payload object o (a reservation with no
+// local grant row). Attachment and event reservations deliberately store an
+// empty app_session_id, so those match any live session for the Device in the
+// Host's workspace; query-scoped objects must name the exact session. A
+// superseded enrollment generation, removed Host or Foreign/current revocation
+// tombstone removes session authority.
+//
+// New reservations record the admission grant's enrollment generation.
+// Reservations made before that field was populated carry the explicit
+// enrollment_generation_legacy marker and match only the standalone generation
+// (0) or the initial managed enrollment (1); any superseded managed enrollment
+// (generation > 1) fences the legacy row.
+const payloadSessionAuthoritySQL = `e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+	AND s.device_id = o.device_id
+	AND (o.app_session_id = '' OR s.session_id = o.app_session_id)
+	AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+	AND (e.generation = o.enrollment_generation
+	     OR (o.enrollment_generation_legacy = 1 AND e.generation IN (0, 1)))
+	AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
+		WHERE rv.host_id = e.host_id AND rv.device_id = o.device_id
+		  AND (rv.generation = 0 OR rv.generation = e.generation))`
+
+// payloadSessionFallbackSQL is the complete session-only authority predicate
+// shared by the stale sweep and the workspace in-flight count. It matches the
+// AdmissionGrantFor session fallback: only a reservation explicitly recorded
+// with the session admission mode and no local grant row is eligible. A row
+// admitted under a grant (even one with the same (1,0,0) tuple) stays fenced:
+// its authority is the grant, not the live Device session.
+const payloadSessionFallbackSQL = `o.auth_mode = 'session'
+	AND NOT EXISTS (SELECT 1 FROM grants sg
+		WHERE sg.host_id = o.host_id AND sg.device_id = o.device_id)
+	AND EXISTS (
+		SELECT 1 FROM external_enrollments e
+		JOIN device_sessions s ON s.workspace_id = e.workspace_id
+		WHERE e.host_id = o.host_id AND ` + payloadSessionAuthoritySQL + `)`
+
 // StalePayloadScopes returns a bounded batch of live objects whose original
 // grant revision or managed session no longer authorizes release. The caller
 // cancels each object through the payload service, so capacity stays charged
@@ -842,28 +903,17 @@ func (s *Store) StalePayloadScopes(ctx context.Context, limit int) ([]PayloadObj
 		SELECT `+payloadColumns+` FROM temporary_ciphertext_objects o
 		WHERE o.state IN ('reserved', 'ready')
 		  AND (o.grant_generation IS NULL
-		       OR (NOT EXISTS (
-		           SELECT 1 FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
-		           WHERE g.host_id = o.host_id AND g.device_id = o.device_id AND g.active
-		             AND g.grant_generation = o.grant_generation
-		             AND g.revocation_generation = o.revocation_generation
-		             AND d.revocation_generation = o.device_revocation_generation
-		             AND (o.enrollment_generation IS NULL
-		                  OR g.enrollment_generation = o.enrollment_generation))
-		           AND NOT (o.app_session_id <> '' AND o.grant_generation = 1 AND o.revocation_generation = 0 AND o.device_revocation_generation = 0
-		               AND EXISTS (
-		                   SELECT 1 FROM external_enrollments e
-		                   JOIN device_sessions s ON s.workspace_id = e.workspace_id
-		                   WHERE e.host_id = o.host_id AND s.session_id = o.app_session_id AND s.device_id = o.device_id
-		                     AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
-		                     AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
-		                     AND (o.enrollment_generation IS NULL OR e.generation = o.enrollment_generation)
-		                     AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
-		                         WHERE rv.host_id = e.host_id AND rv.device_id = o.device_id AND (rv.generation = 0 OR rv.generation = e.generation)))))
-		       OR (o.app_session_id <> '' AND NOT EXISTS (
-		           SELECT 1 FROM device_sessions s
-		           WHERE s.session_id = o.app_session_id AND NOT s.revoked
-		             AND s.expires_at > (unixepoch()*1000))))
+		       OR NOT (
+		           EXISTS (
+		               SELECT 1 FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
+		               WHERE g.host_id = o.host_id AND g.device_id = o.device_id AND g.active
+		                 AND g.grant_generation = o.grant_generation
+		                 AND g.revocation_generation = o.revocation_generation
+		                 AND d.revocation_generation = o.device_revocation_generation
+		                 AND (g.enrollment_generation = o.enrollment_generation
+		                      OR (o.enrollment_generation_legacy = 1
+		                          AND g.enrollment_generation IN (0, 1))))
+		           OR (`+payloadSessionFallbackSQL+`)))
 		ORDER BY o.expires_at, o.object_id
 		LIMIT ?1`, limit)
 	if err != nil {

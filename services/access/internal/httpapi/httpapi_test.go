@@ -647,7 +647,7 @@ func TestHostSignatureAuthorizesInvitationAndSingleGrantRevocation(t *testing.T)
 	if len(f.auth.hostGrants) != 1 || f.auth.hostGrants[0] != "h1|d1" {
 		t.Fatalf("grants %v", f.auth.hostGrants)
 	}
-	bad := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/devices/bad+id/revocation", revokeBody, nil)
+	bad := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/devices/bad%7Cid/revocation", revokeBody, nil)
 	assertError(t, bad, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
 }
 

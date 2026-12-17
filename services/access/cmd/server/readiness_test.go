@@ -56,3 +56,58 @@ func TestHTTPTimeoutsBoundsStorageTransfer(t *testing.T) {
 		t.Fatalf("larger configured timeouts were lowered: %v %v", gotRead, gotWrite)
 	}
 }
+
+// The external-mode revocation freshness gate must be visible to /readyz: a
+// cold or stale cursor is not ready even though the process and database are
+// healthy, because every new managed session would be refused.
+func TestRevocationReadinessRequiresFreshCursor(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	registry := diagnostics.NewReadiness()
+	addRevocationReadiness(registry,
+		func(at time.Time) bool { return at.Equal(now) },
+		func() time.Time { return now })
+	if failures := registry.Check(context.Background()); len(failures) != 0 {
+		t.Fatalf("fresh revocation cursor reported unready: %v", failures)
+	}
+	registry = diagnostics.NewReadiness()
+	addRevocationReadiness(registry, func(time.Time) bool { return false }, func() time.Time { return now })
+	if failures := registry.Check(context.Background()); failures["revocation"] == "" {
+		t.Fatalf("stale revocation cursor reported ready: %v", failures)
+	}
+	registry = diagnostics.NewReadiness()
+	addRevocationReadiness(registry, nil, nil)
+	if failures := registry.Check(context.Background()); failures["revocation"] == "" {
+		t.Fatalf("unconfigured revocation freshness reported ready: %v", failures)
+	}
+}
+
+// The default deployment mounts the WS handler on the public HTTPS server, so
+// serving /readyz already proves that server is up. A dedicated ws.listen
+// starts in a background goroutine and must not report transport ready before
+// that serve loop is live (or after it exits).
+func TestWSTransportReadinessTracksMountedAndDedicatedTransport(t *testing.T) {
+	mounted := &wsTransportReadiness{mounted: true}
+	if !mounted.Ready() {
+		t.Fatal("mounted WebSocket transport reported unready")
+	}
+	dedicated := &wsTransportReadiness{}
+	if dedicated.Ready() {
+		t.Fatal("dedicated WebSocket listener reported ready before serving")
+	}
+	registry := diagnostics.NewReadiness()
+	addReadinessChecks(registry, dedicated, nil)
+	if failures := registry.Check(context.Background()); failures["transport"] == "" {
+		t.Fatalf("unstarted dedicated listener reported ready: %v", failures)
+	}
+	dedicated.setServing(true)
+	if !dedicated.Ready() {
+		t.Fatal("serving dedicated WebSocket listener reported unready")
+	}
+	if failures := registry.Check(context.Background()); len(failures) != 0 {
+		t.Fatalf("ready transport reported failures: %v", failures)
+	}
+	dedicated.setServing(false)
+	if dedicated.Ready() {
+		t.Fatal("stopped dedicated WebSocket listener remained ready")
+	}
+}

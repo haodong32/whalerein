@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,12 +16,14 @@ import (
 )
 
 type fakeFence struct {
-	mu       sync.Mutex
-	seq      int64
-	syncedAt time.Time
-	fenced   [][]store.RevocationEntry
-	advances []int64
-	failWith error
+	mu          sync.Mutex
+	seq         int64
+	syncedAt    time.Time
+	fenced      [][]store.RevocationEntry
+	advances    []int64
+	progress    []int64
+	invalidated int
+	failWith    error
 }
 
 func (f *fakeFence) RevocationCursor(context.Context) (int64, time.Time, error) {
@@ -47,6 +50,31 @@ func (f *fakeFence) AdvanceRevocationCursor(_ context.Context, seq int64, at tim
 	}
 	f.seq, f.syncedAt = seq, at
 	f.advances = append(f.advances, seq)
+	return nil
+}
+
+func (f *fakeFence) AdvanceRevocationCursorProgress(_ context.Context, seq int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return f.failWith
+	}
+	if seq > f.seq {
+		f.seq = seq
+	}
+	f.syncedAt = time.Time{}
+	f.progress = append(f.progress, seq)
+	return nil
+}
+
+func (f *fakeFence) InvalidateRevocationFreshness(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return f.failWith
+	}
+	f.syncedAt = time.Time{}
+	f.invalidated++
 	return nil
 }
 
@@ -403,8 +431,9 @@ func gapPageHandler(t *testing.T, body map[string]any) *httptest.Server {
 
 // TestSyncRefusesAPageCompactedPastTheCursor covers B1: a Central watermark at
 // or above the durable cursor proves a permanent revocation was purged before
-// this node applied it. The page must not advance the cursor or freshness, so
-// Fresh expires and the node fails closed instead of admitting a removed Host.
+// this node applied it. The page must not advance the cursor, and it must clear
+// freshness immediately so the node fails closed right away instead of
+// admitting a removed Host for the rest of the freshness window.
 func TestSyncRefusesAPageCompactedPastTheCursor(t *testing.T) {
 	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	server := gapPageHandler(t, map[string]any{
@@ -426,13 +455,231 @@ func TestSyncRefusesAPageCompactedPastTheCursor(t *testing.T) {
 		t.Fatalf("compacted page error = %v, want %v", err, ErrRevocationGap)
 	}
 	fence.mu.Lock()
-	seq, syncedAt, advances := fence.seq, fence.syncedAt, len(fence.advances)
+	seq, syncedAt, advances, invalidated := fence.seq, fence.syncedAt, len(fence.advances), fence.invalidated
 	fence.mu.Unlock()
-	if seq != 10 || !syncedAt.Equal(now) || advances != 0 {
-		t.Fatalf("refused page advanced state: seq=%d syncedAt=%s advances=%d", seq, syncedAt, advances)
+	if seq != 10 || syncedAt.UnixMilli() > 0 || advances != 0 || invalidated != 1 {
+		t.Fatalf("refused page changed state: seq=%d syncedAt=%s advances=%d invalidated=%d", seq, syncedAt, advances, invalidated)
+	}
+	if client.Fresh(now.Add(time.Second)) {
+		t.Fatal("a compaction gap left the fence fresh immediately after detection")
 	}
 	if client.Fresh(now.Add(DefaultFreshWindow + time.Second)) {
 		t.Fatal("a refused compaction gap still reported a fresh fence")
+	}
+}
+
+// revocationPageEntries builds count session_revoked entries starting at start.
+func revocationPageEntries(start, count int64) []store.RevocationEntry {
+	entries := make([]store.RevocationEntry, 0, count)
+	for i := int64(1); i <= count; i++ {
+		seq := start + i
+		entries = append(entries, store.RevocationEntry{
+			Seq: seq, Kind: "session_revoked", TargetID: "session-" + strconv.FormatInt(seq, 10), MinRevision: 1,
+		})
+	}
+	return entries
+}
+
+// Freshness must not be declared while a full page leaves more entries due; it
+// is restored only when a later page completes the drain.
+func TestMultiPageSyncDeclaresFreshnessOnlyAfterCompleteDrain(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	fence := &fakeFence{seq: 0, syncedAt: now}
+	applier := &fakeApplier{}
+	var client *Client
+	midDrainFresh := false
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+		switch since {
+		case 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": revocationPageEntries(0, pageSize), "next": pageSize, "compactedThrough": 0,
+			})
+		case pageSize:
+			midDrainFresh = client.Fresh(now)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": revocationPageEntries(pageSize, 3), "next": pageSize + 3, "compactedThrough": 0,
+			})
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	var err error
+	client, err = New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, applier, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if midDrainFresh {
+		t.Fatal("freshness was declared while a full page left more entries due")
+	}
+	if !client.Fresh(now) {
+		t.Fatal("a fully drained multi-page sync did not declare freshness")
+	}
+	fence.mu.Lock()
+	seq, syncedAt, advances, progress := fence.seq, fence.syncedAt, append([]int64(nil), fence.advances...), append([]int64(nil), fence.progress...)
+	fence.mu.Unlock()
+	if seq != pageSize+3 || !syncedAt.Equal(now) {
+		t.Fatalf("cursor = %d at %v, want %d at %v", seq, syncedAt, pageSize+3, now)
+	}
+	if len(progress) != 1 || progress[0] != pageSize {
+		t.Fatalf("partial-drain progress = %v, want [%d]", progress, pageSize)
+	}
+	if len(advances) != 1 || advances[0] != pageSize+3 {
+		t.Fatalf("complete-drain advances = %v, want [%d]", advances, pageSize+3)
+	}
+	if got := len(applier.ended); got != int(pageSize+3) {
+		t.Fatalf("revoked sessions closed = %d, want %d", got, pageSize+3)
+	}
+}
+
+// If page 2 fails after page 1 already advanced the cursor, freshness must be
+// stale: the cursor is not proven to cover the whole log. Cursor progress from
+// page 1 is retained so the next sync can continue.
+func TestSyncClearsFreshnessWhenALaterPageFails(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	fence := &fakeFence{seq: 0, syncedAt: now}
+	applier := &fakeApplier{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+		if since == 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": revocationPageEntries(0, pageSize), "next": pageSize, "compactedThrough": 0,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, applier, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !client.Fresh(now) {
+		t.Fatal("test fixture did not start fresh")
+	}
+	if err := client.Sync(context.Background()); err == nil {
+		t.Fatal("a failed page 2 reported a complete drain")
+	}
+	fence.mu.Lock()
+	seq, syncedAt, advances, progress := fence.seq, fence.syncedAt, len(fence.advances), append([]int64(nil), fence.progress...)
+	fence.mu.Unlock()
+	if seq != pageSize || syncedAt.UnixMilli() > 0 {
+		t.Fatalf("cursor/freshness after page 2 failure = %d at %v", seq, syncedAt)
+	}
+	if len(progress) != 1 || progress[0] != pageSize || advances != 0 {
+		t.Fatalf("progress = %v advances = %d, want page 1 progress only", progress, advances)
+	}
+	if client.Fresh(now.Add(time.Second)) {
+		t.Fatal("freshness remained true after page 2 failed with the log not drained")
+	}
+	if got := len(applier.ended); got != int(pageSize) {
+		t.Fatalf("revoked sessions closed = %d, want %d", got, pageSize)
+	}
+}
+
+// When the per-sync page bound stops a still-incomplete drain, the cursor
+// progress is durable but Fresh stays false until a later sync drains the rest.
+func TestSyncClearsFreshnessWhenMaxPagesStopMidDrain(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	const maxPagesPerSync = 16
+	const total = int64(maxPagesPerSync) * pageSize
+	fence := &fakeFence{seq: 0, syncedAt: now}
+	applier := &fakeApplier{}
+	var drained atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+		if drained.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": []store.RevocationEntry{}, "next": since, "compactedThrough": 0,
+			})
+			return
+		}
+		entries := revocationPageEntries(since, pageSize)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries": entries, "next": since + pageSize, "compactedThrough": 0,
+		})
+	}))
+	t.Cleanup(server.Close)
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, applier, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("page-bound sync error = %v", err)
+	}
+	fence.mu.Lock()
+	seq, syncedAt, advances, progress := fence.seq, fence.syncedAt, len(fence.advances), len(fence.progress)
+	fence.mu.Unlock()
+	if seq != total {
+		t.Fatalf("cursor = %d after %d pages, want %d", seq, maxPagesPerSync, total)
+	}
+	if progress != maxPagesPerSync || advances != 0 {
+		t.Fatalf("progress calls = %d, complete advances = %d; want %d and 0", progress, advances, maxPagesPerSync)
+	}
+	if syncedAt.UnixMilli() > 0 {
+		t.Fatalf("page-bound stop left durable freshness at %v", syncedAt)
+	}
+	if client.Fresh(now.Add(time.Second)) {
+		t.Fatal("freshness remained true after the page bound stopped a mid-drain sync")
+	}
+
+	// A later sync that reaches a short page declares freshness only then.
+	drained.Store(true)
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("draining sync error = %v", err)
+	}
+	if !client.Fresh(now) {
+		t.Fatal("a completed drain did not restore freshness")
+	}
+	fence.mu.Lock()
+	advances = len(fence.advances)
+	fence.mu.Unlock()
+	if advances != 1 {
+		t.Fatalf("complete-drain advances after recovery = %d, want 1", advances)
+	}
+}
+
+// New must not seed freshness from a durable timestamp that a previous gap or
+// partial drain cleared; only a subsequent complete sync can make it fresh.
+func TestNewDoesNotSeedFreshnessFromAClearedDurableTimestamp(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	fence := &fakeFence{seq: 10, syncedAt: time.UnixMilli(0)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries": []store.RevocationEntry{}, "next": 10, "compactedThrough": 0,
+		})
+	}))
+	t.Cleanup(server.Close)
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Fresh(now) {
+		t.Fatal("New seeded freshness from a cleared durable timestamp")
+	}
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !client.Fresh(now) {
+		t.Fatal("a complete sync after cleared freshness did not restore it")
 	}
 }
 

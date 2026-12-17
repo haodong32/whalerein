@@ -88,10 +88,9 @@ func (e *WrongOwnerError) Is(target error) bool { return target == ErrWrongOwner
 
 var (
 	objectIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	// hostIDPattern and deviceIDPattern follow the shared identifier contract:
-	// printable ASCII without the canonical-text separator.
-	hostIDPattern   = regexp.MustCompile(`^[\x20-\x7b\x7d-\x7e]{1,200}$`)
-	deviceIDPattern = regexp.MustCompile(`^[\x20-\x7b\x7d-\x7e]{1,200}$`)
+	// Host and Device ids follow the shared routing alphabet in
+	// internal/identifier so a verified reservation always addresses a
+	// routable WebSocket channel.
 )
 
 // Config is the relay's view of the owning node and its transfer bounds. The

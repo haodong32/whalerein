@@ -567,6 +567,12 @@ func (s *Service) issueReference(ctx context.Context, scope *waiter, grant store
 	default:
 		return ErrObject
 	}
+	// The reply carries the caller-supplied reference, while issuance is
+	// recorded against the stored object. Require the two to describe the same
+	// purpose so a RESULT/HISTORY_PAGE swap cannot issue one object as another.
+	if object.Purpose != whalereinv1.PayloadPurpose_name[int32(reference.GetPurpose())] {
+		return ErrObject
+	}
 	if object.ConnectionRef == "" || object.ConnectionRef != scope.Conn.String() {
 		return ErrObject
 	}

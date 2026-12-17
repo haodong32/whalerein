@@ -288,7 +288,6 @@ func newHarness(t *testing.T) harness {
 	service, err := New(Dependencies{
 		Trust: trustFor(signer), Store: data, WSURL: "wss://access.fixture.test/v1/ws",
 		HostEnforcer:          enforcer,
-		HostClientGrants:      nopHostClients{},
 		HostClientProbe:       nopHostClients{},
 		DevicePairing:         nopDevicePairing{},
 		DeviceGrants:          &testDeviceGrants{},
@@ -895,7 +894,6 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 		return Dependencies{
 			Trust: trustFor(signer), Store: newFakeStore(), WSURL: "wss://access.fixture.test/v1/ws",
 			HostEnforcer:          &fakeEnforcer{},
-			HostClientGrants:      nopHostClients{},
 			HostClientProbe:       nopHostClients{},
 			DevicePairing:         nopDevicePairing{},
 			DeviceGrants:          &testDeviceGrants{},
@@ -916,7 +914,6 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 		{"device pairing", func(d *Dependencies) { d.DevicePairing = nil }},
 		{"device grants", func(d *Dependencies) { d.DeviceGrants = nil }},
 		{"device grant enforcer", func(d *Dependencies) { d.DeviceEnforcer = nil }},
-		{"host client grants", func(d *Dependencies) { d.HostClientGrants = nil }},
 		{"host client probe", func(d *Dependencies) { d.HostClientProbe = nil }},
 		{"device session store", func(d *Dependencies) { d.DeviceSessions = nil }},
 		{"device session enforcer", func(d *Dependencies) { d.DeviceSessionEnforcer = nil }},

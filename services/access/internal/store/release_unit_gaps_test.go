@@ -106,6 +106,8 @@ func TestCreateRequestRequiresACompleteGrantStamp(t *testing.T) {
 		"revocation out of range":     {whalereinv1.RequestKind_REQUEST_KIND_COMMAND, &GrantStamp{RevocationGeneration: math.MaxInt64 + 1}},
 		"device revision out of range": {whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
 			&GrantStamp{DeviceRevocationGeneration: math.MaxInt64 + 1}},
+		"enrollment revision out of range": {whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+			&GrantStamp{EnrollmentGeneration: math.MaxInt64 + 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := base

@@ -32,15 +32,22 @@ func (s *Server) handleSessionProof(w http.ResponseWriter, r *http.Request, para
 		s.writeError(w, r, err)
 		return
 	}
+	if !validSessionIDPath(params["session_id"]) {
+		s.writeError(w, r, errInvalidID)
+		return
+	}
 	data, err := readBoundedJSONBody(w, r, 16*1024)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	var body sessionProofBody
-	if err := json.Unmarshal(data, &body); err != nil || !validResourceID(params["session_id"]) ||
-		!validResourceID(body.HostID) || !validResourceID(body.DeviceID) || !validResourceID(body.ChannelID) {
+	if err := json.Unmarshal(data, &body); err != nil {
 		s.writeError(w, r, errInvalidBody)
+		return
+	}
+	if !validHostID(body.HostID) || !validDeviceID(body.DeviceID) || !validChannelID(body.ChannelID) {
+		s.writeError(w, r, errInvalidID)
 		return
 	}
 	hash, hashErr := base64.RawURLEncoding.DecodeString(body.TranscriptHash)

@@ -1128,11 +1128,19 @@ func TestResultLimitConversionsStayBounded(t *testing.T) {
 
 func TestSubmitCapturesDurableStampAndIgnoresCallerGeneration(t *testing.T) {
 	f := newFixture(t)
+	f.grants.grants["h1|d1"] = store.AdmissionGrant{
+		HostID: "h1", DeviceID: "d1", Active: true,
+		GrantGeneration: 7, RevocationGeneration: 3, DeviceRevocationGeneration: 2,
+		EnrollmentGeneration: 77,
+	}
 	request := validRequest(f.now, "c1")
+	request.GrantGeneration = 999
+	request.EnrollmentGeneration = 999
 	request.Transport = &whalereinv1.RequestTransportMetadata{
 		ResultMaxBytes:       1 << 20,
 		GrantGeneration:      999,
 		RevocationGeneration: 999,
+		EnrollmentGeneration: 999,
 	}
 	row, created, err := f.service.Submit(context.Background(), input(request))
 	if err != nil || !created {
@@ -1141,7 +1149,8 @@ func TestSubmitCapturesDurableStampAndIgnoresCallerGeneration(t *testing.T) {
 	if row.Stamp == nil {
 		t.Fatal("admission did not capture a grant stamp")
 	}
-	if row.Stamp.GrantGeneration != 7 || row.Stamp.RevocationGeneration != 3 || row.Stamp.DeviceRevocationGeneration != 2 {
+	if row.Stamp.GrantGeneration != 7 || row.Stamp.RevocationGeneration != 3 ||
+		row.Stamp.DeviceRevocationGeneration != 2 || row.Stamp.EnrollmentGeneration != 77 {
 		t.Fatalf("stamp did not come from durable grant state: %+v", row.Stamp)
 	}
 	wantLimit := ResultValueLimit(1 << 20)
@@ -1158,8 +1167,14 @@ func TestSubmitCapturesDurableStampAndIgnoresCallerGeneration(t *testing.T) {
 	if len(f.relay.published) != 1 {
 		t.Fatalf("published = %d", len(f.relay.published))
 	}
-	forwarded := f.relay.published[0].GetTransport()
-	if forwarded.GetGrantGeneration() != 7 || forwarded.GetRevocationGeneration() != 3 {
+	envelope := f.relay.published[0]
+	if envelope.GetGrantGeneration() != 7 || envelope.GetEnrollmentGeneration() != 77 {
+		t.Fatalf("forwarded top-level generations = grant %d enrollment %d",
+			envelope.GetGrantGeneration(), envelope.GetEnrollmentGeneration())
+	}
+	forwarded := envelope.GetTransport()
+	if forwarded.GetGrantGeneration() != 7 || forwarded.GetRevocationGeneration() != 3 ||
+		forwarded.GetEnrollmentGeneration() != 77 {
 		t.Fatalf("forwarded metadata did not carry durable revisions: %+v", forwarded)
 	}
 	if forwarded.GetResultMaxBytes() != uint64(EncodedResultLimit(wantLimit)) {
@@ -1186,12 +1201,12 @@ func TestSubmitReplayDoesNotRefreshStoredStamp(t *testing.T) {
 	existing := store.Request{
 		RequestID: "req-old", HostID: "h1", DeviceID: "d1", CommandID: "c1",
 		Status: whalereinv1.OnlineStatus_succeeded, ExpiresAt: f.now.Add(time.Hour),
-		Stamp: &store.GrantStamp{GrantGeneration: 2, RevocationGeneration: 1, DeviceRevocationGeneration: 1, ResultLimitBytes: 10},
+		Stamp: &store.GrantStamp{GrantGeneration: 2, RevocationGeneration: 1, DeviceRevocationGeneration: 1, EnrollmentGeneration: 11, ResultLimitBytes: 10},
 	}
 	f.store.createOverride = func(store.Request) (store.CreateOutcome, error) {
 		return store.CreateOutcome{Request: existing}, nil
 	}
-	f.grants.grants["h1|d1"] = store.AdmissionGrant{HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 9, RevocationGeneration: 9, DeviceRevocationGeneration: 9}
+	f.grants.grants["h1|d1"] = store.AdmissionGrant{HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 9, RevocationGeneration: 9, DeviceRevocationGeneration: 9, EnrollmentGeneration: 99}
 	request := validRequest(f.now, "c1")
 	request.RequestId = "req-new"
 	request.Transport = &whalereinv1.RequestTransportMetadata{ResultMaxBytes: 1 << 20}
@@ -1199,7 +1214,7 @@ func TestSubmitReplayDoesNotRefreshStoredStamp(t *testing.T) {
 	if err != nil || created || row.RequestID != "req-old" {
 		t.Fatalf("row=%+v created=%v err=%v", row, created, err)
 	}
-	if row.Stamp == nil || row.Stamp.GrantGeneration != 2 || row.Stamp.ResultLimitBytes != 10 {
+	if row.Stamp == nil || row.Stamp.GrantGeneration != 2 || row.Stamp.EnrollmentGeneration != 11 || row.Stamp.ResultLimitBytes != 10 {
 		t.Fatalf("replay refreshed the stored stamp: %+v", row.Stamp)
 	}
 	if len(f.relay.published) != 0 {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/whalerein/whalerein/services/access/internal/identifier"
 )
 
 // Principal is the authenticated identity bound to one connection.
@@ -126,10 +128,12 @@ const (
 	verbHeartbeatAck = VerbHeartbeatAck
 )
 
-// ValidID reports whether one path segment identifier is safe to place in a
-// canonical channel name.
+// ValidID reports whether one Device identifier is safe to place in a
+// canonical channel name: printable ASCII bounded to 200 bytes without the
+// channel delimiters "/", "#", "+", "*" or the canonical "|" separator. Host
+// ids are stricter (no ":") and use identifier.ValidHostID directly.
 func ValidID(id string) bool {
-	return id != "" && !strings.ContainsAny(id, "/#+* \t\r\n")
+	return identifier.ValidDeviceID(id)
 }
 
 // Canonical channel builders.
@@ -222,11 +226,20 @@ func parseChannel(channel string) (parsedChannel, error) {
 	parts := strings.Split(channel, "/")
 	switch {
 	case len(parts) == 2 && parts[0] == "presence" && parts[1] != "" && parts[1] != "device":
+		if !identifier.ValidHostID(parts[1]) {
+			return parsedChannel{}, ErrForbidden
+		}
 		return parsedChannel{kind: channelHostPresence, host: parts[1]}, nil
 	case len(parts) == 3 && parts[0] == "presence" && parts[1] == "device" && parts[2] != "":
+		if !identifier.ValidDeviceID(parts[2]) {
+			return parsedChannel{}, ErrForbidden
+		}
 		return parsedChannel{kind: channelDevicePresence, device: parts[2]}, nil
 	case len(parts) >= 3 && parts[0] == "host" && parts[1] != "":
 		host := parts[1]
+		if !identifier.ValidHostID(host) {
+			return parsedChannel{}, ErrForbidden
+		}
 		rest := parts[2:]
 		if len(rest) == 1 {
 			switch rest[0] {
@@ -240,6 +253,9 @@ func parseChannel(channel string) (parsedChannel, error) {
 			return parsedChannel{kind: channelHost, host: host, verb: "self-status/" + rest[2]}, nil
 		}
 		if len(rest) == 3 && rest[0] == "device" && rest[1] != "" {
+			if !identifier.ValidDeviceID(rest[1]) {
+				return parsedChannel{}, ErrForbidden
+			}
 			switch rest[2] {
 			case "event", "notice", "live", "query", "reply",
 				verbCommand, verbRead, verbHeartbeat,
