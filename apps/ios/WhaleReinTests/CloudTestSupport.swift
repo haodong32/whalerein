@@ -45,6 +45,7 @@ enum CloudTestFixtures {
 final class FakeCloudAccountService: CloudAccountService {
     var account: CloudAccount?
     var refreshAccount: CloudAccount?
+    var refreshError: Error?
     var logoutPending = false
     var hosts: [CloudDirectoryHost] = []
     var signOutResult = true
@@ -84,6 +85,7 @@ final class FakeCloudAccountService: CloudAccountService {
     }
 
     func cloudRefreshStatus() async throws -> CloudAccount {
+        if let refreshError { throw refreshError }
         if let refreshAccount { return refreshAccount }
         if let account { return account }
         throw SessionServiceError(.unavailable)
@@ -193,7 +195,10 @@ final class FakeCloudAccountService: CloudAccountService {
 }
 
 @MainActor
-func makePatrolRuntime() throws -> (AppRuntime, URL) {
+func makePatrolRuntime(
+    backgroundExecution: (any BackgroundExecutionProviding)? = nil,
+    appLog: AppLog = .shared
+) throws -> (AppRuntime, URL) {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("WhaleReinPatrolTest-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -209,8 +214,9 @@ func makePatrolRuntime() throws -> (AppRuntime, URL) {
         configuration: configuration,
         activeInstance: configuration.activeInstance,
         usesFixtures: true,
-        bridgeFactory: { _ in try AppStateBridge.scenario("sessions.multi-workspace") }
+        bridgeFactory: { _ in try AppStateBridge.scenario("sessions.multi-workspace") },
+        backgroundExecution: backgroundExecution ?? FakeBackgroundExecutionProvider()
     )
-    let runtime = AppRuntime(environment: environment, bridge: bridge)
+    let runtime = AppRuntime(environment: environment, bridge: bridge, appLog: appLog)
     return (runtime, directory)
 }

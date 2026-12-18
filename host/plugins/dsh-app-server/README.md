@@ -61,9 +61,20 @@ with `content.serialized_bytes` carries a summary. To fetch its JSON question
 array, send the same `session_id`, `question_id` and `guard` to
 `question.content` with `offset: 0`. Decode each `data_base64` chunk, then
 advance the byte offset until it reaches `serialized_bytes`. If the guard
-changes, discard the partial read and refresh the list. Directory clients can
-request `summary_only: true` on `session.list` for identity, location, update
-time and title without the projection payload.
+changes, discard the partial read and refresh the list. Session listings mark
+each row with `archived` from the native workspace registry and keep archived
+Sessions in the inventory. Listings omit `subagent` and `side` conversations
+from the top-level directory, matching DSH, while ordinary and `rewind`
+Sessions stay listed. Directory clients can request `summary_only: true` on
+`session.list` for identity, location, update time, title, archive state and
+lightweight running/queued counts without the projection payload; when a live
+state read is unavailable, the row's native `running` flag is used.
+
+`attachment.open` returns a handle and chunk bound. A repeated
+`attachment.pull` at the last delivered offset replays that chunk only when
+`max_bytes` still bounds it; a smaller bound returns `guard_mismatch` because
+the stream position already advanced. Close and reopen the handle to change
+the chunk size. A final chunk carries the SHA-256 of the delivered bytes.
 
 Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
 from the profile's App Server without disabling native queue behavior.

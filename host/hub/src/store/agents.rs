@@ -51,6 +51,69 @@ impl Availability {
     }
 }
 
+const CATALOG_GENERATION_PREFIX: &str = "source_catalog_generation:";
+
+fn catalog_generation_key(authority: &str) -> String {
+    format!("{CATALOG_GENERATION_PREFIX}{authority}")
+}
+
+/// Highest source-catalog generation issued for one authority.
+///
+/// The stored high-water mark is combined with the highest per-Agent
+/// generation so a database migrated from per-Agent generations resumes at a
+/// value at least as high as anything already issued. An empty authority
+/// starts at zero.
+fn read_catalog_generation(conn: &rusqlite::Connection, authority: &str) -> StoreResult<u64> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![catalog_generation_key(authority)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let stored = stored
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let instance: u64 = conn.query_row(
+        "SELECT COALESCE(MAX(visibility_generation), 0) FROM agents WHERE authority_id = ?1",
+        params![authority],
+        |row| row.get(0),
+    )?;
+    Ok(stored.max(instance))
+}
+
+/// Allocate one new authority-scoped catalog generation inside a write
+/// transaction.
+///
+/// Every checked-set or checked-incarnation change advances this one value,
+/// so two Agents whose per-Agent fences advance independently cannot mask each
+/// other's catalog changes.
+fn bump_catalog_generation(conn: &rusqlite::Connection, authority: &str) -> StoreResult<u64> {
+    let next = read_catalog_generation(conn, authority)?.saturating_add(1);
+    persist_catalog_generation(conn, authority, next)?;
+    Ok(next)
+}
+
+/// Raise the stored high-water mark without ever lowering it.
+///
+/// Forgetting an unchecked Agent persists the generation in force before its
+/// row disappears, so a later catalog never appears older than one a client
+/// already observed.
+fn persist_catalog_generation(
+    conn: &rusqlite::Connection,
+    authority: &str,
+    generation: u64,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        params![catalog_generation_key(authority), generation.to_string()],
+    )?;
+    Ok(())
+}
+
 /// Durable registration plus its current runtime incarnation.
 #[derive(Clone)]
 pub struct InstanceRow {
@@ -179,11 +242,16 @@ impl Store {
     pub(crate) fn forget_agent(&self, authority: &str, row: &InstanceRow) -> StoreResult<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Keep the catalog high-water mark when the last row carrying it is
+        // deleted; forget only removes unchecked Agents, so the checked set
+        // itself does not change.
+        let catalog_generation = read_catalog_generation(&tx, authority)?;
         let deleted = tx.execute(
             "DELETE FROM agents WHERE authority_id = ?1 AND agent_id = ?2 AND checked = 0",
             params![authority, row.public_id],
         )? == 1;
         if deleted {
+            persist_catalog_generation(&tx, authority, catalog_generation)?;
             for table in ["sessions", "approvals", "questions", "attachments"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE authority = ?1 AND registration = ?2"),
@@ -204,6 +272,13 @@ impl Store {
     ) -> StoreResult<InstanceRow> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT checked, state FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
+                params![authority, row.public_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         let incarnation = active.map(|(source, _)| source.identity.incarnation.as_str());
         let revoke_visibility = row.incarnation != incarnation.unwrap_or_default()
             || (state == Availability::Conflict && row.availability != state);
@@ -263,6 +338,19 @@ impl Store {
                  WHERE authority_id = ?1 AND agent_id = ?2",
                 params![authority, row.public_id, capabilities_json(&attached.capabilities)?, kind, store_id, opt_in],
             )?;
+        }
+        // Availability is catalog-visible for checked Agents. A checked state
+        // change must advance the authority generation even when the
+        // incarnation did not change (for example Conflict -> Offline after
+        // resolve_conflict, or Stale -> Online on same-incarnation
+        // re-registration), so Core can reject an older catalog instead of
+        // accepting an equal-generation one.
+        let previous_checked = previous.as_ref().is_some_and(|(checked, _)| *checked != 0);
+        let state_changed = previous
+            .as_ref()
+            .is_some_and(|(_, previous_state)| previous_state != state.as_str());
+        if previous_checked && (revoke_visibility || state_changed) {
+            bump_catalog_generation(&tx, authority)?;
         }
         let row = tx.query_row(
             &format!("{INSTANCE_SELECT} WHERE authority_id = ?1 AND agent_id = ?2"),
@@ -391,7 +479,16 @@ impl Store {
         agent: &InstanceRow,
         availability: Availability,
     ) -> StoreResult<()> {
-        self.lock().execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT checked, state FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
+                params![authority, agent.public_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let changed = tx.execute(
             "UPDATE agents SET state = ?5,
                  last_seen_at = CASE WHEN ?5 = 'ready' THEN ?6 ELSE last_seen_at END
              WHERE authority_id = ?1 AND agent_id = ?2 AND visibility_generation = ?3
@@ -405,6 +502,16 @@ impl Store {
                 now_unix_ms()
             ],
         )?;
+        // Online/Stale is catalog-visible presence, so a checked change moves
+        // the authority-scoped generation like any other availability change.
+        if changed > 0 {
+            if let Some((checked, state)) = previous {
+                if checked != 0 && state != availability.as_str() {
+                    bump_catalog_generation(&tx, authority)?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -415,7 +522,24 @@ impl Store {
         availability: Availability,
         now: i64,
     ) -> StoreResult<()> {
-        self.lock().execute(
+        let mut conn = self.lock();
+        // This mutator reads the committed `(checked, state)` before writing.
+        // A deferred transaction would take a read snapshot at the SELECT and
+        // then upgrade to a writer; if another embedded writer (a second
+        // connection to the same state file) commits in that window, SQLite
+        // rejects the upgrade with `SQLITE_BUSY_SNAPSHOT`. Taking the write
+        // lock at BEGIN makes competing writers serialize instead, matching
+        // `transition_agent` and `set_inventory_state`.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT checked, state FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
+                params![authority, public_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        self.run_availability_write_hook();
+        tx.execute(
             "UPDATE agents SET state = ?3,
                     last_seen_at = CASE WHEN ?3 = 'ready' THEN ?4 ELSE last_seen_at END,
                     current_instance_id = CASE WHEN ?3 = 'offline' THEN NULL ELSE current_instance_id END,
@@ -424,19 +548,63 @@ impl Store {
              WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id, availability.as_str(), now],
         )?;
+        if let Some((checked, state)) = previous {
+            if checked != 0 && state != availability.as_str() {
+                bump_catalog_generation(&tx, authority)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_all_offline(&self, authority: &str) -> StoreResult<()> {
-        self.lock().execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE agents SET state = 'offline', current_instance_id = NULL, current_endpoint = NULL, started_at = NULL
              WHERE authority_id = ?1",
             params![authority],
         )?;
+        if changed > 0 {
+            bump_catalog_generation(&tx, authority)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Change the checked flag and advance the visibility generation.
+    /// Current authority-scoped source catalog generation.
+    pub fn catalog_generation(&self, authority: &str) -> StoreResult<u64> {
+        read_catalog_generation(&self.lock(), authority)
+    }
+
+    /// Read the checked rows and the authority generation they belong to as
+    /// one consistent snapshot.
+    ///
+    /// The rows and generation are read inside one deferred read transaction,
+    /// so a commit from another connection either appears in both or neither.
+    /// A catalog can never pair rows from generation `G` with generation
+    /// `G + 1`.
+    pub fn catalog_snapshot(&self, authority: &str) -> StoreResult<(u64, Vec<InstanceRow>)> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(&format!(
+                "{INSTANCE_SELECT} WHERE authority_id = ?1 AND checked = 1 ORDER BY created_at ASC"
+            ))?;
+            let mapped = statement.query_map(params![authority], instance_from_row)?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        self.run_catalog_read_hook();
+        let generation = read_catalog_generation(&tx, authority)?;
+        tx.commit()?;
+        Ok((generation, rows))
+    }
+
+    /// Change the checked flag and advance the visibility generations.
     ///
     /// A redundant request is a no-op: the generation only moves when the
     /// checked set actually changes, so it cannot fence live readers.
@@ -448,7 +616,7 @@ impl Store {
         _now: i64,
     ) -> StoreResult<u64> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (current, was_checked): (u64, i64) = tx.query_row(
             "SELECT visibility_generation, checked FROM agents
              WHERE authority_id = ?1 AND agent_id = ?2",
@@ -464,13 +632,14 @@ impl Store {
              WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id, checked as i64, next as i64],
         )?;
+        bump_catalog_generation(&tx, authority)?;
         tx.commit()?;
         Ok(next)
     }
 
     pub fn bump_instance_generation(&self, authority: &str, public_id: &str) -> StoreResult<u64> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: u64 = tx.query_row(
             "SELECT visibility_generation FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id],
@@ -481,6 +650,7 @@ impl Store {
             "UPDATE agents SET visibility_generation = ?3 WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id, next as i64],
         )?;
+        bump_catalog_generation(&tx, authority)?;
         tx.commit()?;
         Ok(next)
     }
@@ -488,12 +658,15 @@ impl Store {
     /// Advance every instance that exposes `store_id`.
     pub fn bump_generations_for_store(&self, authority: &str, store_id: &str) -> StoreResult<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE agents SET visibility_generation = visibility_generation + 1
              WHERE authority_id = ?1 AND store_id = ?2",
             params![authority, store_id],
         )?;
+        if changed > 0 {
+            bump_catalog_generation(&tx, authority)?;
+        }
         tx.commit()?;
         Ok(())
     }

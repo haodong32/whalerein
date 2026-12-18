@@ -17,8 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
@@ -111,10 +113,11 @@ type ExternalConfig struct {
 // ExternalMeterConfig configures relay usage ingestion, report cadence and
 // object admission bounds.
 //
-// ReportInterval is the initial usage report cadence in External mode; Cloud
-// hints may tighten it while a served workspace is near its quota. NICScope is
-// host when Access runs natively and container when its namespace cannot see
-// the provider-billed interface; Cloud ignores container counters for cost.
+// ReportInterval is the initial usage report cadence in External mode; a
+// positive Cloud heartbeat hint overrides it (normally tightening it while a
+// served workspace is near its quota). NICScope is host when Access runs
+// natively and container when its namespace cannot see the provider-billed
+// interface; Cloud ignores container counters for cost.
 // MaxInflightObjects bounds concurrent object reservations per workspace; the
 // reservation cap applies in both object backends so a caller cannot pin an
 // unbounded number of transfers. Zero selects DefaultMeterMaxInflightObjects
@@ -373,7 +376,7 @@ const (
 )
 
 // Usage meter defaults and bounds. ReportInterval is the initial cadence; a
-// Cloud hint may tighten or relax it inside the sync client's own bounds.
+// positive Cloud heartbeat hint overrides it inside the sync client's bounds.
 const (
 	DefaultMeterReportInterval     = 60 * time.Second
 	MinMeterReportInterval         = 10 * time.Second
@@ -684,6 +687,26 @@ func (c Config) validateExternal() []string {
 	return problems
 }
 
+// listenHostPort splits one TCP listener address and validates its shared
+// syntax before startup. Host resolution remains with net.Listen; the
+// host:port shape, decimal TCP port and host characters are checked here so
+// -check-config cannot accept an address that net.Listen would refuse.
+func listenHostPort(address string) (host, problem string) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", "must be a host:port address"
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return host, "must use a numeric port between 0 and 65535"
+	}
+	if strings.IndexFunc(host, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return host, "must have a host without whitespace or control characters"
+	}
+	return host, ""
+}
+
 // Validate checks required values and bounded tunables without echoing
 // secret values.
 // validateWS enforces the transport contract: a configured listener always has
@@ -718,8 +741,11 @@ func (c Config) validateWS() []string {
 		}
 		return problems
 	}
-	host, _, err := net.SplitHostPort(ws.Listen)
-	if err != nil || host == "" {
+	host, problem := listenHostPort(ws.Listen)
+	if problem != "" {
+		return append(problems, "ws.listen "+problem)
+	}
+	if host == "" {
 		return append(problems, "ws.listen must be a host:port address")
 	}
 	if ws.TLSCert == "" {
@@ -739,7 +765,7 @@ func (c Config) Validate() error {
 		// ignoring it would silently drop an operator's enforcement request,
 		// which matters most for the Device-session cutover.
 		if len(c.External.VerificationKeys) > 0 || c.External.Issuer != "" || c.External.ControlURL != "" ||
-			c.External.NodeID != "" || c.External.NodeToken != "" || c.External.Incarnation != "" ||
+			c.External.NodeID != "" || c.External.NodeToken != "" || c.External.Incarnation != "" || c.External.NodeCapacity != 0 ||
 			c.External.RequireDeviceSession || c.External.SessionEnvironment != "" ||
 			c.External.SessionAuthorityRevision != "" || c.External.ServiceIdentity != "" ||
 			c.External.Region != "" || c.External.WSURL != "" || c.External.ClockSkew != 0 ||
@@ -757,6 +783,11 @@ func (c Config) Validate() error {
 		}
 	}
 	require("listen", c.Listen)
+	if strings.TrimSpace(c.Listen) != "" {
+		if _, problem := listenHostPort(c.Listen); problem != "" {
+			problems = append(problems, "listen "+problem)
+		}
+	}
 	require("public_url", c.PublicURL)
 	if c.PublicURL != "" {
 		u, err := url.Parse(c.PublicURL)

@@ -220,6 +220,19 @@ type GrantStamp struct {
 	ResultLimitBytes int64
 }
 
+// RequestEnrollmentCurrent reports whether a durable request's recorded
+// enrollment generation still matches the current authority generation. A zero
+// recorded value is a Standalone row or a legacy row admitted before migration
+// 003 recorded the generation; it matches only the Standalone generation or the
+// initial managed enrollment. Any superseding managed enrollment fences it,
+// mirroring the payload enrollment-legacy rule.
+func RequestEnrollmentCurrent(recorded, current uint64) bool {
+	if recorded == 0 {
+		return current <= 1
+	}
+	return recorded == current
+}
+
 // Request is the Access-side state copy for one HostRequest.
 type Request struct {
 	DeviceSessionID        string

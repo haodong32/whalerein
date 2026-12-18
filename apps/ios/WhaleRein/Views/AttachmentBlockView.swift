@@ -174,7 +174,7 @@ struct AttachmentBlockView: View {
         }
     }
 
-    private func download(overwrite: Bool) async {
+    func download(overwrite: Bool) async {
         guard let bridge else { return }
         localError = false
         do {
@@ -193,7 +193,12 @@ struct AttachmentBlockView: View {
                 session: SessionRef(hostId: hostId, sessionId: sessionId),
                 attachmentRef: attachmentRef,
                 destination: staging.path,
-                fileName: name.isEmpty ? nil : name,
+                // The card shows the Source display name, which is a filename
+                // suggestion rather than an explicit local name. Core rejects
+                // path separators in explicit names and sanitizes the Source
+                // suggestion to its last component when no explicit name is
+                // supplied.
+                fileName: nil,
                 overwrite: overwrite,
                 mediaType: mediaType,
                 name: name

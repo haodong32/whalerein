@@ -27,7 +27,8 @@ extension RootView {
     // MARK: - Fork
 
     /// Fork from the conversation title menu or a session list row. Core inserts
-    /// the child into the session list; the shell only navigates into that row.
+    /// the confirmed child into its inventory; the shell opens it by identity so
+    /// switcher search, project or archive filters cannot block navigation.
     func startFork(hostId: String, sessionId: String) {
         guard forkingSessionId == nil else { return }
         forkingSessionId = "\(hostId)/\(sessionId)"
@@ -57,22 +58,10 @@ extension RootView {
                 )
                 return
             }
-            if let child = childRow(bridge: bridge, hostId: hostId, sessionId: childId) {
-                app.openConversation(hostId: hostId, session: child)
-                return
-            }
-            // The receipt confirmed the child before Core's row reached this
-            // snapshot; refresh once, then navigate or report.
-            await app.refreshSwitcher()
-            if let child = childRow(bridge: bridge, hostId: hostId, sessionId: childId) {
-                app.openConversation(hostId: hostId, session: child)
-            } else {
-                forkFailure = ForkFailure(
-                    hostId: hostId,
-                    sessionId: sessionId,
-                    message: L10nKey.sessionsReceiptLookup.string
-                )
-            }
+            let childTitle = fork?.child?.title
+                ?? childRow(bridge: bridge, hostId: hostId, sessionId: childId)?.title
+                ?? ""
+            app.openConversation(hostId: hostId, sessionId: childId, title: childTitle)
         case .uncertain:
             forkFailure = ForkFailure(
                 hostId: hostId,

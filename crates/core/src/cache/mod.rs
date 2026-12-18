@@ -633,22 +633,64 @@ impl Cache {
         source: &str,
         complete: bool,
     ) -> Result<(), CacheError> {
+        self.replace_sessions_inner(host_id, agent_id, sessions, source, complete, false)
+    }
+
+    /// Replace the complete cached session list for one Host or Agent while
+    /// keeping cached archived rows the listing did not describe.
+    ///
+    /// An archive-hidden listing omits archived Sessions, so it cannot prove
+    /// they were removed. Those rows stay cached for the offline archived view;
+    /// every other row in scope is replaced by `sessions`.
+    pub fn replace_sessions_preserving_archived(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        sessions: &[SessionSummary],
+        source: &str,
+        complete: bool,
+    ) -> Result<(), CacheError> {
+        self.replace_sessions_inner(host_id, agent_id, sessions, source, complete, true)
+    }
+
+    fn replace_sessions_inner(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        sessions: &[SessionSummary],
+        source: &str,
+        complete: bool,
+        preserve_archived: bool,
+    ) -> Result<(), CacheError> {
         let sealed = self.sealed_sessions(host_id, sessions)?;
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous_seen = read_seen_marks(&tx, host_id)?;
-        match agent_id {
-            None => {
-                tx.execute("DELETE FROM sessions WHERE host_id=?1", params![host_id])?;
-            }
-            Some(agent_id) => {
-                for previous in self.read_sessions(&tx, host_id)? {
-                    if previous.instance_id == agent_id {
-                        tx.execute(
-                            "DELETE FROM sessions WHERE host_id=?1 AND session_id=?2",
-                            params![host_id, previous.session_id],
-                        )?;
-                    }
+        let previous = if preserve_archived || agent_id.is_some() {
+            self.read_sessions(&tx, host_id)?
+        } else {
+            Vec::new()
+        };
+        let incoming: std::collections::HashSet<&str> = sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect();
+        let keep_archived = |session: &SessionSummary| {
+            preserve_archived
+                && session.archived
+                && agent_id.is_none_or(|agent| session.instance_id == agent)
+                && !incoming.contains(session.session_id.as_str())
+        };
+        if agent_id.is_none() && !previous.iter().any(&keep_archived) {
+            tx.execute("DELETE FROM sessions WHERE host_id=?1", params![host_id])?;
+        } else {
+            for existing in &previous {
+                let in_scope = agent_id.is_none_or(|agent| existing.instance_id == agent);
+                if in_scope && !keep_archived(existing) {
+                    tx.execute(
+                        "DELETE FROM sessions WHERE host_id=?1 AND session_id=?2",
+                        params![host_id, existing.session_id],
+                    )?;
                 }
             }
         }
@@ -1682,6 +1724,104 @@ mod session_list_tests {
                 .map(|session| (session.session_id.as_str(), session.archived))
                 .collect::<Vec<_>>(),
             [("session-live", false), ("session-archived", true)]
+        );
+    }
+
+    #[test]
+    fn an_archive_hidden_replace_preserves_archived_rows_and_drops_removed_live_rows() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        let mut archived = session("session-archived", 5);
+        archived.archived = true;
+        cache
+            .replace_sessions(
+                "host-1",
+                &[
+                    archived,
+                    session("session-removed", 4),
+                    session("session-live", 6),
+                ],
+                "remote",
+                true,
+            )
+            .unwrap();
+
+        // The archive-hidden listing omits the archived row; replacing live
+        // membership keeps that row while dropping the removed live row.
+        cache
+            .replace_sessions_preserving_archived(
+                "host-1",
+                None,
+                &[session("session-live", 7)],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let sessions = cache.load_sessions("host-1").unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| (session.session_id.as_str(), session.archived))
+                .collect::<Vec<_>>(),
+            [("session-live", false), ("session-archived", true)]
+        );
+
+        // A row named by the listing replaces its archived copy.
+        let mut now_live = session("session-archived", 8);
+        now_live.archived = false;
+        cache
+            .replace_sessions_preserving_archived(
+                "host-1",
+                None,
+                &[session("session-live", 7), now_live],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let sessions = cache.load_sessions("host-1").unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|session| !session.archived));
+    }
+
+    #[test]
+    fn an_archive_hidden_agent_replace_preserves_only_that_agents_archived_rows() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        let mut archived_a = session("archived-a", 5);
+        archived_a.archived = true;
+        archived_a.instance_id = "agent-a".into();
+        let mut archived_b = session("archived-b", 5);
+        archived_b.archived = true;
+        archived_b.instance_id = "agent-b".into();
+        let mut live_a = session("live-a", 6);
+        live_a.instance_id = "agent-a".into();
+        let mut live_b = session("live-b", 6);
+        live_b.instance_id = "agent-b".into();
+        cache
+            .replace_sessions(
+                "host-1",
+                &[archived_a, archived_b, live_a, live_b],
+                "remote",
+                true,
+            )
+            .unwrap();
+
+        let mut refreshed_a = session("live-a", 7);
+        refreshed_a.instance_id = "agent-a".into();
+        cache
+            .replace_sessions_preserving_archived(
+                "host-1",
+                Some("agent-a"),
+                &[refreshed_a],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let sessions = cache.load_sessions("host-1").unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["live-a", "live-b", "archived-a", "archived-b"]
         );
     }
 

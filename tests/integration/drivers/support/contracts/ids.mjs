@@ -1,7 +1,11 @@
 // Bounded wire identifiers. Values are checked before logging or forwarding so
 // a peer cannot amplify logs or database rows, and no identifier may contain the
-// '|' AAD separator. Keep this table identical to the Rust validator in
-// proto/v1/bindings/rust/src/compat.rs and the table in proto/v1/WIRE.md.
+// '|' AAD separator. Keep every bound and alphabet identical to the Rust
+// validator in proto/v1/bindings/rust/src/compat.rs and the table in
+// proto/v1/WIRE.md. Routing identifiers (`host_id`, `device_id`) additionally
+// exclude channel delimiters and path-unsafe segments; only `host_id` excludes
+// the Host bearer ':'. `owner_node_id` mirrors the Access-owned WIRE row that
+// the Rust client validator does not need to parse.
 
 import { PluginError } from '../errors.mjs'
 
@@ -17,13 +21,14 @@ export const ID_LIMITS = Object.freeze({
   batch_id: Object.freeze({ max: 128, ascii: true, allowEmpty: false }),
   item_id: Object.freeze({ max: 128, ascii: true, allowEmpty: false }),
   call_id: Object.freeze({ max: 128, ascii: true, allowEmpty: false }),
-  attachment_ref: Object.freeze({ max: 512, ascii: false, allowEmpty: false }),
+  attachment_ref: Object.freeze({ max: 2048, ascii: false, allowEmpty: false }),
   transfer_id: Object.freeze({ max: 128, ascii: true, allowEmpty: false }),
   projection_id: Object.freeze({ max: 128, ascii: true, allowEmpty: false }),
   source_locator: Object.freeze({ max: 4096, ascii: false, allowEmpty: false }),
   continuation: Object.freeze({ max: 4096, ascii: false, allowEmpty: false }),
-  host_id: Object.freeze({ max: 200, ascii: true, allowEmpty: false }),
-  device_id: Object.freeze({ max: 200, ascii: true, allowEmpty: false }),
+  host_id: Object.freeze({ max: 200, ascii: true, allowEmpty: false, routing: true, bearer: true }),
+  device_id: Object.freeze({ max: 200, ascii: true, allowEmpty: false, routing: true }),
+  owner_node_id: Object.freeze({ max: 128, ascii: true, allowEmpty: false }),
   trace_id: Object.freeze({ max: 64, ascii: true, allowEmpty: false }),
   watch_id: Object.freeze({ max: 64, ascii: true, allowEmpty: false }),
   wait_id: Object.freeze({ max: 64, ascii: true, allowEmpty: false }),
@@ -43,8 +48,17 @@ export function validateId(kind, value) {
   for (const character of value) {
     if (character === '|') return { ok: false, reason: 'AAD separator' }
     const code = character.codePointAt(0)
-    if (code < 0x20 || code === 0x7f) return { ok: false, reason: 'control character' }
+    // Unicode Cc (C0 and C1 controls), matching Rust `char::is_control` and Go
+    // `unicode.IsControl`.
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return { ok: false, reason: 'control character' }
     if (limit.ascii && (code < 0x21 || code > 0x7e)) return { ok: false, reason: 'not printable ASCII' }
+    if (limit.routing && (character === '/' || character === '#' || character === '+' || character === '*')) {
+      return { ok: false, reason: 'channel delimiter' }
+    }
+    if (limit.bearer && character === ':') return { ok: false, reason: 'bearer delimiter' }
+  }
+  if (limit.routing && (value === '.' || value === '..' || value.includes('\\'))) {
+    return { ok: false, reason: 'path unsafe' }
   }
   return { ok: true }
 }

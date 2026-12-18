@@ -547,3 +547,59 @@ func TestHeartbeatSequenceFallsBackWhenStoreFails(t *testing.T) {
 		t.Fatalf("sequence-store failure was not logged as a fallback warning: %q", logged)
 	}
 }
+
+// TestHeartbeatStoresTheAdvertisedUsageReportInterval proves a heartbeat's
+// reportIntervalMs is retained for the meter reporter, so the near-quota
+// tightening Central advertises actually reaches the usage report cadence.
+func TestHeartbeatStoresTheAdvertisedUsageReportInterval(t *testing.T) {
+	var mu sync.Mutex
+	advertised := int64(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		interval := advertised
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(HeartbeatResponse{PlacementEligible: true, ReportIntervalMs: interval})
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nilClient *Client
+	if got := nilClient.ReportIntervalHint(); got != 0 {
+		t.Fatalf("nil client usage report hint = %s, want 0", got)
+	}
+	if got := client.ReportIntervalHint(); got != 0 {
+		t.Fatalf("initial usage report hint = %s, want 0", got)
+	}
+	set := func(ms int64) {
+		t.Helper()
+		mu.Lock()
+		advertised = ms
+		mu.Unlock()
+		if _, err := client.Heartbeat(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(60_000)
+	if got := client.ReportIntervalHint(); got != time.Minute {
+		t.Fatalf("default usage report hint = %s, want 1m", got)
+	}
+	set(10_000)
+	if got := client.ReportIntervalHint(); got != 10*time.Second {
+		t.Fatalf("near-quota usage report hint = %s, want 10s", got)
+	}
+	set(0)
+	if got := client.ReportIntervalHint(); got != 10*time.Second {
+		t.Fatalf("usage report hint after an absent value = %s, want the last 10s", got)
+	}
+	set(999_999_999)
+	if got := client.ReportIntervalHint(); got != 5*time.Minute {
+		t.Fatalf("clamped usage report hint = %s, want 5m", got)
+	}
+	set(500)
+	if got := client.ReportIntervalHint(); got != 5*time.Minute {
+		t.Fatalf("sub-second usage report hint = %s, want the last 5m", got)
+	}
+}

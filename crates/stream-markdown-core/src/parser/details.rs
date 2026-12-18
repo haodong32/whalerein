@@ -8,6 +8,8 @@
 //! block whose body is parsed recursively. Every other raw HTML tag is passed
 //! through as safe text.
 
+use xxhash_rust::xxh3::xxh3_64;
+
 /// Reserved fence language prefix for a details placeholder.
 pub(crate) const PLACEHOLDER_PREFIX: &str = "__smkd_details_";
 
@@ -20,22 +22,35 @@ pub(crate) struct DetailFragment {
     pub(crate) body: String,
 }
 
-/// Fenced placeholder language for the `index`-th extracted details block.
-pub(crate) fn placeholder_language(index: usize) -> String {
-    format!("{PLACEHOLDER_PREFIX}{index}__")
+/// Per-document placeholder namespace that does not occur in `source`.
+///
+/// Ordinary Markdown must not be able to guess a placeholder language and
+/// smuggle a user fence into the details decoder, so each pre-pass derives a
+/// source-dependent namespace and extends it until the exact text is absent.
+pub(crate) fn placeholder_namespace(source: &str) -> String {
+    let mut namespace = format!("{PLACEHOLDER_PREFIX}{:016x}_", xxh3_64(source.as_bytes()));
+    while source.contains(&namespace) {
+        namespace.push('x');
+    }
+    namespace
 }
 
-/// Reverse of [`placeholder_language`].
-pub(crate) fn placeholder_index(language: &str) -> Option<usize> {
+/// Fenced placeholder language for the `index`-th extracted details block.
+pub(crate) fn placeholder_language(namespace: &str, index: usize) -> String {
+    format!("{namespace}{index}__")
+}
+
+/// Reverse of [`placeholder_language`] for the namespace that produced it.
+pub(crate) fn placeholder_index(language: &str, namespace: &str) -> Option<usize> {
     let language = language.trim();
-    let rest = language.strip_prefix(PLACEHOLDER_PREFIX)?;
+    let rest = language.strip_prefix(namespace)?;
     let rest = rest.strip_suffix("__")?;
     rest.parse().ok()
 }
 
 /// Source text that replaces a details block in the parsed document.
-pub(crate) fn placeholder_fence(index: usize) -> String {
-    format!("```{}\n```\n", placeholder_language(index))
+pub(crate) fn placeholder_fence(namespace: &str, index: usize) -> String {
+    format!("```{}\n```\n", placeholder_language(namespace, index))
 }
 
 /// True for `<br>`, `<br/>`, `<br />` and `</br>` in any case.
@@ -141,17 +156,31 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
 mod tests {
     use super::{
         extract, find_ci, find_open_tag, is_br_tag, placeholder_fence, placeholder_index,
-        placeholder_language, DetailFragment,
+        placeholder_language, placeholder_namespace, DetailFragment,
     };
 
     #[test]
     fn placeholder_round_trips() {
-        let language = placeholder_language(7);
-        assert_eq!(placeholder_index(&language), Some(7));
-        assert_eq!(placeholder_index(language.trim()), Some(7));
-        assert_eq!(placeholder_index("rust"), None);
-        assert_eq!(placeholder_index("__smkd_details_x__"), None);
-        assert!(placeholder_fence(1).contains("__smkd_details_1__"));
+        let namespace = placeholder_namespace("source");
+        let language = placeholder_language(&namespace, 7);
+        assert_eq!(placeholder_index(&language, &namespace), Some(7));
+        assert_eq!(placeholder_index(language.trim(), &namespace), Some(7));
+        assert_eq!(placeholder_index("rust", &namespace), None);
+        assert_eq!(placeholder_index("__smkd_details_x__", &namespace), None);
+        assert_eq!(placeholder_index("__smkd_details_0__", &namespace), None);
+        assert!(placeholder_fence(&namespace, 1).contains(&placeholder_language(&namespace, 1)));
+    }
+
+    #[test]
+    fn placeholder_namespace_is_absent_from_the_source() {
+        let source = "user text";
+        let namespace = placeholder_namespace(source);
+        assert!(!source.contains(&namespace));
+
+        let mut adversarial = source.to_string();
+        adversarial.push_str(&namespace);
+        let namespace = placeholder_namespace(&adversarial);
+        assert!(!adversarial.contains(&namespace));
     }
 
     #[test]

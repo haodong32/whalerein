@@ -180,7 +180,8 @@ impl AppController {
                 },
                 state.questions.clone(),
             ));
-            app.conversation.apply_queue(&state.queue);
+            let queue_token = app.conversation.begin_queue();
+            app.conversation.apply_queue(queue_token, &state.queue);
             app.conversation.mark_ready();
             app.session_management
                 .set_scope(&state.host_id, Some(active));

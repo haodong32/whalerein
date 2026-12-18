@@ -68,6 +68,12 @@ impl ShellStore {
         self.identity.cloud.account_key()
     }
 
+    /// Account identity of the retained signed-out review state, when it
+    /// belongs to a specific past account.
+    pub(crate) fn cloud_review_account_key(&self) -> Option<(String, String)> {
+        self.identity.cloud.review_account_key()
+    }
+
     pub(crate) fn cloud_account_generation(&self) -> u64 {
         self.identity.cloud.account_generation()
     }

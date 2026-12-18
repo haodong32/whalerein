@@ -10,7 +10,7 @@
 #   export WHALEREIN_ACCEPTANCE_DATA_DIR="$PWD/.data/acceptance/data"
 #   export WHALEREIN_ACCEPTANCE_UID="$(id -u)"
 #   export WHALEREIN_ACCEPTANCE_GID="$(id -g)"
-#   mkdir -p "$WHALEREIN_ACCEPTANCE_DATA_DIR"
+#   mkdir -p "$WHALEREIN_ACCEPTANCE_DATA_DIR/payloads"
 #   docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml up -d --build
 #
 # See docs/testing.md#deployment-acceptance.

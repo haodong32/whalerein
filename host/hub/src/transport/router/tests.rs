@@ -2647,6 +2647,695 @@ async fn missing_create_placement_has_a_terminal_receipt_without_identity() {
     }
 }
 
+/// A native rejection must carry the same typed error class in the immediate
+/// reply as in the durable command result. The code is persisted with the
+/// journal row, so losing it on the immediate path sends the client to the
+/// wrong retry/upgrade action.
+fn assert_native_rejection_keeps_its_wire_code(
+    reply: &HostResult,
+    expected: ErrorCode,
+    label: &str,
+) {
+    assert_eq!(
+        reply.error_code, expected as i32,
+        "{label}: the immediate reply must keep the rejection class: {reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_native_unsupported_create_rejection_keeps_the_unsupported_code() {
+    let (hub, router, mut device) = fixture().await;
+    let source = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-unsupported-create-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let agent = catalog.instances[0].agent_id.clone();
+    source.fail_next_create("reg-a", crate::AdapterError::Unsupported);
+
+    let reply = query_host(
+        &router,
+        &mut device,
+        "q-native-unsupported-create",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    agent_id: agent,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_native_rejection_keeps_its_wire_code(
+        &reply,
+        ErrorCode::UnsupportedCapability,
+        "native create rejection",
+    );
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-native-unsupported-create-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-native-unsupported-create".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the rejected command result is durable");
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        ErrorCode::UnsupportedCapability as i32,
+        "recovery must preserve the same rejection class: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_definitive_create_conflict_keeps_the_conflict_code() {
+    let (hub, router, mut device) = fixture().await;
+    let source = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-conflict-create-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let agent = catalog.instances[0].agent_id.clone();
+    source.fail_next_create(
+        "reg-a",
+        crate::AdapterError::Rejected(crate::RejectCode::Conflict),
+    );
+
+    let reply = query_host(
+        &router,
+        &mut device,
+        "q-native-conflict-create",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    agent_id: agent,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_native_rejection_keeps_its_wire_code(&reply, ErrorCode::Conflict, "create conflict");
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-native-conflict-create-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-native-conflict-create".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the rejected command result is durable");
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        ErrorCode::Conflict as i32,
+        "recovery must preserve the same rejection class: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_native_approval_rejection_keeps_the_conflict_code() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = shared_spec("reg-a").with_approval(crate::ApprovalRequest {
+        native_id: "approval-1".into(),
+        session: crate::NativeSessionId("native-1".into()),
+        turn: None,
+        tool_name: "shell".into(),
+        call_id: "call-1".into(),
+        reason: "run".into(),
+        version: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        native_guard: "guard-1".into(),
+    });
+    let adapter = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-stale-native-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::ApprovalList(list)) = list.payload else {
+        panic!("approval list");
+    };
+    let approval = list.approvals.into_iter().next().expect("pending approval");
+    // The source rotates its private guard after the device saw the request.
+    // The adapter-owned guard must reject the stale decision.
+    adapter.rotate_native_guard("reg-a", "approval-1", "guard-2");
+    let reply = query_host(
+        &router,
+        &mut device,
+        "q-stale-native-approve",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(
+                whalerein_proto::ResolveApproval {
+                    approval_id: approval.approval_id,
+                    decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                    expected_digest: approval.digest,
+                    expected_version: approval.version,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_native_rejection_keeps_its_wire_code(
+        &reply,
+        ErrorCode::Conflict,
+        "stale native approval",
+    );
+    assert_eq!(adapter.resolve_count("reg-a"), 0);
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-stale-native-approve-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-stale-native-approve".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the rejected command result is durable");
+    assert_eq!(
+        result.error_code,
+        ErrorCode::Conflict as i32,
+        "recovery must preserve the same rejection class: {result:?}"
+    );
+}
+
+/// Journal rows written by an older build may carry prose in `detail` while
+/// their durable `code` already names the rejection class. An immediate
+/// duplicate after upgrade must select the same wire code as recovery.
+#[tokio::test]
+async fn a_legacy_rejected_journal_row_uses_its_durable_code_on_immediate_duplicate() {
+    let (hub, router, mut device) = fixture().await;
+    let source = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-legacy-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let agent = catalog.instances[0].agent_id.clone();
+    source.fail_next_create("reg-a", crate::AdapterError::Unsupported);
+    let create = || RequestPayload {
+        payload: Some(request_payload::Payload::CreateSession(
+            whalerein_proto::CreateSession {
+                agent_id: agent.clone(),
+                ..Default::default()
+            },
+        )),
+    };
+    let first = query_host(&router, &mut device, "q-legacy-duplicate", create()).await;
+    assert_eq!(
+        first.error_code,
+        ErrorCode::UnsupportedCapability as i32,
+        "the original rejection is typed: {first:?}"
+    );
+
+    // Simulate a pre-fix row: the durable code is already correct, but the
+    // stored detail is the old free-text source rejection.
+    let authority = hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    hub.store()
+        .finish_journal(
+            &authority,
+            &device.grant_id,
+            "q-legacy-duplicate",
+            crate::store::JournalState::Rejected,
+            Some("unsupported"),
+            Some("unsupported by source"),
+            None,
+        )
+        .expect("simulate legacy journal row");
+
+    let duplicate = query_host(&router, &mut device, "q-legacy-duplicate", create()).await;
+    assert_eq!(
+        duplicate.error_code,
+        ErrorCode::UnsupportedCapability as i32,
+        "the immediate duplicate must use the durable code, not legacy prose: {duplicate:?}"
+    );
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-legacy-duplicate-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-legacy-duplicate".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the rejected command result is durable");
+    assert_eq!(
+        result.error_code,
+        ErrorCode::UnsupportedCapability as i32,
+        "recovery must preserve the same rejection class: {result:?}"
+    );
+}
+
+/// A pre-dispatch fence rejection must select the same wire class on the
+/// immediate reply, durable recovery and immediate duplicate. A live Agent
+/// that vanished between admission checks still looks available in stored
+/// state, so the final incarnation fence rejects the send as offline; the
+/// journal records FailedBeforeDispatch. The canonical detail names the
+/// conflict class while retaining the safe fence reason.
+#[tokio::test]
+async fn a_pre_dispatch_fence_failure_keeps_the_conflict_code_everywhere() {
+    let (hub, router, mut device) = fixture().await;
+    let source = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    hub.forget_live_instances_for_test();
+    let send = || RequestPayload {
+        payload: Some(request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: session.clone(),
+                text: "hello".into(),
+                delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                images: Vec::new(),
+            },
+        )),
+    };
+    let command = "q-fenced-send";
+    let immediate = query_host(&router, &mut device, command, send()).await;
+    let immediate_code = immediate.error_code;
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-fenced-send-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: command.into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the fence rejection is durable");
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
+    let durable_code = result.error_code;
+
+    let duplicate = query_host(&router, &mut device, command, send()).await;
+    let duplicate_code = duplicate.error_code;
+
+    assert_eq!(
+        (immediate_code, durable_code, duplicate_code),
+        (
+            ErrorCode::Conflict as i32,
+            ErrorCode::Conflict as i32,
+            ErrorCode::Conflict as i32,
+        ),
+        "immediate, durable and duplicate fence replies must share one wire class: \
+         immediate={immediate:?} durable={result:?} duplicate={duplicate:?}"
+    );
+    assert!(
+        immediate
+            .error_message
+            .starts_with("target_changed_before_dispatch: "),
+        "the canonical detail must retain the safe fence reason: {immediate:?}"
+    );
+    assert_eq!(
+        duplicate.error_message, immediate.error_message,
+        "original and duplicate replies must carry the same canonical detail"
+    );
+    assert_eq!(
+        source.execute_count("reg-a"),
+        0,
+        "the fence rejected the send before any native call"
+    );
+}
+
+/// A journal row written by an older build may carry prose in the durable
+/// detail of a pre-dispatch fence failure while its `code` already names the
+/// wire class. The immediate duplicate must select the same code as recovery.
+#[tokio::test]
+async fn a_legacy_fence_failure_row_uses_its_durable_code_on_immediate_duplicate() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    hub.forget_live_instances_for_test();
+    let send = || RequestPayload {
+        payload: Some(request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: session.clone(),
+                text: "hello".into(),
+                delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                images: Vec::new(),
+            },
+        )),
+    };
+    let command = "q-legacy-fence";
+    let first = query_host(&router, &mut device, command, send()).await;
+    assert_eq!(
+        first.error_code,
+        ErrorCode::Conflict as i32,
+        "the original fence rejection is typed: {first:?}"
+    );
+
+    // Simulate a pre-fix row: the durable code is already correct, but the
+    // stored detail is the old free-text fence reason.
+    let authority = hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    hub.store()
+        .finish_journal(
+            &authority,
+            &device.grant_id,
+            command,
+            crate::store::JournalState::FailedBeforeDispatch,
+            Some("stale_target"),
+            Some("Agent is offline"),
+            None,
+        )
+        .expect("simulate legacy fence row");
+
+    let duplicate = query_host(&router, &mut device, command, send()).await;
+    assert_eq!(
+        duplicate.error_code,
+        ErrorCode::Conflict as i32,
+        "the immediate duplicate must use the durable code, not legacy prose: {duplicate:?}"
+    );
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-legacy-fence-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: command.into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the fence rejection is durable");
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
+    assert_eq!(
+        result.error_code,
+        ErrorCode::Conflict as i32,
+        "recovery must preserve the same fence class: {result:?}"
+    );
+}
+
+/// The approval fence path shares the same canonical detail, so its immediate
+/// reply, durable recovery and immediate duplicate also agree on `Conflict`.
+#[tokio::test]
+async fn an_approval_fence_failure_keeps_the_conflict_code_everywhere() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = shared_spec("reg-a").with_approval(crate::ApprovalRequest {
+        native_id: "approval-1".into(),
+        session: crate::NativeSessionId("native-1".into()),
+        turn: None,
+        tool_name: "shell".into(),
+        call_id: "call-1".into(),
+        reason: "run".into(),
+        version: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        native_guard: "guard-1".into(),
+    });
+    let adapter = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-fenced-approval-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::ApprovalList(list)) = list.payload else {
+        panic!("approval list");
+    };
+    let approval = list.approvals.into_iter().next().expect("pending approval");
+    hub.forget_live_instances_for_test();
+    let resolve = || RequestPayload {
+        payload: Some(request_payload::Payload::ResolveApproval(
+            whalerein_proto::ResolveApproval {
+                approval_id: approval.approval_id.clone(),
+                decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                expected_digest: approval.digest.clone(),
+                expected_version: approval.version,
+            },
+        )),
+    };
+    let command = "q-fenced-approval";
+    let immediate = query_host(&router, &mut device, command, resolve()).await;
+    let immediate_code = immediate.error_code;
+    assert_eq!(
+        adapter.resolve_count("reg-a"),
+        0,
+        "the fence rejected the approval before any native call"
+    );
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-fenced-approval-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: command.into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the fence rejection is durable");
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
+    let durable_code = result.error_code;
+
+    let duplicate = query_host(&router, &mut device, command, resolve()).await;
+    let duplicate_code = duplicate.error_code;
+    assert_eq!(
+        (immediate_code, durable_code, duplicate_code),
+        (
+            ErrorCode::Conflict as i32,
+            ErrorCode::Conflict as i32,
+            ErrorCode::Conflict as i32,
+        ),
+        "immediate, durable and duplicate approval fence replies must share one wire class: \
+         immediate={immediate:?} durable={result:?} duplicate={duplicate:?}"
+    );
+    assert!(
+        immediate
+            .error_message
+            .starts_with("target_changed_before_dispatch: "),
+        "the canonical detail must retain the safe fence reason: {immediate:?}"
+    );
+    assert_eq!(
+        duplicate.error_message, immediate.error_message,
+        "original and duplicate replies must carry the same canonical detail"
+    );
+}
+
+/// The question-answer fence path shares the same canonical detail, so its
+/// immediate reply, durable recovery and immediate duplicate also agree on
+/// `Conflict` without reaching the adapter.
+#[tokio::test]
+async fn a_question_fence_failure_keeps_the_conflict_code_everywhere() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = attach_question_fixture(&hub, question_batch_fixture()).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-fenced-question-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListQuestions(
+                whalerein_proto::ListQuestions {
+                    session_id: session.clone(),
+                    cursor: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::QuestionPage(page)) = list.payload else {
+        panic!("question page");
+    };
+    let [batch] = page.batches.as_slice() else {
+        panic!("one batch expected");
+    };
+    hub.forget_live_instances_for_test();
+    let answer = whalerein_proto::AnswerQuestion {
+        session_id: session.clone(),
+        batch_id: batch.batch_id.clone(),
+        source_epoch: batch.source_epoch.clone(),
+        expected_version: batch.version,
+        expected_digest: batch.digest.clone(),
+        expected_phase: batch.phase,
+        answers: vec![
+            whalerein_proto::QuestionAnswerItem {
+                id: "second".into(),
+                selected: vec!["B".into(), "A".into()],
+                custom: None,
+            },
+            whalerein_proto::QuestionAnswerItem {
+                id: "first".into(),
+                selected: vec!["One".into()],
+                custom: None,
+            },
+        ],
+    };
+    let submit = || RequestPayload {
+        payload: Some(request_payload::Payload::AnswerQuestion(answer.clone())),
+    };
+    let command = "q-fenced-answer";
+    let immediate = query_host(&router, &mut device, command, submit()).await;
+    let immediate_code = immediate.error_code;
+    assert_eq!(
+        adapter.answer_count("batch"),
+        0,
+        "the fence rejected the answer before any native call"
+    );
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-fenced-answer-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: command.into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found, "the fence rejection is durable");
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
+    let durable_code = result.error_code;
+
+    let duplicate = query_host(&router, &mut device, command, submit()).await;
+    let duplicate_code = duplicate.error_code;
+    assert_eq!(
+        (immediate_code, durable_code, duplicate_code),
+        (
+            ErrorCode::Conflict as i32,
+            ErrorCode::Conflict as i32,
+            ErrorCode::Conflict as i32,
+        ),
+        "immediate, durable and duplicate question fence replies must share one wire class: \
+         immediate={immediate:?} durable={result:?} duplicate={duplicate:?}"
+    );
+    assert!(
+        immediate
+            .error_message
+            .starts_with("target_changed_before_dispatch: "),
+        "the canonical detail must retain the safe fence reason: {immediate:?}"
+    );
+    assert_eq!(
+        duplicate.error_message, immediate.error_message,
+        "original and duplicate replies must carry the same canonical detail"
+    );
+}
+
 #[tokio::test]
 async fn a_confirmed_create_recovers_its_lifecycle_receipt() {
     let (hub, router, mut device) = fixture().await;
@@ -7345,6 +8034,235 @@ async fn source_catalog_generation_advances_when_a_later_instance_changes() {
         "toggling any instance must advance the catalog generation: {} -> {}",
         first_generation,
         catalog.visibility_generation
+    );
+}
+
+#[tokio::test]
+async fn source_catalog_generation_advances_for_each_checked_set_and_incarnation_change() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+
+    async fn catalog(
+        router: &HostRouter,
+        device: &mut Device,
+        request_id: &str,
+    ) -> (u64, Vec<String>) {
+        let response = query(
+            router,
+            device,
+            request_id,
+            RequestPayload {
+                payload: Some(request_payload::Payload::ListSources(
+                    whalerein_proto::ListSources {},
+                )),
+            },
+        )
+        .await;
+        let response_payload::Payload::SourceCatalog(catalog) = response.payload.unwrap() else {
+            panic!("expected a source catalog");
+        };
+        (
+            catalog.visibility_generation,
+            catalog
+                .instances
+                .into_iter()
+                .map(|instance| instance.agent_id)
+                .collect(),
+        )
+    }
+
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![
+        SyntheticInstanceSpec::new("reg-order-a", "A", "fp-order-a", crate::StoreKind::Isolated)
+            .with_session(session("native-a", "A", true, true, None)),
+        SyntheticInstanceSpec::new("reg-order-b", "B", "fp-order-b", crate::StoreKind::Isolated)
+            .with_session(session("native-b", "B", true, true, None)),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let mut agents = Vec::new();
+    for registration in ["reg-order-a", "reg-order-b"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&instance.public_id, true).unwrap();
+        hub.refresh_inventory(&instance.public_id).await.unwrap();
+        agents.push(instance.public_id);
+    }
+    let (agent_a, agent_b) = (agents[0].clone(), agents[1].clone());
+    establish(&router, &mut device).await;
+
+    let (mut generation, instances) = catalog(&router, &mut device, "q-order-init").await;
+    assert_eq!(instances.len(), 2);
+
+    // Advance A well past B's initial generation, then change B. A higher
+    // sibling generation must not mask B's independent checked-set change.
+    hub.set_checked(&agent_a, false).unwrap();
+    let (next, instances) = catalog(&router, &mut device, "q-order-a-off").await;
+    assert!(
+        next > generation,
+        "unchecking A must advance the catalog generation: {generation} -> {next}"
+    );
+    assert_eq!(instances, vec![agent_b.clone()]);
+    generation = next;
+
+    hub.set_checked(&agent_a, true).unwrap();
+    let (next, instances) = catalog(&router, &mut device, "q-order-a-on").await;
+    assert!(
+        next > generation,
+        "checking A must advance the catalog generation: {generation} -> {next}"
+    );
+    assert_eq!(instances.len(), 2);
+    generation = next;
+
+    hub.set_checked(&agent_b, false).unwrap();
+    let (next, instances) = catalog(&router, &mut device, "q-order-b-off").await;
+    assert!(
+        next > generation,
+        "unchecking B must advance the catalog generation even when A is newer: {generation} -> {next}"
+    );
+    assert_eq!(instances, vec![agent_a.clone()]);
+    generation = next;
+
+    hub.set_checked(&agent_b, true).unwrap();
+    let (next, instances) = catalog(&router, &mut device, "q-order-b-on").await;
+    assert!(
+        next > generation,
+        "checking B must advance the catalog generation even when A is newer: {generation} -> {next}"
+    );
+    assert_eq!(instances.len(), 2);
+    generation = next;
+
+    // A new incarnation for the checked Agent changes what the catalog names
+    // as its current instance and must advance the generation as well.
+    adapter.set_incarnation("reg-order-b", "inc-2");
+    let candidate = adapter.candidate("reg-order-b").unwrap();
+    let reborn = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    assert_eq!(reborn.public_id, agent_b);
+    let (next, _) = catalog(&router, &mut device, "q-order-reborn").await;
+    assert!(
+        next > generation,
+        "a checked Agent's incarnation change must advance the catalog generation: {generation} -> {next}"
+    );
+}
+
+#[tokio::test]
+async fn source_catalog_rows_and_generation_are_read_as_one_snapshot() {
+    use crate::synthetic::SyntheticInstanceSpec;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (hub, _router, _device) = fixture().await;
+    let authority = AuthorityId::cloud("acct", "ws").unwrap();
+    let adapter = Arc::new(SyntheticAdapter::new(vec![
+        SyntheticInstanceSpec::new(
+            "reg-snapshot-a",
+            "A",
+            "fp-snapshot-a",
+            crate::StoreKind::Isolated,
+        ),
+        SyntheticInstanceSpec::new(
+            "reg-snapshot-b",
+            "B",
+            "fp-snapshot-b",
+            crate::StoreKind::Isolated,
+        ),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let mut agents = Vec::new();
+    for registration in ["reg-snapshot-a", "reg-snapshot-b"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        agents.push(instance.public_id);
+    }
+    let (agent_a, agent_b) = (agents[0].clone(), agents[1].clone());
+    hub.set_checked(&agent_a, true).unwrap();
+    let device = DeviceId::parse(PHONE).unwrap();
+    let initial = hub.catalog(&device).expect("initial catalog");
+    assert_eq!(
+        initial.visibility_generation,
+        hub.store().catalog_generation(authority.as_str()).unwrap()
+    );
+    assert_eq!(
+        initial
+            .instances
+            .iter()
+            .map(|instance| instance.public_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![agent_a.as_str()]
+    );
+
+    // A second connection commits while the catalog request is paused between
+    // reading its rows and reading the authority generation. This is the same
+    // interleaving as a concurrent `set_checked`, `bump_instance_generation` or
+    // `set_instance_availability` from another writer.
+    let writer = crate::Store::open(hub.store().path()).expect("second store connection");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let entered_hook = Arc::new(std::sync::Mutex::new(entered_tx));
+    let release_hook = Arc::new(std::sync::Mutex::new(release_rx));
+    hub.store().set_catalog_read_hook(Some(Arc::new(move || {
+        entered_hook
+            .lock()
+            .unwrap()
+            .send(())
+            .expect("signal paused catalog read");
+        release_hook
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("release paused catalog read");
+    })));
+    let reader_hub = hub.clone();
+    let reader_device = device.clone();
+    let reader = std::thread::spawn(move || reader_hub.catalog(&reader_device));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("catalog paused after reading its rows");
+    writer
+        .set_instance_checked(
+            authority.as_str(),
+            &agent_b,
+            true,
+            crate::util::now_unix_ms(),
+        )
+        .expect("writer checks B");
+    let newer_generation = writer
+        .catalog_generation(authority.as_str())
+        .expect("new generation");
+    assert!(newer_generation > initial.visibility_generation);
+    release_tx.send(()).expect("release catalog read");
+    let overlapped = reader
+        .join()
+        .expect("catalog thread")
+        .expect("overlapped catalog");
+    hub.store().set_catalog_read_hook(None);
+
+    let overlapped_agents: Vec<&str> = overlapped
+        .instances
+        .iter()
+        .map(|instance| instance.public_id.as_str())
+        .collect();
+    let before = overlapped.visibility_generation == initial.visibility_generation
+        && overlapped_agents == vec![agent_a.as_str()];
+    let after = overlapped.visibility_generation == newer_generation
+        && overlapped_agents == vec![agent_a.as_str(), agent_b.as_str()];
+    assert!(
+        before || after,
+        "catalog rows and generation must come from one commit: expected `{{A}}@{}` or `{{A,B}}@{}`, observed `{:?}@{}`",
+        initial.visibility_generation,
+        newer_generation,
+        overlapped_agents,
+        overlapped.visibility_generation,
+    );
+
+    // A fresh request after the writer commits converges on the newer state.
+    let converged = hub.catalog(&device).expect("converged catalog");
+    assert_eq!(converged.visibility_generation, newer_generation);
+    assert_eq!(
+        converged
+            .instances
+            .iter()
+            .map(|instance| instance.public_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![agent_a.as_str(), agent_b.as_str()]
     );
 }
 

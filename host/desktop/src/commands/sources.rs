@@ -178,6 +178,7 @@ pub(crate) async fn enable_source(
         return Err("Sign in to WhaleRein Cloud before enabling remote control.".into());
     }
     let hub = state.hub()?;
+    let target = ensure_sharing_authority(state, &hub)?;
     let products = state.products();
     let mut candidate = cached_source(state, id);
     let catalog = hub.owner_catalog()?;
@@ -253,6 +254,12 @@ pub(crate) async fn enable_source(
         }
     }
 
+    // The awaits above can span a mode switch, sign-out or Cloud account
+    // change. Serialize the state mutation with those paths and revalidate the
+    // authority captured at entry immediately before the attach and the
+    // checked write.
+    let ops = state.lock_service_ops().await;
+    ensure_sharing_authority_unchanged(state, &hub, &target)?;
     if let Some(source) = candidate.as_ref() {
         let existing = hub.agent_for_source(source);
         let needs_attach = existing
@@ -265,6 +272,7 @@ pub(crate) async fn enable_source(
             hub.attach(source).await?;
         }
     }
+    ensure_sharing_authority_unchanged(state, &hub, &target)?;
 
     let catalog = hub.owner_catalog()?;
     let public_id = registered_agent_id(
@@ -276,6 +284,7 @@ pub(crate) async fn enable_source(
     )
     .ok_or_else(|| "The agent could not be registered. Start it again and retry.".to_string())?;
     hub.set_checked(&public_id, true)?;
+    drop(ops);
     state.wake_supervisor();
     source_views(state).await
 }
@@ -285,6 +294,10 @@ pub(crate) async fn disable_source(
     id: &str,
 ) -> Result<Vec<SourceView>, CommandError> {
     let hub = state.hub()?;
+    // No awaits between the authority check and the checked write: hold the
+    // service guard so a mode switch or sign-out cannot interleave.
+    let ops = state.lock_service_ops().await;
+    let _ = ensure_sharing_authority(state, &hub)?;
     let candidate = cached_source(state, id);
     let catalog = hub.owner_catalog()?;
     if let Some(public_id) = registered_agent_id(
@@ -296,18 +309,181 @@ pub(crate) async fn disable_source(
     ) {
         hub.set_checked(&public_id, false)?;
     }
+    drop(ops);
     // An unknown or never-registered id is already off. Recompute anyway so
     // this path is idempotent and still returns authoritative state.
     state.wake_supervisor();
     source_views(state).await
 }
 
+/// The authority a sharing toggle captured when it started, so awaited work can
+/// prove it still targets the same selection before writing checked state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharingTarget {
+    mode: whalerein_hub::ServiceMode,
+    authority: Option<String>,
+    signed_in: bool,
+}
+
+/// Reject a sharing change unless the Hub is bound to the authority the
+/// selected service mode writes to, returning that authority target.
+///
+/// A Cloud-selected Hub starts on the placeholder Standalone authority until
+/// Cloud revalidation and enrollment bind the account's Cloud authority. A
+/// toggle accepted during that window mutates the placeholder namespace and is
+/// silently lost (or later reappears in Standalone mode) as soon as the Hub
+/// switches authority.
+fn ensure_sharing_authority(
+    state: &AppState,
+    hub: &whalerein_hub::Hub,
+) -> Result<Option<SharingTarget>, CommandError> {
+    let settings = state.service_settings();
+    let expected = match settings.mode.as_str() {
+        "cloud" => whalerein_hub::ServiceMode::Cloud,
+        "standalone" => whalerein_hub::ServiceMode::Standalone,
+        _ => return Ok(None),
+    };
+    let status = hub.service_status();
+    let target = SharingTarget {
+        mode: expected,
+        authority: status.authority,
+        signed_in: settings.account_email.is_some(),
+    };
+    if status.mode == Some(expected) {
+        return Ok(Some(target));
+    }
+    if expected == whalerein_hub::ServiceMode::Cloud {
+        if settings.account_email.is_none() {
+            return Err("Sign in to WhaleRein Cloud before changing remote control.".into());
+        }
+        return Err(
+            "Wait for WhaleRein Hub to connect to WhaleRein Cloud before changing remote control."
+                .into(),
+        );
+    }
+    if status.mode == Some(whalerein_hub::ServiceMode::Cloud) {
+        return Err(
+            "Wait for WhaleRein Hub to finish switching modes before changing remote control."
+                .into(),
+        );
+    }
+    // An unbound Standalone Hub keeps its existing authority error from the
+    // command path below.
+    Ok(Some(target))
+}
+
+/// Reject a toggle whose awaited work crossed a mode switch, sign-out or Cloud
+/// account change. Called under `service_ops` immediately before attach and
+/// before the checked write.
+fn ensure_sharing_authority_unchanged(
+    state: &AppState,
+    hub: &whalerein_hub::Hub,
+    expected: &Option<SharingTarget>,
+) -> Result<(), CommandError> {
+    if &ensure_sharing_authority(state, hub)? == expected {
+        return Ok(());
+    }
+    Err(
+        "The Hub's service mode or account changed before this change was applied. Refresh and try again."
+            .into(),
+    )
+}
+
 #[cfg(test)]
 mod toggle_tests {
     use super::*;
     use crate::test_support::standalone_app;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tauri::Manager;
     use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
     use whalerein_hub::StoreKind;
+    use whalerein_hub::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstance};
+
+    /// Synthetic source whose discovery waits until the test releases it, so a
+    /// service-mode change can be driven while `enable_source` is parked inside
+    /// its first awaited operation.
+    struct HeldDiscoveryAdapter {
+        inner: Arc<SyntheticAdapter>,
+        entered: AtomicUsize,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl HeldDiscoveryAdapter {
+        fn new() -> Arc<Self> {
+            let (release, _) = tokio::sync::watch::channel(false);
+            Arc::new(Self {
+                inner: Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+                    "synthetic-registration",
+                    "Synthetic · web",
+                    "synthetic-fingerprint",
+                    StoreKind::Isolated,
+                )])),
+                entered: AtomicUsize::new(0),
+                release,
+            })
+        }
+
+        async fn wait_entered(&self, expected: usize) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.entered.load(Ordering::Acquire) < expected {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {expected} held discoveries"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+
+        fn release(&self) {
+            self.release.send_replace(true);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentAdapter for HeldDiscoveryAdapter {
+        fn product_key(&self) -> &'static str {
+            "synthetic"
+        }
+
+        async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+            // Subscribe before announcing entry so a release cannot land
+            // between the count and the wait.
+            let mut release = self.release.subscribe();
+            self.entered.fetch_add(1, Ordering::AcqRel);
+            release
+                .wait_for(|released| *released)
+                .await
+                .map_err(|_| AdapterError::Internal("held discovery was cancelled".into()))?;
+            self.inner.discover().await
+        }
+
+        async fn attach(
+            &self,
+            candidate: &AgentCandidate,
+        ) -> Result<AttachedInstance, AdapterError> {
+            self.inner.attach(candidate).await
+        }
+    }
+
+    fn register_held_adapter(hub: &Arc<whalerein_hub::Hub>) -> Arc<HeldDiscoveryAdapter> {
+        let adapter = HeldDiscoveryAdapter::new();
+        hub.register_adapter(adapter.clone())
+            .expect("adapter registration");
+        adapter
+    }
+
+    fn spawn_enable(
+        app: &crate::test_support::MockApp,
+        id: &str,
+    ) -> tokio::task::JoinHandle<Result<Vec<SourceView>, CommandError>> {
+        let handle = app.handle();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let state = handle.state::<AppState>();
+            enable_source(state.inner(), &id).await
+        })
+    }
 
     #[tokio::test]
     async fn disabling_a_registered_source_clears_only_the_share_flag() {
@@ -373,9 +549,255 @@ mod toggle_tests {
             Mode::Cloud,
             Some(crate::auth::test_account("owner@example.test")),
         );
+        // A signed-in Cloud session is only usable for sharing once the Hub is
+        // bound to the account's Cloud authority rather than the placeholder
+        // Standalone authority it started on.
+        hub.set_authority(
+            whalerein_hub::AuthorityId::cloud("workspace-test", "local").unwrap(),
+            whalerein_hub::ServiceMode::Cloud,
+        )
+        .unwrap();
         let rows = enable_source(state.inner(), &owner_id)
             .await
             .expect("signed-in Cloud may share");
         assert!(rows.iter().any(|row| row.remote_enabled));
+    }
+
+    #[tokio::test]
+    async fn cloud_sharing_waits_for_the_cloud_authority() {
+        use crate::service::Mode;
+        use crate::test_support::{start_runtime, MockApp};
+
+        let app = MockApp::new();
+        // Signed in, but the Hub still runs on the placeholder Standalone
+        // authority from startup while Cloud revalidation/enrollment is
+        // pending or offline.
+        app.configure(
+            Mode::Cloud,
+            Some(crate::auth::test_account("owner@example.test")),
+        );
+        let _runtime = start_runtime(&app).await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(std::sync::Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        let source = hub.discover().await.unwrap().remove(0);
+        let owner_id = source_owner_id(&source);
+
+        let error = enable_source(state.inner(), &owner_id)
+            .await
+            .expect_err("a toggle outside the Cloud authority must not be accepted");
+        assert_eq!(
+            error.message,
+            "Wait for WhaleRein Hub to connect to WhaleRein Cloud before changing remote control."
+        );
+        assert!(
+            hub.owner_catalog().unwrap().iter().all(|row| !row.checked),
+            "no sharing state may be written to the placeholder authority"
+        );
+
+        hub.set_authority(
+            whalerein_hub::AuthorityId::cloud("workspace-test", "local").unwrap(),
+            whalerein_hub::ServiceMode::Cloud,
+        )
+        .unwrap();
+        let rows = enable_source(state.inner(), &owner_id)
+            .await
+            .expect("a Cloud-bound Hub may share");
+        assert!(rows.iter().any(|row| row.remote_enabled));
+    }
+
+    #[tokio::test]
+    async fn cloud_disabling_waits_for_the_cloud_authority() {
+        use crate::service::Mode;
+        use crate::test_support::{start_runtime, MockApp};
+
+        let app = MockApp::new();
+        app.configure(
+            Mode::Cloud,
+            Some(crate::auth::test_account("owner@example.test")),
+        );
+        let _runtime = start_runtime(&app).await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(std::sync::Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        hub.set_checked(&registered.public_id, true).unwrap();
+
+        let error = disable_source(state.inner(), &registered.public_id)
+            .await
+            .expect_err(
+                "a Cloud-selected Hub on the placeholder authority must not report a disable",
+            );
+        assert_eq!(
+            error.message,
+            "Wait for WhaleRein Hub to connect to WhaleRein Cloud before changing remote control."
+        );
+        assert!(
+            hub.owner_catalog().unwrap().iter().all(|row| row.checked),
+            "the placeholder authority's sharing state must remain untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_authority_mode_switch_during_enable_does_not_write_the_placeholder() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        let adapter = register_held_adapter(&hub);
+
+        let enable = spawn_enable(&app, "synthetic-registration");
+        // The supervisor's reconciliation also awaits discovery. Waiting for
+        // both entries proves `enable_source` passed its entry guard and is
+        // parked inside an awaited operation.
+        state.wake_supervisor();
+        adapter.wait_entered(2).await;
+
+        // Select Cloud while the Standalone toggle is in flight. The Hub keeps
+        // its placeholder Standalone authority until Cloud enrollment binds the
+        // account's Cloud authority.
+        crate::commands::switch_service_mode(
+            app.handle(),
+            state.clone(),
+            "cloud".to_string(),
+            "production".to_string(),
+        )
+        .await
+        .expect("mode switch");
+        assert_eq!(state.service_settings().mode, "cloud");
+        assert_eq!(
+            hub.service_status().mode,
+            Some(whalerein_hub::ServiceMode::Standalone),
+            "a Cloud-selected Hub starts on the placeholder Standalone authority"
+        );
+
+        adapter.release();
+        let result = enable.await.expect("enable task");
+        let checked = hub
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .filter(|row| row.checked)
+            .count();
+        assert!(
+            result.is_err(),
+            "a toggle started for Standalone must not be applied after selecting Cloud: {result:?}"
+        );
+        assert_eq!(
+            checked, 0,
+            "the placeholder authority must not receive the checked state"
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_authority_switch_during_enable_does_not_write_the_previous_authority() {
+        use crate::service::Mode;
+        use crate::test_support::{start_runtime, MockApp};
+
+        let app = MockApp::new();
+        app.configure(
+            Mode::Cloud,
+            Some(crate::auth::test_account("owner@example.test")),
+        );
+        let _runtime = start_runtime(&app).await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.set_authority(
+            whalerein_hub::AuthorityId::cloud("workspace-test", "local").unwrap(),
+            whalerein_hub::ServiceMode::Cloud,
+        )
+        .unwrap();
+        let adapter = register_held_adapter(&hub);
+
+        let enable = spawn_enable(&app, "synthetic-registration");
+        state.wake_supervisor();
+        adapter.wait_entered(2).await;
+
+        crate::commands::switch_service_mode(
+            app.handle(),
+            state.clone(),
+            "standalone".to_string(),
+            "production".to_string(),
+        )
+        .await
+        .expect("mode switch");
+        assert_eq!(state.service_settings().mode, "standalone");
+        assert_eq!(
+            hub.service_status().mode,
+            Some(whalerein_hub::ServiceMode::Standalone)
+        );
+
+        adapter.release();
+        let result = enable.await.expect("enable task");
+        let checked = hub
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .filter(|row| row.checked)
+            .count();
+        assert!(
+            result.is_err(),
+            "a toggle started for the Cloud authority must not be applied to Standalone: {result:?}"
+        );
+        assert_eq!(
+            checked, 0,
+            "the Standalone authority must not receive the Cloud toggle"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_waits_for_an_in_progress_service_change() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        hub.set_checked(&registered.public_id, true).unwrap();
+        let public_id = registered.public_id;
+
+        // Mode switches and sign-out hold the service guard. A toggle must not
+        // read and write the checked set while one of them is in flight.
+        let guard = state.lock_service_ops().await;
+        let handle = app.handle();
+        let mut disable = tokio::spawn(async move {
+            let state = handle.state::<AppState>();
+            disable_source(state.inner(), &public_id).await
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut disable).await;
+        assert!(
+            early.is_err(),
+            "disable_source must wait for the service guard before writing"
+        );
+        assert!(hub.owner_catalog().unwrap().iter().all(|row| row.checked));
+
+        drop(guard);
+        let rows = disable.await.expect("disable task").expect("disable");
+        assert!(rows.iter().all(|row| !row.remote_enabled));
+        assert!(hub.owner_catalog().unwrap().iter().all(|row| !row.checked));
     }
 }

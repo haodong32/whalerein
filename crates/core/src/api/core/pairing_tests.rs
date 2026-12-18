@@ -1200,3 +1200,121 @@ async fn an_unreachable_access_serves_the_cached_directory_offline() {
     assert_eq!(cached[0].host_id, online[0].host_id);
     assert!(!cached[0].online);
 }
+
+#[tokio::test]
+async fn pair_again_accepts_an_uppercase_pinned_host_fingerprint() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    let first = core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // Config validation accepts uppercase hex, so a legacy/manual pin may be
+    // stored in uppercase while the authenticated fingerprint is lowercase.
+    let mut config = core.current_config().unwrap();
+    config.host_fingerprint = Some(first.fingerprint.to_ascii_uppercase());
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+
+    let prompted = std::sync::Mutex::new(None);
+    let error = core
+        .pair(&access.pairing_uri(), |prompt| {
+            *prompted.lock().unwrap() = Some(prompt.fingerprint.clone());
+            PairingDecision::reject()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        prompted.into_inner().unwrap().as_deref(),
+        Some(first.fingerprint.as_str()),
+        "the prompt must show the normalized fingerprint for an uppercase pin"
+    );
+    assert!(
+        matches!(error, CoreError::PairingCancelled),
+        "an uppercase pin for the same Host must not be treated as a changed identity: {error:?}"
+    );
+    assert!(core.is_paired());
+}
+
+#[tokio::test]
+async fn resume_after_lost_finish_accepts_an_uppercase_pinned_host_fingerprint() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    let first = core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    access.host.lock().unwrap().drop_pair_finish_once = true;
+    assert!(core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .is_err());
+    let pending = core
+        .load_pending_pairing(&first.device_id)
+        .unwrap()
+        .expect("a dropped FINISH retains the pending pairing");
+    assert_eq!(
+        pending.config.host_fingerprint.as_deref(),
+        Some(first.fingerprint.as_str())
+    );
+    let mut config = core.current_config().unwrap();
+    config.host_fingerprint = Some(first.fingerprint.to_ascii_uppercase());
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+    access.host.lock().unwrap().drop_pair_finish_once = false;
+
+    let resumed = core.resume_pairing().await.unwrap();
+    assert_eq!(resumed.host_id, first.host_id);
+    assert_eq!(resumed.fingerprint, first.fingerprint);
+    assert_eq!(
+        core.current_config().unwrap().host_fingerprint.as_deref(),
+        Some(first.fingerprint.as_str())
+    );
+    assert!(core
+        .load_pending_pairing(&first.device_id)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn pending_pairing_prompt_accepts_an_uppercase_pending_pin() {
+    let access = FakeAccess::start().await;
+    access.host.lock().unwrap().drop_pair_finish_once = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    assert!(core
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .is_err());
+    let device_id = core.device_identity().unwrap().device_id.clone();
+    let mut pending = core.load_pending_pairing(&device_id).unwrap().unwrap();
+    let normalized = pending.config.host_fingerprint.clone().unwrap();
+    pending.config.host_fingerprint = Some(normalized.to_ascii_uppercase());
+    core.options
+        .secrets
+        .save(
+            &keys::pending_pairing(&device_id),
+            &serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+    access.host.lock().unwrap().drop_pair_finish_once = false;
+
+    let prompted = std::sync::Mutex::new(None);
+    let outcome = core
+        .pair(&access.pairing_uri(), |prompt| {
+            *prompted.lock().unwrap() = Some(prompt.fingerprint.clone());
+            PairingDecision::expect(prompt.fingerprint.clone())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        prompted.into_inner().unwrap().as_deref(),
+        Some(normalized.as_str()),
+        "the pending prompt must show the normalized fingerprint"
+    );
+    assert_eq!(outcome.host_id, "host-1");
+    assert!(outcome.fingerprint.eq_ignore_ascii_case(&normalized));
+    assert!(core.is_paired());
+}

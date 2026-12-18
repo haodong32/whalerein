@@ -170,14 +170,13 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
 
     let access_url =
         whalerein_endpoint::parse_raw(&access).map_err(|_| PairingError::InvalidUri)?;
-    whalerein_endpoint::validate_http_url(&access_url).map_err(|_| PairingError::InvalidUri)?;
-    whalerein_endpoint::require_no_query_or_fragment(&access_url)
+    // Match the persisted-configuration policy exactly (length and
+    // HTTPS-or-loopback origin, no query/fragment) on the normalized URL that
+    // will be stored. A profile this parser accepted but configuration
+    // validation later refused would fail only after pairing side effects had
+    // begun.
+    let access_url = crate::api::config::persisted_access_url(access_url.as_str())
         .map_err(|_| PairingError::InvalidUri)?;
-    // An invitation may name a self-hosted plain-HTTP Access origin, so the
-    // secure-or-loopback policy is the Host's Cloud mode, not the invitation.
-    if !matches!(access_url.scheme(), "https" | "http") {
-        return Err(PairingError::InvalidUri);
-    }
     let ws_url = match ws {
         Some(value) => {
             // An invitation names a WebSocket endpoint, never an HTTP URL.
@@ -402,6 +401,15 @@ pub(crate) fn validate_finish_reply(
     Ok(response.grant_id.clone())
 }
 
+/// Compare two Host fingerprint hex strings as the same identity.
+///
+/// Config validation accepts uppercase hex pins while Access and the
+/// authenticated transcript emit lowercase; a legacy or manual uppercase pin
+/// must not be mistaken for a changed Host.
+pub(crate) fn fingerprints_match(left: &str, right: &str) -> bool {
+    normalize_fingerprint(left) == normalize_fingerprint(right)
+}
+
 pub(crate) fn matches_device_key(response: &PairingClaimResponse, expected: &[u8]) -> bool {
     expected.len() == whalerein_crypto::HYBRID_PUBLIC_KEY_LEN
         && response.device_public_key == expected[..32]
@@ -590,6 +598,13 @@ impl PairingInitiator {
         if response.phase != PairingPhase::Hello as i32 {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
+        }
+        // WIRE carries the application protocol version on PairingClaimResponse
+        // too and treats a zero/absent version as an old peer that must
+        // upgrade. Reject it before the authenticated reply is processed.
+        if response.protocol_version != PROTOCOL_VERSION {
+            self.state = PairingState::Failed;
+            return Err(PairingError::ProtocolIncompatible);
         }
         if response.handshake_message.is_empty() {
             self.state = PairingState::Failed;
@@ -817,6 +832,17 @@ mod tests {
             let payload = self.session.read(&request.handshake_message).unwrap();
             let finish = PairingFinish::decode_payload(&payload).unwrap();
             assert_eq!(finish.device_id, request.device_id);
+            assert_eq!(finish.host_id, "host-1");
+            assert_eq!(
+                finish.host_fingerprint,
+                fingerprint(self.identity.public_key()),
+                "FINISH must carry the authenticated Host fingerprint"
+            );
+            assert_eq!(
+                finish.device_auth_hash,
+                crate::util::sha256(request.device_token.as_bytes()).to_vec(),
+                "FINISH must carry SHA-256(UTF-8(device_token))"
+            );
             PairingClaimResponse {
                 claim_id: request.claim_id.clone(),
                 host_id: "host-1".into(),
@@ -945,6 +971,62 @@ mod tests {
     }
 
     #[test]
+    fn rejects_non_loopback_plain_http_invitation_origins() {
+        let ws = urlencoding("wss://access.example.test/v1/ws");
+        for access in [
+            "http://access.example.test",
+            "http://access.example.test:8080",
+            "http://access.example.test/base",
+            "http://192.168.1.20:8080",
+        ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={ws}",
+                urlencoding(access)
+            );
+            assert!(
+                parse_pairing_uri(&uri).is_err(),
+                "accepted non-loopback plain-HTTP invitation origin {access:?}"
+            );
+        }
+        for access in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={ws}",
+                urlencoding(access)
+            );
+            assert!(
+                parse_pairing_uri(&uri).is_ok(),
+                "rejected loopback HTTP invitation origin {access:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invitation_access_url_matches_the_persisted_length_limit() {
+        let ws = urlencoding("wss://access.example.test/v1/ws");
+        let prefix = "https://access.example.test/";
+        let invitation = |access_url_len: usize| {
+            let access = format!("{prefix}{}", "a".repeat(access_url_len - prefix.len()));
+            assert_eq!(access.len(), access_url_len);
+            format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={ws}",
+                urlencoding(&access)
+            )
+        };
+        assert!(
+            parse_pairing_uri(&invitation(2048)).is_ok(),
+            "the invitation parser rejected an Access URL that persisted configuration accepts"
+        );
+        assert!(
+            parse_pairing_uri(&invitation(2049)).is_err(),
+            "the invitation parser accepted an Access URL that persisted configuration rejects"
+        );
+    }
+
+    #[test]
     fn rejects_ambiguous_access_and_ws_authorities() {
         for access in [
             "https:///access.example.test",
@@ -991,6 +1073,38 @@ mod tests {
             parse_pairing_uri(&uri).unwrap().ws_url.as_deref(),
             Some("wss://access.example.test/v1/ws")
         );
+    }
+
+    #[test]
+    fn invitation_rejects_non_loopback_plaintext_websocket_endpoints() {
+        let invitation = |ws: &str| {
+            format!(
+                "whalerein://pair?v=1&access={}&host=h&token=t&ws={}",
+                urlencoding(ACCESS),
+                urlencoding(ws)
+            )
+        };
+        for ws in [
+            "ws://access.example.test/v1/ws",
+            "ws://192.168.1.20:8080/v1/ws",
+            "http://access.example.test:8080",
+        ] {
+            assert!(
+                parse_pairing_uri(&invitation(ws)).is_err(),
+                "accepted a non-loopback plaintext invitation WebSocket endpoint {ws:?}"
+            );
+        }
+        for ws in [
+            "wss://access.example.test/v1/ws",
+            "ws://127.0.0.1:8080/v1/ws",
+            "ws://127.0.0.2:8080/v1/ws",
+            "ws://127.0.0.3:8080/v1/ws",
+        ] {
+            assert!(
+                parse_pairing_uri(&invitation(ws)).is_ok(),
+                "rejected a valid loopback invitation WebSocket endpoint {ws:?}"
+            );
+        }
     }
 
     #[test]
@@ -1066,6 +1180,38 @@ mod tests {
         assert_eq!(completion.device_id, "device-1");
         assert_eq!(client.state(), PairingState::Complete);
         assert!(!format!("{completion:?}").contains("device-token"));
+    }
+
+    #[test]
+    fn write_finish_binds_the_authenticated_host_fingerprint_and_credential_hash() {
+        let uri = uri();
+        let identity = StaticIdentity::generate();
+        let (mut client, hello) =
+            PairingInitiator::start(&uri, "device-1", &identity, default_capabilities()).unwrap();
+        let mut host = TestHost::new(&uri, client.claim_id());
+        // Access may report any fingerprint; only the authenticated transcript
+        // supplies the value bound into FINISH.
+        let response = host.hello_response(&hello, true);
+        let confirmation = client.accept_hello(&response).unwrap();
+        let authenticated = fingerprint(host.identity.public_key());
+        assert_eq!(confirmation.fingerprint, authenticated);
+        assert_ne!(response.host_fingerprint, authenticated);
+        client.confirm(&PairingDecision::approve()).unwrap();
+        let finish_request = client.write_finish().unwrap();
+        assert!(!finish_request.device_token.is_empty());
+        let payload = host
+            .session
+            .read(&finish_request.handshake_message)
+            .unwrap();
+        let finish = PairingFinish::decode_payload(&payload).unwrap();
+        assert_eq!(finish.device_id, "device-1");
+        assert_eq!(finish.host_id, uri.host_id);
+        assert_eq!(finish.host_fingerprint, authenticated);
+        assert_eq!(
+            finish.device_auth_hash,
+            crate::util::sha256(finish_request.device_token.as_bytes()).to_vec(),
+            "FINISH must carry SHA-256(UTF-8(device_token))"
+        );
     }
 
     #[test]
@@ -1156,6 +1302,50 @@ mod tests {
         ));
         assert_eq!(client.state(), PairingState::Failed);
         assert!(client.write_finish().is_err());
+    }
+
+    #[test]
+    fn accept_hello_rejects_protocol_version_mismatches_in_either_field() {
+        for (outer, inner) in [
+            (0, PROTOCOL_VERSION),
+            (PROTOCOL_VERSION + 1, PROTOCOL_VERSION),
+            (PROTOCOL_VERSION, 0),
+            (PROTOCOL_VERSION, PROTOCOL_VERSION + 1),
+        ] {
+            let uri = uri();
+            let identity = StaticIdentity::generate();
+            let (mut client, hello) =
+                PairingInitiator::start(&uri, "device-1", &identity, default_capabilities())
+                    .unwrap();
+            let mut host = TestHost::new(&uri, client.claim_id());
+            let payload = host.session.read(&hello.handshake_message).unwrap();
+            let _hello = PairingHello::decode_payload(&payload).unwrap();
+            let reply = PairingHelloReply {
+                host_id: "host-1".into(),
+                device_id: hello.device_id.clone(),
+                protocol_version: inner,
+                capabilities: Some(default_capabilities()),
+                host_nonce: "n".into(),
+            };
+            let handshake_message = host.session.write(&reply.encode_to_vec()).unwrap();
+            let response = PairingClaimResponse {
+                claim_id: hello.claim_id.clone(),
+                host_id: "host-1".into(),
+                phase: PairingPhase::Hello as i32,
+                handshake_message,
+                protocol_version: outer,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    client.accept_hello(&response),
+                    Err(PairingError::ProtocolIncompatible)
+                ),
+                "outer protocol_version {outer}, authenticated protocol_version {inner}"
+            );
+            assert_eq!(client.state(), PairingState::Failed);
+            assert!(client.write_finish().is_err());
+        }
     }
 
     #[test]
@@ -1472,6 +1662,7 @@ mod tests {
             host_id: uri.host_id.clone(),
             phase: PairingPhase::Hello as i32,
             handshake_message: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            protocol_version: PROTOCOL_VERSION,
             ..Default::default()
         };
         assert!(matches!(

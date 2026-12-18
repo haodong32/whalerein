@@ -60,7 +60,7 @@
         "go",
         "node"
       ],
-      "hex": "0a057265712d317801",
+      "hex": "0a057265712d31a00601",
       "expect": {
         "requestId": "req-1"
       }

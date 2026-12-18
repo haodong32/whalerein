@@ -37,6 +37,20 @@ const (
 	maxResponseBytes         = 4 << 20
 )
 
+// advertisedReportInterval converts Central's reportIntervalMs into the
+// interval Access applies, ignoring absent or sub-second values and clamping
+// oversized ones to the heartbeat bound.
+func advertisedReportInterval(ms int64) time.Duration {
+	if ms < 1000 {
+		return 0
+	}
+	interval := time.Duration(ms) * time.Millisecond
+	if interval > maxHeartbeatInterval {
+		interval = maxHeartbeatInterval
+	}
+	return interval
+}
+
 // Health describes one node health + NIC sample attached to each heartbeat.
 type Health struct {
 	Ready         bool    `json:"ready"`
@@ -160,6 +174,9 @@ type Client struct {
 	seq         atomic.Uint64
 	draining    atomic.Bool
 	trigger     chan struct{}
+	// reportInterval is the usage report interval most recently advertised by
+	// Central, in nanoseconds. Zero means Central has not advertised one yet.
+	reportInterval atomic.Int64
 }
 
 // New validates Config and constructs a control Client.
@@ -260,15 +277,23 @@ func (c *Client) Run(ctx context.Context) {
 			if ctx.Err() == nil {
 				c.logger.Warn("control heartbeat failed", "error", err.Error())
 			}
-		} else if resp.ReportIntervalMs >= 1000 {
-			next := time.Duration(resp.ReportIntervalMs) * time.Millisecond
-			if next > maxHeartbeatInterval {
-				next = maxHeartbeatInterval
-			}
-			interval = next
+		} else if advertised := advertisedReportInterval(resp.ReportIntervalMs); advertised > 0 {
+			interval = advertised
 		}
 		timer.Reset(interval)
 	}
+}
+
+// ReportIntervalHint returns the usage report interval most recently
+// advertised by Central in a successful heartbeat, clamped to the control
+// client's bounds, or zero before Central has advertised one. The meter
+// reporter reads this hint while it runs instead of keeping its static
+// configured cadence when a served workspace approaches its quota.
+func (c *Client) ReportIntervalHint() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return time.Duration(c.reportInterval.Load())
 }
 
 // Heartbeat posts one registration + health + state snapshot to Central and
@@ -296,6 +321,9 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	var resp HeartbeatResponse
 	if err := c.postJSON(ctx, "/api/v1/nodes/heartbeat", req, &resp); err != nil {
 		return HeartbeatResponse{}, err
+	}
+	if interval := advertisedReportInterval(resp.ReportIntervalMs); interval > 0 {
+		c.reportInterval.Store(int64(interval))
 	}
 	if c.cfg.Blocks != nil && len(resp.ActiveWorkspaceBlocks) > 0 {
 		if err := c.cfg.Blocks.ApplyBatch(ctx, resp.ActiveWorkspaceBlocks); err != nil {

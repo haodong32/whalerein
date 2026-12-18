@@ -1206,7 +1206,9 @@ async fn a_snapshot_required_load_more_reloads_page_one() {
         workspaces: Vec::new(),
     });
     backend.session_page_snapshot_required = true;
-    let controller = AppController::new(Arc::new(backend));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
     controller
         .dispatch(AppAction::LoadSessions {
             host_id: "host-local".into(),
@@ -1226,6 +1228,92 @@ async fn a_snapshot_required_load_more_reloads_page_one() {
     assert!(!snapshot.loading_more);
     assert_eq!(snapshot.rows.len(), 1);
     assert_eq!(snapshot.rows[0].session_id, "session-1");
+    assert_eq!(
+        calls
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "the transparent reload must request page one again after the stale cursor"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_snapshot_required_load_more_cannot_reset_the_current_host() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    backend.session_page_hold_cursor = Some("cursor-a".into());
+    backend.session_page_snapshot_required = true;
+    backend.sessions = Some(crate::api::SessionList {
+        sessions: vec![crate::api::SessionSummary {
+            session_id: "session-1".into(),
+            title: "One".into(),
+            cwd: "/work".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: false,
+            parent_session_id: String::new(),
+            origin: String::new(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: "agent".into(),
+            needs_confirmation: false,
+        }],
+        source: "remote".into(),
+        complete: false,
+        next_cursor: Some("cursor-a".into()),
+        archived_count: 0,
+        workspaces: Vec::new(),
+    });
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-a".into(),
+        })
+        .await
+        .expect("host-a page one");
+    assert!(all(&controller).session_list.has_more);
+
+    // Hold the old Host's load-more request in flight while the user switches
+    // to host-b and loads its page one.
+    let stale_more = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadMoreSessions {
+                    host_id: "host-a".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-b".into(),
+        })
+        .await
+        .expect("host-b page one");
+    assert_eq!(all(&controller).session_list.host_id, "host-b");
+
+    release.notify_one();
+    stale_more
+        .await
+        .expect("stale load-more task")
+        .expect("stale load-more result");
+
+    let snapshot = all(&controller).session_list;
+    assert_eq!(
+        snapshot.host_id, "host-b",
+        "a stale snapshot-required error reset the list back to the previous Host"
+    );
+    assert!(snapshot.error.is_none());
+    assert_eq!(snapshot.rows.len(), 1);
 }
 
 #[tokio::test]
@@ -3298,6 +3386,13 @@ async fn fixed_clock_and_scenario_backend_are_exposed() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendFailure {
+    None,
+    Error,
+    Timeout,
+}
+
 struct BarrierBackend {
     shell_entered: Option<Arc<tokio::sync::Notify>>,
     shell_release: Option<Arc<tokio::sync::Notify>>,
@@ -3312,6 +3407,9 @@ struct BarrierBackend {
     sessions: Option<crate::api::SessionList>,
     /// Return `SnapshotRequired` for any page request that carries a cursor.
     session_page_snapshot_required: bool,
+    /// Hold page requests with this cursor at the session barrier; `None` holds
+    /// every page request.
+    session_page_hold_cursor: Option<String>,
     session_page_calls: std::sync::atomic::AtomicUsize,
     describe_entered: Option<Arc<tokio::sync::Notify>>,
     describe_release: Option<Arc<tokio::sync::Notify>>,
@@ -3328,6 +3426,7 @@ struct BarrierBackend {
     cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
     cloud_signout_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_signout_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_sign_out_confirmed: bool,
     cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
     stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
@@ -3337,6 +3436,14 @@ struct BarrierBackend {
     history_release: Arc<tokio::sync::Notify>,
     send_entered: Arc<tokio::sync::Notify>,
     send_release: Arc<tokio::sync::Notify>,
+    send_failure: SendFailure,
+    queue_entered: Option<Arc<tokio::sync::Notify>>,
+    queue_release: Option<Arc<tokio::sync::Notify>>,
+    queue_results: std::sync::Mutex<
+        std::collections::VecDeque<crate::api::CoreResult<crate::api::PendingQueue>>,
+    >,
+    queue_calls: std::sync::atomic::AtomicUsize,
+    interrupt_calls: std::sync::atomic::AtomicUsize,
     download_release: Arc<tokio::sync::Notify>,
     select_entered: Arc<tokio::sync::Notify>,
     select_release: Arc<tokio::sync::Notify>,
@@ -3359,6 +3466,7 @@ impl BarrierBackend {
             sessions_release: None,
             sessions: None,
             session_page_snapshot_required: false,
+            session_page_hold_cursor: None,
             session_page_calls: std::sync::atomic::AtomicUsize::new(0),
             describe_entered: None,
             describe_release: None,
@@ -3375,6 +3483,7 @@ impl BarrierBackend {
             cloud_auth_release: None,
             cloud_signout_entered: None,
             cloud_signout_release: None,
+            cloud_sign_out_confirmed: true,
             cloud_account: std::sync::Mutex::new(None),
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
@@ -3384,6 +3493,12 @@ impl BarrierBackend {
             history_release: Arc::new(tokio::sync::Notify::new()),
             send_entered: Arc::new(tokio::sync::Notify::new()),
             send_release: Arc::new(tokio::sync::Notify::new()),
+            send_failure: SendFailure::None,
+            queue_entered: None,
+            queue_release: None,
+            queue_results: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            queue_calls: std::sync::atomic::AtomicUsize::new(0),
+            interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
             download_release: Arc::new(tokio::sync::Notify::new()),
             select_entered: Arc::new(tokio::sync::Notify::new()),
             select_release: Arc::new(tokio::sync::Notify::new()),
@@ -3453,16 +3568,23 @@ impl CoreBackend for BarrierBackend {
                     message: "page cursor is stale".into(),
                 }
             });
+        let hold = self
+            .session_page_hold_cursor
+            .as_deref()
+            .is_none_or(|cursor| _request.cursor.as_deref() == Some(cursor));
         self.session_page_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if hold {
+                if let (Some(entered), Some(release)) =
+                    (&self.sessions_entered, &self.sessions_release)
+                {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
             if let Some(error) = page_error {
                 return Err(error);
-            }
-            if let (Some(entered), Some(release)) = (&self.sessions_entered, &self.sessions_release)
-            {
-                entered.notify_one();
-                release.notified().await;
             }
             list.map(Ok)
                 .unwrap_or_else(|| Err(crate::api::CoreError::Unsupported))
@@ -3517,12 +3639,13 @@ impl CoreBackend for BarrierBackend {
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<bool>> {
         let entered = self.cloud_signout_entered.clone();
         let release = self.cloud_signout_release.clone();
+        let confirmed = self.cloud_sign_out_confirmed;
         Box::pin(async move {
             if let (Some(entered), Some(release)) = (entered, release) {
                 entered.notify_one();
                 release.notified().await;
             }
-            Ok(true)
+            Ok(confirmed)
         })
     }
     fn refresh_cloud_account(
@@ -3782,9 +3905,19 @@ impl CoreBackend for BarrierBackend {
         let session = session.clone();
         let entered = Arc::clone(&self.send_entered);
         let release = Arc::clone(&self.send_release);
+        let failure = self.send_failure;
         Box::pin(async move {
             entered.notify_one();
             release.notified().await;
+            match failure {
+                SendFailure::None => {}
+                SendFailure::Error => {
+                    return Err(crate::api::CoreError::Unavailable(
+                        "send command lane failed".into(),
+                    ));
+                }
+                SendFailure::Timeout => return Err(crate::api::CoreError::Timeout),
+            }
             Ok(crate::api::CommandHandle {
                 command_id: format!("cmd-{}", session.session_id),
                 request_id: format!("req-{}", session.session_id),
@@ -3802,7 +3935,27 @@ impl CoreBackend for BarrierBackend {
         _key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::PendingQueue>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let call = self
+            .queue_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hold = call == 0;
+        let entered = self.queue_entered.clone();
+        let release = self.queue_release.clone();
+        let result = self
+            .queue_results
+            .lock()
+            .expect("queue results")
+            .pop_front()
+            .unwrap_or(Err(crate::api::CoreError::Unsupported));
+        Box::pin(async move {
+            if hold {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            result
+        })
     }
     fn mutate_queue(
         &self,
@@ -3816,10 +3969,24 @@ impl CoreBackend for BarrierBackend {
     }
     fn interrupt(
         &self,
-        _key: &crate::api::SessionKey,
+        key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        self.interrupt_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let session_id = key.session_id.clone();
+        Box::pin(async move {
+            Ok(crate::api::CommandHandle {
+                command_id: format!("cmd-interrupt-{session_id}"),
+                request_id: format!("req-interrupt-{session_id}"),
+                status: crate::api::OnlineStatus::Succeeded,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            })
+        })
     }
     fn wait_for_quiescence(
         &self,
@@ -4888,4 +5055,370 @@ async fn opening_a_running_session_preserves_host_known_queued_prompts() {
     let loaded = row(&controller).expect("row after queue load");
     assert_eq!(loaded.queued_prompts, 0);
     assert_eq!(loaded.status, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn a_user_commit_before_the_send_receipt_still_settles_and_dispatches_the_deferred_interrupt()
+{
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+
+    // The user taps stop while the send receipt is still in flight. The
+    // interrupt is deferred until the accepted submission receipt arrives.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the deferred interrupt must wait for the send receipt"
+    );
+
+    // The Host commits the user message on the reliable event lane before the
+    // send receipt reaches the controller on the command lane.
+    controller.shared.apply_event(
+        generation,
+        crate::api::SessionEvent {
+            session: session.key(),
+            observation_id: "obs".into(),
+            generation: 1,
+            delivery: None,
+            preview_range: None,
+            payload: crate::api::SessionEventPayload::Conversation(ViewUpdate::Message {
+                message: crate::conversation::ConversationMessage {
+                    message_id: "msg-session-1".into(),
+                    role: crate::conversation::MessageRole::User,
+                    blocks: vec![crate::conversation::ContentBlock {
+                        block_id: "msg-session-1:b".into(),
+                        content: Some(crate::conversation::content_block::Content::Text(
+                            crate::conversation::content_block::TextContent {
+                                text: "in flight".into(),
+                            },
+                        )),
+                    }],
+                    authored_at_unix_ms: 10,
+                    delivery_id: None,
+                },
+                origin: None,
+                preview_prefix: None,
+            }),
+        },
+    );
+    assert!(
+        conversation(&controller)
+            .timeline
+            .iter()
+            .any(|item| item.item_id == "msg-session-1" && item.state == ItemState::Committed),
+        "the live commit must reconcile the optimistic bubble"
+    );
+
+    backend.send_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+
+    let conv = conversation(&controller);
+    assert_eq!(
+        conv.command.status,
+        AppCommandStatus::Settled,
+        "the accepted receipt must settle the command after an earlier live commit"
+    );
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the deferred stop must be dispatched once the receipt is accepted"
+    );
+}
+
+fn queue_with_item(text: &str) -> crate::api::PendingQueue {
+    crate::api::PendingQueue {
+        session_id: "session-1".into(),
+        available: true,
+        running: false,
+        items: vec![crate::api::PendingQueueItem {
+            item_id: format!("item-{text}"),
+            placement: "QUEUE_PLACEMENT_BACK".into(),
+            delivery_id: None,
+            blocks: vec![crate::api::PendingQueueBlock::Text {
+                text: text.to_owned(),
+            }],
+            actions: Vec::new(),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn an_older_slow_queue_refresh_cannot_overwrite_a_newer_refresh() {
+    let old_entered = Arc::new(tokio::sync::Notify::new());
+    let old_release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.queue_entered = Some(Arc::clone(&old_entered));
+    backend.queue_release = Some(Arc::clone(&old_release));
+    backend
+        .queue_results
+        .lock()
+        .expect("queue results")
+        .extend([Ok(queue_with_item("old")), Ok(queue_with_item("new"))]);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    // The first refresh is slow: its Host response is still in flight when a
+    // newer refresh completes.
+    let slow = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshQueue).await })
+    };
+    old_entered.notified().await;
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("newer refresh");
+    let newer = conversation(&controller).queue.expect("newer queue");
+    assert_eq!(newer.items[0].text, "new");
+
+    // The stale response arrives after the newer one was applied.
+    old_release.notify_one();
+    slow.await
+        .expect("join slow refresh")
+        .expect("slow refresh");
+
+    let settled = conversation(&controller);
+    assert_eq!(settled.queue_status, LoadStatus::Ready);
+    assert_eq!(
+        settled.queue.expect("queue").items[0].text,
+        "new",
+        "a stale slow queue refresh must not overwrite the newer queue state"
+    );
+}
+
+fn commit_user_message(
+    controller: &AppController,
+    session: &SessionRef,
+    generation: u64,
+    text: &str,
+) {
+    controller.shared.apply_event(
+        generation,
+        crate::api::SessionEvent {
+            session: session.key(),
+            observation_id: "obs".into(),
+            generation: 1,
+            delivery: None,
+            preview_range: None,
+            payload: crate::api::SessionEventPayload::Conversation(ViewUpdate::Message {
+                message: crate::conversation::ConversationMessage {
+                    message_id: "msg-session-1".into(),
+                    role: crate::conversation::MessageRole::User,
+                    blocks: vec![crate::conversation::ContentBlock {
+                        block_id: "msg-session-1:b".into(),
+                        content: Some(crate::conversation::content_block::Content::Text(
+                            crate::conversation::content_block::TextContent {
+                                text: text.to_owned(),
+                            },
+                        )),
+                    }],
+                    authored_at_unix_ms: 10,
+                    delivery_id: None,
+                },
+                origin: None,
+                preview_prefix: None,
+            }),
+        },
+    );
+}
+
+async fn failed_send_after_live_commit_converges(failure: SendFailure) {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = failure;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the deferred interrupt must wait for the send outcome"
+    );
+
+    // The Host commits the user message on the reliable event lane before the
+    // command lane reports that its own reply failed.
+    commit_user_message(&controller, &session, generation, "in flight");
+    assert!(
+        conversation(&controller)
+            .timeline
+            .iter()
+            .any(|item| item.item_id == "msg-session-1" && item.state == ItemState::Committed),
+        "the live commit must reconcile the optimistic bubble"
+    );
+
+    backend.send_release.notify_one();
+    send_task
+        .await
+        .expect("join send")
+        .expect("a live-committed send must converge to settled instead of failing");
+
+    let conv = conversation(&controller);
+    assert_eq!(
+        conv.command.status,
+        AppCommandStatus::Settled,
+        "a failed command-lane reply must not strand a live-committed send in Submitted"
+    );
+    assert_eq!(
+        backend
+            .interrupt_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the deferred stop must be dispatched once the live commit proves the send"
+    );
+}
+
+#[tokio::test]
+async fn a_send_error_after_live_commit_still_settles_and_dispatches_the_deferred_interrupt() {
+    failed_send_after_live_commit_converges(SendFailure::Error).await;
+}
+
+#[tokio::test]
+async fn a_send_timeout_after_live_commit_still_settles_and_dispatches_the_deferred_interrupt() {
+    failed_send_after_live_commit_converges(SendFailure::Timeout).await;
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_cannot_cross_into_another_accounts_pending_sign_out_review() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_sign_out_confirmed = false;
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-old".into(),
+        display_name: "Old Host".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    // Account A signs out with the remote confirmation still pending, then
+    // account B signs in and also signs out with its confirmation pending.
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account a");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account b");
+    let reviewing_b = shell(&controller).cloud;
+    assert!(reviewing_b.account.is_none());
+    assert!(reviewing_b.logout_pending);
+    assert!(reviewing_b.directory.is_empty());
+
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.directory.is_empty(),
+        "a directory read from account A must not populate account B's pending sign-out review"
+    );
 }

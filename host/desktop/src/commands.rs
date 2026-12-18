@@ -628,6 +628,68 @@ mod command_tests {
         (format!("http://{address}"), task)
     }
 
+    struct HeldAccessServer {
+        origin: String,
+        request_seen: tokio::sync::oneshot::Receiver<()>,
+        release: Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// One Access invitation response that stays pending until the test
+    /// releases it. Both the Access request and the response body carry
+    /// distinct values so the installed attempt can be identified.
+    async fn held_access_server(expires_at_unix_ms: i64, token: &str) -> HeldAccessServer {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (request_seen, seen) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_server = Arc::clone(&release);
+        let token = token.to_owned();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            crate::test_support::http::read_http_request(&mut stream)
+                .await
+                .expect("pairing invitation request");
+            request_seen.send(()).unwrap();
+            release_server.notified().await;
+            let body = format!(
+                r#"{{"token":"t","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token={token}","expiresAtUnixMs":{expires_at_unix_ms}}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        HeldAccessServer {
+            origin,
+            request_seen: seen,
+            release,
+            server,
+        }
+    }
+
+    async fn wait_for_pairing_epoch(state: &AppState, expected: u64) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.pairing_epoch() != expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pairing epoch {expected}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    fn pending_pairing_expiry(state: &AppState) -> Option<i64> {
+        state
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|entry| entry.expires_at_unix_ms)
+    }
+
     #[tokio::test]
     async fn access_pairing_uses_the_configured_access_service() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
@@ -900,6 +962,454 @@ mod command_tests {
         .await
         .unwrap();
         assert_eq!(super::pairing_status(state.clone()).state, "idle");
+    }
+
+    #[tokio::test]
+    async fn switching_modes_during_invitation_mint_leaves_pairing_idle() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .runtime()
+            .unwrap()
+            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .await
+            .unwrap();
+
+        // Hold the Access response until the mode switch has completed so the
+        // in-flight `begin_pairing` call resumes on a Cloud-selected Hub.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (request_seen, seen) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_server = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            crate::test_support::http::read_http_request(&mut stream)
+                .await
+                .expect("pairing invitation request");
+            request_seen.send(()).unwrap();
+            release_server.notified().await;
+            let body = r#"{"token":"t","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fixture-token","expiresAtUnixMs":4102444800000}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let begin_handle = app.handle();
+        let begin = tokio::spawn(async move {
+            let handle = begin_handle;
+            let state = handle.state::<AppState>();
+            super::begin_pairing(
+                handle.clone(),
+                state,
+                Some((origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        seen.await.expect("Access request started");
+        super::switch_service_mode(
+            app.handle(),
+            state.clone(),
+            "cloud".to_string(),
+            "production".to_string(),
+        )
+        .await
+        .expect("mode switch");
+        release.notify_one();
+        let invitation = begin.await.expect("pairing task");
+        server.await.unwrap();
+
+        assert!(
+            invitation.is_err(),
+            "an invitation minted for the previous selection must not be installed"
+        );
+        assert_eq!(
+            super::pairing_status(state).state,
+            "idle",
+            "the mode switch must not leave a stale invitation observable"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_edit_during_invitation_mint_leaves_pairing_idle() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+            .await
+            .unwrap();
+
+        // Hold the Access response until the relay edit has completed so the
+        // in-flight mint resumes with an invitation for the previous relay.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (request_seen, seen) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_server = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            crate::test_support::http::read_http_request(&mut stream)
+                .await
+                .expect("pairing invitation request");
+            request_seen.send(()).unwrap();
+            release_server.notified().await;
+            let body = r#"{"token":"t","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fixture-token","expiresAtUnixMs":4102444800000}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let begin_handle = app.handle();
+        let begin = tokio::spawn(async move {
+            let handle = begin_handle;
+            let state = handle.state::<AppState>();
+            super::begin_pairing(
+                handle.clone(),
+                state,
+                Some((origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        seen.await.expect("Access request started");
+        state
+            .set_standalone_relay(app.handle(), "relay.example:8443")
+            .await
+            .expect("relay edit");
+        release.notify_one();
+        let invitation = begin.await.expect("pairing task");
+        server.await.unwrap();
+
+        assert!(
+            invitation.is_err(),
+            "an invitation minted for the previous relay must not be installed"
+        );
+        assert_eq!(
+            super::pairing_status(state).state,
+            "idle",
+            "a relay edit must not leave a stale invitation observable"
+        );
+    }
+
+    /// Pause a mode switch after its pairing clear and before its runtime
+    /// reconfigure, then mint an invitation inside that window. The mint owns
+    /// the newer epoch, so only a selection revalidation can reject it once the
+    /// switch completes.
+    #[tokio::test]
+    async fn mode_switch_inside_invitation_mint_window_keeps_pairing_idle() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+            .await
+            .unwrap();
+        let HeldAccessServer {
+            origin,
+            request_seen,
+            release,
+            server,
+        } = held_access_server(4_102_444_800_000, "stale-mode").await;
+
+        let transition = runtime.hold_transition_for_test().await;
+        let switch_handle = app.handle();
+        let switch = tokio::spawn(async move {
+            let state = switch_handle.state::<AppState>();
+            super::switch_service_mode(
+                switch_handle.clone(),
+                state,
+                "cloud".to_string(),
+                "production".to_string(),
+            )
+            .await
+        });
+        // Configuring the initial relay consumed epoch 1; the mode switch
+        // clears to epoch 2 and the in-flight mint clears to epoch 3.
+        wait_for_pairing_epoch(state.inner(), 2).await;
+
+        let begin_handle = app.handle();
+        let begin = tokio::spawn(async move {
+            let state = begin_handle.state::<AppState>();
+            super::begin_pairing(
+                begin_handle.clone(),
+                state,
+                Some((origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        request_seen.await.expect("Access request started");
+        assert_eq!(
+            state.pairing_epoch(),
+            3,
+            "the mint must own the epoch newer than the switch's clear"
+        );
+
+        drop(transition);
+        switch.await.expect("switch task").expect("mode switch");
+        assert_eq!(state.service_settings().mode, "cloud");
+
+        release.notify_one();
+        let invitation = begin.await.expect("pairing task");
+        server.await.unwrap();
+
+        assert_eq!(
+            super::pairing_status(state.clone()).state,
+            "idle",
+            "a Cloud-selected Hub must not expose a Standalone invitation"
+        );
+        assert!(
+            invitation.is_err(),
+            "an invitation minted for the pre-switch selection must not be installed"
+        );
+
+        // A fresh mint for the current selection still installs after the
+        // switch completes.
+        super::switch_service_mode(
+            app.handle(),
+            state.clone(),
+            "standalone".to_string(),
+            "production".to_string(),
+        )
+        .await
+        .expect("switch back to Standalone");
+        let (fresh_origin, fresh_server) = access_server(
+            "200 OK",
+            r#"{"token":"fresh","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fresh","expiresAtUnixMs":4102444800000}"#,
+        )
+        .await;
+        let fresh = super::begin_pairing(
+            app.handle(),
+            state.clone(),
+            Some((fresh_origin, Some("access-host".into()))),
+        )
+        .await
+        .expect("a mint for the current selection must install");
+        fresh_server.await.unwrap();
+        assert!(fresh.invitation.contains("token=fresh"));
+        assert_eq!(super::pairing_status(state).state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn relay_edit_inside_invitation_mint_window_keeps_pairing_idle() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+            .await
+            .unwrap();
+        let HeldAccessServer {
+            origin,
+            request_seen,
+            release,
+            server,
+        } = held_access_server(4_102_444_800_000, "stale-relay").await;
+
+        let transition = runtime.hold_transition_for_test().await;
+        let switch_handle = app.handle();
+        let switch = tokio::spawn(async move {
+            let state = switch_handle.state::<AppState>();
+            super::set_standalone_relay(
+                switch_handle.clone(),
+                state,
+                "relay.example:8443".to_string(),
+            )
+            .await
+        });
+        // Configuring the initial relay consumed epoch 1; the edit to the new
+        // relay is epoch 2 and the in-flight mint clears to epoch 3.
+        wait_for_pairing_epoch(state.inner(), 2).await;
+
+        let begin_handle = app.handle();
+        let begin = tokio::spawn(async move {
+            let state = begin_handle.state::<AppState>();
+            super::begin_pairing(
+                begin_handle.clone(),
+                state,
+                Some((origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        request_seen.await.expect("Access request started");
+        assert_eq!(
+            state.pairing_epoch(),
+            3,
+            "the mint must own the epoch newer than the relay edit's clear"
+        );
+
+        drop(transition);
+        switch.await.expect("switch task").expect("relay edit");
+        assert_eq!(
+            state.service_settings().standalone_relay.as_deref(),
+            Some("relay.example:8443")
+        );
+
+        release.notify_one();
+        let invitation = begin.await.expect("pairing task");
+        server.await.unwrap();
+
+        assert_eq!(
+            super::pairing_status(state.clone()).state,
+            "idle",
+            "a relay edit must not leave an invitation for the old relay observable"
+        );
+        assert!(
+            invitation.is_err(),
+            "an invitation minted for the previous relay must not be installed"
+        );
+
+        // A fresh mint bound to the newly selected relay still installs.
+        let (fresh_origin, fresh_server) = access_server(
+            "200 OK",
+            r#"{"token":"fresh","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fresh","expiresAtUnixMs":4102444800000}"#,
+        )
+        .await;
+        let fresh = super::begin_pairing(
+            app.handle(),
+            state.clone(),
+            Some((fresh_origin, Some("access-host".into()))),
+        )
+        .await
+        .expect("a mint for the current selection must install");
+        fresh_server.await.unwrap();
+        assert!(fresh.invitation.contains("token=fresh"));
+        assert_eq!(super::pairing_status(state).state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_invitation_mint_keeps_pairing_idle() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .set_standalone_relay(app.handle(), "127.0.0.1:1")
+            .await
+            .unwrap();
+        let HeldAccessServer {
+            origin,
+            request_seen,
+            release,
+            server,
+        } = held_access_server(4_102_444_800_000, "cancelled").await;
+
+        let begin_handle = app.handle();
+        let begin = tokio::spawn(async move {
+            let state = begin_handle.state::<AppState>();
+            super::begin_pairing(
+                begin_handle.clone(),
+                state,
+                Some((origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        request_seen.await.expect("Access request started");
+        // Cancel while the Access response is still in flight.
+        super::cancel_standalone_pairing(app.handle(), state.clone()).unwrap();
+        release.notify_one();
+        let invitation = begin.await.expect("pairing task");
+        server.await.unwrap();
+
+        assert_eq!(
+            super::pairing_status(state.clone()).state,
+            "idle",
+            "a cancelled mint must not leave an invitation observable"
+        );
+        assert!(
+            invitation.is_err(),
+            "a cancelled invitation must not be installed"
+        );
+    }
+
+    // Two attempts park inside `clear_pending_pairing` on the held pending
+    // mutex; extra workers keep the test and its timer runnable while they do.
+    // Holding the std mutex across the awaits is the interleaving under test.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_pairing_mints_keep_the_newer_attempt() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .runtime()
+            .unwrap()
+            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .await
+            .unwrap();
+
+        let HeldAccessServer {
+            origin: older_origin,
+            request_seen: older_seen,
+            release: older_release,
+            server: older_server,
+        } = held_access_server(4_102_444_800_000, "older").await;
+        let HeldAccessServer {
+            origin: newer_origin,
+            request_seen: newer_seen,
+            release: newer_release,
+            server: newer_server,
+        } = held_access_server(4_102_444_801_000, "newer").await;
+
+        // Hold the pending-entry lock while both attempts clear. Each then
+        // reaches the epoch read while the other has already advanced it, so
+        // both capture the same epoch unless the clear returns its own epoch.
+        let pending = state
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let older_handle = app.handle();
+        let older_task = tokio::spawn(async move {
+            let state = older_handle.state::<AppState>();
+            super::begin_pairing(
+                older_handle.clone(),
+                state,
+                Some((older_origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        wait_for_pairing_epoch(state.inner(), 1).await;
+        let newer_handle = app.handle();
+        let newer_task = tokio::spawn(async move {
+            let state = newer_handle.state::<AppState>();
+            super::begin_pairing(
+                newer_handle.clone(),
+                state,
+                Some((newer_origin, Some("access-host".into()))),
+            )
+            .await
+        });
+        wait_for_pairing_epoch(state.inner(), 2).await;
+        drop(pending);
+
+        older_seen.await.expect("older Access request");
+        newer_seen.await.expect("newer Access request");
+
+        // The newer mint completes first; the older mint responds last and must
+        // not replace the newer invitation.
+        newer_release.notify_one();
+        let newer_result = newer_task.await.expect("newer pairing task");
+        assert!(newer_result.is_ok(), "the newer attempt must install");
+        assert_eq!(
+            pending_pairing_expiry(state.inner()),
+            Some(4_102_444_801_000),
+            "the newer invitation must be the pending attempt"
+        );
+
+        older_release.notify_one();
+        let older_result = older_task.await.expect("older pairing task");
+        assert!(
+            older_result.is_err(),
+            "the superseded mint must not overwrite the newer invitation"
+        );
+        assert_eq!(
+            pending_pairing_expiry(state.inner()),
+            Some(4_102_444_801_000),
+            "the older invitation must not replace the newer attempt"
+        );
+        older_server.await.unwrap();
+        newer_server.await.unwrap();
     }
 
     #[tokio::test]

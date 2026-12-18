@@ -15,6 +15,7 @@ struct SessionListView: View {
     let onRefresh: () async -> Void
     let onSelectHost: (String) async -> Void
     let onSelect: (SessionRow) -> Void
+    let onOpenSession: (String, String) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
     let onAddHost: () -> Void
@@ -84,7 +85,7 @@ struct SessionListView: View {
                     initialAgentId: context.agentId,
                     initialCwd: context.cwd,
                     bridge: bridge,
-                    openConversation: onSelect
+                    openConversation: onOpenSession
                 )
                 .privacyShieldFromEnvironment()
             }
@@ -156,8 +157,7 @@ struct SessionListView: View {
         guard query != bridge.sessionQuery else { return }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
-        try? await bridge.dispatch(.searchSessions(query: query))
-        bridge.refresh(.sessionList)
+        await bridge.searchSessions(query)
     }
 
     private func prepare() async {

@@ -359,7 +359,7 @@ impl Hub {
             .iter()
             .map(|kind| kind.wire_code().to_string())
             .collect::<Vec<_>>();
-        let live = self.registry.live(authority, &row.public_id)?;
+        let live = self.registry.live_for_row(authority, &row)?;
         if let Some(attached) = live.as_ref() {
             capabilities.extend(attached.features.names().into_iter().map(str::to_string));
         }
@@ -395,9 +395,12 @@ impl Hub {
         if !grant.rights.allows(crate::types::Right::Read) {
             return Err(HubError::RightDenied);
         }
-        let instances = self
-            .registry
-            .checked(&binding.authority)?
+        // Read the checked rows and the authority generation together. A
+        // concurrent checked-set, incarnation or availability commit is either
+        // wholly before or wholly after this snapshot, so rows and generation
+        // can never come from different commits.
+        let (visibility_generation, rows) = self.registry.checked_snapshot(&binding.authority)?;
+        let instances = rows
             .into_iter()
             .map(|row| self.project_agent(&binding.authority, row))
             .collect::<HubResult<Vec<_>>>()?;
@@ -412,6 +415,7 @@ impl Hub {
             _ => CatalogSelection::Multiple,
         };
         Ok(Catalog {
+            visibility_generation,
             instances,
             selection,
         })

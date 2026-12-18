@@ -291,8 +291,15 @@ export function createQuestions(ctx, controller, onChanged) {
     }
     // Recheck the exact native guard on each chunk. An answer or owner
     // replacement must never splice detail from two source observations.
-    const [current] = await listSession(sessionId, client.signal, true, id)
-    if (!current || current.guard !== guard) {
+    // The listing may have requested or omitted admission normalization; both
+    // projections carry the same question detail and differ only in whether a
+    // queued reply is visible. Match the guard against whichever observation
+    // the caller actually listed.
+    let current = (await listSession(sessionId, client.signal, true, id))[0]
+    if (current?.guard !== guard) {
+      current = (await listSession(sessionId, client.signal, false, id))[0]
+    }
+    if (current?.guard !== guard) {
       throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
     }
     const bytes = Buffer.from(JSON.stringify(current.questions))

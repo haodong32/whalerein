@@ -242,6 +242,26 @@ impl Shared {
         applied
     }
 
+    /// Start one queue refresh for the current conversation and return its
+    /// fence token. Returns `None` when the conversation is no longer current,
+    /// in which case no queue read should be issued.
+    fn begin_queue(
+        &self,
+        generation: u64,
+        session: &SessionRef,
+    ) -> Option<crate::app_state::stores::op_fence::OpToken> {
+        let (token, snapshots) = self.mutate(|state| {
+            state
+                .conversation
+                .is_current(generation, session)
+                .then(|| state.conversation.begin_queue())
+        });
+        if token.is_some() {
+            self.publish(snapshots, Vec::new());
+        }
+        token
+    }
+
     fn apply_event(self: &Arc<Self>, generation: u64, event: SessionEvent) {
         let session = SessionRef::new(
             event.session.host_id.clone(),
@@ -254,9 +274,12 @@ impl Shared {
             _ => None,
         };
         let is_committed_message = committed_message_at.is_some();
-        let ((deltas, should_refresh_queue, seen_to_persist), snapshots) = self.mutate(|state| {
+        // Only fence and start a queue refresh when there is a runtime that can
+        // complete it; otherwise the queue would stay Loading forever.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let ((deltas, queue_token, seen_to_persist), snapshots) = self.mutate(|state| {
             if !state.conversation.is_current(generation, &session) {
-                return (Vec::new(), false, None);
+                return (Vec::new(), None, None);
             }
             let was_running = state.conversation.running();
             let had_queued_items = state
@@ -281,7 +304,9 @@ impl Shared {
             let refresh_queue = can_read_queue
                 && ((now_running && !was_running)
                     || (had_queued_items && (!now_running || is_committed_message)));
-            (deltas, refresh_queue, seen_to_persist)
+            let queue_token =
+                (refresh_queue && runtime.is_some()).then(|| state.conversation.begin_queue());
+            (deltas, queue_token, seen_to_persist)
         });
         self.publish(snapshots, deltas);
         if let Some(seen_at) = seen_to_persist {
@@ -293,17 +318,23 @@ impl Shared {
                 });
             }
         }
-        if should_refresh_queue {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let shared = Arc::clone(self);
-                handle.spawn(async move {
-                    if let Ok(queue) = shared.backend.load_queue(&session.key()).await {
+        if let (Some(token), Some(handle)) = (queue_token, runtime) {
+            let shared = Arc::clone(self);
+            handle.spawn(async move {
+                match shared.backend.load_queue(&session.key()).await {
+                    Ok(queue) => {
                         shared.update_conversation(generation, &session, |conv| {
-                            conv.apply_queue(&queue);
+                            conv.apply_queue(token, &queue);
                         });
                     }
-                });
-            }
+                    Err(error) => {
+                        let error = AppError::from(error);
+                        shared.update_conversation(generation, &session, |conv| {
+                            conv.fail_queue(token, error.clone());
+                        });
+                    }
+                }
+            });
         }
     }
 

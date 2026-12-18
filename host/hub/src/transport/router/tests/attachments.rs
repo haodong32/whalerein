@@ -2942,8 +2942,12 @@ async fn a_failed_pull_closes_the_native_handle_and_caches_nothing() {
     .await;
     let (access, server) = serve_fixed_attachment_access(0).await;
     fixture.router.set_access(access);
-    let (code, _) = fixture.open().await.unwrap_err();
-    assert_eq!(code, whalerein_proto::ErrorCode::Internal);
+    let (code, detail) = fixture.open().await.unwrap_err();
+    // A deterministic native rejection must not be retryable: it maps to the
+    // same non-retryable scope outcome the adapter path uses.
+    assert_eq!(code, whalerein_proto::ErrorCode::Forbidden);
+    assert_ne!(code, whalerein_proto::ErrorCode::Internal);
+    assert_eq!(detail, "scope_denied");
     assert_eq!(
         fixture.adapter.attachment_close_count("reg-a"),
         1,
@@ -2958,6 +2962,49 @@ async fn a_failed_pull_closes_the_native_handle_and_caches_nothing() {
         .unwrap();
     assert_eq!(rows, 0, "a failed pull never persists a cache row");
     server.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_attachment_open_is_forbidden_and_leaves_no_handle() {
+    let fixture = attachment_fixture().await;
+    let scope = fixture
+        .router
+        .attachment_scope(
+            fixture.device_id.as_str(),
+            Some(&crate::PublicSessionId::from_hex(&fixture.session_id).unwrap()),
+            None,
+        )
+        .unwrap();
+    // The Host sealed the reference, but it names an occurrence the Source does
+    // not have, so the native open rejects it deterministically.
+    let handle = fixture.router.seal_attachment(
+        &scope,
+        &crate::NativeAttachmentRef {
+            attachment_id: "missing-att".into(),
+            media_type: "text/plain".into(),
+            width: None,
+            height: None,
+            bytes: None,
+            name: None,
+        },
+    );
+    let (code, detail) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &handle,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Forbidden);
+    assert_ne!(code, whalerein_proto::ErrorCode::Internal);
+    assert_eq!(detail, "scope_denied");
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        0,
+        "a rejected open never creates a native handle to close"
+    );
 }
 
 #[tokio::test]

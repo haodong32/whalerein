@@ -65,6 +65,7 @@ struct RootView: View {
             await runtime.start()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            // The runtime owns the transition task and its background assertion.
             runtime.scenePhaseDidChange(AppScenePhase(phase))
         }
         .developerShake(runtime: runtime)
@@ -130,8 +131,8 @@ struct RootView: View {
                 SessionCreateView(
                     hostId: hostId,
                     bridge: bridge,
-                    openConversation: { row in
-                        app.openConversation(hostId: row.hostId, session: row)
+                    openConversation: { hostId, sessionId in
+                        app.openConversation(hostId: hostId, sessionId: sessionId)
                     }
                 )
                 .modifier(runtimeContextMarker)
@@ -250,6 +251,9 @@ struct RootView: View {
                     onRefresh: { await app.refreshSwitcher() },
                     onSelectHost: { await app.selectHostInSwitcher($0) },
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
+                    onOpenSession: { hostId, sessionId in
+                        app.openConversation(hostId: hostId, sessionId: sessionId)
+                    },
                     onDetails: { management = .details(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onAddHost: { app.openManualPairing() },

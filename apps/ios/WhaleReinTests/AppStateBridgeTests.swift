@@ -307,4 +307,48 @@ final class AppStateBridgeTests: XCTestCase {
         bridge.closeConversation()
         XCTAssertEqual(bridge.draftText, "")
     }
+
+    func testPauseConversationWaitsForInFlightLifecycleAction() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        await bridge.openConversation(hostId: "host-local", sessionId: "session-idle", title: "Idle")
+        XCTAssertEqual(bridge.conversation?.availability, .live)
+        bridge.draftText = "draft behind a lifecycle action"
+
+        // Hold the serial lifecycle slot with an action that has not settled.
+        var gate: CheckedContinuation<Void, Never>?
+        let gated = Task { @MainActor in
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                gate = continuation
+            }
+        }
+        bridge.conversationLifecycleTask = gated
+
+        let pause = Task { await bridge.pauseConversation() }
+        try await Task.sleep(for: .milliseconds(200))
+
+        // An unserialized pause would already have flushed the draft and paused
+        // Core while the preceding lifecycle action still held the slot.
+        XCTAssertEqual(
+            bridge.conversation?.availability,
+            .live,
+            "pause must wait for the in-flight lifecycle action instead of interleaving with it"
+        )
+        XCTAssertNil(
+            try bridge.readDraft(hostId: "host-local", sessionId: "session-idle"),
+            "pause must not flush the draft before the in-flight lifecycle action settles"
+        )
+
+        gate?.resume()
+        await pause.value
+
+        XCTAssertEqual(
+            bridge.conversation?.availability,
+            .reconnecting,
+            "pause must stop the watch once the preceding lifecycle action has settled"
+        )
+        XCTAssertEqual(
+            try bridge.readDraft(hostId: "host-local", sessionId: "session-idle"),
+            "draft behind a lifecycle action"
+        )
+    }
 }

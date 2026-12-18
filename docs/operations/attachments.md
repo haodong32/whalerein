@@ -63,7 +63,7 @@ including its STREAM frames, fits that Access object limit. Set
 allow 20 bytes per frame, including the final frame.
 
 `storage.retention` must be at least the Host attachment object TTL. The Host
-default is 12h; `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` accepts 60s through 7d and
+default is 30m; `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` accepts 60s through 7d and
 rejects anything outside that range (falling back to the default with a
 startup warning). Keep Access retention above the effective Host TTL plus the
 one-minute skew margin or reservations are rejected with `expiry exceeds the
@@ -83,7 +83,7 @@ fast lifecycle drill: `retention: 5m`, `upload_timeout: 5s`, `presign_ttl: 1m`.
 
 | Variable | Purpose |
 | --- | --- |
-| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds. Minimum 60s, maximum 7d; out-of-range values are rejected and the Host falls back to 12h. Must stay below Access `storage.retention` by the clock-skew margin. |
+| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds. Minimum 60s, maximum 7d; out-of-range values are rejected and the Host falls back to the 30m default. Must stay below Access `storage.retention` by the clock-skew margin. |
 | `WHALEREIN_HUB_METRICS_ADDR` | Enables a localhost-only Prometheus `/metrics` endpoint, for example `127.0.0.1:9464`. |
 | `WHALEREIN_HUB_STATE_DIR` | Durable Host state; the attachment cache lives in `host/hub.sqlite`. |
 | `WHALEREIN_HUB_ACCESS` | Access public base URL used for reserve/verify/delete. |
@@ -159,10 +159,15 @@ whalerein_relay_attachment_reservations_total{mode,result}
 whalerein_relay_attachment_ready_bytes_total
 whalerein_relay_attachment_fetches_total{result}
 whalerein_relay_attachment_plans_total{result}
-whalerein_relay_attachment_verifications_total{result}   # found | missing | error
+whalerein_relay_attachment_verifications_total{result}   # found | missing | conflict | mismatch | unverifiable | error
 payload_cleanup_retries_total
 payload_reconcile_actions_total{action}
 ```
+
+Every `whalerein_relay_attachment_verifications_total` result other than
+`found` is a verification failure, including provider corruption (`conflict`,
+`mismatch`) and a provider that cannot prove a content digest (`unverifiable`);
+the attachment verify alerts therefore match `result!="found"`.
 
 The Host contract (when `WHALEREIN_HUB_METRICS_ADDR` is enabled) is documented
 in `tests/e2e/attachment-cos/host-metrics-contract.md`: cache hits/misses,

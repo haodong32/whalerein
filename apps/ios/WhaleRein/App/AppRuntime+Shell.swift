@@ -103,7 +103,11 @@ extension AppRuntime {
             return
         }
 
-        bridge?.startHostMonitor(hostIds: hosts.map(\.hostId))
+        // A runtime replaced while backgrounded must not start its Host probe
+        // either; the ordered foreground resume restarts it.
+        if !scene.defersObservationStart {
+            bridge?.startHostMonitor(hostIds: hosts.map(\.hostId))
+        }
         let host: HostRow
         if case let .openSession(targetHostId, _, _) = pendingDeepLink,
            let matched = hosts.first(where: { $0.hostId == targetHostId }) {
@@ -133,20 +137,27 @@ extension AppRuntime {
         }
 
         let sessions = bridge?.sessionRows ?? []
+        if case let .openSession(targetHostId, targetSessionId, _) = pendingDeepLink {
+            pendingDeepLink = nil
+            if targetHostId == host.hostId {
+                didBootstrap = true
+                let targetTitle = sessions.first(where: {
+                    $0.sessionId == targetSessionId
+                })?.title ?? ""
+                openConversation(
+                    hostId: host.hostId,
+                    sessionId: targetSessionId,
+                    title: targetTitle
+                )
+                return
+            }
+        }
         guard !sessions.isEmpty else {
             pendingDeepLink = nil
             rootState = .empty(.noSessions)
             return
         }
         didBootstrap = true
-        if case let .openSession(targetHostId, targetSessionId, _) = pendingDeepLink {
-            pendingDeepLink = nil
-            if targetHostId == host.hostId,
-               let target = sessions.first(where: { $0.sessionId == targetSessionId }) {
-                openConversation(hostId: host.hostId, session: target)
-                return
-            }
-        }
         if environment.scenario.entry == .sessionSwitcher {
             rootState = .ready
             return
@@ -179,18 +190,23 @@ extension AppRuntime {
         guard isPaired else { return }
         switch target {
         case let .openSession(hostId, sessionId, _):
-            Task {
-                if selectedHostId != hostId {
-                    await selectHostInSwitcher(hostId)
-                } else if bridge?.sessionRows.isEmpty != false {
-                    await bridge?.loadSessions(hostId: hostId)
+            Task { [weak self] in
+                guard let self else { return }
+                if self.selectedHostId != hostId {
+                    await self.selectHostInSwitcher(hostId)
+                } else if self.bridge?.sessionRows.isEmpty != false {
+                    await self.bridge?.loadSessions(hostId: hostId)
                 }
-                if let row = bridge?.sessionRows.first(where: {
+                // Only the current target may open; a newer link or bootstrap
+                // that already consumed this one wins.
+                guard self.pendingDeepLink == target,
+                      (self.bridge?.hosts ?? []).contains(where: { $0.hostId == hostId })
+                else { return }
+                let title = self.bridge?.sessionRows.first(where: {
                     $0.hostId == hostId && $0.sessionId == sessionId
-                }) {
-                    pendingDeepLink = nil
-                    openConversation(hostId: hostId, session: row)
-                }
+                })?.title ?? ""
+                self.pendingDeepLink = nil
+                self.openConversation(hostId: hostId, sessionId: sessionId, title: title)
             }
         }
     }
@@ -249,11 +265,13 @@ extension AppRuntime {
                     options: options,
                     diagnosticSink: diagnosticSink
                 )
-            }
+            },
+            backgroundExecution: environment.backgroundExecution
         )
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         activationGeneration &+= 1
+        let generation = activationGeneration
         bridge = newBridge
         bootstrapError = nextBootstrapError
         activeInstance = active
@@ -290,10 +308,18 @@ extension AppRuntime {
         cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: active)
         installCallbacks()
         await launchRestore()
+        reconcileSceneAfterRuntimeReplacement(generation: generation)
         return true
     }
 
     func openConversation(hostId: String, session: SessionSummary) {
+        openConversation(hostId: hostId, sessionId: session.sessionId, title: session.title)
+    }
+
+    /// Open a conversation by identity. Core resolves the Host-scoped
+    /// inventory row even when the visible session list filters hide it, so a
+    /// confirmed create never depends on the row appearing in the filtered list.
+    func openConversation(hostId: String, sessionId: String, title: String = "") {
         bridge?.dataDirectory = AppStorageLocations.shellInstanceDirectory(
             for: activeInstance,
             rootDirectory: environment.dataDirectory,
@@ -301,13 +327,13 @@ extension AppRuntime {
         )
         let next = ActiveConversation(
             hostId: hostId,
-            sessionId: session.sessionId,
-            title: session.title
+            sessionId: sessionId,
+            title: title
         )
         let alreadyOpen = conversation?.hostId == hostId
-            && conversation?.sessionId == session.sessionId
+            && conversation?.sessionId == sessionId
             && bridge?.openHostId == hostId
-            && bridge?.openSessionId == session.sessionId
+            && bridge?.openSessionId == sessionId
             && bridge?.conversation?.status != .failed
         conversation = next
         selectedHostId = hostId
@@ -315,11 +341,14 @@ extension AppRuntime {
         isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == hostId
         dismissSheet()
         rootState = .ready
-        if !alreadyOpen {
+        // A runtime replaced while backgrounded performs launch restore, but
+        // the watch must stay stopped until the ordered foreground resume; the
+        // resume opens the selected conversation by identity.
+        if !alreadyOpen && !scene.defersObservationStart {
             bridge?.startOpeningConversation(
                 hostId: hostId,
-                sessionId: session.sessionId,
-                title: session.title
+                sessionId: sessionId,
+                title: title
             )
         }
     }
@@ -414,11 +443,13 @@ extension AppRuntime {
 
     @discardableResult
     func setReasoningVisible(_ visible: Bool) -> AppErrorCode? {
+        let previous = reasoningVisible
         reasoningVisible = visible
         if let config = environment.configuration {
             do {
                 _ = try config.setReasoningVisible(visible)
             } catch {
+                reasoningVisible = previous
                 return error.appErrorCode
             }
         }
@@ -462,40 +493,201 @@ extension AppRuntime {
     @discardableResult
     func scenePhaseDidChange(_ phase: AppScenePhase) -> Task<Void, Never> {
         scenePhase = phase
-        scenePhaseGeneration &+= 1
-        let generation = scenePhaseGeneration
-        switch phase {
+        guard let transition = scene.accept(phase) else {
+            // A duplicate notification must not run any side effect twice.
+            // Re-apply the current presentation only; a pending resume keeps
+            // the shield up.
+            reapplyCurrentScenePresentation()
+            return sceneTransitionTask ?? Task {}
+        }
+        let activation = activationGeneration
+        let backgroundExecution = environment.backgroundExecution
+        // Request the bounded OS assertion synchronously, before any await, so
+        // the serialized suspension work is covered even though the returned
+        // task is not retained by the view.
+        let assertion: BackgroundExecutionAssertion?
+        if transition.phase == .background {
+            switch backgroundExecution.beginBackgroundAssertion(
+                name: "com.whalerein.ios.scene.background",
+                expiration: { [weak self] in
+                    self?.backgroundAssertionDidExpire()
+                }
+            ) {
+            case .granted(let granted):
+                assertion = granted
+            case .denied:
+                // iOS refused a bounded window, so no assertion and no
+                // expiration handler exist. Record the denial so a suspension
+                // without the usual teardown guarantee is diagnosable; the
+                // ordered teardown below still runs on a best-effort basis.
+                appLog.log(
+                    .notice,
+                    .runtime,
+                    "scene.background.denied",
+                    fields: ["stage": "background", "outcome": "assertion_denied"]
+                )
+                assertion = nil
+            }
+        } else {
+            assertion = nil
+        }
+        applyScenePresentation(for: transition)
+        let previous = sceneTransitionTask
+        let task = Task { [weak self] in
+            defer {
+                if let assertion {
+                    backgroundExecution.endBackgroundAssertion(assertion)
+                }
+            }
+            // Serialize transitions: the async half of an older notification
+            // completes before the next accepted one starts.
+            await previous?.value
+            guard let self, self.activationGeneration == activation else { return }
+            await self.performSceneTransition(transition)
+        }
+        sceneTransitionTask = task
+        return task
+    }
+
+    /// OS ran out the background assertion window. The provider has already
+    /// ended the assertion; the ordered work may still settle if the process
+    /// gets more time, but the runtime does not claim durability beyond the
+    /// window and records the overrun in the redacted app log.
+    private func backgroundAssertionDidExpire() {
+        appLog.log(
+            .notice,
+            .runtime,
+            "scene.background.expired",
+            fields: ["stage": "background", "outcome": "assertion_expired"]
+        )
+    }
+
+    /// Applies the immediate, non-async part of one accepted phase. The shield
+    /// is set here so a sensitive surface is covered before any actual work
+    /// starts and before the system takes its app-switcher snapshot.
+    private func applyScenePresentation(for transition: AppSceneLifecycle.Transition) {
+        switch transition.phase {
         case .inactive:
             isPrivacyShieldVisible = true
         case .background:
             isPrivacyShieldVisible = true
-            wasBackgrounded = true
         case .active:
-            isPrivacyShieldVisible = false
-        }
-        return Task { [weak self] in
-            guard let self else { return }
-            if phase == .background {
-                await self.appLog.flushPending()
-                guard self.scenePhase == .background, self.scenePhaseGeneration == generation else { return }
-                self.bridge?.pauseConversation()
-                self.bridge?.stopHostMonitor()
-            } else if phase == .active, self.wasBackgrounded {
-                self.wasBackgrounded = false
-                guard self.scenePhase == .active, self.scenePhaseGeneration == generation else { return }
-                if let bridge = self.bridge {
-                    let hostIds = bridge.hosts.map(\.hostId)
-                    if !hostIds.isEmpty {
-                        bridge.startHostMonitor(hostIds: hostIds)
-                    }
-                    if self.conversation != nil {
-                        await bridge.reconnectConversation()
-                    } else if self.isPaired, let hostId = self.selectedHostId ?? bridge.hosts.first?.hostId {
-                        await bridge.loadSessions(hostId: hostId)
-                    }
-                }
+            if isRevoked {
+                // The revoked screen carries no conversation content.
+                isPrivacyShieldVisible = false
+            } else if transition.resumesObservation {
+                // Keep the last authorized frame covered until the ordered
+                // resume has reconciled it from Core's retained cursor.
+                isPrivacyShieldVisible = true
+            } else {
+                isPrivacyShieldVisible = false
             }
         }
+    }
+
+    /// Idempotent presentation for a repeated notification for the current
+    /// phase. Unlike a real transition it never starts or completes a resume,
+    /// and it never reveals content while a background resume is pending.
+    private func reapplyCurrentScenePresentation() {
+        switch scene.phase {
+        case .inactive, .background:
+            isPrivacyShieldVisible = true
+        case .active:
+            if isRevoked {
+                isPrivacyShieldVisible = false
+            } else if scene.observationSuspended {
+                isPrivacyShieldVisible = true
+            } else {
+                isPrivacyShieldVisible = false
+            }
+        }
+    }
+
+    /// Async half of one accepted transition. Background suspension always
+    /// runs inside the bounded background assertion, even when a newer
+    /// notification superseded it, because losing the draft flush or leaving
+    /// the watch running would weaken the suspension guarantee. The assertion
+    /// window is bounded by iOS; expiration ends it and may suspend the process
+    /// before a 60-second Core dispatch settles. A foreground resume is only
+    /// started by the newest transition.
+    private func performSceneTransition(_ transition: AppSceneLifecycle.Transition) async {
+        switch transition.phase {
+        case .inactive:
+            break
+        case .background:
+            let activation = activationGeneration
+            await appLog.flushPending()
+            guard activationGeneration == activation else { return }
+            let bridge = self.bridge
+            await bridge?.pauseConversation()
+            await bridge?.stopHostMonitorAndWait()
+        case .active:
+            if transition.resumesObservation {
+                await resumeObservationAfterBackground(transition)
+            }
+        }
+    }
+
+    /// One ordered foreground resume for the currently selected, authorized
+    /// session. The shield stays up until the watch has reconnected from Core's
+    /// retained cursor; every step after an await is fenced against a newer
+    /// transition and a replaced runtime.
+    private func resumeObservationAfterBackground(_ transition: AppSceneLifecycle.Transition) async {
+        guard scene.isCurrent(transition) else { return }
+        let activation = activationGeneration
+        if isRevoked {
+            // The revoked screen carries no conversation content and needs no
+            // watch or host probe.
+            revealAfterSceneTransition(transition)
+            return
+        }
+        guard isPaired else {
+            revealAfterSceneTransition(transition)
+            return
+        }
+        if let bridge {
+            let hostIds = bridge.hosts.map(\.hostId)
+            if !hostIds.isEmpty {
+                bridge.startHostMonitor(hostIds: hostIds)
+            }
+            if let active = conversation,
+               bridge.openHostId == active.hostId,
+               bridge.openSessionId == active.sessionId,
+               bridge.conversation?.status != .failed {
+                await bridge.reconnectConversation()
+            } else if let active = conversation, bridge.host(active.hostId) != nil {
+                await bridge.openConversation(
+                    hostId: active.hostId,
+                    sessionId: active.sessionId,
+                    title: active.title
+                )
+            } else if let hostId = selectedHostId ?? bridge.hosts.first?.hostId {
+                await bridge.loadSessions(hostId: hostId)
+            }
+        }
+        guard scene.isCurrent(transition), activationGeneration == activation else { return }
+        revealAfterSceneTransition(transition)
+    }
+
+    /// Ends one background suspension and reveals the current content, but only
+    /// while this transition is still the newest. A newer background or
+    /// inactive notification keeps the shield up.
+    private func revealAfterSceneTransition(_ transition: AppSceneLifecycle.Transition) {
+        guard scene.isCurrent(transition) else { return }
+        scene.observationDidResume()
+        isPrivacyShieldVisible = false
+    }
+
+    /// A replacement has already run launch restore against its new bridge,
+    /// which is the resume for that generation. Resolve a foreground resume
+    /// queued for the old runtime so the privacy shield cannot stay up until
+    /// another background-to-active cycle. A newer replacement owns its own
+    /// reconciliation.
+    private func reconcileSceneAfterRuntimeReplacement(generation: UInt64) {
+        guard activationGeneration == generation,
+              scene.reconcileAfterRuntimeReplacement()
+        else { return }
+        isPrivacyShieldVisible = false
     }
 
     func handleScenePhase(_ phase: AppScenePhase) async {
@@ -503,7 +695,11 @@ extension AppRuntime {
     }
 
     /// Observe iOS network path transitions (e.g. Wi-Fi <-> Cellular or offline
-    /// recovery) so foreground WebSocket connections do not wait for keepalive timeout.
+    /// recovery) so foreground WebSocket connections do not wait for keepalive
+    /// timeout. The scene lifecycle owns suspension and resume, so only an
+    /// active, resumed, paired and unrevoked shell may reconnect: a background
+    /// or revoked/unpaired scene has no live watch to speed up, and reacting to
+    /// a path change there would undo the ordered pause/resume contract.
     func startNetworkPathMonitor() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
@@ -530,7 +726,9 @@ extension AppRuntime {
         guard let previous = lastNetworkPathSignature,
               previous != nextSignature,
               isSatisfied,
-              scenePhase == .active,
+              scene.isActiveAndResumed,
+              !isRevoked,
+              isPaired,
               let bridge else {
             return
         }
@@ -611,6 +809,7 @@ extension AppRuntime {
             bridge?.closeConversation()
             bridge?.stopHostMonitor()
             activationGeneration &+= 1
+            let generation = activationGeneration
             bridge = newBridge
             bootstrapError = nil
             activeInstance = target
@@ -646,6 +845,7 @@ extension AppRuntime {
             cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: target)
             installCallbacks()
             await launchRestore()
+            reconcileSceneAfterRuntimeReplacement(generation: generation)
             return nil
         } catch {
             return error.appErrorCode
@@ -683,6 +883,7 @@ extension AppRuntime {
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         activationGeneration &+= 1
+        let generation = activationGeneration
         bridge = newBridge
         conversation = nil
         didBootstrap = false
@@ -703,6 +904,7 @@ extension AppRuntime {
         accountSettings = AccountSettingsModel(bridge: newBridge)
         installCallbacks()
         await start()
+        reconcileSceneAfterRuntimeReplacement(generation: generation)
         return true
     }
 

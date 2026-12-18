@@ -326,6 +326,7 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
         id: 'dsh-plugin-conflict',
         label: 'DSH · Work',
         canToggle: false,
+        detail: null,
         appServer: {
           state: 'conflict',
           bundledVersion: '1.0.0',
@@ -340,6 +341,7 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
         id: 'dsh-process-conflict',
         label: 'DSH · Studio',
         canToggle: false,
+        detail: null,
         appServer: {
           state: 'conflict',
           bundledVersion: '1.0.0',
@@ -353,6 +355,7 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
         ...stateToRuntime('needsSetup'),
         id: 'dsh-plugin-missing',
         label: 'DSH · Archive',
+        detail: null,
         appServer: {
           state: 'missing',
           bundledVersion: '1.0.0',

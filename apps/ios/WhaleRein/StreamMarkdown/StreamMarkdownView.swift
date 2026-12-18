@@ -17,7 +17,7 @@ struct StreamMarkdownView: View {
     private let theme: StreamMarkdownTheme
     private let configuration: StreamMarkdownConfiguration
 
-    @State private var parsedDocument: MarkdownDocument?
+    @State private var parsed: StreamMarkdownParsedDocument?
     @State private var lastParseAt = Date.distantPast
     @ScaledMetric(relativeTo: .body) private var bodyFontSize: CGFloat = 17
 
@@ -52,9 +52,15 @@ struct StreamMarkdownView: View {
     private static let syncParseLimitBytes = 8_192
 
     var body: some View {
-        let immediate = documentOverride ?? parsedDocument ?? immediateDocument
+        let displayedDocument = StreamMarkdownDocumentResolver.displayedDocument(
+            text: text,
+            isStreaming: isStreaming,
+            override: documentOverride,
+            immediate: immediateDocument,
+            parsed: parsed
+        )
         Group {
-            if let document = immediate {
+            if let document = displayedDocument {
                 MarkdownArenaView(
                     document: document,
                     theme: theme,
@@ -66,13 +72,25 @@ struct StreamMarkdownView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: ParseRequest(text: text, isStreaming: isStreaming)) {
-            guard documentOverride == nil, !text.isEmpty else { return }
-            if !isStreaming,
-               StreamMarkdownEngine.cachedDocument(text, options: configuration.options(streaming: false)) != nil {
+        .task(id: StreamMarkdownParseRequest(text: text, isStreaming: isStreaming)) {
+            guard documentOverride == nil else { return }
+            if text.isEmpty {
+                parsed = nil
                 return
             }
-            await parse(ParseRequest(text: text, isStreaming: isStreaming))
+            let request = StreamMarkdownParseRequest(text: text, isStreaming: isStreaming)
+            if !isStreaming,
+               StreamMarkdownEngine.cachedDocument(
+                   text,
+                   options: configuration.options(streaming: false)
+               ) != nil {
+                // `immediateDocument` already resolves this cache entry for the
+                // current render, so the body shows the committed document.
+                // Writing it back into `@State` would only invalidate the body
+                // and re-render the same document.
+                return
+            }
+            await parse(request)
         }
     }
 
@@ -94,13 +112,8 @@ struct StreamMarkdownView: View {
         return StreamMarkdownEngine.parse(text, options: options)
     }
 
-    private struct ParseRequest: Equatable {
-        let text: String
-        let isStreaming: Bool
-    }
-
     @MainActor
-    private func parse(_ request: ParseRequest) async {
+    private func parse(_ request: StreamMarkdownParseRequest) async {
         if request.isStreaming {
             let deadline = lastParseAt.addingTimeInterval(0.033)
             let now = Date()
@@ -117,7 +130,11 @@ struct StreamMarkdownView: View {
             StreamMarkdownEngine.parse(text, options: options)
         }.value
         guard !Task.isCancelled else { return }
-        parsedDocument = document
+        let next = StreamMarkdownParsedDocument(request: request, document: document)
+        // Do not invalidate the body for a parse the view already holds.
+        if next != parsed {
+            parsed = next
+        }
     }
 }
 

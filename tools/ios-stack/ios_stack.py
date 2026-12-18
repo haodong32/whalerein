@@ -3,8 +3,8 @@
 
 The stack runs the real components over loopback on one macOS host:
 
-- WhaleRein Access built from this worktree (Go, stock server) serving both
-  the HTTPS API and the in-process WebSocket transport on loopback.
+- WhaleRein Access built from this worktree (Go, stock server) serving the
+  plaintext HTTP API and the in-process WebSocket transport on loopback.
 - A node-local Access SQLite database in the disposable run directory.
 - The Rust relay Host and pinned DSH with the shipped App Server bundle.
 
@@ -362,7 +362,6 @@ class Supervisor:
             "admin-token",
             "host-token",
             "host-key",
-            "internal-token",
             "control-token",
         ):
             path = self._secret_path(name)

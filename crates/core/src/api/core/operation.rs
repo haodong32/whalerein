@@ -356,7 +356,10 @@ impl Core {
         let host = &record.outcome.target.host_id;
         if config.device_id != record.device_id
             || (!managed && config.access_url != record.access_url)
-            || self.confirmed_host_fingerprint(host)? != record.host_fingerprint
+            || !crate::pairing::fingerprints_match(
+                &self.confirmed_host_fingerprint(host)?,
+                &record.host_fingerprint,
+            )
         {
             return Err(CoreError::Conflict(
                 "operation belongs to a different regional authority".into(),
@@ -376,7 +379,11 @@ impl Core {
                     .settle(access.list_hosts().await.map_err(CoreError::from))
                     .await?;
                 if !listed.iter().any(|listed| {
-                    listed.host_id == *host && listed.fingerprint == record.host_fingerprint
+                    listed.host_id == *host
+                        && crate::pairing::fingerprints_match(
+                            &listed.fingerprint,
+                            &record.host_fingerprint,
+                        )
                 }) {
                     return Err(CoreError::NotFound(
                         "Host grant could not be confirmed".into(),
@@ -407,7 +414,26 @@ impl Core {
                         "command recovery identity is unavailable for this profile".into(),
                     ));
                 }
-                if pending.host_fingerprint != self.confirmed_host_fingerprint(&pending.host_id)? {
+                // The journal is matched by request id alone, so a
+                // substituted, legacy or cross-Host row could name a
+                // different Host. Replaying its command id against the
+                // recorded target would query the wrong Host's journal, so
+                // refuse it before any I/O and leave a redacted diagnostic.
+                if pending.host_id != record.outcome.target.host_id {
+                    self.diagnostics.record_stage(
+                        "core",
+                        "send_operation_recovery",
+                        "refused",
+                        "host_mismatch",
+                    );
+                    return Err(CoreError::Conflict(
+                        "command recovery target Host does not match the recorded send".into(),
+                    ));
+                }
+                if !crate::pairing::fingerprints_match(
+                    &pending.host_fingerprint,
+                    &self.confirmed_host_fingerprint(&pending.host_id)?,
+                ) {
                     return Err(CoreError::Conflict(
                         "command belongs to a different confirmed Host identity".into(),
                     ));
@@ -891,6 +917,15 @@ mod tests {
         (directory, path, core, access, secrets)
     }
 
+    /// Store one confirmed Host pin as configuration allows. Validation accepts
+    /// both hex cases; only the identity matters.
+    fn set_host_pin(core: &Core, pin: &str) {
+        let mut config = core.current_config().unwrap();
+        config.host_fingerprint = Some(pin.to_owned());
+        core.config_store().save(&config).unwrap();
+        *core.config.write().unwrap() = Some(config);
+    }
+
     #[test]
     fn operation_directory_failures_are_reported_not_treated_as_empty() {
         let directory = tempfile::tempdir().unwrap();
@@ -1358,5 +1393,270 @@ mod tests {
             crate::api::OnlineStatus::Succeeded
         );
         assert!(reopened.pending_commands().unwrap().is_empty());
+    }
+
+    // Config validation accepts uppercase hex pins, while pairing writes the
+    // transcript's canonical lowercase fingerprint. A case-only pin change for
+    // the same Host must not make an already-submitted operation unrecoverable.
+    #[tokio::test]
+    async fn pending_send_recovery_accepts_a_normalized_host_pin() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let canonical = core.current_config().unwrap().host_fingerprint.unwrap();
+        let uppercase = canonical.to_ascii_uppercase();
+        set_host_pin(&core, &uppercase);
+
+        let id = Core::new_command_id();
+        access.host.lock().unwrap().drop_command_receipts = true;
+        assert!(core
+            .submit_message_operation(&id, &target, "fixture-input", DeliveryMode::EnqueueAfterRun)
+            .await
+            .is_err());
+        let pending = core.pending_commands().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].host_fingerprint, uppercase);
+        assert_eq!(core.send_operation(&id).unwrap().target, target);
+
+        // The same Host identity is now stored in canonical lowercase (for
+        // example after a fresh pairing/config refresh).
+        set_host_pin(&core, &canonical);
+        access.host.lock().unwrap().drop_command_receipts = false;
+        let recovered = core.recover_send_operation(&id).await.unwrap();
+        assert_eq!(recovered.operation_id, id);
+        assert_eq!(recovered.target, target);
+        assert_eq!(
+            recovered.receipt.as_ref().expect("receipt").status,
+            crate::api::OnlineStatus::Succeeded
+        );
+        assert!(core.pending_commands().unwrap().is_empty());
+    }
+
+    // A terminal managed send is still private to the authorized Host. An
+    // uppercase legacy/manual pin names the same Host as Access's lowercase
+    // directory fingerprint, so recovery must confirm the grant instead of
+    // reporting it missing.
+    #[tokio::test]
+    async fn recovery_refuses_a_pending_journal_row_bound_to_another_host() {
+        use crate::diagnostics::journal::CapturingSink;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("client.toml");
+        Core::write_config(
+            &path,
+            &ClientConfig::new(ClientService::Standalone, "instance"),
+        )
+        .unwrap();
+        let sink = Arc::new(CapturingSink::default());
+        let core = Core::open_with_diagnostic_sink(
+            &path,
+            Arc::new(MemorySecretStore::new()),
+            sink.clone(),
+        )
+        .unwrap();
+        let access = FakeAccess::start().await;
+        core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+            .await
+            .unwrap();
+        let mut config = core.current_config().unwrap();
+        let pin = config.host_fingerprint.clone().expect("pairing pin");
+        // A second locally authorized Host makes the pending identity pass the
+        // device/access/pin checks; only the Host id distinguishes it from the
+        // recorded send target.
+        config
+            .host_fingerprints
+            .insert("host-2".into(), pin.clone());
+        core.config_store().save(&config).unwrap();
+        *core.config.write().unwrap() = Some(config.clone());
+        let target = SessionKey::new(config.host_id.clone(), "session-1").unwrap();
+        let id = Core::new_command_id();
+        core.write_send_record(&SendRecord {
+            outcome: SendOperation {
+                operation_id: id.clone(),
+                target: target.clone(),
+                receipt: None,
+            },
+            device_id: config.device_id.clone(),
+            access_url: config.access_url.clone(),
+            host_fingerprint: pin.clone(),
+            intent: "fixture-intent".into(),
+        })
+        .unwrap();
+        // The durable journal row for the same request id names another Host:
+        // replaying its command id against the recorded target would query the
+        // wrong Host's journal.
+        core.cache()
+            .unwrap()
+            .record_command_intent(
+                &id,
+                "cmd-other-host",
+                "host-2",
+                &config.device_id,
+                &config.access_url,
+                &pin,
+            )
+            .unwrap();
+        let before = access.host.lock().unwrap().commands_seen;
+        let error = core
+            .recover_send_operation(&id)
+            .await
+            .expect_err("a pending row for another Host must not be replayed");
+        assert!(
+            matches!(
+                error,
+                CoreError::Conflict(ref message)
+                    if message.contains("does not match the recorded send")
+            ),
+            "unexpected recovery error: {error:?}"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().commands_seen,
+            before,
+            "recovery must not query a Host other than the recorded send target"
+        );
+        let events = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            events.contains("send_operation_recovery") && events.contains("host_mismatch"),
+            "refused recovery must leave a diagnostic: {events}"
+        );
+        assert!(
+            !events.contains("command_result_recovery"),
+            "recovery must not query the recorded Host's journal for another Host's command: {events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_terminal_send_recovery_accepts_an_uppercase_pinned_host_fingerprint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("client.toml");
+        Core::write_config(
+            &path,
+            &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+        )
+        .unwrap();
+        let backend = Arc::new(MemorySecretStore::new());
+        let instance = Arc::new(Instance::open(&path).unwrap());
+        let secrets = Arc::new(InstanceSecrets {
+            backend: backend.clone(),
+            instance: instance.clone(),
+        });
+        let core = Core::from_parts(
+            CoreOptions {
+                data_dir: instance.runtime_dir(),
+                secrets: secrets.clone(),
+            },
+            None,
+            Some(instance),
+            Arc::default(),
+            None,
+        );
+        core.ensure_instance_state().unwrap();
+        let access = FakeAccess::start().await;
+        let device_id = core.device_identity().unwrap().device_id.clone();
+        let uppercase = access.fingerprint().to_ascii_uppercase();
+        let mut config = PersistedConfig::new(
+            access.url().to_string(),
+            Some(access.ws_url()),
+            "host-1".into(),
+            device_id.clone(),
+        );
+        config.host_fingerprint = Some(uppercase.clone());
+        core.config_store().save(&config).unwrap();
+        *core.config.write().unwrap() = Some(config.clone());
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let session_id = "fixture-cloud-session";
+        let origin = access.url().as_str().trim_end_matches('/').to_owned();
+        // Seed a locally retained managed session with a fresh regional permit
+        // for the configured Access origin, as login would leave it.
+        let mut permissions = serde_json::Map::new();
+        permissions.insert(
+            origin.clone(),
+            serde_json::json!({
+                "region": "fixture-region",
+                "revision": 1,
+                "accessOrigin": origin,
+                "expiresAt": now + 3600,
+                "permit": "fixture-permit",
+                "renewAfter": now + 3600,
+            }),
+        );
+        let account_state = serde_json::json!({
+            "active": {
+                "id": session_id,
+                "credential": "fixture-credential",
+                "revocation": "fixture-revocation",
+                "expires": now + 3600,
+                "verified": {
+                    "account": {
+                        "id": "fixture-account",
+                        "email": "",
+                        "issuer": "https://issuer.fixture.test",
+                        "subject": "fixture-subject",
+                    },
+                    "workspace": {"id": "fixture-workspace"},
+                },
+                "regional": {
+                    "id": session_id,
+                    "device_id": &device_id,
+                    "permissions": permissions,
+                },
+                "proof_key": "fixture-proof-key",
+            },
+            "attempt": null,
+            "logouts": [],
+        });
+        secrets
+            .save(
+                "cloud-app-session",
+                &serde_json::to_vec(&account_state).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            core.cloud_session_id().unwrap().as_deref(),
+            Some(session_id),
+            "seeded managed session must be visible"
+        );
+
+        let target = SessionKey::new(config.host_id.clone(), "session-1").unwrap();
+        let id = Core::new_command_id();
+        let outcome = SendOperation {
+            operation_id: id.clone(),
+            target: target.clone(),
+            receipt: Some(CommandHandle {
+                request_id: id.clone(),
+                command_id: id.clone(),
+                status: crate::api::OnlineStatus::Succeeded,
+                message_id: Some("message-1".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            }),
+        };
+        core.write_send_record(&SendRecord {
+            outcome: outcome.clone(),
+            device_id: config.device_id.clone(),
+            access_url: config.access_url.clone(),
+            host_fingerprint: uppercase.clone(),
+            intent: "fixture-intent".into(),
+        })
+        .unwrap();
+
+        let recovered = core.recover_send_operation(&id).await.unwrap();
+        assert_eq!(recovered.operation_id, id);
+        assert_eq!(recovered.target, target);
+        assert_eq!(
+            recovered.receipt.expect("receipt").status,
+            crate::api::OnlineStatus::Succeeded
+        );
     }
 }

@@ -9,7 +9,6 @@ struct InvitationView: View {
     var onDismiss: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
-    @State private var pasteboardError: L10nKey?
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -48,7 +47,7 @@ struct InvitationView: View {
                     .accessibilityLabel(L10n.invitationFieldPlaceholder.key)
                 }
 
-                if let errorKey = effectiveErrorKey {
+                if let errorKey = pairing.errorKey {
                     Label {
                         Text(errorKey.key)
                     } icon: {
@@ -179,10 +178,6 @@ struct InvitationView: View {
         }
     }
 
-    private var effectiveErrorKey: L10nKey? {
-        pasteboardError ?? pairing.errorKey
-    }
-
     private func statusText(_ key: L10nKey) -> some View {
         Text(key.key)
             .font(.callout)
@@ -190,13 +185,9 @@ struct InvitationView: View {
     }
 
     private func pasteFromClipboard() {
-        pasteboardError = nil
-        guard let value = PlatformPasteboard.string,
-              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            pasteboardError = .invitationPastedNothing
-            return
-        }
-        pairing.paste(value)
+        // Paste feedback belongs to the pairing model so typing, submitting or
+        // a later validation error always supersedes it.
+        pairing.paste(PlatformPasteboard.string ?? "")
     }
 }
 

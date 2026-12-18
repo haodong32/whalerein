@@ -14,7 +14,7 @@ function event(seq, type = 'user/message', data = {}) {
   return { type: 'event', event: { type, seq, data } }
 }
 
-function makeFixture(options) {
+function makeFixture(options, services = {}) {
   const trace = []
   const sessionId = 'session-test'
   const rows = [sessionId, 'session-other'].map(sessionId => ({ sessionId }))
@@ -71,7 +71,9 @@ function makeFixture(options) {
       return { accepted: true }
     },
   }
-  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined }, options)
+  const api = createSessions({
+    get: key => key === 'sessionController' ? controller : services[key],
+  }, options)
   const session = { session_id: sessionId }
   return {
     ...api, controller, rows, selection, session, state, trace,
@@ -92,10 +94,10 @@ test('advertises capabilities from callable native services', async () => {
 test('inventories sessions with a change-checked cursor and a bounded page', async () => {
   const { call, rows } = makeFixture()
   const first = await call('session.list', { limit: 1 })
-  assert.deepEqual(first.items, rows.slice(0, 1))
+  assert.deepEqual(first.items, rows.slice(0, 1).map(row => ({ ...row, archived: false })))
   assert.equal(first.complete, true)
   const second = await call('session.list', { limit: 1, cursor: first.next_cursor })
-  assert.deepEqual(second.items, rows.slice(1))
+  assert.deepEqual(second.items, rows.slice(1).map(row => ({ ...row, archived: false })))
   assert.equal(second.next_cursor, undefined)
   await assert.rejects(call('session.list', { limit: 0 }), { code: ERROR.INVALID_PARAMS })
   await assert.rejects(call('session.list', { cursor: 'invalid' }), { code: ERROR.INVALID_PARAMS })
@@ -110,6 +112,101 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   assert.equal(summary.items[0].running, true)
   assert.equal(summary.items[0].queued_prompts, 1)
   assert.ok(summary.next_cursor)
+})
+
+test('marks sessions archived by the workspace registry in summaries and full listings', async () => {
+  const { call } = makeFixture({}, { workspaceRegistry: { archivedSessionIds: ['session-other'] } })
+  const first = await call('session.list', { limit: 1, summary_only: true })
+  assert.deepEqual(first.items.map(item => [item.sessionId, item.archived]), [['session-test', false]])
+  const second = await call('session.list', { limit: 1, summary_only: true, cursor: first.next_cursor })
+  assert.deepEqual(second.items.map(item => [item.sessionId, item.archived]), [['session-other', true]])
+  const full = await call('session.list', {})
+  assert.deepEqual(full.items.map(item => [item.sessionId, item.archived]), [
+    ['session-test', false], ['session-other', true],
+  ])
+})
+
+test('reports sessions as unarchived when the workspace registry is unavailable', async () => {
+  const missing = makeFixture()
+  assert.deepEqual((await missing.call('session.list', { summary_only: true })).items.map(item => item.archived), [
+    false, false,
+  ])
+  const unreadable = makeFixture({}, {
+    workspaceRegistry: { get archivedSessionIds() { throw new Error('registry unavailable') } },
+  })
+  assert.deepEqual((await unreadable.call('session.list', {})).items.map(item => item.archived), [false, false])
+})
+
+test('lists ordinary and rewind sessions while hiding subagent and side children', async () => {
+  const { call, controller } = makeFixture()
+  controller.list = async () => ({
+    items: [
+      { sessionId: 'main', updatedAt: 5, running: true },
+      { sessionId: 'rewind', origin: 'rewind', parentSessionId: 'archived-source', updatedAt: 4, cwd: '/project' },
+      { sessionId: 'child', origin: 'subagent', parentSessionId: 'main', updatedAt: 3 },
+      { sessionId: 'aside', origin: 'side', parentSessionId: 'main', updatedAt: 2 },
+    ],
+  })
+  assert.deepEqual((await call('session.list', {})).items.map(row => row.sessionId), ['main', 'rewind'])
+  const first = await call('session.list', { limit: 1 })
+  assert.deepEqual(first.items.map(row => row.sessionId), ['main'])
+  assert.ok(first.next_cursor)
+  assert.deepEqual((await call('session.list', { limit: 1, cursor: first.next_cursor })).items.map(row => row.sessionId), ['rewind'])
+  const reads = []
+  controller.state = async ({ sessionId }) => {
+    reads.push(sessionId)
+    return { running: sessionId === 'main', queue: [] }
+  }
+  assert.deepEqual((await call('session.list', { summary_only: true })).items.map(row => [row.sessionId, row.running]), [
+    ['main', true], ['rewind', false],
+  ])
+  assert.deepEqual(reads, ['main', 'rewind'])
+})
+
+test('summary listings fall back to the native running flag when state is unavailable', async () => {
+  const { call, controller } = makeFixture()
+  controller.list = async () => ({
+    items: [
+      { sessionId: 'busy', updatedAt: 2, running: true },
+      { sessionId: 'queued', updatedAt: 1, running: false },
+    ],
+  })
+  controller.state = async ({ sessionId }) => {
+    if (sessionId === 'busy') throw Object.assign(new Error('state read failed'), { code: 'gateway/internal' })
+    return { running: true, queue: [{ id: 'queued' }] }
+  }
+  assert.deepEqual((await call('session.list', { summary_only: true })).items.map(item => [
+    item.sessionId, item.running, item.queued_prompts,
+  ]), [
+    ['busy', true, 0],
+    ['queued', true, 1],
+  ])
+  const stateless = makeFixture()
+  stateless.controller.list = async () => ({ items: [{ sessionId: 'row-running', running: true }] })
+  stateless.controller.state = undefined
+  assert.equal((await stateless.call('session.list', { summary_only: true })).items[0].running, true)
+})
+
+test('preferred-id creation proceeds when the inventory probe fails', async () => {
+  const { call, controller, trace } = makeFixture()
+  controller.list = async () => { throw Object.assign(new Error('inventory unavailable'), { code: 'gateway/internal' }) }
+  assert.deepEqual(await call('session.create', { preferred_session_id: 'session-test', cwd: '/fixture' }), {
+    session_id: 'session-test', disposition: 'accepted',
+  })
+  assert.deepEqual(trace.at(-1), ['create', { cwd: '/fixture', sessionId: 'session-test' }])
+})
+
+test('preferred-id creation proceeds after a bounded inventory probe timeout', async () => {
+  const { call, controller, trace } = makeFixture({ preferredProbeTimeoutMs: 25 })
+  controller.list = (request, signal) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
+  const started = Date.now()
+  assert.deepEqual(await call('session.create', { preferred_session_id: 'new-session', cwd: '/fixture' }), {
+    session_id: 'new-session', disposition: 'accepted',
+  })
+  assert.deepEqual(trace.at(-1), ['create', { cwd: '/fixture', sessionId: 'new-session' }])
+  assert.ok(Date.now() - started < 2_000)
 })
 
 test('classifies missing placement only before native create dispatch', async () => {
@@ -497,3 +594,62 @@ test('expected_turn paginates backwards when a running turn has more than 200 ev
     code: ERROR.GUARD_MISMATCH,
   })
 })
+
+test('maps definite DSH 0.3 native rejections to protocol codes', async () => {
+  const { call, controller, session, selection } = makeFixture()
+  const failure = code => async () => { throw Object.assign(new Error('native failure'), { code }) }
+
+  // A preset mount runs after the Session header is written, so placement and
+  // preset lookup errors that mount can also raise stay uncertain on create.
+  for (const code of ['workspace/not-found', 'agent-preset/not-found', 'agent-preset/invalid']) {
+    controller.create = failure(code)
+    await assert.rejects(call('session.create', { preset: 'fixture' }), { code: ERROR.UNAVAILABLE })
+  }
+  for (const code of ['agent-preset/no-default', 'agent-preset/conflict']) {
+    controller.create = failure(code)
+    await assert.rejects(call('session.create', { preset: 'fixture' }), { code: ERROR.CREATE_PRESET_NOT_FOUND })
+  }
+  controller.create = failure('session/conflict')
+  await assert.rejects(call('session.create', { preferred_session_id: 'session-test', cwd: '/other' }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+  controller.create = failure('session/agent-busy')
+  await assert.rejects(call('session.create', { preferred_session_id: 'session-test' }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+
+  for (const code of ['agent-preset/not-found', 'agent-preset/no-default', 'agent-preset/invalid', 'agent-preset/conflict']) {
+    controller.fork = failure(code)
+    await assert.rejects(call('session.fork', session), { code: ERROR.INVALID_PARAMS })
+  }
+  controller.fork = failure('session/migration-required')
+  await assert.rejects(call('session.fork', session), { code: ERROR.ALREADY_RESOLVED })
+  controller.fork = failure('session/fork-unavailable')
+  await assert.rejects(call('session.fork', session), { code: ERROR.GUARD_MISMATCH })
+
+  controller.prompt = failure('session/agent-busy')
+  await assert.rejects(call('session.send', { ...session, content: 'fixture' }), { code: ERROR.GUARD_MISMATCH })
+  controller.prompt = failure('session/writer-held')
+  await assert.rejects(call('session.send', { ...session, content: 'fixture' }), { code: ERROR.GUARD_MISMATCH })
+  controller.prompt = failure('session/model-unavailable')
+  await assert.rejects(call('session.send', { ...session, content: 'fixture' }), { code: ERROR.INVALID_PARAMS })
+  controller.cancel = failure('session/agent-busy')
+  await assert.rejects(call('session.cancel', session), { code: ERROR.GUARD_MISMATCH })
+
+  controller.selectModel = failure('session/model-unavailable')
+  await assert.rejects(call('model.select', { ...session, ...normalizedSelection(selection) }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+  controller.state = failure('session/agent-busy')
+  await assert.rejects(call('session.state', session), { code: ERROR.GUARD_MISMATCH })
+
+  // Failures that may follow a mutation stay unproven to the client.
+  controller.prompt = failure('gateway/internal')
+  await assert.rejects(call('session.send', { ...session, content: 'fixture' }), { code: ERROR.UNAVAILABLE })
+  controller.fork = failure('session/workspace-attach-failed')
+  await assert.rejects(call('session.fork', session), { code: ERROR.UNAVAILABLE })
+})
+
+function normalizedSelection(selection) {
+  return { provider: selection.provider, model: selection.model, effort: selection.reasoningEffort }
+}

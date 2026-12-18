@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
-use whalerein_hub::{AdapterError, MessageReplyEvidence, NativeSessionId};
+use whalerein_hub::{
+    AdapterError, MessageInputKind, MessageReplyEvidence, NativeSessionId, WaitInput,
+};
 
 use super::DshConnection;
 use crate::events::project_one;
@@ -9,6 +11,17 @@ enum ReplyEvent {
     User(Option<String>),
     Assistant { id: Option<String>, seq: i64 },
     TurnEnd,
+}
+
+/// Result of walking the scanned history for one submitted prompt.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplyState {
+    /// History settled the submission or proved it ambiguous.
+    Settled(MessageReplyEvidence),
+    /// The exact submission is admitted into a turn that has not settled yet.
+    Awaiting,
+    /// The submission was not observed in the scanned history.
+    Unobserved,
 }
 
 impl ReplyEvent {
@@ -57,24 +70,43 @@ impl DshConnection {
                 AdapterError::Protocol("DSH reply history did not provide a continuation".into())
             })?);
         }
-        if let Some(evidence) = reply_evidence(pages.iter().rev().flatten(), submitted) {
-            return Ok(evidence);
-        }
+        let awaiting = match reply_evidence(pages.iter().rev().flatten(), submitted) {
+            ReplyState::Settled(evidence) => return Ok(evidence),
+            ReplyState::Awaiting => true,
+            ReplyState::Unobserved => false,
+        };
         let state = self.session_state(session).await?;
-        Ok(if state.running {
-            MessageReplyEvidence::Pending
-        } else {
-            MessageReplyEvidence::Uncertain
-        })
+        if !state.running {
+            return Ok(MessageReplyEvidence::Uncertain);
+        }
+        // A turn that owns this exact submission can wait for an approval or a
+        // question without producing committed content. Report that evidenced
+        // input instead of treating the submission as merely pending, and only
+        // when the submission itself is in the open turn so another operation's
+        // input cannot be attributed to it.
+        if awaiting {
+            let pending = self.pending_input(session).await;
+            if !pending.is_empty() {
+                return Ok(MessageReplyEvidence::InputRequired {
+                    kinds: pending
+                        .into_iter()
+                        .map(|input| match input {
+                            WaitInput::Approval => MessageInputKind::Approval,
+                            WaitInput::Question => MessageInputKind::Question,
+                            WaitInput::Other => MessageInputKind::Other,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        Ok(MessageReplyEvidence::Pending)
     }
 }
 
-/// Associate a reply only within the submitted prompt's own settled turn.
-/// A competing human prompt can change what the next assistant message answers.
-fn reply_evidence<'a>(
-    events: impl Iterator<Item = &'a ReplyEvent>,
-    submitted: &str,
-) -> Option<MessageReplyEvidence> {
+/// Associate a reply only within the submitted prompt's own turn. A competing
+/// human prompt can change what the next assistant message answers, and a
+/// submission admitted into an unsettled turn is reported as awaiting input.
+fn reply_evidence<'a>(events: impl Iterator<Item = &'a ReplyEvent>, submitted: &str) -> ReplyState {
     let mut submission_seen = false;
     let mut latest = None;
     let mut settled = None;
@@ -82,7 +114,7 @@ fn reply_evidence<'a>(
         match event {
             ReplyEvent::User(Some(id)) if id == submitted => {
                 if submission_seen {
-                    return Some(MessageReplyEvidence::Uncertain);
+                    return ReplyState::Settled(MessageReplyEvidence::Uncertain);
                 }
                 submission_seen = true;
             }
@@ -101,7 +133,11 @@ fn reply_evidence<'a>(
             ReplyEvent::User(_) => settled = Some(MessageReplyEvidence::Uncertain),
         }
     }
-    settled
+    match settled {
+        Some(evidence) => ReplyState::Settled(evidence),
+        None if submission_seen => ReplyState::Awaiting,
+        None => ReplyState::Unobserved,
+    }
 }
 
 #[cfg(test)]
@@ -122,14 +158,22 @@ mod tests {
         let end = ReplyEvent::TurnEnd;
         let competing = ReplyEvent::User(None);
         let duplicate = ReplyEvent::User(Some("command".into()));
-        assert!(reply_evidence([&submit, &first].into_iter(), "command").is_none());
-        assert!(reply_evidence([&first, &end].into_iter(), "command").is_none());
+        assert_eq!(
+            reply_evidence([&submit, &first].into_iter(), "command"),
+            ReplyState::Awaiting,
+            "an admitted submission whose turn is still open awaits settlement"
+        );
+        assert_eq!(
+            reply_evidence([&first, &end].into_iter(), "command"),
+            ReplyState::Unobserved,
+            "a turn that never mentions the submission cannot bind it"
+        );
         assert_eq!(
             reply_evidence(
                 [&submit, &first, &last, &end, &competing].into_iter(),
                 "command"
             ),
-            Some(MessageReplyEvidence::Committed {
+            ReplyState::Settled(MessageReplyEvidence::Committed {
                 message_id: "answer".into(),
                 source_locator: "dsh:seq:4".into(),
                 projection_id: "whalerein/dsh/v1".into(),
@@ -142,7 +186,7 @@ mod tests {
         ] {
             assert_eq!(
                 reply_evidence(events.into_iter(), "command"),
-                Some(MessageReplyEvidence::Uncertain)
+                ReplyState::Settled(MessageReplyEvidence::Uncertain)
             );
         }
     }
@@ -182,7 +226,8 @@ mod tests {
         assert!(
             matches!(
                 evidence,
-                Some(MessageReplyEvidence::Committed { ref message_id, .. }) if message_id == "a1"
+                ReplyState::Settled(MessageReplyEvidence::Committed { ref message_id, .. })
+                    if message_id == "a1"
             ),
             "expected Committed(a1), got {evidence:?}"
         );

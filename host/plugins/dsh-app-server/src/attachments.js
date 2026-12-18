@@ -98,7 +98,7 @@ export function createAttachments(service, { imageBudget = 64 * 1024 * 1024, ttl
     const isImage = mediaType.startsWith('image/') || (Number.isFinite(ref.width) && Number.isFinite(ref.height))
     const entry = {
       controller, reserved: 0, total: ref.bytes, offset: 0, remaining: Buffer.alloc(0), ended: false,
-      hash: createHash('sha256'), expires: Date.now() + ttlMs,
+      pullingLimit: 0, hash: createHash('sha256'), expires: Date.now() + ttlMs,
     }
     table.set(handle, entry)
     entry.timer = setTimeout(() => { void close({ handle }, client).catch(() => {}) }, ttlMs).unref()
@@ -145,10 +145,23 @@ export function createAttachments(service, { imageBudget = 64 * 1024 * 1024, ttl
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(max_bytes) || max_bytes < 1) {
       throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
     }
-    if (entry.last?.offset === offset) return entry.last
-    if (offset !== entry.offset || entry.last?.final) throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
-    if (entry.pulling) return entry.pulling
     const limit = Math.min(max_bytes, MAX_CHUNK)
+    if (entry.last?.offset === offset) {
+      // Replay the last chunk only when the new request can still bound it.
+      // The transfer already consumed those bytes, so changing to a smaller
+      // chunk size requires reopening the handle.
+      if (entry.last.length > limit) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'retry max_bytes is smaller than the last chunk')
+      }
+      return entry.last
+    }
+    if (offset !== entry.offset || entry.last?.final) throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
+    if (entry.pulling) {
+      if (entry.pullingLimit > limit) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'max_bytes is smaller than the chunk being read')
+      }
+      return entry.pulling
+    }
 
     async function read() {
       const bytes = entry.data ? entry.data.subarray(offset, offset + limit) : await readPart(entry, limit)
@@ -172,6 +185,7 @@ export function createAttachments(service, { imageBudget = 64 * 1024 * 1024, ttl
     }
 
     try {
+      entry.pullingLimit = limit
       entry.pulling = read()
       return await entry.pulling
     } catch (error) {
@@ -181,6 +195,7 @@ export function createAttachments(service, { imageBudget = 64 * 1024 * 1024, ttl
       throw error
     } finally {
       entry.pulling = null
+      entry.pullingLimit = 0
     }
   }
 

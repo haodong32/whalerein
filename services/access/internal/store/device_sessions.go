@@ -190,14 +190,18 @@ func lockActiveDeviceSession(ctx context.Context, tx pgx.Tx, id, deviceID, works
 // ErrDeviceSessionEnded means the request's original permission is inactive.
 var ErrDeviceSessionEnded = errors.New("device session ended")
 
-// PublishDuringDeviceSession serializes forwarding with explicit revocation.
-// Standalone and legacy rows have no session scope.
+// PublishDuringDeviceSession serializes forwarding with explicit revocation and
+// rechecks that the request's recorded enrollment generation still matches the
+// live authority. Standalone and legacy rows with no session scope keep their
+// historical path.
 func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string, publish func() error) error {
 	var sessionID, authority *string
 	var hostID, deviceID string
 	var kind int
-	err := s.poolQueryRow(ctx, `SELECT device_session_id,device_session_authority,host_id,device_id,kind
-		FROM requests WHERE request_id=?1`, requestID).Scan(&sessionID, &authority, &hostID, &deviceID, &kind)
+	var enrollment int64
+	err := s.poolQueryRow(ctx, `SELECT device_session_id,device_session_authority,host_id,device_id,kind,
+		COALESCE(enrollment_generation,0) FROM requests WHERE request_id=?1`, requestID).
+		Scan(&sessionID, &authority, &hostID, &deviceID, &kind, &enrollment)
 	if err != nil {
 		return wrapRequestScan(err)
 	}
@@ -221,12 +225,16 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 		err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM external_enrollments e
 			JOIN device_sessions s ON s.workspace_id=e.workspace_id
+			LEFT JOIN grants g ON g.host_id=e.host_id AND g.device_id=?2
 			WHERE s.session_id=?1 AND e.host_id=?3
 			AND e.state='enrollment_ready' AND e.disabled_at IS NULL
 			AND NOT EXISTS (SELECT 1 FROM external_device_revocations r
 				WHERE r.host_id=e.host_id AND r.device_id=?2 AND (r.generation=0 OR r.generation=e.generation))
-			AND NOT EXISTS (SELECT 1 FROM grant_authority g
-				WHERE g.host_id=e.host_id AND g.device_id=?2 AND NOT g.active))`, *sessionID, deviceID, hostID).Scan(&granted)
+			AND NOT EXISTS (SELECT 1 FROM grant_authority ga
+				WHERE ga.host_id=e.host_id AND ga.device_id=?2 AND NOT ga.active)
+			AND (COALESCE(g.enrollment_generation, e.generation)=?4
+			     OR (?4=0 AND COALESCE(g.enrollment_generation, e.generation) IN (0,1))))`,
+			*sessionID, deviceID, hostID, enrollment).Scan(&granted)
 		if err != nil {
 			return err
 		}

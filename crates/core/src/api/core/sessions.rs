@@ -1,6 +1,23 @@
 //! Session inventory, source catalogs, detail queries, creation and forking.
 
+use std::collections::HashSet;
+
 use super::*;
+
+/// Largest page the Host serves for one session inventory read.
+const SESSION_INVENTORY_PAGE_LIMIT: u32 = 200;
+
+/// Full-inventory traversals allowed for one request.
+///
+/// The Host binds every page cursor to the exact ordered inventory it came
+/// from. Concurrent session activity changes that inventory between pages and
+/// the Host answers `snapshot_required`; Core restarts the traversal from a
+/// fresh first page. A continuously changing inventory must not retry forever,
+/// so the last attempt's error is surfaced.
+const SESSION_INVENTORY_ATTEMPTS: usize = 3;
+
+/// Pages one traversal may read before a Host is refused as non-terminating.
+const SESSION_INVENTORY_MAX_PAGES: usize = 1_000;
 
 impl Core {
     /// Reject a key whose Host this profile does not authorize before I/O.
@@ -21,13 +38,20 @@ impl Core {
 
     /// Request exactly one page of the unified session list.
     ///
-    /// This is the only listing entry point. The Host owns cross-Agent
+    /// This is the only one-page listing entry point. The Host owns cross-Agent
     /// aggregation, active-first ordering, query/cwd/archive filtering and
     /// workspace summaries; Core forwards the opaque cursor unchanged and
-    /// persists the returned page.
+    /// persists the returned page. Callers that need a complete inventory use
+    /// [`Core::list_all_sessions`], which owns the drain policy.
     pub async fn sessions_page(&self, request: &SessionListRequest) -> CoreResult<SessionList> {
         self.ensure_authorized_host(&request.host_id)?;
         let host_id = request.host_id.as_str();
+        let cursor = request
+            .cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
         let instance_id = request
             .instance_id
             .as_deref()
@@ -36,15 +60,17 @@ impl Core {
         if instance_id.is_some() {
             // A named Agent is a routed-source selector. A peer without the
             // routed contract cannot answer it; aggregate listing stays a base
-            // operation that every peer serves.
-            self.ensure_routing_version(&request.host_id).await?;
+            // operation that every peer serves. An unreachable Host still
+            // serves its cached filtered inventory for a first page, matching
+            // the base listing fallback.
+            if let Err(error) = self.ensure_routing_version(&request.host_id).await {
+                return if cursor.is_none() && session_inventory_unavailable(&error) {
+                    self.cached_session_inventory(request, error)
+                } else {
+                    Err(error)
+                };
+            }
         }
-        let cursor = request
-            .cursor
-            .as_deref()
-            .map(str::trim)
-            .filter(|cursor| !cursor.is_empty())
-            .map(str::to_owned);
         let query = request.query.trim();
         let cwd = request
             .cwd
@@ -86,24 +112,38 @@ impl Core {
                 // Persist the page. Only a single complete page that covers the
                 // whole Host inventory may replace cached membership: `complete`
                 // alone only means "no next cursor", so the final page of a
-                // multi-page listing must merge. A filtered or archive-hidden
-                // page also merges so the offline view keeps the sessions this
-                // page did not describe.
+                // multi-page listing must merge. A filtered page also merges so
+                // the offline view keeps the sessions this page did not
+                // describe. An archive-hidden page replaces the live membership
+                // but preserves cached archived rows for the offline archived
+                // view.
                 // "Full inventory" means the request describes every workspace
                 // and every search: a filtered page can never prove that a row
                 // outside its filter scope was deleted.
                 let full_inventory = query.is_empty() && cwd.is_none();
                 let cache = self.cache()?;
                 if cursor.is_none() && complete && full_inventory {
-                    match instance_id {
-                        Some(agent_id) => cache.replace_sessions_for(
+                    if request.include_archived {
+                        match instance_id {
+                            Some(agent_id) => cache.replace_sessions_for(
+                                host_id,
+                                Some(agent_id),
+                                &page.sessions,
+                                "remote",
+                                true,
+                            )?,
+                            None => {
+                                cache.replace_sessions(host_id, &page.sessions, "remote", true)?
+                            }
+                        }
+                    } else {
+                        cache.replace_sessions_preserving_archived(
                             host_id,
-                            Some(agent_id),
+                            instance_id,
                             &page.sessions,
                             "remote",
                             true,
-                        )?,
-                        None => cache.replace_sessions(host_id, &page.sessions, "remote", true)?,
+                        )?;
                     }
                 } else {
                     self.sync_service()?.store_sessions(
@@ -137,6 +177,137 @@ impl Core {
         let mut request = SessionListRequest::first_page(host_id);
         request.instance_id = instance_id.map(str::to_owned);
         self.sessions_page(&request).await
+    }
+
+    /// Read one Host's complete matching session inventory.
+    ///
+    /// This is the single listing entry point for clients that need the whole
+    /// filtered inventory rather than one page. Core owns the policy the
+    /// shells share: page-size defaults and bounds, Agent id/display-name
+    /// resolution with the offline cached-catalog fallback, draining the
+    /// Host's opaque cursor, restarting a traversal whose cursor the Host
+    /// invalidated as `snapshot_required`, and refusing a repeated cursor so a
+    /// faulty Host cannot loop. The returned list carries no continuation.
+    pub async fn list_all_sessions(
+        &self,
+        request: &SessionInventoryRequest,
+    ) -> CoreResult<SessionList> {
+        let agent_id = self.session_inventory_agent(request).await?;
+        let page_limit = session_inventory_page_limit(request.page_limit);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self
+                .drain_session_inventory(request, agent_id.as_deref(), page_limit)
+                .await
+            {
+                Ok(list) => return Ok(list),
+                // The inventory changed between pages. Restart from a fresh
+                // first page; the partial assembly is discarded so a session
+                // is never listed twice.
+                Err(error)
+                    if session_cursor_stale(&error) && attempt < SESSION_INVENTORY_ATTEMPTS =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Resolve a listing Agent selector to the stable id the Host filters by.
+    ///
+    /// Like `agent show`, `session create` and `session models`, the selector
+    /// may be a stable id or an exact unique display name. When the Host
+    /// cannot be read because it is offline, a cached catalog still resolves
+    /// the name; otherwise the selector is passed through so cached rows can
+    /// still be projected by id.
+    async fn session_inventory_agent(
+        &self,
+        request: &SessionInventoryRequest,
+    ) -> CoreResult<Option<String>> {
+        let Some(selector) = request
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(None);
+        };
+        match self.list_sources(&request.host_id).await {
+            Ok(catalog) => match catalog.resolve_agent(selector) {
+                Ok(agent) => Ok(Some(agent.agent_id.clone())),
+                Err(CoreError::NotFound(_)) => Err(CoreError::InstanceUnavailable {
+                    instance_id: selector.to_owned(),
+                }),
+                Err(error) => Err(error),
+            },
+            Err(error) if session_inventory_unavailable(&error) => {
+                let cached = self.cached_sources(&request.host_id).and_then(|catalog| {
+                    catalog
+                        .resolve_agent(selector)
+                        .ok()
+                        .map(|agent| agent.agent_id.clone())
+                });
+                Ok(Some(cached.unwrap_or_else(|| selector.to_owned())))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Walk every page of one inventory snapshot.
+    async fn drain_session_inventory(
+        &self,
+        request: &SessionInventoryRequest,
+        agent_id: Option<&str>,
+        page_limit: u32,
+    ) -> CoreResult<SessionList> {
+        let mut sessions = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > SESSION_INVENTORY_MAX_PAGES {
+                return Err(CoreError::Internal(
+                    "session inventory exceeded the page bound".into(),
+                ));
+            }
+            let page = self
+                .sessions_page(&SessionListRequest {
+                    host_id: request.host_id.clone(),
+                    instance_id: agent_id.map(str::to_owned),
+                    cursor: cursor.clone(),
+                    limit: page_limit,
+                    query: request.query.clone(),
+                    include_archived: request.include_archived,
+                    cwd: None,
+                })
+                .await?;
+            sessions.extend(page.sessions);
+            match page.next_cursor {
+                Some(next) => {
+                    // A cursor Core already produced means the Host is serving
+                    // a cycle. Stop here instead of repeating pages forever.
+                    if !visited.insert(next.clone()) {
+                        return Err(CoreError::Internal(
+                            "Host repeated the session page cursor".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                None => {
+                    return Ok(SessionList {
+                        sessions,
+                        source: page.source,
+                        complete: page.complete,
+                        next_cursor: None,
+                        archived_count: page.archived_count,
+                        workspaces: page.workspaces,
+                    })
+                }
+            }
+        }
     }
 
     /// Offline fallback: project cached rows and re-apply the page filters.
@@ -802,4 +973,25 @@ fn session_inventory_unavailable(error: &CoreError) -> bool {
         error,
         CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
     )
+}
+
+/// Bind one inventory page request to the Host's supported size.
+///
+/// The Host defaults a zero limit to 50 and clamps above 200. Core asks for the
+/// largest page so a full inventory needs the fewest round trips, and clamps a
+/// caller-provided size into the same range before sending any request.
+fn session_inventory_page_limit(requested: Option<u32>) -> u32 {
+    requested.map_or(SESSION_INVENTORY_PAGE_LIMIT, |limit| {
+        limit.clamp(1, SESSION_INVENTORY_PAGE_LIMIT)
+    })
+}
+
+/// Whether a failed page read invalidated its cursor.
+///
+/// The Host binds a cursor to the exact ordered inventory it came from, so a
+/// session change between pages makes the next read `snapshot_required`. That
+/// is the one listing failure Core recovers from; retrying a transport failure
+/// or a policy error would duplicate work or mask the real outcome.
+fn session_cursor_stale(error: &CoreError) -> bool {
+    error.code() == "snapshot_required"
 }

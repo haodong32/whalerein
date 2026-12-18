@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeSequenceStore struct {
@@ -135,6 +136,34 @@ func TestHTTPReporterRejectsAnEmptyBatch(t *testing.T) {
 	}
 	if reporter.ReportInterval() != DefaultReportInterval {
 		t.Fatalf("interval = %s", reporter.ReportInterval())
+	}
+}
+
+func TestHTTPReporterHonorsTheCloudReportIntervalHint(t *testing.T) {
+	hint := time.Duration(0)
+	reporter, err := NewHTTPReporter(HTTPReporterConfig{
+		BaseURL: "http://127.0.0.1:1", NodeID: "node-a", Token: "token",
+		Interval:           90 * time.Second,
+		ReportIntervalHint: func() time.Duration { return hint },
+		Sequence:           &fakeSequenceStore{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reporter.ReportInterval(); got != 90*time.Second {
+		t.Fatalf("interval before a hint = %s, want 1m30s", got)
+	}
+	hint = 10 * time.Second
+	if got := reporter.ReportInterval(); got != 10*time.Second {
+		t.Fatalf("near-quota interval = %s, want 10s", got)
+	}
+	hint = 2 * time.Minute
+	if got := reporter.ReportInterval(); got != 2*time.Minute {
+		t.Fatalf("relaxed interval = %s, want 2m", got)
+	}
+	hint = 0
+	if got := reporter.ReportInterval(); got != 90*time.Second {
+		t.Fatalf("interval without a hint = %s, want configured 1m30s", got)
 	}
 }
 

@@ -30,6 +30,10 @@ fn main() {
     let bytes = std::fs::read(&descriptor).expect("read descriptor");
     pbjson_build::Builder::new()
         .btree_map(["."])
+        // The wire contract is additive: a reader ignores unknown proto3 JSON
+        // field names, matching proto/v1/bindings/rust/build.rs. Unknown enum
+        // values still fail during deserialization.
+        .ignore_unknown_fields()
         .register_descriptors(&bytes)
         .expect("register descriptors")
         .build(&[".whalerein.v1"])

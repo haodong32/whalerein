@@ -24,10 +24,19 @@ The raw address never appears in the Access logs.
 Table growth follows unique control commands, not payloads.
 
 ```sql
-SELECT (page_count * page_size) AS table_and_index_bytes,
+SELECT (SELECT COALESCE(SUM(pgsize), 0) FROM dbstat
+        WHERE name = 'requests'
+           OR name IN (SELECT name FROM sqlite_master
+                       WHERE type = 'index' AND tbl_name = 'requests'))
+           AS table_and_index_bytes,
        count(*) FILTER (WHERE command_id <> '') AS command_rows,
        count(*) FILTER (WHERE command_id = '') AS bodyless_query_rows,
        count(*) FILTER (WHERE request_body <> x'' OR result_body <> x'') AS rows_with_bodies,
        count(*) FILTER (WHERE client_lease_state = 'expired') AS expired_client_leases
 FROM requests;
 ```
+
+`dbstat` reports the allocated page bytes of the `requests` table and its
+indexes. If the operator's SQLite build omits the optional `dbstat` virtual
+table, `PRAGMA page_count` and `PRAGMA page_size` report whole-database bytes
+instead.

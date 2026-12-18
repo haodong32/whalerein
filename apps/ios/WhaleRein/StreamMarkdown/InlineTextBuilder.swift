@@ -9,12 +9,22 @@
 import SwiftUI
 import WhaleReinMobile
 
+/// A link that was actually attached to a rendered inline run. Only links the
+/// IR marks as allowed appear here; disallowed links stay inert plain text.
+struct StreamMarkdownInlineLink: Equatable {
+    let text: String
+    let url: URL
+}
+
 /// Rendered inline content plus its accessibility projection.
 struct StreamMarkdownInlineText {
     let text: Text
     /// Non-nil only when the content contains math: the whole accessible string
     /// with formulas spelled as raw LaTeX.
     let accessibilityText: String?
+    /// Interactive links applied while building `text`, in document order.
+    /// Exposed so tests can verify link policy without hosting SwiftUI views.
+    let links: [StreamMarkdownInlineLink]
 
     var containsMath: Bool { accessibilityText != nil }
 }
@@ -35,11 +45,14 @@ enum InlineTextBuilder {
         var accessible = ""
         var containsMath = false
         var lastCharacter: Character?
+        var links: [StreamMarkdownInlineLink] = []
 
         for (index, span) in spans.enumerated() {
             switch span.kind {
             case .text(let value):
-                text = text + styled(spanText(value, span: span, theme: theme, inlineCode: false), style: span.style)
+                let run = styledRun(value, span: span, theme: theme, inlineCode: false)
+                text = text + styled(run.text, style: span.style)
+                if let link = run.link { links.append(link) }
                 accessible += value
                 lastCharacter = value.last ?? lastCharacter
             case .softBreak:
@@ -56,19 +69,37 @@ enum InlineTextBuilder {
                 accessible += "\n"
                 lastCharacter = "\n"
             case .code(let value):
-                text = text + styled(spanText(value, span: span, theme: theme, inlineCode: true), style: span.style)
+                let run = styledRun(value, span: span, theme: theme, inlineCode: true)
+                text = text + styled(run.text, style: span.style)
+                if let link = run.link { links.append(link) }
                 accessible += value
                 lastCharacter = value.last ?? lastCharacter
             case .math(let latex):
                 containsMath = true
                 accessible += latex
-                text = text + math(latex, span: span, theme: theme, configuration: configuration, baseFontSize: baseFontSize)
+                let run = math(
+                    latex,
+                    span: span,
+                    theme: theme,
+                    configuration: configuration,
+                    baseFontSize: baseFontSize
+                )
+                text = text + run.text
+                if let link = run.link { links.append(link) }
                 lastCharacter = latex.last ?? lastCharacter
             case .image(let alt, _):
                 // Remote images are never fetched; the alt text is the whole
                 // rendering contract for an image span.
                 let altText = alt.isEmpty ? configuration.copy.image : alt
-                text = text + styled(Text(verbatim: altText).font(theme.imagePlaceholderFont), style: span.style)
+                let run = styledRun(
+                    altText,
+                    span: span,
+                    theme: theme,
+                    inlineCode: false,
+                    font: theme.imagePlaceholderFont
+                )
+                text = text + styled(run.text, style: span.style)
+                if let link = run.link { links.append(link) }
                 accessible += altText
                 lastCharacter = altText.last ?? lastCharacter
             case .footnoteRef(let label):
@@ -81,7 +112,8 @@ enum InlineTextBuilder {
         }
         return StreamMarkdownInlineText(
             text: text,
-            accessibilityText: containsMath ? accessible : nil
+            accessibilityText: containsMath ? accessible : nil,
+            links: links
         )
     }
 
@@ -109,45 +141,63 @@ enum InlineTextBuilder {
         theme: StreamMarkdownTheme,
         configuration: StreamMarkdownConfiguration,
         baseFontSize: CGFloat
-    ) -> Text {
-        if !latex.isEmpty,
+    ) -> (text: Text, link: StreamMarkdownInlineLink?) {
+        // An image-backed `Text(Image)` cannot carry a link. When the IR
+        // allows one, keep the formula interactive by falling back to the
+        // linked LaTeX text instead of silently dropping the link.
+        if allowedLinkURL(for: span) == nil,
+           !latex.isEmpty,
            let renderer = configuration.mathRenderer,
            let formula = renderer.inlineFormula(for: latex, fontSize: baseFontSize) {
             // `Text(Image)` aligns the image bottom with the text baseline; use
             // the typesetter's exact descent so superscripts and fractions sit
             // squarely on the surrounding baseline.
-            return Text(Image(uiImage: formula.image)).baselineOffset(-formula.descent)
+            return (Text(Image(uiImage: formula.image)).baselineOffset(-formula.descent), nil)
         }
-        return styled(
-            Text(verbatim: latex.isEmpty ? " " : latex).font(theme.inlineMathFallbackFont),
-            style: span.style
+        let run = styledRun(
+            latex.isEmpty ? " " : latex,
+            span: span,
+            theme: theme,
+            inlineCode: false,
+            font: theme.inlineMathFallbackFont
         )
+        return (styled(run.text, style: span.style), run.link)
+    }
+
+    private static func allowedLinkURL(for span: MarkdownInlineSpan) -> URL? {
+        span.link.flatMap { link in
+            link.allowed ? URL(string: link.url) : nil
+        }
     }
 
     /// Builds one styled run. A link becomes interactive only when the IR marks
     /// it allowed, which is the Rust-side scheme allow-list; every other span
     /// stays plain text that cannot open a URL.
-    private static func spanText(
+    private static func styledRun(
         _ value: String,
         span: MarkdownInlineSpan,
         theme: StreamMarkdownTheme,
-        inlineCode: Bool
-    ) -> Text {
-        let url = span.link.flatMap { link in
-            link.allowed ? URL(string: link.url) : nil
+        inlineCode: Bool,
+        font: Font? = nil
+    ) -> (text: Text, link: StreamMarkdownInlineLink?) {
+        let url = allowedLinkURL(for: span)
+        guard inlineCode || url != nil || font != nil else {
+            return (Text(verbatim: value), nil)
         }
-        guard inlineCode || url != nil else { return Text(verbatim: value) }
         var attributed = AttributedString(value)
         if inlineCode {
-            attributed.font = theme.inlineCodeFont
+            attributed.font = font ?? theme.inlineCodeFont
             attributed.foregroundColor = theme.label
             attributed.backgroundColor = theme.inlineCodeBackground
+        } else if let font {
+            attributed.font = font
         }
         if let url {
             attributed.link = url
             if !inlineCode { attributed.foregroundColor = theme.linkColor }
         }
-        return Text(attributed)
+        let link = url.map { StreamMarkdownInlineLink(text: value, url: $0) }
+        return (Text(attributed), link)
     }
 
     private static func styled(_ text: Text, style: MarkdownInlineStyle) -> Text {

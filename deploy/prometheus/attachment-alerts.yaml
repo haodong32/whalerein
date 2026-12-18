@@ -19,7 +19,7 @@ groups:
     rules:
       - alert: WhaleReinAttachmentVerifyFailures
         expr: |
-          sum(rate(whalerein_relay_attachment_verifications_total{result=~"missing|error"}[5m])) > 0.05
+          sum(rate(whalerein_relay_attachment_verifications_total{result!="found"}[5m])) > 0.05
         for: 10m
         labels:
           severity: warning
@@ -29,14 +29,16 @@ groups:
           description: >-
             Access reports more than 0.05 attachment verify failures per second
             for 10 minutes. A "missing" result means a committed provider object
-            disappeared; the Host should re-materialize it. Sustained failures
-            usually mean bucket policy, credentials, retention or provider
-            deletion outside WhaleRein.
+            disappeared; the Host should re-materialize it. "conflict",
+            "mismatch" and "unverifiable" results mean the provider copy no
+            longer proves the committed length and digest. Sustained failures
+            usually mean bucket policy, credentials, retention, corruption or
+            provider deletion outside WhaleRein.
           runbook_url: docs/operations/attachments.md
 
       - alert: WhaleReinAttachmentVerifyFailureRatio
         expr: |
-          sum(rate(whalerein_relay_attachment_verifications_total{result=~"missing|error"}[10m]))
+          sum(rate(whalerein_relay_attachment_verifications_total{result!="found"}[10m]))
           /
           clamp_min(sum(rate(whalerein_relay_attachment_verifications_total[10m])), 1e-9)
           > 0.2

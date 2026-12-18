@@ -38,8 +38,8 @@ remaining count after disconnecting one watcher.
 # provenance.
 tests/e2e/attachment-cos/run.sh --self-test
 
-# Validate every services/access/config.example.yaml replacement and fixture without
-# building or starting anything.
+# Validate every services/access/config.example.yaml replacement, the active
+# client-reference binding and fixtures without building or starting anything.
 tests/e2e/attachment-cos/run.sh --dry-run --backend files
 
 # Local lifecycle without cloud credentials (files backend).
@@ -169,6 +169,10 @@ asserted.
   listens in a short, private runtime directory shared with the Host fixture.
 - The fixture uses DSH Web's native upload API to seed attachment contents.
   The Host reads the committed attachments through DSH App Server.
+- The harness renders `http.client_reference` enabled with the generated
+  `WHALEREIN_CLIENT_REF_KEY`, so Access HTTP request records carry windowed
+  `client_ref` pseudonyms rather than client addresses. `--dry-run` asserts
+  that the rendered configuration binds the key and the `monthly` window.
 - A single run-wide watchdog enforces `WHALEREIN_E2E_TOTAL_TIMEOUT` and marks a
   timeout as a failure even if a wait is stuck.
 - A fresh `WORK_DIR` is required (the harness refuses an existing Access DB).

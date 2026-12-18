@@ -85,8 +85,56 @@ fn binary_readers_skip_unknown_tags() {
     let bytes = hex_decode(entry["hex"].as_str().expect("hex"));
     let request =
         whalerein_proto::HostRequest::decode(bytes.as_slice()).expect("unknown tags are additive");
-    assert_eq!(request.request_id, "req-1");
-    assert_eq!(request.protocol_version, 0);
+    // Only the request identity is known. If this vector reuses a known tag
+    // (for example HostRequest.relay_version = 15), a subset assertion still
+    // passes while the unknown-tag rule stops being exercised.
+    assert_eq!(
+        request,
+        whalerein_proto::HostRequest {
+            request_id: "req-1".into(),
+            ..Default::default()
+        },
+        "binary-unknown-tag-is-ignored must carry only an unknown tag"
+    );
+}
+
+#[test]
+fn canonical_wire_vectors_use_the_current_relay_epoch() {
+    fn inspect(value: &Value, case_id: &str, seen: &mut usize) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    if key == "relayVersion" || key == "relay_version" {
+                        *seen += 1;
+                        assert_eq!(
+                            item.as_u64(),
+                            Some(6),
+                            "{case_id}.{key} must use relay epoch 6"
+                        );
+                    }
+                    inspect(item, case_id, seen);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    inspect(item, case_id, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fixture = read_json("tests/fixtures/proto/messages.json");
+    let messages = fixture["messages"].as_array().expect("messages");
+    let mut seen = 0;
+    for entry in messages {
+        let case_id = entry["caseId"].as_str().expect("caseId");
+        inspect(&entry["json"], case_id, &mut seen);
+    }
+    assert!(
+        seen > 0,
+        "canonical vectors must exercise an advertised relay epoch"
+    );
 }
 
 #[test]
@@ -319,6 +367,48 @@ fn schema_baseline_rejects_removals_reuse_and_type_changes() {
 }
 
 #[test]
+fn retired_attachment_tags_stay_reserved() {
+    // The attachment Pull/Close payloads were removed, but the schema
+    // compatibility baseline only records live fields, so it cannot notice a
+    // later field that takes tag 321 or 322 again. Declare those tags and names
+    // reserved so neither an old writer nor a new field can silently reuse
+    // them.
+    let schema = descriptor_schema();
+    let retired = [
+        ("RequestPayload", ["pull_attachment", "close_attachment"]),
+        (
+            "ResponsePayload",
+            ["attachment_part", "close_attachment_result"],
+        ),
+    ];
+    for (message, names) in retired {
+        let fields = schema
+            .messages
+            .get(message)
+            .unwrap_or_else(|| panic!("missing message {message}"));
+        for tag in [321, 322] {
+            assert!(
+                !fields.iter().any(|field| field.number == tag),
+                "{message} reuses retired tag {tag}"
+            );
+            let covered = schema.reserved.get(message).is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|(start, end)| *start <= tag && tag < *end)
+            });
+            assert!(covered, "{message} must reserve retired tag {tag}");
+        }
+        let reserved_names = schema.reserved_names.get(message);
+        for name in names {
+            assert!(
+                reserved_names.is_some_and(|reserved| reserved.iter().any(|entry| entry == name)),
+                "{message} must reserve retired field name {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn contract_surface_snapshot_matches_schema_wire_and_harness_contract() {
     let surface = read_json("proto/v1/compat/surface.json");
     assert_eq!(
@@ -457,6 +547,9 @@ struct FieldSchema {
 struct Schema {
     messages: BTreeMap<String, Vec<FieldSchema>>,
     enums: BTreeMap<String, Vec<(String, i32)>>,
+    /// Inclusive-start, exclusive-end tag ranges declared by each message.
+    reserved: BTreeMap<String, Vec<(i32, i32)>>,
+    reserved_names: BTreeMap<String, Vec<String>>,
 }
 
 struct Baseline {
@@ -829,10 +922,10 @@ fn expanded_conversation_attachment_and_transport_shapes_are_typed() {
             transfer_timeout_ms: 120_000,
         }),
         connection_generation: 3,
-        relay_version: 4,
+        relay_version: 6,
     };
     assert_eq!(advertisement.connection_generation, 3);
-    assert_eq!(advertisement.relay_version, 4);
+    assert_eq!(advertisement.relay_version, 6);
     assert!(advertisement.budget.is_some());
 }
 
@@ -878,6 +971,17 @@ fn descriptor_schema() -> Schema {
                     }
                 })
                 .collect();
+            schema.reserved.insert(
+                name.clone(),
+                message
+                    .reserved_range
+                    .iter()
+                    .map(|range| (range.start.unwrap_or(0), range.end.unwrap_or(0)))
+                    .collect(),
+            );
+            schema
+                .reserved_names
+                .insert(name.clone(), message.reserved_name.to_vec());
             schema.messages.insert(name, fields);
         }
         for enumeration in &file.enum_type {

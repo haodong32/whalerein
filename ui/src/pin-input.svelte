@@ -16,7 +16,11 @@
 </script>
 
 <PinInput.Root bind:value {disabled} {maxlength} {onComplete} aria-label={label} class="wr-pin">
-  {#snippet children({ cells })}{#each cells as cell}<PinInput.Cell {cell} class="wr-pin-cell">
+  {#snippet children({ cells })}{#each cells as cell}<PinInput.Cell
+        {cell}
+        class="wr-pin-cell"
+        aria-hidden="true"
+      >
         {#if cell.char}
           {cell.char}
         {:else if cell.hasFakeCaret}

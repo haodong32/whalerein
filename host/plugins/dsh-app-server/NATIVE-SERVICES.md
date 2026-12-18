@@ -11,10 +11,10 @@ different wire contract.
 
 | App server operation | Verified native signature and adaptation |
 | --- | --- |
-| Session list | `list({}, signal)` returns `{ items }` in activity order. Apply the page limit and a server cursor to that inventory. |
-| Create | `create({ sessionId?, cwd?, workspaceId?, agentPreset? })` returns `{ sessionId, agentPreset? }`. Native create may reuse the requested blank session. When available, `workspaceRegistry.get(workspaceId)` and `agentPresets.resolve(agentPreset)` establish explicit missing-placement errors before the mutation starts. |
+| Session list | `list({}, signal)` returns `{ items }` in activity order. Apply the page limit and a server cursor to that inventory. Mark every row with `archived` from `workspaceRegistry.archivedSessionIds`; a missing or unreadable registry reports `false` and archived Sessions stay listed. Omit `origin: 'subagent'` and `origin: 'side'` rows from the top-level directory inventory, matching DSH's Session tree; ordinary and `rewind` rows stay listed. Summary rows fall back to the native row's `running` flag when a live state read fails or is unavailable. |
+| Create | `create({ sessionId?, cwd?, workspaceId?, agentPreset? })` returns `{ sessionId, agentPreset? }`. Native create may reuse the requested blank session. When available, `workspaceRegistry.get(workspaceId)` and `agentPresets.resolve(agentPreset)` establish explicit missing-placement errors before the mutation starts. The preferred-ID inventory probe is advisory: a failed lookup or its 5-second timeout leaves `disposition: 'accepted'` and never blocks creation. |
 | Fork | `fork({ sessionId, atSeq?, allowMigration? })` returns `{ sessionId }`. |
-| State | `state({ sessionId }, signal)` returns cursor, active, running, queue, and pendingInput without starting an Agent. |
+| State | `state({ sessionId }, signal)` returns cursor, active, running, queue, and pendingInput without starting an Agent. DSH 0.3 exposes no `turnId`; `expected_turn` checks read `turn/start` events instead. |
 | History | `events({ address: { kind: 'session', sessionId }, throughSeq?, beforeSeq?, maxMessages? }, signal)` returns a chronological page of `{ type: 'event', event }` records and `{ cursor, hasMore }`. Pin the first page's `cursor` as the cut for earlier pages. The App Server accepts `through_seq` for a read pinned to the watch cut, reports that cut as `head_seq`, and uses a separate opaque cursor for the next older page. An adapter that discards extra projected rows can resume with an exclusive `before_seq` at the same `through_seq`, without advancing past the discarded rows. |
 | Watch | `follow({ address, maxMessages?, assistantStream: true }, signal)` yields one snapshot with a durable `cursor`, then native event or assistant-stream frames. Each subscription owns its own abort signal. The native runtime does not accept a follow-from-sequence argument. Validate requested resumption against the opening snapshot and signal a gap if it cannot cover that range. |
 | Send | `prompt({ sessionId, requestId, mode, content }, signal)` validates input, records the caller's request ID on the message, and returns `{ accepted: true }` after admission. The method accepts native text and image content parts. |
@@ -25,6 +25,33 @@ different wire contract.
 | Approval | The `approval/request` waterfall takes `(request, next)`. `request` supplies `agent.session`, `toolName`, `callId`, `reason`, and `signal`. Native `approval.request(request)` appends `approval/asked` before calling the waterfall and `approval/decided` afterward. A remote one-time approval returns `allowed-once`. A rejection returns `rejected`. |
 | Question | `user-questions/request(request, next)` exposes the open request, with optional `wait: { callId, timed }`. `userQuestions.attachWait(agent, callId, signal)` yields the remaining duration for a timed foreground question. `projections({ sessionId }, signal).values.userQuestions` supplies unresolved continued calls and committed answers. `userQuestions.answer(agent, callId, { answers })` returns whether the reply entered the live root inbox. The cancellation RPC applies to an open request. Continued questions remain in the native inbox. |
 | Attachment | `attachments.readImage(ref, signal?)` returns a stored reference and `Uint8Array` bytes. `attachments.readFileStream(ref, signal?)` returns an `AsyncIterable<Uint8Array>`. Images use the durable `attachmentId`, media type, byte size, width and height. Files use `attachmentId`, name and byte size. |
+
+## Error mapping
+
+DSH 0.3 reports definite request rejections with native codes. The App Server
+maps them to protocol codes so callers do not mistake a definite refusal for
+an uncertain native outcome:
+
+- Creation placement and preset lookup errors that can also occur while
+  mounting the preset after the Session header is written stay `unavailable`;
+  only the pre-call preflight proves them before the write.
+  `agent-preset/no-default`, `agent-preset/conflict`, `session/conflict` and
+  `session/agent-busy` are definite for creation.
+- Outside creation, `agent-preset/not-found`, `invalid`, `no-default` and
+  `conflict` map to `invalid_params`, while `agent-preset/locked` maps to
+  `guard_mismatch`.
+- `session/conflict`, `session/agent-busy`, `session/writer-held`,
+  `session/steer-unavailable` and `session/fork-unavailable` map to
+  `guard_mismatch`; `session/migration-required` maps to `already_resolved`;
+  `session/not-found`, `session/queue-item-not-found` and
+  `subagent/not-found` map to `not_found`; `session/model-unavailable`,
+  `session/attachment-invalid`, `session/invalid-time-zone` and
+  `session/title-invalid` map to `invalid_params`; `subagent/unauthorized`
+  maps to `unauthorized`.
+- `gateway/internal`, `gateway/cancelled`, `session/workspace-attach-failed`,
+  read-only availability failures and nested create/setup errors remain
+  `unavailable` because they do not prove that a mutation did not happen or
+  that a read can recover.
 
 The declarations and runtime bodies in `@deepseek-ai/dsh-user-questions`,
 `@deepseek-ai/dsh-user-approval`, and `@deepseek-ai/dsh-attachment` provide

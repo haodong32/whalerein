@@ -427,6 +427,26 @@ async fn an_unnamed_image_uses_a_media_derived_default_file_name() {
 }
 
 #[tokio::test]
+async fn metadata_and_download_treat_a_whitespace_only_suggestion_as_absent() {
+    let (directory, core, access) = paired().await;
+    let bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+    let mut object = attachment("session-1", "attachment-1", "   ", bytes.clone());
+    object.media_type = "image/png".into();
+    access.host.lock().unwrap().put_attachment(object);
+    let descriptor = core.attachment_metadata(&reference()).await.unwrap();
+    assert_eq!(descriptor.name, "attachment.png");
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let outcome = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(outcome.name, "attachment.png");
+    assert_eq!(outcome.path, destination.join("attachment.png"));
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn streams_a_multi_frame_object_into_the_verified_final_file() {
     let (directory, core, access) = paired().await;
     let bytes = (0..(2 * 1024 * 1024 + 31))
@@ -1384,4 +1404,184 @@ async fn metadata_for_a_foreign_or_missing_reference_fails_typed() {
     );
     let error = core.attachment_metadata(&missing).await.unwrap_err();
     assert_eq!(error.code(), "not_found");
+}
+
+#[tokio::test]
+async fn metadata_rejects_policy_relations_that_a_download_rejects() {
+    let (directory, core, access) = paired().await;
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    // The fake Host permits the open (bytes fit its total) but reports a chunk
+    // bound above that total. A download rejects this relation at admission;
+    // metadata must not report the same record as available.
+    let mut object = attachment(
+        "session-1",
+        "attachment-1",
+        "report.pdf",
+        b"payload".to_vec(),
+    );
+    object.policy.max_total_bytes = 16;
+    object.policy.max_chunk_bytes = 32;
+    access.host.lock().unwrap().put_attachment(object);
+    let error = core.attachment_metadata(&reference()).await.unwrap_err();
+    assert_eq!(error.code(), "security_error");
+    let download_error = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(download_error.code(), "security_error");
+    assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+
+    let mut object = attachment(
+        "session-1",
+        "attachment-1",
+        "report.pdf",
+        b"payload".to_vec(),
+    );
+    object.policy.idle_timeout_ms = 120_000;
+    object.policy.overall_timeout_ms = 120_000;
+    access.host.lock().unwrap().put_attachment(object);
+    let error = core.attachment_metadata(&reference()).await.unwrap_err();
+    assert_eq!(error.code(), "security_error");
+    let download_error = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(download_error.code(), "security_error");
+    assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+}
+
+#[tokio::test]
+async fn metadata_and_download_reject_the_same_unsafe_or_oversize_suggestions() {
+    let (directory, core, access) = paired().await;
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let cases = vec![
+        ("oversize", "x".repeat(MAX_FILENAME_BYTES + 1)),
+        ("reserved", "CON".to_owned()),
+        ("reserved-with-extension", "lpt1.log".to_owned()),
+        ("control", "report\u{7}.pdf".to_owned()),
+        ("bidi", "report\u{202e}.pdf".to_owned()),
+        ("traversal", "../escape.bin".to_owned()),
+        ("absolute", "/etc/passwd".to_owned()),
+        ("drive", "C:\\Windows\\x.txt".to_owned()),
+        ("colon", "report:stream.txt".to_owned()),
+        ("trailing-dot", "trailing.".to_owned()),
+        ("trailing-space", "trailing ".to_owned()),
+    ];
+    let mut accepted = Vec::new();
+    for (case, name) in cases {
+        access.host.lock().unwrap().put_attachment(attachment(
+            "session-1",
+            "attachment-1",
+            &name,
+            b"data".to_vec(),
+        ));
+        match core.attachment_metadata(&reference()).await {
+            Ok(descriptor) => accepted.push(format!("{case}: {name:?} -> {:?}", descriptor.name)),
+            Err(error) => assert_eq!(
+                error.code(),
+                "invalid_argument",
+                "{case}: metadata must reject {name:?} with the download error: {error:?}"
+            ),
+        }
+        let download_error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            download_error.code(),
+            "invalid_argument",
+            "{case}: download must reject {name:?}: {download_error:?}"
+        );
+        assert!(
+            files(&destination).is_empty(),
+            "{case}: no file may be published"
+        );
+        no_staging(&destination);
+    }
+    assert!(
+        accepted.is_empty(),
+        "metadata must not advertise a name a download rejects: {accepted:?}"
+    );
+    assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+}
+
+#[tokio::test]
+async fn metadata_and_download_resolve_separator_suggestions_to_the_same_safe_name() {
+    let (directory, core, access) = paired().await;
+    let cases = [
+        ("nested/report.pdf", "report.pdf"),
+        ("a/b\\c.png", "c.png"),
+        ("./report.pdf", "report.pdf"),
+    ];
+    let mut mismatches = Vec::new();
+    for (index, (suggestion, expected)) in cases.into_iter().enumerate() {
+        access.host.lock().unwrap().put_attachment(attachment(
+            "session-1",
+            "attachment-1",
+            suggestion,
+            vec![b'x'; index + 1],
+        ));
+        let descriptor = core.attachment_metadata(&reference()).await.unwrap();
+        if descriptor.name != expected {
+            mismatches.push(format!(
+                "{suggestion:?}: metadata reported {:?}, download saves {expected:?}",
+                descriptor.name
+            ));
+        }
+        assert!(descriptor.available);
+        let destination = directory.path().join(format!("downloads-{index}"));
+        std::fs::create_dir(&destination).unwrap();
+        let outcome = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.name, expected,
+            "{suggestion:?} must save the safe final component"
+        );
+        assert_eq!(outcome.path, destination.join(expected));
+        assert_eq!(files(&destination), vec![expected.to_owned()]);
+    }
+    assert!(
+        mismatches.is_empty(),
+        "metadata must report the safe name a download saves: {mismatches:?}"
+    );
+}
+
+#[tokio::test]
+async fn metadata_and_download_preserve_benign_unicode_and_maximum_length_names() {
+    let (directory, core, access) = paired().await;
+    let cases = vec![
+        "写真.png".to_owned(),
+        "附件-📎.pdf".to_owned(),
+        "release (final) [v2].bin".to_owned(),
+        format!("{}.txt", "a".repeat(MAX_FILENAME_BYTES - 4)),
+    ];
+    for (index, name) in cases.into_iter().enumerate() {
+        access.host.lock().unwrap().put_attachment(attachment(
+            "session-1",
+            "attachment-1",
+            &name,
+            vec![b'x'; index + 1],
+        ));
+        let descriptor = core.attachment_metadata(&reference()).await.unwrap();
+        assert_eq!(descriptor.name, name);
+        assert!(descriptor.available);
+        let destination = directory.path().join(format!("downloads-{index}"));
+        std::fs::create_dir(&destination).unwrap();
+        let outcome = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.name, name);
+        assert_eq!(descriptor.name, outcome.name);
+        assert_eq!(outcome.path, destination.join(&name));
+        assert_eq!(std::fs::read(&outcome.path).unwrap().len(), index + 1);
+    }
 }

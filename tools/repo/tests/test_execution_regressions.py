@@ -9,6 +9,7 @@ from conftest import FakeRunner, ok
 from repo.output import Output
 from repo.process import Runner
 from repo.projects import Project
+from repo.reports.model import summary
 from repo.runners import go, node, rust
 
 
@@ -311,3 +312,135 @@ def test_node_qualified_selector_pattern_requires_name_prefix():
     assert not re.search(node.name_pattern("parent~1", anchored=True), "other parent/child")
     assert not re.search(node.name_pattern("1child", anchored=True), "/child")
     assert not re.search(node.name_pattern("~x"), "literal ~x")
+
+
+def test_go_selected_case_not_yet_observed_when_cancelled_remains_not_run(tmp_path):
+    inventory = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"Package": "sample/pkg", "Action": "output", "Output": "TestObserved\n"},
+            {"Package": "sample/pkg", "Action": "output", "Output": "TestPending\n"},
+            {"Package": "sample/pkg", "Action": "pass"},
+        )
+    )
+    interrupted = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"Package": "sample/pkg", "Action": "run", "Test": "TestObserved"},
+            {"Package": "sample/pkg", "Action": "pass", "Test": "TestObserved"},
+        )
+    )
+    runner = FakeRunner(responses=[ok(inventory), ok(interrupted, returncode=130)])
+    project = Project("sample", "go", tmp_path, tmp_path / "go.mod", tmp_path)
+
+    scope = go.collect(project, runner, True, only="Test")
+
+    assert scope["exit_code"] == 130
+    assert scope["completeness"] == "incomplete"
+    assert {case["id"]: case["status"] for case in scope["tests"]} == {
+        "sample/pkg::TestObserved": "passed",
+        "sample/pkg::TestPending": "not_run",
+    }
+
+
+def test_go_selected_package_build_failure_keeps_known_case_not_run(tmp_path):
+    inventory = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"Package": "sample/pkg", "Action": "output", "Output": "TestChosen\n"},
+            {"Package": "sample/pkg", "Action": "pass"},
+        )
+    )
+    build_failure = "\n".join(
+        json.dumps(event)
+        for event in (
+            {
+                "ImportPath": "sample/pkg [sample/pkg.test]",
+                "Action": "build-output",
+                "Output": "# sample/pkg\nundefined: helper\n",
+            },
+            {"ImportPath": "sample/pkg [sample/pkg.test]", "Action": "build-fail"},
+            {"Package": "sample/pkg", "Action": "start"},
+            {
+                "Package": "sample/pkg",
+                "Action": "fail",
+                "FailedBuild": "sample/pkg [sample/pkg.test]",
+            },
+        )
+    )
+    runner = FakeRunner(
+        responses=[ok(inventory), ok(build_failure, returncode=1, stderr="undefined: helper")]
+    )
+    project = Project("sample", "go", tmp_path, tmp_path / "go.mod", tmp_path)
+
+    scope = go.collect(project, runner, True, only="TestChosen")
+
+    assert scope["exit_code"] == 1
+    assert scope["completeness"] == "incomplete"
+    assert scope["tests"] == [{"id": "sample/pkg::TestChosen", "status": "not_run"}]
+    assert scope["errors"]
+
+
+def test_go_package_build_failure_marks_inventory_incomplete(tmp_path):
+    output = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"Package": "sample/ok", "Action": "start"},
+            {"Package": "sample/ok", "Action": "run", "Test": "TestOne"},
+            {"Package": "sample/ok", "Action": "pass", "Test": "TestOne"},
+            {"Package": "sample/ok", "Action": "pass"},
+            {
+                "ImportPath": "sample/broken [sample/broken.test]",
+                "Action": "build-output",
+                "Output": "# sample/broken\nundefined: helper\n",
+            },
+            {"ImportPath": "sample/broken [sample/broken.test]", "Action": "build-fail"},
+            {"Package": "sample/broken", "Action": "start"},
+            {
+                "Package": "sample/broken",
+                "Action": "fail",
+                "FailedBuild": "sample/broken [sample/broken.test]",
+            },
+        )
+    )
+    runner = FakeRunner(default_returncode=1, default_stdout=output)
+    project = Project("sample", "go", tmp_path, tmp_path / "go.mod", tmp_path)
+
+    scope = go.collect(project, runner, True)
+
+    assert scope["exit_code"] == 1
+    assert scope["completeness"] == "incomplete"
+    assert scope["tests"] == [{"id": "sample/ok::TestOne", "status": "passed"}]
+    assert scope["errors"]
+    # An incomplete inventory must not assert a total case count.
+    assert (
+        summary([{"suite_id": "unit:sample", "project": "sample", **scope}])["total_cases"] is None
+    )
+
+
+def test_go_listing_build_failure_marks_inventory_incomplete(tmp_path):
+    output = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"Package": "sample/ok", "Action": "output", "Output": "TestOne\n"},
+            {"Package": "sample/ok", "Action": "pass"},
+            {
+                "ImportPath": "sample/broken [sample/broken.test]",
+                "Action": "build-fail",
+            },
+            {"Package": "sample/broken", "Action": "start"},
+            {
+                "Package": "sample/broken",
+                "Action": "fail",
+                "FailedBuild": "sample/broken [sample/broken.test]",
+            },
+        )
+    )
+    runner = FakeRunner(default_returncode=1, default_stdout=output)
+    project = Project("sample", "go", tmp_path, tmp_path / "go.mod", tmp_path)
+
+    scope = go.collect(project, runner, False)
+
+    assert scope["exit_code"] == 1
+    assert scope["completeness"] == "incomplete"
+    assert scope["tests"] == [{"id": "sample/ok::TestOne", "status": "not_run"}]

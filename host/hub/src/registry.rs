@@ -285,6 +285,18 @@ impl Registry {
         Ok(rows)
     }
 
+    /// Checked instances and the authority catalog generation they belong to,
+    /// read as one snapshot and ordered by label.
+    pub fn checked_snapshot(&self, authority: &AuthorityId) -> HubResult<(u64, Vec<InstanceRow>)> {
+        let (generation, mut rows) = self.store.catalog_snapshot(authority.as_str())?;
+        rows.sort_by(|left, right| {
+            left.label
+                .cmp(&right.label)
+                .then_with(|| left.public_id.cmp(&right.public_id))
+        });
+        Ok((generation, rows))
+    }
+
     /// Change the checked set and advance the visibility generation.
     pub fn set_checked(
         &self,
@@ -368,6 +380,18 @@ impl Registry {
         public_id: &str,
     ) -> HubResult<Option<Arc<AttachedInstance>>> {
         let row = self.instance_row(authority, public_id)?;
+        self.live_for_row(authority, &row)
+    }
+
+    /// Live connection for an already-loaded row.
+    ///
+    /// Catalog projection uses the row from its snapshot, so presence agrees
+    /// with the availability and generation reported in the same catalog.
+    pub fn live_for_row(
+        &self,
+        authority: &AuthorityId,
+        row: &InstanceRow,
+    ) -> HubResult<Option<Arc<AttachedInstance>>> {
         if !matches!(row.availability, Availability::Online | Availability::Stale) {
             return Ok(None);
         }
@@ -375,7 +399,7 @@ impl Registry {
         Ok(
             match guard
                 .get(authority)
-                .and_then(|scope| scope.get(public_id))
+                .and_then(|scope| scope.get(&row.public_id))
                 .map(Vec::as_slice)
             {
                 Some([entry]) if entry.attached.identity.incarnation == row.incarnation => {
@@ -762,6 +786,9 @@ mod tests {
             .unwrap();
         assert_eq!(conflict.public_id, first.public_id);
         assert_eq!(conflict.availability, Availability::Conflict);
+        let conflict_catalog = registry.checked_snapshot(&authority).unwrap();
+        assert_eq!(conflict_catalog.1.len(), 1);
+        assert_eq!(conflict_catalog.1[0].availability, Availability::Conflict);
 
         alive_a.store(false, Ordering::SeqCst);
         alive_b.store(false, Ordering::SeqCst);
@@ -774,6 +801,77 @@ mod tests {
         assert!(offline.checked);
         assert!(offline.incarnation.is_empty());
         assert_eq!(registry.live_count(), 0);
+
+        let offline_catalog = registry.checked_snapshot(&authority).unwrap();
+        assert_eq!(offline_catalog.1.len(), 1);
+        assert_eq!(offline_catalog.1[0].availability, Availability::Offline);
+        // Core keeps its cached catalog unless the cached generation is
+        // strictly newer (`current.visibility_generation >
+        // catalog.visibility_generation` in
+        // `crates/core/src/api/core/sessions.rs`). Reusing the Conflict
+        // generation would let a delayed Conflict catalog overwrite the fresh
+        // Offline one.
+        assert!(
+            offline_catalog.0 > conflict_catalog.0,
+            "generation did not advance: delayed Conflict@{} catalog could overwrite fresh Offline@{} catalog",
+            conflict_catalog.0,
+            offline_catalog.0
+        );
+    }
+
+    #[tokio::test]
+    async fn same_incarnation_reregistration_after_stale_advances_catalog_generation() {
+        let (_dir, registry, authority) = fixture();
+        let first = registry
+            .register(
+                &authority,
+                "synthetic",
+                "synthetic",
+                &candidate("profile", "first-port"),
+                attached("run-a", "inc-1", "first-port"),
+            )
+            .await
+            .unwrap();
+        registry
+            .set_checked(&authority, &first.public_id, true)
+            .unwrap();
+        let row = registry.instance_row(&authority, &first.public_id).unwrap();
+        // A partial inventory observation marks the checked Agent stale while
+        // keeping its current incarnation.
+        registry
+            .store
+            .set_inventory_state(authority.as_str(), &row, Availability::Stale)
+            .unwrap();
+        let stale_catalog = registry.checked_snapshot(&authority).unwrap();
+        assert_eq!(stale_catalog.1.len(), 1);
+        assert_eq!(stale_catalog.1[0].availability, Availability::Stale);
+        assert_eq!(stale_catalog.1[0].incarnation, "inc-1");
+
+        // Re-registering the same live incarnation restores Online. The
+        // incarnation did not change, but the catalog-visible availability did.
+        let restored = registry
+            .register(
+                &authority,
+                "synthetic",
+                "synthetic",
+                &candidate("profile", "second-port"),
+                attached("run-a", "inc-1", "second-port"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.public_id, first.public_id);
+        assert_eq!(restored.availability, Availability::Online);
+        assert_eq!(restored.incarnation, "inc-1");
+        assert!(restored.checked);
+        let online_catalog = registry.checked_snapshot(&authority).unwrap();
+        assert_eq!(online_catalog.1.len(), 1);
+        assert_eq!(online_catalog.1[0].availability, Availability::Online);
+        assert!(
+            online_catalog.0 > stale_catalog.0,
+            "generation did not advance: delayed Stale@{} catalog could overwrite fresh Online@{} catalog",
+            stale_catalog.0,
+            online_catalog.0
+        );
     }
 
     #[tokio::test]

@@ -287,6 +287,9 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 "items":[{"sessionId":"session","updatedAt":123,"cwd":"/fixture","projections":{"values":{"title":"Fixture"}}}],
                 "next_cursor":"next","complete":true,
             }),
+            "session.wait_state" if params["session_id"] == "reply-native-input" => {
+                json!({"state":{"active":true,"running":true,"queue":[],"pendingInput":["question"]}})
+            }
             "session.state" | "session.wait_state" => {
                 if params["session_id"] == "cold-queue" {
                     json!({"state":{"active":false,"running":false,"queue":null}})
@@ -423,6 +426,38 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
             }
+            "session.history" if params["session_id"] == "reply-approval" => json!({
+                "events":[{
+                    "type":"user/message","seq":1,
+                    "data":{"id":"m1","source":{"kind":"user","rpcId":"submitted-approval"},
+                        "content":[{"type":"text","text":"fixture"}]}
+                }],
+                "has_more":false,
+            }),
+            "session.history" if params["session_id"] == "reply-question" => json!({
+                "events":[{
+                    "type":"user/message","seq":1,
+                    "data":{"id":"m1","source":{"kind":"user","rpcId":"submitted-question"},
+                        "content":[{"type":"text","text":"fixture"}]}
+                }],
+                "has_more":false,
+            }),
+            "session.history" if params["session_id"] == "reply-no-input" => json!({
+                "events":[{
+                    "type":"user/message","seq":1,
+                    "data":{"id":"m1","source":{"kind":"user","rpcId":"submitted-none"},
+                        "content":[{"type":"text","text":"fixture"}]}
+                }],
+                "has_more":false,
+            }),
+            "session.history" if params["session_id"] == "reply-native-input" => json!({
+                "events":[{
+                    "type":"user/message","seq":1,
+                    "data":{"id":"m1","source":{"kind":"user","rpcId":"submitted-native"},
+                        "content":[{"type":"text","text":"fixture"}]}
+                }],
+                "has_more":false,
+            }),
             "session.history" if params["session_id"] == "pages" && params["cursor"].is_null() => {
                 assert_eq!(params["limit"], 1);
                 json!({"events":[event()],"has_more":true,"next_cursor":"opaque-fixture"})
@@ -434,6 +469,27 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "session.history" => json!({"events":[event()],"has_more":false}),
             "session.watch" => json!({"watch_id":"watch","baseline_seq":1,"live_epoch":"epoch"}),
             "session.unwatch" | "approval.unsubscribe" => json!({"ok":true}),
+            "session.create"
+                if params["preferred_session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("create-error-")) =>
+            {
+                let code = match params["preferred_session_id"].as_str().unwrap() {
+                    "create-error-conflict" | "create-error-agent-busy" => -32005,
+                    "create-error-preset" => -32017,
+                    "create-error-workspace" => -32016,
+                    "create-error-invalid" => -32602,
+                    "create-error-incarnation" => -32010,
+                    "create-error-unavailable" => -32012,
+                    _ => unreachable!("unexpected create-error fixture"),
+                };
+                send(
+                    &mut writer,
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":code,"message":"fixture rejection"}}),
+                )
+                .await;
+                continue;
+            }
             "session.create" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["cwd"], "/fixture");
@@ -564,6 +620,18 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             {
                 json!({"items":[]})
             }
+            "approval.list" if params["session_id"] == "reply-approval" => {
+                let mut item = approval();
+                item["session_id"] = json!("reply-approval");
+                json!({"items":[item]})
+            }
+            "approval.list"
+                if params["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("reply-")) =>
+            {
+                json!({"items":[]})
+            }
             "approval.list" => json!({"items":[approval()]}),
             "approval.subscribe" => json!({"subscription_id":"approvals","pending":[approval()]}),
             "approval.decide" if params["guard"] != "guard-v1" => {
@@ -644,6 +712,20 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                     "question_id":"test-open","session_id":"wait-question","guard":"fixture-guard","version":1,
                     "state":"open","questions":[{"id":"q","question":"Fixture"}],
                 }]})
+            }
+            "question.list" if params["session_id"] == "reply-question" => {
+                json!({"availability":"available","items":[{
+                    "question_id":"reply-question-batch","session_id":"reply-question",
+                    "guard":"fixture-guard","version":1,"state":"open",
+                    "questions":[{"id":"q","question":"Fixture"}],
+                }]})
+            }
+            "question.list"
+                if params["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("reply-")) =>
+            {
+                json!({"availability":"available","items":[]})
             }
             "question.list" => json!({"availability":"available","items":[{
                 "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
@@ -982,6 +1064,63 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
 }
 
 #[tokio::test]
+async fn create_refusals_map_to_definite_adapter_errors() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let request = |id: &str| CreateRequest {
+        request_id: format!("create-{id}"),
+        preferred_session: Some(NativeSessionId(id.into())),
+        cwd: None,
+        workspace: None,
+        preset: None,
+    };
+    for id in ["create-error-conflict", "create-error-agent-busy"] {
+        assert!(
+            matches!(
+                connection.create_session(request(id)).await,
+                Err(AdapterError::Rejected(RejectCode::Conflict))
+            ),
+            "{id} must be a definite conflict"
+        );
+    }
+    assert!(matches!(
+        connection
+            .create_session(request("create-error-preset"))
+            .await,
+        Err(AdapterError::CreatePresetNotFound)
+    ));
+    assert!(matches!(
+        connection
+            .create_session(request("create-error-workspace"))
+            .await,
+        Err(AdapterError::CreateWorkspaceNotFound)
+    ));
+    assert!(matches!(
+        connection
+            .create_session(request("create-error-invalid"))
+            .await,
+        Err(AdapterError::Rejected(RejectCode::InvalidRequest))
+    ));
+    assert!(matches!(
+        connection
+            .create_session(request("create-error-incarnation"))
+            .await,
+        Err(AdapterError::Rejected(RejectCode::StaleTarget))
+    ));
+    // A nested placement/setup failure may follow a write and stays uncertain.
+    assert!(matches!(
+        connection
+            .create_session(request("create-error-unavailable"))
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
 async fn discovery_ignores_stale_endpoints_and_reports_two_incarnations() {
     let home = TestHome::new();
     home.package_installed();
@@ -1254,6 +1393,113 @@ async fn recovered_reply_uses_a_fixed_history_continuation() {
             .await,
         Err(AdapterError::Protocol(_))
     ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn pending_approval_on_the_submitted_turn_reports_input_required() {
+    use whalerein_hub::{MessageInputKind, MessageReplyEvidence};
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert_eq!(
+        connection
+            .read_message_reply(
+                &NativeSessionId("reply-approval".into()),
+                "submitted-approval"
+            )
+            .await
+            .unwrap(),
+        MessageReplyEvidence::InputRequired {
+            kinds: vec![MessageInputKind::Approval],
+        },
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn pending_question_on_the_submitted_turn_reports_input_required() {
+    use whalerein_hub::{MessageInputKind, MessageReplyEvidence};
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert_eq!(
+        connection
+            .read_message_reply(
+                &NativeSessionId("reply-question".into()),
+                "submitted-question"
+            )
+            .await
+            .unwrap(),
+        MessageReplyEvidence::InputRequired {
+            kinds: vec![MessageInputKind::Question],
+        },
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn native_wait_state_pending_input_on_the_submitted_turn_reports_input_required() {
+    use whalerein_hub::{MessageInputKind, MessageReplyEvidence};
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert_eq!(
+        connection
+            .read_message_reply(
+                &NativeSessionId("reply-native-input".into()),
+                "submitted-native"
+            )
+            .await
+            .unwrap(),
+        MessageReplyEvidence::InputRequired {
+            kinds: vec![MessageInputKind::Question],
+        },
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_running_submitted_turn_without_pending_input_stays_pending() {
+    use whalerein_hub::MessageReplyEvidence;
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert_eq!(
+        connection
+            .read_message_reply(&NativeSessionId("reply-no-input".into()), "submitted-none")
+            .await
+            .unwrap(),
+        MessageReplyEvidence::Pending,
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unseen_submission_does_not_inherit_another_operations_pending_approval() {
+    use whalerein_hub::MessageReplyEvidence;
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    // The fixture has a pending approval owned by the "session" operation
+    // while this submission is absent from the transcript.
+    assert_eq!(
+        connection
+            .read_message_reply(&NativeSessionId("session".into()), "missing")
+            .await
+            .unwrap(),
+        MessageReplyEvidence::Pending,
+    );
     server.abort();
 }
 

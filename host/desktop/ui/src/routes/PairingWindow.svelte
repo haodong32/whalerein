@@ -21,7 +21,22 @@
   let now = $state(Date.now());
   let cancelBusy = $state(false);
   let timer: ReturnType<typeof setInterval> | null = null;
-  let polling = false;
+  // Epoch of the status read currently in flight. A read from an earlier
+  // invitation still owns its own result, but must never block or clear the
+  // polling state of a newer invitation.
+  let pollingEpoch: number | null = null;
+  let pollQueued = false;
+  // Identifies the current invitation. Beginning, cancelling or closing the
+  // window advances it, so in-flight status reads and owner refreshes from an
+  // earlier invitation cannot apply afterwards.
+  let statusEpoch = 0;
+  // Issue order of owner snapshot reads. The latest read owns the request list
+  // even when an earlier read resolves later.
+  let requestsRead = 0;
+  // Set as soon as the window starts closing. A state event or a timer tick
+  // that lands while the native close is in flight must not read or apply
+  // anything, and the next invitation may only start after this is cleared.
+  let closing = false;
   let requests = $state<OwnerPairingRequest[]>([]);
 
   const stateLabel = $derived(
@@ -58,7 +73,16 @@
       clearInterval(timer);
       timer = null;
     }
-    polling = false;
+  }
+
+  // Leaving the current invitation (new invitation, cancel, close or destroy)
+  // advances every polling identity together so no response from the replaced
+  // generation can apply afterwards, and no timer outlives the invitation.
+  function invalidateInvitation() {
+    statusEpoch += 1;
+    pollingEpoch = null;
+    pollQueued = false;
+    stopPolling();
   }
 
   function applyStatus(next: PairingStatus): boolean {
@@ -89,15 +113,42 @@
       }
     } else {
       phase = 'waiting';
+      // Waiting is the only phase that refreshes the request list and watches
+      // for the backend-owned outcome, so its timer follows the phase itself.
+      startPolling();
     }
     return phase === 'waiting';
   }
 
-  async function refreshRequests() {
+  // Read through a function so svelte-check does not narrow `phase` across an
+  // await to the value assigned before it.
+  function isStartingOrWaiting(): boolean {
+    return phase === 'loading' || phase === 'waiting';
+  }
+
+  function isStaleRequestRead(epoch: number, read: number): boolean {
+    return closing || epoch !== statusEpoch || read !== requestsRead || !isPollingPhase();
+  }
+
+  async function refreshRequests(epoch: number) {
+    // Only a pollable phase (waiting/expired) owns an owner request list, and a
+    // closing window must never apply one.
+    if (closing || epoch !== statusEpoch || !isPollingPhase()) return;
+    const read = ++requestsRead;
     // The owner snapshot is the only polling input besides `pairing_status`:
     // the terminal paired outcome is backend-owned, never inferred from
     // diffing the paired-device list.
-    requests = (await bridge.ownerSnapshot()).pairingRequests;
+    let next: OwnerPairingRequest[];
+    try {
+      next = (await bridge.ownerSnapshot()).pairingRequests;
+    } catch (error) {
+      // A newer read owns the request list; an older read's failure must not
+      // overwrite that result by turning the window into an error.
+      if (isStaleRequestRead(epoch, read)) return;
+      throw error;
+    }
+    if (isStaleRequestRead(epoch, read)) return;
+    requests = next;
   }
 
   async function onDecision(request: OwnerPairingRequest, approved: boolean) {
@@ -107,28 +158,67 @@
     await pollStatus();
   }
 
+  // `waiting` is live and `expired` can still become `paired` when a committed
+  // approval arrives after the deadline, so only those phases may poll on.
+  function isPollingPhase(): boolean {
+    return phase === 'waiting' || phase === 'expired';
+  }
+
   async function pollStatus() {
-    if (polling) return;
-    polling = true;
+    // A queued timer tick or state event must not start a read once the window
+    // is closing, even if it is still mounted while the native close settles.
+    if (closing) return;
+    if (pollingEpoch === statusEpoch) {
+      // A state event arrived while a status read was in flight. Re-read once
+      // the current response settles so a stale response cannot drop it.
+      pollQueued = true;
+      return;
+    }
+    const epoch = statusEpoch;
+    pollingEpoch = epoch;
+    pollQueued = false;
     try {
-      const waiting = applyStatus(await bridge.pairingStatus());
-      if (waiting) await refreshRequests();
-    } catch (error) {
-      errorText = safeDetail(error);
-      phase = 'error';
-      stopPolling();
+      do {
+        pollQueued = false;
+        try {
+          const status = await bridge.pairingStatus();
+          // `begin`, cancel or close replaced this read while it was in flight.
+          if (epoch !== statusEpoch) return;
+          const waiting = applyStatus(status);
+          if (waiting) await refreshRequests(epoch);
+        } catch (error) {
+          if (epoch !== statusEpoch) return;
+          // The outcome is already settled (paired, idle or error); a queued
+          // re-read must never replace it with a status read failure.
+          if (!isPollingPhase()) return;
+          // A state event queued a re-read while this read was in flight. The
+          // failed intermediate read must not replace that re-read.
+          if (pollQueued) continue;
+          errorText = safeDetail(error);
+          phase = 'error';
+          stopPolling();
+          return;
+        }
+      } while (pollQueued && epoch === statusEpoch && isPollingPhase());
     } finally {
-      polling = false;
+      // An earlier generation's response must not clear the queue or polling
+      // ownership of the invitation that replaced it.
+      if (pollingEpoch === epoch) {
+        pollingEpoch = null;
+        pollQueued = false;
+      }
     }
   }
 
   function startPolling() {
-    stopPolling();
+    if (timer !== null) return;
     timer = setInterval(() => void pollStatus(), 1000);
   }
 
   async function begin() {
-    stopPolling();
+    invalidateInvitation();
+    const epoch = statusEpoch;
+    closing = false;
     phase = 'loading';
     pairing = null;
     statusDetail = null;
@@ -136,14 +226,20 @@
     errorText = '';
     try {
       const info = await bridge.beginStandalonePairing();
+      if (epoch !== statusEpoch) return;
       pairing = info;
       now = Date.now();
-      const waiting = applyStatus(await bridge.pairingStatus());
-      await refreshRequests();
-      if (waiting) startPolling();
+      const status = await bridge.pairingStatus();
+      if (epoch !== statusEpoch) return;
+      const waiting = applyStatus(status);
+      if (waiting) await refreshRequests(epoch);
     } catch (error) {
+      // A newer invitation, cancel or terminal status owns the window now; a
+      // failed request-list refresh must not overwrite it with an error.
+      if (closing || epoch !== statusEpoch || !isStartingOrWaiting()) return;
       errorText = safeDetail(error);
       phase = 'error';
+      stopPolling();
     }
   }
 
@@ -159,9 +255,11 @@
       )
         return;
       await bridge.cancelStandalonePairing();
-      stopPolling();
+      invalidateInvitation();
+      closing = true;
       await bridge.closeWindow('pairing');
     } catch (error) {
+      closing = false;
       toast.error(safeDetail(error));
     } finally {
       cancelBusy = false;
@@ -169,15 +267,24 @@
   }
 
   async function closeWindow() {
+    if (closing) return;
+    // A close is terminal for this window: stop every poll and advance every
+    // epoch before awaiting the native round trip, so a timer tick or queued
+    // state event that lands meanwhile can neither read nor apply state.
+    invalidateInvitation();
+    closing = true;
     try {
       await bridge.closeWindow('pairing');
     } catch (error) {
+      // The window is still open; resume the waiting view from a clean epoch.
+      closing = false;
+      if (phase === 'waiting') startPolling();
       toast.error('The window could not close', { description: safeDetail(error) });
     }
   }
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || event.defaultPrevented || cancelBusy) return;
+    if (event.key !== 'Escape' || event.defaultPrevented || cancelBusy || closing) return;
     event.preventDefault();
     if (phase === 'waiting') void confirmCancel();
     else void closeWindow();
@@ -190,7 +297,9 @@
     let destroyed = false;
     void bridge
       .onStateChanged(() => {
-        if (phase === 'waiting') void pollStatus();
+        // A committed approval is terminal and outlives the invitation
+        // deadline, so an expired window still follows a later paired status.
+        if (!closing && isPollingPhase()) void pollStatus();
       })
       .then((stop) => {
         if (destroyed) stop();
@@ -203,7 +312,10 @@
     };
   });
 
-  onDestroy(stopPolling);
+  onDestroy(() => {
+    invalidateInvitation();
+    closing = true;
+  });
 </script>
 
 <svelte:window onkeydown={onKeydown} />

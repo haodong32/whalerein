@@ -70,7 +70,11 @@ struct StreamMarkdownCodeLineLayout {
                 digitWidth: digitWidth
             )
         }
-        let key = "\(spans.count)|\(digitWidth)\u{1F}\(content)" as NSString
+        let key = cacheKey(
+            content: content,
+            spans: spans,
+            digitWidth: digitWidth
+        ) as NSString
         if let hit = cache.object(forKey: key) {
             return hit.layout
         }
@@ -85,6 +89,46 @@ struct StreamMarkdownCodeLineLayout {
         )
         cache.setObject(CachedLayout(built), forKey: key)
         return built
+    }
+
+    /// Cache key for a non-diff layout. The rendered rows contain the rebased
+    /// highlight spans, so two runs with the same text and span count but
+    /// different offsets or kinds (for example Swift and Go highlighting of
+    /// the same identifier) must not share an entry.
+    static func cacheKey(
+        content: String,
+        spans: [MarkdownHighlightSpan],
+        digitWidth: CGFloat
+    ) -> String {
+        var key = "v2|\(digitWidth)|\(spans.count)\u{1F}\(content)"
+        for span in spans {
+            key += "\u{1E}\(span.start):\(span.end):\(highlightKindToken(span.kind))"
+        }
+        return key
+    }
+
+    private static func highlightKindToken(_ kind: MarkdownHighlightKind) -> String {
+        switch kind {
+        case .keyword: return "keyword"
+        case .type: return "type"
+        case .function: return "function"
+        case .method: return "method"
+        case .property: return "property"
+        case .variable: return "variable"
+        case .parameter: return "parameter"
+        case .string: return "string"
+        case .escape: return "escape"
+        case .number: return "number"
+        case .constant: return "constant"
+        case .comment: return "comment"
+        case .operator: return "operator"
+        case .punctuation: return "punctuation"
+        case .attribute: return "attribute"
+        case .tag: return "tag"
+        case .diffAdd: return "diffAdd"
+        case .diffDelete: return "diffDelete"
+        case .diffHunk: return "diffHunk"
+        }
     }
 
     static func make(

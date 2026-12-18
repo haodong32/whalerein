@@ -206,6 +206,13 @@ unknown or unpinned Host is `not_found`, never a reason to pair again. That Host
 argument describes the listing; it is not an ambient scope that changes other
 operations, which take the key resolved for them.
 
+`Core::list_all_sessions` owns the client listing policy: it resolves a stable
+Agent id or exact unique display name (using the cached catalog when the Host is
+offline), requests the largest Host page, drains the opaque cursor, restarts a
+traversal whose cursor the Host invalidated as `snapshot_required`, and refuses
+a repeated cursor or an unbounded page stream. `sessions_page` remains the
+one-page entry point for paged UI stores, which own their incremental cursor.
+
 One `observe_session` call selects Conversation, Questions or both on the same
 device transport owner and delivers producer-scoped `SessionEvent`s. Conversation
 covers committed history, live Attempts, runtime and Approvals. Questions is an

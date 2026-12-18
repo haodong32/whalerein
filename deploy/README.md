@@ -1,8 +1,9 @@
 # WhaleRein deployment assets
 
 Standalone self-hosting uses one open-source Access program and one local
-SQLite database. Access serves the HTTPS API and the authenticated WebSocket
-data plane itself. Each Access node is
+SQLite database. Access serves the HTTP API and the authenticated WebSocket
+data plane itself; the Compose stack publishes loopback plaintext, and
+production terminates TLS in front. Each Access node is
 independently deployable. This directory contains the single-node Compose stack
 only.
 Core, Access and the DSH plugin do not read Compose settings.
@@ -49,7 +50,8 @@ authorization from the durable grants, and meters and enforces connections
 in-process, with no separate policy projection or presence reconciliation process.
 
 ```bash
-cp deploy/.env.example deploy/.env   # edit the placeholders first; .env is untracked
+cp deploy/.env.example deploy/.env
+chmod 600 deploy/.env   # owner-only secrets; edit the placeholders first; .env is untracked
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps
 curl -sS http://127.0.0.1:8080/readyz
@@ -103,6 +105,7 @@ The image is built from `deploy/docker/access.Dockerfile`. Its config is
 | `WHALEREIN_DATABASE_PATH` | absolute local SQLite path |
 | `WHALEREIN_ADMIN_TOKEN` | Administrator bearer token for invitations |
 | `WHALEREIN_HOST_PROVISIONING_TOKEN` | Pre-shared token a host uses for enrollment auth |
+| `WHALEREIN_CLIENT_REF_KEY` | Optional 256-bit standard base64 key for windowed client-address pseudonyms; empty emits only `client_addr_status` |
 | `WHALEREIN_TRANSPORT_PROFILE` | Packaged transport profile (`default`, `compact` or `roomy`); must match the Host and clients |
 | `WHALEREIN_STORAGE_BACKEND` | Required object transport for this deployment: `access-http` (default) or `s3`, fixed until drained |
 | `WHALEREIN_S3_BUCKET` / `WHALEREIN_S3_REGION` | S3 bucket and region; required only for `s3` |
@@ -587,9 +590,9 @@ installation. Official Cloud regions use explicit external account mode with
 the configured account service trust and regional identity.
 
 For a deployment beyond the loopback development stack, create independent random
-administrator, Host provisioning and internal tokens using a secret
-manager or `openssl rand -hex 32`. Store them outside Git, protect the configuration
-files, and configure TLS.
+administrator and Host provisioning tokens using a secret manager or
+`openssl rand -hex 32`. Store them outside Git, protect the configuration files,
+and configure TLS.
 The Host provisioning credential authorizes first registration in this local
 installation. Confirm the Host's identity fingerprint when pairing each client.
 

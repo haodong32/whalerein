@@ -192,7 +192,7 @@ Configuration summary:
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
 | `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
 | `storage.s3.*` | `s3` provider: bucket, region, optional endpoint and path style, safe prefix, part size, presign TTL and credentials; no credentials are logged |
-| `protocol.version` | supported wire version; only version 2 is accepted, and any other value fails startup with the supported range |
+| `protocol.version` | supported wire version; only version 1 is accepted, and any other value fails startup with the supported range |
 | `http.client_address.trusted_proxies` | CIDRs allowed to set `X-Whalerein-Client-IP`; empty means direct deployment |
 | `http.client_reference.key` / `window` | 256-bit master key (standard base64) and `monthly`/`daily` pseudonym window; the key is a secret and no reference is emitted without it |
 | `log.level` | `debug`, `info`, `warn`, `error` |
@@ -239,7 +239,7 @@ explicitly when the edge publishes a different WebSocket endpoint.
 
 The Access server image is built by `deploy/docker/access.Dockerfile` and is
 part of `deploy/compose/stack.yaml` as one Access container. Copy
-`deploy/.env.example` to `deploy/.env` and set a private internal token first:
+`deploy/.env.example` to `deploy/.env` and replace the placeholder tokens first:
 
 ```bash
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
@@ -522,10 +522,16 @@ is stored verbatim while the row has not expired. A late result may still advanc
   `access-http` or `s3`; result is `ok` or `error`),
   `whalerein_relay_attachment_ready_bytes_total` for exact published
   ciphertext bytes, `whalerein_relay_attachment_fetches_total{result}` and
-  `whalerein_relay_attachment_verifications_total{result}` (result is `found`,
-  `missing` or `error`). Only `PAYLOAD_PURPOSE_ATTACHMENT_PART` objects are
-  counted, and no object, request, host, device or session identifier is a
-  label.
+  `whalerein_relay_attachment_plans_total{result}` (result is `ok` or
+  `error`), and `whalerein_relay_attachment_verifications_total{result}`
+  (result is `found`, `missing`, `conflict`, `mismatch`, `unverifiable` or
+  `error`; every result other than `found` is a verification failure).
+  `whalerein_relay_verify_outcomes_total{result}` separately counts every
+  verify attempt, including authentication and rate-limit failures (`found`,
+  `unauthorized`, `forbidden`, `not_found`, `conflict`, `mismatch`,
+  `rate_limited`, `error`). Only `PAYLOAD_PURPOSE_ATTACHMENT_PART` objects are
+  counted by the attachment series, and no object, request, host, device or
+  session identifier is a label.
 - Logs are JSON with `trace_id`, request diagnostic id, status and duration.
   Host/device/request ids are masked with a per-process random HMAC salt,
   client addresses become `client_ref`/`client_ref_window`, and no plaintext

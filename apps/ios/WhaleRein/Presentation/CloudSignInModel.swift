@@ -111,8 +111,12 @@ final class CloudSignInModel {
             state.errorCode = nil
             apply(.restored(account: status.account, logoutPending: status.logoutPending))
             guard status.account != nil else { return }
-            await loadDirectory(allowAutoRoute: true)
+            // Verify the retained session before resolving the directory, so a
+            // revoked session can never auto-open or auto-connect a computer
+            // before Cloud rejects it.
             await verifySession()
+            guard phase.isSignedIn else { return }
+            await loadDirectory(allowAutoRoute: true)
         } catch {
             guard stillCurrent() else { return }
             apply(.restoreFailed(Self.code(for: error)))

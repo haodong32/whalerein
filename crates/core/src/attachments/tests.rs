@@ -250,7 +250,7 @@ fn valid_metadata() -> whalerein_proto::AttachmentMetadata {
         max_chunk_bytes: 64,
         max_concurrent: 1,
         idle_timeout_ms: 1,
-        overall_timeout_ms: 1,
+        overall_timeout_ms: 2,
     };
     let object = whalerein_proto::AttachmentObject {
         object: Some(whalerein_proto::PayloadReference {
@@ -380,6 +380,56 @@ fn metadata_validation_rejects_each_malformed_field() {
             ..
         }
     ));
+}
+
+#[test]
+fn metadata_validation_rejects_a_chunk_budget_above_its_total() {
+    let reference = metadata_reference();
+    let mut metadata = valid_metadata();
+    let policy = metadata.policy.as_mut().unwrap();
+    policy.max_total_bytes = 32;
+    policy.max_chunk_bytes = 64;
+    policy.idle_timeout_ms = 1;
+    policy.overall_timeout_ms = 2;
+    let error = validate_metadata(&metadata, &reference).unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Security(message) if message.contains("chunk exceeds its total")),
+        "chunk above total: {error:?}"
+    );
+}
+
+#[test]
+fn metadata_validation_rejects_an_idle_timeout_at_or_above_its_overall_timeout() {
+    let reference = metadata_reference();
+    let mut metadata = valid_metadata();
+    let policy = metadata.policy.as_mut().unwrap();
+    policy.idle_timeout_ms = 2;
+    policy.overall_timeout_ms = 2;
+    let error = validate_metadata(&metadata, &reference).unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Security(message) if message.contains("idle timeout must be below its overall timeout")),
+        "idle at overall: {error:?}"
+    );
+}
+
+#[test]
+fn metadata_validation_rejects_a_host_total_below_the_object_size() {
+    let reference = metadata_reference();
+    let mut metadata = valid_metadata();
+    let policy = metadata.policy.as_mut().unwrap();
+    policy.max_total_bytes = 9; // object.plaintext_bytes is 10
+    policy.max_chunk_bytes = 9;
+    let error = validate_metadata(&metadata, &reference).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            CoreError::Api {
+                code: Some(ErrorCode::PayloadTooLarge),
+                ..
+            }
+        ),
+        "size above Host total: {error:?}"
+    );
 }
 
 #[test]

@@ -18,6 +18,10 @@ pairing invitation advertises `http://127.0.0.3:18080` and
 `ws://127.0.0.3:18080/v1/ws` (client link), so Host and Client links are shaped
 independently.
 
+All three addresses are inside the shared `127.0.0.0/8` loopback policy, so
+Core accepts the plaintext HTTP origin and WebSocket endpoint the fixture
+advertises without widening the policy to non-loopback hosts.
+
 ## Shaping and sampling
 
 `network.py` shapes traffic to and from `127.0.0.2` (host link) and `127.0.0.3`

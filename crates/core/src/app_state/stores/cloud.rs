@@ -46,6 +46,10 @@ impl SignedInCloud {
     fn same_identity(&self, other: &CloudAccountProfile) -> bool {
         self.account.account_id == other.account_id && self.account.issuer == other.issuer
     }
+
+    fn account_key(&self) -> (String, String) {
+        (self.account.account_id.clone(), self.account.issuer.clone())
+    }
 }
 
 /// Local sign-out or self-revocation retained for review: holds no active
@@ -54,6 +58,9 @@ impl SignedInCloud {
 #[derive(Default)]
 struct CloudEnding {
     logout_pending: bool,
+    /// Identity of the account whose retained review state this is. Pending
+    /// reads captured under another account must not populate it.
+    review_account: Option<(String, String)>,
     current_session_id: Option<String>,
     sessions: Vec<CloudAccountSessionInfo>,
     directory: Vec<CloudDirectoryHostEntry>,
@@ -131,6 +138,15 @@ impl CloudStore {
         }
     }
 
+    /// Account identity of the retained signed-out review state, when the
+    /// current ending was produced by that account's sign-out or revocation.
+    pub(crate) fn review_account_key(&self) -> Option<(String, String)> {
+        match &self.identity {
+            CloudIdentity::Ending(ending) => ending.review_account.clone(),
+            CloudIdentity::SignedIn(_) | CloudIdentity::SignedOut => None,
+        }
+    }
+
     /// Replace the whole projection, used only by deterministic seeding.
     pub(crate) fn replace(&mut self, snapshot: CloudSnapshot) {
         self.account_generation = self.account_generation.wrapping_add(1);
@@ -157,6 +173,7 @@ impl CloudStore {
             {
                 CloudIdentity::Ending(Box::new(CloudEnding {
                     logout_pending: snapshot.logout_pending,
+                    review_account: None,
                     current_session_id: snapshot.current_session_id,
                     sessions: snapshot.sessions,
                     directory: snapshot.directory,
@@ -202,6 +219,7 @@ impl CloudStore {
                 // review without keeping an active account or connect attempt.
                 let mut ending = match std::mem::take(&mut self.identity) {
                     CloudIdentity::SignedIn(active) => CloudEnding {
+                        review_account: Some(active.account_key()),
                         sessions: active.sessions,
                         directory: active.directory,
                         last_revocation_state: active.last_revocation_state,
@@ -315,6 +333,11 @@ impl CloudStore {
     }
 
     pub(crate) fn signed_out(&mut self, pending: bool) {
+        let review_account = match &self.identity {
+            CloudIdentity::SignedIn(active) => Some(active.account_key()),
+            CloudIdentity::Ending(ending) => ending.review_account.clone(),
+            CloudIdentity::SignedOut => None,
+        };
         self.account_generation = self.account_generation.wrapping_add(1);
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
@@ -323,6 +346,7 @@ impl CloudStore {
         self.identity = if pending {
             CloudIdentity::Ending(Box::new(CloudEnding {
                 logout_pending: true,
+                review_account,
                 ..CloudEnding::default()
             }))
         } else {
@@ -387,6 +411,7 @@ impl CloudStore {
                 // render the revocation that just happened.
                 self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
                     logout_pending: pending,
+                    review_account: Some(active.account_key()),
                     sessions: active.sessions,
                     last_revocation_state: active.last_revocation_state,
                     ..CloudEnding::default()
