@@ -257,7 +257,7 @@ fn code_block_id_is_stable_between_streaming_and_settled_parses() {
 
 #[test]
 fn closed_code_blocks_hit_the_highlight_cache_every_streaming_step() {
-    // Requires at least one grammar; without a grammar no span lookup happens.
+    // Requires at least one lexer; without a lexer no span lookup happens.
     #[cfg(feature = "lang-rust")]
     {
         use stream_markdown_core::{LanguageRegistry, StreamMarkdownEngine};
@@ -278,10 +278,7 @@ fn closed_code_blocks_hit_the_highlight_cache_every_streaming_step() {
                 .find(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))
                 .expect("code block");
             if let MarkdownBlockKind::Code { spans, .. } = &code.kind {
-                assert!(
-                    !spans.is_empty(),
-                    "grammar must produce spans at step {step}"
-                );
+                assert!(!spans.is_empty(), "lexer must produce spans at step {step}");
             }
             if step > 0 {
                 hits_after_first += 1;

@@ -7,8 +7,8 @@ logic and no WhaleRein dependency.
 
 ## Zero host dependencies
 
-`build.gradle.kts` depends only on the Compose BOM, Compose UI, foundation and
-Material 3 (plus JUnit for unit tests). It does **not** depend on `:app`,
+`build.gradle.kts` depends only on the Compose BOM, Compose UI, foundation,
+Material 3 and kotlinx-coroutines (plus JUnit for unit tests). It does **not** depend on `:app`,
 `:state`, `:core-bridge` or any `com.whalerein.*` artifact, so it can be forked
 into a standalone repository without touching the app.
 
@@ -50,8 +50,8 @@ degrade to selectable monospace raw LaTeX (`MathFallbackPolicy`), with
 any other renderer without changing this module.
 
 JLaTeXMath was evaluated for this component and rejected: its Android repackage
-is GPL-2.0, which cannot be shipped from a module that stays MIT/Apache-2.0. A
-host that accepts a math engine's license implements `MathRenderer` outside this
+is GPL-2.0, which is incompatible with this module's distribution terms. A host
+that accepts a math engine's license implements `MathRenderer` outside this
 module.
 
 ## Behavior guarantees

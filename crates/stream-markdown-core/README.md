@@ -149,7 +149,7 @@ rubricator's JSX data because `tsx` is registered from it.
   CRLF/CR into LF); the backend maps those offsets back so spans always slice
   the original string, including comments whose token carries the line end.
 - **Aliases.** The registry keeps its own alias table (`rs`, `ts`, `jsx`, …), so
-  `canonical()` results are unchanged from the previous grammar-based build.
+  `canonical()` results are unchanged from the previous tree-sitter build.
 
 ## Verification
 

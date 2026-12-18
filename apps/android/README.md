@@ -1,12 +1,13 @@
 # Android client
 
-The Android client is built with Gradle 9.6.1 and JDK 21. It has three modules:
+The Android client is built with Gradle 9.6.1 and JDK 21. It has four modules:
 
 | Module | Kind | Responsibility |
 |---|---|---|
 | `:app` | Android application | Single Activity, Compose UI, Navigation 3, system Intents, file pickers, locale resources and the composition root. Product flavors are `gms` and `noGms`. |
 | `:state` | Kotlin/JVM library | Screen models, `UiState`, typed Core ports and deterministic JVM tests. It never applies an Android plugin and never imports `android.*`. |
 | `:core-bridge` | Android library | UniFFI Kotlin bindings, Rust library packaging, Keystore-backed `SecretStore`, TLS adapters, the app-facing port implementations and the snapshot-driven `ConversationController` used by the production conversation screen. |
+| `:stream-markdown-compose` | Android library | Host-independent Compose renderer for the Core StreamMarkdown IR; it ships no parser or math engine and the host injects both. |
 
 `state` is a standalone Gradle build consumed by the root build through
 `includeBuild`. It also declares the screen contracts (`ConversationController`

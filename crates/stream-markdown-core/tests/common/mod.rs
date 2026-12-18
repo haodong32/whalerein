@@ -9,7 +9,7 @@ use stream_markdown_core::{
     MarkdownDocument, ParseOptions, StreamMarkdownEngine,
 };
 
-/// Engine with an empty registry: parsing never needs a grammar.
+/// Engine with an empty registry: parsing never needs a lexer.
 pub fn engine() -> StreamMarkdownEngine {
     StreamMarkdownEngine::new(LanguageRegistry::new())
 }

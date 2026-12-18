@@ -82,8 +82,7 @@ pub struct MarkdownBlock { pub stable_id: u64, pub kind: MarkdownBlockKind }
   items).
 
 Frozen names and semantics are documented in the
-[kernel README](../crates/stream-markdown-core/README.md#frozen-public-contract)
-and in [`.local-docs/plans/stream-markdown-contract.md`](../.local-docs/plans/stream-markdown-contract.md).
+[kernel README](../crates/stream-markdown-core/README.md#frozen-public-contract).
 
 Parse behaviour is controlled by `ParseOptions`:
 
@@ -123,6 +122,12 @@ native renderers own text layout. Plan section 8 defines the fixed suite.
 
 | Scenario | Budget |
 | --- | --- |
+> The table below was recorded with the tree-sitter highlighter. The rubricator
+> swap only changes `code_heavy_30kb.md` cold parse (its 18 fences highlight
+> faster) and the per-language throughput figures above; chat, streaming,
+> adversarial and flattening rows are unaffected. A quiet-host re-record is
+> still pending.
+
 | `chat_typical_10kb.md` cold parse | P95 ≤ 3 ms |
 | `streaming_session_8kb.md` single streaming step (cache hit for closed fences) | P95 ≤ 0.5 ms |
 | Closed-fence cache hit rate after first close (200-step session) | 100 % |
@@ -203,6 +208,12 @@ part of the JSON schema instead of being assumed.
 
 | Scenario | P50 | P95 | P99 | Budget |
 | --- | ---: | ---: | ---: | --- |
+> The table below was recorded with the tree-sitter highlighter. The rubricator
+> swap only changes `code_heavy_30kb.md` cold parse (its 18 fences highlight
+> faster) and the per-language throughput figures above; chat, streaming,
+> adversarial and flattening rows are unaffected. A quiet-host re-record is
+> still pending.
+
 | `chat_typical_10kb.md` cold parse | 0.350 ms | 0.388 ms | 0.426 ms | P95 ≤ 3 ms |
 | `streaming_session_8kb.md` single step | 0.017 ms | 0.164 ms | 0.201 ms | P95 ≤ 0.5 ms |
 | `streaming_session_8kb.md` cold parse | 0.262 ms | 0.290 ms | 0.319 ms | – |
@@ -217,8 +228,9 @@ Closed-fence cache: **100 % after first close** (348 hits / 350 closed-fence loo
 IR size: `chat_typical_10kb.md` → 50 blocks / 174 inline spans / 452 highlight spans; `adversarial_stress.md` → 746 blocks / 3927 inline spans / 0 highlight spans (the 40 KB fence is skipped), with depth flattened to 16 for both 500-level chains.
 
 Highlight throughput (P50, fresh cache, 1.6-1.7 KB per block, one baseline run):
-the 17 rubricator lexers range from 39.4 to 80.0 MiB/s (about 6-13x the previous
-tree-sitter engine), while the line-based `diff` highlighter runs no parser at
+the 17 rubricator lexers range from 39.4 to 80.0 MiB/s, up from 3.0-16.7 MiB/s
+with the previous tree-sitter engine, while the line-based `diff` highlighter
+runs no parser at
 all and reaches 2320 MiB/s. Per language (MiB/s): bash 53.1, c 39.4, cpp 46.8,
 css 54.2, diff 2319.7, go 48.1, html 74.1, java 48.7, javascript 48.2, json 80.0,
 kotlin 47.9, python 66.1, rust 59.8, sql 66.5, swift 63.9, toml 50.5,
@@ -276,18 +288,21 @@ mechanical.
 
 1. Copy `crates/stream-markdown-core` to a new repository. It has no
    `whalerein-*` dependency, no `tokio`, no network, `#![forbid(unsafe_code)]`,
-   `publish = false` (flip it), and `license = "MIT OR Apache-2.0"`.
-2. Keep the default feature set grammar-less (`default = ["highlight", "math"]`)
-   so consumers opt into the grammars they ship. `preset-common` is the
+   `publish = false` (flip it), and `license = "MIT OR Apache-2.0"` (the
+   rubricator lexer tables it compiles also carry BSD-2-Clause and Unicode-3.0
+   notices; see the crate README).
+2. Keep the default feature set lexer-less (`default = ["highlight", "math"]`)
+   so consumers opt into the lexers they ship. `preset-common` is the
    convenience preset WhaleRein uses.
 3. Ship the fixed corpus and both benchmark entry points
    (`benches/markdown_bench.rs`, `examples/bench_report.rs`) so consumers can
-   compare against the published baseline. MSRV is Rust 1.85.
+   compare against the published baseline. MSRV is Rust 1.94.
 
 ### FFI bridge
 
 `crates/core/src/ffi/markdown.rs` stays host-owned: it registers the 17
-languages plus `diff`, stores the engine in a process-wide `OnceLock`, and maps
+languages (plus the `tsx` mode) and `diff`, stores the engine in a
+process-wide `OnceLock`, and maps
 the kernel IR into the generated records. A standalone consumer points the
 same UniFFI component at its own host crate and renames the generated module
 (`StreamMarkdownCore` instead of `WhaleReinMobile`) to avoid a Swift module
@@ -313,7 +328,8 @@ interface plus a selectable monospace fallback while the app injects the
 RaTeX-backed `RustMathRenderer`.
 
 `stream-markdown-math` uses RaTeX (MIT) and embeds the KaTeX fonts it ships
-(SIL OFL-1.1); distributions of the app must keep those notices.
+(SIL OFL-1.1); distributions of the app must keep those notices. The texts ship in
+[`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md) and in both app bundles.
 
 ### What must not move into the standalone packages
 
