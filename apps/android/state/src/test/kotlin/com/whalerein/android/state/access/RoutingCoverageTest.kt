@@ -37,6 +37,7 @@ class RoutingCoverageTest : AccessTest() {
     fun ac05ValidAuthorizedCloudAndStandaloneProfilesChooseTheDirectory() = runTest(dispatcher) {
         val cloudProfiles = FakeProfilePort()
         cloudProfiles.listedProfiles += profile("instance-1", active = true)
+        cloudProfiles.listedProfiles += profile("standalone-1", kind = InstanceKind.Standalone)
         cloudProfiles.activeProfile = cloudProfiles.listedProfiles.first()
         val cloudStartup = FakeStartupPort()
         cloudStartup.snapshot = Outcome.Success(StartupSnapshot(authorization = StartupAuthorization.Authorized))
@@ -58,7 +59,9 @@ class RoutingCoverageTest : AccessTest() {
         advanceUntilIdle()
         assertEquals(Route.StandaloneSetup, cloudUnpairedModel.state.value.defaultRoute)
         cloudUnpairedModel.continueWithCloud()
+        advanceUntilIdle()
         assertEquals(Route.StandaloneSetup, cloudUnpairedModel.state.value.destination)
+        assertEquals(listOf(InstanceId("standalone-1")), cloudProfiles.activationCalls)
 
         val standaloneProfiles = FakeProfilePort()
         standaloneProfiles.listedProfiles += profile(
@@ -255,9 +258,13 @@ class RoutingCoverageTest : AccessTest() {
         dispatcher = dispatcher,
     )
 
-    private fun newDirectory(directory: FakeDirectoryPort): DirectoryViewModel = DirectoryViewModel(
+    private fun newDirectory(
+        directory: FakeDirectoryPort,
+        profiles: FakeProfilePort = FakeProfilePort(),
+    ): DirectoryViewModel = DirectoryViewModel(
         instance = instance,
         directory = directory,
+        profiles = profiles,
         diagnostics = RecordingDiagnosticSink(),
         dispatcher = dispatcher,
     )

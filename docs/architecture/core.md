@@ -119,6 +119,13 @@ A later login can use the existing Noise identity and eligible Host grants with
 its new regional credential. Standalone continues to use its invitation-created
 Device credential and local authorization.
 
+Invitation pairing is Standalone-only. `AppStateController::pairing_start`
+checks the configured instance service at the app-state backend boundary and
+rejects a Cloud instance with `invalid_argument` before validating the
+invitation, arming the prompt supervisor or spawning the backend attempt, so a
+Cloud shell never observes a pairing transition. Core's pairing facade keeps
+the same guard as the second line of defense.
+
 Cloud pairing records a recoverable operation per Host before requesting a
 signed authorization. The Noise peer must match the authorized Host key, and
 Core saves the pinned Host only after Access confirms activation. Sensitive

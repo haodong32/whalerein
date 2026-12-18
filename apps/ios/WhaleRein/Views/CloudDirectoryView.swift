@@ -1,4 +1,6 @@
 // Clean multi-host Cloud directory picker grouped by online/offline status.
+// Invitation pairing is never offered here: in Cloud mode an account is the
+// workspace and computers appear after signing in on the desktop Hub.
 
 import SwiftUI
 
@@ -6,7 +8,6 @@ struct CloudDirectoryView: View {
     let cloud: CloudSignInModel
     let account: CloudAccount
     let appState: AppStateBridge?
-    var onPairSelfHosted: () -> Void = {}
 
     var body: some View {
         List {
@@ -29,13 +30,6 @@ struct CloudDirectoryView: View {
             }
 
             directorySections
-
-            Section {
-                Button(action: onPairSelfHosted) {
-                    Label(L10n.cloudPairSelfHosted.key, systemImage: "qrcode")
-                }
-                .accessibilityIdentifier("cloud.directory.pairSelfHosted")
-            }
         }
         .listStyle(.insetGrouped)
         .refreshable {

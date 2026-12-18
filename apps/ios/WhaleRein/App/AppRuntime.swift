@@ -56,6 +56,13 @@ final class AppRuntime {
     }
 
     var pendingDeepLink: DeepLinkTarget?
+    /// Standalone invitation link received while a Cloud instance is active.
+    /// Held until the user confirms the switch prompt or cancels it.
+    var pendingStandalonePairingURL: URL?
+    var isStandalonePairingPromptVisible = false
+    /// Surfaced when switching to Standalone from the Cloud welcome action or
+    /// a confirmed pairing deep link fails.
+    var standaloneSwitchError: AppErrorCode?
     var conversation: ActiveConversation?
     var rootState: RootState = .restoring
     var selectedHostId: String?

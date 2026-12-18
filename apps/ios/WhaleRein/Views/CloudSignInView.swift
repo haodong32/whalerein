@@ -1,9 +1,10 @@
 // Cloud welcome and computer directory.
 //
 // The primary action opens the official hosted sign-in page in the system
-// sheet. Self-hosted invitation pairing stays available as the secondary path,
-// and the directory distinguishes empty, authorized, eligible, offline and
-// unavailable computers. Sessions only open after Core confirms the grant.
+// sheet. The welcome secondary action switches to Standalone before opening
+// invitation pairing; the directory never offers pairing and distinguishes
+// empty, authorized, eligible, offline and unavailable computers. Sessions only
+// open after Core confirms the grant.
 
 import SwiftUI
 
@@ -31,8 +32,7 @@ struct CloudSignInRootView: View {
                     CloudDirectoryView(
                         cloud: cloud,
                         account: account,
-                        appState: appState,
-                        onPairSelfHosted: onPairSelfHosted
+                        appState: appState
                     )
                     .navigationTitle(L10n.cloudDirectoryTitle.key)
                     .largeNavigationTitle()

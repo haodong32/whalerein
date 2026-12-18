@@ -129,6 +129,8 @@ data class StartupSnapshot(
     val target: SessionRef? = null,
     val host: HostRef? = null,
     val authorization: StartupAuthorization = StartupAuthorization.Authorized,
+    /** Which profile service this snapshot describes; routes differ for Standalone. */
+    val kind: InstanceKind = InstanceKind.Cloud,
     val online: Boolean = true,
     val missingSession: Boolean = false,
     val readOnlyCacheAvailable: Boolean = false,

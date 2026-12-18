@@ -400,7 +400,9 @@ extension AppRuntime {
         SessionCreateMemory.clearAll()
         isPaired = false
         isRevoked = false
-        prefersInvitationAfterDeviceReset = true
+        // A reset can only route into invitation pairing from Standalone. A
+        // Cloud instance returns to the account welcome/directory root.
+        prefersInvitationAfterDeviceReset = activeInstance?.isStandalone == true
         didBootstrap = false
         rootState = .restoring
         dismissSheet()
@@ -430,6 +432,7 @@ extension AppRuntime {
     }
 
     func beginRepairAfterRevocation() {
+        guard activeInstance?.isStandalone == true else { return }
         isRevoked = false
         isPaired = false
         prefersInvitationAfterDeviceReset = true
@@ -475,7 +478,95 @@ extension AppRuntime {
         await cloudSignIn?.signOut()
     }
 
+    /// Invitation pairing exists only in Standalone mode. Cloud computers are
+    /// authorized by signing in with the same account on the desktop Hub.
     func openManualPairing() {
+        guard activeInstance?.isStandalone == true else {
+            appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
+            return
+        }
+        router.present(.invitation)
+    }
+
+    /// Switch to the Standalone instance when needed, then open invitation
+    /// pairing. The Cloud welcome page's secondary action uses this so the
+    /// invitation sheet is never presented while a Cloud instance is active.
+    @discardableResult
+    func openStandalonePairing() async -> Bool {
+        guard await ensureStandaloneForPairing() else { return false }
+        presentInvitationIfNeeded()
+        return true
+    }
+
+    /// Confirm the prompt raised for a Standalone invitation link that arrived
+    /// in Cloud mode. The URL is consumed synchronously so the alert dismissal
+    /// cannot race the switch; pairing is presented only after the switch
+    /// succeeds.
+    @discardableResult
+    func confirmStandalonePairingLink() -> Task<Void, Never>? {
+        guard let url = pendingStandalonePairingURL else { return nil }
+        pendingStandalonePairingURL = nil
+        isStandalonePairingPromptVisible = false
+        return Task { [weak self] in
+            guard let self else { return }
+            guard await self.ensureStandaloneForPairing() else { return }
+            self.presentInvitationIfNeeded()
+            await self.pairing.handleOpenURL(url)
+        }
+    }
+
+    private func ensureStandaloneForPairing() async -> Bool {
+        standaloneSwitchError = nil
+        if activeInstance?.isStandalone == true {
+            return true
+        }
+        guard let standalone = standaloneServiceOption() else {
+            standaloneSwitchError = .configuration
+            appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+            return false
+        }
+        if let error = await switchToService(standalone) {
+            standaloneSwitchError = error
+            appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+            return false
+        }
+        guard activeInstance?.isStandalone == true else {
+            standaloneSwitchError = .configuration
+            appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+            return false
+        }
+        return true
+    }
+
+    /// Dismiss the Cloud-mode switch prompt and discard the pending link.
+    func cancelStandalonePairingLink() {
+        setStandalonePairingPromptVisible(false)
+    }
+
+    /// Single setter for the switch prompt so any dismissal path, including a
+    /// system dismissal that never runs Cancel, discards the stored link.
+    func setStandalonePairingPromptVisible(_ visible: Bool) {
+        isStandalonePairingPromptVisible = visible
+        if !visible {
+            pendingStandalonePairingURL = nil
+        }
+    }
+
+    private func standaloneServiceOption() -> AppServiceOption? {
+        serviceSelectionContext.options.first { $0.service == .standalone }
+    }
+
+    /// An unpaired Standalone instance renders `InvitationView` inline once the
+    /// launch restore completes, so presenting the route as well would stack a
+    /// second invitation surface. Before the restore finishes the root is still
+    /// a spinner, so a link delivered during startup must still present the
+    /// sheet or it would be dropped silently.
+    private var showsInlineInvitation: Bool {
+        didFinishLaunchRestore && !isPaired && cloudSignIn == nil
+    }
+
+    private func presentInvitationIfNeeded() {
+        guard !showsInlineInvitation else { return }
         router.present(.invitation)
     }
 
@@ -746,7 +837,16 @@ extension AppRuntime {
             await cloudSignIn?.receiveCallback(url)
             return
         }
-        router.present(.invitation)
+        guard InvitationParser.isPairingRoute(url) else {
+            appLog.log(.notice, .pairing, "pairing.nonPairingLinkIgnored")
+            return
+        }
+        guard activeInstance?.isStandalone == true else {
+            pendingStandalonePairingURL = url
+            isStandalonePairingPromptVisible = true
+            return
+        }
+        presentInvitationIfNeeded()
         await pairing.handleOpenURL(url)
     }
 

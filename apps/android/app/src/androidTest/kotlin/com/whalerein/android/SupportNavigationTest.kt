@@ -13,6 +13,9 @@ import com.whalerein.android.platform.applinks.AppLinkRouter
 import com.whalerein.android.state.access.StartupAuthorization
 import com.whalerein.android.state.access.StartupSnapshot
 import com.whalerein.android.state.core.Outcome
+import com.whalerein.android.state.core.InstanceKind
+import com.whalerein.android.state.fixtures.access.FakeProfilePort
+import com.whalerein.android.state.fixtures.access.profile
 import com.whalerein.android.ui.theme.WhaleReinTheme
 import org.junit.Rule
 import org.junit.Test
@@ -43,6 +46,13 @@ class SupportNavigationTest {
                 ),
             )
             fakeDirectory.sessionOutcome = Outcome.Success(null)
+            // The Standalone entry activates the local Standalone profile
+            // before it navigates, so the fixture must list one.
+            val fakeProfiles = profiles as FakeProfilePort
+            fakeProfiles.listedProfiles += profile(
+                "standalone-test",
+                kind = InstanceKind.Standalone,
+            )
         }
         val router = AppLinkRouter(RecordingDiagnosticSink())
         rule.setContent {

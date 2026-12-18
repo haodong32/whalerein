@@ -583,6 +583,40 @@
         }
       }
     },
+    "cloud.pairingLinkMessage" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You are in Cloud mode. Switch to Standalone mode and continue pairing?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前处于 Cloud 模式。切换到 Standalone 模式并继续配对吗？"
+          }
+        }
+      }
+    },
+    "cloud.pairingLinkTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standalone pairing link detected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "检测到 Standalone 配对链接"
+          }
+        }
+      }
+    },
     "cloud.refresh" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -766,6 +800,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在登录…"
+          }
+        }
+      }
+    },
+    "cloud.switchAndPair" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch and Pair"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换并配对"
           }
         }
       }
@@ -3693,6 +3744,23 @@
         }
       }
     },
+    "hosts.emptyCloud" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open WhaleRein on your computer and sign in with the same account. The computer will appear here automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在电脑上打开 WhaleRein 并登录同一账号，这台电脑会自动出现在这里。"
+          }
+        }
+      }
+    },
     "hosts.loadError" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5150,6 +5218,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "切换"
+          }
+        }
+      }
+    },
+    "service.switchFailedTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn't switch service"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法切换服务"
           }
         }
       }
@@ -6898,6 +6983,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开应用时默认使用所选电脑。"
+          }
+        }
+      }
+    },
+    "settings.connectedComputersCloudFooter" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in to WhaleRein on another computer with the same account; it will appear here."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在另一台电脑的 WhaleRein 中登录同一账号，该电脑会自动出现在这里。"
           }
         }
       }

@@ -9,11 +9,11 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::api::{
-    Cancellation, CommandHandle, ConnectionSnapshot, CoreResult, CreateSessionInput, DeliveryMode,
-    DiagnosticsSnapshot, DownloadOutcome, DownloadProgress, ExportManifest, ForkOutcome, HostInfo,
-    ModelCatalog, ObservationInterests, PendingQueue, PendingQueueAction, QuestionAnswer,
-    QuestionBatchInfo, SendReply, SessionCapabilities, SessionEvent, SessionKey, SessionList,
-    SessionListRequest, SessionModel, SessionSummary, SourceInstance,
+    Cancellation, ClientService, CommandHandle, ConnectionSnapshot, CoreResult, CreateSessionInput,
+    DeliveryMode, DiagnosticsSnapshot, DownloadOutcome, DownloadProgress, ExportManifest,
+    ForkOutcome, HostInfo, ModelCatalog, ObservationInterests, PendingQueue, PendingQueueAction,
+    QuestionAnswer, QuestionBatchInfo, SendReply, SessionCapabilities, SessionEvent, SessionKey,
+    SessionList, SessionListRequest, SessionModel, SessionSummary, SourceInstance,
 };
 use tokio::sync::mpsc;
 
@@ -420,6 +420,11 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// path and feeds the decision from `PairingDecide`, so the synchronous
     /// Core callback never blocks the caller.
     ///
+    /// The configured instance service comes from [`CoreBackend::service`].
+    /// Invitation pairing is Standalone-only, so a Cloud instance rejects the
+    /// action before this future is created; the default keeps scenario and
+    /// read-only backends source-compatible by modeling Standalone.
+    ///
     /// The default keeps read-only backends source-compatible.
     fn pair_standalone(
         &self,
@@ -428,6 +433,15 @@ pub trait CoreBackend: Send + Sync + 'static {
         _decision: mpsc::UnboundedReceiver<crate::api::PairingDecision>,
     ) -> BoxFuture<'_, CoreResult<crate::api::PairingOutcome>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// The service authority this instance was configured with.
+    ///
+    /// The projection layer reads it to enforce instance-mode isolation before
+    /// an operation reaches Core. The default keeps scenario and read-only
+    /// backends source-compatible: they model the Standalone pairing path.
+    fn service(&self) -> ClientService {
+        ClientService::Standalone
     }
 
     /// Begin the native iOS authorization-code flow.
@@ -681,6 +695,7 @@ mod tests {
             host_id: "host-1".into(),
             session_id: "session-1".into(),
         };
+        assert_eq!(backend.service(), ClientService::Standalone);
 
         let mut monitor = backend
             .start_host_monitor(vec!["host-1".into()])
