@@ -40,6 +40,7 @@
     </div>
     {#if onDismiss && dismissLabel}<button
         class="wr-icon-button"
+        type="button"
         aria-label={dismissLabel}
         onclick={onDismiss}
       >

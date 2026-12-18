@@ -34,7 +34,13 @@ function controller(snapshot) {
   }
 }
 
-const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+async function waitForFrame(frames, predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs
+  while (!frames.some(predicate)) {
+    if (Date.now() >= deadline) break
+    await new Promise(resolve => setTimeout(resolve, 1))
+  }
+}
 
 test('a large opening snapshot keeps only the watch position', async () => {
   const c = client()
@@ -45,7 +51,7 @@ test('a large opening snapshot keeps only the watch position', async () => {
     records: [{ event: { seq: 42, type: 'assistant/message', data: 'x'.repeat(64 * 1024) } }],
   }))
   await watches.watch({ session_id: 'session-1' }, c)
-  await settle()
+  await waitForFrame(c.frames, frame => frame.payload?.event?.type === 'snapshot')
   const opening = c.frames.find(frame => frame.payload?.event?.type === 'snapshot')
   assert.ok(opening)
   assert.equal(opening.payload.event.cursor, 42)
@@ -62,7 +68,7 @@ test('a small opening snapshot is metadata only too', async () => {
     records: [{ event: { seq: 7, type: 'assistant/message' } }],
   }))
   await watches.watch({ session_id: 'session-1' }, c)
-  await settle()
+  await waitForFrame(c.frames, frame => frame.payload?.event?.type === 'snapshot')
   const opening = c.frames.find(frame => frame.payload?.event?.type === 'snapshot')
   assert.ok(opening)
   assert.deepEqual(opening.payload.event.records, [])

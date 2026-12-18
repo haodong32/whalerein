@@ -626,7 +626,10 @@ fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError>
 }
 
 fn validate_websocket_url(value: &str) -> Result<(), CloudError> {
-    let value = value.trim();
+    // The value is stored verbatim, so validate it verbatim too: the shared
+    // grammar rejects raw control/whitespace, and the desktop relay parser
+    // refuses the same spelling later. Reject here rather than accept an
+    // enrollment the transport can never open.
     whalerein_endpoint::parse_websocket_url(value)
         .map_err(|_| CloudError::Protocol("Access relay WebSocket URL is invalid".into()))?;
     Ok(())
@@ -1044,6 +1047,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_exchange_rejects_a_websocket_url_with_surrounding_whitespace() {
+        let (client, listener, origin, identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+            let mut authorization = authorization(&origin, &identity);
+            authorization["authorization"]["purpose"] = json!("host_credential_recovery");
+            respond(socket, "200 OK", &authorization).await;
+
+            let (request, socket) = receive(&listener).await;
+            assert!(request
+                .line
+                .starts_with(&format!("POST /v1/enrollments/hosts/{HOST}/credential ")));
+            let mut credential = access_response()["credential"].clone();
+            credential["wsUrl"] = json!(" wss://access.test/v1/ws ");
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": credential,
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
+        });
+
+        let error = client
+            .enroll_with_bearer(BEARER, "workspace-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CloudError::Protocol(_)),
+            "a relay URL with surrounding whitespace must be rejected before it is stored: {error:?}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn credential_exchange_rejects_an_invalid_authority_key() {
         let (client, listener, origin, identity) = fixture().await;
         let server = tokio::spawn(async move {
@@ -1367,11 +1409,13 @@ mod tests {
 
     #[test]
     fn websocket_relay_urls_accept_only_credential_free_ws_endpoints() {
-        assert!(validate_websocket_url("ws://relay.test:8080/relay").is_ok());
+        assert!(validate_websocket_url("ws://127.0.0.1:8080/relay").is_ok());
         assert!(validate_websocket_url("wss://relay.test").is_ok());
         for invalid in [
             "not a url",
             "https://relay.test",
+            "ws://relay.test:8080/relay",
+            "ws://192.168.1.20:8080/relay",
             "ws://host.test:0/relay",
             "ws://user@relay.test/relay",
             "ws://user:secret@relay.test/relay",
@@ -1379,6 +1423,10 @@ mod tests {
             "wss:///relay.test",
             "ws://\\relay.test/v1/ws",
             "ws://relay.test\\v1/ws",
+            " wss://relay.test/v1/ws",
+            "wss://relay.test/v1/ws ",
+            "wss://relay.test/v1/ws\n",
+            "\twss://relay.test",
         ] {
             assert!(
                 matches!(

@@ -16,6 +16,7 @@ import type {
   CloudState,
   HubBridge,
   PairingState,
+  PairingStatus,
   ServiceSettings,
   SignInView
 } from './bridge.types';
@@ -49,7 +50,7 @@ interface HubMockControl {
   setRemoteDisableUnavailable(): void;
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
-  setCodexSocketReady(): void;
+  setCodexSocketReady(ready?: boolean): void;
   setDshControlOffline(): void;
   setDiscoveryFailure(enabled: boolean): void;
   setExternalPresence(agent: boolean, device: boolean): void;
@@ -58,6 +59,27 @@ interface HubMockControl {
    * time, so a test can prove a stale response never overwrites newer data.
    */
   holdNextSourceResponses(count: number, delayMs?: number): void;
+  /** Hold the next Codex connect/restart response or pairing status read open. */
+  holdNextCodexConnect(): void;
+  releaseCodexConnect(): void;
+  holdNextCodexRestart(): void;
+  releaseCodexRestart(): void;
+  holdNextPairingStatus(): void;
+  releasePairingStatus(): void;
+  /**
+   * Hold the next owner snapshot read open, then resolve it on release or
+   * reject it when `fail` is set (a transient read failure that leaves the
+   * network usable for later reads).
+   */
+  holdNextOwnerSnapshot(fail?: boolean): void;
+  releaseOwnerSnapshot(): void;
+  /**
+   * Hold the next window-close response open so the window stays mounted while
+   * the close is in flight; release it to dispatch the closed event or reject
+   * it when `fail` is set.
+   */
+  holdNextWindowClose(fail?: boolean): void;
+  releaseWindowClose(): void;
   resetCalls(): void;
 }
 
@@ -65,6 +87,15 @@ declare global {
   interface Window {
     __whaleReinHubMock?: HubMockControl;
   }
+}
+
+type BridgeHoldKind =
+  'codex-connect' | 'codex-restart' | 'pairing-status' | 'owner-snapshot' | 'window-close';
+
+interface BridgeHold {
+  promise: Promise<void>;
+  release: () => void;
+  fail?: boolean;
 }
 
 const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
@@ -111,6 +142,44 @@ export function createMockBridge(): HubBridge {
   let sourceHoldRemaining = 0;
   let sourceHoldDelayMs = 0;
   let discoveryFailure = false;
+  const holds: Record<
+    BridgeHoldKind,
+    { pending: BridgeHold | null; release: (() => void) | null }
+  > = {
+    'codex-connect': { pending: null, release: null },
+    'codex-restart': { pending: null, release: null },
+    'pairing-status': { pending: null, release: null },
+    'owner-snapshot': { pending: null, release: null },
+    'window-close': { pending: null, release: null }
+  };
+
+  function holdNext(kind: BridgeHoldKind, fail = false) {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    holds[kind] = { pending: { promise, release, fail }, release };
+  }
+
+  function releaseHeld(kind: BridgeHoldKind) {
+    const held = holds[kind];
+    holds[kind] = { pending: null, release: null };
+    held.pending?.release();
+    held.release?.();
+  }
+
+  /**
+   * Resolve once the test releases the hold. A hold applies to the request that
+   * is already in flight when it is installed, so the captured response can be
+   * delivered after a later state event.
+   */
+  async function waitForHold(kind: BridgeHoldKind): Promise<boolean> {
+    const held = holds[kind].pending;
+    if (!held) return false;
+    holds[kind].pending = null;
+    await held.promise;
+    return held.fail === true;
+  }
 
   const ownerFixtures = params.get('owner') === 'devices';
   if (ownerFixtures) {
@@ -277,7 +346,7 @@ export function createMockBridge(): HubBridge {
     async ownerSnapshot() {
       record('owner_snapshot');
       ensureNetwork();
-      return projectOwnerSnapshot({
+      const response = projectOwnerSnapshot({
         clients,
         paired_devices: [
           ...ownerClients.map((client) => ({
@@ -288,6 +357,13 @@ export function createMockBridge(): HubBridge {
         ],
         pairing_requests: ownerClaims
       });
+      // Capture the owner view when the read starts; releasing after a network
+      // failure rejects the refresh like a real failed snapshot read.
+      if (await waitForHold('owner-snapshot')) {
+        throw new HubBridgeError('WhaleRein Hub could not read the owner snapshot.');
+      }
+      ensureNetwork();
+      return response;
     },
     async ownerAgentIncarnation(agentId) {
       record('owner_agent_incarnation', { agentId });
@@ -308,6 +384,7 @@ export function createMockBridge(): HubBridge {
     },
     async decidePairing(claimId, approve) {
       record('decide_pairing', { claimId, approve });
+      ensureNetwork();
       ownerClaims = ownerClaims.filter((row) => row.claim_id !== claimId);
       if (approve) {
         // The backend owns the terminal outcome: an owner approval commits a
@@ -425,6 +502,7 @@ export function createMockBridge(): HubBridge {
     },
     async applyDshAppServer(id) {
       record('apply_dsh_app_server', { id });
+      ensureNetwork();
       const agent = agents.find((entry) => entry.id === id && entry.appServer?.repairable);
       if (!agent?.appServer) throw new HubBridgeError('This DSH profile cannot be repaired.');
       agent.appServer = {
@@ -434,10 +512,12 @@ export function createMockBridge(): HubBridge {
         repairable: false
       };
       agent.status = 'needsRestart';
+      agent.detail = RESTART_DETAIL;
       return { sources: cloneControls(), restartRequired: true };
     },
     async connectCodex(id) {
       record('connect_codex', { id });
+      await waitForHold('codex-connect');
       if (
         scenario === 'codex-setup' &&
         !agents.some((agent) => agent.id === id && agent.canToggle)
@@ -462,6 +542,7 @@ export function createMockBridge(): HubBridge {
     },
     async restartCodexClient(id, client) {
       record('restart_codex_client', { id, client });
+      await waitForHold('codex-restart');
       const agent = agents.find((entry) => entry.id === id);
       if (agent) {
         agent.status = 'off';
@@ -542,8 +623,13 @@ export function createMockBridge(): HubBridge {
     async pairingStatus() {
       record('pairing_status');
       ensureNetwork();
-      if (!activePairing) return { state: 'idle', detail: null };
-      return { state: pairingState, detail: safeText(pairingDetail, 200) || null };
+      const response: PairingStatus = !activePairing
+        ? { state: 'idle', detail: null }
+        : { state: pairingState, detail: safeText(pairingDetail, 200) || null };
+      // Capture the backend status when the read starts, so a held response
+      // models a slow read that started before a later event changed the state.
+      await waitForHold('pairing-status');
+      return response;
     },
     async openPairingWindow() {
       record('open_pairing_window');
@@ -552,6 +638,11 @@ export function createMockBridge(): HubBridge {
     async closeWindow(label) {
       const target = label ?? 'settings';
       record('close_window', { label: target });
+      // A native close is a round trip; holding it models a close that is still
+      // in flight while the webview stays alive.
+      if (await waitForHold('window-close')) {
+        throw new HubBridgeError('The window could not close.');
+      }
       window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
     }
   };
@@ -575,6 +666,7 @@ export function createMockBridge(): HubBridge {
       activePairing = true;
       pairingState = state;
       pairingDetail = detail;
+      notify();
     },
     setSignInState(state, error = null) {
       signIn = projectSignInView({ state, error });
@@ -603,11 +695,11 @@ export function createMockBridge(): HubBridge {
           : null
       };
     },
-    setCodexSocketReady() {
+    setCodexSocketReady(ready = true) {
       const agent = agents.find((entry) => entry.id === 'codex-local');
       if (agent) {
-        agent.status = 'off';
-        agent.canToggle = true;
+        agent.status = ready ? 'off' : 'notRunning';
+        agent.canToggle = ready;
       }
     },
     setDshControlOffline() {
@@ -641,6 +733,36 @@ export function createMockBridge(): HubBridge {
     holdNextSourceResponses(count, delayMs = 1000) {
       sourceHoldRemaining = Math.max(0, Math.trunc(count));
       sourceHoldDelayMs = Math.max(0, Math.trunc(delayMs));
+    },
+    holdNextCodexConnect() {
+      holdNext('codex-connect');
+    },
+    releaseCodexConnect() {
+      releaseHeld('codex-connect');
+    },
+    holdNextCodexRestart() {
+      holdNext('codex-restart');
+    },
+    releaseCodexRestart() {
+      releaseHeld('codex-restart');
+    },
+    holdNextPairingStatus() {
+      holdNext('pairing-status');
+    },
+    releasePairingStatus() {
+      releaseHeld('pairing-status');
+    },
+    holdNextOwnerSnapshot(fail = false) {
+      holdNext('owner-snapshot', fail);
+    },
+    releaseOwnerSnapshot() {
+      releaseHeld('owner-snapshot');
+    },
+    holdNextWindowClose(fail = false) {
+      holdNext('window-close', fail);
+    },
+    releaseWindowClose() {
+      releaseHeld('window-close');
     },
     resetCalls() {
       calls.length = 0;

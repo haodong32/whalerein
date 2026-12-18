@@ -18,19 +18,28 @@
   } = $props();
   let anchor: HTMLDivElement | undefined = $state();
   let query = $state('');
+  let inputValue = $state('');
   let open = $state(false);
   const filtered = $derived(
     options.filter((o) => o.label.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
   );
+  const selectedLabel = $derived(options.find((o) => o.value === value)?.label ?? '');
+  $effect(() => {
+    if (!open) inputValue = selectedLabel;
+  });
 </script>
 
 <Combobox.Root
   type="single"
   bind:open
   bind:value
+  {inputValue}
   {disabled}
-  onOpenChange={(open) => {
-    if (!open) query = '';
+  onOpenChange={(nextOpen) => {
+    if (!nextOpen) {
+      query = '';
+      inputValue = selectedLabel;
+    }
   }}
 >
   <div class="wr-input-shell" data-disabled={disabled || undefined} bind:this={anchor}>
@@ -39,6 +48,7 @@
       {placeholder}
       oninput={(e) => {
         query = e.currentTarget.value;
+        inputValue = e.currentTarget.value;
         if (!query) value = '';
         open = true;
       }}

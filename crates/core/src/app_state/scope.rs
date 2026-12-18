@@ -34,8 +34,9 @@ pub(crate) enum AccountScope {
     /// never applies.
     SignedIn,
     /// A per-account read: a same-account result and the retained
-    /// signed-out/ending review state apply, but a different signed-in account
-    /// never does.
+    /// signed-out/ending review state of that same account apply, but a
+    /// different signed-in account or another account's review state never
+    /// does.
     ReadOrReview,
 }
 
@@ -56,7 +57,12 @@ impl AccountEpoch {
         }
     }
 
-    fn accepts(&self, current_key: Option<&(String, String)>, current_generation: u64) -> bool {
+    fn accepts(
+        &self,
+        current_key: Option<&(String, String)>,
+        current_review_key: Option<&(String, String)>,
+        current_generation: u64,
+    ) -> bool {
         match self.scope {
             AccountScope::Same => {
                 self.key.as_ref() == current_key && self.generation == current_generation
@@ -72,8 +78,11 @@ impl AccountEpoch {
                 }
                 (None, Some(_)) => false,
                 // A read may still settle into the retained signed-out review
-                // state that a local sign-out or self-revocation produced.
-                (_, None) => true,
+                // state that its own account's sign-out or self-revocation
+                // produced. Another account's ending, or a confirmed sign-out,
+                // carries no matching review state and must not accept it.
+                (Some(expected), None) => current_review_key == Some(expected),
+                (None, None) => true,
             },
         }
     }
@@ -127,6 +136,7 @@ impl ScopeToken {
         &self,
         current_identity: IdentityEpoch,
         current_account_key: Option<&(String, String)>,
+        current_review_key: Option<&(String, String)>,
         current_account_generation: u64,
     ) -> bool {
         if self
@@ -137,7 +147,11 @@ impl ScopeToken {
         }
         match &self.account {
             None => true,
-            Some(account) => account.accepts(current_account_key, current_account_generation),
+            Some(account) => account.accepts(
+                current_account_key,
+                current_review_key,
+                current_account_generation,
+            ),
         }
     }
 }
@@ -154,8 +168,8 @@ mod tests {
     fn an_identity_epoch_token_rejects_every_later_epoch() {
         let epoch = IdentityEpoch::default();
         let token = ScopeToken::identity(epoch);
-        assert!(token.accepts(epoch, None, 0));
-        assert!(!token.accepts(epoch.advance(), None, 0));
+        assert!(token.accepts(epoch, None, None, 0));
+        assert!(!token.accepts(epoch.advance(), None, None, 0));
     }
 
     #[test]
@@ -163,9 +177,9 @@ mod tests {
         let epoch = IdentityEpoch::default();
         let account = AccountEpoch::new(Some(key("a")), 3, AccountScope::Same);
         let token = ScopeToken::account_only(account);
-        assert!(token.accepts(epoch.advance(), Some(&key("a")), 3));
-        assert!(!token.accepts(epoch, Some(&key("b")), 3));
-        assert!(!token.accepts(epoch, Some(&key("a")), 4));
+        assert!(token.accepts(epoch.advance(), Some(&key("a")), None, 3));
+        assert!(!token.accepts(epoch, Some(&key("b")), None, 3));
+        assert!(!token.accepts(epoch, Some(&key("a")), None, 4));
     }
 
     #[test]
@@ -174,17 +188,17 @@ mod tests {
             IdentityEpoch::default(),
             AccountEpoch::new(Some(key("a")), 3, AccountScope::Same),
         );
-        assert!(token.accepts(IdentityEpoch::default(), Some(&key("a")), 3));
-        assert!(!token.accepts(IdentityEpoch::default(), Some(&key("b")), 3));
-        assert!(!token.accepts(IdentityEpoch::default(), Some(&key("a")), 4));
-        assert!(!token.accepts(IdentityEpoch::default(), None, 3));
+        assert!(token.accepts(IdentityEpoch::default(), Some(&key("a")), None, 3));
+        assert!(!token.accepts(IdentityEpoch::default(), Some(&key("b")), None, 3));
+        assert!(!token.accepts(IdentityEpoch::default(), Some(&key("a")), None, 4));
+        assert!(!token.accepts(IdentityEpoch::default(), None, None, 3));
 
         let signed_out = ScopeToken::account(
             IdentityEpoch::default(),
             AccountEpoch::new(None, 5, AccountScope::Same),
         );
-        assert!(signed_out.accepts(IdentityEpoch::default(), None, 5));
-        assert!(!signed_out.accepts(IdentityEpoch::default(), None, 6));
+        assert!(signed_out.accepts(IdentityEpoch::default(), None, None, 5));
+        assert!(!signed_out.accepts(IdentityEpoch::default(), None, None, 6));
     }
 
     #[test]
@@ -193,14 +207,14 @@ mod tests {
             IdentityEpoch::default(),
             AccountEpoch::new(None, 1, AccountScope::SignedIn),
         );
-        assert!(!token.accepts(IdentityEpoch::default(), None, 1));
+        assert!(!token.accepts(IdentityEpoch::default(), None, None, 1));
 
         let token = ScopeToken::account(
             IdentityEpoch::default(),
             AccountEpoch::new(Some(key("a")), 1, AccountScope::SignedIn),
         );
-        assert!(token.accepts(IdentityEpoch::default(), Some(&key("a")), 1));
-        assert!(!token.accepts(IdentityEpoch::default(), None, 1));
+        assert!(token.accepts(IdentityEpoch::default(), Some(&key("a")), None, 1));
+        assert!(!token.accepts(IdentityEpoch::default(), None, None, 1));
     }
 
     #[test]
@@ -209,15 +223,28 @@ mod tests {
             IdentityEpoch::default(),
             AccountEpoch::new(Some(key("a")), 2, AccountScope::ReadOrReview),
         );
-        assert!(token.accepts(IdentityEpoch::default(), Some(&key("a")), 2));
-        assert!(!token.accepts(IdentityEpoch::default(), Some(&key("b")), 3));
-        assert!(token.accepts(IdentityEpoch::default(), None, 3));
+        assert!(token.accepts(IdentityEpoch::default(), Some(&key("a")), None, 2));
+        assert!(!token.accepts(IdentityEpoch::default(), Some(&key("b")), None, 3));
+        assert!(token.accepts(IdentityEpoch::default(), None, Some(&key("a")), 3));
+        assert!(
+            !token.accepts(IdentityEpoch::default(), None, Some(&key("b")), 3),
+            "another account's retained review state must not accept this read"
+        );
+        assert!(
+            !token.accepts(IdentityEpoch::default(), None, None, 3),
+            "a confirmed sign-out retains no review state for this read"
+        );
 
         let signed_out = ScopeToken::account(
             IdentityEpoch::default(),
             AccountEpoch::new(None, 4, AccountScope::ReadOrReview),
         );
-        assert!(signed_out.accepts(IdentityEpoch::default(), None, 4));
-        assert!(!signed_out.accepts(IdentityEpoch::default(), Some(&key("a")), 4));
+        assert!(signed_out.accepts(IdentityEpoch::default(), None, None, 4));
+        assert!(!signed_out.accepts(
+            IdentityEpoch::default(),
+            Some(&key("a")),
+            Some(&key("a")),
+            4
+        ));
     }
 }

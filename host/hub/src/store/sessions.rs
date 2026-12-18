@@ -390,7 +390,9 @@ impl Store {
     /// A cold inventory has no membership to preserve, so a partial first page
     /// must still expose its rows while the remaining pages are backfilled. It
     /// never deactivates rows missing from the page: only a completed listing
-    /// proves deletion.
+    /// proves deletion. Rows observed on this live page stay fresh; rows kept
+    /// from an older inventory remain stale until a completed page confirms
+    /// them.
     pub fn apply_first_inventory_page(
         &self,
         authority: &str,
@@ -425,11 +427,6 @@ impl Store {
                 incarnation,
                 summary,
                 generation,
-            )?;
-            tx.execute(
-                "UPDATE sessions SET stale = 1
-                 WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
-                params![authority, registration, summary.native_id.0],
             )?;
         }
         tx.commit()?;

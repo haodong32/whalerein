@@ -81,7 +81,9 @@ UniFFI projection and both mobile components:
 - **Math.** `$...$` / `$$...$$` are handled by `pulldown-cmark`
   (`ENABLE_MATH`), whose whitespace rules keep `$100`, `$50 - $80` and
   `price $5` out of math. `\(...\)` / `\[...\]` are rewritten to the dollar
-  equivalents outside fenced and inline code by the source pre-pass.
+  equivalents by the source pre-pass, which skips fenced and indented code
+  (including blocks nested in blockquotes and list items), inline code and raw
+  HTML blocks.
 - **Links/images.** `InlineLink.allowed` is `false` for any scheme outside
   `allowed_link_schemes` (so `javascript:`, `file:`, `data:` are rejected);
   scheme-less destinations (relative, anchor, protocol-relative) carry no
@@ -90,9 +92,13 @@ UniFFI projection and both mobile components:
 - **Alerts.** `[!NOTE]`/`[!TIP]`/`[!IMPORTANT]`/`[!WARNING]`/`[!CAUTION]` on a
   quote's first line become `Quote.alert` with the marker stripped; inline
   markers stay literal text, matching GitHub.
-- **Details.** `<details><summary>…</summary>…</details>` becomes a recursive
-  `Details` block. Any other raw HTML is passed through as safe text, and
-  `<br>`/`<br/>`/`<br />` become `InlineKind::HardBreak` (including table cells).
+- **Details.** A top-level `<details><summary>…</summary>…</details>` becomes a
+  recursive `Details` block; prose on the same line before or after it is kept
+  as paragraph text. A `<details>` nested in a blockquote, list item (including
+  indented or lazy continuation lines), footnote definition or raw HTML block
+  stays literal raw HTML in that container and is never hoisted. Any other raw
+  HTML is passed through as safe text, and `<br>`/`<br/>`/`<br />` become
+  `InlineKind::HardBreak` (including table cells).
 - **Highlight cache.** Bounded LRU (default 256 entries) keyed by
   `(canonical language, xxh3_64(code))`, O(1) operations, exposed through
   `StreamMarkdownEngine::cache_stats()` / `reset_cache_stats()` /

@@ -25,6 +25,9 @@ struct AppEnvironment {
     let configuration: AppConfigurationStore?
     let activeInstance: AppInstance?
     let usesFixtures: Bool
+    /// OS background-execution adapter used by the scene lifecycle. Injected so
+    /// tests can observe assertion begin/end/expiration deterministically.
+    let backgroundExecution: any BackgroundExecutionProviding
 
     private let bridgeFactory: @MainActor (AppInstance) async throws -> AppStateBridge
 
@@ -37,7 +40,8 @@ struct AppEnvironment {
         configuration: AppConfigurationStore?,
         activeInstance: AppInstance?,
         usesFixtures: Bool,
-        bridgeFactory: @escaping @MainActor (AppInstance) async throws -> AppStateBridge
+        bridgeFactory: @escaping @MainActor (AppInstance) async throws -> AppStateBridge,
+        backgroundExecution: (any BackgroundExecutionProviding)? = nil
     ) {
         self.appVersion = appVersion
         self.dataDirectory = dataDirectory
@@ -48,6 +52,7 @@ struct AppEnvironment {
         self.activeInstance = activeInstance
         self.usesFixtures = usesFixtures
         self.bridgeFactory = bridgeFactory
+        self.backgroundExecution = backgroundExecution ?? UIKitBackgroundExecutionProvider()
     }
 
     func makeBridge(for instance: AppInstance) async throws -> AppStateBridge {

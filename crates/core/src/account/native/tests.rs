@@ -15,6 +15,8 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
             | "/device_quota_exceeded" => 409,
             "/missing" => 404,
             "/invalid" => 400,
+            "/request_timeout" => 408,
+            "/gateway_timeout" => 504,
             _ => 503,
         };
         MockResponse::json(
@@ -36,6 +38,8 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
         ("invalid", "invalid_argument"),
         ("forbidden", "unauthorized"),
         ("outage", "unavailable"),
+        ("request_timeout", "timeout"),
+        ("gateway_timeout", "timeout"),
     ] {
         let response = client
             .get(server.url().join(path).unwrap())
@@ -2415,6 +2419,85 @@ async fn legacy_session_without_proof_requires_sign_in_without_removing_the_acco
     assert_eq!(instance.manifest().unwrap().unwrap().account, Some(scope));
 }
 
+/// A proof-less legacy session is reported signed out everywhere else, so it
+/// must not keep authenticating Cloud account calls with its bearer token.
+#[tokio::test]
+async fn legacy_session_without_proof_key_cannot_authenticate_account_reads() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    let server = MockServer::start(Arc::new(move |_request| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        MockResponse::json(200, &json!({"workspace": {"id": "workspace"}, "hosts": []}))
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let mut legacy = seed_session(&client, "legacy-session");
+    legacy.proof_key.clear();
+    client
+        .save(&AccountState {
+            active: Some(legacy),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(matches!(
+        client.hosts_for_device(None).await,
+        Err(CoreError::AuthenticationRequired)
+    ));
+    assert!(matches!(
+        client.sessions().await,
+        Err(CoreError::AuthenticationRequired)
+    ));
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "a legacy session without a proof key must not send its bearer to Cloud"
+    );
+}
+
+/// Cached regional permits belong to the session that was signed in. A legacy
+/// session without a proof key is treated as signed out, so Access session
+/// checks must not keep reporting it as current.
+#[tokio::test]
+async fn legacy_session_cached_regional_permit_is_not_reported_current() {
+    let server = MockServer::start(Arc::new(|_| MockResponse::empty(404))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let mut legacy = seed_session(&client, "legacy-session");
+    legacy.proof_key.clear();
+    legacy.regional = Some(RegionalSession {
+        id: legacy.id.clone(),
+        device_id: "fixture-device".into(),
+        permissions: BTreeMap::from([(
+            "https://access.fixture.test".into(),
+            RegionalPermission {
+                region: "fixture-region".into(),
+                revision: 1,
+                access_origin: Url::parse("https://access.fixture.test").unwrap(),
+                expires_at: unix_now() + 300,
+                permit: "fixture-permit".into(),
+                renew_after: unix_now() + 300,
+            },
+        )]),
+    });
+    client
+        .save(&AccountState {
+            active: Some(legacy),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(
+        AccountClient::local_regional_session(&secrets, Some("fixture-device"))
+            .unwrap()
+            .is_none(),
+        "a legacy session's cached permit must not be reported as current"
+    );
+}
+
 #[tokio::test]
 async fn client_installation_revocation_and_key_rotation_use_scoped_routes() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
@@ -2488,6 +2571,11 @@ async fn cloud_sign_in_start_maps_rejection_statuses() {
         (400, "invalid_argument"),
         (401, "unauthorized"),
         (403, "unauthorized"),
+        (404, "protocol_version_incompatible"),
+        (405, "protocol_version_incompatible"),
+        (408, "timeout"),
+        (426, "protocol_version_incompatible"),
+        (504, "timeout"),
         (503, "unavailable"),
     ] {
         let server = MockServer::start(Arc::new(move |_request| MockResponse::empty(status))).await;
@@ -2498,6 +2586,49 @@ async fn cloud_sign_in_start_maps_rejection_statuses() {
             Ok(_) => panic!("status {status} must not start a Cloud sign-in"),
             Err(error) => error,
         };
+        assert_eq!(error.code(), expected, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn cloud_sign_in_start_maps_the_shared_upgrade_code_before_status() {
+    let server = MockServer::start(Arc::new(|_request| {
+        MockResponse::json(403, &json!({"code": "client_upgrade_required"}))
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let error = client
+        .auth_start()
+        .await
+        .err()
+        .expect("an upgrade code must reject the attempt start");
+    assert_eq!(error.code(), "protocol_version_incompatible");
+}
+
+#[tokio::test]
+async fn account_host_listing_maps_upgrade_and_timeout_responses() {
+    for (status, expected) in [
+        (408, "timeout"),
+        (426, "protocol_version_incompatible"),
+        (504, "timeout"),
+    ] {
+        let server = MockServer::start(Arc::new(move |_request| MockResponse::empty(status))).await;
+        let directory = tempfile::tempdir().unwrap();
+        let (instance, secrets, _) = native_test_instance(directory.path());
+        let client = native_test_client(&instance, &secrets, &server, true).await;
+        client
+            .save(&AccountState {
+                active: Some(seed_session(&client, "fixture-session")),
+                ..AccountState::default()
+            })
+            .unwrap();
+        let error = client
+            .hosts_for_device(None)
+            .await
+            .err()
+            .expect("host listing must fail");
         assert_eq!(error.code(), expected, "status {status}");
     }
 }
@@ -2683,6 +2814,83 @@ async fn login_restarts_an_expired_prompt_attempt_with_fresh_material() {
     assert_eq!(shown.verification_uri, server.url().join("device").unwrap());
     assert!(matches!(login.await.unwrap(), Err(CoreError::Unauthorized)));
     assert!(load_state(&secrets).unwrap().attempt.is_none());
+}
+
+/// A device-flow sign-in that replaces a pre-proof-key session must not drop
+/// the old session's revocation credential: the superseded remote session is
+/// queued for sign-out exactly like a replaced native session.
+#[tokio::test]
+async fn device_login_queues_the_replaced_legacy_session_for_revocation() {
+    let revocations = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded = revocations.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        let origin = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/login") => MockResponse::json(
+                200,
+                &json!({
+                    "verificationUri": format!("{origin}/device"), "userCode": "ABCD",
+                    "expiresAt": unix_now() + 60, "intervalSeconds": 1,
+                }),
+            ),
+            ("POST", "/api/v1/client/login/poll") => MockResponse::json(
+                200,
+                &json!({
+                    "state": "active", "sessionId": "replacement-session",
+                    "expiresAt": unix_now() + 600,
+                    "account": {"id":"acct","email":"","issuer":IOS_TEST_ISSUER,"subject":"subject"},
+                    "workspace": {"id":"workspace"},
+                }),
+            ),
+            ("POST", "/api/v1/client/sessions/legacy-session/revoke") => {
+                let bearer = request.headers["authorization"]
+                    .strip_prefix("Bearer ")
+                    .expect("revocation bearer")
+                    .to_owned();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(("legacy-session".to_owned(), bearer));
+                MockResponse::json(200, &json!({"state":"revoked"}))
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let mut legacy = seed_session(&client, "legacy-session");
+    let revocation = legacy.revocation.clone();
+    legacy.proof_key.clear();
+    client
+        .save(&AccountState {
+            active: Some(legacy),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let account = client.login(|_| {}).await.unwrap();
+    assert_eq!(account.workspace.id, "workspace");
+    let state = load_state(&secrets).unwrap();
+    assert_eq!(
+        state.active.as_ref().map(|session| session.id.as_str()),
+        Some("replacement-session")
+    );
+    assert!(
+        state
+            .logouts
+            .iter()
+            .any(|logout| logout.id == "legacy-session"),
+        "the replaced legacy session must stay queued for revocation"
+    );
+
+    client.retry_remote_signout().await.unwrap();
+    assert!(load_state(&secrets).unwrap().logouts.is_empty());
+    assert_eq!(
+        revocations.lock().unwrap().as_slice(),
+        &[("legacy-session".to_owned(), revocation)]
+    );
 }
 
 #[tokio::test]

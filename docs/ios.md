@@ -142,7 +142,7 @@ deployment baseline.
 (invitation URI, Host, session) for the `Integration` plan. It exposes a
 token-protected loopback control API for fresh invitations, fixture events,
 Access restarts, and WebSocket transport fault injection so transport loss can be tested
-while HTTPS stays reachable. See [tools/ios-stack/README.md](../tools/ios-stack/README.md)
+while the HTTP API stays reachable. See [tools/ios-stack/README.md](../tools/ios-stack/README.md)
 for variables and lifecycle, and [CI test tiers](testing.md#ci-test-tiers) for
 self-hosted runner configuration (`WHALEREIN_IOS_STACK_RUNNER`). Live contract
 comparison lives in `WhaleReinIntegrationTests` (`ContractParityTests/testLocalStackParity`
@@ -150,10 +150,12 @@ stays skipped in the Unit plan).
 
 ## CI
 
-`.github/workflows/ios.yml` reports a lightweight `iOS gate` on ordinary PRs
-(not iOS test evidence). Full `Unit` + `UI` verification runs on `run-full-ci`,
-`main` pushes, nightly and manual dispatch (`unit`, `smoke`, `full`,
-`integration`). See [CI test tiers](testing.md#ci-test-tiers).
+`.github/workflows/ios.yml` reports the required `iOS gate` on every PR. A PR
+that touches iOS sources runs the `Unit` plan, which also compiles the Release
+configuration for the Release surface scan, so Debug-only code cannot reach
+`main`. The `UI` shards and the iOS 18 unit job run on `run-full-ci`, `main`
+pushes, nightly and manual dispatch (`unit`, `smoke`, `full`, `integration`).
+See [CI test tiers](testing.md#ci-test-tiers).
 
 ## Security and accessibility
 

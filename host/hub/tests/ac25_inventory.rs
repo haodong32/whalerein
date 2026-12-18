@@ -2,7 +2,7 @@ mod common;
 
 use std::time::Duration;
 
-use whalerein_hub::{HubError, IsolationConfig, SyntheticInstanceSpec};
+use whalerein_hub::{Availability, HubError, IsolationConfig, SyntheticInstanceSpec};
 
 use common::*;
 
@@ -301,5 +301,116 @@ async fn offline_instance_clears_stale_live_execution_status_fields() {
     assert!(
         !offline.sessions[0].needs_confirmation,
         "offline agent must not report needs_confirmation"
+    );
+}
+
+#[tokio::test]
+async fn ac25_cold_first_page_rows_are_live_for_attachments_and_approvals() {
+    use whalerein_hub::NativeAttachmentRef;
+
+    let spec = SyntheticInstanceSpec::new("reg-a", "A", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-a", "Session", true, true, None))
+        .with_approval(approval_fixture("approval-1", "native-a", "guard-1"))
+        .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec());
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach(&fixture, "reg-a").await;
+    fixture
+        .hub
+        .set_checked(&instance.public_id, true)
+        .expect("check");
+    fixture
+        .adapter
+        .set_inventory_mode("reg-a", InventoryMode::StallAfterFirst);
+    assert!(!fixture.hub.inventory_present(&instance.public_id).unwrap());
+
+    // A cold inventory fetches one live page synchronously and backfills the
+    // rest asynchronously. The rows on that page were just observed from the
+    // source, so they must be usable while the backfill is still running.
+    let refresh = fixture
+        .hub
+        .refresh_inventory_first_page(&instance.public_id)
+        .await
+        .expect("cold first page");
+    assert_eq!(refresh.reason, "partial");
+    assert!(!refresh.replaced_membership);
+
+    let sessions = fixture
+        .hub
+        .sessions(&device(PHONE), &instance.public_id)
+        .expect("sessions");
+    assert_eq!(sessions.sessions.len(), 1);
+    let session = session_id(&sessions);
+
+    let opened = fixture
+        .hub
+        .attachment_open(
+            &device(PHONE),
+            session.as_str(),
+            &NativeAttachmentRef {
+                attachment_id: "att-1".into(),
+                media_type: "text/plain".into(),
+                width: None,
+                height: None,
+                bytes: None,
+                name: Some("note.txt".into()),
+            },
+        )
+        .await;
+    assert!(
+        opened.is_ok(),
+        "a session served by the cold first page must remain usable: {opened:?}"
+    );
+
+    let approvals = fixture
+        .hub
+        .approvals(&device(PHONE), Some(&session))
+        .await
+        .expect("approval list for a freshly listed session");
+    assert_eq!(approvals.len(), 1, "the pending approval must be visible");
+
+    assert!(
+        !sessions.sessions[0].stale,
+        "a row observed on the cold first page must not be marked stale"
+    );
+}
+
+#[tokio::test]
+async fn ac25_inventory_state_change_advances_catalog_generation() {
+    let fixture = fixture(vec![one("reg-a", "fp-a", "native-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let before = fixture
+        .hub
+        .catalog(&device(PHONE))
+        .expect("catalog before partial inventory");
+    assert_eq!(before.instances.len(), 1);
+    assert_eq!(before.instances[0].availability, Availability::Online);
+
+    fixture
+        .adapter
+        .set_inventory_mode("reg-a", InventoryMode::Partial);
+    let refresh = fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("partial refresh");
+    assert_eq!(refresh.reason, "partial");
+    assert!(!refresh.replaced_membership);
+
+    let after = fixture
+        .hub
+        .catalog(&device(PHONE))
+        .expect("catalog after partial inventory");
+    assert_eq!(after.instances.len(), 1);
+    assert_eq!(
+        after.instances[0].availability,
+        Availability::Stale,
+        "a partial inventory marks the checked Agent stale"
+    );
+    assert!(
+        after.visibility_generation > before.visibility_generation,
+        "the catalog-visible Online to Stale change must advance the generation: {} -> {}",
+        before.visibility_generation,
+        after.visibility_generation
     );
 }

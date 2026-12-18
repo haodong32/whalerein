@@ -177,6 +177,29 @@ func TestStockProtoJSONRejectsAdditiveFields(t *testing.T) {
 	}
 }
 
+// The unknown-tag vector must carry a tag this build does not know. A reused
+// known tag still satisfies the subset expectation while silently proving
+// nothing about unknown-tag skipping.
+func TestBinaryUnknownTagVectorCarriesOnlyAnUnknownTag(t *testing.T) {
+	vector := vectorByID(t, "binary-unknown-tag-is-ignored")
+	bytes, err := hex.DecodeString(vector.Hex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request HostRequest
+	if err := proto.Unmarshal(bytes, &request); err != nil {
+		t.Fatalf("binary decode: %v", err)
+	}
+	if len(request.ProtoReflect().GetUnknown()) == 0 {
+		t.Fatal("binary-unknown-tag-is-ignored reuses a known HostRequest tag")
+	}
+	known := proto.Clone(&request).(*HostRequest)
+	known.ProtoReflect().SetUnknown(nil)
+	if !proto.Equal(known, &HostRequest{RequestId: "req-1"}) {
+		t.Fatalf("unknown-tag vector populated known HostRequest fields: %v", known)
+	}
+}
+
 func TestRequireOneofRejectsAnUnknownOneofName(t *testing.T) {
 	err := RequireOneof(&RequestPayload{}, "not_a_oneof")
 	if err == nil {

@@ -6,7 +6,7 @@ contract that an XCTest can read.
 
 ```
 iOS Simulator / XCTest
-  │  pair invitation, HTTPS + WebSocket over 127.0.0.1
+  │  pair invitation, plaintext HTTP + WebSocket over 127.0.0.1
   ▼
 WhaleRein Access (Go, built from this worktree) ── node-local SQLite file
   │  in-process /v1/ws transport
@@ -93,7 +93,7 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 | `current/state.json` | JSON contract, mode 0600 |
 | `current/contract.env` | Same values as shell variables, mode 0600 |
 | `current/invitation.txt` | Current invitation URI, mode 0600 |
-| `current/secrets/` | Access, Host, callback and control tokens, mode 0600 |
+| `current/secrets/` | Access, Host and control secrets, mode 0600 |
 | `current/access.yaml` | Generated per-run Access configuration, including the `ws` listener |
 | `current/logs` (`supervisor.log`, `access.log`, `dsh.log`, `plugin.log`) | Diagnostics, mode 0600; no secrets or payload contents |
 | `current/client.toml`, `current/client/` | Selected CLI config and private instance data |
@@ -106,7 +106,7 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 |---|---|
 | `schema` | `whalerein/ios-stack/v1` |
 | `ready` | Stack reached readiness when the contract was written |
-| `access_url`, `ws_url` | Loopback HTTPS and WebSocket endpoints |
+| `access_url`, `ws_url` | Loopback HTTP and WebSocket endpoints |
 | `invitation_uri` | Current pairing invitation (one-time token) |
 | `invitation_expires_at_unix_ms` | Invitation expiry |
 | `host_id`, `session_id` | Fixture Host and pre-existing session |

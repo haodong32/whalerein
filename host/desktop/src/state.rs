@@ -1,6 +1,7 @@
 //! Process-local Hub state owned by the tray.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,19 @@ pub(crate) struct PendingPairing {
     pub(crate) pre_mint_claim_ids: BTreeSet<String>,
 }
 
+/// The service selection a Standalone pairing invitation is scoped to.
+///
+/// A mode switch or relay edit advances the pairing epoch before it finishes
+/// reconfiguring the runtime and updating the service selection. A mint that
+/// starts inside that window clears to a newer epoch, so the epoch alone cannot
+/// reject it. `begin_pairing` captures this selection before minting and
+/// `install_pending_pairing` revalidates it under the service-operation guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairingSelection {
+    mode: Mode,
+    relay: Option<String>,
+}
+
 /// Shared tray state. The Hub is absent only when startup failed; the error is
 /// kept so the UI can explain the failure instead of crashing.
 pub struct AppState {
@@ -57,6 +71,7 @@ pub struct AppState {
     startup_error: Mutex<Option<String>>,
     pub(crate) discovery: Mutex<Vec<Discovered>>,
     pub(crate) pending_pairing: Mutex<Option<PendingPairing>>,
+    pairing_epoch: AtomicU64,
     service: Mutex<ServiceRuntime>,
     service_ops: tokio::sync::Mutex<()>,
     cloud_wake: tokio::sync::Notify,
@@ -99,6 +114,7 @@ impl AppState {
             startup_error: Mutex::new(None),
             discovery: Mutex::new(Vec::new()),
             pending_pairing: Mutex::new(None),
+            pairing_epoch: AtomicU64::new(0),
             service: Mutex::new(ServiceRuntime::default()),
             service_ops: tokio::sync::Mutex::new(()),
             cloud_wake: tokio::sync::Notify::new(),
@@ -188,14 +204,100 @@ impl AppState {
         self.service().settings()
     }
 
-    /// Drop any active Standalone pairing attempt. Pairing is scoped to the
-    /// current authority and service selection, so an authority change or
-    /// sign-out must not leave a previously issued invitation observable.
-    pub(crate) fn clear_pending_pairing(&self) {
-        *self
+    /// Serialize an owner sharing mutation with mode switches, sign-out,
+    /// Cloud credential changes and relay reconfiguration.
+    ///
+    /// Every path that changes the selected service or authority holds this
+    /// guard, so a toggle cannot validate one authority and then write another
+    /// authority's checked set.
+    pub(crate) async fn lock_service_ops(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.service_ops.lock().await
+    }
+
+    /// Drop any active Standalone pairing attempt and return the epoch of this
+    /// clear. Pairing is scoped to the current authority and service selection,
+    /// so an authority change, relay edit or sign-out must not leave a
+    /// previously issued invitation observable.
+    ///
+    /// Advancing the epoch invalidates an invitation mint still in flight (an
+    /// Access request awaiting its response), so a late response cannot
+    /// reinstall an attempt after a cancel, mode switch or sign-out. An
+    /// invitation mint must install with the returned epoch: re-reading the
+    /// epoch in a second step lets two concurrent attempts capture the same
+    /// value, so the older response could overwrite the newer invitation.
+    ///
+    /// The pending entry is cleared only while this clear still owns the latest
+    /// epoch. A clear that lost to a newer clear must not discard the invitation
+    /// that newer attempt has already installed.
+    pub(crate) fn clear_pending_pairing(&self) -> u64 {
+        let epoch = self.pairing_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut pending = self
             .pending_pairing
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.pairing_epoch.load(Ordering::Acquire) == epoch {
+            *pending = None;
+        }
+        epoch
+    }
+
+    /// The current pairing epoch. Production mints use the epoch returned by
+    /// `clear_pending_pairing`; tests inspect this value to order concurrent
+    /// attempts deterministically.
+    #[cfg(test)]
+    pub(crate) fn pairing_epoch(&self) -> u64 {
+        self.pairing_epoch.load(Ordering::Acquire)
+    }
+
+    /// Install one minted invitation only if no attempt was invalidated since
+    /// `epoch` was captured and the invitation still belongs to `selection`.
+    /// Returns false when a cancel, mode switch, relay edit, sign-out or newer
+    /// invitation superseded this attempt while Access was replying.
+    ///
+    /// The service-operation guard serializes the selection check and install
+    /// with mode switches, relay edits, sign-out and Cloud credential changes.
+    /// A switch that cleared the epoch before awaiting `runtime.reconfigure`
+    /// holds this guard until its new selection is installed, so a mint that
+    /// started inside that window cannot install an invitation for the old
+    /// selection even though its own clear produced the current epoch.
+    pub(crate) async fn install_pending_pairing(
+        &self,
+        epoch: u64,
+        selection: &PairingSelection,
+        entry: PendingPairing,
+    ) -> bool {
+        let _guard = self.lock_service_ops().await;
+        if self.pairing_selection().as_ref() != Some(selection) {
+            return false;
+        }
+        let mut pending = self
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.pairing_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        *pending = Some(entry);
+        true
+    }
+
+    /// The current Standalone pairing selection, or `None` when the Hub is not
+    /// in Standalone mode (including while a switch to Cloud reconfigures).
+    pub(crate) fn pairing_selection(&self) -> Option<PairingSelection> {
+        let selection = {
+            let service = self.service();
+            PairingSelection {
+                mode: service.configured.mode,
+                relay: service.configured.relay(),
+            }
+        };
+        if selection.mode != Mode::Standalone {
+            return None;
+        }
+        self.hub()
+            .ok()
+            .is_some_and(|hub| hub.service_status().mode == Some(ServiceMode::Standalone))
+            .then_some(selection)
     }
 
     /// Whether an owner approval of `claim_id` may terminate the pending
@@ -421,12 +523,27 @@ impl AppState {
             return Err("Switch to Standalone before changing the relay.".to_string());
         }
         let runtime = self.runtime()?;
+        let previous_relay = selection.config.relay();
         selection.config.standalone_relay = (!address.is_empty()).then(|| address.to_string());
         service::save_config(&selection.data_dir, &selection.config)?;
         let relay = selection.config.relay();
+        // A Standalone invitation is only redeemable while this Hub keeps the
+        // relay it was minted against. Drop the existing attempt and advance
+        // the epoch so an in-flight mint cannot install an invitation for the
+        // previous relay.
+        let relay_changed = relay != previous_relay;
+        if relay_changed {
+            self.clear_pending_pairing();
+        }
         let result = runtime
             .reconfigure(&selection.installation_id, None, relay.as_deref())
             .await;
+        if result.is_err() && !relay_changed {
+            // Reconfiguring the same relay still fences the previous
+            // transport; if no replacement can start, the old invitation is no
+            // longer servable either.
+            self.clear_pending_pairing();
+        }
         {
             let mut service = self.service();
             service.configured = selection.config;
@@ -930,7 +1047,10 @@ pub(crate) fn next_route_generation(dir: &std::path::Path) -> Result<u64, String
         .unwrap_or(0);
     let next = current.saturating_add(1);
     create_private_directory(dir)?;
-    write_private_file(&path, format!("{next}\n").as_bytes())?;
+    // Replace the durable counter atomically: an in-place truncate could leave
+    // an empty or partial file after a crash, and the next start would reset
+    // the route generation to 1 instead of keeping it monotonic.
+    service::write_private_atomic(&path, format!("{next}\n").as_bytes())?;
     Ok(next)
 }
 
@@ -1270,6 +1390,31 @@ mod harness_tests {
         let blocked = tempfile::tempdir().unwrap();
         std::fs::write(blocked.path().join("state"), b"file").unwrap();
         assert!(next_route_generation(&blocked.path().join("state")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn route_generation_writes_replace_the_counter_atomically() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(next_route_generation(dir.path()).unwrap(), 1);
+        let path = dir.path().join("cloud-route-generation");
+        let mut previous = std::fs::File::open(&path).unwrap();
+        assert_eq!(next_route_generation(dir.path()).unwrap(), 2);
+        let mut previous_contents = String::new();
+        previous.read_to_string(&mut previous_contents).unwrap();
+        assert_eq!(
+            previous_contents, "1\n",
+            "the previous generation file must stay intact until an atomic replacement"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2\n");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary files may survive");
     }
 
     #[test]
@@ -1917,6 +2062,34 @@ mod harness_tests {
         );
         state.set_standalone_relay(app.handle(), "").await.unwrap();
         assert_eq!(state.service_settings().standalone_relay, None);
+    }
+
+    #[tokio::test]
+    async fn relay_edits_clear_a_pending_pairing_invitation() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        *state
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingPairing {
+            expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 60_000,
+            paired: None,
+            pre_mint_claim_ids: Default::default(),
+        });
+        assert_eq!(
+            crate::commands::pairing_status(state.clone()).state,
+            "waiting"
+        );
+
+        state
+            .set_standalone_relay(app.handle(), "relay.example:8443")
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::commands::pairing_status(state.clone()).state,
+            "idle",
+            "changing the relay must invalidate the previous invitation"
+        );
     }
 
     #[tokio::test]

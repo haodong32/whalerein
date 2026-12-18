@@ -75,7 +75,11 @@ export class ProtoCodec {
     return type
   }
 
-  /** Encode a plain object into binary protobuf bytes. */
+  /**
+   * Encode a plain object into binary protobuf bytes. Field names may be proto
+   * field names or their proto3 JSON camelCase form; unknown field names are
+   * additive and ignored, matching the reader policy in proto/v1/WIRE.md.
+   */
   encode(typeName, value) {
     const type = this.type(typeName)
     // `verify` rejects enum *names* even though fromObject accepts them, so
@@ -83,7 +87,7 @@ export class ProtoCodec {
     let message
     try {
       this.assertKnownEnums(typeName, value ?? {})
-      message = type.fromObject(value ?? {})
+      message = type.fromObject(normalizeJsonMessage(type, value ?? {}))
     } catch (error) {
       if (error instanceof PluginError) throw error
       throw new PluginError('invalid_argument', 'protobuf value invalid')
@@ -189,8 +193,7 @@ export class ProtoCodec {
 
   /** Encode proto3-JSON-shaped values (int64 strings, base64 bytes). */
   encodeJsonValue(typeName, jsonValue) {
-    const type = this.type(typeName)
-    return type.encode(type.fromObject(jsonValue)).finish()
+    return this.encode(typeName, jsonValue)
   }
 
   #enum(typeName) {
@@ -213,7 +216,7 @@ export class ProtoCodec {
 }
 
 /** Application protocol window this build supports. */
-export const PROTOCOL_WINDOW = Object.freeze({ min: 2, max: 2 })
+export const PROTOCOL_WINDOW = Object.freeze({ min: 1, max: 1 })
 
 const LONG_TYPES = new Set(['int64', 'uint64', 'sint64', 'fixed64', 'sfixed64'])
 
@@ -290,6 +293,43 @@ function fieldValue(field, object) {
   const camel = camelName(field.name)
   if (camel in object) return { present: true, value: object[camel] }
   return { present: false }
+}
+
+function findField(type, key) {
+  return type.fieldsArray.find((field) => field.name === key || camelName(field.name) === key)
+}
+
+function normalizeJsonMessage(type, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const normalized = {}
+  for (const [key, item] of Object.entries(value)) {
+    const field = findField(type, key)
+    // Unknown proto3 JSON field names are additive and are skipped.
+    if (!field) continue
+    normalized[field.name] = normalizeJsonField(field, item)
+  }
+  return normalized
+}
+
+function normalizeJsonField(field, value) {
+  if (value === null || value === undefined) return value
+  if (field.map) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, normalizeJsonValue(field, item)]),
+    )
+  }
+  if (field.repeated) return value.map((item) => normalizeJsonValue(field, item))
+  return normalizeJsonValue(field, value)
+}
+
+function normalizeJsonValue(field, value) {
+  if (value === null || value === undefined) return value
+  const nested = field.resolvedType
+  if (nested instanceof protobuf.Enum) return value
+  if (nested && nested.fieldsArray && typeof value === 'object' && !Array.isArray(value)) {
+    return normalizeJsonMessage(nested, value)
+  }
+  return value
 }
 
 function normalizeLongs(type, object) {

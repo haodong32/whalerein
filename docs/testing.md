@@ -159,6 +159,10 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 
 - Label triggers (`run-full-ci`, `run-integration`) apply only to that exact
   revision; after pushing new commits, remove and re-add the label.
+- A PR that touches iOS sources runs the iOS `Unit` plan (`.github/workflows/ios.yml`),
+  which compiles the Release configuration for the Release surface scan. The
+  iOS `UI` shards and the iOS 18 unit job still wait for `run-full-ci`, `main`,
+  the merge queue, nightly or dispatch.
 - Scheduled integration skips execution only when an exact input-fingerprint
   success receipt exists for the frozen `main` commit; manual and release
   `workflow_call` runs always execute.

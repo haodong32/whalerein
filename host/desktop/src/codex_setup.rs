@@ -612,6 +612,35 @@ esac
             (dir, binary)
         }
 
+        /// Hide the developer machine's running Codex clients from the process
+        /// probe so the test deterministically reaches the restart step it is
+        /// asserting instead of the busy-terminal preflight.
+        struct NoCodexProcessTable {
+            _empty: tempfile::TempDir,
+            previous: Option<std::ffi::OsString>,
+        }
+
+        impl NoCodexProcessTable {
+            fn new() -> Self {
+                let empty = tempfile::tempdir().unwrap();
+                let previous = std::env::var_os("PATH");
+                std::env::set_var("PATH", empty.path());
+                Self {
+                    _empty: empty,
+                    previous,
+                }
+            }
+        }
+
+        impl Drop for NoCodexProcessTable {
+            fn drop(&mut self) {
+                match self.previous.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
         #[tokio::test]
         async fn restart_refuses_a_custom_socket_before_running_anything() {
             let profile = tempfile::tempdir().unwrap();
@@ -654,6 +683,7 @@ esac
             // sets the same variable, and releasing it around the restart call
             // lets the two tests observe each other's binary.
             let _guard = crate::test_support::env_lock();
+            let _processes = NoCodexProcessTable::new();
             std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
             let profile = tempfile::tempdir().unwrap();
             let error = tauri::async_runtime::block_on(restart(
@@ -664,16 +694,14 @@ esac
             .unwrap_err();
             std::env::remove_var("WHALEREIN_CODEX_BINARY");
             drop(dir);
-            assert!(
-                error.contains("App Server") || error.contains("Finish the current task"),
-                "{error}"
-            );
+            assert_eq!(error, "The Codex App Server could not start.");
         }
 
         #[test]
         fn restart_reports_a_missing_app_server_socket() {
             let (dir, binary) = fake_binary("#!/bin/sh\nexit 0\n");
             let _guard = crate::test_support::env_lock();
+            let _processes = NoCodexProcessTable::new();
             std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
             let profile = tempfile::tempdir().unwrap();
             let error = tauri::async_runtime::block_on(restart(
@@ -684,10 +712,9 @@ esac
             .unwrap_err();
             std::env::remove_var("WHALEREIN_CODEX_BINARY");
             drop(dir);
-            assert!(
-                error.contains("did not open the configured App Server socket")
-                    || error.contains("Finish the current task"),
-                "{error}"
+            assert_eq!(
+                error,
+                "Codex did not open the configured App Server socket."
             );
         }
 

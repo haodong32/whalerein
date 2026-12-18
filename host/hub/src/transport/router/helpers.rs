@@ -1,4 +1,5 @@
 use super::*;
+use crate::router::TARGET_CHANGED_BEFORE_DISPATCH;
 
 pub(crate) fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
     let selection: crate::ModelSelectionReceipt =
@@ -1489,20 +1490,37 @@ pub(crate) fn hub_error(error: HubError) -> (ErrorCode, String) {
         HubError::Expired => (ErrorCode::Expired, "expired".into()),
         HubError::Unsupported => (ErrorCode::UnsupportedCapability, "unsupported".into()),
         HubError::Busy => (ErrorCode::Conflict, "busy".into()),
+        // A direct attachment rejection is a deterministic scope outcome, not
+        // a local failure: the same native read will fail again, so clients
+        // must not retry it. The canonical `scope_denied` detail matches the
+        // adapter outcome path (and `error_code_for`), so an immediate reply
+        // and a durable duplicate select the same non-retryable code.
+        HubError::AttachmentRejected(_) => (ErrorCode::Forbidden, "scope_denied".into()),
         other => (ErrorCode::Internal, other.to_string()),
     }
 }
 
 pub(crate) fn error_code_for(detail: Option<&str>) -> ErrorCode {
+    // A canonical rejection detail may append a safe diagnostic suffix after
+    // ": ". Only the canonical prefix selects the wire class, so immediate
+    // replies and journaled duplicates agree with durable recovery.
+    let detail = detail.map(|detail| {
+        detail
+            .split_once(": ")
+            .map_or(detail, |(canonical, _)| canonical)
+    });
     match detail {
         Some("selection_required") => ErrorCode::SelectionRequired,
         Some("instance_unavailable") => ErrorCode::InstanceUnavailable,
         Some("instance_offline") => ErrorCode::Unavailable,
         Some("agent_conflict") => ErrorCode::Conflict,
+        Some("busy") => ErrorCode::Conflict,
         Some("conflict") => ErrorCode::Conflict,
         Some("invalid_request") => ErrorCode::InvalidArgument,
         Some("payload_too_large") => ErrorCode::PayloadTooLarge,
-        Some("capability_missing" | "unsupported") => ErrorCode::UnsupportedCapability,
+        Some("capability_missing" | "unsupported" | "unsupported_capability") => {
+            ErrorCode::UnsupportedCapability
+        }
         Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
             ErrorCode::Forbidden
         }
@@ -1522,7 +1540,7 @@ pub(crate) fn error_code_for(detail: Option<&str>) -> ErrorCode {
         | Some("session_not_found")
         | Some("instance_not_found")
         | Some("not_found") => ErrorCode::NotFound,
-        Some("stale_target") | Some("target_changed_before_dispatch") => ErrorCode::Conflict,
+        Some("stale_target") | Some(TARGET_CHANGED_BEFORE_DISPATCH) => ErrorCode::Conflict,
         Some("expired") => ErrorCode::Expired,
         _ => ErrorCode::Internal,
     }
@@ -1611,6 +1629,11 @@ mod tests {
                 ErrorCode::InvalidArgument,
                 "missing field",
             ),
+            (
+                HubError::AttachmentRejected("native read failed".into()),
+                ErrorCode::Forbidden,
+                "scope_denied",
+            ),
         ];
         for (error, code, detail) in cases {
             assert_eq!(hub_error(error), (code, detail.to_string()));
@@ -1621,16 +1644,28 @@ mod tests {
     }
 
     #[test]
+    fn attachment_rejection_is_not_internal_on_immediate_or_durable_paths() {
+        let (code, detail) = hub_error(HubError::AttachmentRejected("native read failed".into()));
+        assert_eq!(code, ErrorCode::Forbidden);
+        assert_ne!(code, ErrorCode::Internal);
+        // The immediate reply carries the canonical detail, so a journaled
+        // duplicate resolves to the same non-retryable code.
+        assert_eq!(error_code_for(Some(&detail)), ErrorCode::Forbidden);
+    }
+
+    #[test]
     fn journal_details_map_back_to_stable_wire_codes() {
         let cases = [
             ("selection_required", ErrorCode::SelectionRequired),
             ("instance_unavailable", ErrorCode::InstanceUnavailable),
             ("instance_offline", ErrorCode::Unavailable),
             ("agent_conflict", ErrorCode::Conflict),
+            ("busy", ErrorCode::Conflict),
             ("conflict", ErrorCode::Conflict),
             ("invalid_request", ErrorCode::InvalidArgument),
             ("payload_too_large", ErrorCode::PayloadTooLarge),
             ("unsupported", ErrorCode::UnsupportedCapability),
+            ("unsupported_capability", ErrorCode::UnsupportedCapability),
             ("capability_missing", ErrorCode::UnsupportedCapability),
             ("scope_denied", ErrorCode::Forbidden),
             ("right_denied", ErrorCode::Forbidden),
@@ -1656,6 +1691,32 @@ mod tests {
         }
         assert_eq!(error_code_for(None), ErrorCode::Internal);
         assert_eq!(error_code_for(Some("unmapped")), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn canonical_details_keep_their_class_with_a_safe_diagnostic_suffix() {
+        let cases = [
+            (
+                "target_changed_before_dispatch: Agent is offline",
+                ErrorCode::Conflict,
+            ),
+            (
+                "target_changed_before_dispatch: instance is not checked by the owner",
+                ErrorCode::Conflict,
+            ),
+            (
+                "approval_guard_mismatch: digest changed",
+                ErrorCode::ApprovalVersionMismatch,
+            ),
+            ("stale_target: target replaced", ErrorCode::Conflict),
+        ];
+        for (detail, code) in cases {
+            assert_eq!(error_code_for(Some(detail)), code, "detail {detail:?}");
+        }
+        assert_eq!(
+            error_code_for(Some("unmapped: diagnostic")),
+            ErrorCode::Internal
+        );
     }
 
     #[test]

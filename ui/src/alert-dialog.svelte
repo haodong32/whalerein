@@ -26,6 +26,9 @@
     onOpenChange?: (open: boolean) => void;
   } = $props();
   let cancelButton: HTMLButtonElement | null = $state(null);
+  $effect(() => {
+    if (busy) cancelButton?.focus();
+  });
 </script>
 
 <AlertDialog.Root bind:open {onOpenChange}>
@@ -56,7 +59,13 @@
         <AlertDialog.Cancel
           bind:ref={cancelButton}
           class="wr-button wr-button--secondary"
-          disabled={busy}
+          aria-disabled={busy}
+          onclick={(event) => {
+            if (busy) event.preventDefault();
+          }}
+          onkeydown={(event) => {
+            if (busy && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+          }}
         >
           {cancelLabel}
         </AlertDialog.Cancel><Button

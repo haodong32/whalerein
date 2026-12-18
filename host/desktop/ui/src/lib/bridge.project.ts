@@ -31,9 +31,13 @@ import type {
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [^-]{1,80}-----[\s\S]*?-----END [^-]{1,80}-----/g, '[redacted secret]'],
   [/\b(?:https?|wss?|wss?):\/\/[^\s"'<>]+/gi, '[redacted endpoint]'],
+  [
+    /\b(?:[A-Za-z0-9]+[_-]){0,3}[A-Za-z0-9]*(?:authorization|cookie)\s*[=:]\s*(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\r\n]+)/gi,
+    '[redacted credential]'
+  ],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[redacted credential]'],
   [
-    /\b(?:token|secret|password|authorization|credential)\s*[=:]\s*[^\s,;)]+/gi,
+    /(["']?)\b(?:[A-Za-z0-9]+[_-]){0,3}[A-Za-z0-9]*(?:password|passwd|pwd|passphrase|secret|token|credentials?|authorization|cookie|(?:api|private|access|secret)[_-]?key|apikey)\b\1\s*[=:]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[[^\]]*\]|[^\s,;)}]+)/gi,
     '[redacted credential]'
   ],
   [/\b(?:sk|pk|rk|tok|pat)[-_][A-Za-z0-9_-]{6,}\b/gi, '[redacted credential]'],
@@ -200,6 +204,15 @@ function isRelayPort(port: string): boolean {
   return value >= 1 && value <= 65535;
 }
 
+// Plaintext ws:// mirrors the plain-HTTP rule: only the IPv4 loopback range
+// (127.0.0.0/8) and the localhost/[::1] aliases may be named, so a relay
+// credential and message frames never cross a network in the clear.
+function isPlaintextRelayHost(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname === '[::1]') return true;
+  const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  return match !== null && match.slice(1).every((part) => Number(part) <= 255);
+}
+
 export function isRelayAddress(value: string): boolean {
   const text = value.trim();
   if (!text) return false;
@@ -209,6 +222,7 @@ export function isRelayAddress(value: string): boolean {
       const url = new URL(text);
       return (
         (url.protocol === 'ws:' || url.protocol === 'wss:') &&
+        (url.protocol === 'wss:' || isPlaintextRelayHost(url.hostname)) &&
         url.hostname.length > 0 &&
         url.username === '' &&
         url.password === '' &&

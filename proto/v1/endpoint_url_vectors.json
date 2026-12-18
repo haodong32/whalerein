@@ -2,7 +2,7 @@
   "schema": "whalerein/v1/endpoint-url-vectors",
   "description": "Accepted and rejected endpoint strings shared by every Rust endpoint validator and the desktop UI. The grammar is implemented once in crates/endpoint (whalerein-endpoint); Rust tests read this file with include_str! and the desktop UI test reads the same file and drives the shipped TypeScript projection, so the two sides cannot drift silently.",
   "origin": {
-    "description": "Cloud service origins validated by the shared endpoint grammar (whalerein-endpoint) and consumed by crates/cloud-account, the Core catalog and the Hub. HTTPS is required outside loopback; paths are accepted here because the origin parser normalizes to scheme://host[:port]. The raw authority must be explicit: hostless and backslash-ambiguous spellings are rejected before URL normalization.",
+    "description": "Cloud service origins validated by the shared endpoint grammar (whalerein-endpoint) and consumed by crates/cloud-account, the Core catalog and the Hub. HTTPS is required outside loopback; paths are accepted here because the origin parser normalizes to scheme://host[:port]. Plain HTTP is accepted for the whole IPv4 loopback range (127.0.0.0/8) plus the localhost and [::1] aliases. The raw authority must be explicit: hostless and backslash-ambiguous spellings are rejected before URL normalization.",
     "accepted": [
       "https://app.whalerein.com",
       "https://app.whalerein.com/",
@@ -14,6 +14,8 @@
     "loopback_http": [
       "http://127.0.0.1",
       "http://127.0.0.1:8080",
+      "http://127.0.0.2:8080",
+      "http://127.0.0.3:18080",
       "http://localhost:8080",
       "http://[::1]:8080",
       "http://[0:0:0:0:0:0:0:1]:8080"
@@ -46,7 +48,7 @@
     ]
   },
   "hub_origin": {
-    "description": "Hub Cloud configuration origins validated by the shared endpoint grammar (whalerein-endpoint) through host/hub. The value must be an origin only: a root path, no query and no fragment. Plain HTTP is accepted only for a loopback host when the local fixture enables it.",
+    "description": "Hub Cloud configuration origins validated by the shared endpoint grammar (whalerein-endpoint) through host/hub. The value must be an origin only: a root path, no query and no fragment. Plain HTTP is accepted only for a loopback host (127.0.0.0/8, localhost or [::1]) when the local fixture enables it.",
     "accepted": [
       "https://account.test",
       "https://account.test/",
@@ -56,6 +58,8 @@
     "loopback_http": [
       "http://127.0.0.1",
       "http://127.0.0.1:8080",
+      "http://127.0.0.2:8080",
+      "http://127.0.0.3:18080",
       "http://localhost:8080",
       "http://[::1]:8080",
       "http://[0:0:0:0:0:0:0:1]:8080"
@@ -129,14 +133,15 @@
     ]
   },
   "relay": {
-    "description": "Standalone relay addresses accepted by the desktop Host and the desktop UI. A bare host:port or a ws:// and wss:// URL is valid; credentials and port 0 are not.",
+    "description": "Standalone relay addresses accepted by the desktop Host and the desktop UI. A bare host:port or a ws:// and wss:// URL is valid; credentials and port 0 are not. Plaintext ws:// is accepted only for loopback hosts (127.0.0.0/8, localhost or [::1]); every other host must use wss://.",
     "accepted": [
       "relay.example.test:8443",
       "localhost:8443",
       "relay.example:443",
       "[::1]:8443",
       " relay.example.test:8443 ",
-      "ws://relay.example.test:8443/v1/ws",
+      "ws://127.0.0.1:8443/v1/ws",
+      "ws://127.0.0.3:8443/v1/ws",
       "wss://relay.example.test",
       "wss://relay.example.test:8443/v1/ws"
     ],
@@ -155,6 +160,7 @@
       "wss://relay.example.test:65536/v1/ws",
       "wss://user@relay.example.test/v1/ws",
       "wss://user:pass@relay.example.test/v1/ws",
+      "ws://relay.example.test:8443/v1/ws",
       "ws:///relay.example.test/v1/ws",
       "wss:///relay.example.test",
       "ws://\\relay.example.test/v1/ws"

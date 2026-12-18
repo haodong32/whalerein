@@ -176,6 +176,43 @@ struct CloudRestoreAndRevocationTests {
         #expect(opened == ["host-a"])
     }
 
+    @Test("a revoked restored session is verified before any Host auto-opens")
+    func revokedRestoreDoesNotAutoOpenHost() async throws {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
+        fake.refreshError = SessionServiceError(.revoked)
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(cloud.phase == .signedOut)
+        #expect(cloud.account == nil)
+        #expect(
+            opened.isEmpty,
+            "A retained session that Cloud reports revoked must not auto-open its computer"
+        )
+        #expect(cloud.autoOpenedHostId == nil)
+    }
+
+    @Test("an offline verification failure keeps the restored session and auto-opens its Host")
+    func offlineVerificationKeepsRestoredSession() async throws {
+        let fake = FakeCloudAccountService()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [CloudTestFixtures.host(id: "host-a", access: "ready")]
+        fake.refreshError = SessionServiceError(.unavailable)
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        await cloud.restore()
+
+        #expect(cloud.account == CloudTestFixtures.account)
+        #expect(opened == ["host-a"])
+    }
+
     @Test("auto-connect records and opens the sole eligible online host")
     func autoConnectRecordsAndOpensHost() async throws {
         let fake = FakeCloudAccountService()

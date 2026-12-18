@@ -4,6 +4,26 @@
 import Foundation
 
 enum InvitationParser {
+    /// Returns true when `url` targets the Standalone pairing route (as opposed
+    /// to an unrelated deep link). Malformed parameters on a pairing route still
+    /// return true so the pairing surface can show a localized parse error.
+    static func isPairingRoute(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else {
+            return false
+        }
+        switch scheme {
+        case "whalerein":
+            let host = components.host?.lowercased()
+            let path = components.path.lowercased()
+            return host == "pair" || path == "/pair" || path == "pair"
+        case "https", "http":
+            return components.path.lowercased().contains("pair")
+        default:
+            return false
+        }
+    }
+
     static func parse(_ raw: String, now: Date = Date()) -> Result<Invitation, InvitationParseError> {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(.empty) }

@@ -16,7 +16,11 @@ struct SettingsView: View {
     let setReasoningVisible: (Bool) -> AppErrorCode?
     let setDefaultRunningDelivery: (AppDeliveryChoice) -> AppErrorCode?
     let onSignOutCloud: () -> Void
-    let onAddHost: () -> Void
+    /// True only for a Standalone instance. Cloud never shows invitation
+    /// pairing, and its footer explains account-based computer discovery.
+    let isStandalone: Bool
+    /// Standalone-only invitation entry; `nil` in Cloud mode.
+    let onAddHost: (() -> Void)?
     var onDeveloperTools: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
@@ -134,20 +138,26 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.computers.empty")
             }
-            Button {
-                dismiss()
-                Task {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    onAddHost()
+            if let onAddHost {
+                Button {
+                    dismiss()
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        onAddHost()
+                    }
+                } label: {
+                    Label(L10n.settingsAddHost.key, systemImage: "plus.circle")
                 }
-            } label: {
-                Label(L10n.settingsAddHost.key, systemImage: "plus.circle")
+                .accessibilityIdentifier("settings.addHost")
             }
-            .accessibilityIdentifier("settings.addHost")
         } header: {
             Text(L10n.settingsConnectedComputers.key)
         } footer: {
-            Text(L10nKey.settingsConnectedComputersFooter.key)
+            Text(
+                (isStandalone
+                    ? L10nKey.settingsConnectedComputersFooter
+                    : L10nKey.settingsConnectedComputersCloudFooter).key
+            )
         }
     }
 
@@ -205,12 +215,16 @@ struct SettingsView: View {
                 Label(L10n.settingsSupportTitle.key, systemImage: "stethoscope")
             }
             .accessibilityIdentifier("settings.support")
-            NavigationLink {
-                SettingsDeviceManagementView(settings: settings)
-            } label: {
-                Label(L10n.settingsDeviceManagement.key, systemImage: "laptopcomputer.and.iphone")
+            // Forget/revoke are Standalone device-trust actions. Cloud
+            // computers are managed from the account and the directory.
+            if isStandalone {
+                NavigationLink {
+                    SettingsDeviceManagementView(settings: settings)
+                } label: {
+                    Label(L10n.settingsDeviceManagement.key, systemImage: "laptopcomputer.and.iphone")
+                }
+                .accessibilityIdentifier("settings.deviceManagement")
             }
-            .accessibilityIdentifier("settings.deviceManagement")
             LabeledContent(L10n.settingsAppVersion.key) {
                 Text(verbatim: settings.appVersion)
                     .foregroundStyle(.secondary)

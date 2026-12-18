@@ -392,6 +392,262 @@ async fn session_list_search_filters_titles_before_the_limit() {
     assert_eq!(none.to_json()["data"]["sessions"], json!([]));
 }
 
+fn session_row(
+    id: &str,
+    title: &str,
+    instance: &str,
+    updated_at_unix_ms: i64,
+    archived: bool,
+) -> whalerein_proto::SessionSummary {
+    whalerein_proto::SessionSummary {
+        session_id: id.into(),
+        title: title.into(),
+        cwd: "/work".into(),
+        updated_at_unix_ms,
+        agent_available: true,
+        instance_id: instance.into(),
+        archived,
+        ..Default::default()
+    }
+}
+
+fn agent_source(id: &str, name: &str) -> whalerein_proto::SourceInstance {
+    whalerein_proto::SourceInstance {
+        agent_id: id.into(),
+        product: "dsh".into(),
+        name: name.into(),
+        availability: whalerein_proto::SourceAvailability::SourceOnline as i32,
+        checked: true,
+        store_scope: "isolated".into(),
+        status: "ready".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn session_list_resolves_an_agent_display_name_before_filtering() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![
+            agent_source("agent-web", "DSH · web"),
+            agent_source("agent-ops", "DSH · ops"),
+        ];
+        host.sessions = vec![
+            session_row("release-web", "Release web", "agent-web", 20, false),
+            session_row("release-ops", "Release ops", "agent-ops", 30, false),
+        ];
+    }
+    let listed = f
+        .run(&[
+            "session",
+            "list",
+            "--host",
+            "host-1",
+            "--agent",
+            "DSH · ops",
+            "--search",
+            "release",
+            "--limit",
+            "10",
+        ])
+        .await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    let value = listed.to_json();
+    assert_eq!(value["data"]["total"], 1, "{value}");
+    assert_eq!(
+        value["data"]["sessions"].as_array().unwrap().len(),
+        1,
+        "{value}"
+    );
+    assert_eq!(
+        value["data"]["sessions"][0]["session_id"], "release-ops",
+        "{value}"
+    );
+    assert_eq!(
+        value["data"]["sessions"][0]["instance_id"], "agent-ops",
+        "{value}"
+    );
+    assert_eq!(
+        f.access
+            .host
+            .lock()
+            .unwrap()
+            .last_list_sessions_instance
+            .as_deref(),
+        Some("agent-ops")
+    );
+
+    let by_id = f
+        .run(&[
+            "session",
+            "list",
+            "--host",
+            "host-1",
+            "--agent",
+            "agent-ops",
+        ])
+        .await;
+    assert_eq!(by_id.exit, 0, "{by_id:?}");
+    assert_eq!(by_id.to_json()["data"]["total"], 1);
+
+    let missing = f
+        .run(&[
+            "session",
+            "list",
+            "--host",
+            "host-1",
+            "--agent",
+            "DSH · missing",
+        ])
+        .await;
+    assert_eq!(missing.exit, 8, "{missing:?}");
+    let value = missing.to_json();
+    assert_eq!(value["error"]["code"], "instance_unavailable", "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("agent list"),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn session_list_follows_host_pages_for_search_and_limit() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.session_pages = vec![
+            vec![
+                session_row("alpha", "Alpha plan", "agent-a", 50, false),
+                session_row("beta", "Beta plan", "agent-b", 40, false),
+            ],
+            vec![
+                session_row("release-target", "Release target", "agent-a", 30, false),
+                session_row("release-archived", "Release archived", "agent-b", 20, true),
+            ],
+        ];
+    }
+    let searched = f
+        .run(&["session", "list", "--search", "release", "--limit", "1"])
+        .await;
+    assert_eq!(searched.exit, 0, "{searched:?}");
+    let value = searched.to_json();
+    assert_eq!(value["data"]["total"], 1, "{value}");
+    assert_eq!(
+        value["data"]["sessions"].as_array().unwrap().len(),
+        1,
+        "{value}"
+    );
+    assert_eq!(
+        value["data"]["sessions"][0]["session_id"], "release-target",
+        "{value}"
+    );
+
+    let limited = f.run(&["session", "list", "--limit", "3"]).await;
+    assert_eq!(limited.exit, 0, "{limited:?}");
+    let value = limited.to_json();
+    assert_eq!(value["data"]["total"], 3, "{value}");
+    let ids: Vec<_> = value["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["alpha", "beta", "release-target"], "{value}");
+}
+
+#[tokio::test]
+async fn session_list_all_and_human_output_cover_every_host_page() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.session_pages = vec![
+            vec![
+                session_row("alpha", "Alpha plan", "agent-a", 50, false),
+                session_row("beta", "Beta plan", "agent-b", 40, false),
+            ],
+            vec![
+                session_row("release-target", "Release target", "agent-a", 30, false),
+                session_row("release-archived", "Release archived", "agent-b", 20, true),
+            ],
+        ];
+    }
+    let archived = f
+        .run(&["session", "list", "--search", "release", "--all"])
+        .await;
+    assert_eq!(archived.exit, 0, "{archived:?}");
+    let value = archived.to_json();
+    assert_eq!(value["data"]["total"], 2, "{value}");
+    let ids: Vec<_> = value["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["release-target", "release-archived"], "{value}");
+
+    let human = f.run_text(&["session", "list"]).await;
+    assert_eq!(human.exit, 0, "{human:?}");
+    for expected in ["alpha", "beta", "release-target"] {
+        assert!(human.human.contains(expected), "{}", human.human);
+    }
+    assert!(
+        !human.human.contains("Some Agents could not refresh"),
+        "{}",
+        human.human
+    );
+}
+
+#[tokio::test]
+async fn session_list_restarts_a_stale_page_cursor_without_duplicating_rows() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.session_pages = vec![
+            vec![
+                session_row("alpha", "Alpha plan", "agent-a", 50, false),
+                session_row("beta", "Beta plan", "agent-b", 40, false),
+            ],
+            vec![session_row("gamma", "Gamma plan", "agent-a", 30, false)],
+        ];
+        // The Host inventory changed between pages, so the cursor is stale.
+        host.session_cursor_error_once = Some(whalerein_proto::ErrorCode::SnapshotRequired);
+    }
+    let listed = f.run(&["session", "list"]).await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    let value = listed.to_json();
+    assert_eq!(value["data"]["total"], 3, "{value}");
+    let ids: Vec<_> = value["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["alpha", "beta", "gamma"], "{value}");
+}
+
+#[tokio::test]
+async fn app_create_with_several_eligible_agents_uses_the_selection_exit_code() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.sources = vec![
+            agent_source("agent-a", "DSH · web"),
+            agent_source("agent-b", "DSH · ops"),
+        ];
+    }
+    let outcome = f.run(&["app", "create"]).await;
+    assert_eq!(outcome.exit, 2, "{outcome:?}");
+    let value = outcome.to_json();
+    assert_eq!(value["command"], "app.create");
+    assert_eq!(value["error"]["code"], "selection_required");
+}
+
 #[tokio::test]
 async fn model_set_skips_a_repeated_identical_selection() {
     let f = Fixture::paired().await;

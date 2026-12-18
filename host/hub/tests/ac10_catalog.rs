@@ -1,6 +1,6 @@
 mod common;
 
-use whalerein_hub::{Rights, ServiceMode, SyntheticInstanceSpec};
+use whalerein_hub::{Availability, CatalogSelection, Rights, ServiceMode, SyntheticInstanceSpec};
 
 use common::*;
 
@@ -117,4 +117,116 @@ async fn ac10_catalog_requires_an_active_grant_even_when_a_live_instance_exists(
     attach_shared(&fixture, "reg-a").await;
     assert!(fixture.hub.catalog(&device("stranger")).is_err());
     assert_eq!(fixture.hub.owner_catalog().expect("owner").len(), 1);
+}
+
+#[tokio::test]
+async fn ac10_conflict_to_offline_advances_catalog_generation() {
+    let fixture = fixture(vec![
+        SyntheticInstanceSpec::new("run-a", "Web", "endpoint-a", isolated_store()),
+        SyntheticInstanceSpec::new("run-b", "Web", "endpoint-b", isolated_store()),
+    ])
+    .await;
+    fixture.adapter.set_incarnation("run-b", "inc-2");
+    let first = attach_shared(&fixture, "run-a").await;
+    let mut sibling = fixture.adapter.candidate("run-b").expect("sibling");
+    sibling.agent_key = fixture
+        .adapter
+        .candidate("run-a")
+        .expect("candidate")
+        .agent_key;
+    let conflict = fixture
+        .hub
+        .attach_candidate(PRODUCT, &sibling)
+        .await
+        .expect("conflicting attach");
+    assert_eq!(conflict.public_id, first.public_id);
+
+    // A delayed response from this Conflict catalog must not overwrite the
+    // Offline catalog that follows when both incarnations disappear.
+    let delayed_conflict = fixture
+        .hub
+        .catalog(&device(PHONE))
+        .expect("conflict catalog");
+    assert_eq!(delayed_conflict.instances.len(), 1);
+    assert_eq!(
+        delayed_conflict.instances[0].availability,
+        Availability::Conflict
+    );
+    assert!(delayed_conflict.instances[0].conflict);
+    assert_eq!(delayed_conflict.selection, CatalogSelection::Unavailable);
+
+    fixture.adapter.set_incarnation("run-a", "closed");
+    fixture.adapter.set_incarnation("run-b", "closed");
+    fixture
+        .hub
+        .resolve_agent_conflict(&first.public_id)
+        .await
+        .expect("resolve conflict");
+    let fresh_offline = fixture
+        .hub
+        .catalog(&device(PHONE))
+        .expect("offline catalog");
+    assert_eq!(fresh_offline.instances.len(), 1);
+    assert_eq!(
+        fresh_offline.instances[0].availability,
+        Availability::Offline
+    );
+    assert!(!fresh_offline.instances[0].conflict);
+    assert!(fresh_offline.instances[0].checked);
+    assert!(
+        fresh_offline.visibility_generation > delayed_conflict.visibility_generation,
+        "generation did not advance: delayed Conflict@{} catalog could overwrite fresh Offline@{} catalog",
+        delayed_conflict.visibility_generation,
+        fresh_offline.visibility_generation
+    );
+}
+
+#[tokio::test]
+async fn ac10_stale_to_online_reregistration_advances_catalog_generation() {
+    let fixture = fixture(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "Instance A",
+        "fp-a",
+        isolated_store(),
+    )
+    .with_session(session("native-a", "A", true, true, None))])
+    .await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    fixture
+        .adapter
+        .set_inventory_mode("reg-a", InventoryMode::Partial);
+    let refresh = fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("partial refresh");
+    assert_eq!(refresh.reason, "partial");
+    let delayed_stale = fixture.hub.catalog(&device(PHONE)).expect("stale catalog");
+    assert_eq!(delayed_stale.instances.len(), 1);
+    assert_eq!(delayed_stale.instances[0].availability, Availability::Stale);
+    assert_eq!(
+        delayed_stale.instances[0].current_instance_id.as_deref(),
+        Some("inc-1")
+    );
+
+    // Re-registering the same live incarnation restores Online without an
+    // incarnation change.
+    let candidate = fixture.adapter.candidate("reg-a").expect("candidate");
+    let restored = fixture
+        .hub
+        .attach_candidate(PRODUCT, &candidate)
+        .await
+        .expect("same-incarnation re-registration");
+    assert_eq!(restored.public_id, instance.public_id);
+    assert_eq!(restored.availability, Availability::Online);
+    assert_eq!(restored.incarnation, "inc-1");
+    let fresh_online = fixture.hub.catalog(&device(PHONE)).expect("online catalog");
+    assert_eq!(fresh_online.instances.len(), 1);
+    assert_eq!(fresh_online.instances[0].availability, Availability::Online);
+    assert!(
+        fresh_online.visibility_generation > delayed_stale.visibility_generation,
+        "generation did not advance: delayed Stale@{} catalog could overwrite fresh Online@{} catalog",
+        delayed_stale.visibility_generation,
+        fresh_online.visibility_generation
+    );
 }

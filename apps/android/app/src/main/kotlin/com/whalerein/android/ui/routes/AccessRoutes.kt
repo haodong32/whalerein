@@ -104,11 +104,14 @@ fun WelcomeRoute(
     )
     val state by viewModel.state.collectAsStateWithLifecycle()
     LaunchedEffect(state.destination) {
-        state.destination?.let(onNavigate)
+        val destination = state.destination ?: return@LaunchedEffect
+        onNavigate(destination)
+        viewModel.consumeDestination()
     }
     WelcomeScreen(
         state = state,
         onContinue = viewModel::continueWithCloud,
+        onChoose = viewModel::choose,
         onNavigate = onNavigate,
         modifier = Modifier.fillMaxSize(),
     )
@@ -230,6 +233,7 @@ fun DirectoryRoute(
                 DirectoryViewModel(
                     instance = dependencies.instance,
                     directory = dependencies.directory,
+                    profiles = dependencies.profiles,
                     diagnostics = dependencies.diagnosticSink,
                     dispatcher = Dispatchers.Default,
                 )
@@ -238,12 +242,18 @@ fun DirectoryRoute(
     )
     val state by viewModel.state.collectAsStateWithLifecycle()
     LaunchedEffect(state.destination) {
-        state.destination?.let(onNavigate)
+        val destination = state.destination ?: return@LaunchedEffect
+        onNavigate(destination)
+        viewModel.consumeDestination()
+        // Activation changed the active Core instance; rebind this directory so
+        // a Back press does not return to a view model bound to the old profile.
+        if (destination == Route.StandaloneSetup) viewModel.syncActiveProfile()
     }
     DirectoryScreen(
         state = state,
         onConnect = viewModel::connect,
         onSelectDefault = viewModel::selectDefault,
+        onOpenStandalone = viewModel::openStandalone,
         onNavigate = onNavigate,
         modifier = Modifier.fillMaxSize(),
     )

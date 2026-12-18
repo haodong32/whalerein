@@ -2646,3 +2646,49 @@ async fn a_quota_blocked_recovery_read_backs_off_without_entering_revocation() {
     assert_eq!(recovered.status, OnlineStatus::Succeeded);
     assert!(core.pending_commands().unwrap().is_empty());
 }
+
+// A pending command keeps the pinned Host identity seen at submission. Config
+// validation accepts uppercase hex pins while pairing writes the transcript's
+// canonical lowercase fingerprint, so a case-only change for the same Host
+// must not turn recovery into "different confirmed Host identity".
+#[tokio::test]
+async fn pending_command_recovery_accepts_a_normalized_host_pin() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let canonical = core.current_config().unwrap().host_fingerprint.unwrap();
+    let uppercase = canonical.to_ascii_uppercase();
+    let mut config = core.current_config().unwrap();
+    config.host_fingerprint = Some(uppercase.clone());
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+
+    access.host.lock().unwrap().drop_command_receipts = true;
+    assert!(core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .is_err());
+    let pending = core.pending_commands().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].host_fingerprint, uppercase);
+    access.host.lock().unwrap().drop_command_receipts = false;
+
+    // The same Host identity is now stored in canonical lowercase (for example
+    // after a fresh pairing/config refresh).
+    let mut config = core.current_config().unwrap();
+    config.host_fingerprint = Some(canonical);
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+
+    let recovered = core
+        .recover_pending_command(&pending[0].request_id)
+        .await
+        .unwrap();
+    assert_eq!(recovered.request_id, pending[0].request_id);
+    assert_eq!(recovered.command_id, pending[0].command_id);
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    assert!(core.pending_commands().unwrap().is_empty());
+}

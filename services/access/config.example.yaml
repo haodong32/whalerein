@@ -124,9 +124,10 @@ storage:
   max_active_uploads: 16
   free_space_reserve_bytes: 1073741824
   # Hard lifetime cap. A parent request/transfer deadline can only shorten it.
-  # Keep this at least the Host attachment object TTL (the planned override is
-  # WHALEREIN_ATTACHMENT_OBJECT_TTL_MS); Access rejects a reservation whose
-  # expiry exceeds this retention.
+  # Keep this above the Host attachment object TTL
+  # (WHALEREIN_ATTACHMENT_OBJECT_TTL_MS, default 30m) plus the one-minute
+  # clock-skew margin; Access rejects a reservation whose expiry exceeds this
+  # retention.
   retention: 24h
   cleanup_interval: 30s
   cleanup_batch: 100

@@ -207,12 +207,9 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 		return nil, err
 	}
 
-	operationID := auth.GetOperationId()
-	if operationID == "" {
-		// Legacy compatibility: an authorization minted before operation ids
-		// still receives one so the attempt can be reconciled.
-		operationID = store.NewOperationID()
-	}
+	// Legacy authorizations minted before operation ids existed still receive
+	// a stable id so a retried request is reconciled instead of conflicting.
+	operationID := operationIDFor(auth)
 	existing, err := s.store.Enrollment(ctx, request.GetHostId())
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, mapStoreError(fmt.Errorf("load enrollment: %w", err))
@@ -407,10 +404,7 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 		return nil, err
 	}
 
-	operationID := auth.GetOperationId()
-	if operationID == "" {
-		operationID = store.NewOperationID()
-	}
+	operationID := operationIDFor(auth)
 	operation := store.ExternalOperation{
 		OperationID:                operationID,
 		AuthorizationID:            auth.GetAuthorizationId(),

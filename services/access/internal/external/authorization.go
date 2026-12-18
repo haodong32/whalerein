@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strconv"
@@ -129,6 +130,19 @@ func HashKeys(keys [][]byte) string {
 		hasher.Write(key)
 	}
 	return base64.RawURLEncoding.EncodeToString(hasher.Sum(nil))
+}
+
+// operationIDFor returns the operation id that binds one authorization. Legacy
+// authorizations minted before operation ids existed carry an empty value;
+// derive a stable id from the signed authorization id so a retried request
+// reuses the same operation id and AdmitOperation's authorization-id dedupe
+// returns the recorded outcome instead of conflicting on a fresh random id.
+func operationIDFor(auth *whalereinv1.ExternalAuthorization) string {
+	if id := auth.GetOperationId(); id != "" {
+		return id
+	}
+	sum := sha256.Sum256([]byte("whalerein/v1/legacy-operation-id\n" + auth.GetAuthorizationId()))
+	return "op-" + hex.EncodeToString(sum[:12])
 }
 
 // ProofInput renders the enrollment proof-of-possession input.

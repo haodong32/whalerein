@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"strings"
 	"time"
 
@@ -52,8 +51,13 @@ func (s *Service) ClaimCloud(ctx context.Context, request *whalereinv1.PairingCl
 	return s.claim(ctx, request, &scope, false)
 }
 
+// prepareCloudClaim records the current authorization's window for every Cloud
+// pairing attempt. A retry for the same scope may present a refreshed
+// authorization after the earlier one expired, so the stored window follows
+// the latest verified authorization; the operation's own expiry still bounds
+// the claim and a different scope keeps its separate token row.
 func (s *Service) prepareCloudClaim(ctx context.Context, scope *CloudScope, hash []byte, now time.Time) error {
-	if err := s.store.CreatePairingToken(ctx, hash, scope.HostID, scope.ExpiresAt, now); err != nil && !errors.Is(err, store.ErrConflict) {
+	if err := s.store.UpsertPairingToken(ctx, hash, scope.HostID, scope.ExpiresAt, now); err != nil {
 		return ErrInternal
 	}
 	return nil

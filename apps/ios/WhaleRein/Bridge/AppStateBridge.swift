@@ -75,6 +75,10 @@ final class AppStateBridge {
     @ObservationIgnored var conversationGeneration: UInt64 = 0
     @ObservationIgnored var hostMonitorTask: Task<Void, Never>?
     @ObservationIgnored var hostMonitorGeneration: UInt64 = 0
+    /// Settled Core Host-probe state. Updated only after the ordered start or
+    /// stop dispatch returns, so background suspension and tests can observe
+    /// that the probe stopped before the assertion ends.
+    @ObservationIgnored var isHostMonitorActive = false
     @ObservationIgnored var inFlightModelLoadKey: String?
 
     struct PairingWaiter {
@@ -159,16 +163,26 @@ final class AppStateBridge {
     var scenarioId: String? { controller.scenarioId() }
 
     func dispatch(_ action: AppAction) async throws {
-        let controller = self.controller
         do {
-            try await Task.detached(priority: .userInitiated) {
-                try controller.dispatch(action: action)
-            }.value
+            try await dispatchRaw(action)
             lastErrorCode = nil
         } catch {
             lastErrorCode = (error as? FfiError)?.code
             throw error
         }
+    }
+
+    /// Dispatch a best-effort action without changing the surfaced error state.
+    /// Late or auxiliary reads must not leak a failure into the active action.
+    func dispatchQuietly(_ action: AppAction) async {
+        try? await dispatchRaw(action)
+    }
+
+    private func dispatchRaw(_ action: AppAction) async throws {
+        let controller = self.controller
+        try await Task.detached(priority: .userInitiated) {
+            try controller.dispatch(action: action)
+        }.value
     }
 
     func dispatchIgnoringFailure(_ action: AppAction) {

@@ -569,7 +569,7 @@ impl Core {
             .ok_or_else(|| {
                 CoreError::Unavailable("the existing Host grant is unconfirmed".into())
             })?;
-        if host.fingerprint != *pin {
+        if !crate::pairing::fingerprints_match(pin, &host.fingerprint) {
             return Err(CoreError::Security("Host fingerprint changed".into()));
         }
         let host_grant_id = config.host_grant_id_for(host_id).map(str::to_owned);
@@ -715,7 +715,8 @@ impl Core {
                 Err(error) => return Err(CoreError::from_pairing_hello_access(error)),
             };
             let confirmation = session.accept_hello(&hello_reply)?;
-            if confirmation.fingerprint != expected_fingerprint {
+            if !crate::pairing::fingerprints_match(&confirmation.fingerprint, &expected_fingerprint)
+            {
                 return Err(CoreError::Security(
                     "Cloud pairing Host identity mismatch".into(),
                 ));
@@ -813,7 +814,11 @@ impl Core {
             CloudPairingState::Ready => {
                 let hosts = access.list_hosts().await?;
                 if !hosts.iter().any(|host| {
-                    host.host_id == operation.host && host.fingerprint == route.host_fingerprint
+                    host.host_id == operation.host
+                        && crate::pairing::fingerprints_match(
+                            &host.fingerprint,
+                            &route.host_fingerprint,
+                        )
                 }) {
                     return Err(CoreError::Security(
                         "Recovered Host grant identity could not be confirmed".into(),
@@ -905,7 +910,7 @@ impl Core {
             .await?;
         if current.is_none_or(|current| {
             current.device_id != receipt.device_id
-                || current.fingerprint != receipt.fingerprint
+                || !crate::pairing::fingerprints_match(&current.fingerprint, &receipt.fingerprint)
                 || (self.cloud_session_id().ok().flatten().is_none()
                     && !crate::api::config::same_access_origin(
                         &current.access_url,
@@ -978,6 +983,12 @@ impl Core {
             || url.query().is_some()
             || url.fragment().is_some()
             || url.path() != "/"
+            // Reuse the persisted Access URL bound (2048 bytes, plus the
+            // shared raw-authority/origin policy) instead of accepting a Cloud
+            // route that `finish_pairing_config` would refuse only after
+            // FINISH. The Cloud-issued value must already be a storable
+            // regional authority.
+            || crate::api::config::persisted_access_url(url.as_str()).is_err()
         {
             return Err(invalid());
         }
@@ -1215,6 +1226,42 @@ mod tests {
         ));
         assert_eq!(access.host.lock().unwrap().pair_hello_calls, before);
         assert_eq!(core.default_host().unwrap().as_deref(), Some("host-1"));
+    }
+
+    #[tokio::test]
+    async fn cloud_ready_grant_reuse_accepts_an_uppercase_pinned_host_fingerprint() {
+        use crate::api::{test_support::FakeAccess, MemorySecretStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("client.toml");
+        Core::write_config(
+            &config,
+            &ClientConfig::new(ClientService::Standalone, "fixture"),
+        )
+        .unwrap();
+        let core = Core::open(&config, Arc::new(MemorySecretStore::new())).unwrap();
+        let access = FakeAccess::start().await;
+        let original = core
+            .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+            .await
+            .unwrap();
+        // Config validation accepts uppercase hex; a legacy/manual pin may
+        // differ only by case from the Access directory fingerprint.
+        let mut current = core.current_config().unwrap();
+        current.host_fingerprint = Some(original.fingerprint.to_ascii_uppercase());
+        core.config_store().save(&current).unwrap();
+        *core.config.write().unwrap() = Some(current);
+
+        let ready = core
+            .reuse_cloud_grant(&original.host_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.host_id, original.host_id);
+        assert!(ready
+            .fingerprint
+            .eq_ignore_ascii_case(&original.fingerprint));
+        core.verify_cloud_receipt(&original).await.unwrap();
     }
 
     #[tokio::test]
@@ -1473,5 +1520,71 @@ mod tests {
             core.validate_cloud_pairing(&operation, &invalid),
             Err(CoreError::Security(_))
         ));
+    }
+
+    #[test]
+    fn cloud_route_access_origin_obeys_the_persisted_url_length_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let core = cloud_core(&root);
+        let instance = core.instance.as_ref().unwrap();
+        let definition = &instance.cloud.as_ref().unwrap().definition;
+        instance
+            .bind_account(&AccountScope {
+                issuer: definition.issuer.clone().unwrap(),
+                subject: "subject-fixture".into(),
+                workspace: "workspace-fixture".into(),
+            })
+            .unwrap();
+        let operation = pairing_operation(&core, "host-fixture");
+        let host_key = crate::security::StaticIdentity::generate();
+        let authorized_with_origin = |origin: Url| AuthorizedPairing {
+            operation_id: operation.id.clone(),
+            authorization: ExternalAuthorization {
+                auth_version: "whalerein/v1/ext-auth-v1".into(),
+                issuer: definition.api_origin.clone().unwrap(),
+                audience: origin.to_string(),
+                purpose: "device_pairing".into(),
+                workspace_id: "workspace-fixture".into(),
+                region_id: "region-fixture".into(),
+                operation_id: operation.id.clone(),
+                enrollment_revision: "revision-fixture".into(),
+                host_id: operation.host.clone(),
+                host_public_keys: vec![
+                    host_key.public_key()[..32].to_vec(),
+                    host_key.public_key()[32..].to_vec(),
+                ],
+                device_id: operation.device.clone(),
+                device_public_keys: vec![operation.device_public_key.to_vec()],
+                ..ExternalAuthorization::default()
+            },
+            route: AuthorizedRoute {
+                region: "region-fixture".into(),
+                access_origin: origin,
+            },
+            host_identity_key: URL_SAFE_NO_PAD.encode(host_key.public_key()),
+        };
+        let origin = |len: usize| {
+            let prefix = "https://";
+            let suffix = "/";
+            let host = "a".repeat(len - prefix.len() - suffix.len());
+            let raw = format!("{prefix}{host}{suffix}");
+            assert_eq!(raw.len(), len);
+            let parsed = Url::parse(&raw).unwrap();
+            // The bound is bytes, and URL normalization must not change it.
+            assert_eq!(parsed.as_str().len(), len);
+            parsed
+        };
+        assert!(
+            core.validate_cloud_pairing(&operation, &authorized_with_origin(origin(2048)))
+                .is_ok(),
+            "rejected a Cloud route Access origin that persisted configuration accepts"
+        );
+        assert!(
+            matches!(
+                core.validate_cloud_pairing(&operation, &authorized_with_origin(origin(2049))),
+                Err(CoreError::Security(_))
+            ),
+            "accepted a Cloud route Access origin that persisted configuration rejects"
+        );
     }
 }

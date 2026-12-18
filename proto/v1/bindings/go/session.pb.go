@@ -9596,7 +9596,7 @@ var File_session_proto protoreflect.FileDescriptor
 
 const file_session_proto_rawDesc = "" +
 	"\n" +
-	"\rsession.proto\x12\fwhalerein.v1\x1a\fcommon.proto\x1a\x0eenvelope.proto\"\xea\x12\n" +
+	"\rsession.proto\x12\fwhalerein.v1\x1a\fcommon.proto\x1a\x0eenvelope.proto\"\x9d\x13\n" +
 	"\x0eRequestPayload\x12A\n" +
 	"\rlist_sessions\x18\x01 \x01(\v2\x1a.whalerein.v1.ListSessionsH\x00R\flistSessions\x12;\n" +
 	"\vget_session\x18\x02 \x01(\v2\x18.whalerein.v1.GetSessionH\x00R\n" +
@@ -9634,7 +9634,7 @@ const file_session_proto_rawDesc = "" +
 	"\x0fopen_attachment\x18\xc0\x02 \x01(\v2\x1c.whalerein.v1.OpenAttachmentH\x00R\x0eopenAttachment\x12?\n" +
 	"\flist_sources\x18\xd4\x02 \x01(\v2\x19.whalerein.v1.ListSourcesH\x00R\vlistSources\x12U\n" +
 	"\x14get_runtime_snapshot\x18\xe8\x02 \x01(\v2 .whalerein.v1.GetRuntimeSnapshotH\x00R\x12getRuntimeSnapshotB\t\n" +
-	"\apayload\"\xe6\x0f\n" +
+	"\apayloadJ\x06\b\xc1\x02\x10\xc2\x02J\x06\b\xc2\x02\x10\xc3\x02R\x0fpull_attachmentR\x10close_attachment\"\xa0\x10\n" +
 	"\x0fResponsePayload\x12>\n" +
 	"\fsession_list\x18\x01 \x01(\v2\x19.whalerein.v1.SessionListH\x00R\vsessionList\x124\n" +
 	"\bapproval\x18\x04 \x01(\v2\x16.whalerein.v1.ApprovalH\x00R\bapproval\x12J\n" +
@@ -9667,7 +9667,7 @@ const file_session_proto_rawDesc = "" +
 	"\n" +
 	"error_code\x18\b \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\terrorCode\x12!\n" +
 	"\ferror_detail\x18\t \x01(\tR\verrorDetailB\t\n" +
-	"\apayload\"0\n" +
+	"\apayloadJ\x06\b\xc1\x02\x10\xc2\x02J\x06\b\xc2\x02\x10\xc3\x02R\x0fattachment_partR\x17close_attachment_result\"0\n" +
 	"\x13GetHostCapabilities\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\"\xa4\x01\n" +
 	"\x10HostCapabilities\x12$\n" +

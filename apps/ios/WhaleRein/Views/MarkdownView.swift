@@ -42,15 +42,32 @@ struct MarkdownView: View {
 }
 
 private extension StreamMarkdownCopy {
-    /// Component copy translated through the app's string catalog. Strings
-    /// without a catalog entry keep the component's English default.
+    /// Component copy translated through the app's string catalog for every
+    /// user-visible label the renderer emits.
     static var whaleRein: StreamMarkdownCopy {
         var copy = StreamMarkdownCopy()
         copy.codeBlockTitle = L10n.conversationCodeBlock.string
         copy.codePlain = L10n.conversationCodePlain.string
         copy.copyCode = L10n.conversationCopyCode.string
+        copy.copyTable = L10n.conversationCopyTable.string
         copy.copied = L10n.commonCopied.string
-        copy.collapseCode = L10n.conversationHideDetails.string
+        copy.collapseCode = L10n.conversationCollapseCode.string
+        copy.showFewerRows = L10n.conversationShowFewerRows.string
+        copy.wrapLines = L10n.conversationWrapLines.string
+        copy.scrollLines = L10n.conversationScrollLines.string
+        copy.expandCodeFormat = L10n.conversationExpandCodeFormat.string
+        copy.showAllRowsFormat = L10n.conversationShowAllRowsFormat.string
+        copy.fullScreen = L10n.conversationFullScreen.string
+        copy.copyLatex = L10n.conversationCopyLatex.string
+        copy.footnote = L10n.conversationFootnote.string
+        copy.image = L10n.conversationImage.string
+        copy.alertNote = L10n.conversationAlertNote.string
+        copy.alertTip = L10n.conversationAlertTip.string
+        copy.alertImportant = L10n.conversationAlertImportant.string
+        copy.alertWarning = L10n.conversationAlertWarning.string
+        copy.alertCaution = L10n.conversationAlertCaution.string
+        copy.taskChecked = L10n.conversationTaskChecked.string
+        copy.taskUnchecked = L10n.conversationTaskUnchecked.string
         copy.close = L10n.commonClose.string
         return copy
     }

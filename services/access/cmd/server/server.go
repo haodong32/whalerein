@@ -46,6 +46,37 @@ func runServer(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 	return runServerWithStore(ctx, cfg, logger, defaultStartupStoreOps())
 }
 
+// newUsageReporter builds the node usage reporter. Central's heartbeat
+// reportIntervalMs hint overrides the configured cadence within the usage
+// meter's bounds, so a node serving a near-quota workspace reports sooner.
+func newUsageReporter(cfg config.Config, controlClient *control.Client, sequence meter.SequenceStore) (*meter.HTTPReporter, error) {
+	return meter.NewHTTPReporter(meter.HTTPReporterConfig{
+		BaseURL:  cfg.External.ControlURL,
+		NodeID:   cfg.External.NodeID,
+		Token:    cfg.External.NodeToken,
+		Interval: cfg.External.Meter.ReportInterval.D(),
+		ReportIntervalHint: func() time.Duration {
+			return clampMeterReportInterval(controlClient.ReportIntervalHint())
+		},
+		Sequence: sequence,
+	})
+}
+
+// clampMeterReportInterval keeps a Cloud heartbeat hint inside the usage
+// meter's configured bounds. Zero means no usable hint has arrived yet.
+func clampMeterReportInterval(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	if interval < config.MinMeterReportInterval {
+		return config.MinMeterReportInterval
+	}
+	if interval > config.MaxMeterReportInterval {
+		return config.MaxMeterReportInterval
+	}
+	return interval
+}
+
 // runServerWithStore wires dependencies before opening either listener. Keep
 // resource acquisition here so early startup failures take the same cleanup
 // path as normal shutdown. ops allows tests to fail those steps independently.
@@ -214,13 +245,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	var usageMeter *meter.Meter
 	if controlClient != nil && cfg.External.Meter.Enabled {
-		usageReporter, reporterErr := meter.NewHTTPReporter(meter.HTTPReporterConfig{
-			BaseURL:  cfg.External.ControlURL,
-			NodeID:   cfg.External.NodeID,
-			Token:    cfg.External.NodeToken,
-			Interval: cfg.External.Meter.ReportInterval.D(),
-			Sequence: db,
-		})
+		usageReporter, reporterErr := newUsageReporter(cfg, controlClient, db)
 		if reporterErr != nil {
 			return fmt.Errorf("usage reporter: %w", reporterErr)
 		}

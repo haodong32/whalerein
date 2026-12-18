@@ -109,7 +109,9 @@ impl<R: AsyncRead + Unpin + Send> LineReader<R> {
 #[async_trait]
 impl<R: AsyncRead + Unpin + Send> JsonReader for LineReader<R> {
     async fn read(&mut self) -> Result<Option<Value>, TransportError> {
-        let Some(bytes) = read_line(&mut self.lines, MAX_FRAME_BYTES)
+        // `read_line` counts the framing newline in its bound. The 16 MiB limit
+        // is inclusive payload bytes, matching the WebSocket transport.
+        let Some(mut bytes) = read_line(&mut self.lines, MAX_FRAME_BYTES + 1)
             .await
             .map_err(|error| match error {
                 FrameError::Io(error) => TransportError::from(error),
@@ -118,6 +120,12 @@ impl<R: AsyncRead + Unpin + Send> JsonReader for LineReader<R> {
         else {
             return Ok(None);
         };
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(TransportError::Protocol("frame exceeds limit".into()));
+        }
         let line = String::from_utf8(bytes)
             .map_err(|_| TransportError::Io("stream did not contain valid UTF-8".into()))?;
         let trimmed = line.trim();
@@ -398,6 +406,56 @@ mod tests {
         let third = reader.read().await.unwrap().unwrap();
         assert_eq!(third["method"], "x");
         assert!(reader.read().await.unwrap().is_none());
+    }
+
+    /// Build one JSON object padded to exactly `len` payload bytes.
+    fn json_payload_of_len(len: usize) -> Vec<u8> {
+        let prefix = b"{\"pad\":\"";
+        let suffix = b"\"}";
+        assert!(len >= prefix.len() + suffix.len());
+        let mut payload = Vec::with_capacity(len);
+        payload.extend_from_slice(prefix);
+        payload.resize(len - suffix.len(), b'a');
+        payload.extend_from_slice(suffix);
+        payload
+    }
+
+    #[tokio::test]
+    async fn line_reader_accepts_a_payload_at_the_exact_frame_limit() {
+        let mut line = json_payload_of_len(MAX_FRAME_BYTES);
+        line.push(b'\n');
+        let mut reader = LineReader::new(&line[..]);
+        let value = reader
+            .read()
+            .await
+            .expect("a payload of exactly MAX_FRAME_BYTES must be accepted")
+            .expect("frame present");
+        assert_eq!(
+            value["pad"].as_str().map(str::len),
+            Some(MAX_FRAME_BYTES - "{\"pad\":\"".len() - "\"}".len())
+        );
+        assert!(reader.read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn line_reader_rejects_a_payload_over_the_frame_limit() {
+        let mut line = json_payload_of_len(MAX_FRAME_BYTES + 1);
+        line.push(b'\n');
+        let mut reader = LineReader::new(&line[..]);
+        assert!(matches!(
+            reader.read().await,
+            Err(TransportError::Protocol(detail)) if detail == "frame exceeds limit"
+        ));
+    }
+
+    #[tokio::test]
+    async fn line_reader_rejects_an_unterminated_payload_over_the_frame_limit() {
+        let line = json_payload_of_len(MAX_FRAME_BYTES + 1);
+        let mut reader = LineReader::new(&line[..]);
+        assert!(matches!(
+            reader.read().await,
+            Err(TransportError::Protocol(detail)) if detail == "frame exceeds limit"
+        ));
     }
 
     #[tokio::test]

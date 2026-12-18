@@ -56,6 +56,13 @@ final class AppRuntime {
     }
 
     var pendingDeepLink: DeepLinkTarget?
+    /// Standalone invitation link received while a Cloud instance is active.
+    /// Held until the user confirms the switch prompt or cancels it.
+    var pendingStandalonePairingURL: URL?
+    var isStandalonePairingPromptVisible = false
+    /// Surfaced when switching to Standalone from the Cloud welcome action or
+    /// a confirmed pairing deep link fails.
+    var standaloneSwitchError: AppErrorCode?
     var conversation: ActiveConversation?
     var rootState: RootState = .restoring
     var selectedHostId: String?
@@ -69,10 +76,10 @@ final class AppRuntime {
     var defaultRunningDeliveryError: L10nKey?
 
     var activationGeneration: UInt64 = 0
-    var scenePhaseGeneration: UInt64 = 0
+    var scene = AppSceneLifecycle()
+    @ObservationIgnored var sceneTransitionTask: Task<Void, Never>?
     var bootstrapError: AppErrorCode?
     var isSwitchingInstance = false
-    var wasBackgrounded = false
     var launchInterval: OSSignpostIntervalState?
     let fileManager: FileManager
     var didBootstrap = false

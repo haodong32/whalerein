@@ -63,7 +63,17 @@ pub(crate) async fn begin_pairing<R: tauri::Runtime>(
     let identity = state
         .identity()
         .ok_or_else(|| "the Host identity is unavailable".to_string())?;
-    state.clear_pending_pairing();
+    // Bind this mint to the Standalone selection validated above. A mode switch
+    // or relay edit that already cleared the pairing epoch may still be
+    // reconfiguring the runtime and updating the selection; installation
+    // revalidates this selection under the service-operation guard.
+    let Some(selection) = state.pairing_selection() else {
+        return Err("Standalone pairing requires Standalone mode".into());
+    };
+    // The clear returns the epoch it advanced to, so two concurrent attempts
+    // can never capture the same epoch and let the older mint overwrite the
+    // newer invitation.
+    let epoch = state.clear_pending_pairing();
     let invitation = whalerein_hub::transport::access::AccessClient::new(access_url)
         .create_pairing_invitation(&host_id, &identity)
         .await
@@ -77,14 +87,26 @@ pub(crate) async fn begin_pairing<R: tauri::Runtime>(
     // that appears after this snapshot is the only kind that can belong to the
     // new invitation (event-ordering guard; see `PendingPairing`).
     let pre_mint_claim_ids = pending_claim_ids(state.inner());
-    *state
-        .pending_pairing
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(crate::state::PendingPairing {
-        expires_at_unix_ms: invitation.expires_at_unix_ms,
-        paired: None,
-        pre_mint_claim_ids,
-    });
+    if !state
+        .install_pending_pairing(
+            epoch,
+            &selection,
+            crate::state::PendingPairing {
+                expires_at_unix_ms: invitation.expires_at_unix_ms,
+                paired: None,
+                pre_mint_claim_ids,
+            },
+        )
+        .await
+    {
+        // A cancel, mode switch, sign-out or newer attempt superseded this one
+        // while Access was replying; the stale invitation must not become
+        // observable in the new selection.
+        return Err(CommandError {
+            code: "unavailable",
+            message: "The pairing invitation was cancelled. Create a new invitation.".into(),
+        });
+    }
     notify_changed(&app);
     Ok(PairingView {
         invitation: invitation.pairing_uri,

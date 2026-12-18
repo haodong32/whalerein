@@ -58,11 +58,15 @@ struct RootView: View {
         } message: { failure in
             Text(verbatim: failure.message)
         }
+        .modifier(StandalonePairingPromptModifier(runtime: runtime))
         .task {
+            #if DEBUG
             runtime.exitFixtureHandler = onExitFixture
+            #endif
             await runtime.start()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            // The runtime owns the transition task and its background assertion.
             runtime.scenePhaseDidChange(AppScenePhase(phase))
         }
         .developerShake(runtime: runtime)
@@ -94,7 +98,8 @@ struct RootView: View {
                 setReasoningVisible: { app.setReasoningVisible($0) },
                 setDefaultRunningDelivery: { app.setDefaultRunningDelivery($0) },
                 onSignOutCloud: { Task { await app.signOutCloud() } },
-                onAddHost: { app.openManualPairing() },
+                isStandalone: app.activeInstance?.isStandalone == true,
+                onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
                 onDeveloperTools: {
                     #if DEBUG
                     opensDeveloperToolsAfterSettings = true
@@ -128,8 +133,8 @@ struct RootView: View {
                 SessionCreateView(
                     hostId: hostId,
                     bridge: bridge,
-                    openConversation: { row in
-                        app.openConversation(hostId: row.hostId, session: row)
+                    openConversation: { hostId, sessionId in
+                        app.openConversation(hostId: hostId, sessionId: sessionId)
                     }
                 )
                 .modifier(runtimeContextMarker)
@@ -168,25 +173,6 @@ struct RootView: View {
         #endif
     }
 
-    private var runtimeContextMarker: RuntimeContextMarker {
-        RuntimeContextMarker(
-            environment: app.activeInstance?.environment,
-            isFixture: runtime.environment.usesFixtures,
-            hidesDeveloperStatus: developerStatusHidden
-        )
-    }
-
-    private var serviceSelection: ServiceSelectionContext {
-        runtime.serviceSelectionContext
-    }
-
-    private func sheet(_ route: AppRoute) -> Binding<Bool> {
-        Binding(
-            get: { canPresentRootSheet(route) },
-            set: { updateRootSheet(route, presented: $0) }
-        )
-    }
-
     @ViewBuilder
     private var content: some View {
         if app.isRevoked {
@@ -206,7 +192,7 @@ struct RootView: View {
                 serviceSelection: serviceSelection,
                 appState: app.bridge
             ) {
-                app.openManualPairing()
+                Task { await app.openStandalonePairing() }
             } onOpenDeveloperTools: {
                 #if DEBUG
                 runtime.router.showsDeveloperTools = true
@@ -248,9 +234,12 @@ struct RootView: View {
                     onRefresh: { await app.refreshSwitcher() },
                     onSelectHost: { await app.selectHostInSwitcher($0) },
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
+                    onOpenSession: { hostId, sessionId in
+                        app.openConversation(hostId: hostId, sessionId: sessionId)
+                    },
                     onDetails: { management = .details(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
-                    onAddHost: { app.openManualPairing() },
+                    onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
                     onSettings: { app.router.present(.settings) }
                 )
             }

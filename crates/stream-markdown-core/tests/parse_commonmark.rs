@@ -622,9 +622,14 @@ fn one_line_details_and_nested_details_parse() {
     };
     assert_eq!(text(summary), "Outer");
     let blocks = children(&document, child_block_ids);
-    assert!(blocks
-        .iter()
-        .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })));
+    assert_eq!(
+        blocks.len(),
+        3,
+        "before, inner details and after must survive"
+    );
+    assert_eq!(text(inlines(blocks[0])), "before");
+    assert!(matches!(blocks[1].kind, MarkdownBlockKind::Details { .. }));
+    assert_eq!(text(inlines(blocks[2])), "after");
     let inner = blocks
         .iter()
         .find(|block| matches!(block.kind, MarkdownBlockKind::Details { .. }))
@@ -639,6 +644,537 @@ fn one_line_details_and_nested_details_parse() {
     assert_eq!(text(inner_summary), "Inner");
     let inner_blocks = children(&document, inner_children);
     assert_eq!(text(inlines(inner_blocks[0])), "inside");
+}
+
+#[test]
+fn details_after_inline_text_or_container_prefix_stays_in_place() {
+    let inline_source = "hello <details><summary>S</summary>body</details>";
+    let document = parse(inline_source);
+    assert_arena_integrity(&document);
+    assert_eq!(
+        text(inlines(root(&document, 0))),
+        "hello",
+        "prose before an inline <details> must be preserved"
+    );
+    assert_eq!(document.root_ids.len(), 2);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 1).kind
+    else {
+        panic!(
+            "expected details after the prefix, got {:?}",
+            root(&document, 1).kind
+        );
+    };
+    assert_eq!(text(summary), "S");
+    let blocks = children(&document, child_block_ids);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(text(inlines(blocks[0])), "body");
+
+    let quoted_source = "> <details><summary>S</summary>body</details>";
+    let document = parse(quoted_source);
+    assert_arena_integrity(&document);
+    assert!(
+        !document
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "quoted <details> must not escape its quote"
+    );
+    assert_eq!(document.root_ids.len(), 1);
+    let MarkdownBlockKind::Quote {
+        child_block_ids, ..
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected quote, got {:?}", root(&document, 0).kind);
+    };
+    let blocks = children(&document, child_block_ids);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        text(inlines(blocks[0])),
+        "<details><summary>S</summary>body</details>"
+    );
+
+    let list_source = "- <details><summary>S</summary>body</details>";
+    let document = parse(list_source);
+    assert_arena_integrity(&document);
+    assert!(
+        !document
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "listed <details> must not escape its list item"
+    );
+    let MarkdownBlockKind::List { items, .. } = &root(&document, 0).kind else {
+        panic!("expected list, got {:?}", root(&document, 0).kind);
+    };
+    let blocks = children(&document, &items[0].child_block_ids);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        text(inlines(blocks[0])),
+        "<details><summary>S</summary>body</details>"
+    );
+
+    let footnote_source = "[^1]: <details><summary>S</summary>body</details>";
+    let document = parse(footnote_source);
+    assert_arena_integrity(&document);
+    assert!(
+        !document
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "footnote <details> must not escape its definition"
+    );
+    let MarkdownBlockKind::FootnoteDefinition {
+        child_block_ids, ..
+    } = &root(&document, 0).kind
+    else {
+        panic!(
+            "expected footnote definition, got {:?}",
+            root(&document, 0).kind
+        );
+    };
+    let blocks = children(&document, child_block_ids);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        text(inlines(blocks[0])),
+        "<details><summary>S</summary>body</details>"
+    );
+}
+
+#[test]
+fn list_continuation_details_stays_in_its_item() {
+    for source in [
+        "- item\n  <details><summary>S</summary>body</details>\n",
+        "- item\n\n  <details><summary>S</summary>body</details>\n",
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert!(
+            !document
+                .blocks
+                .iter()
+                .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+            "a list-continuation <details> must stay literal raw HTML: {source:?}"
+        );
+        assert_eq!(
+            document.root_ids.len(),
+            1,
+            "the list must remain the only root block: {source:?}"
+        );
+        let MarkdownBlockKind::List { items, .. } = &root(&document, 0).kind else {
+            panic!("expected list, got {:?}", root(&document, 0).kind);
+        };
+        assert_eq!(items.len(), 1, "item count for {source:?}");
+        let texts: Vec<String> = children(&document, &items[0].child_block_ids)
+            .iter()
+            .map(|block| text(inlines(block)))
+            .collect();
+        assert_eq!(
+            texts,
+            ["item", "<details><summary>S</summary>body</details>"],
+            "list item children for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_list_continuation_details_stays_in_its_item() {
+    let nested = parse("- outer\n  - inner\n  <details><summary>S</summary>body</details>\n");
+    assert_arena_integrity(&nested);
+    assert!(
+        !nested
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "nested-list <details> must stay literal raw HTML"
+    );
+    assert_eq!(nested.root_ids.len(), 1);
+    let MarkdownBlockKind::List {
+        items: outer_items, ..
+    } = &root(&nested, 0).kind
+    else {
+        panic!("expected outer list, got {:?}", root(&nested, 0).kind);
+    };
+    let outer_children = children(&nested, &outer_items[0].child_block_ids);
+    assert_eq!(outer_children.len(), 3, "outer item children");
+    assert_eq!(text(inlines(outer_children[0])), "outer");
+    let MarkdownBlockKind::List {
+        items: inner_items, ..
+    } = &outer_children[1].kind
+    else {
+        panic!("expected inner list, got {:?}", outer_children[1].kind);
+    };
+    let inner_children = children(&nested, &inner_items[0].child_block_ids);
+    assert_eq!(inner_children.len(), 1, "inner item children");
+    assert_eq!(text(inlines(inner_children[0])), "inner");
+    assert_eq!(
+        text(inlines(outer_children[2])),
+        "<details><summary>S</summary>body</details>"
+    );
+}
+
+#[test]
+fn ordered_list_continuation_details_stays_in_its_item() {
+    let ordered = parse("1. item\n   <details><summary>S</summary>body</details>\n");
+    assert_arena_integrity(&ordered);
+    assert!(
+        !ordered
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "ordered-list <details> must stay literal raw HTML"
+    );
+    assert_eq!(ordered.root_ids.len(), 1);
+    let MarkdownBlockKind::List {
+        ordered: is_ordered,
+        start_index,
+        items,
+    } = &root(&ordered, 0).kind
+    else {
+        panic!("expected ordered list, got {:?}", root(&ordered, 0).kind);
+    };
+    assert!(*is_ordered);
+    assert_eq!(*start_index, 1);
+    let texts: Vec<String> = children(&ordered, &items[0].child_block_ids)
+        .iter()
+        .map(|block| text(inlines(block)))
+        .collect();
+    assert_eq!(
+        texts,
+        ["item", "<details><summary>S</summary>body</details>"]
+    );
+}
+
+#[test]
+fn prose_around_container_nested_details_stays_in_its_item() {
+    let source = "- item\n  text <details><summary>S</summary>body</details> tail\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    assert!(
+        !document
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "container-nested inline <details> must stay literal raw HTML"
+    );
+    assert_eq!(document.root_ids.len(), 1);
+    let MarkdownBlockKind::List { items, .. } = &root(&document, 0).kind else {
+        panic!("expected list, got {:?}", root(&document, 0).kind);
+    };
+    let blocks = children(&document, &items[0].child_block_ids);
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the whole line remains in the item paragraph"
+    );
+    assert_eq!(
+        text(inlines(blocks[0])),
+        "item\ntext <details><summary>S</summary>body</details> tail"
+    );
+}
+
+#[test]
+fn lazy_continuation_details_stays_in_its_container() {
+    // A paragraph continuation line that is under-indented for its list item
+    // is still part of that item in CommonMark.
+    let lazy_list = parse("- item\nhello <details><summary>S</summary>body</details> tail\n");
+    assert_arena_integrity(&lazy_list);
+    assert!(
+        !lazy_list
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "lazy list-continuation <details> must stay literal raw HTML"
+    );
+    assert_eq!(lazy_list.root_ids.len(), 1);
+    let MarkdownBlockKind::List { items, .. } = &root(&lazy_list, 0).kind else {
+        panic!("expected list, got {:?}", root(&lazy_list, 0).kind);
+    };
+    let blocks = children(&lazy_list, &items[0].child_block_ids);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        text(inlines(blocks[0])),
+        "item\nhello <details><summary>S</summary>body</details> tail"
+    );
+
+    // A lazy line before an indented continuation must not reset the open
+    // container, so the following <details> also stays inside the item.
+    let lazy_then_indented =
+        parse("- item\nhello\n  <details><summary>S</summary>body</details>\n");
+    assert_arena_integrity(&lazy_then_indented);
+    assert!(
+        !lazy_then_indented
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "indented <details> after a lazy line must stay literal raw HTML"
+    );
+    assert_eq!(lazy_then_indented.root_ids.len(), 1);
+    let MarkdownBlockKind::List { items, .. } = &root(&lazy_then_indented, 0).kind else {
+        panic!("expected list, got {:?}", root(&lazy_then_indented, 0).kind);
+    };
+    let texts: Vec<String> = children(&lazy_then_indented, &items[0].child_block_ids)
+        .iter()
+        .map(|block| text(inlines(block)))
+        .collect();
+    assert_eq!(
+        texts,
+        ["item\nhello", "<details><summary>S</summary>body</details>"]
+    );
+
+    // Blockquotes continue lazily in the same way.
+    let lazy_quote = parse("> item\nhello <details><summary>S</summary>body</details> tail\n");
+    assert_arena_integrity(&lazy_quote);
+    assert!(
+        !lazy_quote
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "lazy quote-continuation <details> must stay literal raw HTML"
+    );
+    assert_eq!(lazy_quote.root_ids.len(), 1);
+    let MarkdownBlockKind::Quote {
+        child_block_ids, ..
+    } = &root(&lazy_quote, 0).kind
+    else {
+        panic!("expected quote, got {:?}", root(&lazy_quote, 0).kind);
+    };
+    let blocks = children(&lazy_quote, child_block_ids);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        text(inlines(blocks[0])),
+        "item\nhello <details><summary>S</summary>body</details> tail"
+    );
+
+    // A lazy line in a nested list keeps the nested item open.
+    let lazy_nested =
+        parse("- outer\n  - inner\nhello <details><summary>S</summary>body</details> tail\n");
+    assert_arena_integrity(&lazy_nested);
+    assert!(
+        !lazy_nested
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "lazy nested-list <details> must stay literal raw HTML"
+    );
+    assert_eq!(lazy_nested.root_ids.len(), 1);
+    let MarkdownBlockKind::List {
+        items: outer_items, ..
+    } = &root(&lazy_nested, 0).kind
+    else {
+        panic!("expected outer list, got {:?}", root(&lazy_nested, 0).kind);
+    };
+    let outer_children = children(&lazy_nested, &outer_items[0].child_block_ids);
+    assert_eq!(text(inlines(outer_children[0])), "outer");
+    let MarkdownBlockKind::List {
+        items: inner_items, ..
+    } = &outer_children[1].kind
+    else {
+        panic!("expected inner list, got {:?}", outer_children[1].kind);
+    };
+    let inner_children = children(&lazy_nested, &inner_items[0].child_block_ids);
+    assert_eq!(inner_children.len(), 1);
+    assert_eq!(
+        text(inlines(inner_children[0])),
+        "inner\nhello <details><summary>S</summary>body</details> tail"
+    );
+}
+
+#[test]
+fn details_inside_raw_html_prefix_stays_raw_html() {
+    let top_level = parse("<div> text <details><summary>S</summary>body</details>\n");
+    assert_arena_integrity(&top_level);
+    assert!(
+        !top_level
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "a <details> inside a raw HTML block must stay literal raw HTML"
+    );
+    assert_eq!(top_level.root_ids.len(), 1);
+    assert_eq!(
+        text(inlines(root(&top_level, 0))),
+        "<div> text <details><summary>S</summary>body</details>"
+    );
+
+    let after_lazy_item =
+        parse("- item\nhello\n<div> x <details><summary>S</summary>body</details>\n");
+    assert_arena_integrity(&after_lazy_item);
+    assert!(
+        !after_lazy_item
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "raw HTML after a lazy line must not gain a Details block"
+    );
+    assert_eq!(after_lazy_item.root_ids.len(), 2);
+    assert_eq!(
+        text(inlines(root(&after_lazy_item, 1))),
+        "<div> x <details><summary>S</summary>body</details>"
+    );
+    for block in &after_lazy_item.blocks {
+        if let MarkdownBlockKind::Paragraph { inlines } = &block.kind {
+            assert!(
+                !text(inlines).contains("__smkd_details_"),
+                "details placeholder must not leak into raw HTML output"
+            );
+        }
+    }
+}
+
+#[test]
+fn top_level_inline_details_preserves_surrounding_prose() {
+    let document = parse("hello <details><summary>S</summary>body</details> tail\n");
+    assert_arena_integrity(&document);
+    assert_eq!(text(inlines(root(&document, 0))), "hello");
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 1).kind
+    else {
+        panic!(
+            "expected details after the prefix, got {:?}",
+            root(&document, 1).kind
+        );
+    };
+    assert_eq!(text(summary), "S");
+    assert_eq!(
+        text(inlines(children(&document, child_block_ids)[0])),
+        "body"
+    );
+    assert_eq!(text(inlines(root(&document, 2))), "tail");
+}
+
+#[test]
+fn details_inside_inline_or_fenced_code_stays_code() {
+    // A complete `<details>` region that starts inside an inline code span is
+    // literal code text, so it must never be hoisted into a Details block.
+    // Single- and multi-backtick spans have to be skipped, and so does a span
+    // that opens on the tag's line and closes on a later one.
+    for (source, expected_code) in [
+        (
+            "`a <details><summary>S</summary>body</details> b`",
+            "a <details><summary>S</summary>body</details> b",
+        ),
+        (
+            "``a <details><summary>S</summary>body</details> b``",
+            "a <details><summary>S</summary>body</details> b",
+        ),
+        (
+            "prefix `a <details><summary>S</summary>body</details> b` suffix",
+            "a <details><summary>S</summary>body</details> b",
+        ),
+        (
+            "prefix `` a <details><summary>S</summary>body</details> b `` suffix",
+            "a <details><summary>S</summary>body</details> b",
+        ),
+        (
+            "`a <details><summary>S</summary>body</details> b\nc`",
+            "a <details><summary>S</summary>body</details> b c",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        assert!(
+            !document
+                .blocks
+                .iter()
+                .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+            "<details> inside inline code must stay code: {source:?}"
+        );
+        let paragraph = root(&document, 0);
+        let code = inlines(paragraph)
+            .iter()
+            .find_map(|span| match &span.kind {
+                InlineKind::Code { value } => Some(value.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected an inline code span for {source:?}"));
+        assert_eq!(code, expected_code, "inline code content for {source:?}");
+        assert!(
+            !text(inlines(paragraph)).contains("__smkd_details_"),
+            "details placeholder must not leak into code output: {source:?}"
+        );
+    }
+
+    // Fenced code keeps the tags verbatim too.
+    let fenced = parse("```html\n<details><summary>S</summary>body</details>\n```\n");
+    assert_arena_integrity(&fenced);
+    let MarkdownBlockKind::Code {
+        language, content, ..
+    } = &root(&fenced, 0).kind
+    else {
+        panic!(
+            "expected a fenced code block, got {:?}",
+            root(&fenced, 0).kind
+        );
+    };
+    assert_eq!(language.as_deref(), Some("html"));
+    assert_eq!(content, "<details><summary>S</summary>body</details>\n");
+    assert!(
+        !fenced
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "<details> inside fenced code must stay code"
+    );
+
+    // A real `<details>` after a code span still opens a Details block, and the
+    // preceding code span stays code.
+    let document = parse("`x` <details><summary>S</summary>body</details> tail");
+    assert_arena_integrity(&document);
+    assert_eq!(document.root_ids.len(), 3);
+    assert_eq!(text(inlines(root(&document, 0))), "x");
+    assert!(inlines(root(&document, 0))
+        .iter()
+        .any(|span| matches!(&span.kind, InlineKind::Code { value } if value == "x")));
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 1).kind
+    else {
+        panic!(
+            "expected details after the code span, got {:?}",
+            root(&document, 1).kind
+        );
+    };
+    assert_eq!(text(summary), "S");
+    assert_eq!(
+        text(inlines(children(&document, child_block_ids)[0])),
+        "body"
+    );
+    assert_eq!(text(inlines(root(&document, 2))), "tail");
+}
+
+#[test]
+fn user_fence_cannot_forge_a_details_placeholder() {
+    let source =
+        "<details><summary>S</summary>body</details>\n\n```__smkd_details_0__\nUSER\n```\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    assert_eq!(document.root_ids.len(), 2);
+    assert_eq!(
+        document
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.kind, MarkdownBlockKind::Details { .. }))
+            .count(),
+        1
+    );
+    let MarkdownBlockKind::Code {
+        language, content, ..
+    } = &root(&document, 1).kind
+    else {
+        panic!(
+            "user fence must stay a code block, got {:?}",
+            root(&document, 1).kind
+        );
+    };
+    assert_eq!(language.as_deref(), Some("__smkd_details_0__"));
+    assert_eq!(content, "USER\n");
 }
 
 #[test]

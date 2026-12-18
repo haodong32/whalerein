@@ -4,12 +4,16 @@ import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.InstanceId
+import com.whalerein.android.state.core.InstanceKind
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.Route
 import com.whalerein.android.state.fixtures.access.FakeDirectoryPort
+import com.whalerein.android.state.fixtures.access.FakeProfilePort
 import com.whalerein.android.state.fixtures.access.RecordingDiagnosticSink
 import com.whalerein.android.state.fixtures.access.hostView
 import com.whalerein.android.state.fixtures.access.cloudSession
+import com.whalerein.android.state.fixtures.access.profile
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -198,21 +202,187 @@ class DirectoryViewModelTest : AccessTest() {
     }
 
     @Test
-    @DisplayName("AC-26.empty-first-use-directory-keeps-standalone-setup-reachable")
-    fun ac26EmptyFirstUseDirectoryKeepsStandaloneSetupReachable() = runTest(dispatcher) {
+    @DisplayName("AC-26.signed-in-cloud-directory-with-hosts-hides-standalone-setup")
+    fun ac26SignedInCloudDirectoryWithHostsHidesStandaloneSetup() = runTest(dispatcher) {
         val directory = FakeDirectoryPort()
-        directory.listResult = Outcome.Success(emptyList())
+        directory.listedHosts += hostView("host-ready", availability = HostAvailability.Ready)
+        directory.currentSessionResult = Outcome.Success(cloudSession(instance))
         val viewModel = newViewModel(directory)
         advanceUntilIdle()
 
-        assertTrue(viewModel.state.value.hosts.isEmpty())
-        assertTrue(viewModel.state.value.standaloneSetupAvailable)
+        val state = viewModel.state.value
+        assertFalse(state.needsSignIn)
+        assertTrue(state.hosts.isNotEmpty())
+        assertFalse(state.standaloneSetupAvailable)
     }
 
-    private fun newViewModel(directory: FakeDirectoryPort): DirectoryViewModel =
+    @Test
+    @DisplayName("AC-26.signed-in-cloud-directory-with-zero-hosts-hides-standalone-setup")
+    fun ac26SignedInCloudDirectoryWithZeroHostsHidesStandaloneSetup() = runTest(dispatcher) {
+        val directory = FakeDirectoryPort()
+        directory.listResult = Outcome.Success(emptyList())
+        directory.currentSessionResult = Outcome.Success(cloudSession(instance))
+        val viewModel = newViewModel(directory)
+        advanceUntilIdle()
+
+        val state = viewModel.state.value
+        assertFalse(state.needsSignIn)
+        assertTrue(state.hosts.isEmpty())
+        assertFalse(state.standaloneSetupAvailable)
+    }
+
+    @Test
+    @DisplayName("AC-26.open-standalone activates the standalone profile before opening setup")
+    fun ac26OpenStandaloneActivatesTheStandaloneProfileBeforeOpeningSetup() =
+        runTest(dispatcher) {
+            val profiles = cloudActiveProfilesWithStandalone()
+            val viewModel = newViewModel(signedOutDirectory(), profiles)
+            advanceUntilIdle()
+            assertTrue(viewModel.state.value.standaloneSetupAvailable)
+
+            viewModel.openStandalone()
+            advanceUntilIdle()
+
+            assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+            assertEquals(listOf(InstanceId("standalone-1")), profiles.activationCalls)
+            assertNull(viewModel.state.value.error)
+        }
+
+    @Test
+    @DisplayName("AC-26.open-standalone does not re-activate an active standalone profile")
+    fun ac26OpenStandaloneDoesNotReactivateAnActiveStandaloneProfile() =
+        runTest(dispatcher) {
+            val profiles = FakeProfilePort()
+            profiles.listedProfiles += profile(
+                "standalone-1",
+                kind = InstanceKind.Standalone,
+                active = true,
+            )
+            profiles.activeProfile = profiles.listedProfiles.first()
+            val viewModel = newViewModel(signedOutDirectory(), profiles)
+            advanceUntilIdle()
+
+            viewModel.openStandalone()
+            advanceUntilIdle()
+
+            assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+            assertTrue(profiles.activationCalls.isEmpty())
+        }
+
+    @Test
+    @DisplayName("AC-26.open-standalone activation failure reports an error and does not navigate")
+    fun ac26OpenStandaloneActivationFailureReportsAnError() = runTest(dispatcher) {
+        val profiles = cloudActiveProfilesWithStandalone()
+        profiles.activationResults.addLast(
+            Outcome.Failure(CoreFailure("activation_io", "io", retryable = true)),
+        )
+        val viewModel = newViewModel(signedOutDirectory(), profiles)
+        advanceUntilIdle()
+
+        viewModel.openStandalone()
+        advanceUntilIdle()
+
+        assertNull(viewModel.state.value.destination)
+        assertEquals("standalone_profile_activation_failed", viewModel.state.value.error?.code)
+    }
+
+    @Test
+    @DisplayName("AC-26.open-standalone without a standalone profile reports it as unavailable")
+    fun ac26OpenStandaloneWithoutAStandaloneProfileIsUnavailable() = runTest(dispatcher) {
+        val profiles = FakeProfilePort()
+        profiles.listedProfiles += profile("cloud-1", active = true)
+        profiles.activeProfile = profiles.listedProfiles.first()
+        val viewModel = newViewModel(signedOutDirectory(), profiles)
+        advanceUntilIdle()
+
+        viewModel.openStandalone()
+        advanceUntilIdle()
+
+        assertNull(viewModel.state.value.destination)
+        assertEquals("standalone_profile_unavailable", viewModel.state.value.error?.code)
+        assertTrue(profiles.activationCalls.isEmpty())
+    }
+
+    @Test
+    @DisplayName("AC-26.consume-destination clears the pending standalone route")
+    fun ac26ConsumeDestinationClearsThePendingStandaloneRoute() = runTest(dispatcher) {
+        val viewModel = newViewModel(signedOutDirectory(), cloudActiveProfilesWithStandalone())
+        advanceUntilIdle()
+        viewModel.openStandalone()
+        advanceUntilIdle()
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+
+        viewModel.consumeDestination()
+
+        assertNull(viewModel.state.value.destination)
+    }
+
+    @Test
+    @DisplayName("AC-26.refresh rebinds a directory left on the previous Cloud instance")
+    fun ac26RefreshRebindsADirectoryLeftOnThePreviousCloudInstance() = runTest(dispatcher) {
+        val profiles = cloudActiveProfilesWithStandalone()
+        val directory = FakeDirectoryPort()
+        directory.listedHosts += hostView("host-cloud", availability = HostAvailability.Ready)
+        val viewModel = newViewModel(directory, profiles)
+        advanceUntilIdle()
+        assertEquals(listOf(instance), directory.listInstances)
+        assertTrue(viewModel.state.value.hosts.isNotEmpty())
+
+        viewModel.openStandalone()
+        advanceUntilIdle()
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+
+        directory.listedHosts.clear()
+        viewModel.refresh()
+        advanceUntilIdle()
+
+        assertEquals(InstanceId("standalone-1"), directory.listInstances.last())
+        assertNull(viewModel.state.value.destination)
+        assertTrue(viewModel.state.value.hosts.isEmpty())
+    }
+
+    @Test
+    @DisplayName("AC-26.open-standalone ignores a second tap while activation is in flight")
+    fun ac26OpenStandaloneIgnoresASecondTapWhileActivationIsInFlight() = runTest(dispatcher) {
+        val profiles = cloudActiveProfilesWithStandalone()
+        val gate = CompletableDeferred<Unit>()
+        profiles.activateGate = gate
+        val viewModel = newViewModel(signedOutDirectory(), profiles)
+        advanceUntilIdle()
+
+        viewModel.openStandalone()
+        viewModel.openStandalone()
+        advanceUntilIdle()
+        assertEquals(1, profiles.activationCalls.size)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, profiles.activationCalls.size)
+        assertEquals(Route.StandaloneSetup, viewModel.state.value.destination)
+    }
+
+    private fun signedOutDirectory(): FakeDirectoryPort = FakeDirectoryPort().apply {
+        listResult = Outcome.Failure(
+            CoreFailure("security", "The operation was blocked for security."),
+        )
+        currentSessionResult = Outcome.Success(null)
+    }
+
+    private fun cloudActiveProfilesWithStandalone(): FakeProfilePort = FakeProfilePort().apply {
+        listedProfiles += profile("cloud-1", active = true)
+        listedProfiles += profile("standalone-1", kind = InstanceKind.Standalone)
+        activeProfile = listedProfiles.first()
+    }
+
+    private fun newViewModel(
+        directory: FakeDirectoryPort,
+        profiles: FakeProfilePort = FakeProfilePort(),
+    ): DirectoryViewModel =
         DirectoryViewModel(
             instance = instance,
             directory = directory,
+            profiles = profiles,
             diagnostics = RecordingDiagnosticSink(),
             dispatcher = dispatcher,
         )

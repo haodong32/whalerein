@@ -176,15 +176,20 @@ impl Runtime {
         runtime
     }
 
-    fn start_relay(
-        self: &Arc<Self>,
+    /// Build one relay transport without disturbing the live relay.
+    ///
+    /// Composition may fail (for example, an unusable credential, an unreadable
+    /// relay CA or an unwritable route-generation counter). Callers that need
+    /// to keep serving the current route validate with this before fencing it.
+    fn compose_relay(
+        &self,
         cloud: Option<&RelayCredential>,
         standalone_relay: Option<&str>,
         installation_id: &str,
-    ) -> Result<(), String> {
+    ) -> transport::TransportStart {
         #[cfg(test)]
         let _transport_env_guard = transport::transport_env_lock();
-        let transport = transport::start(
+        transport::start(
             &self.hub,
             &self.identity,
             cloud,
@@ -192,7 +197,16 @@ impl Runtime {
             installation_id,
             &self.diagnostics,
             &self.metrics,
-        );
+        )
+    }
+
+    /// Install a composed relay and fence the previous one.
+    fn install_relay(
+        self: &Arc<Self>,
+        transport: transport::TransportStart,
+        cloud: Option<&RelayCredential>,
+        installation_id: &str,
+    ) -> Result<(), String> {
         let mut relay = self
             .relay
             .lock()
@@ -271,6 +285,16 @@ impl Runtime {
         Ok(())
     }
 
+    fn start_relay(
+        self: &Arc<Self>,
+        cloud: Option<&RelayCredential>,
+        standalone_relay: Option<&str>,
+        installation_id: &str,
+    ) -> Result<(), String> {
+        let transport = self.compose_relay(cloud, standalone_relay, installation_id);
+        self.install_relay(transport, cloud, installation_id)
+    }
+
     /// Fence the previous WebSocket connection before exposing a replacement.
     /// The Hub, source supervisor and diagnostics keep their process lifetime.
     pub(crate) async fn reconfigure(
@@ -320,6 +344,84 @@ impl Runtime {
             .map_err(|error| error.to_string())?;
         self.wake_supervisor();
         self.start_relay(cloud, standalone_relay, installation_id)
+    }
+
+    /// Apply a Cloud route migration without disturbing the live relay when the
+    /// replacement cannot be composed.
+    ///
+    /// The idle route monitor uses this instead of [`Self::reconfigure`] so a
+    /// credential or local configuration that cannot compose leaves the current
+    /// route, authority and persisted credential untouched. The transport is
+    /// composed before the old relay is fenced, and the authority is validated
+    /// before anything is changed.
+    ///
+    /// `expected_router` is the router this migration was observed on. A mode
+    /// switch, relay edit, sign-out or newer Cloud route replaces the router
+    /// under the transition gate; if that happened while the monitor was in
+    /// flight, this stale migration is refused instead of writing Cloud
+    /// authority and restarting a relay after the owner left Cloud.
+    pub(crate) async fn switch_cloud_route(
+        self: &Arc<Self>,
+        installation_id: &str,
+        expected_router: &Arc<HostRouter>,
+        credential: &RelayCredential,
+    ) -> Result<(), String> {
+        let authority =
+            AuthorityId::parse(credential.authority()).map_err(|error| error.to_string())?;
+        let _transition = self.transition.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("The Hub is shutting down.".to_string());
+        }
+        let still_current = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .router
+            .as_ref()
+            .is_some_and(|router| Arc::ptr_eq(router, expected_router));
+        if !still_current {
+            return Err("the Cloud route changed before the migration was applied".to_string());
+        }
+        // Compose the replacement before fencing the current relay. A failure
+        // here must not stop the route that is still serving clients.
+        let transport = self.compose_relay(Some(credential), None, installation_id);
+        if let Some(error) = transport.error.clone() {
+            self.record_error(
+                "transport_configuration_failed",
+                ErrorLayer::Transport,
+                error.clone(),
+            );
+            return Err(error);
+        }
+        let mut old = {
+            let mut relay = self
+                .relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *relay)
+        };
+        old.stop();
+        if let Some(mut task) = old.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("The Hub is shutting down.".to_string());
+        }
+        *self
+            .installation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = installation_id.to_string();
+        self.hub
+            .set_authority(authority, ServiceMode::Cloud)
+            .map_err(|error| error.to_string())?;
+        self.wake_supervisor();
+        self.install_relay(transport, Some(credential), installation_id)
     }
 
     pub(crate) fn installation_id(&self) -> String {
@@ -404,6 +506,14 @@ impl Runtime {
             .router
             .clone()
             .ok_or_else(|| "The Host relay is unavailable.".to_string())
+    }
+
+    /// Hold the relay transition gate so tests can pause a mode switch or relay
+    /// edit after it cleared the pairing epoch and before it reconfigures the
+    /// runtime.
+    #[cfg(test)]
+    pub(crate) async fn hold_transition_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.transition.lock().await
     }
 
     pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
@@ -740,18 +850,34 @@ async fn run_idle_route_monitor_with<I>(
                 if *shutdown.borrow() || !is_idle() {
                     continue;
                 }
+                // Validate and apply the migrated route before writing it to
+                // disk. If the replacement cannot compose, the current relay
+                // keeps serving and no unusable credential is persisted for
+                // the next startup.
+                if runtime
+                    .switch_cloud_route(&installation_id, &router, &next)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 // Persist the migrated credential so a Desktop restart does not
                 // reconnect to the old (possibly drained or evicted) node.
                 if let Some(data_dir) = runtime.hub.config().state_dir.parent() {
-                    let _ = crate::service::save_credential_for_env_name(
+                    if crate::service::save_credential_for_env_name(
                         data_dir,
                         &next.environment,
                         &next,
-                    );
+                    )
+                    .is_err()
+                    {
+                        runtime.record_error(
+                            "cloud_route_credential_not_saved",
+                            ErrorLayer::Store,
+                            "the migrated Cloud route credential could not be saved; restart may reuse the previous node",
+                        );
+                    }
                 }
-                let _ = runtime
-                    .reconfigure(&installation_id, Some(&next), None)
-                    .await;
                 return;
             }
             Err(_) => {}
@@ -1698,6 +1824,15 @@ mod tests {
         host_id: &str,
         identity: &HostIdentity,
     ) -> serde_json::Value {
+        enrollment_authorization_for_region(origin, host_id, identity, "local")
+    }
+
+    fn enrollment_authorization_for_region(
+        origin: &str,
+        host_id: &str,
+        identity: &HostIdentity,
+        region: &str,
+    ) -> serde_json::Value {
         use base64::engine::general_purpose::STANDARD;
         use base64::Engine as _;
         serde_json::json!({
@@ -1707,7 +1842,7 @@ mod tests {
                 "hostId": host_id,
                 "issuer": origin,
                 "audience": origin,
-                "regionId": "local",
+                "regionId": region,
                 "expiresAtUnixMs": whalerein_hub::util::now_unix_ms() + 60_000,
                 "hostPublicKeys": [
                     STANDARD.encode(identity.authorization_public_key()),
@@ -1868,6 +2003,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_route_monitor_does_not_apply_a_stale_migration_after_a_service_switch() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let (target_relay, target_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let target_ws = format!("ws://{target_relay}");
+        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let (route_check_seen, route_check_wait) = tokio::sync::oneshot::channel();
+        let release_route_check = Arc::new(tokio::sync::Notify::new());
+        let release_server = Arc::clone(&release_route_check);
+        // Keep Central's switch decision pending until the owner's transition
+        // commits, modelling a monitor that is in flight when the selection
+        // changes. The fixture is async so it never blocks a runtime worker.
+        let server = tokio::spawn(async move {
+            let mut route_check_seen = Some(route_check_seen);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some((path, _body)) = read_test_http_request(&mut stream).await else {
+                    continue;
+                };
+                let (status, body) = match path.as_str() {
+                    "/api/v1/hub/candidates" => (200, candidates.clone()),
+                    "/healthz" => (200, "{\"status\":\"ok\"}".to_string()),
+                    "/api/v1/hub/route-check" => {
+                        if let Some(seen) = route_check_seen.take() {
+                            let _ = seen.send(());
+                        }
+                        release_server.notified().await;
+                        (
+                            200,
+                            serde_json::json!({
+                                "action": "switch",
+                                "reason": "better_node",
+                                "authorization": authorization["authorization"],
+                                "target": {
+                                    "accessOrigin": target_origin.clone(),
+                                    "region": "local",
+                                },
+                                "candidates": [],
+                            })
+                            .to_string(),
+                        )
+                    }
+                    "/v1/enrollments/hosts" => (200, enrolled.clone()),
+                    _ => (404, "{}".to_string()),
+                };
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            || true,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), route_check_wait)
+            .await
+            .expect("the monitor must consult Central while idle")
+            .expect("route-check signal");
+
+        // The owner leaves Cloud while the migration is in flight. The runtime
+        // replaces the relay and binds the Standalone authority.
+        runtime
+            .reconfigure("runtime-test", None, None)
+            .await
+            .expect("Standalone selection");
+        assert_eq!(
+            runtime.hub().service_status().mode,
+            Some(ServiceMode::Standalone)
+        );
+
+        release_route_check.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the stale migration must stop the monitor")
+            .expect("monitor task");
+
+        assert_eq!(
+            runtime.hub().service_status().mode,
+            Some(ServiceMode::Standalone),
+            "a stale route migration must not write Cloud authority"
+        );
+        assert!(
+            runtime.router().is_err(),
+            "a stale route migration must not restart a Cloud relay"
+        );
+        assert!(
+            !state.path().join("relay-credential-local.json").exists(),
+            "a stale route migration must not persist its credential"
+        );
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
     async fn idle_route_monitor_rechecks_idle_after_the_route_decision() {
         let state = TempState::new();
         let (relay, relay_task) = stalled_ws().await;
@@ -1961,6 +2222,106 @@ mod tests {
         runtime.shutdown();
         server.abort();
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_keeps_the_live_route_when_the_migrated_credential_cannot_compose() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let (target_relay, target_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization =
+            enrollment_authorization_for_region(&origin, "runtime-test", &identity, "other");
+        let target_ws = format!("ws://{target_relay}");
+        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |index, path, _body| match (index, path) {
+                (0, "/api/v1/hub/candidates") => (200, candidates.clone()),
+                (1 | 2, "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
+                (3, "/api/v1/hub/route-check") => (
+                    200,
+                    serde_json::json!({
+                        "action": "switch",
+                        "reason": "better_node",
+                        "authorization": authorization["authorization"],
+                        "target": {
+                            "accessOrigin": target_origin.clone(),
+                            "region": "other",
+                        },
+                        "candidates": [],
+                    })
+                    .to_string(),
+                ),
+                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                _ => (404, "{}".to_string()),
+            },
+        ));
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let old_router = runtime.router().expect("old cloud router");
+        let old_authority = runtime.hub().authority().expect("old authority");
+        // Block the next route-generation write so the migrated credential
+        // cannot compose, even though Central accepted it.
+        let route_generation = state.path().join("host").join("cloud-route-generation");
+        std::fs::remove_file(&route_generation).expect("initial route generation");
+        std::fs::create_dir(&route_generation).unwrap();
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            Arc::clone(&old_router),
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            || true,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the idle monitor must finish after a failed switch")
+            .expect("monitor task");
+
+        assert!(
+            !state.path().join("relay-credential-local.json").exists(),
+            "a credential that cannot compose must not be persisted"
+        );
+        let live = runtime
+            .router()
+            .expect("the live route must survive a failed switch");
+        assert!(
+            Arc::ptr_eq(&live, &old_router),
+            "the old router must stay installed"
+        );
+        assert_eq!(
+            runtime.hub().authority().expect("authority"),
+            old_authority,
+            "a failed switch must not change the active authority"
+        );
+        assert_eq!(runtime.snapshot().cloud.state, CloudState::Connecting);
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/v1/enrollments/hosts"));
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+        target_task.abort();
     }
 
     #[tokio::test]

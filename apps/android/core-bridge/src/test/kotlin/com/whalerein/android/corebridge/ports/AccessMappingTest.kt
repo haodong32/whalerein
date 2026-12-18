@@ -161,6 +161,31 @@ class AccessMappingTest {
     }
 
     @Test
+    @DisplayName("AC-25.startup-snapshot-carries-the-instance-kind")
+    fun startupSnapshotCarriesTheInstanceKind() {
+        val cloud = decideStartup(
+            StartupRestoreEvidence(
+                instance = instance,
+                kind = InstanceKind.Cloud,
+                signedIn = true,
+                pairedHostIds = emptySet(),
+            ),
+        )
+        assertEquals(InstanceKind.Cloud, cloud.kind)
+
+        val standalone = decideStartup(
+            StartupRestoreEvidence(
+                instance = instance,
+                kind = InstanceKind.Standalone,
+                signedIn = false,
+                pairedHostIds = emptySet(),
+            ),
+        )
+        assertEquals(InstanceKind.Standalone, standalone.kind)
+        assertEquals(StartupAuthorization.Unpaired, standalone.authorization)
+    }
+
+    @Test
     @DisplayName("AC-25.revoked-host-launch-never-restores-the-previous-target")
     fun revokedHostLaunchNeverRestoresThePreviousTarget() {
         val snapshot = decideStartup(

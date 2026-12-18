@@ -11,6 +11,7 @@ import {
 
 const MAX_PAGE = 500
 const MODEL_EFFECT = 'session_and_source_default_attempt'
+const PROBE_TIMEOUT_MS = 5_000
 
 function pageLimit(params) {
   return optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }) ?? 100
@@ -50,7 +51,18 @@ function boundedItems(items, { fromEnd = false } = {}) {
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
 
-function sessionSummary(row, state) {
+function archivedSessionIds(ctx) {
+  try {
+    const ids = ctx.get?.('workspaceRegistry')?.archivedSessionIds
+    if (ids instanceof Set) return new Set([...ids].map(String))
+    return new Set(Array.isArray(ids) ? ids.map(String) : [])
+  } catch {
+    // A missing or unreadable registry reports no archived Sessions.
+    return new Set()
+  }
+}
+
+function sessionSummary(row, state, archived = false) {
   // Clients building the session directory need the title plus lightweight live
   // status. Including all projections would let one pending question block the
   // whole inventory.
@@ -59,12 +71,22 @@ function sessionSummary(row, state) {
     updatedAt: row.updatedAt,
     cwd: row.cwd,
     projections: { values: { title: row.projections?.values?.title } },
-    running: Boolean(state?.running),
+    // A failed or unavailable state read must not hide a running native row.
+    running: Boolean(state?.running ?? row.running),
     queued_prompts: Array.isArray(state?.queue) ? state.queue.length : 0,
+    archived: Boolean(archived),
   }
 }
 
-export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace } = {}) {
+function directoryRows(items) {
+  // DSH surfaces subagent children through their parent's catalog and side
+  // conversations through the source Session; neither is a top-level row.
+  return items.filter(row => row.origin !== 'subagent' && row.origin !== 'side')
+}
+
+export function createSessions(ctx, {
+  pendingQueueEnabled = true, previewTrace, preferredProbeTimeoutMs = PROBE_TIMEOUT_MS,
+} = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const modelController = ctx.get?.('modelController') ?? ctx.modelController
   const readModelCatalog = typeof modelController?.catalog === 'function'
@@ -87,7 +109,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
         client.signal.throwIfAborted()
         return await run(params, client)
       } catch (error) {
-        throw nativeError(error)
+        throw nativeError(error, name)
       }
     }
   }
@@ -98,29 +120,34 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
   bind('session.list', ['list'], async (params, client) => {
     const limit = pageLimit(params)
     const { items } = await nativeList(client.signal)
-    const inventory = fingerprint(items.map(row => row.sessionId))
+    const visible = directoryRows(items)
+    const archived = archivedSessionIds(ctx)
+    const inventory = fingerprint(visible.map(row => row.sessionId))
     let offset = 0
     if (params.cursor !== undefined) {
       const [kind, expected, start] = readCursor(params.cursor)
-      if (kind !== 'list' || !Number.isSafeInteger(start) || start < 0 || start >= items.length) {
+      if (kind !== 'list' || !Number.isSafeInteger(start) || start < 0 || start >= visible.length) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid list cursor')
       }
       if (inventory !== expected) throw rpcError(ERROR.GUARD_MISMATCH, 'session inventory changed')
       offset = start
     }
-    const window = items.slice(offset, offset + limit)
-    let projected = window
+    const window = visible.slice(offset, offset + limit)
+    let projected
     if (params.summary_only === true) {
       const states = typeof controller.state === 'function'
         ? await Promise.all(window.map(row => nativeState(row.sessionId, client.signal).catch(() => null)))
         : window.map(() => null)
-      projected = window.map((row, index) => sessionSummary(row, states[index]))
+      projected = window.map((row, index) =>
+        sessionSummary(row, states[index], archived.has(String(row.sessionId))))
+    } else {
+      projected = window.map(row => ({ ...row, archived: archived.has(String(row.sessionId)) }))
     }
     const page = boundedItems(projected)
     const next = offset + page.length
     return {
       items: page,
-      ...(next < items.length ? { next_cursor: cursorFor(['list', inventory, next]) } : {}),
+      ...(next < visible.length ? { next_cursor: cursorFor(['list', inventory, next]) } : {}),
       complete: true,
     }
   })
@@ -155,9 +182,12 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
       }
     }
     // The controller only returns the chosen identity. Probe the inventory for
-    // a preferred ID if visible so creation and reuse are distinguishable.
+    // a preferred ID if visible so creation and reuse are distinguishable. The
+    // probe is advisory: a slow or failing inventory never blocks creation.
     const prior = request.sessionId && typeof controller.list === 'function'
-      ? (await nativeList(AbortSignal.any([client.signal, AbortSignal.timeout(5_000)]))).items.some(row => row.sessionId === request.sessionId)
+      ? await nativeList(AbortSignal.any([client.signal, AbortSignal.timeout(preferredProbeTimeoutMs)]))
+        .then(result => result.items.some(row => row.sessionId === request.sessionId))
+        .catch(() => null)
       : null
     client.signal.throwIfAborted()
     return lifecycle.run(workspace, async () => {

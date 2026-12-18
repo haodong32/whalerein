@@ -2282,7 +2282,19 @@ mod tests {
             );
         }
         assert!(WsSettings::parse("wss://relay.example.test").is_ok());
-        assert!(WsSettings::parse("ws://relay.example.test:8443/v1/ws").is_ok());
+        assert!(WsSettings::parse("ws://127.0.0.1:8443/v1/ws").is_ok());
+        // Plaintext WebSocket follows the loopback rule of plain HTTP.
+        for value in [
+            "ws://relay.example.test:8443/v1/ws",
+            "ws://192.168.1.20:8080/v1/ws",
+            "http://access.example.test:8080",
+        ] {
+            assert!(
+                WsSettings::parse(value).is_err(),
+                "accepted a non-loopback plaintext WebSocket endpoint {value:?}"
+            );
+        }
+        assert!(WsSettings::from_access_url("http://127.0.0.3:8080").is_ok());
     }
 
     /// A sink that never becomes ready, standing in for a peer that stopped
@@ -3892,11 +3904,12 @@ mod tests {
     #[tokio::test]
     async fn settings_and_idle_lane_helpers_cover_derived_endpoints_and_fail_closed() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let http = "http://access.test:8080/some/path";
+        let http = "http://127.0.0.1:8080/some/path";
         let settings = WsSettings::from_access_url(http).expect("http settings");
-        assert_eq!(settings.endpoint.as_str(), "ws://access.test:8080/v1/ws");
+        assert_eq!(settings.endpoint.as_str(), "ws://127.0.0.1:8080/v1/ws");
         assert!(!settings.secure());
         assert!(settings.client_config().is_ok());
+        assert!(WsSettings::from_access_url("http://access.test:8080/some/path").is_err());
         let secure = WsSettings::from_access_url("https://access.test").expect("https settings");
         assert_eq!(secure.endpoint.as_str(), "wss://access.test/v1/ws");
         assert!(secure.secure());

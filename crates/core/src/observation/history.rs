@@ -214,10 +214,15 @@ impl PagedHistory {
         };
         let replaced = repair.is_none();
         let trailing = if replaced && self.established && !self.invalidated {
-            let previous = self.recent.as_ref().and_then(|page| page.batch.as_ref());
+            let previous = self
+                .recent
+                .as_ref()
+                .and_then(|page| page.batch.as_ref().map(|batch| (batch, page.complete)));
             let next = recent.batch.as_ref();
             match (previous, next) {
-                (Some(previous), Some(next)) => overlapping_tail(previous, next),
+                (Some((previous, complete)), Some(next)) => {
+                    overlapping_tail(previous, complete, next)
+                }
                 _ => &[],
             }
         } else {
@@ -380,16 +385,27 @@ impl PagedHistory {
     }
 }
 
-/// A replacement can recover missed output only when it contains the old
-/// committed tail in the same projection. A matching multi-message overlap
-/// also establishes the order of that tail. An unanchored replacement is
-/// still useful as history but must not become new CLI output.
-fn overlapping_tail<'a>(previous: &HistoryBatch, next: &'a HistoryBatch) -> &'a [MessageUpsert] {
+/// A replacement can recover missed output when it contains the old committed
+/// tail in the same projection. A matching multi-message overlap also
+/// establishes the order of that tail. An empty complete prior window has no
+/// tail to match and certifies that no authorized message preceded its cut, so
+/// every message in a same-projection replacement is unseen output. An
+/// incomplete empty window or a non-empty unanchored replacement cannot prove
+/// that, so it is still useful as history but must not become new CLI output.
+fn overlapping_tail<'a>(
+    previous: &HistoryBatch,
+    previous_complete: bool,
+    next: &'a HistoryBatch,
+) -> &'a [MessageUpsert] {
     if previous.projection_id != next.projection_id {
         return &[];
     }
     let Some(anchor) = previous.changes.last().map(message_id) else {
-        return &[];
+        return if previous_complete {
+            &next.changes
+        } else {
+            &[]
+        };
     };
     let Some(end) = next
         .changes

@@ -219,6 +219,8 @@ def test_ios_matrix_selects_the_requested_suite():
         "ios-ui",
     ]
     assert ci.ios_matrix("integration") == {"include": []}
+    assert [job["target"] for job in ci.ios_matrix(light=True)["include"]] == ["ios-unit"]
+    assert [job["target"] for job in ci.ios_matrix("full", light=True)["include"]] == ["ios-unit"]
     assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, True)
     assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (False, True)
     assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False)
@@ -231,6 +233,23 @@ def test_ios_matrix_selects_the_requested_suite():
         ROOT, "pull_request", "labeled", "run-full-ci", "full", ["crates/core/src/api.rs"]
     ) == (
         True,
+        False,
+    )
+
+
+def test_ios_pull_requests_build_the_unit_plan():
+    """A pull request compiles the Release configuration through the unit plan."""
+    app_path = "apps/ios/WhaleRein/App/WhaleReinApp.swift"
+    assert ci.ios_light("pull_request", "synchronize", "") is True
+    assert ci.ios_light("pull_request", "labeled", "run-full-ci") is False
+    assert ci.ios_light("push", "", "") is False
+    assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", [app_path]) == (True, False)
+    assert ci.ios_changes(ROOT, "pull_request", "opened", "", "", ["apps/ios/README.md"]) == (
+        True,
+        False,
+    )
+    assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", ["docs/testing.md"]) == (
+        False,
         False,
     )
 
@@ -278,6 +297,28 @@ def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
     output = capsys.readouterr().out.splitlines()
     assert output[:2] == ["build=true", "integration=false"]
     assert json.loads(output[2].removeprefix("matrix="))["include"][0]["target"] == "ios-unit"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ci",
+            "ios-plan",
+            "--event",
+            "pull_request",
+            "--action",
+            "synchronize",
+            "--base",
+            "base",
+            "--head",
+            "head",
+        ],
+    )
+    ci.main()
+    output = capsys.readouterr().out.splitlines()
+    assert output[:2] == ["build=true", "integration=false"]
+    assert [job["name"] for job in json.loads(output[2].removeprefix("matrix="))["include"]] == [
+        "unit"
+    ]
 
 
 def test_shared_inputs_do_not_schedule_android_state():

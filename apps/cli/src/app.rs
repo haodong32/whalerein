@@ -416,23 +416,28 @@ fn failure(command: &Command, error: &AppError) -> CliOutcome {
 
 fn exit_code(code: ErrorCode) -> u8 {
     match code {
-        ErrorCode::InvalidInput | ErrorCode::NotOpen | ErrorCode::StaleCatalog => 2,
+        ErrorCode::InvalidInput
+        | ErrorCode::SelectionRequired
+        | ErrorCode::Cancelled
+        | ErrorCode::NotOpen
+        | ErrorCode::StaleCatalog => 2,
         ErrorCode::NotFound => 3,
         ErrorCode::Unauthorized
-        | ErrorCode::NotPaired
-        | ErrorCode::Revoked
         | ErrorCode::AuthenticationRequired
-        | ErrorCode::AuthorizationExpired => 4,
-        ErrorCode::HostOffline
-        | ErrorCode::Unavailable
-        | ErrorCode::Timeout
-        | ErrorCode::QuotaExhausted => 5,
-        ErrorCode::Conflict | ErrorCode::UnknownResult | ErrorCode::InstanceUnavailable => 8,
-        ErrorCode::Unsupported
-        | ErrorCode::ProtocolIncompatible
-        | ErrorCode::UnknownScenario
-        | ErrorCode::SelectionRequired => 9,
-        _ => 1,
+        | ErrorCode::AuthorizationExpired
+        | ErrorCode::Revoked
+        | ErrorCode::NotPaired => 4,
+        ErrorCode::HostOffline | ErrorCode::Unavailable | ErrorCode::PayloadTooLarge => 5,
+        ErrorCode::HostRejected => 6,
+        ErrorCode::Timeout | ErrorCode::UnknownResult => 7,
+        ErrorCode::Conflict
+        | ErrorCode::QuotaExhausted
+        | ErrorCode::InstanceUnavailable
+        | ErrorCode::ApprovalDigestMismatch
+        | ErrorCode::ChannelMismatch
+        | ErrorCode::RateLimited => 8,
+        ErrorCode::Unsupported | ErrorCode::ProtocolIncompatible | ErrorCode::UnknownScenario => 9,
+        ErrorCode::Internal | ErrorCode::Other => 1,
     }
 }
 
@@ -1001,6 +1006,44 @@ mod tests {
             AppDeliveryChoice::Queue
         );
         assert!(parse_answers(&["q1=".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn failure_exit_codes_match_the_wire_and_core_tables() {
+        // Wire tokens keep `proto/v1/WIRE.md` and `proto/v1/error_codes.json`;
+        // local tokens keep the Core CLI exit for the same failure.
+        for (code, expected) in [
+            (ErrorCode::InvalidInput, 2),
+            (ErrorCode::SelectionRequired, 2),
+            (ErrorCode::Cancelled, 2),
+            (ErrorCode::NotFound, 3),
+            (ErrorCode::Unauthorized, 4),
+            (ErrorCode::AuthenticationRequired, 4),
+            (ErrorCode::AuthorizationExpired, 4),
+            (ErrorCode::Revoked, 4),
+            (ErrorCode::NotPaired, 4),
+            (ErrorCode::HostOffline, 5),
+            (ErrorCode::Unavailable, 5),
+            (ErrorCode::PayloadTooLarge, 5),
+            (ErrorCode::QuotaExhausted, 8),
+            (ErrorCode::InstanceUnavailable, 8),
+            (ErrorCode::ApprovalDigestMismatch, 8),
+            (ErrorCode::ChannelMismatch, 8),
+            (ErrorCode::RateLimited, 8),
+            (ErrorCode::HostRejected, 6),
+            (ErrorCode::Timeout, 7),
+            (ErrorCode::UnknownResult, 7),
+            (ErrorCode::Conflict, 8),
+            (ErrorCode::Unsupported, 9),
+            (ErrorCode::ProtocolIncompatible, 9),
+            (ErrorCode::Internal, 1),
+            (ErrorCode::Other, 1),
+            (ErrorCode::StaleCatalog, 2),
+            (ErrorCode::NotOpen, 2),
+            (ErrorCode::UnknownScenario, 9),
+        ] {
+            assert_eq!(exit_code(code), expected, "{code:?}");
+        }
     }
 
     #[test]

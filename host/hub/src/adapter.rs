@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use crate::types::{
     ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryMessage,
     HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, NativeCommand, NativeSessionId,
-    QuestionAnswer, QuestionRequest, QueueSnapshot, RuntimeState, SessionPage, SessionSummary,
-    SourceEvent, StoreKind,
+    QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode, RuntimeState, SessionPage,
+    SessionSummary, SourceEvent, StoreKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,6 +445,10 @@ pub enum AdapterError {
     CreateWorkspaceNotFound,
     #[error("create preflight could not find the agent preset")]
     CreatePresetNotFound,
+    /// The source rejected a request before invoking it with a known rejection
+    /// class; callers must treat it as definite rather than uncertain.
+    #[error("source rejected the request")]
+    Rejected(RejectCode),
     #[error("source rejected attachment: {0}")]
     AttachmentRejected(String),
     #[error("adapter failed: {0}")]

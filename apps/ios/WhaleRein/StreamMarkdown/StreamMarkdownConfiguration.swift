@@ -24,11 +24,13 @@ struct StreamMarkdownCopy {
     var codeBlockTitle = "Code"
     var codePlain = "Plain text"
     var copyCode = "Copy code"
+    var copyTable = "Copy table"
     var copied = "Copied"
     var wrapLines = "Wrap lines"
     var scrollLines = "Scroll"
     var expandCodeFormat = "Show all %d lines"
     var collapseCode = "Collapse"
+    var showFewerRows = "Show fewer rows"
     var showAllRowsFormat = "Show all %d rows"
     var fullScreen = "View full screen"
     var close = "Close"
@@ -36,6 +38,8 @@ struct StreamMarkdownCopy {
     var details = "Details"
     var footnote = "Footnote"
     var image = "Image"
+    var taskChecked = "Checked"
+    var taskUnchecked = "Unchecked"
     var alertNote = "Note"
     var alertTip = "Tip"
     var alertImportant = "Important"
@@ -48,6 +52,18 @@ struct StreamMarkdownCopy {
 
     func showAllRows(rowCount: Int) -> String {
         String(format: showAllRowsFormat, rowCount)
+    }
+
+    func taskLabel(checked: Bool) -> String {
+        checked ? taskChecked : taskUnchecked
+    }
+
+    /// The accessibility value for a code-block header: the language when one
+    /// is present, otherwise the localized plain-text description. Without
+    /// this a language-less block announced its title twice.
+    func codeHeaderValue(for language: String?) -> String {
+        guard let language, !language.isEmpty else { return codePlain }
+        return language
     }
 
     func alertTitle(for kind: MarkdownAlertKind) -> String {

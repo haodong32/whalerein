@@ -16,7 +16,8 @@ impl Core {
                     expected.host_fingerprint.as_ref()
                 } else {
                     expected.host_fingerprints.get(&host.host_id)
-                }) == Some(&host.fingerprint)
+                })
+                .is_some_and(|pin| crate::pairing::fingerprints_match(pin, &host.fingerprint))
         });
         if !confirmed {
             return Err(CoreError::Unavailable(
@@ -282,11 +283,13 @@ impl Core {
                     }
                 }
             } else {
-                let fingerprint = pending
-                    .config
-                    .host_fingerprint
-                    .clone()
-                    .ok_or(CoreError::NotPaired)?;
+                let fingerprint = crate::util::normalize_fingerprint(
+                    pending
+                        .config
+                        .host_fingerprint
+                        .as_deref()
+                        .ok_or(CoreError::NotPaired)?,
+                );
                 let decision = decide(&PairingPrompt {
                     host_id: parsed.host_id.clone(),
                     access_url: parsed.access_url.to_string(),
@@ -350,7 +353,7 @@ impl Core {
                 current.host_fingerprints.get(&confirmation.host_id)
             };
             if let Some(existing) = existing {
-                if existing != &confirmation.fingerprint {
+                if !crate::pairing::fingerprints_match(existing, &confirmation.fingerprint) {
                     session.cancel();
                     return Err(CoreError::Security("Host fingerprint changed".into()));
                 }

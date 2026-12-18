@@ -98,20 +98,44 @@ extension AppStateBridge {
         hostMonitorTask = Task { [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
-            try? await self.dispatch(.startHostMonitor(hostIds: hostIds))
+            var started = false
+            do {
+                try await self.dispatch(.startHostMonitor(hostIds: hostIds))
+                started = true
+            } catch {
+                started = false
+            }
+            guard !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
+            self.isHostMonitorActive = started
         }
     }
 
     func stopHostMonitor() {
+        _ = enqueueStopHostMonitor()
+    }
+
+    /// Stop the Host monitor and wait for the ordered Core dispatch to settle.
+    /// Background suspension awaits this so the probe and its connections are
+    /// stopped before the bounded background assertion ends.
+    func stopHostMonitorAndWait() async {
+        await enqueueStopHostMonitor().value
+    }
+
+    @discardableResult
+    private func enqueueStopHostMonitor() -> Task<Void, Never> {
         hostMonitorGeneration &+= 1
         let generation = hostMonitorGeneration
         let previous = hostMonitorTask
         previous?.cancel()
-        hostMonitorTask = Task { [weak self] in
+        let task = Task { [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
             try? await self.dispatch(.stopHostMonitor)
+            guard !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
+            self.isHostMonitorActive = false
         }
+        hostMonitorTask = task
+        return task
     }
 
     // MARK: - Session list projection
@@ -172,6 +196,7 @@ extension AppStateBridge {
     func loadSessions(hostId: String) async {
         try? await dispatch(.loadSessions(hostId: hostId))
         refresh(.sessionList)
+        await refreshHiddenOpenSessionDetails()
     }
 
     func loadMoreSessions() async {
@@ -189,6 +214,7 @@ extension AppStateBridge {
         guard normalized != sessionList?.agentFilter else { return }
         try? await dispatch(.setSessionAgentFilter(hostId: hostId, agentId: normalized))
         refresh(.sessionList)
+        await refreshHiddenOpenSessionDetails()
     }
 
     func setSessionWorkspaceFilter(_ cwd: String?) async {
@@ -198,22 +224,70 @@ extension AppStateBridge {
         guard normalized != sessionList?.cwdFilter else { return }
         try? await dispatch(.setSessionWorkspaceFilter(hostId: hostId, cwd: normalized))
         refresh(.sessionList)
+        await refreshHiddenOpenSessionDetails()
     }
 
     func setShowsArchived(_ shows: Bool) {
-        dispatchIgnoringFailure(.setShowsArchived(showsArchived: shows))
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.dispatch(.setShowsArchived(showsArchived: shows))
+            self.refresh(.sessionList)
+            await self.refreshHiddenOpenSessionDetails()
+        }
     }
 
-    /// Find the row Core inserted after a confirmed create. Refreshes the
-    /// session list once, then forces one reload before giving up; callers
-    /// must never build a synthetic `SessionRow`.
-    func createdSessionRow(hostId: String, sessionId: String) async -> SessionRow? {
+    func searchSessions(_ query: String) async {
+        try? await dispatch(.searchSessions(query: query))
         refresh(.sessionList)
-        if let row = sessionRows.first(where: { $0.hostId == hostId && $0.sessionId == sessionId }) {
-            return row
+        await refreshHiddenOpenSessionDetails()
+    }
+
+    /// Title for the open conversation from Core's authoritative projections:
+    /// the visible switcher row first, then a loaded detail read and Core's
+    /// persisted last-session title. A filtered-out open row still has a Core
+    /// title even though it is absent from `sessionRows`.
+    func conversationTitle(hostId: String, sessionId: String) -> String? {
+        if let row = sessionRows.first(where: {
+            $0.hostId == hostId && $0.sessionId == sessionId
+        }), let title = Self.nonEmptyTitle(row.title) {
+            return title
         }
-        await loadSessions(hostId: hostId)
-        return sessionRows.first(where: { $0.hostId == hostId && $0.sessionId == sessionId })
+        if let detail = sessionManagement?.details,
+           detail.hostId == hostId,
+           detail.sessionId == sessionId,
+           let title = Self.nonEmptyTitle(detail.title) {
+            return title
+        }
+        if let last = shell?.lastSession,
+           last.hostId == hostId,
+           last.sessionId == sessionId,
+           let title = Self.nonEmptyTitle(last.title) {
+            return title
+        }
+        return nil
+    }
+
+    /// Best-effort refresh of the open conversation's detail projection when
+    /// the loaded list hides its row. Core resolves the open row from its
+    /// inventory; a detail read carries the source's current title into the
+    /// management snapshot without surfacing a title-refresh failure.
+    func refreshHiddenOpenSessionDetails() async {
+        let hostId = openHostId
+        let sessionId = openSessionId
+        guard !hostId.isEmpty, !sessionId.isEmpty,
+              sessionHostId == hostId,
+              !sessionRows.contains(where: {
+                  $0.hostId == hostId && $0.sessionId == sessionId
+              })
+        else { return }
+        await dispatchQuietly(.loadSessionDetails(
+            session: SessionRef(hostId: hostId, sessionId: sessionId)
+        ))
+        refresh(.sessionManagement)
+    }
+
+    private nonisolated static func nonEmptyTitle(_ title: String) -> String? {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
     }
 
     /// Unified connection presentation for the session list surfaces.

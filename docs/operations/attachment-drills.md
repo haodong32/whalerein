@@ -256,15 +256,15 @@ with that exact dependency. The operator drill is:
    `upload_timeout: 5s` (Access enforces a one-minute skew margin).
 2. Restart Access and the Host with
    `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=60000` (the Host rejects anything below
-   60s and falls back to 12h).
+   60s and falls back to the 30m default).
 3. Upload and download a small attachment; capture `object_id` and provider key.
 4. Wait up to two minutes for the Access row to disappear (poll
    SQLite/provider, do not guess).
 5. Confirm the provider object is gone; read history again and download.
 6. Expected: a new reservation/object is created and the SHA-256 still matches.
 
-If the Host sends a 15-minute expiry against a 12-second retention, reservations
-are rejected; that is the dependency, not a test failure.
+If the Host sends the 30-minute default expiry against the 5-minute retention,
+reservations are rejected; that is the dependency, not a test failure.
 
 ## Evidence to keep
 

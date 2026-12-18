@@ -28,6 +28,21 @@ pairing:
   claim_ttl: 5m
   max_failures: 5
 
+http:
+  # The public ingress establishes the client address in X-Whalerein-Client-IP
+  # and overwrites any inbound value. Access trusts it only from these CIDRs;
+  # an empty list is a direct deployment, which is the Compose shape. Add the
+  # ingress network when a proxy is placed in front of Access.
+  # client_address:
+  #   trusted_proxies: ["172.28.0.0/24"]
+  # Access logs a windowed HMAC pseudonym, never the address. Set
+  # WHALEREIN_CLIENT_REF_KEY in deploy/.env to a 256-bit standard base64 key
+  # (for example `openssl rand -base64 32`); without it, records carry only
+  # client_addr_status. The window is monthly or daily.
+  client_reference:
+    key: "${WHALEREIN_CLIENT_REF_KEY:-}"
+    window: monthly
+
 # Shared encoded transport budget. The profile vocabulary lives in
 # proto/v1/transport_profiles.json; every value below is an optional override
 # that must satisfy the same relations. Invalid settings fail startup with a

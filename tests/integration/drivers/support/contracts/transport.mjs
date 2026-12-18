@@ -215,11 +215,12 @@ export function validateRequestTransportMetadata(metadata) {
     throw new AdapterError('invalid_argument', 'request transport metadata missing')
   }
   const resultMaxBytes = wireInteger(metadata.result_max_bytes)
-  // Proto3 omits zero-valued scalars. Access always captures both durable
-  // generations, so an absent field means the zero revision, not a missing
+  // Proto3 omits zero-valued scalars. Access always captures all three durable
+  // revisions, so an absent field means the zero revision, not a missing
   // stamp; Access owns the fail-closed admission check.
   const grantGeneration = wireInteger(metadata.grant_generation ?? 0)
   const revocationGeneration = wireInteger(metadata.revocation_generation ?? 0)
+  const enrollmentGeneration = wireInteger(metadata.enrollment_generation ?? 0)
   if (resultMaxBytes === null || resultMaxBytes <= 0) {
     throw new AdapterError('invalid_argument', 'validated result bound missing')
   }
@@ -229,9 +230,13 @@ export function validateRequestTransportMetadata(metadata) {
   if (revocationGeneration === null || revocationGeneration < 0) {
     throw new AdapterError('invalid_argument', 'revocation generation missing')
   }
+  if (enrollmentGeneration === null || enrollmentGeneration < 0) {
+    throw new AdapterError('invalid_argument', 'enrollment generation missing')
+  }
   return {
     result_max_bytes: resultMaxBytes,
     grant_generation: grantGeneration,
     revocation_generation: revocationGeneration,
+    enrollment_generation: enrollmentGeneration,
   }
 }

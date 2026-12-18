@@ -581,11 +581,13 @@ pub(crate) fn parse_incoming(value: Value) -> Result<Incoming, String> {
                         data: error.get("data").cloned(),
                     }),
                 })
-            } else {
+            } else if let Some(result) = object.get("result") {
                 Ok(Incoming::Response {
                     id,
-                    result: Ok(object.get("result").cloned().unwrap_or(Value::Null)),
+                    result: Ok(result.clone()),
                 })
+            } else {
+                Err("response carries neither result nor error".into())
             }
         }
         (None, None) => Err("frame carries neither method nor id".into()),
@@ -729,14 +731,25 @@ mod tests {
     }
 
     #[test]
-    fn responses_without_result_or_error_use_defaults() {
-        match parse_incoming(json!({"id": 3})).unwrap() {
+    fn responses_require_a_result_or_error_member() {
+        // The pinned Codex protocol requires a successful response to carry
+        // `result` (the error branch requires `error`). Accepting a bare `id`
+        // would turn a malformed reply into a confirmed mutation.
+        assert_eq!(
+            parse_incoming(json!({"id": 3})).unwrap_err(),
+            "response carries neither result nor error"
+        );
+        match parse_incoming(json!({"id": 3, "result": null})).unwrap() {
             Incoming::Response { id, result } => {
                 assert_eq!(id, JsonId::Number(3));
                 assert_eq!(result.unwrap(), Value::Null);
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn error_responses_with_missing_fields_stay_fail_closed() {
         match parse_incoming(json!({"id": "s", "error": {}})).unwrap() {
             Incoming::Response {
                 result: Err(error), ..

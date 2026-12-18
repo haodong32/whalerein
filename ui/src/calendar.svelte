@@ -27,8 +27,8 @@
   {minValue}
   {maxValue}
   {isDateDisabled}
+  calendarLabel={label}
   {...rest}
-  aria-label={label}
   weekdayFormat="short"
   class="wr-floating wr-calendar wr-calendar-panel"
 >

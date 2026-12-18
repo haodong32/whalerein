@@ -36,6 +36,7 @@
     </ul>
     <button
       class="wr-button wr-button--ghost"
+      type="button"
       {disabled}
       onclick={() => {
         input.value = '';

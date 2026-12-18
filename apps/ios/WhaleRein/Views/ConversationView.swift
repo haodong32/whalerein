@@ -34,11 +34,8 @@ struct ConversationView: View {
         bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
     }
 
-    private var resolvedTitle: String {
-        if let row, !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return row.title
-        }
-        return sessionTitle
+    var resolvedTitle: String {
+        bridge.conversationTitle(hostId: hostId, sessionId: sessionId) ?? sessionTitle
     }
 
     var body: some View {

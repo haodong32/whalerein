@@ -20,6 +20,7 @@ import com.whalerein.android.state.core.Route
 fun WelcomeScreen(
     state: WelcomeUiState,
     onContinue: () -> Unit,
+    onChoose: (Route) -> Unit,
     onNavigate: (Route) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -50,7 +51,7 @@ fun WelcomeScreen(
             }
             if (state.choices.contains(Route.StandaloneSetup)) {
                 OutlinedButton(
-                    onClick = { onNavigate(Route.StandaloneSetup) },
+                    onClick = { onChoose(Route.StandaloneSetup) },
                     enabled = !state.loading,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

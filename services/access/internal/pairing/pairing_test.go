@@ -89,6 +89,27 @@ func (f *fakeStore) CreatePairingToken(_ context.Context, tokenHash []byte, host
 	return nil
 }
 
+func (f *fakeStore) UpsertPairingToken(_ context.Context, tokenHash []byte, hostID string, expiresAt, at time.Time) error {
+	if f.createErr != nil {
+		return f.createErr
+	}
+	key := hashKey(tokenHash)
+	if existing, ok := f.tokens[key]; ok {
+		// Match the SQL predicate: a row for another Host is left untouched.
+		if existing.HostID != hostID {
+			return nil
+		}
+		if expiresAt.After(existing.ExpiresAt) {
+			existing.ExpiresAt = expiresAt
+		}
+		existing.UpdatedAt = at
+		f.tokens[key] = existing
+		return nil
+	}
+	f.tokens[key] = store.PairingToken{TokenHash: tokenHash, HostID: hostID, ExpiresAt: expiresAt, CreatedAt: at, UpdatedAt: at}
+	return nil
+}
+
 func (f *fakeStore) PairingTokenByHash(_ context.Context, tokenHash []byte) (store.PairingToken, error) {
 	if f.lookupErr != nil {
 		return store.PairingToken{}, f.lookupErr

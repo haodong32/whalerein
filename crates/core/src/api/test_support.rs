@@ -603,6 +603,19 @@ pub struct FakeHost {
     pub list_sources_calls: usize,
     /// Instance filter received by the latest `ListSessions`.
     pub last_list_sessions_instance: Option<String>,
+    /// Page limit received by the latest `ListSessions`.
+    pub last_list_sessions_limit: u32,
+    /// Number of `ListSessions` queries served, including retried pages.
+    pub list_sessions_calls: usize,
+    /// Forces every `ListSessions` query carrying a cursor to fail with this
+    /// code, so a caller cannot finish a multi-page traversal.
+    pub session_cursor_error: Option<ErrorCode>,
+    /// Forces the next `ListSessions` query carrying a cursor to fail with this
+    /// code. A later traversal serves pages normally.
+    pub session_cursor_error_once: Option<ErrorCode>,
+    /// Serves a cursors that repeats in a two-page cycle, for termination
+    /// guards.
+    pub session_page_cursor_cycle: bool,
     /// When non-empty, `ListSessions` serves these pages in order using
     /// `page-{index}` cursors. Used to exercise multi-page listings.
     pub session_pages: Vec<Vec<whalerein_proto::SessionSummary>>,
@@ -1006,6 +1019,11 @@ impl FakeHost {
             list_sources_error: None,
             list_sources_calls: 0,
             last_list_sessions_instance: None,
+            last_list_sessions_limit: 0,
+            list_sessions_calls: 0,
+            session_cursor_error: None,
+            session_cursor_error_once: None,
+            session_page_cursor_cycle: false,
             session_pages: Vec::new(),
             last_list_models_instance: None,
             last_select_model_instance: None,
@@ -1816,7 +1834,48 @@ impl FakeHost {
         use whalerein_proto::request_payload::Payload;
         let response = match payload.payload {
             Some(Payload::ListSessions(list)) => {
+                self.list_sessions_calls += 1;
+                self.last_list_sessions_limit = list.limit;
                 self.last_list_sessions_instance = list.instance_id.clone();
+                let has_cursor = list
+                    .cursor
+                    .as_deref()
+                    .is_some_and(|cursor| !cursor.is_empty());
+                if has_cursor {
+                    if let Some(code) = self.session_cursor_error {
+                        return Err(code);
+                    }
+                    if let Some(code) = self.session_cursor_error_once.take() {
+                        return Err(code);
+                    }
+                }
+                if self.session_page_cursor_cycle {
+                    // Walk a two-page cursor cycle: page one hands out `a`, the
+                    // page at `a` hands out `b`, and the page at `b` hands out
+                    // `a` again. A terminating client must refuse the repeat
+                    // instead of serving pages forever.
+                    let next = match list.cursor.as_deref() {
+                        None => "page-cycle-a",
+                        Some("page-cycle-a") => "page-cycle-b",
+                        _ => "page-cycle-a",
+                    };
+                    let sessions = self
+                        .sessions
+                        .iter()
+                        .cloned()
+                        .map(|session| self.session_with_capabilities(session))
+                        .collect();
+                    return Ok(ResponsePayload {
+                        payload: Some(whalerein_proto::response_payload::Payload::SessionList(
+                            SessionList {
+                                sessions,
+                                next_cursor: Some(next.to_owned()),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    });
+                }
                 if !self.session_pages.is_empty() {
                     let index = list
                         .cursor

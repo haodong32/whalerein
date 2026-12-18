@@ -9,6 +9,12 @@ One listener serves `wss://{node}/v1/ws` with the `whalerein.v1` subprotocol. Th
 handler is mounted on Access's public HTTPS handler, so a node needs exactly one
 public port; a dedicated `ws.listen` is optional and exists for tests and local
 development.
+Clients and Hosts accept a plaintext `ws://` endpoint only for the loopback
+hosts of the shared endpoint policy (`127.0.0.0/8`, `localhost` and `[::1]`);
+every other endpoint must use `wss://`, exactly as plain HTTP is limited to
+loopback. A plaintext WebSocket carries the transport credential and message
+frames in the clear, so the grammar, pairing invitations, persisted profile
+WebSocket endpoints and Cloud enrollment routes all apply this rule.
 Access verifies the signed App-session permit or the per-enrollment Host
 credential from the `Authorization` header before the upgrade; credentials
 never travel in the URL or a log. A failed handshake is an HTTP 401 and the

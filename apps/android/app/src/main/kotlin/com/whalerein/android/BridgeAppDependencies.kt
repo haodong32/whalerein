@@ -125,10 +125,10 @@ internal fun openBridgeFacade(
         val document = File(context.noBackupFilesDir, APP_CONFIG_FILE)
         document.parentFile?.mkdirs()
         Outcome.Success(
-            AndroidCore.open(
+            AndroidCore.openActive(
                 context = context,
                 appConfigPath = document.absolutePath,
-                instance = InstanceId(DEFAULT_INSTANCE_ID),
+                fallback = InstanceId(DEFAULT_INSTANCE_ID),
                 journalSink = coreSink,
                 appVersion = appVersion,
             ),

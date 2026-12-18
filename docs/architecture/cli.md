@@ -65,6 +65,11 @@ filters by Agent when requested. A complete filtered response replaces only
 that Agent's cached summaries. Fallback applies the same filter. Human output
 defaults to the 20 most recent matches and marks incomplete or cached results.
 JSON is complete by default and supports an explicit `--limit`.
+Core assembles that complete inventory: it resolves the Agent ID or exact name
+(falling back to the cached catalog when the Host is offline), drains every page
+of the Host's opaque cursor, restarts a traversal whose cursor the Host
+invalidated as `snapshot_required`, and refuses a repeated cursor. The CLI
+forwards the filters and renders the projected list.
 
 `doctor` captures one immutable, redacted document. When an authorized Host
 resolves, it consumes that Host's canonical `RuntimeSnapshot` through one

@@ -191,6 +191,7 @@ export const TOOL_OUTCOMES = Object.freeze(new Set([
 export const NOTICE_CATEGORIES = Object.freeze(new Set([
   'NOTICE_CATEGORY_RETRY', 'NOTICE_CATEGORY_MAX_OUTPUT', 'NOTICE_CATEGORY_COMPACTION',
   'NOTICE_CATEGORY_COMMAND', 'NOTICE_CATEGORY_CONTEXT', 'NOTICE_CATEGORY_OMISSION',
+  'NOTICE_CATEGORY_UNSUPPORTED_CONTENT',
 ]))
 export const NOTICE_STATES = Object.freeze(new Set([
   'NOTICE_STATE_SCHEDULED', 'NOTICE_STATE_STARTED', 'NOTICE_STATE_CANCELLED',
@@ -469,10 +470,7 @@ function validateAttachmentObject(object, size) {
   if (typeof reference.object_id !== 'string' || !OBJECT_ID.test(reference.object_id)) {
     throw new AdapterError('invalid_argument', 'attachment object id invalid')
   }
-  requireString(reference.owner_node_id, 'attachment object owner missing')
-  if (Buffer.byteLength(reference.owner_node_id, 'utf8') > 256) {
-    throw new AdapterError('invalid_argument', 'attachment object owner invalid')
-  }
+  requireId('owner_node_id', reference.owner_node_id, 'attachment object owner invalid')
   safeInteger(reference.ciphertext_bytes, 'attachment object length invalid', { min: 1 })
   if (!(reference.sha256 instanceof Uint8Array) || reference.sha256.length !== 32) {
     throw new AdapterError('invalid_argument', 'attachment object digest invalid')

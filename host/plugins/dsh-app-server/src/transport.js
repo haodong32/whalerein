@@ -230,11 +230,15 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     const watch = params.watch_id
     const gap = gaps.get(watch)
     if (gap || (watchCounts.get(watch) ?? 0) >= watchLimit || line.length > MAX_FRAME_BYTES + 1
-        || queuedBytes + line.length > MAX_PENDING_BYTES) {
+        || queuedBytes + line.length > MAX_PENDING_BYTES || queue.length >= 1024) {
       collapseWatch(watch, params.session_id, params.seq)
       if (queuedBytes > MAX_PENDING_BYTES || queue.length > 1024) {
-        socket.destroy()
-        return
+        // Keep the connection alive by collapsing other watches to gaps.
+        evictWatches(0)
+        if (queuedBytes > MAX_PENDING_BYTES || queue.length > 1024) {
+          socket.destroy()
+          return
+        }
       }
       pump()
       return

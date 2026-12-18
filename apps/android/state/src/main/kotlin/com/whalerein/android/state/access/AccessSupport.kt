@@ -5,6 +5,7 @@ import com.whalerein.android.state.core.DiagnosticEvent
 import com.whalerein.android.state.core.DiagnosticLevel
 import com.whalerein.android.state.core.DiagnosticSink
 import com.whalerein.android.state.core.InstanceId
+import com.whalerein.android.state.core.InstanceKind
 import com.whalerein.android.state.core.Outcome
 import kotlinx.coroutines.CancellationException
 
@@ -14,6 +15,62 @@ internal object AccessStage {
     const val Login = "login"
     const val Profile = "profile"
     const val Transport = "transport"
+}
+
+/** No local Standalone profile exists, so there is no instance to pair on. */
+internal const val StandaloneProfileUnavailable = "standalone_profile_unavailable"
+
+/** The Standalone profile exists but activating it failed; the previous profile stays. */
+internal const val StandaloneProfileActivationFailed = "standalone_profile_activation_failed"
+
+/**
+ * Makes the local Standalone profile active before a Standalone entry opens.
+ *
+ * Pairing is a Standalone-only Core action, so dispatching it while the Cloud
+ * profile is active is rejected. Callers run this pre-step and navigate only
+ * when it returns null; a non-null failure leaves the previous profile active.
+ *
+ * @param knownProfiles the caller's already-listed profiles, used to avoid a
+ *   second directory read; a fresh [ProfilePort.list] is only read when empty.
+ */
+internal suspend fun ensureStandaloneProfileActive(
+    profiles: ProfilePort,
+    diagnostics: DiagnosticSink,
+    knownProfiles: List<Profile> = emptyList(),
+): CoreFailure? {
+    val active = profiles.active().valueOrNull() ?: knownProfiles.firstOrNull { it.active }
+    if (active?.kind == InstanceKind.Standalone) return null
+    val available = knownProfiles.ifEmpty { profiles.list().valueOrNull().orEmpty() }
+    val target = available.firstOrNull { it.kind == InstanceKind.Standalone }
+        ?: return CoreFailure(
+            StandaloneProfileUnavailable,
+            "No Standalone profile is available on this device.",
+        )
+    if (target.active) return null
+    val result = guardedPortCall(
+        diagnostics,
+        AccessStage.Profile,
+        "profile_activate_standalone",
+        target.instance,
+    ) {
+        profiles.activate(target.instance)
+    }
+    if (result !is Outcome.Success) {
+        return CoreFailure(
+            StandaloneProfileActivationFailed,
+            "The Standalone profile could not be activated.",
+            retryable = result.asFailure().retryable,
+        )
+    }
+    val activated = result.value.active
+    return if (activated.instance == target.instance && activated.kind == InstanceKind.Standalone) {
+        null
+    } else {
+        CoreFailure(
+            StandaloneProfileActivationFailed,
+            "The Standalone profile could not be activated.",
+        )
+    }
 }
 
 /**

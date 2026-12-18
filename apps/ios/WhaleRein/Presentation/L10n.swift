@@ -47,6 +47,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case hostsOnline = "hosts.online"
     case hostsOffline = "hosts.offline"
     case hostsEmpty = "hosts.empty"
+    case hostsEmptyCloud = "hosts.emptyCloud"
     case hostsLoadError = "hosts.loadError"
     case hostsSettings = "hosts.settings"
     case hostsSelected = "hosts.selected"
@@ -91,9 +92,26 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationEmpty = "conversation.empty"
     case conversationToolResult = "conversation.toolResult"
     case conversationShowDetails = "conversation.showDetails"
-    case conversationHideDetails = "conversation.hideDetails"
     case conversationCodeBlock = "conversation.codeBlock"
     case conversationCopyCode = "conversation.copyCode"
+    case conversationCopyTable = "conversation.copyTable"
+    case conversationCollapseCode = "conversation.collapseCode"
+    case conversationShowFewerRows = "conversation.showFewerRows"
+    case conversationTaskChecked = "conversation.taskChecked"
+    case conversationTaskUnchecked = "conversation.taskUnchecked"
+    case conversationWrapLines = "conversation.wrapLines"
+    case conversationScrollLines = "conversation.scrollLines"
+    case conversationExpandCodeFormat = "conversation.expandCodeFormat"
+    case conversationShowAllRowsFormat = "conversation.showAllRowsFormat"
+    case conversationFullScreen = "conversation.fullScreen"
+    case conversationCopyLatex = "conversation.copyLatex"
+    case conversationFootnote = "conversation.footnote"
+    case conversationImage = "conversation.image"
+    case conversationAlertNote = "conversation.alertNote"
+    case conversationAlertTip = "conversation.alertTip"
+    case conversationAlertImportant = "conversation.alertImportant"
+    case conversationAlertWarning = "conversation.alertWarning"
+    case conversationAlertCaution = "conversation.alertCaution"
     case conversationMessageCount = "conversation.messageCount"
     case approvalTitle = "approval.title"
     case approvalVersion = "approval.version"
@@ -143,6 +161,9 @@ enum L10nKey: String, CaseIterable, Sendable {
     case cloudShowAllHosts = "cloud.showAllHosts"
     case cloudDirectoryAvailableToConnect = "cloud.directory.availableToConnect"
     case cloudPairSelfHosted = "cloud.pairSelfHosted"
+    case cloudPairingLinkTitle = "cloud.pairingLinkTitle"
+    case cloudPairingLinkMessage = "cloud.pairingLinkMessage"
+    case cloudSwitchAndPair = "cloud.switchAndPair"
     case sessionsPinnedActive = "sessions.pinnedActive"
     case sessionsRecentTitle = "sessions.recentTitle"
     case sessionsModeRecent = "sessions.mode.recent"
@@ -226,6 +247,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case serviceCloudLocal = "service.cloudLocal"
     case serviceStandalone = "service.standalone"
     case serviceSwitchTitle = "service.switchTitle"
+    case serviceSwitchFailedTitle = "service.switchFailedTitle"
     case serviceSwitchAction = "service.switchAction"
     case serviceSwitchMessage = "service.switchMessage"
     case serviceSwitching = "service.switching"
@@ -323,6 +345,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationForkFailedTitle = "conversation.fork.failedTitle"
     case conversationForkRefresh = "conversation.fork.refresh"
     case settingsConnectedComputersFooter = "settings.connectedComputers.footer"
+    case settingsConnectedComputersCloudFooter = "settings.connectedComputersCloudFooter"
     case modelProviderFailed = "model.providerFailed"
 
     var key: LocalizedStringKey { LocalizedStringKey(rawValue) }
@@ -511,6 +534,7 @@ enum L10n {
     static let hostsOnline = L10nKey.hostsOnline
     static let hostsOffline = L10nKey.hostsOffline
     static let hostsEmpty = L10nKey.hostsEmpty
+    static let hostsEmptyCloud = L10nKey.hostsEmptyCloud
     static let hostsLoadError = L10nKey.hostsLoadError
     static let hostsSettings = L10nKey.hostsSettings
     static let hostsSelected = L10nKey.hostsSelected
@@ -552,9 +576,26 @@ enum L10n {
     static let conversationEmpty = L10nKey.conversationEmpty
     static let conversationToolResult = L10nKey.conversationToolResult
     static let conversationShowDetails = L10nKey.conversationShowDetails
-    static let conversationHideDetails = L10nKey.conversationHideDetails
     static let conversationCodeBlock = L10nKey.conversationCodeBlock
     static let conversationCopyCode = L10nKey.conversationCopyCode
+    static let conversationCopyTable = L10nKey.conversationCopyTable
+    static let conversationCollapseCode = L10nKey.conversationCollapseCode
+    static let conversationShowFewerRows = L10nKey.conversationShowFewerRows
+    static let conversationTaskChecked = L10nKey.conversationTaskChecked
+    static let conversationTaskUnchecked = L10nKey.conversationTaskUnchecked
+    static let conversationWrapLines = L10nKey.conversationWrapLines
+    static let conversationScrollLines = L10nKey.conversationScrollLines
+    static let conversationExpandCodeFormat = L10nKey.conversationExpandCodeFormat
+    static let conversationShowAllRowsFormat = L10nKey.conversationShowAllRowsFormat
+    static let conversationFullScreen = L10nKey.conversationFullScreen
+    static let conversationCopyLatex = L10nKey.conversationCopyLatex
+    static let conversationFootnote = L10nKey.conversationFootnote
+    static let conversationImage = L10nKey.conversationImage
+    static let conversationAlertNote = L10nKey.conversationAlertNote
+    static let conversationAlertTip = L10nKey.conversationAlertTip
+    static let conversationAlertImportant = L10nKey.conversationAlertImportant
+    static let conversationAlertWarning = L10nKey.conversationAlertWarning
+    static let conversationAlertCaution = L10nKey.conversationAlertCaution
     static let conversationMessageCount = L10nKey.conversationMessageCount
     static let approvalTitle = L10nKey.approvalTitle
     static let approvalVersion = L10nKey.approvalVersion
@@ -599,6 +640,9 @@ enum L10n {
     static let cloudShowAllHosts = L10nKey.cloudShowAllHosts
     static let cloudDirectoryAvailableToConnect = L10nKey.cloudDirectoryAvailableToConnect
     static let cloudPairSelfHosted = L10nKey.cloudPairSelfHosted
+    static let cloudPairingLinkTitle = L10nKey.cloudPairingLinkTitle
+    static let cloudPairingLinkMessage = L10nKey.cloudPairingLinkMessage
+    static let cloudSwitchAndPair = L10nKey.cloudSwitchAndPair
     static let sessionsPinnedActive = L10nKey.sessionsPinnedActive
     static let sessionsRecentTitle = L10nKey.sessionsRecentTitle
     static let sessionsModeRecent = L10nKey.sessionsModeRecent
@@ -653,6 +697,7 @@ enum L10n {
     static let serviceCloudLocal = L10nKey.serviceCloudLocal
     static let serviceStandalone = L10nKey.serviceStandalone
     static let serviceSwitchTitle = L10nKey.serviceSwitchTitle
+    static let serviceSwitchFailedTitle = L10nKey.serviceSwitchFailedTitle
     static let serviceSwitchAction = L10nKey.serviceSwitchAction
     static let serviceSwitchMessage = L10nKey.serviceSwitchMessage
     static let serviceSwitching = L10nKey.serviceSwitching
@@ -774,6 +819,7 @@ enum L10n {
     static let onboardingConnectSelfHostedNote = L10nKey.onboardingConnectSelfHostedNote
     static let onboardingManualPairing = L10nKey.onboardingManualPairing
     static let settingsConnectedComputers = L10nKey.settingsConnectedComputers
+    static let settingsConnectedComputersCloudFooter = L10nKey.settingsConnectedComputersCloudFooter
     static let conversationResponding = L10nKey.conversationResponding
     static let conversationQuotaTitle = L10nKey.conversationQuotaTitle
     static let sessionsCollapseFolder = L10nKey.sessionsCollapseFolder

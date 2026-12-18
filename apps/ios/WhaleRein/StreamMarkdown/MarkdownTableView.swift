@@ -50,7 +50,7 @@ struct StreamMarkdownTableView: View {
             Button {
                 copyAsMarkdown()
             } label: {
-                Label(copy.copyCode, systemImage: "doc.on.doc")
+                Label(copy.copyTable, systemImage: "doc.on.doc")
             }
         }
     }
@@ -159,7 +159,7 @@ struct StreamMarkdownTableView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: showAllRows ? "chevron.up" : "chevron.down")
-                Text(verbatim: showAllRows ? copy.collapseCode : copy.showAllRows(rowCount: rows.count))
+                Text(verbatim: showAllRows ? copy.showFewerRows : copy.showAllRows(rowCount: rows.count))
             }
             .font(theme.captionFont)
             .foregroundStyle(theme.secondaryLabel)
@@ -170,7 +170,7 @@ struct StreamMarkdownTableView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(
-            Text(verbatim: showAllRows ? copy.collapseCode : copy.showAllRows(rowCount: rows.count))
+            Text(verbatim: showAllRows ? copy.showFewerRows : copy.showAllRows(rowCount: rows.count))
         )
     }
 
