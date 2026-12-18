@@ -13,7 +13,9 @@ fn configure_installs_the_single_instance_guard_by_default() {
     std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
     // A per-process identifier cannot collide with a stale or concurrent
     // instance, which would make the guard end this process before it reports.
-    let identifier = format!("com.whalerein.hub.tests.{}", std::process::id());
+    // Linux derives a D-Bus well-known name from it, and a name element may not
+    // start with a digit, so the pid carries a letter prefix.
+    let identifier = format!("com.whalerein.hub.tests.p{}", std::process::id());
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
     // The plugin derives its listener name from this identifier.
     context.config_mut().identifier = identifier.clone();
