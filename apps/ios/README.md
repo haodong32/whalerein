@@ -10,7 +10,19 @@ previews, and UI/unit tests.
 - Deployment target: iOS 18.0, Swift 5 language mode
 - Device family: iPhone and iPad (`TARGETED_DEVICE_FAMILY = "1,2"`); Mac
   Catalyst is enabled for the app and test targets
-- No third-party Swift packages; Apple frameworks only
+- One third-party Swift package: SwiftMath for math typesetting (the app target
+  trims its unused fonts at build time; see the packaging note below)
+
+## Math fonts
+
+SwiftMath ships twelve math fonts and the app renders only with the package's
+default (`MathImage` uses `MathFont.latinModernFont`, i.e. `latinmodern-math`).
+The `WhaleRein` target's post-build script in `project.yml` deletes the other
+eleven font/plist pairs from `SwiftMath_SwiftMath.bundle` (and the package's
+now-stale nested signature) before the app is signed, which keeps the installed
+app about 6.5 MB smaller. `WhaleReinTests/MathFontSourceScanTests.swift` fails if app sources ever
+reference another SwiftMath font, so selecting one requires updating the
+keep-list, the test and this note together.
 
 ## Requirements and environment
 

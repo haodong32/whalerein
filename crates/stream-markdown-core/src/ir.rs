@@ -205,7 +205,7 @@ pub struct HighlightSpan {
     pub kind: HighlightKind,
 }
 
-/// Semantic token classes, mapped 1:1 from tree-sitter capture names.
+/// Semantic token classes, mapped from Pygments token names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HighlightKind {
     /// Keywords.

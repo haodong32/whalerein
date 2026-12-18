@@ -29,6 +29,7 @@ on:
       - "crates/crypto/**"
       - "crates/endpoint/**"
       - "crates/stream-markdown-core/**"
+      - "crates/stream-markdown-math/**"
       - "proto/**"
       - "Cargo.toml"
       - "Cargo.lock"
