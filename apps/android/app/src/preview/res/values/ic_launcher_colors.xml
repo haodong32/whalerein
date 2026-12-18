@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Preview-channel adaptive-icon colorway: near-black field, lime mark.
+     Preview has its own application id, so it can sit next to prod. -->
+<resources>
+    <color name="app_icon_background">#101010</color>
+    <color name="app_icon_mark">#C6E86B</color>
+</resources>

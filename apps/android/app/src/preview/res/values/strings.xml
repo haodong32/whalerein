@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Preview has its own application id, so it can be installed next to the
+         prod app; the launcher name makes the two unmistakable. -->
+    <string name="app_name">WhaleRein Preview</string>
+</resources>

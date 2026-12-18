@@ -19,8 +19,8 @@ final class AppRouter {
     var presented: AppRoute?
     /// Root the app is currently showing.
     private(set) var root: AppRoute = .conversation
-    #if DEBUG
-    /// Debug-only developer tools presentation.
+    #if ENABLE_DEV_TOOLS
+    /// Developer-tools presentation. Compiled only for dev/preview builds.
     var showsDeveloperTools = false
     var bootstrapToolsPresented = false
     #endif

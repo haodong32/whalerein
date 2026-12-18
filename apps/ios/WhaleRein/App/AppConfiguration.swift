@@ -493,17 +493,18 @@ final class AppConfigurationStore {
     }
 
     nonisolated static var defaultShowsStaging: Bool {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         true
         #else
         false
         #endif
     }
 
-    /// Local is a developer-only environment. It is exposed only in Debug/test
-    /// builds; the desktop mkcert CA must still be trusted by iOS at runtime.
+    /// Local is a developer-only environment. It is exposed only when
+    /// `ENABLE_DEV_TOOLS` is compiled in (dev and preview channels); the
+    /// desktop mkcert CA must still be trusted by iOS at runtime.
     nonisolated static var defaultShowsLocal: Bool {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         true
         #else
         false

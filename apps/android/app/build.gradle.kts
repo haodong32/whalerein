@@ -3,6 +3,7 @@ import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
+import java.time.Instant
 import javax.inject.Inject
 
 plugins {
@@ -13,6 +14,25 @@ plugins {
 
 val appVersion: String = providers.gradleProperty("whalerein.appVersion").getOrElse("0.1.0")
 val appVersionCode: Int = providers.gradleProperty("whalerein.versionCode").getOrElse("1").toInt()
+
+// Build provenance for the developer-tools screen. Every value falls back to
+// "unknown": a missing git executable, an archive checkout, a detached HEAD or
+// a dirty tree must never fail the build.
+fun gitMetadata(vararg arguments: String): String = runCatching {
+    providers.exec {
+        workingDir = rootDir
+        commandLine("git", *arguments)
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim()
+}.getOrNull()?.takeIf { it.isNotEmpty() && !it.startsWith("fatal:") } ?: "unknown"
+
+fun buildConfigString(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+val gitCommit: String = gitMetadata("rev-parse", "--short=12", "HEAD")
+val gitBranch: String = gitMetadata("rev-parse", "--abbrev-ref", "HEAD")
+    .let { if (it == "HEAD") "detached" else it }
+val buildTime: String = runCatching { Instant.now().toString() }.getOrDefault("unknown")
 
 // Release signing comes from the environment or Gradle properties. A missing
 // keystore leaves the release variant unsigned rather than silently using a
@@ -46,6 +66,12 @@ android {
             abiFilters += "arm64-v8a"
         }
         buildConfigField("String", "APP_VERSION", "\"$appVersion\"")
+        // Fail-closed: developer tools are opt-in per build type below.
+        buildConfigField("boolean", "ENABLE_DEV_TOOLS", "false")
+        buildConfigField("String", "BUILD_CHANNEL", buildConfigString("prod"))
+        buildConfigField("String", "GIT_COMMIT", buildConfigString(gitCommit))
+        buildConfigField("String", "GIT_BRANCH", buildConfigString(gitBranch))
+        buildConfigField("String", "BUILD_TIME", buildConfigString(buildTime))
     }
 
     flavorDimensions += "services"
@@ -71,7 +97,7 @@ android {
     }
 
     buildTypes {
-        release {
+        val releaseBuildType = getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -79,6 +105,9 @@ android {
                 "proguard-rules.pro",
             )
             signingConfig = signingConfigs.findByName("release")
+            // Production carries no developer surface.
+            buildConfigField("boolean", "ENABLE_DEV_TOOLS", "false")
+            buildConfigField("String", "BUILD_CHANNEL", buildConfigString("prod"))
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -86,6 +115,30 @@ android {
             ndk {
                 abiFilters += "x86_64"
             }
+            buildConfigField("boolean", "ENABLE_DEV_TOOLS", "true")
+            buildConfigField("String", "BUILD_CHANNEL", buildConfigString("dev"))
+        }
+        // Release-optimized channel that keeps the developer tools for on-device
+        // validation against staging/local Cloud. Never published.
+        create("preview") {
+            initWith(releaseBuildType)
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            // Prod-like (not debuggable) but locally installable: fall back to
+            // the built-in debug signing config when no release keystore exists.
+            // Production release never gets this fallback.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            buildConfigField("boolean", "ENABLE_DEV_TOOLS", "true")
+            buildConfigField("String", "BUILD_CHANNEL", buildConfigString("preview"))
+            // The library modules only declare debug/release; use their release
+            // variant for preview instead of adding a third build type there.
+            setMatchingFallbacks("release")
         }
     }
 

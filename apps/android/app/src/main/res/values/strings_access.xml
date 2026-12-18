@@ -104,4 +104,22 @@
     <string name="access_debug_ca_hint">Development CA selected for Local Cloud.</string>
     <string name="access_debug_ca_required">Local Cloud requires the mkcert development CA before applying.</string>
     <string name="access_debug_apply">Apply and restart</string>
+
+    <!-- Developer tools (compiled in for the debug and preview build types only). -->
+    <string name="access_developer_tools_title">Developer tools</string>
+    <string name="access_developer_tools_note">Applying a Cloud environment restarts the app graph for this profile.</string>
+    <string name="access_developer_version">Version</string>
+    <string name="access_developer_channel">Build channel</string>
+    <string name="access_developer_build_type">Build type</string>
+    <string name="access_developer_application_id">Application ID</string>
+    <string name="access_developer_git_commit">Git commit</string>
+    <string name="access_developer_git_branch">Git branch</string>
+    <string name="access_developer_build_time">Build time</string>
+    <string name="access_developer_dev_tools">Developer tools compiled in</string>
+    <string name="access_developer_enabled">Enabled</string>
+    <string name="access_developer_disabled">Disabled</string>
+    <string name="access_developer_environment_cancelled">Environment change cancelled.</string>
+    <string name="access_environment_watermark_staging">STAGING</string>
+    <string name="access_environment_watermark_local">LOCAL</string>
+    <string name="access_environment_watermark_description">Active Cloud environment: %1$s</string>
 </resources>

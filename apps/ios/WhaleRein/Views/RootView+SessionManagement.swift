@@ -152,10 +152,21 @@ extension RootView {
     }
 
     var developerStatusHidden: Bool {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         runtime.hidesDeveloperStatus
         #else
         false
+        #endif
+    }
+
+    /// Label for the developer environment watermark. `nil` in product builds
+    /// and whenever the developer-tools toggle hides developer status.
+    var environmentWatermarkText: String? {
+        #if ENABLE_DEV_TOOLS
+        guard !developerStatusHidden else { return nil }
+        return EnvironmentWatermark.label(for: app.activeInstance?.environment)
+        #else
+        return nil
         #endif
     }
 

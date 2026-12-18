@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dev-channel adaptive-icon colorway: near-black field, brand-gold mark.
+     The dev install replaces the prod one (shared id prefix), so the colorway
+     is the launcher-level signal. -->
+<resources>
+    <color name="app_icon_background">#101010</color>
+    <color name="app_icon_mark">#F2CC7B</color>
+</resources>

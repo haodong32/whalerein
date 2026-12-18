@@ -6,7 +6,8 @@ Debug builds use Rust's built-in deterministic scenarios for the State Gallery,
 previews, and UI/unit tests.
 
 - Product/app target: `WhaleRein`
-- Bundle identifier: `com.whalerein.ios` (staging `com.whalerein.ios.staging`)
+- Bundle identifier: `com.whalerein.ios` (Preview `com.whalerein.ios.preview`,
+  staging `com.whalerein.ios.staging`)
 - Deployment target: iOS 18.0, Swift 5 language mode
 - Device family: iPhone and iPad (`TARGETED_DEVICE_FAMILY = "1,2"`); Mac
   Catalyst is enabled for the app and test targets
@@ -52,9 +53,10 @@ Edit `project.yml` for target, scheme, and build setting changes, then rerun
 `./repo generate ios`. The generator downloads and verifies the pinned
 XcodeGen release on first use.
 
-Build or run the `WhaleRein` scheme in Xcode. Its Build pre-action prepares
-the Rust XCFramework and Swift bindings for the selected destination. It
-reuses current bindings and rebuilds them when Rust or UniFFI inputs change.
+Build or run the `WhaleRein` scheme (or a channel scheme from
+[Build channels](#build-channels)) in Xcode. The scheme's Build pre-action
+prepares the Rust XCFramework and Swift bindings for the selected destination.
+It reuses current bindings and rebuilds them when Rust or UniFFI inputs change.
 Simulator builds need only the Simulator Rust target. Mac Catalyst builds
 also add the Catalyst slice. Build scripts and native `./repo test` targets
 generate the project as needed and use the same Xcode hook.
@@ -62,8 +64,9 @@ generate the project as needed and use the same Xcode hook.
 ### Device signing
 
 Simulator and Mac Catalyst builds need no signing identity. A physical device
-does, so the development team lives in a git-ignored local configuration that
-the generated project reads as the app target's base configuration:
+does, so the development team lives in a git-ignored `Config/Local.xcconfig`
+that the generated `Config/BuildMetadata.xcconfig` includes for every
+configuration:
 
 ```sh
 cp apps/ios/Config/Local.xcconfig.example apps/ios/Config/Local.xcconfig
@@ -127,9 +130,89 @@ are scoped to each run under `.data/runs/`. Identify devices with
 The `WhaleRein` scheme includes the `WhaleReinIntegrationTests` target in the
 `Integration` test plan.
 
+The channel schemes `WhaleRein-Dev`, `WhaleRein-Preview` and `WhaleRein-Prod`
+build only the app target for the corresponding configuration; see
+[Build channels](#build-channels).
+
 Test plans live in `apps/ios/TestPlans/`. The Integration plan requires the
 stack environment; when it is absent every case skips with a message naming
 `python3 tools/ios-stack/ios_stack.py up`. A skip is not a pass.
+
+## Build channels
+
+The app has three build configurations, and they are the channel axis:
+`Debug` is the `dev` channel, `Preview` the Release-optimized `preview`
+channel, and `Release` the `prod` channel.
+
+| Configuration | Channel | Dev tools | Optimization | Bundle identifier | App icon | Purpose |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Debug` | `dev` | on | `-Onone` | `com.whalerein.ios` | `AppIconDev` | Local development |
+| `Preview` | `preview` | on | `-O` | `com.whalerein.ios.preview` | `AppIconPreview` | Local on-device and release-path validation |
+| `Release` | `prod` | off | `-O` | `com.whalerein.ios` | `AppIcon` | App Store and GitHub Releases |
+
+Each channel has its own icon so the three installs are distinguishable on the
+home screen. All three keep the exact same mark, geometry and clear space; only
+the field and mark colors change: product is near-black on white, `dev` is
+brand gold (`#F2CC7B`) on near-black, and `preview` is lime
+(`#C6E86B`) on near-black. The icons live in `AppIconDev.appiconset` /
+`AppIconPreview.appiconset` and are selected by
+`ASSETCATALOG_COMPILER_APPICON_NAME`; only the selected icon is compiled into
+that configuration's product. Masters and generation live in
+[`assets/brand`](../assets/brand/README.md); `verify-build-channels.sh` asserts
+the selection per configuration.
+
+Developer tools and developer-only behavior are compiled with
+`#if ENABLE_DEV_TOOLS`, which only `Debug` and `Preview` define; the switch is
+fail-closed because `Release` does not define it. This covers Developer Tools,
+the bootstrap developer sheet, the shake gesture, the Settings Developer entry,
+the environment watermark, the developer-status toggle and the Staging/Local
+service shortcuts. `DEBUG` remains only for fixtures, the State Gallery,
+`-ui-scenario`, `ScenarioBuilder.swift` and other test-only material.
+
+The channel schemes `WhaleRein-Dev` (Debug), `WhaleRein-Preview` (Preview) and
+`WhaleRein-Prod` (Release) build only the app target with the shared binding
+pre-action. The existing `WhaleRein` scheme is the tests and CI entry point.
+
+```sh
+./repo generate ios
+apps/ios/scripts/build.sh                          # Debug / dev
+CONFIGURATION=Preview apps/ios/scripts/build.sh    # Preview / preview
+xcodebuild -project apps/ios/WhaleRein.xcodeproj \
+  -scheme WhaleRein-Preview -configuration Preview \
+  -destination 'platform=iOS Simulator,name=iPhone 17' build
+apps/ios/scripts/verify-build-channels.sh
+```
+
+`verify-build-channels.sh` runs `xcodebuild -showBuildSettings` for each
+configuration and channel scheme without building, and asserts the channel,
+optimization level, bundle identifier, product name and `ENABLE_DEV_TOOLS`
+condition. It also checks that Debug and Release share a bundle identifier and
+that Preview has its own.
+
+Build metadata comes from the generated, git-ignored
+`Config/BuildMetadata.xcconfig`, which includes `Local.xcconfig` and supplies
+the `WhaleReinGitCommit`, `WhaleReinGitBranch` and `WhaleReinBuildTime`
+Info.plist keys (falling back to `unknown` when git is unavailable). The
+generated Info.plist carries `WHALEREIN_BUILD_CHANNEL` as the
+`WhaleReinBuildChannel` key, and the display names are `WhaleRein Dev` (Debug),
+`WhaleRein Preview` (Preview) and `WhaleRein` (Release). `BuildInfo` reads
+these values for the Developer Tools panel and fails closed to the prod channel
+when the channel value is missing or unknown.
+
+Preview has its own bundle identifier, so it can be installed next to the prod
+app on one device. Debug and prod share `com.whalerein.ios`, so they replace
+each other. Every channel keeps the `whalerein` URL scheme: Core only accepts
+`whalerein://auth/callback`, and `ASWebAuthenticationSession` captures the
+callback in-process, so a channel-suffixed scheme would be rejected. Deep
+links are therefore not separated per channel.
+
+Preview is a local validation artifact only. Never upload it to GitHub Releases
+or an app store; only the prod `Release` build is publishable.
+`release-surface-scan.sh` scans only that prod build for developer surface
+markers, and `verify-build-channels.sh` asserts the channel contract in CI.
+Signing is not channel-specific: the team comes from `Local.xcconfig` with
+automatic signing, and only the prod `Release` configuration is archived for
+distribution.
 
 ## Architecture
 
@@ -147,8 +230,9 @@ WhaleReinUITests/       XCTest UI tests
 WhaleReinIntegrationTests/ Stack-backed Integration suite
 Config/WhaleRein-Info.plist
 Config/WhaleRein-Debug-Info.plist
+Config/BuildMetadata.xcconfig (generated, git-ignored)
 TestPlans/{Unit,Integration,UI}.xctestplan
-scripts/{build,test,test-integration}.sh
+scripts/{build,generate-project,release-surface-scan,verify-build-channels}.sh
 ```
 
 The project uses `PBXFileSystemSynchronizedRootGroup` (Xcode 16+) so files added
@@ -228,10 +312,13 @@ A Debug build accepts `-ui-scenario <id>` to launch a scenario from
 normal launch and `-integration-fixtures` use the live Core service. The system
 handles options such as `-AppleLanguages (zh-Hans)` and `-AppleInterfaceStyle Dark`.
 
-Developer Tools is available before pairing and under Developer in Settings.
-State Gallery uses the same scenario catalog as previews and UI tests. Exiting a
-fixture returns to the live runtime. Fixture data and logs use a separate
-app-owned temporary directory.
+Developer Tools is compiled into the Debug and Preview channels and is
+available before pairing and under Developer in Settings; Release has none. It
+shows the build channel and metadata, the Staging/Local service options, the
+developer-status toggle and Diagnostics. State Gallery, fixture scenario
+selection and fixture exit remain Debug-only and use the same scenario catalog
+as previews and UI tests. Fixture data and logs use a separate app-owned
+temporary directory.
 
 ### Storage
 
@@ -254,8 +341,8 @@ app-owned temporary directory.
 
 ### Screens
 
-1. Invitation: service selector for Cloud production, Standalone and (Debug
-   only) Staging with explicit switch confirmation, `onOpenURL` for
+1. Invitation: service selector for Cloud production, Standalone and (Debug and
+   Preview only) Staging with explicit switch confirmation, `onOpenURL` for
    `whalerein://pair?...`, paste field, localized validation, explicit Host
    fingerprint prompt with confirm/decline, expiry and lost-result copy. The
    unpaired launch state; pairing success goes straight to the conversation.
@@ -292,9 +379,12 @@ app-owned temporary directory.
 6. Settings: app version, language note, production/standalone service selector
    with explicit switch confirmation, Standalone private-CA import/removal,
    forget/revoke with confirmation. Reachable in one tap from the conversation
-   toolbar (`conversation.settings`). Debug builds group developer tools, Core
-   revision, data location, Staging, Local and State Gallery under Developer.
-   Forget and revoke return to the invitation flow and clear switcher state.
+   toolbar (`conversation.settings`). Debug and Preview builds add a Developer
+   entry labelled with the build channel that opens build metadata, the
+   Staging/Local service options, the developer-status toggle, Diagnostics, Core
+   revision and data location; Debug also exposes State Gallery, the Markdown
+   showcase and fixture reset. Forget and revoke return to the invitation flow
+   and clear switcher state.
 
 ### Fixtures and determinism
 
@@ -346,8 +436,9 @@ density; the wide sidebar keeps `.sidebar` styling.
 
 ### Diagnostics visibility
 
-Diagnostics is available from Settings in Debug and Release. Debug Developer
-Tools also provides a shortcut to the same diagnostics view.
+Diagnostics is available from Settings in every build channel. Developer Tools
+in Debug and Preview builds also provides a shortcut to the same diagnostics
+view.
 
 ## Tests
 

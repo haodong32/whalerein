@@ -230,12 +230,12 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.appVersion")
             }
-            #if DEBUG
+            #if ENABLE_DEV_TOOLS
             Button(action: onDeveloperTools) {
                 HStack {
                     Label(L10n.settingsDeveloper.key, systemImage: "hammer")
                     Spacer()
-                    Text(verbatim: "DEBUG")
+                    Text(verbatim: BuildInfo.current.displayLabel)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
