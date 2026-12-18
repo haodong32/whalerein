@@ -410,7 +410,16 @@ pub struct HistoryView {
     #[serde(default)]
     pub can_load_older: bool,
     pub complete: bool,
+    /// The transcript window reached its memory budget, so older pages stay
+    /// unloaded until the conversation is reopened. Distinct from `has_more`:
+    /// older history exists, it is just not retained in memory.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub window_capped: bool,
     pub error: Option<AppError>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Live observation state.

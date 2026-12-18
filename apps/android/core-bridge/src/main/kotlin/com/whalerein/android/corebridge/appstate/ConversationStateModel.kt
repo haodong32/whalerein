@@ -477,7 +477,9 @@ class ConversationStateModel(
         return HistoryUiState(
             status = status,
             cached = view.cached,
-            hasOlder = view.hasMore,
+            // The window stops accepting pages once it reaches its memory
+            // budget; offering "load older" would be a dead button.
+            hasOlder = view.hasMore && !view.windowCapped,
             failure = error?.toFailure(),
         )
     }

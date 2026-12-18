@@ -296,6 +296,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsReasoningNote = "settings.reasoningNote"
     case conversationLoadingEarlier = "conversation.loadingEarlier"
     case conversationLoadEarlier = "conversation.loadEarlier"
+    case conversationWindowCapped = "conversation.windowCapped"
     case conversationAttachment = "conversation.attachment"
     case conversationAttachmentDownload = "conversation.attachment.download"
     case conversationAttachmentDownloading = "conversation.attachment.downloading"
@@ -733,6 +734,7 @@ enum L10n {
     static let settingsReasoningNote = L10nKey.settingsReasoningNote
     static let conversationLoadingEarlier = L10nKey.conversationLoadingEarlier
     static let conversationLoadEarlier = L10nKey.conversationLoadEarlier
+    static let conversationWindowCapped = L10nKey.conversationWindowCapped
     static let conversationAttachment = L10nKey.conversationAttachment
     static let conversationAttachmentDownload = L10nKey.conversationAttachmentDownload
     static let conversationAttachmentDownloading = L10nKey.conversationAttachmentDownloading

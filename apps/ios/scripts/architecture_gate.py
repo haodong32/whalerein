@@ -38,6 +38,13 @@ Rules
     ``-ui-scenario`` flag (or its ``-ui-scenario=<id>`` form). The check reads
     string literal contents, not comments.
 
+``image-io-boundary``
+    Only ``Platform/Imaging/`` may decode image files. Views ask the image
+    pipeline for a display-sized bitmap instead of calling
+    ``UIImage(contentsOfFile:)``, ``UIImage(data:)``, ``CGImageSource*`` or
+    ``AsyncImage`` directly, so a full-resolution decode cannot reappear in a
+    cell body.
+
 ``view-size`` / ``model-size``
     A file whose name ends in ``View.swift`` may not exceed 300 lines; a file
     whose name ends in ``Model.swift`` may not exceed 500 lines. Line count
@@ -149,6 +156,7 @@ RULE_DEBUG_ISOLATION = "debug-isolation"
 RULE_CORE_DATA_DIR_ISOLATION = "core-data-dir-isolation"
 RULE_THIN_SHELL_LAYERS = "thin-shell-layers"
 RULE_THIN_SHELL_POLICY = "thin-shell-policy"
+RULE_IMAGE_IO_BOUNDARY = "image-io-boundary"
 
 RULES = (
     RULE_FEATURE_BOUNDARY,
@@ -163,7 +171,18 @@ RULES = (
     RULE_CORE_DATA_DIR_ISOLATION,
     RULE_THIN_SHELL_LAYERS,
     RULE_THIN_SHELL_POLICY,
+    RULE_IMAGE_IO_BOUNDARY,
 )
+
+IMAGE_IO_PATTERN = re.compile(
+    r"UIImage\(\s*contentsOfFile:"
+    r"|UIImage\(\s*data:"
+    r"|CGImageSourceCreateWithURL"
+    r"|CGImageSourceCreateWithData"
+    r"|CGImageSourceCreateThumbnailAtIndex"
+    r"|AsyncImage\s*\("
+)
+IMAGE_IO_OWNER = "Platform/Imaging/"
 
 THIN_SHELL_FORBIDDEN_NAMES = {
     "DeliveryPolicy.swift",
@@ -591,6 +610,15 @@ def scan(root: Path, thin_shell: bool = False) -> list[Violation]:
                         relative,
                         f"line {line_number}: {match.group(1)} policy belongs in Rust",
                     )
+
+        if not relative.startswith(IMAGE_IO_OWNER):
+            for match in IMAGE_IO_PATTERN.finditer(code):
+                line_number = code.count("\n", 0, match.start()) + 1
+                add(
+                    RULE_IMAGE_IO_BOUNDARY,
+                    relative,
+                    f"line {line_number}: decode image files in Platform/Imaging/ only",
+                )
 
         # feature-boundary
         own_feature = feature_of(relative)
