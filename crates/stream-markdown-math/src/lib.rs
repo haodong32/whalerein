@@ -140,6 +140,10 @@ const MAX_LATEX_BYTES: usize = 4_096;
 /// multi-hundred-millisecond main-thread stall, so cap well below that.
 const MAX_RENDER_PIXELS: u64 = 4_000_000;
 
+/// Hard cap on either raster dimension. Mobile image APIs and GPU compositors
+/// are unreliable past this size even when the pixel count fits the budget.
+const MAX_RENDER_DIMENSION_PX: u64 = 8_192;
+
 /// System CJK fonts probed when the host did not set `RATEX_UNICODE_FONT`.
 ///
 /// RaTeX discovers CJK/emoji fallback faces for glyphs missing from KaTeX's
@@ -185,11 +189,22 @@ pub fn render_math(latex: &str, options: MathRenderOptions) -> Option<RenderedMa
     if trimmed.is_empty() || trimmed.len() > MAX_LATEX_BYTES {
         return None;
     }
+    // `f32::clamp` passes NaN through, so reject non-finite inputs explicitly.
+    if !options.font_size_pt.is_finite() || !options.scale.is_finite() || options.scale <= 0.0 {
+        return None;
+    }
+    // Labels only exist for numbering/anchors in full documents; drop them so
+    // copied LaTeX still renders, but reject anything that is not a plain id.
+    let label_free = strip_benign_labels(trimmed)?;
+    let latex = label_free.trim();
+    if latex.is_empty() {
+        return None;
+    }
     let font_size_pt = options.font_size_pt.clamp(6.0, 96.0);
     let scale = options.scale.clamp(1.0, 4.0);
     let key = CacheKey {
-        latex_hash: xxh3_64(trimmed.as_bytes()),
-        latex_len: trimmed.len(),
+        latex_hash: xxh3_64(latex.as_bytes()),
+        latex_len: latex.len(),
         font_size_bits: font_size_pt.to_bits(),
         scale_bits: scale.to_bits(),
         color_rgba: options.color_rgba,
@@ -203,7 +218,7 @@ pub fn render_math(latex: &str, options: MathRenderOptions) -> Option<RenderedMa
     }
 
     let rendered = render_uncached(
-        trimmed,
+        latex,
         font_size_pt,
         scale,
         options.color_rgba,
@@ -241,8 +256,11 @@ fn render_uncached(
         return None;
     }
 
-    let pixel_estimate = estimated_pixels(&display_list, font_size_pt, scale);
-    if pixel_estimate > MAX_RENDER_PIXELS {
+    let (width_estimate, height_estimate) = estimated_size(&display_list, font_size_pt, scale);
+    if width_estimate > MAX_RENDER_DIMENSION_PX
+        || height_estimate > MAX_RENDER_DIMENSION_PX
+        || width_estimate.saturating_mul(height_estimate) > MAX_RENDER_PIXELS
+    {
         return None;
     }
 
@@ -307,7 +325,11 @@ fn baseline_metrics(
 }
 
 /// Upper bound for the raster size `ratex-render` will allocate for `list`.
-fn estimated_pixels(display_list: &ratex_types::DisplayList, font_size_pt: f32, scale: f32) -> u64 {
+fn estimated_size(
+    display_list: &ratex_types::DisplayList,
+    font_size_pt: f32,
+    scale: f32,
+) -> (u64, u64) {
     let em_px = f64::from(font_size_pt) * f64::from(scale);
     let pad_px = 2.0 * f64::from(scale);
     let width = (display_list.width.max(0.0) * em_px + 2.0 * pad_px).ceil();
@@ -316,7 +338,7 @@ fn estimated_pixels(display_list: &ratex_types::DisplayList, font_size_pt: f32, 
         .ceil();
     let width = width.clamp(0.0, u64::MAX as f64) as u64;
     let height = height.clamp(0.0, u64::MAX as f64) as u64;
-    width.saturating_mul(height)
+    (width, height)
 }
 
 /// Decodes `ratex-render`'s RGBA8 PNG into straight-alpha pixels.
@@ -327,7 +349,11 @@ fn decode_rgba_png(source: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(source));
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
-    if u64::from(info.width) * u64::from(info.height) > MAX_RENDER_PIXELS {
+    let (width, height) = (u64::from(info.width), u64::from(info.height));
+    if width > MAX_RENDER_DIMENSION_PX
+        || height > MAX_RENDER_DIMENSION_PX
+        || width.saturating_mul(height) > MAX_RENDER_PIXELS
+    {
         return None;
     }
     let mut buffer = vec![0; reader.output_buffer_size()];
@@ -371,6 +397,92 @@ fn configure_unicode_font() {
         };
         std::env::set_var("RATEX_UNICODE_FONT", path);
     });
+}
+
+/// Removes `\label{...}` arguments, returning `None` for a malformed label.
+///
+/// RaTeX has no cross-reference machinery, so a label would be an undefined
+/// control sequence. Dropping it keeps copied LaTeX usable without letting the
+/// argument smuggle arbitrary commands through.
+fn strip_benign_labels(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let ch = input[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let run_start = i;
+        while i < bytes.len() && bytes[i] == b'\\' {
+            i += 1;
+        }
+        let run_is_command = (i - run_start) % 2 == 1;
+        let name_start = i;
+        while run_is_command && i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if run_is_command && &input[name_start..i] == "label" {
+            let (body, end) = command_argument(input, i)?;
+            if !label_argument_is_safe(body) {
+                return None;
+            }
+            // Keep any preceding `\\` line breaks; the last `\` belongs to `\label`.
+            out.push_str(&input[run_start..name_start - 1]);
+            i = end;
+            continue;
+        }
+        out.push_str(&input[run_start..i]);
+    }
+    Some(out)
+}
+
+/// Returns the braces-delimited argument starting at `start` (just past the
+/// command name) and the index after the closing brace.
+fn command_argument(input: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let body_start = i;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                // An escaped character (e.g. `\{`) is literal argument text.
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&input[body_start..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Accepts only plain label ids (letters, digits and a few separators).
+fn label_argument_is_safe(label: &str) -> bool {
+    let label = label.trim();
+    !label.is_empty()
+        && label.len() <= 128
+        && label.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b':' | b'_' | b'.' | b'-' | b'+' | b'/' | b',')
+        })
 }
 
 /// Splits RaTeX's `path#family` font spec into the filesystem path.
@@ -606,6 +718,36 @@ mod tests {
             .expect("renders");
         assert!(rendered.width_px > 0);
         assert!(rendered.rgba.chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn non_finite_options_return_none() {
+        let base = MathRenderOptions::default();
+        let cases = [
+            MathRenderOptions {
+                scale: f32::NAN,
+                ..base
+            },
+            MathRenderOptions { scale: 0.0, ..base },
+            MathRenderOptions {
+                scale: -2.0,
+                ..base
+            },
+            MathRenderOptions {
+                font_size_pt: f32::NAN,
+                ..base
+            },
+            MathRenderOptions {
+                font_size_pt: f32::INFINITY,
+                ..base
+            },
+        ];
+        for options in cases {
+            assert!(
+                render_math("x", options).is_none(),
+                "expected None for {options:?}"
+            );
+        }
     }
 
     #[test]
