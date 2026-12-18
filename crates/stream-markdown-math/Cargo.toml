@@ -4,13 +4,23 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.87"
-description = "Cross-platform offline LaTeX math typesetter (MiTeX + Typst) for StreamMarkdown"
+description = "Cross-platform offline LaTeX math typesetter (RaTeX) for StreamMarkdown"
 publish = false
 
 [dependencies]
-mitex = "0.2.4"
-typst = "0.15.1"
-typst-assets = { version = "0.15.1", features = ["fonts"] }
-typst-layout = "0.15.1"
-typst-render = "0.15.1"
+# RaTeX 0.1.x, pinned to one release across the parser/layout/render crates so
+# their shared `ratex-types` records stay ABI-compatible.
+# `mhchem` (`\ce` / `\pu`) is off by default: it costs roughly a third of the
+# engine's code size and chat math never uses it.
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-render = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+# `ratex-render` only exposes PNG output; the FFI contract is premultiplied
+# RGBA8888, so decode the PNG instead of reimplementing its rasterizer.
+png = "0.18"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+# CJK fallback availability probe for the platform-gated text test.
+ratex-unicode-font = "0.1.16"

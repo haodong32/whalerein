@@ -45,14 +45,14 @@ hosts localize by passing `StreamMarkdownCopy`).
 The module ships **no** math engine. Formulas render through the host-supplied
 `MathRenderer`; when none is configured — or the LaTeX is invalid/streaming — they
 degrade to selectable monospace raw LaTeX (`MathFallbackPolicy`), with
-`contentDescription = latex` for TalkBack. In WhaleRein today formulas therefore
-render as monospaced text; a host can inject any renderer via
-`StreamMarkdownConfig.mathRenderer` without changing this module.
+`contentDescription = latex` for TalkBack. The app injects the RaTeX-backed
+`RustMathRenderer` through `StreamMarkdownConfig.mathRenderer`; a host can inject
+any other renderer without changing this module.
 
 JLaTeXMath was evaluated for this component and rejected: its Android repackage
-is GPL-2.0 (see `.local-docs/acceptance/android-math-poc.md` for the AGP 9.5/R8 PoC
-and license evidence). A host that accepts a math engine's license implements
-`MathRenderer` outside this module.
+is GPL-2.0, which cannot be shipped from a module that stays MIT/Apache-2.0. A
+host that accepts a math engine's license implements `MathRenderer` outside this
+module.
 
 ## Behavior guarantees
 

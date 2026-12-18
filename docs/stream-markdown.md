@@ -297,9 +297,12 @@ host adapter. Only the four `StreamMarkdownConfiguration` callbacks plus
 and JUnit; parsing is injected through `com.whalerein.streammarkdown.model.MarkdownParser`
 (`LocalMarkdownParser` CompositionLocal). A standalone consumer supplies its own
 parser adapter and `MathRenderer`. JLaTeXMath was evaluated and rejected for
-bundling because its Android repackage is GPL-2.0 (evidence in
-[`.local-docs/acceptance/android-math-poc.md`](../.local-docs/acceptance/android-math-poc.md)),
-so the module ships the interface plus a selectable monospace fallback.
+bundling because its Android repackage is GPL-2.0, so the module ships the
+interface plus a selectable monospace fallback while the app injects the
+RaTeX-backed `RustMathRenderer`.
+
+`stream-markdown-math` uses RaTeX (MIT) and embeds the KaTeX fonts it ships
+(SIL OFL-1.1); distributions of the app must keep those notices.
 
 ### What must not move into the standalone packages
 
