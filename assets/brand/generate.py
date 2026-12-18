@@ -350,6 +350,13 @@ def write_svgs(m: dict) -> None:
 '''
     (SVG_DIR / "whalerein-blueprint.svg").write_text(svg_bp, encoding="utf-8")
 
+    # 6. Build-channel colorways: identical mark, channel-specific field and
+    # mark colors (near-black/gold for dev, brand blue/white for preview).
+    for channel, style in CHANNEL_STYLES.items():
+        (SVG_DIR / f"whalerein-icon-{channel}.svg").write_text(
+            channel_icon_svg(m, style), encoding="utf-8"
+        )
+
 
 def scanline_mask(polys: list[list[tuple[float, float]]], hi: int) -> list[list[int]]:
     hi_scale = 1024.0 / hi
@@ -440,6 +447,54 @@ def render_mark_rgba_png(alpha_grid: list[list[float]], path: Path, rgb: tuple[i
         rows.append(bytes(row))
     write_png(path, size, size, rows, rgba=True)
 
+
+# ---------------------------------------------------------------------------
+# Build-channel colorways. The product mark keeps its exact geometry; each
+# channel only changes the field and mark colors, using the brand palette:
+# product = white field / near-black mark, dev = near-black field / brand gold
+# mark, preview = near-black field / lime mark. Same-shaped logo, three
+# unmistakable colorways, no extra badges or glyphs that shrink into noise.
+# ---------------------------------------------------------------------------
+
+CHANNEL_STYLES = {
+    "dev": {"background": "#101010", "mark": "#F2CC7B"},
+    "preview": {"background": "#101010", "mark": "#C6E86B"},
+}
+
+
+def hex_rgb(value: str) -> tuple[int, int, int]:
+    value = value.lstrip("#")
+    return (int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16))
+
+
+def render_channel_icon_png(alpha_grid: list[list[float]], path: Path, style: dict) -> None:
+    size = len(alpha_grid)
+    bg = hex_rgb(style["background"])
+    fg = hex_rgb(style["mark"])
+    rows = []
+    for y in range(size):
+        row = bytearray(size * 3)
+        ar = alpha_grid[y]
+        for x in range(size):
+            a = ar[x]
+            idx = x * 3
+            row[idx] = int(lerp(bg[0], fg[0], a))
+            row[idx + 1] = int(lerp(bg[1], fg[1], a))
+            row[idx + 2] = int(lerp(bg[2], fg[2], a))
+        rows.append(bytes(row))
+    write_png(path, size, size, rows, rgba=False)
+
+
+def channel_icon_svg(m: dict, style: dict) -> str:
+    return f'''{COPYRIGHT_COMMENT}
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect width="1024" height="1024" fill="{style["background"]}"/>
+  <g fill="{style["mark"]}">
+    <path d="{m["d_stub"]}"/>
+    <path d="{m["d_main"]}"/>
+  </g>
+</svg>
+'''
 
 def render_blueprint_png(m: dict, hi_mask: list[list[int]], path: Path, size: int = 1024) -> None:
     hi = len(hi_mask)
@@ -563,6 +618,8 @@ def main() -> None:
     render_icon_png(g_192, PNG_DIR / "whalerein-icon-192.png", dark_mode=False)
     render_mark_rgba_png(g_512, PNG_DIR / "whalerein-mark-dark-512.png", (32, 32, 32))
     render_mark_rgba_png(g_512, PNG_DIR / "whalerein-mark-light-512.png", (255, 255, 255))
+    for channel, style in CHANNEL_STYLES.items():
+        render_channel_icon_png(g_1024, PNG_DIR / f"whalerein-icon-{channel}-1024.png", style)
     render_blueprint_png(m, hi_mask, PNG_DIR / "whalerein-blueprint-1024.png", size=1024)
     print(f"Generated brand SVGs in {SVG_DIR} and PNGs in {PNG_DIR}")
 

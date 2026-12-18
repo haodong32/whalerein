@@ -2,4 +2,5 @@
 <resources>
     <color name="app_window_background">#F8F9FC</color>
     <color name="app_icon_background">#FFFFFF</color>
+    <color name="app_icon_mark">#202020</color>
 </resources>

@@ -66,5 +66,9 @@ apps/ios/Vendor/
 # Personal iOS signing settings; see apps/ios/Config/Local.xcconfig.example.
 apps/ios/Config/Local.xcconfig
 
+# Generated iOS build metadata (git commit, branch, build time); see
+# apps/ios/scripts/generate-project.sh.
+apps/ios/Config/BuildMetadata.xcconfig
+
 # Local release surface scan build output.
 apps/ios/.release-scan/

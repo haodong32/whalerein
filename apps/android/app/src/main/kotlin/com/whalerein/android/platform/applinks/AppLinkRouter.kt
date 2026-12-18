@@ -102,7 +102,7 @@ class AppLinkRouter(private val diagnostics: DiagnosticSink) {
         private val allowedHosts = buildSet {
             add("app.staging.whalerein.com")
             add("app.whalerein.com")
-            if (BuildConfig.DEBUG) add("app.whalerein.test")
+            if (BuildConfig.ENABLE_DEV_TOOLS) add("app.whalerein.test")
         }
     }
 }

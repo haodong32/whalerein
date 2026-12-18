@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>WhaleRein</string>
+	<string>$(WHALEREIN_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -20,6 +20,14 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>WhaleReinBuildChannel</key>
+	<string>$(WHALEREIN_BUILD_CHANNEL)</string>
+	<key>WhaleReinGitCommit</key>
+	<string>$(WHALEREIN_GIT_COMMIT)</string>
+	<key>WhaleReinGitBranch</key>
+	<string>$(WHALEREIN_GIT_BRANCH)</string>
+	<key>WhaleReinBuildTime</key>
+	<string>$(WHALEREIN_BUILD_TIME)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

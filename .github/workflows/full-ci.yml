@@ -324,6 +324,9 @@ jobs:
           cd apps/android
           ./gradlew :app:assembleNoGmsDebugAndroidTest --console=plain --stacktrace
 
+      - name: Verify the Android build channels
+        run: apps/android/scripts/verify-build-channels.sh --console=plain
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

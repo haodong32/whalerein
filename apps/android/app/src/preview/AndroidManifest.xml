@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      Preview keeps the developer tools (BuildConfig.ENABLE_DEV_TOOLS), so the
+      official local Cloud App Link host must reach sign-in there too. The
+      production hosts stay declared by the main manifest; release never merges
+      this file, so `prod` cannot accept the development host.
+    -->
+    <application>
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="app.whalerein.test"
+                    android:path="/client/android/callback"
+                    android:scheme="https" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

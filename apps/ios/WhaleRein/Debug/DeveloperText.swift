@@ -1,4 +1,4 @@
-#if DEBUG
+#if ENABLE_DEV_TOOLS
 import Foundation
 
 enum DeveloperText {
@@ -17,6 +17,12 @@ enum DeveloperText {
     static var resetFixture: String { String(localized: "developer.resetFixture", table: "Developer") }
     static var resetFixtureConfirm: String { String(localized: "developer.resetFixtureConfirm", table: "Developer") }
     static var build: String { String(localized: "developer.build", table: "Developer") }
+    static var buildNumber: String { String(localized: "developer.buildNumber", table: "Developer") }
+    static var version: String { String(localized: "developer.version", table: "Developer") }
+    static var channel: String { String(localized: "developer.channel", table: "Developer") }
+    static var commit: String { String(localized: "developer.commit", table: "Developer") }
+    static var branch: String { String(localized: "developer.branch", table: "Developer") }
+    static var buildTime: String { String(localized: "developer.buildTime", table: "Developer") }
     static var currentScenario: String { String(localized: "developer.currentScenario", table: "Developer") }
     static var liveScenario: String { String(localized: "developer.liveScenario", table: "Developer") }
     static var galleryTitle: String { String(localized: "developer.galleryTitle", table: "Developer") }
@@ -27,8 +33,11 @@ enum DeveloperText {
     static var retryStartup: String { String(localized: "developer.retryStartup", table: "Developer") }
     static var startupLoading: String { String(localized: "developer.startupLoading", table: "Developer") }
 
+    /// Channel-aware build label (`DEV` / `PREVIEW` / `PROD`), with the
+    /// staging marker appended only when the launch points at Staging.
     static func buildLabel(staging: Bool) -> String {
-        staging ? "DEBUG · \(stagingBuild)" : "DEBUG"
+        let label = BuildInfo.current.displayLabel
+        return staging ? "\(label) · \(stagingBuild)" : label
     }
 
     static func scenarioTitle(_ scenario: Scenario) -> String {

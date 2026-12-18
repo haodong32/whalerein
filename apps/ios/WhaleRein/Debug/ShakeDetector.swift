@@ -1,11 +1,15 @@
-// Debug-only shake gesture. The detector is inert in Release builds.
+// Developer-only shake gesture. The detector is inert in product builds.
 
 import SwiftUI
 
+#if ENABLE_DEV_TOOLS
+import UIKit
+#endif
+
 extension View {
-    /// Invokes a debug action when the device is shaken.
+    /// Invokes a developer action when the device is shaken.
     func onShake(perform action: @escaping () -> Void) -> some View {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         return background(ShakeDetector(action: action).frame(width: 0, height: 0))
         #else
         return self
@@ -14,10 +18,10 @@ extension View {
 }
 
 extension View {
-    /// Debug-only entry point kept out of the Release body.
+    /// Developer-only entry point kept out of the product body.
     @ViewBuilder
     func developerShake(runtime: AppRuntime) -> some View {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         onShake { runtime.router.showsDeveloperTools = true }
         #else
         self
@@ -25,9 +29,7 @@ extension View {
     }
 }
 
-#if DEBUG
-import UIKit
-
+#if ENABLE_DEV_TOOLS
 private struct ShakeDetector: UIViewControllerRepresentable {
     let action: () -> Void
 
