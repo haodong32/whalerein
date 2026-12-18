@@ -27,7 +27,7 @@ struct CustomEntry {
 
 /// Registry of the languages a host allows the kernel to highlight.
 ///
-/// The kernel ships no grammar: every language is registered by the host, or by
+/// The kernel ships no lexer: every language is registered by the host, or by
 /// `LanguageRegistry::with_enabled_features()` when a `lang-*` feature is on.
 #[derive(Clone, Default)]
 pub struct LanguageRegistry {
@@ -49,10 +49,14 @@ impl LanguageRegistry {
         highlighter: Arc<dyn CustomHighlighter>,
     ) -> Result<(), StreamMarkdownError> {
         let id = normalize_id(id, "highlighter")?;
-        self.ensure_free(&id, aliases)?;
+        let aliases: Vec<String> = aliases
+            .iter()
+            .map(|alias| alias.trim().to_ascii_lowercase())
+            .collect();
+        self.ensure_free(&id, &aliases)?;
         self.aliases.insert(id.clone(), id.clone());
-        for alias in aliases {
-            self.aliases.insert(alias.to_ascii_lowercase(), id.clone());
+        for alias in &aliases {
+            self.aliases.insert(alias.clone(), id.clone());
         }
         self.custom
             .insert(id.clone(), Arc::new(CustomEntry { id, highlighter }));
@@ -114,25 +118,31 @@ impl LanguageRegistry {
         spans
     }
 
-    fn ensure_free(&self, id: &str, aliases: &[&str]) -> Result<(), StreamMarkdownError> {
+    fn ensure_free(&self, id: &str, aliases: &[String]) -> Result<(), StreamMarkdownError> {
         if self.custom.contains_key(id) {
             return Err(StreamMarkdownError::InvalidRegistration(format!(
                 "language {id} is already registered"
             )));
         }
+        if let Some(owner) = self.aliases.get(id) {
+            if owner.as_str() != id {
+                return Err(StreamMarkdownError::InvalidRegistration(format!(
+                    "language {id} is already an alias of {owner}"
+                )));
+            }
+        }
         for alias in aliases {
-            if alias.trim().is_empty() {
+            if alias.is_empty() {
                 return Err(StreamMarkdownError::InvalidRegistration(
                     "alias must not be empty".to_string(),
                 ));
             }
-            let alias = alias.trim().to_ascii_lowercase();
-            if self.custom.contains_key(&alias) {
+            if self.custom.contains_key(alias) {
                 return Err(StreamMarkdownError::InvalidRegistration(format!(
                     "alias {alias} collides with a registered language"
                 )));
             }
-            if let Some(existing) = self.aliases.get(&alias) {
+            if let Some(existing) = self.aliases.get(alias) {
                 if existing != id {
                     return Err(StreamMarkdownError::InvalidRegistration(format!(
                         "alias {alias} is already registered"
@@ -196,6 +206,42 @@ mod tests {
             registry.register_custom("b", &["a"], std::sync::Arc::new(crate::DiffHighlighter)),
             Err(StreamMarkdownError::InvalidRegistration(_))
         ));
+    }
+
+    #[test]
+    fn whitespace_padded_aliases_are_normalized_once() {
+        let mut registry = LanguageRegistry::new();
+        registry
+            .register_custom("x", &[" y "], std::sync::Arc::new(crate::DiffHighlighter))
+            .expect("register");
+        assert_eq!(registry.canonical("y"), Some("x"));
+        assert_eq!(registry.canonical("  Y "), Some("x"));
+        // The trimmed alias must also block a second registration.
+        assert!(matches!(
+            registry.register_custom("z", &["y"], std::sync::Arc::new(crate::DiffHighlighter)),
+            Err(StreamMarkdownError::InvalidRegistration(_))
+        ));
+    }
+
+    #[test]
+    fn canonical_id_cannot_steal_an_existing_alias() {
+        let mut registry = LanguageRegistry::new();
+        registry
+            .register_custom(
+                "diff",
+                &["patch"],
+                std::sync::Arc::new(crate::DiffHighlighter),
+            )
+            .expect("register");
+        assert!(matches!(
+            registry.register_custom("patch", &[], std::sync::Arc::new(crate::DiffHighlighter)),
+            Err(StreamMarkdownError::InvalidRegistration(_))
+        ));
+        assert_eq!(registry.canonical("patch"), Some("diff"));
+        assert_eq!(
+            registry.aliases_of("diff").collect::<Vec<_>>(),
+            vec!["patch"]
+        );
     }
 
     #[test]
