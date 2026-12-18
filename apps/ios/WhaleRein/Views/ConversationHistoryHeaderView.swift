@@ -47,6 +47,14 @@ struct ConversationHistoryHeaderView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
                 .accessibilityIdentifier("conversation.history.loadOlder")
+            } else if history.windowCapped {
+                Text(L10n.conversationWindowCapped.key)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .accessibilityIdentifier("conversation.history.windowCapped")
             }
         }
     }

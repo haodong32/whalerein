@@ -12,7 +12,7 @@ App/            WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
 Bridge/         AppStateBridge, service adapters, shell/conversation projections
 Domain/         protocols, FeatureSet, shared values, DTOs, errors, Scenario
 Presentation/   observable screen models, localization, Markdown, viewport state
-Platform/       storage locations, logging and scroll platform adapters
+Platform/       storage locations, logging, image decoding and scroll adapters
 DesignSystem/   stateless view primitives
 Debug/          ScenarioCatalog, StateGallery (Debug only)
 Fixtures/       deterministic services driven by a Scenario
@@ -88,6 +88,23 @@ An accepted send keeps its local row while that association is absent.
 A Source delivery ID can associate the receipt with a committed user row
 whose canonical message ID differs. The association works with either
 arrival order and is scoped to the selected session.
+
+Core bounds the resident transcript window (1,000 items or 4 MiB of block
+text). Older pages stop loading once the window is full; the snapshot reports
+`window_capped` so the header explains the stop instead of offering an action
+that would be refused. Live commits still enter the window, so the newest
+content is never dropped.
+
+## Images
+
+`Platform/Imaging/ImagePipeline.swift` is the only code allowed to decode an
+image file. It downsamples through ImageIO to the requested display size,
+decodes off the main thread, shares one in-flight decode per file and size,
+and bounds the cache by decoded bytes. Views render `AttachmentThumbnail`,
+which asks the pipeline for a bitmap and keeps a placeholder until it arrives.
+The `image-io-boundary` architecture-gate rule rejects direct
+`UIImage(contentsOfFile:)`, `UIImage(data:)`, `CGImageSource*` or `AsyncImage`
+use anywhere else, so a full-resolution decode cannot return to a cell body.
 
 ## App shell
 
