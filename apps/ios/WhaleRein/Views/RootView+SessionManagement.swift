@@ -127,6 +127,25 @@ struct ForkFailure: Identifiable {
 // MARK: - Root chrome helpers
 
 extension RootView {
+    var runtimeContextMarker: RuntimeContextMarker {
+        RuntimeContextMarker(
+            environment: app.activeInstance?.environment,
+            isFixture: runtime.environment.usesFixtures,
+            hidesDeveloperStatus: developerStatusHidden
+        )
+    }
+
+    var serviceSelection: ServiceSelectionContext {
+        runtime.serviceSelectionContext
+    }
+
+    func sheet(_ route: AppRoute) -> Binding<Bool> {
+        Binding(
+            get: { canPresentRootSheet(route) },
+            set: { updateRootSheet(route, presented: $0) }
+        )
+    }
+
     var currentScopedId: String? {
         guard let active = app.conversation else { return nil }
         return "\(active.hostId)/\(active.sessionId)"

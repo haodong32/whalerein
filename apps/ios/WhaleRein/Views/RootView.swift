@@ -173,25 +173,6 @@ struct RootView: View {
         #endif
     }
 
-    private var runtimeContextMarker: RuntimeContextMarker {
-        RuntimeContextMarker(
-            environment: app.activeInstance?.environment,
-            isFixture: runtime.environment.usesFixtures,
-            hidesDeveloperStatus: developerStatusHidden
-        )
-    }
-
-    private var serviceSelection: ServiceSelectionContext {
-        runtime.serviceSelectionContext
-    }
-
-    private func sheet(_ route: AppRoute) -> Binding<Bool> {
-        Binding(
-            get: { canPresentRootSheet(route) },
-            set: { updateRootSheet(route, presented: $0) }
-        )
-    }
-
     @ViewBuilder
     private var content: some View {
         if app.isRevoked {
