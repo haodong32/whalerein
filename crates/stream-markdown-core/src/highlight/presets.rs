@@ -44,7 +44,9 @@ impl LanguageRegistry {
         register(
             &mut registry,
             "javascript",
-            "JavaScript",
+            // The JSX lexer is a superset of JavaScript, matching the tree-sitter
+            // build where the `jsx` alias shared the JavaScript grammar.
+            "jsx",
             &["js", "jsx", "mjs", "cjs"],
         );
 

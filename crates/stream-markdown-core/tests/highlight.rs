@@ -1,8 +1,8 @@
 //! Highlighting golden tests: registry, cache, UTF-8 offsets and every bundled
-//! grammar.
+//! lexer.
 //!
 //! Most assertions are feature gated on `lang-*`/`preset-common`, so imports are
-//! intentionally allowed to be unused in grammar-less builds.
+//! intentionally allowed to be unused in lexer-less builds.
 #![allow(unused_imports)]
 
 mod common;
@@ -17,7 +17,7 @@ use stream_markdown_core::{
 };
 
 #[test]
-fn the_kernel_ships_no_grammar_by_default() {
+fn the_kernel_ships_no_lexer_by_default() {
     let registry = LanguageRegistry::new();
     assert_eq!(registry.languages().count(), 0);
     assert_eq!(registry.canonical("rust"), None);
@@ -71,6 +71,7 @@ fn unknown_and_absent_languages_return_empty_spans_without_errors() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn unicode_offsets_are_utf8_bytes_and_never_overlap() {
     #[cfg(feature = "lang-rust")]
     {
@@ -100,6 +101,7 @@ fn unicode_offsets_are_utf8_bytes_and_never_overlap() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn cache_records_hits_and_misses_per_language_and_code() {
     #[cfg(feature = "lang-rust")]
     {
@@ -125,6 +127,7 @@ fn cache_records_hits_and_misses_per_language_and_code() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn parse_time_highlighting_respects_options() {
     #[cfg(feature = "lang-rust")]
     {
@@ -167,6 +170,7 @@ fn parse_time_highlighting_respects_options() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn oversized_code_blocks_skip_highlighting() {
     #[cfg(feature = "lang-rust")]
     {
@@ -189,6 +193,7 @@ fn oversized_code_blocks_skip_highlighting() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn engine_is_shareable_across_threads() {
     #[cfg(feature = "lang-rust")]
     {
@@ -220,6 +225,10 @@ fn engine_is_shareable_across_threads() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "preset-common"),
+    ignore = "requires the preset-common feature"
+)]
 fn every_bundled_language_highlights_typical_syntax() {
     #[cfg(feature = "preset-common")]
     {
@@ -467,6 +476,10 @@ fn every_bundled_language_highlights_typical_syntax() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "preset-common"),
+    ignore = "requires the preset-common feature"
+)]
 fn aliases_resolve_to_their_canonical_language() {
     #[cfg(feature = "preset-common")]
     {

@@ -6,6 +6,35 @@
 //! build's `lang-*` features; the bundled backend is rubricator, Pygments'
 //! lexers compiled to Rust.
 
+// `lang-lexer` only switches on the rubricator backend; on its own it compiles
+// an unused module (and fails `-D warnings`), so require a language.
+#[cfg(all(
+    feature = "lang-lexer",
+    not(any(
+        feature = "lang-rust",
+        feature = "lang-swift",
+        feature = "lang-typescript",
+        feature = "lang-javascript",
+        feature = "lang-python",
+        feature = "lang-go",
+        feature = "lang-c",
+        feature = "lang-cpp",
+        feature = "lang-java",
+        feature = "lang-kotlin",
+        feature = "lang-bash",
+        feature = "lang-json",
+        feature = "lang-toml",
+        feature = "lang-yaml",
+        feature = "lang-html",
+        feature = "lang-css",
+        feature = "lang-sql",
+        feature = "preset-common",
+    ))
+))]
+compile_error!(
+    "feature `lang-lexer` is internal; enable a `lang-*` feature (or `preset-common`) instead"
+);
+
 mod diff;
 mod presets;
 mod registry;

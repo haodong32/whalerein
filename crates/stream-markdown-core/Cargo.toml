@@ -26,7 +26,7 @@ lang-rust = ["lang-lexer", "rubricator/rust"]
 lang-swift = ["lang-lexer", "rubricator/swift"]
 # TSX is the second TypeScript-mode lexer and needs rubricator's JSX data.
 lang-typescript = ["lang-lexer", "rubricator/typescript", "rubricator/lexers-jsx"]
-lang-javascript = ["lang-lexer", "rubricator/javascript"]
+lang-javascript = ["lang-lexer", "rubricator/javascript", "rubricator/lexers-jsx"]
 lang-python = ["lang-lexer", "rubricator/python"]
 lang-go = ["lang-lexer", "rubricator/go"]
 lang-c = ["lang-lexer", "rubricator/c"]
