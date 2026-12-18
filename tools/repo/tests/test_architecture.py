@@ -468,12 +468,14 @@ def test_rust_coverage_uses_an_empty_build_directory(tmp_path):
     "platform,package,disable_wrapper",
     [
         ("win32", "whalerein-hub-app", True),
-        ("win32", "whalerein-hub", False),
+        ("win32", "whalerein-hub", True),
+        ("win32", "stream-markdown-math", True),
         ("darwin", "whalerein-hub-app", False),
+        ("darwin", "stream-markdown-math", False),
         ("linux", "whalerein-hub-app", False),
     ],
 )
-def test_rust_coverage_instruments_windows_hub_app_response_files(
+def test_rust_coverage_instruments_windows_response_files(
     tmp_path, monkeypatch, platform, package, disable_wrapper
 ):
     monkeypatch.setattr(rust, "sys", SimpleNamespace(platform=platform))
