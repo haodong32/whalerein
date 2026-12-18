@@ -5,7 +5,6 @@ import com.whalerein.android.state.access.CloudAttempt
 import com.whalerein.android.state.access.CloudAuthPort
 import com.whalerein.android.state.access.CloudAuthResult
 import com.whalerein.android.state.access.CloudSession
-import com.whalerein.android.state.access.CredentialState
 import com.whalerein.android.state.access.DirectoryHostView
 import com.whalerein.android.state.access.DirectoryPort
 import com.whalerein.android.state.access.ExternalAuthorization
@@ -18,10 +17,7 @@ import com.whalerein.android.state.access.LanPermissionState
 import com.whalerein.android.state.access.PairingPort
 import com.whalerein.android.state.access.PairingResult
 import com.whalerein.android.state.access.Profile
-import com.whalerein.android.state.access.ProfileActivation
 import com.whalerein.android.state.access.ProfilePort
-import com.whalerein.android.state.access.ProfileStorageScope
-import com.whalerein.android.state.access.ProfileValidation
 import com.whalerein.android.state.access.StandaloneInvitation
 import com.whalerein.android.state.access.StandaloneTarget
 import com.whalerein.android.state.access.StartupPort
@@ -105,6 +101,7 @@ import com.whalerein.android.state.support.RecoveredOperation
 import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.SignOutReport
 import com.whalerein.android.state.support.ExportWriteResult
+import com.whalerein.android.state.fixtures.access.FakeProfilePort
 
 /**
  * Deterministic composition-root fake.
@@ -590,28 +587,6 @@ class FakeCloudAuthPort : CloudAuthPort {
 
     override suspend fun currentSession(instance: InstanceId): Outcome<CloudSession?> =
         Outcome.Success(null)
-}
-
-class FakeProfilePort : ProfilePort {
-    override suspend fun list(): Outcome<List<Profile>> = Outcome.Success(emptyList())
-
-    override suspend fun active(): Outcome<Profile?> = Outcome.Success(null)
-
-    override suspend fun validate(profile: Profile): Outcome<ProfileValidation> =
-        Outcome.Success(ProfileValidation.Valid(profile))
-
-    override suspend fun save(profile: Profile): Outcome<Profile> = Outcome.Success(profile)
-
-    override suspend fun activate(instance: InstanceId): Outcome<ProfileActivation> =
-        Outcome.Failure(CoreFailure("unsupported", "unsupported"))
-
-    override suspend fun remove(instance: InstanceId): Outcome<Unit> = Outcome.Success(Unit)
-
-    override suspend fun credentialState(instance: InstanceId): CredentialState =
-        CredentialState.Absent
-
-    override suspend fun storageScope(instance: InstanceId): Outcome<ProfileStorageScope> =
-        Outcome.Success(ProfileStorageScope(instance, backupExcluded = true))
 }
 
 class FakeDirectoryPort : DirectoryPort {
