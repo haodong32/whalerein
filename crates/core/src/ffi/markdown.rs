@@ -312,7 +312,7 @@ pub struct MarkdownHighlightSpan {
     pub kind: MarkdownHighlightKind,
 }
 
-/// Semantic token classes, mapped 1:1 from tree-sitter capture names.
+/// Semantic token classes, mapped 1:1 from the kernel's highlight kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MarkdownHighlightKind {
     /// Keywords.

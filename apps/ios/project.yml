@@ -110,6 +110,31 @@ targets:
         link: true
       - package: SwiftMath
         product: SwiftMath
+    postBuildScripts:
+      - name: Trim unused SwiftMath fonts
+        basedOnDependencyAnalysis: false
+        script: |
+          # SwiftMath ships 12 math fonts (7.36 MB). The app only renders with
+          # MTFontManager.defaultFont, which is latinmodern-math, so keep that
+          # font and its metrics plist and drop the other eleven pairs.
+          # MathFontSourceScanTests fails if app sources ever reference another
+          # font; change both that test and this keep-list together.
+          set -eu
+          bundle="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/SwiftMath_SwiftMath.bundle/mathFonts.bundle"
+          if [ ! -d "$bundle" ]; then
+            echo "error: SwiftMath font bundle not found at ${bundle}" >&2
+            exit 1
+          fi
+          find "$bundle" -maxdepth 1 -type f \( -name '*.otf' -o -name '*.plist' \) ! -name 'latinmodern-math.*' -delete
+          for required in latinmodern-math.otf latinmodern-math.plist; do
+            if [ ! -f "$bundle/${required}" ]; then
+              echo "error: missing required SwiftMath resource ${required}" >&2
+              exit 1
+            fi
+          done
+          # SwiftPM ships the resource bundle with its own seal that covers the
+          # deleted files; drop it so nothing validates a stale envelope.
+          rm -rf "${bundle%/mathFonts.bundle}/_CodeSignature"
 
   WhaleReinMobile:
     templates: [iOS]

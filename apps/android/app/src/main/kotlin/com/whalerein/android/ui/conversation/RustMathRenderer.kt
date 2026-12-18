@@ -14,7 +14,7 @@ import java.util.LinkedHashMap
 
 /**
  * Rust-backed offline LaTeX [MathRenderer] powered by `stream-markdown-math`
- * (`MiTeX` + `Typst`, Apache-2.0 / MIT).
+ * (RaTeX: MIT engine, KaTeX fonts under OFL-1.1).
  *
  * Caches decoded [MathRenderResult.Bitmap] instances in a bounded LRU so
  * Compose recompositions never re-cross JNI or re-upload pixel buffers.

@@ -3,7 +3,7 @@
 //! Four groups mirror plan section 8.2 layer 1:
 //!
 //! - `parse_cold`: full parse of every fixed corpus with an empty highlight
-//!   cache, including tree-sitter highlighting for its fenced blocks.
+//!   cache, including lexer highlighting for its fenced blocks.
 //! - `parse_streaming_step`: the 200-step streaming replay of
 //!   `streaming_session_8kb.md`, plus the closed-fence cache-hit accounting the
 //!   anti-regression rule (section 8.3) requires to stay at 100 %.
@@ -12,7 +12,7 @@
 //! - `adversarial_guard`: flattening depth, the >32 KB highlight skip and the
 //!   full adversarial corpus, with IR node/span counts printed for the baseline.
 //!
-//! Run with the bundled grammars enabled:
+//! Run with the bundled lexers enabled:
 //!
 //! ```bash
 //! cargo bench -p stream-markdown-core --all-features
@@ -36,7 +36,7 @@ use support::{
 };
 
 /// `preset-common` is the language set WhaleRein ships; without it the bench
-/// still compiles and runs, it just cannot measure tree-sitter throughput.
+/// still compiles and runs, it just cannot measure lexer throughput.
 fn has_preset() -> bool {
     build_engine().registry().canonical("rust").is_some()
 }
@@ -157,7 +157,7 @@ fn bench_highlight_per_language(c: &mut Criterion) {
         };
         if registry.canonical(language).is_none() {
             eprintln!(
-                "highlight_per_language: {language} grammar not enabled in this build, skipping"
+                "highlight_per_language: {language} lexer not enabled in this build, skipping"
             );
             continue;
         }
@@ -308,10 +308,10 @@ fn bench_adversarial_guard(c: &mut Criterion) {
 
 fn benchmarks(c: &mut Criterion) {
     if has_preset() {
-        eprintln!("benchmarks: preset-common grammars enabled");
+        eprintln!("benchmarks: preset-common lexers enabled");
     } else {
         eprintln!(
-            "benchmarks: no tree-sitter grammar enabled; run with \
+            "benchmarks: no language lexer enabled; run with \
              `--features preset-common` (or `--all-features`) for highlight numbers"
         );
     }

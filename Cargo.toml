@@ -21,7 +21,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.94"
 
 [workspace.dependencies]
 whalerein-proto = { path = "proto/v1/bindings/rust" }
@@ -55,52 +55,28 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
 
-# Keep Typst/MiTeX math layout fast and free of multi-hundred-MB DWARF debuginfo in dev builds.
-[profile.dev.package.typst]
+# Keep math layout fast and free of multi-hundred-MB DWARF debuginfo in dev builds.
+[profile.dev.package.ratex-lexer]
 opt-level = 2
 debug = false
 
-[profile.dev.package.typst-layout]
+[profile.dev.package.ratex-parser]
 opt-level = 2
 debug = false
 
-[profile.dev.package.typst-eval]
+[profile.dev.package.ratex-layout]
 opt-level = 2
 debug = false
 
-[profile.dev.package.typst-library]
+[profile.dev.package.ratex-render]
 opt-level = 2
 debug = false
 
-[profile.dev.package.typst-realize]
+[profile.dev.package.ratex-font]
 opt-level = 2
 debug = false
 
-[profile.dev.package.typst-render]
-opt-level = 2
-debug = false
-
-[profile.dev.package.typst-syntax]
-opt-level = 2
-debug = false
-
-[profile.dev.package.typst-svg]
-opt-level = 2
-debug = false
-
-[profile.dev.package.typst-html]
-opt-level = 2
-debug = false
-
-[profile.dev.package.typst-utils]
-opt-level = 2
-debug = false
-
-[profile.dev.package.mitex]
-opt-level = 2
-debug = false
-
-[profile.dev.package.mitex-parser]
+[profile.dev.package.ratex-font-loader]
 opt-level = 2
 debug = false
 
@@ -108,10 +84,18 @@ debug = false
 opt-level = 2
 debug = false
 
+[profile.dev.package.ab_glyph]
+opt-level = 2
+debug = false
+
 [profile.dev.package.ttf-parser]
 opt-level = 2
 debug = false
 
-[profile.dev.package.rustybuzz]
+[profile.dev.package.fontdb]
+opt-level = 2
+debug = false
+
+[profile.dev.package.ratex-unicode-font]
 opt-level = 2
 debug = false

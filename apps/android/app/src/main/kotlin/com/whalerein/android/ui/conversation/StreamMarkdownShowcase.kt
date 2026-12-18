@@ -305,7 +305,7 @@ private object StreamMarkdownShowcaseSample {
             "",
             deepNesting(),
             "",
-            "## 17 grammars, the tsx alias and diff",
+            "## 17 languages, the tsx alias and diff",
             "",
         )
         for ((language, snippet) in languageSnippets) {
