@@ -500,4 +500,38 @@ proptest! {
         prop_assert_eq!(snap.create.status, MutationStatus::Idle);
         prop_assert_eq!(snap.fork.status, MutationStatus::Idle);
     }
+
+    #[test]
+    fn transcript_window_never_exceeds_its_budget(
+        page_sizes in prop::collection::vec(1usize..80, 1..18),
+        body_len in 0usize..6_000,
+    ) {
+        use crate::app_state::stores::conversation::{
+            WINDOW_MAX_ITEMS, WINDOW_MAX_TEXT_BYTES,
+        };
+
+        let mut store = ConversationStore::default();
+        store.open(&SessionRef::new("h1", "s1"));
+        let body = "x".repeat(body_len);
+        for (page, size) in page_sizes.iter().enumerate() {
+            let at = i64::try_from(page + 1).unwrap_or(i64::MAX);
+            let messages = (0..*size)
+                .map(|index| history_message(&format!("p{page}-m{index}"), &body, at))
+                .collect();
+            store.apply_older_page(&HistoryPage {
+                source: HistorySource::Online,
+                projection: "p".into(),
+                complete: false,
+                messages,
+                activities: Vec::new(),
+                continuation: None,
+            });
+            let snapshot = store.snapshot();
+            prop_assert!(snapshot.timeline.len() <= WINDOW_MAX_ITEMS);
+            prop_assert!(
+                store.timeline_text_bytes() <= WINDOW_MAX_TEXT_BYTES
+                    || snapshot.timeline.len() == 1
+            );
+        }
+    }
 }
