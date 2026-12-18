@@ -384,6 +384,9 @@ pub enum CatalogSelection {
 /// Checked-instance catalog shared by every authorized device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
+    /// Authority-scoped generation that advances whenever the checked set or
+    /// a checked Agent's incarnation or catalog-visible availability changes.
+    pub visibility_generation: u64,
     pub instances: Vec<CatalogInstance>,
     pub selection: CatalogSelection,
 }
@@ -505,14 +508,33 @@ pub(crate) enum NativeCallOutcome {
 }
 
 impl NativeCallOutcome {
+    /// Detail strings a transport caller turns into a richer lifecycle receipt
+    /// instead of a plain error code.
+    const LIFECYCLE_DETAILS: [&'static str; 3] = [
+        "create_workspace_not_found",
+        "create_preset_not_found",
+        "source_no_complete_turn",
+    ];
+
+    /// Rejection detail text must stay aligned with the journaled code: the
+    /// immediate reply maps the detail back to a wire `ErrorCode`, while
+    /// durable recovery maps the stored code. Keeping only the lifecycle
+    /// exceptions as literal text makes both paths select the same code.
+    fn rejected(code: RejectCode, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        if Self::LIFECYCLE_DETAILS.contains(&detail.as_str()) {
+            Self::Rejected(code, detail)
+        } else {
+            Self::Rejected(code, code.wire_code().into())
+        }
+    }
+
     fn from(outcome: crate::types::ExecutionOutcome) -> Self {
         match outcome {
             crate::types::ExecutionOutcome::Confirmed(receipt) => Self::Confirmed(
                 serde_json::to_value(receipt).unwrap_or_else(|_| serde_json::json!({})),
             ),
-            crate::types::ExecutionOutcome::Rejected { code, .. } => {
-                Self::Rejected(code, "source rejected the operation".into())
-            }
+            crate::types::ExecutionOutcome::Rejected { code, .. } => Self::rejected(code, ""),
             crate::types::ExecutionOutcome::Unknown { .. } => {
                 Self::Unknown("native outcome is uncertain".into())
             }
@@ -521,22 +543,16 @@ impl NativeCallOutcome {
 
     fn from_error(error: AdapterError) -> Self {
         match error {
-            AdapterError::Unsupported => {
-                Self::Rejected(RejectCode::Unsupported, "unsupported by source".into())
-            }
+            AdapterError::Unsupported => Self::rejected(RejectCode::Unsupported, ""),
+            AdapterError::Rejected(code) => Self::rejected(code, ""),
             AdapterError::CreateWorkspaceNotFound => {
-                Self::Rejected(RejectCode::NotFound, "create_workspace_not_found".into())
+                Self::rejected(RejectCode::NotFound, "create_workspace_not_found")
             }
             AdapterError::CreatePresetNotFound => {
-                Self::Rejected(RejectCode::NotFound, "create_preset_not_found".into())
+                Self::rejected(RejectCode::NotFound, "create_preset_not_found")
             }
-            AdapterError::AttachmentRejected(_) => {
-                Self::Rejected(RejectCode::ScopeDenied, "attachment was rejected".into())
-            }
-            AdapterError::Unauthorized => Self::Rejected(
-                RejectCode::ScopeDenied,
-                "source authorization failed".into(),
-            ),
+            AdapterError::AttachmentRejected(_) => Self::rejected(RejectCode::ScopeDenied, ""),
+            AdapterError::Unauthorized => Self::rejected(RejectCode::ScopeDenied, ""),
             AdapterError::Transport(_)
             | AdapterError::Protocol(_)
             | AdapterError::ResponseTooLarge
@@ -546,10 +562,8 @@ impl NativeCallOutcome {
 
     fn from_hub_error(error: &HubError) -> Self {
         match error {
-            HubError::InvalidRequest(_) => {
-                Self::Rejected(RejectCode::InvalidRequest, "invalid native request".into())
-            }
-            HubError::ScopeDenied => Self::Rejected(RejectCode::ScopeDenied, "scope denied".into()),
+            HubError::InvalidRequest(_) => Self::rejected(RejectCode::InvalidRequest, ""),
+            HubError::ScopeDenied => Self::rejected(RejectCode::ScopeDenied, ""),
             _ => Self::Unknown("native outcome is uncertain".into()),
         }
     }
@@ -800,6 +814,50 @@ fn duplicate_receipt(
     Ok(receipt_from_journal(row))
 }
 
+/// Rejection details that select a richer wire code or lifecycle receipt
+/// instead of only naming the rejection class. Both durable recovery and an
+/// immediate duplicate reply must preserve them.
+fn is_rich_rejection_detail(detail: &str) -> bool {
+    NativeCallOutcome::LIFECYCLE_DETAILS.contains(&detail)
+        || matches!(
+            detail,
+            "capability_missing" | "selection_required" | "instance_unavailable"
+        )
+}
+
+/// Canonical detail for a target fenced immediately before dispatch.
+///
+/// Durable recovery maps the persisted `stale_target` code to `Conflict`. A
+/// safe diagnostic suffix may follow `": "`; the canonical prefix alone
+/// selects the wire class so immediate and durable replies agree.
+pub(crate) const TARGET_CHANGED_BEFORE_DISPATCH: &str = "target_changed_before_dispatch";
+
+fn is_canonical_fence_detail(detail: &str) -> bool {
+    detail == TARGET_CHANGED_BEFORE_DISPATCH
+        || detail
+            .strip_prefix(TARGET_CHANGED_BEFORE_DISPATCH)
+            .is_some_and(|suffix| suffix.starts_with(": "))
+}
+
+/// One journaled rejection has one wire class: recovery selects it from the
+/// durable `code`, so an immediate duplicate must not fall back to legacy
+/// free-text `detail` when that detail no longer names a richer outcome.
+/// A pre-dispatch fence failure recovers its wire class from the durable `code`
+/// too, preserving canonical details (with their safe diagnostic suffix).
+fn durable_rejection_detail(row: &JournalRow) -> Option<String> {
+    let keep_detail = match row.state {
+        JournalState::Rejected => row.detail.as_deref().is_some_and(is_rich_rejection_detail),
+        JournalState::FailedBeforeDispatch => {
+            row.detail.as_deref().is_some_and(is_canonical_fence_detail)
+        }
+        _ => return row.detail.clone(),
+    };
+    if keep_detail {
+        return row.detail.clone();
+    }
+    row.code.clone().or_else(|| row.detail.clone())
+}
+
 fn receipt_from_journal(row: &JournalRow) -> OperationReceipt {
     OperationReceipt {
         operation_id: row.operation_id.clone(),
@@ -809,7 +867,7 @@ fn receipt_from_journal(row: &JournalRow) -> OperationReceipt {
             .public_session
             .as_deref()
             .and_then(|value| PublicSessionId::from_hex(value).ok()),
-        detail: row.detail.clone(),
+        detail: durable_rejection_detail(row),
         result: row
             .result
             .as_deref()
@@ -972,6 +1030,7 @@ fn valid_answer(
 fn error_kind(error: &AdapterError) -> &'static str {
     match error {
         AdapterError::CreateWorkspaceNotFound | AdapterError::CreatePresetNotFound => "not_found",
+        AdapterError::Rejected(_) => "rejected",
         AdapterError::Transport(_) => "transport",
         AdapterError::Protocol(_) => "protocol",
         AdapterError::Unsupported => "unsupported",
@@ -1680,6 +1739,7 @@ mod answer_validation_tests {
         for (error, kind) in [
             (AdapterError::CreateWorkspaceNotFound, "not_found"),
             (AdapterError::CreatePresetNotFound, "not_found"),
+            (AdapterError::Rejected(RejectCode::Conflict), "rejected"),
             (AdapterError::Transport("fixture".into()), "transport"),
             (AdapterError::Protocol("fixture".into()), "protocol"),
             (AdapterError::Unsupported, "unsupported"),

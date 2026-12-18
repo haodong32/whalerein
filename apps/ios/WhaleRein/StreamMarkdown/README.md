@@ -27,6 +27,7 @@ pasteboard and UI-test identifiers through `StreamMarkdownConfiguration`.
 | File | Responsibility |
 | --- | --- |
 | `StreamMarkdownView.swift` | Entry point. `text:` parses off the main thread and coalesces token-rate updates to ~30 Hz while `isStreaming`; `document:` renders a pre-parsed IR. |
+| `StreamMarkdownDocumentResolver.swift` | Parse request/result types plus the pure document-selection precedence (override, empty clear, committed cache hit, retained streaming prefix) used by the entry point and its unit tests. |
 | `StreamMarkdownArena.swift` | Bounds-checked arena view, recursion `visited` set, render depth limit, per-document accessibility ordinals. |
 | `InlineTextBuilder.swift` | Flattens `InlineSpan`s into `AttributedString` (bold/italic/strikethrough, code, inline math, links, breaks, footnote refs). |
 | `CodeBlockView.swift` | Header, line-number gutter, wrap/scroll toggle, >25-line fold, per-line diff tints, full-screen reader with selection, copy. |
@@ -79,6 +80,16 @@ overrides `streaming` per render.
 - Committed message bodies are cached by content key, so a scroll re-render does
   not re-parse them and an intermediate streamed document can never evict a
   committed one.
+- A cached or synchronous committed document always outranks an asynchronous
+  parse, and empty input clears the previous document instead of leaving the
+  last message on screen. A growing stream keeps its previous prefix parse
+  visible across the ~30 Hz throttle, and a large final body that ends a stream
+  keeps its last streaming prefix parse until the asynchronous committed parse
+  lands, so the message never collapses to zero height. A committed document
+  always wins once the engine cache has one.
+- A committed cache hit is already resolved by the view's first-frame path, so
+  the parse task skips the `@State` write that would re-render an identical
+  document; an asynchronous parse only stores state when the result differs.
 - A trailing open fence/math block (`is_closed == false`) renders as a live
   block; the engine's bounded highlight LRU means closed fences cost nothing on
   later steps (measured closed-fence hit rate after first close: 100 %).
@@ -88,6 +99,13 @@ overrides `streaming` per render.
 ## Accessibility
 
 - Every block/inline formula exposes the raw LaTeX as `accessibilityLabel`.
+- `<details>` summaries that contain formulas carry the same raw-LaTeX label;
+  decorative ordered/unordered list markers are hidden from VoiceOver, task
+  labels are localized, and language-less code headers announce their plain
+  text value instead of repeating the code title.
+- Allowed links on image alt text and inline math stay interactive; linked math
+  falls back to linked LaTeX text because an image-backed formula cannot carry
+  a link.
 - The host-supplied `accessibilityIdentifier` keeps the existing
   `code.copy.*`, `code.header.*`, `markdown.table.*` UI-test identifiers.
 - Dynamic Type drives fonts through `@ScaledMetric`; formula caches key on font
@@ -111,6 +129,7 @@ xcodebuild test -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
   -only-testing:WhaleReinTests/StreamMarkdownBlockTests \
   -only-testing:WhaleReinTests/StreamMarkdownInlineTests \
   -only-testing:WhaleReinTests/StreamMarkdownCodeLineLayoutTests \
+  -only-testing:WhaleReinTests/StreamMarkdownDocumentSelectionTests \
   -only-testing:WhaleReinTests/CodeHighlighterTests \
   -only-testing:WhaleReinTests/MathRendererTests \
   -only-testing:WhaleReinTests/MarkdownTableTests \
@@ -118,10 +137,12 @@ xcodebuild test -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
 ```
 
 `StreamMarkdownEngineTests`, `StreamMarkdownBlockTests`, `StreamMarkdownInlineTests`,
-`CodeHighlighterTests`, `StreamMarkdownCodeLineLayoutTests` (pure code-line layout),
-`MathRendererTests` and the migrated `MarkdownTableTests` cover parsing handoff,
-arena resolution, inline flattening, code line layout, diff tints, math fallback
-and table alignment.
+`StreamMarkdownDocumentSelectionTests` (pure document precedence, large-body
+stream-end retention and cache-hit write avoidance), `CodeHighlighterTests`,
+`StreamMarkdownCodeLineLayoutTests` (pure code-line layout), `MathRendererTests` and
+the migrated `MarkdownTableTests` cover parsing handoff, arena resolution, inline
+flattening, document precedence, code line layout, diff tints, math fallback and
+table alignment.
 
 `StreamMarkdownBenchmarkTests` is the plan section 8.2 layer 2 on-device benchmark
 suite (UniFFI parse round-trip, Rust highlighting, 100-step streaming reparse,

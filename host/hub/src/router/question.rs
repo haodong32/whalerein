@@ -318,7 +318,7 @@ impl Hub {
         answer: &BatchAnswer,
     ) -> NativeCallOutcome {
         if !attached.connection.supports_question_batches() {
-            return NativeCallOutcome::Rejected(RejectCode::Unsupported, "unsupported".into());
+            return NativeCallOutcome::rejected(RejectCode::Unsupported, "");
         }
         let Ok(public) = PublicSessionId::from_hex(&session.public_id) else {
             return NativeCallOutcome::Rejected(
@@ -419,7 +419,7 @@ impl Hub {
         {
             Ok(crate::ExecutionOutcome::Confirmed(_)) => question_outcome(&answer.batch_id, phase),
             Ok(crate::ExecutionOutcome::Rejected { code, .. }) => {
-                NativeCallOutcome::Rejected(code, code.wire_code().into())
+                NativeCallOutcome::rejected(code, "")
             }
             Ok(outcome) => NativeCallOutcome::from(outcome),
             Err(error) => NativeCallOutcome::from_error(error),
@@ -438,10 +438,7 @@ impl Hub {
         cancel: &crate::question::BatchCancel,
     ) -> NativeCallOutcome {
         if !attached.connection.supports_question_batches() {
-            return NativeCallOutcome::Rejected(
-                RejectCode::Unsupported,
-                "unsupported_capability".into(),
-            );
+            return NativeCallOutcome::rejected(RejectCode::Unsupported, "");
         }
         let Ok(public) = PublicSessionId::from_hex(&session.public_id) else {
             return NativeCallOutcome::Rejected(
@@ -462,10 +459,7 @@ impl Hub {
             return NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into());
         };
         if batch.phase != NativeQuestionPhase::Open {
-            return NativeCallOutcome::Rejected(
-                RejectCode::Unsupported,
-                "unsupported_capability".into(),
-            );
+            return NativeCallOutcome::rejected(RejectCode::Unsupported, "");
         }
         if !batch.answerable
             || batch.source_epoch != cancel.source_epoch
@@ -499,7 +493,7 @@ impl Hub {
                 question_outcome(&cancel.batch_id, QuestionAnswerPhase::Settled)
             }
             Ok(crate::ExecutionOutcome::Rejected { code, .. }) => {
-                NativeCallOutcome::Rejected(code, code.wire_code().into())
+                NativeCallOutcome::rejected(code, "")
             }
             Ok(outcome) => NativeCallOutcome::from(outcome),
             Err(error) => NativeCallOutcome::from_error(error),

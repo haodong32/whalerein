@@ -66,6 +66,7 @@ struct RootView: View {
             await runtime.start()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            // The runtime owns the transition task and its background assertion.
             runtime.scenePhaseDidChange(AppScenePhase(phase))
         }
         .developerShake(runtime: runtime)
@@ -132,8 +133,8 @@ struct RootView: View {
                 SessionCreateView(
                     hostId: hostId,
                     bridge: bridge,
-                    openConversation: { row in
-                        app.openConversation(hostId: row.hostId, session: row)
+                    openConversation: { hostId, sessionId in
+                        app.openConversation(hostId: hostId, sessionId: sessionId)
                     }
                 )
                 .modifier(runtimeContextMarker)
@@ -170,25 +171,6 @@ struct RootView: View {
             Button(L10n.commonDone.key, role: .cancel) { }
         }
         #endif
-    }
-
-    private var runtimeContextMarker: RuntimeContextMarker {
-        RuntimeContextMarker(
-            environment: app.activeInstance?.environment,
-            isFixture: runtime.environment.usesFixtures,
-            hidesDeveloperStatus: developerStatusHidden
-        )
-    }
-
-    private var serviceSelection: ServiceSelectionContext {
-        runtime.serviceSelectionContext
-    }
-
-    private func sheet(_ route: AppRoute) -> Binding<Bool> {
-        Binding(
-            get: { canPresentRootSheet(route) },
-            set: { updateRootSheet(route, presented: $0) }
-        )
     }
 
     @ViewBuilder
@@ -252,6 +234,9 @@ struct RootView: View {
                     onRefresh: { await app.refreshSwitcher() },
                     onSelectHost: { await app.selectHostInSwitcher($0) },
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
+                    onOpenSession: { hostId, sessionId in
+                        app.openConversation(hostId: hostId, sessionId: sessionId)
+                    },
                     onDetails: { management = .details(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,

@@ -1818,7 +1818,19 @@
                   "type": "GetRuntimeSnapshot",
                   "id": 360
                 }
-              }
+              },
+              "reserved": [
+                [
+                  321,
+                  321
+                ],
+                [
+                  322,
+                  322
+                ],
+                "pull_attachment",
+                "close_attachment"
+              ]
             },
             "ResponsePayload": {
               "oneofs": {
@@ -1966,7 +1978,19 @@
                   "type": "string",
                   "id": 9
                 }
-              }
+              },
+              "reserved": [
+                [
+                  321,
+                  321
+                ],
+                [
+                  322,
+                  322
+                ],
+                "attachment_part",
+                "close_attachment_result"
+              ]
             },
             "GetHostCapabilities": {
               "fields": {

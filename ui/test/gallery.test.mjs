@@ -606,6 +606,301 @@ test('AC-01.inputs combobox, date pickers and file upload expose their states', 
   }
 });
 
+test('AC-01.date-labels date components expose the supplied label as the calendar name', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Calendar');
+    assert.equal(
+      await page.getByRole('application').getAttribute('aria-label'),
+      'Choose date May 2026',
+      'Calendar ignored its label'
+    );
+
+    await visit(page, 'RangeCalendar');
+    assert.equal(
+      await page.getByRole('application').getAttribute('aria-label'),
+      'Choose range May 2026',
+      'RangeCalendar ignored its label'
+    );
+
+    await visit(page, 'DatePicker');
+    await page.getByRole('button', { name: 'Start date', exact: true }).click();
+    await page.locator('.wr-date-popover').waitFor({ state: 'visible' });
+    assert.equal(
+      await page.getByRole('application').getAttribute('aria-label'),
+      'Start date May 2026',
+      'DatePicker ignored its label'
+    );
+    await page.keyboard.press('Escape');
+
+    await visit(page, 'DateRangePicker');
+    await page.getByRole('button', { name: 'Date range', exact: true }).click();
+    await page.locator('.wr-date-popover').waitFor({ state: 'visible' });
+    assert.equal(
+      await page.getByRole('application').getAttribute('aria-label'),
+      'Date range May 2026',
+      'DateRangePicker ignored its label'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.combobox-value Combobox displays its value and restores the selected label when closed', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Combobox');
+    const assigned = page.getByRole('combobox', { name: 'Assigned workspace' });
+    assert.equal(
+      await assigned.inputValue(),
+      'Design team',
+      'Combobox did not display the initial value label'
+    );
+
+    const find = page.getByRole('combobox', { name: 'Find workspace' });
+    await find.click();
+    await page.keyboard.type('missing');
+    await page.getByText('No matching workspace').waitFor();
+    await page.keyboard.press('Escape');
+    await eventually(
+      async () => (await find.inputValue()) === '',
+      'Combobox kept unmatched filter text after closing'
+    );
+
+    await find.click();
+    await page.keyboard.type('team');
+    await page.getByRole('option', { name: 'Design team' }).waitFor();
+    await page.keyboard.press('Enter');
+    await eventually(
+      async () => (await find.inputValue()) === 'Design team',
+      'Combobox did not show the selected label'
+    );
+
+    await find.click();
+    await page.keyboard.type('zzz');
+    await page.keyboard.press('Escape');
+    await eventually(
+      async () => (await find.inputValue()) === 'Design team',
+      'Combobox did not restore the selected label after closing'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-range-labels DateRangePicker exposes distinct start and end input labels', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'DateRangePicker');
+    const range = page.getByRole('group', { name: 'Date range', exact: true });
+    await range.waitFor();
+    const start = range.getByRole('group', { name: 'Start date', exact: true });
+    const end = range.getByRole('group', { name: 'End date', exact: true });
+    await start.waitFor();
+    await end.waitFor();
+    const parts = ['month', 'day', 'year'];
+    for (const part of parts) {
+      await start.getByRole('spinbutton', { name: `${part}, Start date`, exact: true }).waitFor();
+      await end.getByRole('spinbutton', { name: `${part}, End date`, exact: true }).waitFor();
+    }
+    assert.equal(
+      await start.getByRole('spinbutton').count(),
+      parts.length,
+      'Start date did not expose its three segments'
+    );
+    assert.equal(
+      await end.getByRole('spinbutton').count(),
+      parts.length,
+      'End date did not expose its three segments'
+    );
+    assert.equal(
+      await range.getByRole('spinbutton', { name: /Date range$/ }).count(),
+      0,
+      'DateRangePicker segments were labelled with only the group label'
+    );
+    assert.equal(
+      await range.locator('[role="presentation"][aria-label]').count(),
+      0,
+      'DateRangePicker kept its start and end labels on presentation wrappers'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-notice-form Notice dismiss button does not submit a consumer form', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Form');
+    const form = page.locator('form.form-review');
+    const submissions = page.getByTestId('form-submissions');
+    assert.equal(await submissions.textContent(), '0', 'The form fixture already submitted');
+
+    const dismiss = form.getByRole('button', { name: 'Dismiss notice' });
+    const dismissType = await dismiss.getAttribute('type');
+    await dismiss.click();
+    await page.waitForTimeout(100);
+    assert.equal(
+      await submissions.textContent(),
+      '0',
+      'Notice dismiss submitted its consumer form'
+    );
+    assert.equal(dismissType, 'button', 'Notice dismiss button is missing type="button"');
+    await form.getByText('Notice dismissal requested.').waitFor();
+
+    await form.getByRole('button', { name: 'Submit form' }).click();
+    await eventually(
+      async () => (await submissions.textContent()) === '1',
+      'The form submit control did not submit'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-upload-form FileUpload remove button does not submit a consumer form', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'Form');
+    const form = page.locator('form.form-review');
+    const submissions = page.getByTestId('form-submissions');
+    assert.equal(await submissions.textContent(), '0', 'The form fixture already submitted');
+
+    await form.locator('input[type="file"]').setInputFiles({
+      name: 'workspace.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from('fixture')
+    });
+    await form.getByText('workspace.pdf').waitFor();
+    const clear = form.getByRole('button', { name: 'Clear files' });
+    const clearType = await clear.getAttribute('type');
+    // Programmatic activation keeps the form's default submission observable:
+    // a pointer click clears the list and unmounts the button before the form's
+    // default action runs, which would hide a missing type="button".
+    await clear.evaluate((button) => button.click());
+    await page.waitForTimeout(100);
+    assert.equal(
+      await submissions.textContent(),
+      '0',
+      'FileUpload remove submitted its consumer form'
+    );
+    assert.equal(clearType, 'button', 'FileUpload remove button is missing type="button"');
+    await eventually(
+      async () => (await form.getByText('workspace.pdf').count()) === 0,
+      'FileUpload did not clear the selected file'
+    );
+
+    await form.getByRole('button', { name: 'Submit form' }).click();
+    await eventually(
+      async () => (await submissions.textContent()) === '1',
+      'The form submit control did not submit'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.controls-pin-once PinInput announces the code once through its textbox', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'PinInput');
+    const cells = page.locator('[data-pin-input-cell]');
+    const cellCount = await cells.count();
+    assert.ok(cellCount >= 18, 'PinInput did not render its cells');
+    assert.deepEqual(
+      await cells.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-hidden'))),
+      Array.from({ length: cellCount }, () => 'true'),
+      'PinInput cells are exposed to assistive technology'
+    );
+
+    const partialRoot = page.locator('[data-pin-input-root]:has(input[aria-label="Partial code"])');
+    const partialSnapshot = await partialRoot.ariaSnapshot();
+    assert.match(partialSnapshot, /textbox "Partial code": "24"/);
+    assert.doesNotMatch(
+      partialSnapshot,
+      /(^|\n)- text: 2 4(\n|$)/,
+      'PinInput exposed its digits as static text as well as the input value'
+    );
+    assert.equal(
+      await page.getByRole('textbox', { name: 'Partial code' }).inputValue(),
+      '24',
+      'PinInput lost the value of its textbox'
+    );
+
+    const disabledRoot = page.locator(
+      '[data-pin-input-root]:has(input[aria-label="Unavailable code"])'
+    );
+    const disabledSnapshot = await disabledRoot.ariaSnapshot();
+    assert.match(disabledSnapshot, /textbox "Unavailable code" \[disabled\]: "248130"/);
+    assert.doesNotMatch(
+      disabledSnapshot,
+      /(^|\n)- text: 2 4 8 1 3 0(\n|$)/,
+      'Disabled PinInput exposed its digits as static text'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('AC-01.alert-dialog-busy AlertDialog keeps focus inside and blocks cancellation while busy', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 900 }
+  });
+  try {
+    await visit(page, 'AlertDialog');
+    await page.getByRole('button', { name: 'Open alert dialog' }).click();
+    const dialog = page.getByRole('alertdialog');
+    await dialog.waitFor({ state: 'visible' });
+    const focusIsInsideDialog = () =>
+      page.evaluate(() => {
+        const active = document.activeElement;
+        return active instanceof HTMLElement && active.closest('[role="alertdialog"]') !== null;
+      });
+    await eventually(focusIsInsideDialog, 'AlertDialog did not move focus inside on open');
+
+    await page.getByRole('button', { name: 'Remove Device' }).click();
+    await page.getByRole('button', { name: 'Removing…' }).waitFor({ state: 'visible' });
+    await page.waitForTimeout(100);
+    assert.equal(await focusIsInsideDialog(), true, 'AlertDialog lost focus while busy');
+    const cancel = page.getByRole('button', { name: 'Cancel' });
+    assert.equal(
+      await cancel.getAttribute('aria-disabled'),
+      'true',
+      'busy AlertDialog did not expose Cancel as disabled'
+    );
+
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(150);
+    assert.equal(
+      await dialog.isVisible(),
+      true,
+      'busy AlertDialog closed when Cancel was activated'
+    );
+    await cancel.evaluate((element) => element.click());
+    await page.waitForTimeout(150);
+    assert.equal(await dialog.isVisible(), true, 'busy AlertDialog closed when Cancel was clicked');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    assert.equal(await dialog.isVisible(), true, 'busy AlertDialog closed on Escape');
+    await page.keyboard.press('Tab');
+    assert.equal(await focusIsInsideDialog(), true, 'Tab moved focus out of the busy AlertDialog');
+  } finally {
+    await context.close();
+  }
+});
+
 test('AC-01.toasts success, error and loading toasts render and dismiss', async () => {
   const { context, page } = await openPage(harness.browser, {
     viewport: { width: 1280, height: 900 }

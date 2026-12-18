@@ -370,7 +370,10 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 			return payload.ErrForbidden
 		}
 	}
-	if scope.RequestID != "" && object.RequestID != "" && scope.RequestID != object.RequestID {
+	// A scope that names a parent request requires the object to be bound to
+	// that exact request. An object reserved without a parent (empty object
+	// RequestID) must not satisfy a request-scoped result reference check.
+	if scope.RequestID != "" && scope.RequestID != object.RequestID {
 		return payload.ErrForbidden
 	}
 	if object.GrantGeneration == nil || object.RevocationGeneration == nil || object.DeviceRevocationGeneration == nil {

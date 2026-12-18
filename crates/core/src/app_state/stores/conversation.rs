@@ -20,6 +20,7 @@ use crate::app_state::snapshot::{
     QueueItemAction, QueueItemView, QueueView, QuotaState, SessionRef, TimelineItem, WaitPhase,
     WaitView, WatchView,
 };
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
     apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
     prepend_history, reconcile_optimistic, replace_history, text_of,
@@ -95,6 +96,8 @@ pub(crate) struct ConversationStore {
     queue: Option<QueueView>,
     queue_status: LoadStatus,
     queue_error: Option<AppError>,
+    /// Scopes concurrent queue refreshes so only the newest response applies.
+    queue_fence: OpFence,
     approvals: Vec<ApprovalInfo>,
     questions: QuestionView,
     command: AppCommandView,
@@ -128,6 +131,7 @@ impl Default for ConversationStore {
             queue: None,
             queue_status: LoadStatus::Idle,
             queue_error: None,
+            queue_fence: OpFence::default(),
             approvals: Vec::new(),
             questions: QuestionView::loading(),
             command: AppCommandView::default(),
@@ -332,6 +336,60 @@ impl ConversationStore {
             .is_some_and(|index| self.sends[index].state == SendState::Queued)
     }
 
+    /// Whether a control receipt can still settle this submission. A submission
+    /// whose user message was committed live is already `Settled` and has
+    /// handed ownership of the turn to the Host, but its receipt still owns the
+    /// command banner and any deferred interrupt. Only a locally failed or
+    /// rejected entry is final.
+    pub(crate) fn accepts_send_receipt(&self, client_id: &str) -> bool {
+        self.send_index(client_id).is_some_and(|index| {
+            !matches!(
+                self.sends[index].state,
+                SendState::Failed | SendState::Rejected
+            )
+        })
+    }
+
+    /// Converge a submission whose command-lane reply failed after the live
+    /// event lane had already reconciled its committed user message.
+    ///
+    /// The Host committed the submission (the live commit is the proof), so a
+    /// transport error or timeout on the send RPC is not a send failure: the
+    /// tracked send is already `Settled`, and the deferred interrupt still
+    /// belongs to it. Returns `Some(should_interrupt)` when the live proof
+    /// exists, and `None` when the submission is genuinely still unconfirmed
+    /// so the caller reports the original failure.
+    pub(crate) fn converge_send_after_live_commit(&mut self, client_id: &str) -> Option<bool> {
+        let index = self.send_index(client_id)?;
+        if !matches!(
+            self.sends[index].state,
+            SendState::Settled | SendState::Accepted
+        ) {
+            return None;
+        }
+        let should_interrupt = std::mem::take(&mut self.sends[index].interrupt_after_send);
+        let operation_id = self.sends[index].operation_id.clone();
+        let delivery = Some(self.sends[index].delivery);
+        self.sends[index].optimistic = false;
+        // Only the newest submission may revise the session-wide banner. A
+        // late failure for an older send must not overwrite a newer outcome.
+        if self.is_newest_submission(client_id)
+            && self.command.status == AppCommandStatus::Submitted
+        {
+            self.command = AppCommandView {
+                status: AppCommandStatus::Settled,
+                command_id: self.command.command_id.clone(),
+                request_id: operation_id.or_else(|| self.command.request_id.clone()),
+                message_id: self.command.message_id.clone(),
+                delivery: delivery.or(self.command.delivery),
+                error: None,
+                reply_error: None,
+            };
+        }
+        self.bump();
+        Some(should_interrupt)
+    }
+
     pub(crate) fn open(&mut self, session: &SessionRef) {
         self.open_generation = self.open_generation.wrapping_add(1);
         self.session = Some(session.clone());
@@ -351,6 +409,7 @@ impl ConversationStore {
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
+        self.queue_fence.invalidate();
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
@@ -885,7 +944,15 @@ impl ConversationStore {
 
     // -- queue --------------------------------------------------------------
 
-    pub(crate) fn apply_queue(&mut self, queue: &PendingQueue) {
+    /// Apply one queue response only while its refresh token is still current.
+    ///
+    /// Two queue readers can overlap (an event-driven refresh and an explicit
+    /// one, or two taps). An older response completing last must not roll the
+    /// queue, its running state or its counts back over a newer response.
+    pub(crate) fn apply_queue(&mut self, token: OpToken, queue: &PendingQueue) {
+        if !self.queue_fence.accepts(token) {
+            return;
+        }
         if queue.available {
             if queue.running {
                 self.turn.host_running = true;
@@ -903,13 +970,20 @@ impl ConversationStore {
         self.bump();
     }
 
-    pub(crate) fn begin_queue(&mut self) {
+    /// Start one queue refresh and return its fence token.
+    pub(crate) fn begin_queue(&mut self) -> OpToken {
+        let token = self.queue_fence.begin();
         self.queue_status = LoadStatus::Loading;
         self.queue_error = None;
         self.bump();
+        token
     }
 
-    pub(crate) fn fail_queue(&mut self, error: AppError) {
+    /// Record a refresh failure only while its token is still current.
+    pub(crate) fn fail_queue(&mut self, token: OpToken, error: AppError) {
+        if !self.queue_fence.accepts(token) {
+            return;
+        }
         self.queue_status = LoadStatus::Failed;
         self.queue_error = Some(error);
         self.bump();
@@ -1451,6 +1525,7 @@ impl ConversationStore {
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
+        self.queue_fence.invalidate();
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
@@ -2130,36 +2205,39 @@ mod tests {
     #[test]
     fn queue_projection_flattens_blocks_and_actions() {
         let mut store = opened();
-        store.begin_queue();
+        let token = store.begin_queue();
         assert_eq!(store.snapshot().queue_status, LoadStatus::Loading);
-        store.apply_queue(&PendingQueue {
-            session_id: "session".into(),
-            available: true,
-            running: true,
-            items: vec![PendingQueueItem {
-                item_id: "item".into(),
-                placement: "QUEUE_PLACEMENT_BACK".into(),
-                delivery_id: Some("d".into()),
-                blocks: vec![
-                    PendingQueueBlock::Text {
-                        text: "hello".into(),
-                    },
-                    PendingQueueBlock::Attachment {
-                        media_type: "image/png".into(),
-                        name: "a.png".into(),
-                        size: 3,
-                        available: true,
-                    },
-                    PendingQueueBlock::Unavailable,
-                ],
-                actions: vec![
-                    "QUEUE_ACTION_EDIT".into(),
-                    "QUEUE_ACTION_REMOVE".into(),
-                    "QUEUE_ACTION_PROMOTE".into(),
-                    "OTHER".into(),
-                ],
-            }],
-        });
+        store.apply_queue(
+            token,
+            &PendingQueue {
+                session_id: "session".into(),
+                available: true,
+                running: true,
+                items: vec![PendingQueueItem {
+                    item_id: "item".into(),
+                    placement: "QUEUE_PLACEMENT_BACK".into(),
+                    delivery_id: Some("d".into()),
+                    blocks: vec![
+                        PendingQueueBlock::Text {
+                            text: "hello".into(),
+                        },
+                        PendingQueueBlock::Attachment {
+                            media_type: "image/png".into(),
+                            name: "a.png".into(),
+                            size: 3,
+                            available: true,
+                        },
+                        PendingQueueBlock::Unavailable,
+                    ],
+                    actions: vec![
+                        "QUEUE_ACTION_EDIT".into(),
+                        "QUEUE_ACTION_REMOVE".into(),
+                        "QUEUE_ACTION_PROMOTE".into(),
+                        "OTHER".into(),
+                    ],
+                }],
+            },
+        );
         let snapshot = store.snapshot();
         assert!(store.queue_available());
         let queue = snapshot.queue.expect("queue");
@@ -2175,9 +2253,99 @@ mod tests {
                 QueueItemAction::Promote
             ]
         );
-        store.begin_queue();
-        store.fail_queue(AppError::from_code("conflict"));
+        let token = store.begin_queue();
+        store.fail_queue(token, AppError::from_code("conflict"));
         assert!(store.snapshot().queue_error.is_some());
+    }
+
+    #[test]
+    fn a_stale_queue_refresh_token_cannot_overwrite_the_newest_queue() {
+        let mut store = opened();
+        let stale = store.begin_queue();
+        let newest = store.begin_queue();
+        store.apply_queue(
+            newest,
+            &PendingQueue {
+                session_id: "session".into(),
+                available: true,
+                running: false,
+                items: vec![PendingQueueItem {
+                    item_id: "new".into(),
+                    placement: "QUEUE_PLACEMENT_BACK".into(),
+                    delivery_id: None,
+                    blocks: vec![PendingQueueBlock::Text { text: "new".into() }],
+                    actions: Vec::new(),
+                }],
+            },
+        );
+        assert_eq!(
+            store.snapshot().queue.as_ref().expect("queue").items[0].text,
+            "new"
+        );
+        // The stale response and its failure both arrive last.
+        store.apply_queue(
+            stale,
+            &PendingQueue {
+                session_id: "session".into(),
+                available: true,
+                running: false,
+                items: vec![PendingQueueItem {
+                    item_id: "old".into(),
+                    placement: "QUEUE_PLACEMENT_BACK".into(),
+                    delivery_id: None,
+                    blocks: vec![PendingQueueBlock::Text { text: "old".into() }],
+                    actions: Vec::new(),
+                }],
+            },
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.queue.expect("queue").items[0].text, "new");
+        assert_eq!(snapshot.queue_status, LoadStatus::Ready);
+        store.fail_queue(stale, AppError::from_code("timeout"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.queue_status, LoadStatus::Ready);
+        assert!(snapshot.queue_error.is_none());
+    }
+
+    #[test]
+    fn a_failed_send_rpc_after_a_live_commit_converges_and_keeps_the_deferred_interrupt() {
+        let mut store = opened();
+        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        // The user taps stop before the send RPC answers: the interrupt defers.
+        assert!(!store.request_interrupt());
+        // The Host commits the user message live before the RPC errors out.
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m-user", "hello", MessageRole::User, 11),
+            origin: None,
+            preview_prefix: None,
+        }));
+        assert_eq!(
+            store.converge_send_after_live_commit(&client_id),
+            Some(true),
+            "a live-committed send converges and still owns the deferred interrupt"
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert!(!snapshot
+            .timeline
+            .iter()
+            .any(|item| item.state == ItemState::Pending));
+        // The deferred interrupt is consumed once.
+        assert_eq!(
+            store.converge_send_after_live_commit(&client_id),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_send_rpc_failure_still_reports_the_failure() {
+        let mut store = opened();
+        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        assert_eq!(
+            store.converge_send_after_live_commit(&client_id),
+            None,
+            "without live proof the caller must report the original failure"
+        );
     }
 
     #[test]
@@ -2987,7 +3155,8 @@ mod tests {
             true,
         );
         assert!(store.set_delivery(AppDeliveryChoice::Queue));
-        store.fail_queue(AppError::from_code("host_offline"));
+        let token = store.begin_queue();
+        store.fail_queue(token, AppError::from_code("host_offline"));
         store.close();
         let snapshot = store.snapshot();
         assert!(store.selected_delivery.is_none());
@@ -3084,12 +3253,16 @@ mod tests {
         assert!(!store.snapshot().running);
         assert!(!store.snapshot().composer.can_interrupt);
 
-        store.apply_queue(&PendingQueue {
-            session_id: "session".into(),
-            available: true,
-            running: true,
-            items: Vec::new(),
-        });
+        let token = store.begin_queue();
+        store.apply_queue(
+            token,
+            &PendingQueue {
+                session_id: "session".into(),
+                available: true,
+                running: true,
+                items: Vec::new(),
+            },
+        );
         assert!(store.snapshot().running);
         assert!(store.snapshot().composer.can_interrupt);
     }

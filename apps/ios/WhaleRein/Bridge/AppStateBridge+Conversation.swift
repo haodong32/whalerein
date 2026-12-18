@@ -84,6 +84,7 @@ extension AppStateBridge {
                 self.draftText = self.conversation?.draft ?? ""
             }
             self.selectedDelivery = self.conversation?.delivery.selected ?? self.conversation?.delivery.defaultChoice
+            await self.refreshHiddenOpenSessionDetails()
         }
         conversationLifecycleTask = task
         return task
@@ -93,16 +94,36 @@ extension AppStateBridge {
         await startOpeningConversation(hostId: hostId, sessionId: sessionId, title: title).value
     }
 
-    func pauseConversation() {
+    /// Background suspension: cancel the pending debounce, persist the open
+    /// draft and stop the Core watch. The scene transition awaits this inside
+    /// its bounded OS background assertion, so the draft reaches Core and the
+    /// watch stops before the assertion ends, and a foreground resume
+    /// reconnects only after the watch has actually stopped. iOS bounds the
+    /// assertion window; a 60-second Core dispatch can outlive it and be cut
+    /// off if the process is suspended.
+    ///
+    /// The pause joins the serial conversation lifecycle: an in-flight open or
+    /// close settles first, so a pause dispatch can never run ahead of
+    /// `OpenConversation` and leave Core paused before the open starts its
+    /// watch. Conversely a newer open/close cancels this pause before its
+    /// dispatch, so a replacement never runs after the pause.
+    func pauseConversation() async {
         draftSaveTask?.cancel()
         draftSaveTask = nil
         resetLivePreview()
-        flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
-        Task { [weak self] in
-            guard let self else { return }
+        let previous = conversationLifecycleTask
+        let task = Task { [weak self] in
+            // Wait for (never cancel) the in-flight lifecycle action: the pause
+            // must observe its settled conversation before stopping the watch.
+            await previous?.value
+            guard let self, !Task.isCancelled else { return }
+            await self.flushCurrentDraftAndWait(nextHostId: nil, nextSessionId: nil)
+            guard !Task.isCancelled else { return }
             try? await self.dispatch(.pauseConversation)
             self.refresh(.conversation)
         }
+        conversationLifecycleTask = task
+        await task.value
     }
 
     func reconnectConversation() async {
@@ -157,18 +178,35 @@ extension AppStateBridge {
         }
     }
 
-    private func flushCurrentDraftIfNeeded(nextHostId: String?, nextSessionId: String?) {
+    private func pendingDraftFlush(nextHostId: String?, nextSessionId: String?) -> AppAction? {
         let hostId = openHostId
         let sessionId = openSessionId
-        guard !hostId.isEmpty, !sessionId.isEmpty else { return }
-        if hostId == nextHostId && sessionId == nextSessionId { return }
+        guard !hostId.isEmpty, !sessionId.isEmpty else { return nil }
+        if hostId == nextHostId && sessionId == nextSessionId { return nil }
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
         let text = draftText
-        if text.isEmpty {
-            dispatchIgnoringFailure(.clearDraft(session: ref))
-        } else {
-            dispatchIgnoringFailure(.saveDraft(session: ref, text: text))
-        }
+        return text.isEmpty
+            ? .clearDraft(session: ref)
+            : .saveDraft(session: ref, text: text)
+    }
+
+    private func flushCurrentDraftIfNeeded(nextHostId: String?, nextSessionId: String?) {
+        guard let action = pendingDraftFlush(
+            nextHostId: nextHostId,
+            nextSessionId: nextSessionId
+        ) else { return }
+        dispatchIgnoringFailure(action)
+    }
+
+    /// Awaiting draft flush for background suspension. The write must be
+    /// durable before the ordered transition ends its bounded background
+    /// assertion.
+    private func flushCurrentDraftAndWait(nextHostId: String?, nextSessionId: String?) async {
+        guard let action = pendingDraftFlush(
+            nextHostId: nextHostId,
+            nextSessionId: nextSessionId
+        ) else { return }
+        await dispatchQuietly(action)
     }
 
     /// Send the current draft with an explicit delivery choice. The choice is

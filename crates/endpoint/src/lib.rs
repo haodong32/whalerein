@@ -11,6 +11,7 @@
 //! - origin parsing/canonicalization,
 //! - the HTTPS-or-loopback-HTTP policy, credential rejection and explicit
 //!   port-0 rejection,
+//! - the loopback-only plaintext rule shared by HTTP and WebSocket endpoints,
 //! - deterministic endpoint joining and origin/WebSocket-endpoint equality.
 //!
 //! Callers keep their scope rules (which loopback hosts are enabled, whether
@@ -29,7 +30,8 @@ pub enum LoopbackHttp {
     Forbidden,
     /// Plain HTTP only for `127.0.0.1`.
     AddressOnly,
-    /// Plain HTTP for `127.0.0.1`, `localhost` and `[::1]`.
+    /// Plain HTTP for every IPv4 loopback address (`127.0.0.0/8`), `localhost`
+    /// and `[::1]`.
     Aliases,
 }
 
@@ -47,7 +49,8 @@ impl LoopbackHttp {
 /// Why an endpoint value was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointError {
-    /// The value has no non-empty `scheme://` prefix.
+    /// The value has no leading non-empty `scheme://` prefix with a valid
+    /// scheme.
     MissingScheme,
     /// The authority after `scheme://` is empty, starts with `:` or contains a
     /// backslash or control/whitespace character.
@@ -63,7 +66,8 @@ pub enum EndpointError {
     InvalidPort,
     /// The parsed URL has no host or cannot be a base URL.
     MissingHost,
-    /// The scheme is not HTTPS and plain HTTP is not allowed for the host.
+    /// The scheme is not HTTPS/wss and plaintext HTTP/WebSocket is not allowed
+    /// for the host.
     Insecure,
     /// The URL carries an explicit port 0.
     ZeroPort,
@@ -73,9 +77,21 @@ pub enum EndpointError {
     UnsupportedScheme,
 }
 
-/// Whether `host` is one of the loopback aliases a local fixture may accept.
+/// Whether `host` is one of the loopback hosts the plaintext policies accept.
+///
+/// The loopback policy is deliberately the whole IPv4 loopback range
+/// `127.0.0.0/8` plus the `localhost` and `[::1]` aliases. Every
+/// `127.0.0.0/8` address is routed locally by the kernel, so it is as private
+/// as `127.0.0.1`; the transport benchmark depends on distinct addresses
+/// inside that range (`127.0.0.2` for the Host link and `127.0.0.3` for the
+/// Client link) so it can shape the two links independently. A name such as
+/// `127.0.0.1.evil.example` is a domain rather than an address and stays
+/// outside the policy.
 pub fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    matches!(host, "localhost" | "::1" | "[::1]")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Whether `value` contains a control character or any whitespace.
@@ -95,11 +111,22 @@ pub fn contains_control_or_whitespace(value: &str) -> bool {
 /// schemes, so a malformed raw value would silently become a different
 /// endpoint. Credentials are refused here too: no Cloud origin, WebSocket
 /// endpoint or pairing endpoint may carry userinfo.
+///
+/// The `scheme://` delimiter must lead the value. A `://` inside a later
+/// path, query or fragment cannot stand in for the prefix: otherwise this
+/// check would inspect one authority while `Url::parse` resolves another.
 pub fn explicit_authority(value: &str) -> Result<(), EndpointError> {
     let Some((scheme, rest)) = value.split_once("://") else {
         return Err(EndpointError::MissingScheme);
     };
-    if scheme.is_empty() {
+    let Some((first, tail)) = scheme.as_bytes().split_first() else {
+        return Err(EndpointError::MissingScheme);
+    };
+    if !first.is_ascii_alphabetic()
+        || !tail
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
         return Err(EndpointError::MissingScheme);
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -230,12 +257,17 @@ pub fn parse_origin(value: &str) -> Result<Url, EndpointError> {
 /// Parse one `ws://` or `wss://` endpoint without rewriting its path.
 ///
 /// This is the grammar an Access relay URL must satisfy; callers that derive
-/// the endpoint themselves use [`normalized_websocket_url`].
+/// the endpoint themselves use [`normalized_websocket_url`]. Plaintext `ws://`
+/// follows the loopback rule of plain HTTP: only the
+/// [`LoopbackHttp::Aliases`] hosts may be named, everything else must use
+/// `wss://`.
 pub fn parse_websocket_url(value: &str) -> Result<Url, EndpointError> {
     let url = parse_raw(value)?;
     validate_http_url(&url)?;
     match url.scheme() {
-        "ws" | "wss" => Ok(url),
+        "wss" => Ok(url),
+        "ws" if allows_plaintext_websocket(&url) => Ok(url),
+        "ws" => Err(EndpointError::Insecure),
         _ => Err(EndpointError::UnsupportedScheme),
     }
 }
@@ -243,7 +275,10 @@ pub fn parse_websocket_url(value: &str) -> Result<Url, EndpointError> {
 /// Parse one WebSocket endpoint and normalize it to the canonical form.
 ///
 /// `ws`/`wss` are kept and `http`/`https` map to `ws`/`wss`; the path is always
-/// [`WS_PATH`] and any query or fragment is dropped.
+/// [`WS_PATH`] and any query or fragment is dropped. A plaintext spelling is
+/// accepted only for the loopback hosts allowed by [`LoopbackHttp::Aliases`]:
+/// a non-loopback `ws`/`http` endpoint carries credentials and frames in the
+/// clear and is rejected.
 pub fn normalized_websocket_url(value: &str) -> Result<Url, EndpointError> {
     let url = parse_raw(value)?;
     validate_http_url(&url)?;
@@ -252,10 +287,18 @@ pub fn normalized_websocket_url(value: &str) -> Result<Url, EndpointError> {
         "ws" | "http" => "ws",
         _ => return Err(EndpointError::UnsupportedScheme),
     };
+    if scheme == "ws" && !allows_plaintext_websocket(&url) {
+        return Err(EndpointError::Insecure);
+    }
     normalize_websocket_endpoint(url, scheme)
 }
 
 /// Derive the WebSocket endpoint that shares an Access origin's host and port.
+///
+/// A plaintext Access origin only derives a plaintext endpoint for the
+/// loopback hosts allowed by [`LoopbackHttp::Aliases`]; a non-loopback
+/// plaintext origin is rejected because its derived endpoint would carry the
+/// transport credential in the clear.
 pub fn websocket_from_access(value: &str) -> Result<Url, EndpointError> {
     let url = parse_raw(value)?;
     validate_http_url(&url)?;
@@ -264,7 +307,20 @@ pub fn websocket_from_access(value: &str) -> Result<Url, EndpointError> {
         "http" => "ws",
         _ => return Err(EndpointError::UnsupportedScheme),
     };
+    if scheme == "ws" && !allows_plaintext_websocket(&url) {
+        return Err(EndpointError::Insecure);
+    }
     normalize_websocket_endpoint(url, scheme)
+}
+
+/// Whether plaintext `ws://` is accepted for the parsed endpoint.
+///
+/// Plaintext WebSocket mirrors the plain-HTTP rule: credentials and frames must
+/// not cross a network in the clear, so only loopback hosts are allowed. The
+/// accepted set is [`LoopbackHttp::Aliases`], the same policy the persisted
+/// Access origin and the invitation parser use.
+fn allows_plaintext_websocket(url: &Url) -> bool {
+    LoopbackHttp::Aliases.allows(url.host_str().unwrap_or_default())
 }
 
 fn normalize_websocket_endpoint(mut url: Url, scheme: &str) -> Result<Url, EndpointError> {
@@ -279,12 +335,54 @@ fn normalize_websocket_endpoint(mut url: Url, scheme: &str) -> Result<Url, Endpo
 ///
 /// Scheme, host and port are compared, so a missing trailing slash, a default
 /// port or a different host case is not a different origin. A path-bearing
-/// Access base stays the same origin as the route that advertises it. Values
-/// that do not parse fall back to a trailing-slash string comparison.
+/// Access base stays the same origin as the route that advertises it.
+///
+/// Both raw values are validated here instead of trusting a caller to have
+/// done it: userinfo, a backslash-ambiguous authority and an empty or unusable
+/// port are not the same origin as anything, including an identical spelling.
+/// Any invalid input returns `false` rather than falling back to string
+/// equality.
 pub fn same_origin(left: &str, right: &str) -> bool {
-    match (Url::parse(left), Url::parse(right)) {
-        (Ok(left), Ok(right)) => same_parsed_origin(&left, &right),
-        _ => left.trim_end_matches('/') == right.trim_end_matches('/'),
+    match (comparable_origin(left), comparable_origin(right)) {
+        (Some(left), Some(right)) => same_parsed_origin(&left, &right),
+        _ => false,
+    }
+}
+
+fn comparable_origin(value: &str) -> Option<Url> {
+    let url = comparable_endpoint(value)?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// Parse one raw endpoint for identity comparison.
+///
+/// The raw spelling must be a fully explicit HTTP(S) endpoint. `Url::parse`
+/// alone would normalize userinfo, backslashes and an empty port away, letting
+/// one caller compare an endpoint it never validated against another.
+fn comparable_endpoint(value: &str) -> Option<Url> {
+    if raw_authority_has_empty_port(value) {
+        return None;
+    }
+    let url = parse_raw(value).ok()?;
+    validate_http_url(&url).ok()?;
+    Some(url)
+}
+
+/// Whether the raw authority spells its port as an empty value (`host:`).
+///
+/// The URL parser treats that as the scheme's default port, so identity checks
+/// must reject the spelling instead of silently equating it with the same host
+/// written without a port.
+fn raw_authority_has_empty_port(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A bracketed IPv6 host ends with `]`; only a trailing colon after it (or
+    // after a domain/IPv4 host) is an empty port.
+    match authority.rsplit_once(':') {
+        Some((_, port)) => port.is_empty(),
+        None => false,
     }
 }
 
@@ -299,17 +397,26 @@ fn same_parsed_origin(left: &Url, right: &Url) -> bool {
 
 /// Whether two WebSocket endpoint spellings resolve to the same endpoint.
 ///
-/// Both sides are normalized ([`normalized_websocket_url`]) so `ws`/`http`,
-/// `wss`/`https`, a missing default path and a missing port do not look like
-/// different endpoints. Unparseable values fall back to exact string equality.
+/// Both sides are validated and normalized ([`normalized_websocket_url`]) so
+/// `ws`/`http`, `wss`/`https`, a missing default path and a missing port do not
+/// look like different endpoints. Invalid raw inputs (userinfo, backslash
+/// authority, empty or unusable port, non-loopback plaintext) return `false`
+/// instead of falling back to exact string equality.
 pub fn same_websocket_endpoint(left: &str, right: &str) -> bool {
     match (
-        normalized_websocket_url(left),
-        normalized_websocket_url(right),
+        comparable_websocket_endpoint(left),
+        comparable_websocket_endpoint(right),
     ) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
+        (Some(left), Some(right)) => left == right,
+        _ => false,
     }
+}
+
+fn comparable_websocket_endpoint(value: &str) -> Option<Url> {
+    if raw_authority_has_empty_port(value) {
+        return None;
+    }
+    normalized_websocket_url(value).ok()
 }
 
 /// Join literal path segments onto an already validated origin.
@@ -381,6 +488,53 @@ mod tests {
     }
 
     #[test]
+    fn raw_authority_requires_the_scheme_delimiter_at_the_leading_prefix() {
+        // A later `://` in a path, query or fragment must not stand in for the
+        // explicit `scheme://` authority. Otherwise the raw check inspects
+        // `decoy.example` while `Url::parse` resolves `evil.example`.
+        for value in [
+            "https:evil.example/path://decoy.example",
+            "https:evil.example?x=https://decoy.example",
+            "https:evil.example#https://decoy.example",
+            "https:evil.example\\@decoy.example/path://decoy.example",
+            "ws:relay.example.test:8443/path://decoy.example",
+            "mailto:user?x=https://decoy.example",
+            "foo:bar://decoy.example",
+        ] {
+            assert!(
+                !has_explicit_authority(value),
+                "accepted a later authority delimiter as the scheme prefix: {value:?}"
+            );
+            assert!(
+                parse_raw(value).is_err(),
+                "parsed a value without a leading scheme prefix: {value:?}"
+            );
+        }
+        // The same ambiguous spellings cannot reach the openable, origin or
+        // WebSocket grammars either.
+        for value in [
+            "https:evil.example/path://decoy.example",
+            "https:evil.example\\@decoy.example/path://decoy.example",
+        ] {
+            assert!(parse_http_endpoint(value, LoopbackHttp::Aliases).is_err());
+            assert!(parse_origin(value).is_err());
+        }
+        assert!(parse_websocket_url("ws:relay.example.test:8443/path://decoy.example").is_err());
+        // A real leading scheme stays valid even when the path or query also
+        // contains `://`.
+        for value in [
+            "https://example.test/path://not-authority",
+            "https://example.test/?next=https://other.example",
+            "git+ssh://host.example/repo",
+        ] {
+            assert!(
+                parse_raw(value).is_ok(),
+                "rejected a URL with a leading scheme prefix {value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn secure_policy_rejects_plain_http_outside_the_enabled_loopback_hosts() {
         assert!(validate_http_url(&Url::parse("https://example.test").unwrap()).is_ok());
         assert_eq!(
@@ -404,6 +558,8 @@ mod tests {
         for (value, policy) in [
             ("http://127.0.0.1:8080", LoopbackHttp::AddressOnly),
             ("http://127.0.0.1:8080", LoopbackHttp::Aliases),
+            ("http://127.0.0.2:8080", LoopbackHttp::Aliases),
+            ("http://127.0.0.3:18080", LoopbackHttp::Aliases),
             ("http://localhost:8080", LoopbackHttp::Aliases),
             ("http://[::1]:8080", LoopbackHttp::Aliases),
             ("http://[0:0:0:0:0:0:0:1]:8080", LoopbackHttp::Aliases),
@@ -414,6 +570,13 @@ mod tests {
                 "rejected {value:?} under {policy:?}"
             );
         }
+        assert_eq!(
+            validate_secure_http_url(
+                &Url::parse("http://127.0.0.2:8080").unwrap(),
+                LoopbackHttp::AddressOnly
+            ),
+            Err(EndpointError::Insecure)
+        );
     }
 
     #[test]
@@ -468,10 +631,10 @@ mod tests {
             "wss://access.test/v1/ws"
         );
         assert_eq!(
-            websocket_from_access("http://access.test:8080/base")
+            websocket_from_access("http://127.0.0.1:8080/base")
                 .unwrap()
                 .as_str(),
-            "ws://access.test:8080/v1/ws"
+            "ws://127.0.0.1:8080/v1/ws"
         );
         assert_eq!(
             websocket_from_access("https://access.test")
@@ -481,7 +644,7 @@ mod tests {
         );
         // A relay endpoint keeps its own path but must be a WebSocket scheme.
         assert_eq!(
-            parse_websocket_url("ws://relay.example.test:8443/v1/ws")
+            parse_websocket_url("wss://relay.example.test:8443/v1/ws")
                 .unwrap()
                 .path(),
             "/v1/ws"
@@ -492,6 +655,7 @@ mod tests {
             "wss://relay.example.test:0/v1/ws",
             "ws:///relay.example.test/v1/ws",
             "ws://\\relay.example.test/v1/ws",
+            "ws://relay.example.test:8443/v1/ws",
         ] {
             assert!(
                 parse_websocket_url(rejected).is_err(),
@@ -502,17 +666,89 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_websockets_require_the_loopback_policy() {
+        // Only `wss://` is accepted outside loopback.
+        for accepted in [
+            "wss://access.test/v1/ws",
+            "WSS://Access.Test/v1/ws",
+            "ws://127.0.0.1:8080/v1/ws",
+            "ws://127.0.0.2:8080/v1/ws",
+            "ws://127.0.0.3:18080/v1/ws",
+            "ws://localhost:8080/v1/ws",
+            "ws://[::1]:8080/v1/ws",
+        ] {
+            assert!(
+                parse_websocket_url(accepted).is_ok(),
+                "rejected valid WebSocket endpoint {accepted:?}"
+            );
+        }
+        for rejected in [
+            "ws://access.test/v1/ws",
+            "WS://Access.Test/v1/ws",
+            "ws://relay.example.test:8443/v1/ws",
+            "ws://192.168.1.20:8080/v1/ws",
+            "ws://10.0.0.1/v1/ws",
+            "ws://128.0.0.1/v1/ws",
+            "ws://127.0.0.1.evil.example/v1/ws",
+        ] {
+            assert_eq!(
+                parse_websocket_url(rejected),
+                Err(EndpointError::Insecure),
+                "accepted non-loopback plaintext WebSocket endpoint {rejected:?}"
+            );
+        }
+        // The normalized grammar follows the same rule for its http/ws aliases.
+        assert_eq!(
+            normalized_websocket_url("http://access.test"),
+            Err(EndpointError::Insecure)
+        );
+        assert_eq!(
+            normalized_websocket_url("http://127.0.0.1:8080/some/path")
+                .unwrap()
+                .as_str(),
+            "ws://127.0.0.1:8080/v1/ws"
+        );
+        assert_eq!(
+            normalized_websocket_url("https://access.test"),
+            Ok(Url::parse("wss://access.test/v1/ws").unwrap())
+        );
+        // Deriving the endpoint from an Access origin obeys the same policy.
+        assert_eq!(
+            websocket_from_access("http://access.test:8080/base"),
+            Err(EndpointError::Insecure)
+        );
+        assert_eq!(
+            websocket_from_access("http://127.0.0.1:8080/base")
+                .unwrap()
+                .as_str(),
+            "ws://127.0.0.1:8080/v1/ws"
+        );
+        assert_eq!(
+            websocket_from_access("https://access.test"),
+            Ok(Url::parse("wss://access.test/v1/ws").unwrap())
+        );
+    }
+
+    #[test]
     fn origin_and_websocket_equality_normalize_spellings() {
         assert!(same_origin("https://a.test", "https://a.test/"));
         assert!(same_origin("https://a.test:443", "https://a.test"));
         assert!(same_origin("HTTPS://A.Test", "https://a.test"));
         assert!(same_origin("https://a.test/base", "https://a.test"));
+        assert!(same_origin(
+            "https://127.0.0.3:8080",
+            "https://127.0.0.3:8080/"
+        ));
         assert!(!same_origin("https://a.test", "https://b.test"));
         assert!(!same_origin("https://a.test", "https://a.test:8443"));
-        // Opaque origins all compare equal; they must fall back to URL equality.
+        // A non-HTTP spelling is not an HTTP origin.
         assert!(!same_origin(
             "mailto:a@example.test",
             "mailto:b@example.test"
+        ));
+        assert!(!same_origin(
+            "mailto:a@example.test",
+            "mailto:a@example.test"
         ));
         assert!(same_websocket_endpoint(
             "wss://access.test",
@@ -522,12 +758,16 @@ mod tests {
             "wss://access.test",
             "https://access.test"
         ));
+        assert!(same_websocket_endpoint(
+            "ws://127.0.0.2:8080/v1/ws",
+            "ws://127.0.0.2:8080"
+        ));
         assert!(!same_websocket_endpoint(
             "wss://access.test",
             "wss://other.test"
         ));
-        // Unparseable spellings fall back to exact string equality.
-        assert!(same_websocket_endpoint(
+        // Invalid raw spellings are not equal to anything, not even themselves.
+        assert!(!same_websocket_endpoint(
             "wss://access.test:0",
             "wss://access.test:0"
         ));
@@ -535,6 +775,80 @@ mod tests {
             "wss://access.test",
             "wss://access.test:8443"
         ));
+    }
+
+    #[test]
+    fn equality_helpers_reject_invalid_raw_authorities() {
+        // Userinfo, backslash-ambiguous authorities, empty ports and unusable
+        // ports must not compare equal: a caller may pass an unvalidated value.
+        for value in [
+            "https://user@app.example.test",
+            "https://user:pass@app.example.test",
+            "https://app.example.test\\@evil.example",
+            "https://\\app.example.test",
+            "https://app.example.test:",
+            "https://app.example.test:/path",
+            "https://app.example.test:65536",
+            "https:///app.example.test",
+            "https://app.example.test\n",
+        ] {
+            assert!(
+                !same_origin(value, value),
+                "an invalid raw origin compared equal to itself: {value:?}"
+            );
+            assert!(
+                !same_origin("https://app.example.test", value),
+                "an invalid raw origin compared equal to a valid origin: {value:?}"
+            );
+        }
+        for value in [
+            "wss://user@access.test/v1/ws",
+            "wss://user:pass@access.test/v1/ws",
+            "wss://access.test\\@evil.example/v1/ws",
+            "wss://\\access.test/v1/ws",
+            "wss://access.test:/v1/ws",
+            "wss://access.test:0/v1/ws",
+            "wss://access.test:65536/v1/ws",
+            "ws://access.test/v1/ws",
+            "ws:///access.test/v1/ws",
+        ] {
+            assert!(
+                !same_websocket_endpoint(value, value),
+                "an invalid raw endpoint compared equal to itself: {value:?}"
+            );
+            assert!(
+                !same_websocket_endpoint("wss://access.test/v1/ws", value),
+                "an invalid raw endpoint compared equal to a valid endpoint: {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_policy_covers_the_ipv4_loopback_range() {
+        for host in ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.255.255.255"] {
+            assert!(is_loopback_host(host), "rejected loopback host {host:?}");
+            assert!(LoopbackHttp::Aliases.allows(host));
+        }
+        for host in ["localhost", "::1", "[::1]"] {
+            assert!(is_loopback_host(host), "rejected loopback host {host:?}");
+            assert!(LoopbackHttp::Aliases.allows(host));
+        }
+        for host in [
+            "128.0.0.1",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "[::2]",
+            "example.test",
+        ] {
+            assert!(
+                !is_loopback_host(host),
+                "accepted non-loopback host {host:?}"
+            );
+            assert!(!LoopbackHttp::Aliases.allows(host));
+        }
+        // The desktop opener keeps its narrower 127.0.0.1-only policy.
+        assert!(LoopbackHttp::AddressOnly.allows("127.0.0.1"));
+        assert!(!LoopbackHttp::AddressOnly.allows("127.0.0.2"));
     }
 
     #[test]

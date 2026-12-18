@@ -20,6 +20,10 @@ pytestmark = pytest.mark.protocol
 
 ROOT = Path(__file__).resolve().parents[3]
 DRIVER = ROOT / "tests/integration/drivers/protobuf/proto_compat.py"
+CONTRACT_PEER = ROOT / "tests/integration/drivers/protobuf/compat_peer.mjs"
+RUST_PEER = (
+    ROOT / "tests/integration/drivers/protobuf/rust-peer/target/debug/whalerein-proto-peer"
+)
 SWIFT_CHECK = ROOT / "proto/v1/bindings/swift/check_swift_surface.py"
 PROTO = ROOT / "proto/v1/whalerein.proto"
 BASELINE = ROOT / "proto/v1/compat/baseline.json"
@@ -140,6 +144,33 @@ def test_compatibility_vectors_cover_both_directions():
     assert entries["int64-near-two-to-the-53"]["expect"]["expiresAtUnixMs"] == "9007199254740993"
     languages = {language for entry in data["vectors"] for language in entry["languages"]}
     assert languages == {"rust", "go", "node"}
+
+
+@pytest.mark.description(
+    "When Node consumes proto/v1/compat/vectors.json, every vector marked for Node ignores unknown fields and retired tags, rejects unknown enum values and a missing oneof, and preserves 64-bit JSON integers exactly."
+)
+def test_node_compatibility_vectors():
+    result = run(["node", str(CONTRACT_PEER), "--vectors", str(VECTORS)])
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "node-compat-vectors-ok" in result.stdout
+
+
+@pytest.mark.description(
+    "When the shared Node contract mirrors are compared with WIRE.md and the compiled descriptor, identifier bounds, routing restrictions, protocol window, request transport generations and notice/owner rules all agree."
+)
+def test_node_contract_mirrors_match_wire():
+    result = run(["node", str(CONTRACT_PEER), "--contracts"])
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "contract-mirror-ok" in result.stdout
+
+
+@pytest.mark.description(
+    "When the Rust integration peer decodes additive JSON compatibility vectors, unknown fields are ignored while known values and the retired content-block name stay readable."
+)
+def test_rust_peer_ignores_unknown_json_fields():
+    result = run([str(RUST_PEER), "--additive-json", str(VECTORS)])
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "additive-json-ok" in result.stdout
 
 
 def _wire_error_table() -> dict[str, tuple[int, str]]:

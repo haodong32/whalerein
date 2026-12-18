@@ -81,7 +81,9 @@ type UsageSample struct {
 	WindowEndUnixMs   int64  `json:"windowEndUnixMs"`
 }
 
-// Reporter delivers aggregated usage windows to Central.
+// Reporter delivers aggregated usage windows to Central. Central deduplicates
+// a retried batch sequence and ignores a changed payload, so a failed or
+// timed-out report must be retried with the same samples.
 type Reporter interface {
 	ReportUsage(ctx context.Context, samples []UsageSample) error
 	ReportInterval() time.Duration
@@ -146,6 +148,10 @@ type Meter struct {
 	refs       map[string]*refState
 	windows    map[windowKey]*window
 	unresolved int
+	// pending is the one failed batch retained for replay. Central
+	// deduplicates a retried sequence, so the retry must carry this exact
+	// payload rather than a re-snapshot of the mutable windows.
+	pending []snapshotSample
 }
 
 type refState struct {
@@ -529,6 +535,15 @@ type snapshotSample struct {
 }
 
 func (m *Meter) report(ctx context.Context, now time.Time) {
+	// Replay a previously failed batch first. Central may have booked it
+	// before the response was lost and ignores the duplicate payload, so the
+	// bytes accrued since that attempt must wait for a later sequence.
+	if pending := m.pendingBatch(); pending != nil {
+		if !m.reportBatch(ctx, now, pending) {
+			return
+		}
+		m.clearPending()
+	}
 	m.mu.Lock()
 	snapshot := make([]snapshotSample, 0, len(m.windows))
 	for key, value := range m.windows {
@@ -555,11 +570,39 @@ func (m *Meter) report(ctx context.Context, now time.Time) {
 		if end > len(snapshot) {
 			end = len(snapshot)
 		}
-		if !m.reportBatch(ctx, now, snapshot[start:end]) {
-			// Keep every unaccepted window so the next cadence retries it.
+		batch := snapshot[start:end]
+		if !m.reportBatch(ctx, now, batch) {
+			// Freeze the failed batch so its retry replays the same payload
+			// under the same sequence; later traffic remains in m.windows.
+			m.setPending(batch)
 			return
 		}
 	}
+}
+
+// pendingBatch returns a copy of the failed batch retained for replay.
+func (m *Meter) pendingBatch() []snapshotSample {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.pending) == 0 {
+		return nil
+	}
+	return append([]snapshotSample(nil), m.pending...)
+}
+
+// setPending retains one failed batch for replay on the next report cadence.
+func (m *Meter) setPending(batch []snapshotSample) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pending = append([]snapshotSample(nil), batch...)
+}
+
+// clearPending drops the retained batch after Central accepted or terminally
+// dropped it.
+func (m *Meter) clearPending() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pending = nil
 }
 
 func (m *Meter) reportBatch(ctx context.Context, _ time.Time, samples []snapshotSample) bool {

@@ -37,6 +37,9 @@
     plan: Extract<CodexConnection, { state: 'setup' }>;
   } | null>(null);
   let codexWaiting = $state(false);
+  // Identifies the current setup flow so a close cancels in-flight connect and
+  // restart completions instead of letting them reopen or re-arm the flow.
+  let codexSession = 0;
   let revision = 0;
   let agentRevision = 0;
   let destroyed = false;
@@ -159,8 +162,14 @@
   }
 
   function selectEnvironment(event: Event) {
-    const value = (event.currentTarget as HTMLSelectElement).value as CloudEnvironment;
-    return accountAction(() => bridge.switchServiceMode('cloud', value));
+    const select = event.currentTarget as HTMLSelectElement;
+    const value = select.value as CloudEnvironment;
+    return accountAction(() => bridge.switchServiceMode('cloud', value)).finally(() => {
+      // The select is a one-way projection of the saved service settings. A
+      // failed switch keeps the previous environment, so do not leave the
+      // unapplied choice displayed.
+      select.value = settings?.cloudEnvironment ?? 'production';
+    });
   }
 
   async function refreshAgents() {
@@ -182,6 +191,7 @@
     if (pendingSourceId) return;
     agentRevision += 1;
     pendingSourceId = agent.id;
+    sourceErrors = { ...sourceErrors, [agent.id]: '' };
     try {
       const result = await bridge.applyDshAppServer(agent.id);
       controls = result.sources;
@@ -196,10 +206,12 @@
 
   async function connectCodex(id: string) {
     if (pendingSourceId) return;
+    const session = ++codexSession;
     agentRevision += 1;
     pendingSourceId = id;
     try {
       const result = await bridge.connectCodex(id);
+      if (session !== codexSession) return;
       if (result.state === 'connected') {
         controls = result.sources;
         codexSetup = null;
@@ -213,6 +225,7 @@
         }
       }
     } catch (cause) {
+      if (session !== codexSession) return;
       codexWaiting = false;
       toast.error(safeDetail(cause));
     } finally {
@@ -220,9 +233,16 @@
     }
   }
 
+  function closeCodexSetup() {
+    codexSession += 1;
+    codexSetup = null;
+    codexWaiting = false;
+  }
+
   async function startCodex(client: CodexClient) {
     const setup = codexSetup;
     if (!setup || pendingSourceId) return;
+    const session = codexSession;
     pendingSourceId = setup.id;
     try {
       if (
@@ -233,14 +253,16 @@
             : 'A terminal will open with the shared App Server.'
         )
       ) {
+        if (session !== codexSession) return;
         await bridge.restartCodexClient(setup.id, client);
+        if (session !== codexSession) return;
         codexWaiting = true;
       }
     } catch (cause) {
-      toast.error(safeDetail(cause));
+      if (session === codexSession) toast.error(safeDetail(cause));
     } finally {
       pendingSourceId = null;
-      if (codexWaiting) void refresh();
+      if (codexWaiting && session === codexSession) void refresh();
     }
   }
 
@@ -520,16 +542,7 @@
                         {/if}
                       {/each}
                     </details>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onclick={() => {
-                        codexSetup = null;
-                        codexWaiting = false;
-                      }}
-                    >
-                      Close setup
-                    </Button>
+                    <Button size="sm" variant="ghost" onclick={closeCodexSetup}>Close setup</Button>
                   </div>
                 {/if}
               </SourceRow>

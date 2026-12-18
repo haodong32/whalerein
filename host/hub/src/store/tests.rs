@@ -1042,6 +1042,78 @@ fn instance_metadata_and_visibility_generation_helpers() {
 }
 
 #[test]
+fn set_instance_availability_serializes_a_concurrent_writer() {
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let (dir, store) = store();
+    instance(&store);
+    // A second open models another embedded writer on the same state file.
+    let writer = Store::open(&dir.path().join("hub.sqlite")).expect("second store connection");
+    let store = Arc::new(store);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let entered = Arc::new(Mutex::new(entered_tx));
+    let release = Arc::new(Mutex::new(release_rx));
+    store.set_availability_write_hook(Some(Arc::new(move || {
+        entered
+            .lock()
+            .unwrap()
+            .send(())
+            .expect("signal paused availability write");
+        release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("release paused availability write");
+    })));
+
+    let paused = Arc::clone(&store);
+    let first = std::thread::spawn(move || {
+        paused.set_instance_availability(authority(), "public-instance", Availability::Stale, 10)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("availability update paused between read and write");
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let second = std::thread::spawn(move || {
+        started_tx.send(()).expect("signal second writer");
+        writer.set_instance_availability(authority(), "public-instance", Availability::Offline, 20)
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("second writer started");
+    // The immediate transaction already owns the write lock, so this writer
+    // blocks here until the first commit. A deferred read-then-write would let
+    // it commit into the first writer's read snapshot instead, and the first
+    // write would then fail with `SQLITE_BUSY_SNAPSHOT`.
+    std::thread::sleep(Duration::from_millis(100));
+
+    store.set_availability_write_hook(None);
+    release_tx.send(()).expect("release availability write");
+
+    let first = first.join().expect("first writer thread");
+    let second = second.join().expect("second writer thread");
+    assert!(
+        first.is_ok(),
+        "a commit between the read and write must not fail the update: {first:?}"
+    );
+    assert!(second.is_ok(), "the second writer must commit: {second:?}");
+    assert_eq!(
+        store
+            .instance_by_public(authority(), "public-instance")
+            .expect("query")
+            .expect("row")
+            .availability,
+        Availability::Offline,
+        "the later writer's state is committed"
+    );
+}
+
+#[test]
 fn approval_admission_distinguishes_late_and_duplicate_decisions() {
     let (_dir, store) = store();
     instance(&store);

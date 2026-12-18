@@ -138,11 +138,20 @@ def _collect(project, runner, execute=False, only=None, profile=None):
     if not result.ok:
         scope["errors"] = [sanitize(result.tail()) or "Native test execution failed"]
     cases = dict.fromkeys(unexecuted, "not_run")
+    if only and execute:
+        # Discovery identified the selected cases, so they remain known even
+        # when execution fails or is cancelled before reporting an outcome.
+        for package, names in grouped.items():
+            for name in names:
+                cases.setdefault((package, name), "not_run")
     messages = {}
     durations = {}
     malformed = False
     packages = set()
     finished = set()
+    failed_packages = set()
+    observed_packages = set()
+    build_failure = False
     for line in result.stdout.splitlines():
         if not line.strip():
             continue
@@ -150,14 +159,21 @@ def _collect(project, runner, execute=False, only=None, profile=None):
             event = json.loads(line)
             package = event.get("Package", "")
             name = event.get("Test")
+            if event.get("Action") == "build-fail":
+                build_failure = True
             if package:
                 packages.add(package)
+            if name and execute:
+                observed_packages.add(package)
             if not name and event.get("Action") in ("pass", "fail", "skip"):
                 finished.add(package)
+                if event.get("Action") == "fail":
+                    failed_packages.add(package)
             if not execute and event.get("Action") == "output":
                 candidate = event.get("Output", "").strip()
                 if re.fullmatch("(Test|Example|Fuzz)\\w+", candidate):
                     cases[package, candidate] = "not_run"
+                    observed_packages.add(package)
             if execute and name:
                 key = package, name
                 if event.get("Action") == "output":
@@ -195,18 +211,22 @@ def _collect(project, runner, execute=False, only=None, profile=None):
         "Native Go events; dynamic children require execution. "
         "Fuzz campaigns and build matrices are excluded."
     )
+    unobserved_failures = failed_packages - observed_packages
+    incomplete_execution = execute and any(
+        c["status"] in ("interrupted", "not_run") for c in scope["tests"]
+    )
     if (
         result.returncode != 130
         and packages
         and packages == finished
-        and not (malformed or ambiguous)
+        and not (malformed or ambiguous or build_failure or unobserved_failures)
+        and not incomplete_execution
     ):
-        if all(c["status"] != "interrupted" for c in scope["tests"]):
-            scope["completeness"] = "complete"
-            scope["note"] = (
-                "Native Go test nodes under the current configuration; parent tests are included. "
-                "Fuzz campaigns are excluded."
-            )
+        scope["completeness"] = "complete"
+        scope["note"] = (
+            "Native Go test nodes under the current configuration; parent tests are included. "
+            "Fuzz campaigns are excluded."
+        )
     if malformed:
         scope["note"] += " Malformed native event stream."
     return scope

@@ -67,7 +67,7 @@ database and the in-process WebSocket data plane. WhaleRein Hub runs separately 
 host.
 
 ```bash
-# Create deploy/.env from deploy/.env.example and set a private internal token.
+# Create deploy/.env from deploy/.env.example (mode 0600) and replace the placeholder tokens.
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps
 ```
@@ -98,9 +98,10 @@ or `./repo doctor proto` for target-specific prerequisites.
 # 1. Toolchain report (never modifies the system)
 ./repo doctor
 
-# 2. Local stack: Access (node-local SQLite) serving HTTPS and the WebSocket data plane on 8080.
+# 2. Local stack: Access (node-local SQLite) serves plaintext HTTP and the WebSocket
+#    data plane on loopback 127.0.0.1:8080; production terminates TLS in front.
 #    Docker checks image inputs and reuses cached layers.
-# Create deploy/.env from deploy/.env.example and set a private internal token.
+# Create deploy/.env from deploy/.env.example (mode 0600) and replace the placeholder tokens.
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 curl -sS http://127.0.0.1:8080/readyz
 
@@ -157,12 +158,16 @@ Run `git config core.hooksPath tools/hooks` once to enable the `commit-msg` chec
 - Message bodies, tool parameters, private keys and pairing tokens are never
   logged, never placed in fixtures and never committed. The only printed token
   is the one-time pairing token the user supplies.
-- TLS is mandatory for public HTTPS and WebSocket. The development plaintext WebSocket
-  listener is loopback-only; disable it (`bind = 0`) in production.
+- TLS is mandatory for public HTTPS and WebSocket. Access serves its public listener
+  as plaintext HTTP and `/v1/ws`; the Compose stack publishes it on loopback only.
+  There is no setting to disable that listener, so a production deployment must
+  terminate TLS in front and never expose the plaintext port. A dedicated `ws.listen`
+  is optional: a plaintext `ws.listen` must bind loopback, and TLS on it requires
+  both `ws.tls_cert` and `ws.tls_key`.
 - Access terminates the WebSocket data plane in-process; there is no broker image.
 - All deployment secrets live in mode-0600 environment files.
-- Development certificates are generated into `.data/certs` (gitignored) and
-  must never be used in production.
+- The built-in `local` Cloud environment trusts the platform's per-user mkcert
+  root; never use development trust material in production.
 - See [AGENTS.md](AGENTS.md) for repository-wide rules.
 
 ## Release validation

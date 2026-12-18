@@ -857,11 +857,11 @@
             "transferTimeoutMs": 120000
           },
           "connectionGeneration": "3",
-          "relayVersion": 5
+          "relayVersion": 6
         },
-        "relayVersion": 5
+        "relayVersion": 6
       },
-      "hex": "0a06686f73742d311080d095ffbc312a1c080112140880800420808080082804308080801040c0a907180320053005"
+      "hex": "0a06686f73742d311080d095ffbc312a1c080112140880800420808080082804308080801040c0a907180320063006"
     },
     {
       "caseId": "typed-payload-reference",

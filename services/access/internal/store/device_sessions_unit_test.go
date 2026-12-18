@@ -157,11 +157,15 @@ func TestDeviceSessionStoreFencesQueuedForwardingAndPairing(t *testing.T) {
 	id, authority := "session", "authority"
 	var kind = int(whalereinv1.RequestKind_REQUEST_KIND_COMMAND)
 	var active, granted bool
+	var enrollment int64
 	var transactionErr error
-	tx := &scriptedTx{queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+	tx := &scriptedTx{queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
 		value := active
 		if strings.Contains(sql, "grant_authority") {
 			value = granted
+			if len(args) != 4 || args[3] != enrollment {
+				t.Fatal("wrong request enrollment generation")
+			}
 		}
 		return syntheticRow{fill: func(v ...any) { *v[0].(*bool) = value }}
 	}, execFn: func(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -174,6 +178,7 @@ func TestDeviceSessionStoreFencesQueuedForwardingAndPairing(t *testing.T) {
 		return syntheticRow{fill: func(v ...any) {
 			*v[0].(**string), *v[1].(**string) = session, &authority
 			*v[2].(*string), *v[3].(*string), *v[4].(*int) = "host", "device", kind
+			*v[5].(*int64) = enrollment
 		}}
 	}, beginFn: func(context.Context) (pgx.Tx, error) { return tx, transactionErr }}
 	s := newStore(db)

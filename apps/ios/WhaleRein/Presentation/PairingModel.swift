@@ -26,8 +26,9 @@ final class PairingModel {
         }
         return nil
     }
-    /// Set when a deep link arrives while another pairing step is in flight.
-    /// The link is queued and disclosed instead of being silently dropped.
+    /// Transient invitation hint: a deep link queued while another pairing step
+    /// is in flight, or an empty clipboard paste. The next input or submit
+    /// attempt clears it so it never shadows a later validation or pairing error.
     var queuedLinkKey: L10nKey? {
         switch state.hint {
         case .linkQueued: .pairingLinkQueued
@@ -245,6 +246,7 @@ enum PairingReduce {
         case .parseFailed(let error):
             state.parseError = error
             state.phase = .editing
+            state.hint = nil
 
         case .linkQueued:
             state.hint = .linkQueued
@@ -257,6 +259,7 @@ enum PairingReduce {
             state.busy = true
             state.errorCode = nil
             state.parseError = nil
+            state.hint = nil
             state.phase = .validating
 
         case .submitSucceeded(let prompt):
@@ -266,6 +269,7 @@ enum PairingReduce {
         case .submitFailed(let code):
             state.busy = false
             state.errorCode = code
+            state.hint = nil
             state.phase = .failed(code)
 
         case .confirmStarted:
@@ -291,6 +295,7 @@ enum PairingReduce {
         case .failed(let code):
             state.busy = false
             state.errorCode = code
+            state.hint = nil
             state.phase = .failed(code)
 
         case .reset:

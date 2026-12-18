@@ -10,6 +10,8 @@ pub(crate) mod alerts;
 pub(crate) mod details;
 pub(crate) mod math;
 
+use std::ops::Range;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::cache::HighlightCache;
@@ -42,8 +44,8 @@ fn parse_fragment(
     base_depth: u16,
     details_depth: u8,
 ) -> MarkdownDocument {
-    let unclosed_code = options.streaming && math::ends_in_open_fence(source);
     let preprocessed = math::preprocess(source, options, details_depth);
+    let unclosed_code = options.streaming && preprocessed.unclosed_fence;
     let mut builder = Builder {
         options,
         registry,
@@ -53,6 +55,7 @@ fn parse_fragment(
         roots: Vec::new(),
         frames: Vec::new(),
         fragments: preprocessed.details,
+        placeholder_namespace: preprocessed.placeholder_namespace,
         base_depth,
         details_depth,
         inline: None,
@@ -79,6 +82,8 @@ enum InlineTarget {
 struct InlineState {
     target: InlineTarget,
     spans: Vec<InlineSpan>,
+    /// Parallel to `spans`: true only for a solitary unescaped `$` text event.
+    raw_dollars: Vec<bool>,
     /// A paragraph pulldown did not wrap in `Paragraph` tags (tight list item).
     implicit: bool,
 }
@@ -88,6 +93,7 @@ impl InlineState {
         Self {
             target,
             spans: Vec::new(),
+            raw_dollars: Vec::new(),
             implicit: false,
         }
     }
@@ -96,6 +102,7 @@ impl InlineState {
         Self {
             target,
             spans: Vec::new(),
+            raw_dollars: Vec::new(),
             implicit: true,
         }
     }
@@ -183,6 +190,7 @@ struct Builder<'a> {
     roots: Vec<u32>,
     frames: Vec<Frame>,
     fragments: Vec<details::DetailFragment>,
+    placeholder_namespace: Option<String>,
     base_depth: u16,
     details_depth: u8,
     inline: Option<InlineState>,
@@ -197,16 +205,18 @@ struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     fn process(&mut self, text: &str) {
-        let events: Vec<Event<'static>> = Parser::new_ext(text, self.pulldown_options())
-            .map(Event::into_static)
-            .collect();
-        for (index, event) in events.iter().enumerate() {
+        let events: Vec<(Event<'static>, Range<usize>)> =
+            Parser::new_ext(text, self.pulldown_options())
+                .into_offset_iter()
+                .map(|(event, range)| (event.into_static(), range))
+                .collect();
+        for (index, (event, range)) in events.iter().enumerate() {
             // `is_closed = false` only applies to the trailing, unterminated
             // block, so the paragraph handler needs to know it is last.
             let last_content = events[index + 1..]
                 .iter()
-                .all(|event| matches!(event, Event::End(_)));
-            self.handle(event, last_content);
+                .all(|(event, _)| matches!(event, Event::End(_)));
+            self.handle(event, range, text, last_content);
         }
     }
 
@@ -229,11 +239,20 @@ impl<'a> Builder<'a> {
         options
     }
 
-    fn handle(&mut self, event: &Event<'static>, last_content: bool) {
+    fn handle(
+        &mut self,
+        event: &Event<'static>,
+        range: &Range<usize>,
+        source: &str,
+        last_content: bool,
+    ) {
         match event {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(end) => self.end_tag(end, last_content),
-            Event::Text(text) => self.text(text),
+            Event::Text(text) => {
+                let raw_dollar = is_raw_single_dollar(source, range);
+                self.text(text, raw_dollar);
+            }
             Event::Code(code) => self.push_inline(InlineKind::Code {
                 value: code.to_string(),
             }),
@@ -399,13 +418,13 @@ impl<'a> Builder<'a> {
             TagEnd::Paragraph => self.end_paragraph(last_content),
             TagEnd::Heading(_) => self.finish_inline(),
             TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::FootnoteDefinition => {
-                self.flush_implicit_paragraph();
+                self.flush_implicit_paragraph_for(last_content);
                 if let Some(frame) = self.frames.pop() {
                     self.close_frame(frame);
                 }
             }
             TagEnd::Item => {
-                self.flush_implicit_paragraph();
+                self.flush_implicit_paragraph_for(last_content);
                 if let Some(frame) = self.frames.pop() {
                     self.close_frame(frame);
                 }
@@ -458,9 +477,16 @@ impl<'a> Builder<'a> {
         if state.target != InlineTarget::Paragraph {
             return;
         }
+        self.emit_paragraph(state, last_content);
+    }
+
+    fn emit_paragraph(&mut self, state: InlineState, last_content: bool) {
+        debug_assert_eq!(state.spans.len(), state.raw_dollars.len());
         #[cfg(feature = "math")]
         if last_content && self.options.streaming && self.options.enable_math {
-            if let Some((prefix, latex)) = math::split_trailing_unclosed_math(&state.spans) {
+            if let Some((prefix, latex)) =
+                math::split_trailing_unclosed_math(&state.spans, &state.raw_dollars)
+            {
                 if !prefix.is_empty() {
                     self.emit_block(MarkdownBlockKind::Paragraph { inlines: prefix });
                 }
@@ -479,7 +505,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn text(&mut self, text: &str) {
+    fn text(&mut self, text: &str, raw_dollar: bool) {
         if let Some(code) = &mut self.code {
             code.content.push_str(text);
             return;
@@ -488,9 +514,12 @@ impl<'a> Builder<'a> {
             buffer.push_str(text);
             return;
         }
-        self.push_inline(InlineKind::Text {
-            value: text.to_string(),
-        });
+        self.push_inline_inner(
+            InlineKind::Text {
+                value: text.to_string(),
+            },
+            raw_dollar,
+        );
     }
 
     fn display_math(&mut self, latex: &str) {
@@ -526,6 +555,10 @@ impl<'a> Builder<'a> {
     }
 
     fn push_inline(&mut self, kind: InlineKind) {
+        self.push_inline_inner(kind, false);
+    }
+
+    fn push_inline_inner(&mut self, kind: InlineKind, raw_dollar: bool) {
         if let Some(image) = self.images.last_mut() {
             match &kind {
                 InlineKind::Text { value } | InlineKind::Code { value } => {
@@ -551,6 +584,7 @@ impl<'a> Builder<'a> {
         let link = self.link.clone();
         if let Some(state) = &mut self.inline {
             state.spans.push(InlineSpan { kind, style, link });
+            state.raw_dollars.push(raw_dollar);
         }
     }
 
@@ -565,8 +599,15 @@ impl<'a> Builder<'a> {
     }
 
     fn flush_implicit_paragraph(&mut self) {
+        self.flush_implicit_paragraph_for(false);
+    }
+
+    fn flush_implicit_paragraph_for(&mut self, last_content: bool) {
         if self.inline.as_ref().is_some_and(|state| state.implicit) {
-            self.finish_inline();
+            if let Some(state) = self.inline.take() {
+                debug_assert!(matches!(state.target, InlineTarget::Paragraph));
+                self.emit_paragraph(state, last_content);
+            }
         }
     }
 
@@ -599,14 +640,15 @@ impl<'a> Builder<'a> {
             return;
         };
         if self.options.enable_details {
-            if let Some(index) = code
-                .language
-                .as_deref()
-                .and_then(details::placeholder_index)
-            {
-                if let Some(fragment) = self.fragments.get(index).cloned() {
-                    self.emit_details(&fragment);
-                    return;
+            if let (Some(namespace), Some(language)) = (
+                self.placeholder_namespace.as_deref(),
+                code.language.as_deref(),
+            ) {
+                if let Some(index) = details::placeholder_index(language, namespace) {
+                    if let Some(fragment) = self.fragments.get(index).cloned() {
+                        self.emit_details(&fragment);
+                        return;
+                    }
                 }
             }
         }
@@ -860,17 +902,16 @@ impl<'a> Builder<'a> {
     }
 
     fn finish(mut self, unclosed_code: bool) -> MarkdownDocument {
-        self.flush_implicit_paragraph();
+        self.flush_implicit_paragraph_for(true);
         while let Some(frame) = self.frames.pop() {
             self.close_frame(frame);
         }
         if unclosed_code {
-            if let Some(block) = self
-                .blocks
-                .iter_mut()
-                .rev()
-                .find(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))
-            {
+            // Only the document's trailing block can be the fence that the
+            // source scanner saw still open; never retract an earlier closed
+            // code block because of unrelated trailing content.
+            if let Some(id) = trailing_block_id(&self.blocks, &self.roots) {
+                let block = &mut self.blocks[id as usize];
                 if let MarkdownBlockKind::Code { is_closed, .. } = &mut block.kind {
                     *is_closed = false;
                 }
@@ -879,6 +920,35 @@ impl<'a> Builder<'a> {
         MarkdownDocument {
             blocks: self.blocks,
             root_ids: self.roots,
+        }
+    }
+}
+
+/// Follow the document's last path to the final leaf block.
+///
+/// Containers are emitted after their children (details excepted), so the
+/// arena's last entry is not necessarily the trailing content block.
+fn trailing_block_id(blocks: &[MarkdownBlock], root_ids: &[u32]) -> Option<u32> {
+    let mut current = *root_ids.last()?;
+    loop {
+        let next = match &blocks.get(current as usize)?.kind {
+            MarkdownBlockKind::Quote {
+                child_block_ids, ..
+            }
+            | MarkdownBlockKind::Details {
+                child_block_ids, ..
+            }
+            | MarkdownBlockKind::FootnoteDefinition {
+                child_block_ids, ..
+            } => child_block_ids.last().copied(),
+            MarkdownBlockKind::List { items, .. } => items
+                .last()
+                .and_then(|item| item.child_block_ids.last().copied()),
+            _ => None,
+        };
+        match next {
+            Some(id) => current = id,
+            None => return Some(current),
         }
     }
 }
@@ -901,6 +971,23 @@ fn table_alignment(alignment: Alignment) -> TableAlignment {
         Alignment::Center => TableAlignment::Center,
         Alignment::Right => TableAlignment::Right,
     }
+}
+
+/// True only for an unescaped, non-entity `$` that pulldown emitted as its own
+/// text event. Escaped dollars have the backslash outside the event range, so
+/// count the preceding backslash run instead of trusting the event text.
+fn is_raw_single_dollar(source: &str, range: &Range<usize>) -> bool {
+    let bytes = source.as_bytes();
+    let preceding_backslashes = bytes
+        .get(..range.start)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'\\')
+        .count();
+    range.start + 1 == range.end
+        && bytes.get(range.start) == Some(&b'$')
+        && preceding_backslashes % 2 == 0
 }
 
 /// First token of a fenced code block info string, raw (never lower cased).

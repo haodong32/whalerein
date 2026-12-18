@@ -355,6 +355,16 @@ PY
     assert_binaries_stable
     check binary_stable test 1 = 1
 
+    # Config rendering activates the client-reference key the harness passes.
+    ACCESS_PORT=18080
+    INTERNAL_PORT=18081
+    WS_PORT=18082
+    COS_ENDPOINT=""
+    render_access_config files 24h 1s 10m 33558528 2m 0
+    check client_reference_wired grep -Fq '  client_reference:' "$WORK_DIR/access.yaml"
+    check client_reference_key grep -Fq '    key: "${WHALEREIN_CLIENT_REF_KEY:-}"' "$WORK_DIR/access.yaml"
+    check client_reference_window grep -Fq '    window: monthly' "$WORK_DIR/access.yaml"
+
     trap - EXIT
     rm -rf "$test_dir"
     if [ "$failures" -ne 0 ]; then
@@ -393,6 +403,9 @@ if [ "$E2E_DRY_RUN" = 1 ]; then
     grep -q "retention: $CFG_RETENTION" "$WORK_DIR/access.yaml" || die "rendered config has the wrong retention"
     grep -q "upload_timeout: $CFG_UPLOAD_TIMEOUT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong upload timeout"
     grep -q "max_object_bytes: $CFG_MAX_OBJECT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong object limit"
+    grep -Fq '  client_reference:' "$WORK_DIR/access.yaml" || die "rendered config does not enable client_reference"
+    grep -Fq '    key: "${WHALEREIN_CLIENT_REF_KEY:-}"' "$WORK_DIR/access.yaml" || die "rendered config does not bind WHALEREIN_CLIENT_REF_KEY"
+    grep -Fq '    window: monthly' "$WORK_DIR/access.yaml" || die "rendered config has the wrong client reference window"
     [ "$(fixture_meta "$WORK_DIR/dry-small.bin" | awk '{print $1}')" = 4096 ] || die "dry-run fixture size mismatch"
     printf 'DRY_RUN=PASS backend=%s config=%s provenance=%s\n' "$E2E_MODE" \
         "$WORK_DIR/access.yaml" "$RUN_DIR/provenance.json"
@@ -1308,8 +1321,8 @@ scenario_retention() {
     CFG_PRESIGN=1m
     restart_access 4
     # The Host rejects a TTL below 60s (ATTACHMENT_MIN_TTL_MS) and otherwise
-    # falls back to 12h, which would exceed the short Access retention used by
-    # this scenario. 60s is the smallest supported lifetime.
+    # falls back to the 30-minute default, which would exceed the short Access
+    # retention used by this scenario. 60s is the smallest supported lifetime.
     HOST_EXTRA_ENV=("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=60000")
     restart_host 3
     if grep -q 'attachment TTL configuration rejected' "$HOST_LOG" 2>/dev/null; then
@@ -1335,12 +1348,13 @@ scenario_retention() {
     key=$(latest_upload_key_for_object "$oid")
     [ -n "$oid" ] || die "could not identify the retention object"
 
-    # Prove the Host TTL was actually honoured rather than silently using 15m.
+    # Prove the Host TTL was actually honoured rather than silently using the
+    # 30-minute default.
     local ttl_ms
     ttl_ms=$(access_sql "SELECT expires_at - created_at FROM temporary_ciphertext_objects WHERE object_id='$oid'")
     # Assert the effective TTL, not just the env presence: a Host that rejects
-    # the override silently falls back to 12h and must not be reported as
-    # testing the short lifetime.
+    # the override silently falls back to the 30-minute default and must not be
+    # reported as testing the short lifetime.
     if [ -z "$ttl_ms" ] || [ "$ttl_ms" -lt 55000 ] || [ "$ttl_ms" -gt 65000 ]; then
         die "Host effective attachment TTL is not 60000ms (expires_at-created_at=${ttl_ms:-unknown}); check $HOST_LOG"
     fi

@@ -309,7 +309,7 @@ fn ensure_private_directory(dir: &Path) -> Result<(), String> {
 /// Replace `path` atomically with a private temporary file in the same
 /// directory. The temporary file is created with its final mode before any
 /// content is written and is renamed into place after it is durable.
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Hub state path has no parent".to_string())?;

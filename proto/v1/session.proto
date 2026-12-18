@@ -53,6 +53,10 @@ message RequestPayload {
     // display-safe RuntimeSnapshot document that `/debug/state` serves.
     GetRuntimeSnapshot get_runtime_snapshot = 360;
   }
+  // Retired attachment Pull/Close payloads. Tags and names stay reserved so an
+  // old writer cannot silently repurpose them.
+  reserved 321, 322;
+  reserved "pull_attachment", "close_attachment";
 }
 
 message ResponsePayload {
@@ -91,6 +95,10 @@ message ResponsePayload {
   // Domain failure. HostResult.status carries the online status copy.
   ErrorCode error_code = 8;
   string error_detail = 9;
+  // Retired attachment Pull/Close payloads. Tags and names stay reserved so an
+  // old writer cannot silently repurpose them.
+  reserved 321, 322;
+  reserved "attachment_part", "close_attachment_result";
 }
 
 // Model selection values are owned by the source, never cached as authority.

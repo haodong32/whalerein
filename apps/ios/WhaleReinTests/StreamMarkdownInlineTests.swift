@@ -154,4 +154,120 @@ struct StreamMarkdownInlineTests {
         )
         #expect(inline.accessibilityText == "\\frac{a}{b}")
     }
+
+    @Test("allowed links on image and math spans stay interactive")
+    func linksOnImageAndMath() {
+        let url = URL(string: "https://example.com/ref")!
+        let allowed = MarkdownInlineLink(url: url.absoluteString, allowed: true)
+        let spans = [
+            span(.image(alt: "diagram", url: "https://example.com/d.png"), link: allowed),
+            span(.text(value: " and ")),
+            span(.math(latex: "E = mc^2"), link: allowed),
+        ]
+        let inline = InlineTextBuilder.make(
+            spans,
+            theme: .system,
+            configuration: StreamMarkdownConfiguration(),
+            baseFontSize: 17
+        )
+        #expect(inline.links == [
+            StreamMarkdownInlineLink(text: "diagram", url: url),
+            StreamMarkdownInlineLink(text: "E = mc^2", url: url),
+        ])
+        // The accessibility projection still spells the formula as LaTeX.
+        #expect(inline.accessibilityText == "diagram and E = mc^2")
+    }
+
+    @Test("linked math keeps its link when a formula renderer is injected")
+    func linkedMathWithRenderer() {
+        var configuration = StreamMarkdownConfiguration()
+        configuration.mathRenderer = SwiftMathRenderer()
+        let url = URL(string: "https://example.com/formula")!
+        let allowed = MarkdownInlineLink(url: url.absoluteString, allowed: true)
+        let inline = InlineTextBuilder.make(
+            [span(.math(latex: "x^2 + y^2"), link: allowed)],
+            theme: .system,
+            configuration: configuration,
+            baseFontSize: 17
+        )
+        // Image-backed formula text cannot carry a link, so the linked
+        // fallback renders the LaTeX and preserves the link.
+        #expect(inline.links == [StreamMarkdownInlineLink(text: "x^2 + y^2", url: url)])
+        #expect(inline.accessibilityText == "x^2 + y^2")
+    }
+
+    @Test("disallowed links stay inert on image and math spans")
+    func disallowedLinksOnImageAndMath() {
+        let disallowed = MarkdownInlineLink(url: "javascript:alert(1)", allowed: false)
+        let spans = [
+            span(.image(alt: "diagram", url: "https://example.com/d.png"), link: disallowed),
+            span(.math(latex: "x^2"), link: disallowed),
+        ]
+        let inline = InlineTextBuilder.make(
+            spans,
+            theme: .system,
+            configuration: StreamMarkdownConfiguration(),
+            baseFontSize: 17
+        )
+        #expect(inline.links.isEmpty)
+    }
+
+    @Test("component copy exposes distinct table, collapse and task labels")
+    func tableCollapseAndTaskLabels() {
+        let copy = StreamMarkdownCopy()
+        #expect(copy.copyTable == "Copy table")
+        #expect(copy.copyTable != copy.copyCode)
+        #expect(copy.showFewerRows == "Show fewer rows")
+        #expect(copy.collapseCode == "Collapse")
+        #expect(copy.collapseCode != copy.showFewerRows)
+        #expect(copy.taskLabel(checked: true) == "Checked")
+        #expect(copy.taskLabel(checked: false) == "Unchecked")
+        #expect(copy.codeHeaderValue(for: nil) == "Plain text")
+        #expect(copy.codeHeaderValue(for: "") == "Plain text")
+        #expect(copy.codeHeaderValue(for: "swift") == "swift")
+    }
+
+    @Test("a details summary with math exposes the raw LaTeX accessibility text")
+    func detailsSummaryMathAccessibility() {
+        let withMath = StreamMarkdownDetailsSummaryContent(
+            [span(.text(value: "Result ")), span(.math(latex: "x^2"))],
+            theme: .system,
+            configuration: StreamMarkdownConfiguration(),
+            baseFontSize: 17
+        )
+        #expect(withMath.accessibilityText == "Result x^2")
+
+        let plain = StreamMarkdownDetailsSummaryContent(
+            [span(.text(value: "Summary"))],
+            theme: .system,
+            configuration: StreamMarkdownConfiguration(),
+            baseFontSize: 17
+        )
+        #expect(plain.accessibilityText == nil)
+    }
+
+    @Test("the host localizes table, collapse and task copy labels")
+    func hostLocalizesTableCollapseAndTaskCopy() {
+        let copy = MarkdownView(text: "Body", messageId: "message-1").configuration.copy
+        #expect(copy.copyCode == L10n.conversationCopyCode.string)
+        #expect(copy.copyTable == L10n.conversationCopyTable.string)
+        #expect(copy.collapseCode == L10n.conversationCollapseCode.string)
+        #expect(copy.showFewerRows == L10n.conversationShowFewerRows.string)
+        #expect(copy.wrapLines == L10n.conversationWrapLines.string)
+        #expect(copy.scrollLines == L10n.conversationScrollLines.string)
+        #expect(copy.expandCode(lineCount: 42) == String(format: L10n.conversationExpandCodeFormat.string, 42))
+        #expect(copy.showAllRows(rowCount: 31) == String(format: L10n.conversationShowAllRowsFormat.string, 31))
+        #expect(copy.fullScreen == L10n.conversationFullScreen.string)
+        #expect(copy.copyLatex == L10n.conversationCopyLatex.string)
+        #expect(copy.footnote == L10n.conversationFootnote.string)
+        #expect(copy.image == L10n.conversationImage.string)
+        #expect(copy.alertTitle(for: .note) == L10n.conversationAlertNote.string)
+        #expect(copy.alertTitle(for: .tip) == L10n.conversationAlertTip.string)
+        #expect(copy.alertTitle(for: .important) == L10n.conversationAlertImportant.string)
+        #expect(copy.alertTitle(for: .warning) == L10n.conversationAlertWarning.string)
+        #expect(copy.alertTitle(for: .caution) == L10n.conversationAlertCaution.string)
+        #expect(copy.taskChecked == L10n.conversationTaskChecked.string)
+        #expect(copy.taskUnchecked == L10n.conversationTaskUnchecked.string)
+        #expect(copy.copyTable != copy.copyCode)
+    }
 }

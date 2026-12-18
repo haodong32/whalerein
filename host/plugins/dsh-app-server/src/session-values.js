@@ -66,15 +66,60 @@ const nativeErrors = new Map([
   ['session/not-found', ERROR.NOT_FOUND],
   ['session/queue-item-not-found', ERROR.NOT_FOUND],
   ['session/steer-unavailable', ERROR.GUARD_MISMATCH],
+  // Definite DSH 0.3 rejections prove the request did not execute. Failures
+  // that can follow a mutation (for example workspace attachment or
+  // gateway/internal) stay unlisted so the caller keeps uncertainty.
+  ['agent-preset/conflict', ERROR.INVALID_PARAMS],
+  ['agent-preset/invalid', ERROR.INVALID_PARAMS],
+  ['agent-preset/locked', ERROR.GUARD_MISMATCH],
+  ['agent-preset/no-default', ERROR.INVALID_PARAMS],
+  ['agent-preset/not-found', ERROR.INVALID_PARAMS],
+  ['session/agent-busy', ERROR.GUARD_MISMATCH],
+  ['session/conflict', ERROR.GUARD_MISMATCH],
+  ['session/migration-required', ERROR.ALREADY_RESOLVED],
+  ['session/model-unavailable', ERROR.INVALID_PARAMS],
+  ['session/title-invalid', ERROR.INVALID_PARAMS],
+  ['session/writer-held', ERROR.GUARD_MISMATCH],
+  ['subagent/not-found', ERROR.NOT_FOUND],
+  ['subagent/unauthorized', ERROR.UNAUTHORIZED],
   ['BAD_ANSWER', ERROR.INVALID_PARAMS],
   ['REPLY_QUEUED', ERROR.ALREADY_RESOLVED],
   ['CALLER_NOT_LIVE', ERROR.NOT_FOUND],
   ['DELEGATED_CALLER', ERROR.NOT_FOUND],
 ])
 
-export function nativeError(error) {
+// Native placement and preset lookup can run again while mounting the preset
+// after the Session header is written, so those failures stay uncertain for
+// creation. A missing default or preset roster conflict is proven before any
+// write and can name the create-preset rejection.
+const createUncertainErrors = new Set([
+  'agent-preset/not-found', 'agent-preset/invalid', 'workspace/not-found',
+])
+const createPresetErrors = new Set(['agent-preset/conflict', 'agent-preset/no-default'])
+
+const nativeMessages = new Map([
+  ['agent-preset/conflict', 'native agent preset is unavailable'],
+  ['agent-preset/invalid', 'native agent preset is invalid'],
+  ['agent-preset/locked', 'native session preset is fixed'],
+  ['agent-preset/no-default', 'native agent preset is unavailable'],
+  ['agent-preset/not-found', 'native agent preset is unavailable'],
+  ['session/agent-busy', 'native session is busy'],
+  ['session/conflict', 'native session conflicts with the request'],
+  ['session/migration-required', 'native session migration is required'],
+  ['session/model-unavailable', 'native model is unavailable'],
+  ['session/writer-held', 'native session is busy'],
+])
+
+export function nativeError(error, method) {
   if (error instanceof RpcError) return error
-  const code = nativeErrors.get(error?.code) ?? ERROR.UNAVAILABLE
+  const native = error?.code
+  if (method === 'session.create') {
+    if (createUncertainErrors.has(native)) return rpcError(ERROR.UNAVAILABLE, 'native service unavailable')
+    if (createPresetErrors.has(native)) {
+      return rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'requested agent preset is unavailable')
+    }
+  }
+  const code = nativeErrors.get(native) ?? ERROR.UNAVAILABLE
   const messages = {
     [ERROR.INVALID_PARAMS]: 'invalid native request',
     [ERROR.NOT_FOUND]: 'native target not found',
@@ -83,5 +128,6 @@ export function nativeError(error) {
     [ERROR.UNAVAILABLE]: 'native service unavailable',
     [ERROR.UNAUTHORIZED]: 'native authorization failed',
   }
-  return rpcError(code, messages[code])
+  const message = nativeMessages.get(native) ?? messages[code]
+  return rpcError(code, message)
 }

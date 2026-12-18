@@ -493,6 +493,7 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 			row.DeviceID != req.DeviceID || row.ChannelID != req.ChannelID || row.Stamp == nil ||
 			row.Stamp.GrantGeneration != grant.GrantGeneration || row.Stamp.RevocationGeneration != grant.RevocationGeneration ||
 			row.Stamp.DeviceRevocationGeneration != grant.DeviceRevocationGeneration ||
+			!store.RequestEnrollmentCurrent(row.Stamp.EnrollmentGeneration, grant.EnrollmentGeneration) ||
 			req.ExpiresAtUnixMs > row.ExpiresAt.UnixMilli() || (req.SessionID != "" && req.SessionID != row.DeviceSessionID) {
 			return "", false, ErrForbidden
 		}

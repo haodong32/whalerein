@@ -561,6 +561,50 @@ async fn session_origin_metadata_never_replaces_the_public_cache_identity() {
     assert_eq!(empty_agent.source, "cache");
 }
 
+#[tokio::test]
+async fn an_offline_named_agent_listing_falls_back_to_cached_rows_after_restart() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![online("inst-a"), online("inst-b")];
+        host.sessions = vec![
+            proto_session("public-a", "inst-a", "a"),
+            proto_session("public-b", "inst-b", "b"),
+        ];
+    }
+    let (client, secrets) = core(dir.path());
+    client
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // Warm the filtered cache and its per-Agent membership while online.
+    let live = client.sessions_for("host-1", Some("inst-b")).await.unwrap();
+    assert_eq!(live.sessions.len(), 1);
+    assert_eq!(live.sessions[0].session_id, "public-b");
+    drop(client);
+
+    access.host.lock().unwrap().host_online = false;
+    let reopened = Core::new(CoreOptions {
+        data_dir: dir.path().to_path_buf(),
+        secrets,
+    })
+    .unwrap();
+    // A fresh process has no cached channel or catalog, so routing
+    // negotiation cannot run; the named-Agent listing must still serve the
+    // cached filtered inventory.
+    let offline = reopened
+        .sessions_for("host-1", Some("inst-b"))
+        .await
+        .unwrap();
+    assert_eq!(offline.source, "cache");
+    assert!(!offline.complete);
+    assert_eq!(offline.sessions.len(), 1);
+    assert_eq!(offline.sessions[0].session_id, "public-b");
+    assert_eq!(offline.sessions[0].instance_id, "inst-b");
+}
+
 // AC-12/AC-13 scoped catalog state
 #[tokio::test]
 async fn catalog_cache_advances_only_with_the_visibility_generation() {

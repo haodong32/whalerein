@@ -18,24 +18,74 @@
     endLabel: string;
     nextLabel: string;
   } = $props();
+
+  const ranges = ['start', 'end'] as const;
+  let dateInput: HTMLDivElement | undefined = $state();
+
+  // Bits UI 2.22 labels every range segment from the single DateRangePicker.Label
+  // and renders each input wrapper as role="presentation", so startLabel and
+  // endLabel cannot reach the spinbutton names. Label each wrapper as its own
+  // group and point its segments at that group instead.
+  $effect(() => {
+    if (!dateInput) return;
+    const root = dateInput;
+    const relabel = () => {
+      for (const group of root.querySelectorAll<HTMLElement>('[data-wr-range-group]')) {
+        if (!group.id) continue;
+        for (const segment of group.querySelectorAll<HTMLElement>(
+          '[role="spinbutton"][data-date-field-segment]'
+        )) {
+          const labelledBy = `${segment.id} ${group.id}`;
+          if (segment.id && segment.getAttribute('aria-labelledby') !== labelledBy) {
+            segment.setAttribute('aria-labelledby', labelledBy);
+          }
+        }
+      }
+    };
+    relabel();
+    // Bits UI resolves its own label node after mount, so re-apply whenever it
+    // rewrites the segment references or replaces the segments.
+    const observer = new MutationObserver(relabel);
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-labelledby']
+    });
+    return () => observer.disconnect();
+  });
 </script>
 
 <div class="wr-field">
-  <DateRangePicker.Root bind:value {locale} {disabled} {...rest}>
+  <DateRangePicker.Root
+    bind:value
+    {locale}
+    {disabled}
+    calendarLabel={label}
+    aria-label={label}
+    {...rest}
+  >
     <DateRangePicker.Label class="wr-label">{label}</DateRangePicker.Label>
-    <div class="wr-date-input">
-      {#each ['start', 'end'] as part}{#if part === 'end'}<span aria-hidden="true">
+    <div class="wr-date-input" bind:this={dateInput}>
+      {#each ranges as type (type)}{#if type === 'end'}<span aria-hidden="true">
             →
           </span>{/if}<DateRangePicker.Input
-          type={part as 'start' | 'end'}
-          aria-label={part === 'start' ? startLabel : endLabel}
+          {type}
+          data-wr-range-group={type}
+          aria-label={type === 'start' ? startLabel : endLabel}
         >
-          {#snippet children({ segments })}{#each segments as segment}<DateRangePicker.Segment
-                part={segment.part}
-                class="wr-date-segment"
-              >
-                {segment.value}
-              </DateRangePicker.Segment>{/each}{/snippet}
+          {#snippet child({ props, segments })}<div
+              {...props}
+              role="group"
+              aria-labelledby={undefined}
+            >
+              {#each segments as segment}<DateRangePicker.Segment
+                  part={segment.part}
+                  class="wr-date-segment"
+                >
+                  {segment.value}
+                </DateRangePicker.Segment>{/each}
+            </div>{/snippet}
         </DateRangePicker.Input>{/each}
       <DateRangePicker.Trigger class="wr-icon-button" aria-label={label}>
         <CalendarDays size={16} />

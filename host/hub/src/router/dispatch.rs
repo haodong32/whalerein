@@ -1,5 +1,22 @@
 use super::*;
 
+/// Canonical detail for a target fenced immediately before dispatch.
+///
+/// The canonical prefix selects the same `Conflict` wire class on immediate,
+/// durable and duplicate replies. The suffix retains why the fence rejected
+/// the target without exposing internal identifiers.
+fn fence_failure_detail(error: &HubError) -> String {
+    let reason = match error {
+        HubError::NotChecked
+        | HubError::AgentConflict
+        | HubError::Offline
+        | HubError::StaleTarget
+        | HubError::InstanceNotFound => error.to_string(),
+        _ => "target is unavailable".into(),
+    };
+    format!("{TARGET_CHANGED_BEFORE_DISPATCH}: {reason}")
+}
+
 impl Hub {
     /// Route one operation through the full admission pipeline.
     pub async fn dispatch(
@@ -239,13 +256,14 @@ impl Hub {
         ) {
             Ok(attached) => attached,
             Err(error) => {
+                let detail = fence_failure_detail(&error);
                 self.finish(
                     &authority,
                     &grant,
                     &operation,
                     JournalState::FailedBeforeDispatch,
                     Some(RejectCode::StaleTarget),
-                    Some("target_changed_before_dispatch"),
+                    Some(&detail),
                     None,
                 )?;
                 return Ok(OperationReceipt {
@@ -253,7 +271,7 @@ impl Hub {
                     state: ReceiptState::FailedBeforeDispatch,
                     instance: Some(instance_public),
                     session: session_public,
-                    detail: Some(error.to_string()),
+                    detail: Some(detail),
                     result: None,
                 });
             }
@@ -842,6 +860,7 @@ impl Hub {
         ) {
             Ok(attached) => attached,
             Err(error) => {
+                let detail = fence_failure_detail(&error);
                 self.store.release_approval(authority, public_id.as_str())?;
                 self.finish(
                     authority,
@@ -849,7 +868,7 @@ impl Hub {
                     operation,
                     JournalState::FailedBeforeDispatch,
                     Some(RejectCode::StaleTarget),
-                    Some("target_changed_before_dispatch"),
+                    Some(&detail),
                     None,
                 )?;
                 drop(permit);
@@ -858,7 +877,7 @@ impl Hub {
                     state: ReceiptState::FailedBeforeDispatch,
                     instance: Some(resolved.instance.public_id.clone()),
                     session: Some(PublicSessionId::from_hex(&session.public_id)?),
-                    detail: Some(error.to_string()),
+                    detail: Some(detail),
                     result: None,
                 });
             }
@@ -1078,6 +1097,7 @@ impl Hub {
         ) {
             Ok(attached) => attached,
             Err(error) => {
+                let detail = fence_failure_detail(&error);
                 self.store.release_question(authority, public_id.as_str())?;
                 self.finish(
                     authority,
@@ -1085,7 +1105,7 @@ impl Hub {
                     operation,
                     JournalState::FailedBeforeDispatch,
                     Some(RejectCode::StaleTarget),
-                    Some("target_changed_before_dispatch"),
+                    Some(&detail),
                     None,
                 )?;
                 drop(permit);
@@ -1094,7 +1114,7 @@ impl Hub {
                     state: ReceiptState::FailedBeforeDispatch,
                     instance: Some(resolved.instance.public_id.clone()),
                     session: Some(PublicSessionId::from_hex(&session.public_id)?),
-                    detail: Some(error.to_string()),
+                    detail: Some(detail),
                     result: None,
                 });
             }
@@ -1270,9 +1290,9 @@ impl Hub {
             ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return NativeCallOutcome::Rejected(
+                    return NativeCallOutcome::rejected(
                         RejectCode::StaleTarget,
-                        "the instance changed before creation completed".into(),
+                        "the instance changed before creation completed",
                     )
                 }
                 Err(error) => return NativeCallOutcome::from_hub_error(&error.into()),
@@ -1303,9 +1323,9 @@ impl Hub {
             let parent = match &resolved.session {
                 Some(session) => session,
                 None => {
-                    return NativeCallOutcome::Rejected(
+                    return NativeCallOutcome::rejected(
                         RejectCode::InvalidRequest,
-                        "fork requires a parent session".into(),
+                        "fork requires a parent session",
                     )
                 }
             };
@@ -1324,7 +1344,7 @@ impl Hub {
                     (receipt.native_receipt, receipt.lifecycle_warning)
                 }
                 crate::types::ExecutionOutcome::Rejected { code, detail } => {
-                    return NativeCallOutcome::Rejected(code, detail)
+                    return NativeCallOutcome::rejected(code, detail)
                 }
                 crate::types::ExecutionOutcome::Unknown { detail } => {
                     return NativeCallOutcome::Unknown(detail)
@@ -1359,9 +1379,9 @@ impl Hub {
             ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return NativeCallOutcome::Rejected(
+                    return NativeCallOutcome::rejected(
                         RejectCode::StaleTarget,
-                        "the instance changed before the fork completed".into(),
+                        "the instance changed before the fork completed",
                     )
                 }
                 Err(error) => return NativeCallOutcome::from_hub_error(&error.into()),
@@ -1408,9 +1428,9 @@ impl Hub {
         let session = match &resolved.session {
             Some(session) => session,
             None => {
-                return NativeCallOutcome::Rejected(
+                return NativeCallOutcome::rejected(
                     RejectCode::InvalidRequest,
-                    "operation requires a session".into(),
+                    "operation requires a session",
                 )
             }
         };
@@ -1463,9 +1483,9 @@ impl Hub {
                 let submitted = match &operation.payload {
                     OperationPayload::MessageReply { submitted } => submitted.as_str(),
                     _ => {
-                        return NativeCallOutcome::Rejected(
+                        return NativeCallOutcome::rejected(
                             RejectCode::InvalidRequest,
-                            "message reply requires a submitted id".into(),
+                            "message reply requires a submitted id",
                         )
                     }
                 };

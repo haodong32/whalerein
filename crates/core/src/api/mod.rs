@@ -99,9 +99,10 @@ pub use types::{
     QuestionFreshness, QuestionItemInfo, QuestionOptionInfo, QuestionPageInfo, QuestionReceiptInfo,
     QuestionStamp, QuestionView, RevocationOutcome, RevocationRetention, RuntimeBuild,
     RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot, RuntimeSource, RuntimeWatch,
-    SessionCapabilities, SessionEvent, SessionEventPayload, SessionList, SessionListRequest,
-    SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance, WaitInput,
-    WaitObservation, WaitReason, WaitState, WorkspaceSummary, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+    SessionCapabilities, SessionEvent, SessionEventPayload, SessionInventoryRequest, SessionList,
+    SessionListRequest, SessionModel, SessionSummary, SourceAvailability, SourceCatalog,
+    SourceInstance, WaitInput, WaitObservation, WaitReason, WaitState, WorkspaceSummary,
+    RUNTIME_SNAPSHOT_SCHEMA_VERSION,
 };
 
 // Delivery choices are Core-owned; wire conversion stays internal.

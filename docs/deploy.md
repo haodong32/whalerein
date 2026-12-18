@@ -76,11 +76,14 @@ carries:
 | `client_addr_status` | `forwarded`, `direct`, or `unavailable` |
 
 Generate the 256-bit master key once per environment with
-`openssl rand -base64 32`, put it in the deployment secret store, and set
-`http.client_reference.key` from `${WHALEREIN_CLIENT_REF_KEY}`. Put it in
-`http.client_reference.window` (`monthly` or `daily`). The window changes
-automatically; the master key changes only on compromise or an explicit annual
-rotation. Never reuse a key across environments.
+`openssl rand -base64 32`, put it in the deployment secret store (for the
+Compose stack, the untracked `deploy/.env`), and set
+`http.client_reference.key` from `${WHALEREIN_CLIENT_REF_KEY}`. The Compose
+stack forwards `WHALEREIN_CLIENT_REF_KEY` and configures the window in
+`deploy/compose/access.yaml` (`monthly`; change it to `daily` there). Without a
+key, access records carry only `client_addr_status` and no reference. The
+window changes automatically; the master key changes only on compromise or an
+explicit annual rotation. Never reuse a key across environments.
 
 The reference computation is in the
 [operations runbook](operations/access-runbook.md#correlate-an-operator-held-ip-with-a-record).

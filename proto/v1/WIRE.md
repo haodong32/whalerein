@@ -315,7 +315,9 @@ self-revoke path.
 The optional `ws` parameter is the `ws(s)://` WebSocket endpoint advertised by
 Access (normally the public origin plus `/v1/ws`). If it is absent the client
 derives `wss` on the Access URL host with the `/v1/ws` path; self-hosted
-deployments should always advertise it explicitly.
+deployments should always advertise it explicitly. Clients accept a plaintext
+`ws://` parameter only for loopback hosts (`127.0.0.0/8`, `localhost` or
+`[::1]`); any other WebSocket endpoint must be `wss://`.
 
 The client generates its device id and X25519 identity key once, then runs
 hybrid SIGMA-I with prologue:
@@ -1673,20 +1675,24 @@ refused with HTTP `401` before the upgrade, so no close code is sent.
 
 ### Per-hop frame fit
 
-`TransportBudget.packet_bytes` is the largest complete WebSocket binary frame a
-receiver accepts. The full frame counts, not just ciphertext:
+`TransportBudget.packet_bytes` is the largest complete encoded WebSocket binary
+frame a receiver accepts. The full frame counts, not just ciphertext:
 
 ```text
-frame_bytes = 40 + len(channel) + len(correlation) + len(body)
+frame_bytes = len(serialized WsFrame)
 ```
 
-`40` is the fixed envelope header (version, type, flags, message id, sequence,
-deadline, error code and the three variable-length prefixes); `channel` and
-`correlation` are the UTF-8 frame fields; `body` is the binary protobuf outer
-envelope. The outer envelope already contains every protocol field, the
-reference or inline body, nonce, and the 16-byte ChaCha20-Poly1305 tag. A sender
-computes `frame_bytes` with the actual channel and correlation it will use; it
-never estimates from ciphertext length alone.
+Every frame is one serialized `whalerein.v1.WsFrame`, so `frame_bytes` is the
+protobuf encoding of that envelope: its scalar fields (`type`, `flags`,
+`message_id`, `deadline_unix_ms`, `error_code`, `reason`, `retry_after_ms`), the
+`channel` and `correlation` strings and the `body` bytes, each with the field tag
+and length prefix protobuf emits. `body` is the serialized outer envelope, which
+already contains every protocol field, the reference or inline body, nonce, and
+the 16-byte ChaCha20-Poly1305 tag. A sender sizes the frame with the actual
+channel and correlation it will use, and never estimates from ciphertext length
+alone. Packaged profiles carry a local `packet_overhead_bytes` planning reserve
+for that framing, but it is not a wire field: the encoded frame is
+authoritative.
 
 The receiver budget and the frame-fit rule below apply identically to reliable
 and best-effort channels; a best-effort frame simply has no acknowledgement.
@@ -1801,7 +1807,7 @@ profile: a 512 KiB complete WebSocket frame and a 16 MiB logical envelope.
 
 | Field | Meaning |
 |---|---|
-| `packet_bytes` | Largest complete WebSocket binary frame accepted, including the 40-byte envelope header, channel, correlation, outer envelope and ciphertext framing. |
+| `packet_bytes` | Largest complete encoded `WsFrame` accepted, including its field tags and length prefixes, `channel`, `correlation`, the outer envelope and ciphertext framing. |
 | `envelope_bytes` | Largest complete encoded message accepted in any representation. |
 | `bulk_concurrency` | Concurrent HTTPS ciphertext transfers admitted per receiver. |
 | `reserved_bytes` | Ciphertext bytes the receiver may hold reserved or in flight. |

@@ -284,4 +284,56 @@ struct StreamMarkdownCodeLineLayoutTests {
         #expect(layout.lines[3].tint == nil)
         #expect(makeLayout("+ not a diff").lines[0].tint == nil)
     }
+
+    @Test("the layout cache keys on span offsets and kinds, not only the count")
+    func cachedLayoutDistinguishesSpans() {
+        // Identical text and span count, different kinds: Swift keyword vs Go
+        // string highlighting for the same run. The shape of the key alone used
+        // to collide and return the first language's spans to the second.
+        let kindContent = "package cacheKeyRegressionKind // stable"
+        let keyword = MarkdownHighlightSpan(start: 0, end: 7, kind: .keyword)
+        let string = MarkdownHighlightSpan(start: 0, end: 7, kind: .string)
+        let keywordLayout = StreamMarkdownCodeLineLayout.cached(
+            content: kindContent,
+            spans: [keyword],
+            isDiff: false,
+            addTint: .green,
+            deleteTint: .red,
+            hunkTint: .blue
+        )
+        let stringLayout = StreamMarkdownCodeLineLayout.cached(
+            content: kindContent,
+            spans: [string],
+            isDiff: false,
+            addTint: .green,
+            deleteTint: .red,
+            hunkTint: .blue
+        )
+        #expect(keywordLayout.lines.first?.spans == [keyword])
+        #expect(stringLayout.lines.first?.spans == [string])
+
+        // Same text, count and kind, different byte offsets also need distinct
+        // entries.
+        let offsetContent = "let cacheKeyRegressionOffset = 1 // stable"
+        let first = MarkdownHighlightSpan(start: 0, end: 3, kind: .keyword)
+        let second = MarkdownHighlightSpan(start: 4, end: 7, kind: .keyword)
+        let firstLayout = StreamMarkdownCodeLineLayout.cached(
+            content: offsetContent,
+            spans: [first],
+            isDiff: false,
+            addTint: .green,
+            deleteTint: .red,
+            hunkTint: .blue
+        )
+        let secondLayout = StreamMarkdownCodeLineLayout.cached(
+            content: offsetContent,
+            spans: [second],
+            isDiff: false,
+            addTint: .green,
+            deleteTint: .red,
+            hunkTint: .blue
+        )
+        #expect(firstLayout.lines.first?.spans == [first])
+        #expect(secondLayout.lines.first?.spans == [second])
+    }
 }

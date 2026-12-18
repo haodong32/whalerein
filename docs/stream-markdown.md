@@ -27,7 +27,7 @@ callbacks.
 ```mermaid
 flowchart TD
     subgraph Kernel["crates/stream-markdown-core (pure Rust)"]
-        PRE["pre-pass: \\(...\\) / \\[...\\] outside code"] --> CM["pulldown-cmark CommonMark + GFM + math"]
+        PRE["pre-pass: details + \\(...\\) / \\[...\\] outside code and raw HTML"] --> CM["pulldown-cmark CommonMark + GFM + math"]
         CM --> ARENA["arena builder: stable_id, nesting cap, alerts/details"]
         ARENA --> REG["LanguageRegistry: tree-sitter + CustomHighlighter"]
         REG --> LRU["bounded LRU keyed by (canonical language, xxh3_64(code))"]
@@ -74,6 +74,12 @@ pub struct MarkdownBlock { pub stable_id: u64, pub kind: MarkdownBlockKind }
   empty `spans`, a raw-HTML construct becomes safe text, an oversized fence is
   rendered but not highlighted, and a trailing open fence/math block carries
   `is_closed = false` instead of swallowing later text.
+- **Details and math scope.** Only a top-level `<details>` becomes a `Details`
+  block; one nested in a blockquote, list item, footnote definition or raw HTML
+  block stays literal raw HTML in its container. The source pre-pass that
+  extracts top-level details and rewrites math skips fenced, indented and inline
+  code and raw HTML blocks (including code blocks nested in blockquotes and list
+  items).
 
 Frozen names and semantics are documented in the
 [kernel README](../crates/stream-markdown-core/README.md#frozen-public-contract)

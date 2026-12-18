@@ -33,10 +33,9 @@ func env(lookup map[string]string) func(string) (string, bool) {
 
 func validEnv() map[string]string {
 	return map[string]string{
-		"DB_URL":         "postgres://access@db/access",
-		"ADMIN_TOKEN":    "admin-secret",
-		"HOST_TOKEN":     "host-secret",
-		"INTERNAL_TOKEN": "internal-secret",
+		"DB_URL":      "postgres://access@db/access",
+		"ADMIN_TOKEN": "admin-secret",
+		"HOST_TOKEN":  "host-secret",
 	}
 }
 
@@ -329,10 +328,17 @@ func TestUnknownModeIsRejected(t *testing.T) {
 }
 
 func TestExternalSettingsAreInvalidInStandaloneMode(t *testing.T) {
-	c := Default()
-	c.External.Issuer = "fixture://issuer/a"
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "only valid in external mode") {
-		t.Fatalf("standalone accepted external settings: %v", err)
+	for name, mutate := range map[string]func(*Config){
+		"issuer":        func(c *Config) { c.External.Issuer = "fixture://issuer/a" },
+		"node capacity": func(c *Config) { c.External.NodeCapacity = 8 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := validConfig(t)
+			mutate(&c)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "only valid in external mode") {
+				t.Fatalf("standalone accepted external %s setting: %v", name, err)
+			}
+		})
 	}
 }
 
@@ -656,6 +662,59 @@ func TestWSConfigIsValidated(t *testing.T) {
 		mutate(&cfg.WS)
 		if err := cfg.Validate(); err == nil {
 			t.Fatalf("%s: invalid transport accepted", name)
+		}
+	}
+}
+
+func TestListenAddressSyntaxIsValidated(t *testing.T) {
+	base := validConfig(t)
+	base.WS = Default().WS
+	wsEmptyHost := base
+	wsEmptyHost.WS.Listen = ":8443"
+	wsEmptyHost.WS.TLSCert, wsEmptyHost.WS.TLSKey = "/tmp/cert.pem", "/tmp/key.pem"
+	if err := wsEmptyHost.Validate(); err == nil || !strings.Contains(err.Error(), "ws.listen must be a host:port address") {
+		t.Fatalf("empty ws.listen host error = %v, want host:port validation failure", err)
+	}
+	invalid := map[string]string{
+		"missing port": "127.0.0.1",
+		"out of range": "127.0.0.1:65536",
+		"non-numeric":  "127.0.0.1:not-a-port",
+		"empty port":   "127.0.0.1:",
+		"host space":   "127.0.0.1 :8443",
+	}
+	for name, listen := range invalid {
+		t.Run("public "+name, func(t *testing.T) {
+			cfg := base
+			cfg.Listen = listen
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "listen must") {
+				t.Fatalf("public listen %q error = %v, want listener syntax validation failure", listen, err)
+			}
+		})
+	}
+	for name, listen := range invalid {
+		t.Run("ws "+name, func(t *testing.T) {
+			cfg := base
+			cfg.WS.Listen = listen
+			// TLS removes the plaintext loopback check so malformed hosts are
+			// only caught by listener syntax validation.
+			cfg.WS.TLSCert, cfg.WS.TLSKey = "/tmp/cert.pem", "/tmp/key.pem"
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "ws.listen") {
+				t.Fatalf("ws.listen %q error = %v, want listener syntax validation failure", listen, err)
+			}
+		})
+	}
+	for _, listen := range []string{":8080", "127.0.0.1:0", "127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
+		cfg := base
+		cfg.Listen = listen
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid public listen %q rejected: %v", listen, err)
+		}
+	}
+	for _, listen := range []string{"127.0.0.1:0", "127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
+		cfg := base
+		cfg.WS.Listen = listen
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid ws.listen %q rejected: %v", listen, err)
 		}
 	}
 }

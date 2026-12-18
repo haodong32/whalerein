@@ -134,7 +134,10 @@ impl AttachmentReference {
 ///
 /// It is read from the same scoped `OpenAttachment` query a download uses, so
 /// an attachment outside the loaded history window is still describable
-/// without inventing a second cache. Bytes are never fetched here.
+/// without inventing a second cache. Bytes are never fetched here. `name` is
+/// the validated safe local filename a download uses: the Host's display
+/// suggestion goes through the same resolution, and a missing or blank
+/// suggestion uses the media-derived default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentDescriptor {
     pub name: String,
@@ -215,26 +218,7 @@ impl EffectivePolicy {
         policy: &whalerein_proto::AttachmentPolicy,
         limits: &AttachmentLimits,
     ) -> CoreResult<Self> {
-        if policy.max_chunk_bytes == 0
-            || policy.max_concurrent == 0
-            || policy.idle_timeout_ms == 0
-            || policy.overall_timeout_ms == 0
-        {
-            return Err(CoreError::Security(
-                "attachment policy from the Host is invalid".into(),
-            ));
-        }
-        if policy.max_total_bytes > 0 && u64::from(policy.max_chunk_bytes) > policy.max_total_bytes
-        {
-            return Err(CoreError::Security(
-                "attachment policy chunk exceeds its total".into(),
-            ));
-        }
-        if policy.idle_timeout_ms >= policy.overall_timeout_ms {
-            return Err(CoreError::Security(
-                "attachment policy idle timeout must be below its overall timeout".into(),
-            ));
-        }
+        validate_policy(policy)?;
         let total = min_positive(policy.max_total_bytes, limits.max_total_bytes).unwrap_or(0);
         let chunk_ceiling = min_positive(
             u64::from(policy.max_chunk_bytes),
@@ -490,6 +474,15 @@ pub fn default_attachment_name(media_type: &str) -> String {
     format!("attachment.{}", attachment_extension(media_type))
 }
 
+/// The Source display name when it supplied one, else `None`.
+///
+/// Metadata reads and downloads resolve the same suggestion so a name made of
+/// whitespace cannot report a default in one path and fail as unsafe in the
+/// other.
+fn suggested_attachment_name(metadata: &whalerein_proto::AttachmentMetadata) -> Option<&str> {
+    (!metadata.name.trim().is_empty()).then_some(metadata.name.as_str())
+}
+
 pub(crate) fn safe_file_name(value: &str, explicit: bool) -> CoreResult<String> {
     if value.is_empty() || value.len() > MAX_SUGGESTION_BYTES {
         return Err(CoreError::InvalidInput(
@@ -601,6 +594,22 @@ fn is_reserved_name(name: &str) -> bool {
     )
 }
 
+/// Resolve the safe local filename a download uses when the caller supplies no
+/// explicit name.
+///
+/// The Host's suggestion is untrusted display input: only its final path
+/// component may name a local file, and unsafe or reserved names are rejected
+/// rather than saved. A missing or blank suggestion falls back to the
+/// media-derived default. Metadata reads share this resolution so a descriptor
+/// never advertises a different name, or reports available a name a download
+/// rejects.
+fn resolve_download_name(metadata: &whalerein_proto::AttachmentMetadata) -> CoreResult<String> {
+    match suggested_attachment_name(metadata) {
+        Some(name) => safe_file_name(name, false),
+        None => safe_file_name(&default_attachment_name(&metadata.media_type), false),
+    }
+}
+
 fn validate_metadata(
     metadata: &whalerein_proto::AttachmentMetadata,
     reference: &AttachmentReference,
@@ -674,6 +683,22 @@ fn validate_metadata(
         .policy
         .as_ref()
         .ok_or_else(|| CoreError::Security("attachment policy is missing".into()))?;
+    validate_policy(policy)?;
+    let effective_total = if metadata.size == 0 {
+        object.plaintext_bytes
+    } else {
+        metadata.size
+    };
+    if policy.max_total_bytes > 0 && effective_total > policy.max_total_bytes {
+        return Err(payload_too_large(
+            "attachment exceeds the effective total policy",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the Host's attachment policy shape and internal relations.
+fn validate_policy(policy: &whalerein_proto::AttachmentPolicy) -> CoreResult<()> {
     if policy.max_chunk_bytes == 0
         || policy.max_concurrent == 0
         || policy.idle_timeout_ms == 0
@@ -681,6 +706,16 @@ fn validate_metadata(
     {
         return Err(CoreError::Security(
             "attachment policy from the Host is invalid".into(),
+        ));
+    }
+    if policy.max_total_bytes > 0 && u64::from(policy.max_chunk_bytes) > policy.max_total_bytes {
+        return Err(CoreError::Security(
+            "attachment policy chunk exceeds its total".into(),
+        ));
+    }
+    if policy.idle_timeout_ms >= policy.overall_timeout_ms {
+        return Err(CoreError::Security(
+            "attachment policy idle timeout must be below its overall timeout".into(),
         ));
     }
     Ok(())
@@ -1080,11 +1115,7 @@ impl Core {
         } else {
             metadata.size
         };
-        let name = if metadata.name.trim().is_empty() {
-            default_attachment_name(&metadata.media_type)
-        } else {
-            metadata.name.clone()
-        };
+        let name = resolve_download_name(&metadata)?;
         Ok(AttachmentDescriptor {
             name,
             media_type: metadata.media_type.clone(),
@@ -1320,29 +1351,21 @@ impl Core {
             );
             return Err(error);
         }
-        let suggested_name = if metadata.name.is_empty() {
-            None
-        } else {
-            Some(metadata.name.clone())
-        };
         let name = match explicit_name {
             Some(name) => name,
-            None => match suggested_name.as_deref() {
-                Some(name) => match safe_file_name(name, false) {
-                    Ok(name) => name,
-                    Err(error) => {
-                        self.attachment_diagnostic(
-                            "download_commit",
-                            "failed",
-                            Some("invalid_name"),
-                            0,
-                            None,
-                            None,
-                        );
-                        return Err(error);
-                    }
-                },
-                None => safe_file_name(&default_attachment_name(&metadata.media_type), false)?,
+            None => match resolve_download_name(&metadata) {
+                Ok(name) => name,
+                Err(error) => {
+                    self.attachment_diagnostic(
+                        "download_commit",
+                        "failed",
+                        Some("invalid_name"),
+                        0,
+                        None,
+                        None,
+                    );
+                    return Err(error);
+                }
             },
         };
         let target = request.destination.join(&name);

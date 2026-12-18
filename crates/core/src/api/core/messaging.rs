@@ -777,7 +777,10 @@ impl Core {
                 "command recovery identity is unavailable for this profile".into(),
             ));
         }
-        if pending.host_fingerprint != self.confirmed_host_fingerprint(&pending.host_id)? {
+        if !crate::pairing::fingerprints_match(
+            &pending.host_fingerprint,
+            &self.confirmed_host_fingerprint(&pending.host_id)?,
+        ) {
             return Err(CoreError::Conflict(
                 "command belongs to a different confirmed Host identity".into(),
             ));

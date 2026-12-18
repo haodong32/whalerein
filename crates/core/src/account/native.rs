@@ -627,7 +627,7 @@ impl AccountClient {
     ) -> CoreResult<Option<RegionalSession>> {
         Ok(load_state(secrets)?
             .active
-            .filter(|session| session.expires > unix_now())
+            .filter(|session| session.expires > unix_now() && !session.proof_key.is_empty())
             .and_then(|mut session| session.regional.take())
             .filter(|regional| device_id.is_none_or(|device| regional.device_id == device)))
     }
@@ -1231,6 +1231,18 @@ impl AccountClient {
             return Err(error);
         }
         state.attempt = None;
+        // A fresh sign-in replaces any earlier session, including a legacy
+        // proof-less session that status() can no longer use. Keep the old
+        // session's revocation credential so the superseded remote session is
+        // still signed out.
+        if let Some(mut previous) = state.active.take() {
+            if previous.id != active.session_id {
+                state.logouts.push(Logout {
+                    id: std::mem::take(&mut previous.id),
+                    revocation: std::mem::take(&mut previous.revocation),
+                });
+            }
+        }
         let verified = active.account;
         state.active = Some(Session {
             id: active.session_id,
@@ -1530,7 +1542,10 @@ impl AccountClient {
             .active
             .ok_or(CoreError::AuthenticationRequired)?;
         verify_bound_scope(&self.instance, &session.verified)?;
-        if session.expires <= unix_now() || expected.is_some_and(|id| id != session.id) {
+        if session.expires <= unix_now()
+            || session.proof_key.is_empty()
+            || expected.is_some_and(|id| id != session.id)
+        {
             return Err(CoreError::AuthenticationRequired);
         }
         Ok(std::mem::take(&mut session.credential))
@@ -1635,8 +1650,19 @@ fn single_query_value(url: &Url, name: &str) -> Option<String> {
 /// Decodes a Cloud `201 Created` response. Other statuses map to the same
 /// stable families the native device flow uses.
 async fn decode_created<T: DeserializeOwned>(response: Response) -> CoreResult<T> {
-    match response.status() {
-        StatusCode::CREATED => decode(response).await,
+    if response.status() == StatusCode::CREATED {
+        return decode(response).await;
+    }
+    let (status, code) = rejection(response).await;
+    if let Some(error) = shared_rejection(status, code.as_deref()) {
+        return Err(error);
+    }
+    match status {
+        // The attempts route is fixed; a peer that does not serve it cannot
+        // complete this client's sign-in contract, so retrying cannot help.
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+            Err(CoreError::ProtocolIncompatible)
+        }
         StatusCode::BAD_REQUEST => Err(CoreError::InvalidInput(
             "the Cloud sign-in request was rejected".into(),
         )),
@@ -1732,19 +1758,12 @@ async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T>
     if matches!(response.status(), StatusCode::OK | StatusCode::ACCEPTED) {
         return decode(response).await;
     }
-    #[derive(Deserialize)]
-    struct Problem {
-        code: String,
+    let (status, code) = rejection(response).await;
+    if let Some(error) = shared_rejection(status, code.as_deref()) {
+        return Err(error);
     }
-    let status = response.status();
-    let code = decode::<Problem>(response)
-        .await
-        .ok()
-        .map(|problem| problem.code);
     let error = match code.as_deref() {
         Some("device_revoked") => CoreError::Revoked,
-        Some("client_upgrade_required") => CoreError::ProtocolIncompatible,
-        _ if status == StatusCode::UPGRADE_REQUIRED => CoreError::ProtocolIncompatible,
         Some("authorization_expired") => CoreError::AuthorizationExpired,
         Some("step_up_required") => CoreError::AuthenticationRequired,
         Some("device_conflict") => {
@@ -1772,11 +1791,51 @@ async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T>
 }
 
 async fn decode_success<T: DeserializeOwned>(response: Response) -> CoreResult<T> {
-    match response.status() {
-        StatusCode::OK => decode(response).await,
+    if response.status() == StatusCode::OK {
+        return decode(response).await;
+    }
+    let (status, code) = rejection(response).await;
+    if let Some(error) = shared_rejection(status, code.as_deref()) {
+        return Err(error);
+    }
+    match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(CoreError::Unauthorized),
         _ => Err(unavailable()),
     }
+}
+
+/// Shared Cloud account outcomes that every account call keeps distinct.
+///
+/// The shared account client maps an upgrade requirement and a request or
+/// gateway timeout for every call. A native endpoint must not flatten those
+/// into a generic retryable outage.
+fn shared_rejection(status: StatusCode, code: Option<&str>) -> Option<CoreError> {
+    match code {
+        Some("client_upgrade_required") => Some(CoreError::ProtocolIncompatible),
+        _ if status == StatusCode::UPGRADE_REQUIRED => Some(CoreError::ProtocolIncompatible),
+        _ if matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+        ) =>
+        {
+            Some(CoreError::Timeout)
+        }
+        _ => None,
+    }
+}
+
+/// Read the error status and optional problem code without losing either.
+async fn rejection(response: Response) -> (StatusCode, Option<String>) {
+    #[derive(Deserialize)]
+    struct Problem {
+        code: String,
+    }
+    let status = response.status();
+    let code = decode::<Problem>(response)
+        .await
+        .ok()
+        .map(|problem| problem.code);
+    (status, code)
 }
 
 async fn decode<T: DeserializeOwned>(mut response: Response) -> CoreResult<T> {

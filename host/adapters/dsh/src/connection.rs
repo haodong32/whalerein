@@ -30,7 +30,9 @@ use whalerein_hub::question::{
 };
 
 use crate::discovery::Instance;
-use crate::events::{live_from_native_frame, queue_content_blocks, Projection};
+use crate::events::{
+    live_from_native_baseline, live_from_native_frame, queue_content_blocks, Projection,
+};
 use crate::protocol::{
     ApprovalItem, Initialize, Notification, QuestionItem, WireModelCatalog, WireModelSelection,
     WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState, WireSessionSummary,
@@ -245,23 +247,10 @@ impl DshConnection {
         // The App Server can own a pending approval or an open question
         // without that input being visible in the native local wait state.
         if state.running {
-            let (approvals, questions) = tokio::try_join!(
-                self.approvals(Some(session)),
-                self.question_items(Some(session)),
-            )?;
-            if approvals
-                .iter()
-                .any(|approval| &approval.session == session)
-                && !pending_input.contains(&WaitInput::Approval)
-            {
-                pending_input.push(WaitInput::Approval);
-            }
-            if questions
-                .iter()
-                .any(|question| question.session_id == session.0 && question.state == "open")
-                && !pending_input.contains(&WaitInput::Question)
-            {
-                pending_input.push(WaitInput::Question);
+            for kind in self.broker_pending_input(session).await? {
+                if !pending_input.contains(&kind) {
+                    pending_input.push(kind);
+                }
             }
         }
         Ok(WaitState {
@@ -270,6 +259,43 @@ impl DshConnection {
             queue_available: state.queue.is_some(),
             pending_input,
         })
+    }
+
+    /// App Server-owned input that the native local wait state does not report:
+    /// a pending remote approval or an open question for this session.
+    async fn broker_pending_input(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<Vec<WaitInput>, AdapterError> {
+        let (approvals, questions) = tokio::try_join!(
+            self.approvals(Some(session)),
+            self.question_items(Some(session)),
+        )?;
+        let mut pending = Vec::new();
+        if approvals
+            .iter()
+            .any(|approval| &approval.session == session)
+        {
+            pending.push(WaitInput::Approval);
+        }
+        if questions
+            .iter()
+            .any(|question| question.session_id == session.0 && question.state == "open")
+        {
+            pending.push(WaitInput::Question);
+        }
+        Ok(pending)
+    }
+
+    /// Evidenced pending input for a session: the source's native wait-state
+    /// kinds plus input owned by the App Server broker.
+    async fn pending_input(&self, session: &NativeSessionId) -> Vec<WaitInput> {
+        if self.hello.supports("session.wait_state") {
+            if let Ok(state) = self.read_wait_state(session).await {
+                return state.pending_input;
+            }
+        }
+        self.broker_pending_input(session).await.unwrap_or_default()
     }
 
     async fn observe_wait(
@@ -454,6 +480,27 @@ fn uncertain(detail: &str) -> ExecutionOutcome {
     }
 }
 
+/// `session.create` reports definite pre-invocation refusals as typed adapter
+/// errors instead of the uncertain outcome a lost or unknown native reply
+/// must keep. DSH only emits these codes for rejections that prove the write
+/// did not happen; nested placement/preset failures stay `unavailable` and
+/// remain uncertain.
+fn create_error(failure: RpcFailure) -> AdapterError {
+    match failure {
+        RpcFailure::Remote(remote) => match remote.code {
+            -32005 | -32003 => AdapterError::Rejected(RejectCode::Conflict),
+            -32002 => AdapterError::Rejected(RejectCode::NotFound),
+            -32600 | -32602 => AdapterError::Rejected(RejectCode::InvalidRequest),
+            -32010 => AdapterError::Rejected(RejectCode::StaleTarget),
+            -32011 => AdapterError::Rejected(RejectCode::ProtocolMismatch),
+            _ => AdapterError::from(RpcFailure::Remote(remote)),
+        },
+        RpcFailure::FrameLimit => AdapterError::Rejected(RejectCode::InvalidRequest),
+        RpcFailure::Busy => AdapterError::Rejected(RejectCode::Busy),
+        other => AdapterError::from(other),
+    }
+}
+
 fn command_error(method: &str, error: RpcFailure) -> ExecutionOutcome {
     match error {
         RpcFailure::Remote(remote) => {
@@ -551,7 +598,14 @@ impl AgentConnection for DshConnection {
                 params[name] = json!(value);
             }
         }
-        let value: Value = self.call("session.create", self.fenced(params)).await?;
+        if !self.hello.supports("session.create") {
+            return Err(AdapterError::Unsupported);
+        }
+        let value: Value = self
+            .request("session.create", self.fenced(params))
+            .await
+            .map_err(create_error)
+            .and_then(|value| decode("session.create", value))?;
         Ok(CreatedSession {
             native_id: NativeSessionId(required_str(&value, "session_id")?.into()),
             title: value["title"].as_str().unwrap_or_default().into(),
@@ -1541,12 +1595,24 @@ impl Watch {
                 // the first subsequent committed batch.
                 let cursor = history_cursor(cursor);
                 self.history_head = Some(cursor.clone());
-                vec![SourceEvent::HistoryBatch {
+                let mut out = vec![SourceEvent::HistoryBatch {
                     session: self.session.clone(),
                     from: None,
                     messages,
                     cursor,
-                }]
+                }];
+                if let Some(baseline) = frame.get("assistantStream") {
+                    if let Some((attempt, revision, updates)) = live_from_native_baseline(baseline)
+                    {
+                        self.live_revisions.insert(attempt.clone(), revision);
+                        out.extend(updates.into_iter().map(|update| SourceEvent::Live {
+                            session: self.session.clone(),
+                            attempt: attempt.clone(),
+                            update,
+                        }));
+                    }
+                }
+                out
             }
             Some("event") => {
                 let Ok(event) = serde_json::from_value::<WireSessionEvent>(frame["event"].clone())
@@ -1754,6 +1820,54 @@ mod tests {
     }
 
     #[test]
+    fn create_refusals_are_definite_only_for_proven_pre_write_failures() {
+        for (rpc, expected) in [
+            (-32005, AdapterError::Rejected(RejectCode::Conflict)),
+            (-32003, AdapterError::Rejected(RejectCode::Conflict)),
+            (-32002, AdapterError::Rejected(RejectCode::NotFound)),
+            (-32600, AdapterError::Rejected(RejectCode::InvalidRequest)),
+            (-32602, AdapterError::Rejected(RejectCode::InvalidRequest)),
+            (-32010, AdapterError::Rejected(RejectCode::StaleTarget)),
+            (-32011, AdapterError::Rejected(RejectCode::ProtocolMismatch)),
+            (-32016, AdapterError::CreateWorkspaceNotFound),
+            (-32017, AdapterError::CreatePresetNotFound),
+        ] {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    create_error(RpcFailure::Remote(RpcError { code: rpc }))
+                ),
+                format!("{expected:?}"),
+                "create RPC code {rpc}"
+            );
+        }
+        // A refusal that may follow the native write, or an unclassified reply,
+        // must keep the uncertain outcome.
+        for rpc in [-32012, -32013, -32603] {
+            assert!(matches!(
+                create_error(RpcFailure::Remote(RpcError { code: rpc })),
+                AdapterError::Protocol(_)
+            ));
+        }
+        assert!(matches!(
+            create_error(RpcFailure::Remote(RpcError { code: -32015 })),
+            AdapterError::ResponseTooLarge
+        ));
+        assert!(matches!(
+            create_error(RpcFailure::FrameLimit),
+            AdapterError::Rejected(RejectCode::InvalidRequest)
+        ));
+        assert!(matches!(
+            create_error(RpcFailure::Busy),
+            AdapterError::Rejected(RejectCode::Busy)
+        ));
+        assert!(matches!(
+            create_error(RpcFailure::Timeout),
+            AdapterError::Transport(_)
+        ));
+    }
+
+    #[test]
     fn queue_context_blocks_stay_visible_without_action_authority() {
         let items = json!([
             {"id":"native:steering","rpcId":"m1","placement":"steering","content":[{"type":"text","text":"fixture"}]},
@@ -1838,6 +1952,92 @@ mod tests {
             assert_eq!(*from, Some(HistoryCursor(format!("seq:{previous}"))));
             assert_eq!(cursor.0, format!("seq:{seq}"));
         }
+    }
+
+    #[test]
+    fn snapshot_baseline_replays_the_active_assistant_stream() {
+        let mut watch = Watch {
+            id: "watch".into(),
+            session: NativeSessionId("session".into()),
+            scope: "scope".into(),
+            approval_id: None,
+            projection: Projection::default(),
+            history_head: None,
+            live_revisions: HashMap::new(),
+            interests: Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        };
+        let events = watch.follow(&json!({
+            "type":"snapshot",
+            "cursor":1,
+            "records":[],
+            "assistantStream":{
+                "revision":4,
+                "activeAttempt":{
+                    "attemptId":"attempt",
+                    "startedAfterSeq":0,
+                    "turn":2,
+                    "step":1,
+                    "nextIndex":3,
+                    "stream":[
+                        {"type":"text-chunks","time0":1,"index":0,"dt":[1],"texts":["hel","lo"]},
+                        {"type":"chunk","time":2,"chunk":{
+                            "type":"block-end","index":0,"block":{"type":"text","text":"hello"}
+                        }}
+                    ]
+                }
+            }
+        }));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    SourceEvent::HistoryBatch { .. },
+                    SourceEvent::Live { attempt, update: whalerein_hub::LiveUpdate::Started { turn: 2, step: 1 }, .. },
+                    SourceEvent::Live { update: whalerein_hub::LiveUpdate::Delta { block_id, kind: whalerein_hub::LiveBlockKind::Text, text }, .. },
+                    SourceEvent::Live { update: whalerein_hub::LiveUpdate::Delta { text: second, .. }, .. },
+                    SourceEvent::Live { update: whalerein_hub::LiveUpdate::Reset { block_id: reset_block, kind: whalerein_hub::LiveBlockKind::Text, text: reset_text }, .. },
+                ] if attempt == "attempt"
+                    && block_id == "text-0" && text == "hel"
+                    && second == "lo"
+                    && reset_block == "text-0" && reset_text == "hello"
+            ),
+            "baseline must replay started, accumulated deltas and the completed block: {events:?}"
+        );
+        // The baseline revision already includes every frame up to revision 4.
+        assert!(watch
+            .follow(&json!({
+                "type":"assistant-stream",
+                "frame":{"type":"chunk","attemptId":"attempt","revision":4,"index":3,
+                    "chunk":{"type":"text-delta","index":0,"text":"duplicate"}}
+            }))
+            .is_empty());
+        assert!(matches!(
+            watch
+                .follow(&json!({
+                    "type":"assistant-stream",
+                    "frame":{"type":"chunk","attemptId":"attempt","revision":5,"index":3,
+                        "chunk":{"type":"text-delta","index":0,"text":"!"}}
+                }))
+                .as_slice(),
+            [SourceEvent::Live {
+                update: whalerein_hub::LiveUpdate::Delta { text, .. },
+                ..
+            }] if text == "!"
+        ));
+        // A snapshot without an active attempt replays no preview.
+        assert!(matches!(
+            watch
+                .follow(&json!({
+                    "type":"snapshot","cursor":2,"records":[],
+                    "assistantStream":{"revision":6}
+                }))
+                .as_slice(),
+            [SourceEvent::HistoryBatch { .. }]
+        ));
     }
 
     #[test]

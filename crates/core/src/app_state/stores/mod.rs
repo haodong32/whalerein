@@ -71,6 +71,7 @@ impl AppState {
         token.accepts(
             self.identity_epoch,
             self.shell.cloud_account_key().as_ref(),
+            self.shell.cloud_review_account_key().as_ref(),
             self.shell.cloud_account_generation(),
         )
     }

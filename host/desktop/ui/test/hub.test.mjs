@@ -249,6 +249,18 @@ test('AC-09 production hides the environment control and debug can switch enviro
   await expect(button(debug, 'Sign in with browser')).toBeVisible();
 });
 
+test('Failed debug environment switch restores the displayed environment', async (t) => {
+  const page = await windowTest(t, { debug: true, scenario: 'cloud' });
+  const environment = page.getByLabel('Cloud environment');
+  await expect(environment).toHaveValue('staging');
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await environment.selectOption('local');
+  await waitForCall(page, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'local' });
+  // The failed command leaves the service on staging; the select must not keep
+  // showing the environment the user attempted to switch to.
+  await expect(environment).toHaveValue('staging');
+});
+
 test('AC-15 Standalone device revocation requires a native confirmation', async (t) => {
   const page = await windowTest(t, { scenario: 'standalone', owner: 'devices' });
   await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
@@ -287,6 +299,17 @@ test('Standalone Settings reports relay-unset, configured, and failed relay stat
   await expect(failed.getByText('Relay offline', { exact: true })).toBeVisible();
   await expect(failed.getByText('Could not read the configured relay CA.')).toBeVisible();
   await expect(button(failed, 'Pair device')).toBeDisabled();
+});
+
+test('Advanced surfaces the relay configuration error next to the relay settings', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'standalone-error' });
+  const connection = page.getByRole('region', { name: 'Connection' });
+  await expect(connection.getByLabel('Relay address')).toHaveValue('relay.example.test:8443');
+  // Settings reports the runtime's relay error as "Relay offline"; the window
+  // where the relay is edited must explain the same failure.
+  await expect(connection.getByRole('alert')).toContainText(
+    'Could not read the configured relay CA.'
+  );
 });
 
 test('AC-16 Hub source contains no WebView alert dialog or custom appearance control', async () => {
@@ -383,6 +406,27 @@ test('Agent row toggles inline details without interfering with sharing switch',
   await expect(row.locator('.agent-details')).toHaveCount(0);
 });
 
+test('Agent rows explain unavailable and non-running states with the model detail', async (t) => {
+  const needsRestart = await windowTest(t, { scenario: 'needsRestart' });
+  const restartRow = needsRestart.locator('li.agent').filter({ hasText: 'DSH · web · :3080' });
+  await expect(restartRow).toContainText('Not available');
+  await expect(restartRow).toContainText(
+    'Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.'
+  );
+
+  const unsupported = await windowTest(t, { scenario: 'unsupported' });
+  const unsupportedRow = unsupported
+    .locator('li.agent')
+    .filter({ hasText: 'Preview agent · unsupported build' });
+  await expect(unsupportedRow).toContainText('Not available');
+  await expect(unsupportedRow).toContainText('This agent type is not supported yet.');
+
+  const notRunning = await windowTest(t, { scenario: 'notRunning' });
+  const runningRow = notRunning.locator('li.agent').filter({ hasText: 'Codex · Office CLI' });
+  await expect(runningRow).toContainText('Not running');
+  await expect(runningRow).toContainText('Start this agent first.');
+});
+
 test('Hub controls fit a 320px window with keyboard navigation', async (t) => {
   const page = await windowTest(t, { colorScheme: 'dark', scenario: 'signed-out' });
   await page.setViewportSize({ width: 320, height: 544 });
@@ -459,6 +503,69 @@ test('Closing Codex setup does not launch or share when a socket appears later',
   ).toBeChecked();
 });
 
+test('Closing Codex setup while a connect is in flight does not reopen it', async (t) => {
+  const page = await windowTest(t, { scenario: 'codex-setup' });
+  await button(page, 'Connect Codex').click();
+  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextCodexConnect());
+  await button(page, 'Connect Codex').click();
+  await expect.poll(async () => (await calls(page, 'connect_codex')).length).toBe(2);
+  await button(page, 'Close setup').click();
+  await expect(page.getByText('Open Codex with the shared App Server.')).toHaveCount(0);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseCodexConnect());
+  // The response settles after the click; a disabled Connect Codex means the
+  // in-flight command has finished handling.
+  await expect(button(page, 'Connect Codex')).toBeEnabled();
+  await expect(page.getByText('Open Codex with the shared App Server.')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Copy Codex CLI command' })).toHaveCount(0);
+});
+
+test('Closing Codex setup during a restart does not leave a waiting session', async (t) => {
+  const page = await windowTest(t, { scenario: 'codex-setup' });
+  await button(page, 'Connect Codex').click();
+  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextCodexRestart());
+  await button(page, 'Restart Codex Desktop').click();
+  await expect.poll(async () => (await calls(page, 'restart_codex_client')).length).toBe(1);
+  await button(page, 'Close setup').click();
+  await expect(page.getByText('Open Codex with the shared App Server.')).toHaveCount(0);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseCodexRestart());
+  // The restart finishes after setup was closed. Reopening setup while the
+  // socket is not yet discoverable must show instructions, not a waiting state
+  // inherited from the closed restart, and must not auto-connect when the
+  // socket later appears.
+  await expect(button(page, 'Connect Codex')).toBeEnabled();
+  await page.evaluate(() => window.__whaleReinHubMock.setCodexSocketReady(false));
+  await button(page, 'Connect Codex').click();
+  await expect(page.getByText('Open Codex with the shared App Server.')).toBeVisible();
+  await expect(page.getByText('Waiting for Codex App Server…')).toHaveCount(0);
+  const connects = (await calls(page, 'connect_codex')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.setCodexSocketReady());
+  await expect(page.getByText('Available', { exact: true })).toBeVisible({ timeout: 5000 });
+  await page.waitForTimeout(300);
+  assert.equal((await calls(page, 'connect_codex')).length, connects);
+  await expect(page.getByRole('switch', { name: 'Share sessions for Codex · Local' })).toHaveCount(
+    0
+  );
+});
+
+test('Retrying a failed DSH App Server repair clears the previous error', async (t) => {
+  const page = await windowTest(t, { scenario: 'dsh-app-server-conflict' });
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · Work' });
+  const repair = row.getByRole('button', { name: 'Repair DSH App Server for DSH · Work' });
+  await expect(repair).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await repair.click();
+  await expect(row.getByRole('alert')).toContainText('could not reach its local service');
+  // The local service recovers and the owner retries the same profile.
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await expect(repair).toBeEnabled();
+  await repair.click();
+  await waitForCall(page, 'apply_dsh_app_server', { id: 'dsh-plugin-conflict' });
+  await expect(row).toContainText('Restart this DSH profile');
+  await expect(row.getByRole('alert')).toHaveCount(0);
+});
+
 test('Diagnostics redact raw secrets and endpoints and stay inside Advanced', async (t) => {
   const page = await windowTest(t, { scenario: 'errors' });
   await expect(button(page, 'Sign in with browser')).toBeVisible();
@@ -471,6 +578,42 @@ test('Diagnostics redact raw secrets and endpoints and stay inside Advanced', as
   );
   const html = await page.locator('main').innerHTML();
   assert.doesNotMatch(html, /abc123|\/Users\/|token=|Bearer\s+[A-Za-z0-9_-]+|https?:\/\//i);
+});
+
+test('Diagnostic projections redact authorization headers and token fields', async (t) => {
+  const page = await fixturePage(t);
+  await page.route('**/redaction-contract', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/redaction-contract');
+  const result = await page.evaluate(async (moduleUrl) => {
+    window.__TAURI_INTERNALS__ = {
+      transformCallback() {
+        return 1;
+      },
+      async invoke() {
+        return {};
+      }
+    };
+    const { safeText } = await import(moduleUrl);
+    return {
+      basic: safeText('Authorization: Basic dXNlcjpwYXNz'),
+      proxy: safeText('Proxy-Authorization: Basic dXNlcjpwYXNz'),
+      tokenFields: safeText('access_token=abc123 refreshToken=def456'),
+      json: safeText('{"client_secret":"topsecret","access-token":"ghi789"}'),
+      cookie: safeText('Cookie: session=xyz; other=1'),
+      visible: safeText('token_count=3 monkey=banana sort_key=name')
+    };
+  }, '/' + harness.bridgeModule);
+  for (const [name, value] of Object.entries(result)) {
+    if (name === 'visible') continue;
+    assert.doesNotMatch(
+      value,
+      /dXNlcjpwYXNz|abc123|def456|topsecret|ghi789|session=xyz/,
+      `${name} leaked a credential: ${value}`
+    );
+  }
+  assert.equal(result.visible, 'token_count=3 monkey=banana sort_key=name');
 });
 
 test('Disconnect closes the live connection and keeps the device paired', async (t) => {
@@ -527,6 +670,93 @@ test('Pairing window stays waiting when another surface rejects the claim', asyn
   await expect(page.getByText('Device approved', { exact: true })).toHaveCount(0);
 });
 
+test('Pairing window reports a terminal approval the backend records after expiry', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState(
+      'expired',
+      'The invitation expired; create a new one.'
+    )
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired', { timeout: 4000 });
+  // A committed approval is terminal and outlives the invitation deadline, so
+  // the backend can report paired after the window has already shown expired.
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 2000 });
+  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
+});
+
+test('Pairing window applies a terminal event that arrives during an in-flight status read', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState(
+      'expired',
+      'The invitation expired; create a new one.'
+    )
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired', { timeout: 4000 });
+  // A non-terminal owner event starts a slow pairing_status read.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
+  const before = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect.poll(async () => (await calls(page, 'pairing_status')).length).toBe(before + 1);
+  // The approval commits while that read still carries the stale expired state.
+  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(true));
+  await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 1500 });
+  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
+  // The stale in-flight read carried `expired`; observing `paired` required the
+  // queued re-read.
+  assert.ok((await calls(page, 'pairing_status')).length > before + 1);
+});
+
+test('Pairing window keeps a new invitation when a stale status read reports expired', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  // An owner event on the expired invitation starts a status read carrying the
+  // old expired state. Hold it open while the user replaces the invitation.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
+  const before = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect.poll(async () => (await calls(page, 'pairing_status')).length).toBe(before + 1);
+  await button(page, 'Create a new invitation').click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  // The replaced invitation's response must not hide the new invitation.
+  await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
+  await page.waitForTimeout(200);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await expect(page.getByText('Invitation expired', { exact: true })).toHaveCount(0);
+});
+
+test('Pairing window ignores a replaced status read instead of refreshing owner requests', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'loading', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
+  // Hold a status read while the backend already reports waiting; the window
+  // still shows the expired invitation that the user is about to replace.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.setPairingState('waiting'));
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length)
+    .toBe(statusBefore + 1);
+  await button(page, 'Create a new invitation').click();
+  const refreshed = (await calls(page, 'owner_snapshot')).length;
+  // Release the replaced invitation's waiting response while the new
+  // invitation is still being minted; it must not refresh the request list.
+  await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
+  await page.waitForTimeout(150);
+  assert.equal((await calls(page, 'owner_snapshot')).length, refreshed);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 4000 });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+});
+
 test('Pairing window clears a local invitation when the Hub reports it idle', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
@@ -546,6 +776,310 @@ test('Pairing window clears a local invitation when the Hub reports it idle', as
   const before = (await calls(page, 'pairing_status')).length;
   await page.waitForTimeout(2200);
   assert.equal((await calls(page, 'pairing_status')).length, before);
+});
+
+test('Pairing window resumes polling when an expired invitation becomes waiting', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  // The Hub reports a live invitation for this window after its first
+  // invitation expired; the QR code returns and polling must resume.
+  await page.evaluate(() => window.__whaleReinHubMock.setPairingState('waiting'));
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 4000 });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  const before = (await calls(page, 'pairing_status')).length;
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length, { timeout: 3000 })
+    .toBeGreaterThan(before);
+});
+
+test('Pairing window does not restart polling when a terminal event ends begin() during the request refresh', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot());
+  await button(page, 'Create a new invitation').click();
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  // The approval commits while begin() is still awaiting its request refresh.
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
+  await page.waitForTimeout(200);
+  const statusAtPaired = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
+  await page.waitForTimeout(1400);
+  // Starting the timer after the refresh would keep polling a terminal window.
+  assert.equal((await calls(page, 'pairing_status')).length, statusAtPaired);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+});
+
+test('Pairing window keeps a terminal paired result when the request refresh fails', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot());
+  await button(page, 'Create a new invitation').click();
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  // The approval commits while begin() is still awaiting the request refresh.
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
+  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
+  // The request-list refresh now fails after the terminal outcome is visible.
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
+  await page.waitForTimeout(300);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+  await expect(page.getByText('Device approved', { exact: true })).toBeVisible();
+  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
+});
+
+test('Pairing window keeps the newest owner requests when a begin() refresh finishes after a poll', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
+  // The new invitation's begin() request-list read is slow and captured before
+  // the device confirmed FINISH.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot());
+  await button(page, 'Create a new invitation').click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
+  // The state event starts a poll whose newer snapshot contains the claim.
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
+  await expect(request).toBeVisible();
+  // The older begin() snapshot now returns with its empty request list; it must
+  // not replace the newer snapshot and hide the request even briefly before the
+  // next poll restores it.
+  const removed = await page.evaluate(async () => {
+    const target = document.querySelector('section[aria-label="Pairing request from New phone"]');
+    let removed = false;
+    const observer = new MutationObserver(() => {
+      if (!target?.isConnected) removed = true;
+    });
+    observer.observe(document.querySelector('main'), { childList: true, subtree: true });
+    window.__whaleReinHubMock.releaseOwnerSnapshot();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    observer.disconnect();
+    return removed;
+  });
+  assert.equal(removed, false, 'an older snapshot must not hide the newer request list');
+  await expect(request).toBeVisible();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+});
+
+test('Pairing window keeps the newer owner requests when an older begin() refresh fails', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
+  // The new invitation's begin() request-list read is slow, captured the empty
+  // owner view, and will fail after the poll below has already read the claim.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot(true));
+  await button(page, 'Create a new invitation').click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
+  await expect(request).toBeVisible();
+  // The older begin() refresh now rejects; the newer poll result must stand and
+  // the window must not turn into an error.
+  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
+  await page.waitForTimeout(200);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(request).toBeVisible();
+  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
+});
+
+test('Pairing window honors a queued re-read when the request refresh fails', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
+  // A claim event starts a poll whose request refresh is held open.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot(true));
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(2);
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  // Approval commits from another surface while that refresh is still open,
+  // queuing a re-read. The open refresh then fails; the queued re-read must
+  // still observe the terminal outcome instead of the window reporting an error.
+  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(true));
+  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 2000 });
+  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
+  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
+  assert.ok((await calls(page, 'pairing_status')).length > statusBefore);
+});
+
+test('Pairing window keeps a terminal paired outcome when a queued status re-read fails', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  // The next status read starts and captures the committed paired outcome, then
+  // hangs while the state event below queues a re-read.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+  );
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length)
+    .toBe(statusBefore + 1);
+  // A claim event (as `decide_pairing` emits) queues a re-read while that read
+  // is still open, and the connection fails before the re-read can run.
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
+  // The terminal outcome already observed owns the window; a queued re-read
+  // must not start or replace it with an error.
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 1500 });
+  await expect(page.getByText('Device approved', { exact: true })).toBeVisible();
+  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
+  await page.waitForTimeout(200);
+  assert.equal(
+    (await calls(page, 'pairing_status')).length,
+    statusBefore + 1,
+    'a terminal paired outcome must not start another status read'
+  );
+});
+
+test('Pairing window polls a new invitation while an earlier status read is still pending', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length)
+    .toBe(statusBefore + 1);
+  // Replace the invitation while the earlier generation's status read hangs.
+  await button(page, 'Create a new invitation').click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 4000 });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  const afterBegin = (await calls(page, 'pairing_status')).length;
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length, { timeout: 3000 })
+    .toBeGreaterThan(afterBegin);
+  // A later terminal event is still observed while the earlier read hangs.
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
+  // Releasing the earlier generation's stale response must not hide it.
+  await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
+  await page.waitForTimeout(200);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+});
+
+test('Pairing window skips the owner request read when begin() reports a non-waiting outcome', async (t) => {
+  for (const outcome of ['paired', 'idle', 'error', 'expired']) {
+    const page = await windowTest(t, { route: '/pairing', pairing: outcome });
+    await expect(page.locator('main')).toHaveAttribute('data-phase', outcome, { timeout: 4000 });
+    // Only `waiting` owns the live owner request list; `paired`, `idle`,
+    // `error` and `expired` must not fetch owner requests from begin().
+    await page.waitForTimeout(300);
+    assert.equal(
+      (await calls(page, 'owner_snapshot')).length,
+      0,
+      `begin() must not read owner requests for ${outcome}`
+    );
+  }
+});
+
+test('Pairing window does not start polling when closing an expired invitation fails', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await button(page, 'Close window').click();
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(page.getByText('The window could not close', { exact: true })).toBeVisible();
+  await page.waitForTimeout(1400);
+  assert.equal(
+    (await calls(page, 'pairing_status')).length,
+    statusBefore,
+    'a failed close on an expired invitation must not start the 1s polling timer'
+  );
+  // A subsequent close attempt still works because closing was reset.
+  await button(page, 'Close window').click();
+  await expect(page.getByText('This window is closed')).toBeVisible();
+});
+
+test('Pairing window resets closing when confirmCancel() fails to close the window', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await page.evaluate(() => {
+    window.__whaleReinHubMock.setNativeConfirmation(true);
+    window.__whaleReinHubMock.holdNextWindowClose(true);
+  });
+  await button(page, 'Cancel pairing').click();
+  await waitForCall(page, 'cancel_standalone_pairing', null);
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(page.getByText('The window could not close.')).toBeVisible();
+  // Because `closing` was reset on failure, closing the window manually still works.
+  await button(page, 'Close window').click();
+  await expect(page.getByText('This window is closed')).toBeVisible();
+});
+
+test('Pairing window applies no queued state after close and leaves no polling timer', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
+  // A claim event starts a status read and keeps it in flight across the close.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length)
+    .toBe(statusBefore + 1);
+  // The native close round trip is slow, so the webview is still mounted when
+  // the close is requested.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose());
+  await button(page, 'Close window').click();
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  // A state event queued after close must start neither a status read nor an
+  // owner refresh, and the cleared timer must not poll either.
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await page.waitForTimeout(1400);
+  assert.equal((await calls(page, 'pairing_status')).length, statusBefore + 1);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toHaveCount(0);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  // The read that started before the close settles stale; it applies nothing.
+  await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
+  await page.waitForTimeout(200);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toHaveCount(0);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(page.getByText('This window is closed')).toBeVisible();
+});
+
+test('Pairing window polls correctly after it is closed and reopened', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await button(page, 'Close window').click();
+  await expect(page.getByText('This window is closed')).toBeVisible();
+  await page.waitForTimeout(200);
+  const closed = (await calls(page, 'pairing_status')).length;
+  await page.waitForTimeout(1200);
+  assert.equal(
+    (await calls(page, 'pairing_status')).length,
+    closed,
+    'a closed window must not keep polling'
+  );
+  // Reopening the window creates a fresh webview document, exactly like the
+  // native window being recreated from the tray.
+  await page.reload();
+  await page.waitForFunction(() => Boolean(window.__whaleReinHubMock));
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  const reopened = (await calls(page, 'pairing_status')).length;
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length, { timeout: 3000 })
+    .toBeGreaterThan(reopened);
 });
 
 test('Native Hub bridge projects wire snapshots and keeps RPC identities intact', async (t) => {
@@ -904,6 +1438,27 @@ test('Pairing shows a recoverable error when the Host loses connectivity', async
   await page.keyboard.press('Escape');
   assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 0);
   await waitForCall(page, 'close_window', { label: 'pairing' });
+});
+
+test('Pairing request errors clear when the request list empties or changes', async (t) => {
+  const page = await windowTest(t, { scenario: 'standalone', owner: 'devices' });
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
+  await expect(request).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await request.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('could not reach its local service');
+  // The request expires or is rejected on another owner surface.
+  await page.evaluate(() => {
+    window.__whaleReinHubMock.setNetwork('ok');
+    window.__whaleReinHubMock.decidePairingElsewhere(false);
+  });
+  await expect(page.getByText('Pairing requests', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  // A later claim does not resurrect the error from the removed request.
+  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
 test('test_native_browser_settings_persist', async (t) => {

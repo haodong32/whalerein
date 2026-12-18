@@ -1,5 +1,7 @@
-// Submission and Agent resolution for the create sheet. The created row is
-// located through Core's session list; the shell never builds a synthetic row.
+// Submission and Agent resolution for the create sheet. A confirmed create is
+// opened by identity so Core can resolve the inventory row even when the
+// switcher's search, workspace or Agent filter hides it; the shell never builds
+// a synthetic row.
 
 import SwiftUI
 import WhaleReinMobile
@@ -57,11 +59,7 @@ extension SessionCreateView {
             return
         }
         SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: cwd)
-        guard let row = await bridge.createdSessionRow(hostId: hostId, sessionId: sessionId) else {
-            errorKey = .errorInternal
-            return
-        }
-        openConversation(row)
+        openConversation(hostId, sessionId)
         dismiss()
     }
 

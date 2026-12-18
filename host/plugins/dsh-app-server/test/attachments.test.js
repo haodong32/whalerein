@@ -48,7 +48,11 @@ test('pulls 10 MiB with exact offsets, checksums and interleaved approvals', asy
     assert.equal(chunk.length, MB)
     assert.equal(chunk.final, offset === size - MB)
     if (offset === 0) {
-      assert.deepEqual(await methods['attachment.pull']({ handle, offset, max_bytes: 1 }, client), chunk)
+      assert.deepEqual(await methods['attachment.pull']({ handle, offset }, client), chunk)
+      assert.deepEqual(await methods['attachment.pull']({ handle, offset, max_bytes: 2 * MB }, client), chunk)
+      await assert.rejects(methods['attachment.pull']({ handle, offset, max_bytes: 1 }, client), {
+        code: ERROR.GUARD_MISMATCH,
+      })
     }
     if (offset === 2 * MB) {
       const pending = arbiter.requestApproval({ agent: { session: { id: SESSION } } }, () => 'rejected')
@@ -92,4 +96,45 @@ test('bounds image reads, file handles and lifetime even across clients', async 
   await assert.rejects(methods['attachment.open'](open('invalid json'), b), { code: ERROR.INVALID_PARAMS })
   await assert.rejects(methods['attachment.open'](open({}), b), { code: ERROR.INVALID_PARAMS })
   await assert.rejects(methods['attachment.open']({ attachment_ref: file }, b), { code: ERROR.INVALID_PARAMS })
+})
+
+test('retries replay the last chunk only within the requested max_bytes', async () => {
+  const methods = createAttachments(service)
+  const client = consumer()
+  const { handle, size } = await methods['attachment.open'](open(JSON.stringify(file)), client)
+  const first = await methods['attachment.pull']({ handle, offset: 0, max_bytes: MB }, client)
+  assert.equal(first.length, MB)
+  assert.deepEqual(await methods['attachment.pull']({ handle, offset: 0, max_bytes: 2 * MB }, client), first)
+  await assert.rejects(methods['attachment.pull']({ handle, offset: 0, max_bytes: MB - 1 }, client), {
+    code: ERROR.GUARD_MISMATCH, message: 'retry max_bytes is smaller than the last chunk',
+  })
+  // A rejected smaller retry must not advance or corrupt the transfer.
+  const next = await methods['attachment.pull']({ handle, offset: MB, max_bytes: MB }, client)
+  assert.equal(next.offset, MB)
+  assert.equal(next.length, MB)
+  assert.ok(size > 2 * MB)
+  await methods['attachment.close']({ handle }, client)
+})
+
+test('a concurrent pull cannot return an in-flight chunk beyond the requested max_bytes', async () => {
+  const gate = Promise.withResolvers()
+  const data = Buffer.alloc(64, 7)
+  const methods = createAttachments({
+    readImage: async () => ({ data }),
+    async *readFileStream() {
+      yield data.subarray(0, 8)
+      await gate.promise
+      yield data.subarray(8)
+    },
+  })
+  const client = consumer()
+  const { handle } = await methods['attachment.open'](open(JSON.stringify({ ...file, bytes: data.length })), client)
+  const first = methods['attachment.pull']({ handle, offset: 0, max_bytes: 32 }, client)
+  const second = assert.rejects(methods['attachment.pull']({ handle, offset: 0, max_bytes: 4 }, client), {
+    code: ERROR.GUARD_MISMATCH, message: 'max_bytes is smaller than the chunk being read',
+  })
+  gate.resolve()
+  assert.equal((await first).length, 32)
+  await second
+  await methods['attachment.close']({ handle }, client)
 })

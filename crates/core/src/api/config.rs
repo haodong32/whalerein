@@ -199,8 +199,10 @@ impl PersistedConfig {
             let settings = crate::access::WsSettings::parse(ws)
                 .map_err(|_| CoreError::Config("invalid WebSocket URL".into()))?;
             // A persisted endpoint is a WebSocket endpoint, never an HTTP
-            // URL; a local `ws` endpoint stays valid for development.
-            if ws.starts_with("http://") || ws.starts_with("https://") {
+            // URL; a local `ws` endpoint stays valid for development. URL
+            // schemes are case-insensitive, so match them that way too.
+            let lowercase = ws.to_ascii_lowercase();
+            if lowercase.starts_with("http://") || lowercase.starts_with("https://") {
                 return Err(CoreError::Config("invalid WebSocket URL".into()));
             }
             if !matches!(settings.endpoint.scheme(), "ws" | "wss") {
@@ -418,6 +420,51 @@ mod tests {
         let mut value = config(Path::new("."));
         value.access_url = "https://access.test:0".into();
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_case_insensitive_http_url_as_a_persisted_websocket_endpoint() {
+        let mut value = config(Path::new("."));
+        for rejected in [
+            "http://access.test/v1/ws",
+            "HTTP://access.test/v1/ws",
+            "HtTp://access.test/v1/ws",
+            "https://access.test/v1/ws",
+            "HTTPS://access.test/v1/ws",
+            "HtTpS://access.test/v1/ws",
+        ] {
+            value.ws_url = Some(rejected.into());
+            assert!(
+                value.validate().is_err(),
+                "accepted an HTTP URL as a persisted WebSocket endpoint: {rejected:?}"
+            );
+        }
+        // WebSocket schemes are case-insensitive and stay valid.
+        for accepted in [
+            "wss://access.test/v1/ws",
+            "WSS://access.test/v1/ws",
+            "ws://127.0.0.1:8080/v1/ws",
+            "WS://127.0.0.1:8080/v1/ws",
+            "ws://127.0.0.3:8080/v1/ws",
+        ] {
+            value.ws_url = Some(accepted.into());
+            assert!(
+                value.validate().is_ok(),
+                "rejected valid WebSocket endpoint {accepted:?}"
+            );
+        }
+        // Plaintext WebSocket follows the loopback rule of plain HTTP.
+        for rejected in [
+            "ws://access.test/v1/ws",
+            "WS://access.test/v1/ws",
+            "ws://192.168.1.20:8080/v1/ws",
+        ] {
+            value.ws_url = Some(rejected.into());
+            assert!(
+                value.validate().is_err(),
+                "accepted a non-loopback plaintext WebSocket endpoint: {rejected:?}"
+            );
+        }
     }
 
     #[test]

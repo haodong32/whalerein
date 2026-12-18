@@ -13,7 +13,9 @@ struct SessionCreateView: View {
 
     let hostId: String
     let bridge: AppStateBridge?
-    let openConversation: (SessionRow) -> Void
+    /// Open the confirmed created session by identity; Core resolves its
+    /// inventory row even when the visible list filters would hide it.
+    let openConversation: (String, String) -> Void
 
     @State var agentId: String?
     @State var directory: DirectoryChoice
@@ -41,7 +43,7 @@ struct SessionCreateView: View {
         initialAgentId: String? = nil,
         initialCwd: String? = nil,
         bridge: AppStateBridge?,
-        openConversation: @escaping (SessionRow) -> Void
+        openConversation: @escaping (String, String) -> Void
     ) {
         self.hostId = hostId
         self.bridge = bridge

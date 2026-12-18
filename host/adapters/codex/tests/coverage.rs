@@ -977,6 +977,43 @@ async fn history_falls_back_to_thread_read_when_turns_list_is_unavailable() {
     assert_eq!(third.messages.len(), 2);
 }
 
+/// The `thread/read` fallback must project the same committed history as the
+/// paged `thread/turns/list` path: an in-progress turn is not committed history
+/// yet and must not be advertised while the agent is still running.
+#[tokio::test]
+async fn history_fallback_keeps_an_in_progress_turn_out_of_committed_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let active_turn = server.terminal_turn(&thread, "active prompt").await;
+    store
+        .override_method(
+            "thread/turns/list",
+            Override::Error(
+                -32600,
+                "thread/turns/list requires experimentalApi capability".into(),
+            ),
+        )
+        .await;
+
+    let page = connection
+        .read_history(&session(&thread), None, 50)
+        .await
+        .unwrap();
+    let texts: Vec<_> = page.messages.iter().map(|message| &message.text).collect();
+    assert!(
+        page.messages
+            .iter()
+            .all(|message| !message.text.contains("active prompt")),
+        "in-progress turn {active_turn} leaked into fallback history: {texts:?}"
+    );
+    assert!(page.messages.iter().any(|message| message.text == "seed"));
+    assert!(page
+        .messages
+        .iter()
+        .any(|message| message.text.contains("answer to seed")));
+}
+
 #[tokio::test]
 async fn history_and_inventory_native_errors_map_to_typed_failures() {
     let directory = tempfile::tempdir().unwrap();

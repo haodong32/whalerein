@@ -231,6 +231,51 @@ func TestStagerCheckPayloadBindsScopeAndGrantRevision(t *testing.T) {
 	}
 }
 
+func TestStagerCheckPayloadRequiresTheParentRequestForAResult(t *testing.T) {
+	service, state, _ := stagerFixture(t)
+	ciphertext := []byte("sealed result")
+	digest := sha256.Sum256(ciphertext)
+	reference := &whalereinv1.PayloadReference{
+		ObjectId: "0123456789abcdef0123456789abcdef", OwnerNodeId: "node-1",
+		CiphertextBytes: uint64(len(ciphertext)), Sha256: digest[:],
+		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
+	}
+	grant, revocation, deviceRevocation := int64(7), int64(3), int64(2)
+	ready := store.PayloadObject{
+		ObjectID: reference.ObjectId, OwnerID: "node-1", HostID: "h1", DeviceID: "d1",
+		AppSession: "s1", ChannelID: "c1", RequestID: "r1",
+		Purpose: whalereinv1.PayloadPurpose_name[int32(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT)],
+		State:   store.PayloadReady, Length: int64(len(ciphertext)), Digest: digest[:],
+		ExpiresAt:       time.UnixMilli(1_700_000_100_000),
+		GrantGeneration: &grant, RevocationGeneration: &revocation, DeviceRevocationGeneration: &deviceRevocation,
+	}
+	scope := store.PayloadCheckScope{
+		HostID: "h1", DeviceID: "d1", AppSession: "s1", ChannelID: "c1", RequestID: "r1",
+		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
+	}
+
+	state.object = ready
+	if err := service.CheckPayload(context.Background(), reference, scope); err != nil {
+		t.Fatalf("parent-bound result reference = %v", err)
+	}
+
+	// A result can be reserved without a parent request id. It must not then
+	// satisfy a request-scoped result reference check.
+	unparented := ready
+	unparented.RequestID = ""
+	state.object = unparented
+	if err := service.CheckPayload(context.Background(), reference, scope); !errors.Is(err, payload.ErrForbidden) {
+		t.Fatalf("unparented result object accepted as a result reference: err = %v", err)
+	}
+
+	foreign := ready
+	foreign.RequestID = "other-request"
+	state.object = foreign
+	if err := service.CheckPayload(context.Background(), reference, scope); !errors.Is(err, payload.ErrForbidden) {
+		t.Fatalf("foreign result object accepted as a result reference: err = %v", err)
+	}
+}
+
 func TestStagerSweepCancelsRevokedScopes(t *testing.T) {
 	service, state, payloads := stagerFixture(t)
 	state.stale = []store.PayloadObject{{

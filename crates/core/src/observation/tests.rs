@@ -2134,6 +2134,52 @@ async fn paged_watch_recovers_only_the_tail_after_an_overlapping_reconnect_snaps
 }
 
 #[tokio::test]
+async fn paged_watch_delivers_messages_after_an_empty_reconnect_snapshot() {
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    // The watch attaches to an authorized session with no committed history.
+    set_source_history(&access, 0);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(4, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let first = next_history_snapshot(&mut observation).await;
+    assert!(snapshot_ids(&first).is_empty());
+    assert!(first.page.complete);
+
+    // Two commits happen after the initial cut. Forward repair is unavailable,
+    // so the reconnect installs a replacement snapshot. With no earlier
+    // message to anchor an overlap, every message in that replacement is new
+    // output that the viewer has not seen.
+    set_source_history(&access, 2);
+    access.host.lock().unwrap().history_forward_error =
+        Some(whalerein_proto::ErrorCode::SnapshotRequired);
+    core.disconnect_host(&key.host_id);
+    let mut messages = Vec::new();
+    loop {
+        match next_event(&mut observation).await.payload {
+            SessionEventPayload::Conversation(ViewUpdate::Message { message, .. }) => {
+                messages.push(message.message_id);
+            }
+            SessionEventPayload::HistorySnapshot(snapshot) => {
+                assert_eq!(snapshot_ids(&snapshot), ["row-1", "row-2"]);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        messages,
+        ["row-1", "row-2"],
+        "a replacement after an empty window must deliver every unseen message"
+    );
+    observation.close().await;
+}
+
+#[tokio::test]
 async fn paged_observation_retains_disjoint_cache_until_forward_proof_or_explicit_replacement() {
     use crate::api::{test_support::HistoryReadGate, HistoryContinuity};
     use crate::history::HistorySource;

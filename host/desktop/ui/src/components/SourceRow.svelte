@@ -49,12 +49,11 @@
         ? 'Paused until signed in'
         : (appServer?.detail ?? agentStatusLabel(agent.status))
   );
-  const issue = $derived(
-    error ||
-      (['conflict', 'identityUnstable', 'error'].includes(agent.status)
-        ? plainDetail(agent.appServer?.detail ?? agent.detail)
-        : '')
-  );
+  // The model computes a short next step or reason for every status (not only
+  // blockers), and the backend's control `detail` is defined for display. Show
+  // it whenever one exists so needsRestart/unsupported/notRunning explanations
+  // are not lost behind the generic status label.
+  const issue = $derived(error || plainDetail(agent.appServer?.detail ?? agent.detail));
 
   let expanded = $state(false);
   let loadingDetails = $state(false);

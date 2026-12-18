@@ -171,6 +171,7 @@
             </form>
           {/if}
         </div>
+        {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
       </section>
 
       <section aria-labelledby="host-heading">

@@ -17,6 +17,7 @@ struct StreamMarkdownListBlockView: View {
     let childDepth: Int
 
     private var theme: StreamMarkdownTheme { context.theme }
+    private var copy: StreamMarkdownCopy { context.configuration.copy }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.listItemSpacing) {
@@ -45,17 +46,19 @@ struct StreamMarkdownListBlockView: View {
                 .font(theme.bodyFont)
                 .foregroundStyle(checked ? theme.linkColor : theme.secondaryLabel)
                 .frame(minWidth: 18, alignment: .leading)
-                .accessibilityLabel(Text(verbatim: checked ? "checked" : "unchecked"))
+                .accessibilityLabel(Text(verbatim: copy.taskLabel(checked: checked)))
         } else if ordered {
             Text(verbatim: "\(Int(startIndex) + index).")
                 .font(theme.bodyFont.monospacedDigit())
                 .foregroundStyle(theme.secondaryLabel)
                 .frame(minWidth: 18, alignment: .trailing)
+                .accessibilityHidden(true)
         } else {
             Text(verbatim: bullet)
                 .font(theme.bodyFont)
                 .foregroundStyle(theme.secondaryLabel)
                 .frame(minWidth: 18, alignment: .trailing)
+                .accessibilityHidden(true)
         }
     }
 
@@ -159,20 +162,50 @@ struct StreamMarkdownDetailsBlockView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 4)
         } label: {
-            summaryText
+            summaryLabel
         }
         .tint(theme.secondaryLabel)
         .accessibilityElement(children: .contain)
     }
 
-    private var summaryText: Text {
-        let inline = InlineTextBuilder.make(
+    private var summaryLabel: some View {
+        let content = StreamMarkdownDetailsSummaryContent(
             summary,
             theme: theme,
             configuration: context.configuration,
             baseFontSize: context.bodyFontSize
         )
-        return inline.text.font(theme.bodyFont)
+        return Group {
+            if let accessible = content.accessibilityText {
+                content.text.accessibilityLabel(Text(verbatim: accessible))
+            } else {
+                content.text
+            }
+        }
+    }
+}
+
+/// Summary content for a `<details>` disclosure. Formulas are image-backed, so
+/// the summary must carry the same raw-LaTeX accessibility label as a normal
+/// paragraph instead of relying on the visible text.
+struct StreamMarkdownDetailsSummaryContent {
+    let text: Text
+    let accessibilityText: String?
+
+    init(
+        _ summary: [MarkdownInlineSpan],
+        theme: StreamMarkdownTheme,
+        configuration: StreamMarkdownConfiguration,
+        baseFontSize: CGFloat
+    ) {
+        let inline = InlineTextBuilder.make(
+            summary,
+            theme: theme,
+            configuration: configuration,
+            baseFontSize: baseFontSize
+        )
+        self.text = inline.text.font(theme.bodyFont)
+        self.accessibilityText = inline.accessibilityText
     }
 }
 

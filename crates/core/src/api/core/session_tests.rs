@@ -236,6 +236,47 @@ async fn a_multi_page_full_listing_does_not_wipe_the_cache_on_its_final_page() {
     }
 }
 
+// SESS-04c
+#[tokio::test]
+async fn an_archive_hidden_listing_keeps_cached_archived_sessions_offline() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+
+    // Seed the cache from a listing that includes the archived session.
+    let mut archived = proto_session("session-archived", "Archived", 10);
+    archived.archived = true;
+    access.host.lock().unwrap().sessions =
+        vec![proto_session("session-live", "Live", 20), archived];
+    let seeded = client
+        .sessions_page(&crate::api::SessionListRequest {
+            include_archived: true,
+            ..crate::api::SessionListRequest::first_page("host-1")
+        })
+        .await
+        .unwrap();
+    assert_eq!(seeded.sessions.len(), 2);
+
+    // A default listing asks the Host to hide archived sessions, so the page
+    // only describes the live row. The archived row still exists on the Host
+    // and must stay cached for the offline archived view.
+    access.host.lock().unwrap().sessions = vec![proto_session("session-live", "Live", 20)];
+    let live = client.sessions("host-1").await.unwrap();
+    assert_eq!(live.sessions.len(), 1);
+
+    let cached = client.cached_sessions("host-1").unwrap();
+    assert!(
+        cached
+            .iter()
+            .any(|session| session.session_id == "session-archived" && session.archived),
+        "an archive-hidden listing wiped the cached archived session; cached ids: {:?}",
+        cached
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
 // SESS-05
 #[tokio::test]
 async fn remote_and_cached_session_order_is_identical_and_stable() {
@@ -1002,4 +1043,321 @@ async fn service_denial_retains_independent_host_pins_and_both_cache_partitions(
     client.runtime().accept_pairing();
     assert_eq!(client.sessions("host-1").await.unwrap().source, "remote");
     assert_eq!(client.sessions("host-2").await.unwrap().source, "remote");
+}
+
+fn agent_session(
+    session_id: &str,
+    title: &str,
+    instance_id: &str,
+    updated_at_unix_ms: i64,
+) -> whalerein_proto::SessionSummary {
+    let mut session = proto_session(session_id, title, updated_at_unix_ms);
+    session.instance_id = instance_id.into();
+    session
+}
+
+fn source_instance(agent_id: &str, name: &str) -> whalerein_proto::SourceInstance {
+    whalerein_proto::SourceInstance {
+        agent_id: agent_id.into(),
+        name: name.into(),
+        product: "dsh".into(),
+        status: "ready".into(),
+        checked: true,
+        availability: whalerein_proto::SourceAvailability::SourceOnline as i32,
+        ..Default::default()
+    }
+}
+
+fn inventory_request(host_id: &str) -> crate::api::SessionInventoryRequest {
+    crate::api::SessionInventoryRequest {
+        include_archived: true,
+        ..crate::api::SessionInventoryRequest::new(host_id)
+    }
+}
+
+// SESS-17
+#[tokio::test]
+async fn a_complete_listing_assembles_every_host_page_once() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.session_pages = vec![
+            vec![
+                proto_session("alpha", "Alpha plan", 50),
+                proto_session("beta", "Beta plan", 40),
+            ],
+            vec![proto_session("gamma", "Gamma plan", 30)],
+        ];
+    }
+
+    let list = client
+        .list_all_sessions(&inventory_request("host-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        list.sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta", "gamma"]
+    );
+    assert_eq!(list.source, "remote");
+    assert!(list.complete);
+    assert!(list.next_cursor.is_none(), "the assembled list is complete");
+    let host = access.host.lock().unwrap();
+    assert_eq!(host.list_sessions_calls, 2, "one read per Host page");
+    assert_eq!(host.last_list_sessions_limit, 200);
+}
+
+// SESS-18
+#[tokio::test]
+async fn a_listing_page_size_uses_the_default_and_clamps_to_host_bounds() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+
+    client
+        .list_all_sessions(&inventory_request("host-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        access.host.lock().unwrap().last_list_sessions_limit,
+        200,
+        "an omitted page size uses Core's largest Host page"
+    );
+
+    let oversized = crate::api::SessionInventoryRequest {
+        page_limit: Some(10_000),
+        ..inventory_request("host-1")
+    };
+    client.list_all_sessions(&oversized).await.unwrap();
+    assert_eq!(
+        access.host.lock().unwrap().last_list_sessions_limit,
+        200,
+        "a page size above the Host maximum is clamped"
+    );
+
+    let zero = crate::api::SessionInventoryRequest {
+        page_limit: Some(0),
+        ..inventory_request("host-1")
+    };
+    client.list_all_sessions(&zero).await.unwrap();
+    assert_eq!(
+        access.host.lock().unwrap().last_list_sessions_limit,
+        1,
+        "a zero page size is clamped to the smallest valid page"
+    );
+}
+
+// SESS-19
+#[tokio::test]
+async fn a_listing_resolves_an_agent_display_name_before_paging() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![
+            source_instance("agent-web", "DSH · web"),
+            source_instance("agent-ops", "DSH · ops"),
+        ];
+        host.sessions = vec![
+            agent_session("release-web", "Release web", "agent-web", 20),
+            agent_session("release-ops", "Release ops", "agent-ops", 30),
+        ];
+    }
+
+    let selected = crate::api::SessionInventoryRequest {
+        agent: Some("DSH · ops".into()),
+        ..inventory_request("host-1")
+    };
+    let list = client.list_all_sessions(&selected).await.unwrap();
+    assert_eq!(
+        list.sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["release-ops"]
+    );
+    assert_eq!(
+        access
+            .host
+            .lock()
+            .unwrap()
+            .last_list_sessions_instance
+            .as_deref(),
+        Some("agent-ops"),
+        "the Host filters by the resolved stable Agent id"
+    );
+
+    let missing = crate::api::SessionInventoryRequest {
+        agent: Some("DSH · missing".into()),
+        ..inventory_request("host-1")
+    };
+    let error = client.list_all_sessions(&missing).await.unwrap_err();
+    assert!(
+        matches!(error, CoreError::InstanceUnavailable { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "instance_unavailable");
+    assert_eq!(error.exit_code(), 8);
+}
+
+// SESS-20
+#[tokio::test]
+async fn an_offline_listing_uses_the_cached_catalog_and_inventory() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![source_instance("agent-ops", "DSH · ops")];
+        host.sessions = vec![
+            agent_session("release-web", "Release web", "agent-web", 20),
+            agent_session("release-ops", "Release ops", "agent-ops", 30),
+        ];
+    }
+    // Seed the catalog and the cached inventory while the Host is online.
+    client.list_sources("host-1").await.unwrap();
+    let live = client
+        .list_all_sessions(&crate::api::SessionInventoryRequest {
+            agent: Some("DSH · ops".into()),
+            ..inventory_request("host-1")
+        })
+        .await
+        .unwrap();
+    assert_eq!(live.source, "remote");
+    assert_eq!(live.sessions.len(), 1);
+
+    access.host.lock().unwrap().host_online = false;
+    let cached = client
+        .list_all_sessions(&crate::api::SessionInventoryRequest {
+            agent: Some("DSH · ops".into()),
+            ..inventory_request("host-1")
+        })
+        .await
+        .unwrap();
+    assert_eq!(cached.source, "cache");
+    assert!(!cached.complete);
+    assert_eq!(
+        cached
+            .sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["release-ops"],
+        "the cached catalog resolved the display name and the cached rows were filtered by id"
+    );
+}
+
+// SESS-20b
+#[tokio::test]
+async fn an_offline_listing_without_cached_rows_surfaces_the_transport_error() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    access.host.lock().unwrap().host_online = false;
+
+    let error = client
+        .list_all_sessions(&inventory_request("host-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::HostOffline), "{error:?}");
+    assert_eq!(error.code(), "host_offline");
+    assert_eq!(error.exit_code(), 5);
+}
+
+// SESS-21
+#[tokio::test]
+async fn a_stale_page_cursor_restarts_the_traversal_without_duplicates() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.session_pages = vec![
+            vec![
+                proto_session("alpha", "Alpha plan", 50),
+                proto_session("beta", "Beta plan", 40),
+            ],
+            vec![proto_session("gamma", "Gamma plan", 30)],
+        ];
+        // The inventory changed between the first and second page.
+        host.session_cursor_error_once = Some(whalerein_proto::ErrorCode::SnapshotRequired);
+    }
+
+    let list = client
+        .list_all_sessions(&inventory_request("host-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        list.sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta", "gamma"],
+        "the restarted traversal assembles each session exactly once"
+    );
+    assert!(list.complete);
+    assert_eq!(
+        access.host.lock().unwrap().list_sessions_calls,
+        4,
+        "one failed page and one full restart"
+    );
+}
+
+// SESS-22
+#[tokio::test]
+async fn a_repeating_page_cursor_is_refused_instead_of_looping() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    access.host.lock().unwrap().session_page_cursor_cycle = true;
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.list_all_sessions(&inventory_request("host-1")),
+    )
+    .await
+    .expect("a cursor cycle must terminate");
+    let error = result.unwrap_err();
+    assert!(matches!(error, CoreError::Internal(_)), "{error:?}");
+    assert_eq!(error.code(), "internal");
+    assert_eq!(
+        access.host.lock().unwrap().list_sessions_calls,
+        3,
+        "the second repeat is refused before serving more pages"
+    );
+}
+
+// SESS-23
+#[tokio::test]
+async fn a_persistently_stale_page_cursor_is_surfaced_after_bounded_attempts() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = paired(&access, &dir).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.session_pages = vec![
+            vec![proto_session("alpha", "Alpha plan", 50)],
+            vec![proto_session("beta", "Beta plan", 40)],
+        ];
+        // The inventory never settles, so every traversal loses its cursor.
+        host.session_cursor_error = Some(whalerein_proto::ErrorCode::SnapshotRequired);
+    }
+
+    let error = client
+        .list_all_sessions(&inventory_request("host-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "snapshot_required");
+    assert_eq!(
+        access.host.lock().unwrap().list_sessions_calls,
+        6,
+        "three bounded traversals of two page reads"
+    );
 }

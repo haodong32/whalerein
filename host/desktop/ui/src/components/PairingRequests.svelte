@@ -12,15 +12,28 @@
 
   let busy = $state<string | null>(null);
   let error = $state('');
+  let errorClaimId = $state<string | null>(null);
+
+  // A decision error belongs to the request that produced it. Once that claim
+  // leaves the list (expired, decided on another surface, or replaced), drop
+  // the stale error instead of keeping an empty "Pairing requests" card alive.
+  $effect(() => {
+    if (errorClaimId && !requests.some((request) => request.claimId === errorClaimId)) {
+      error = '';
+      errorClaimId = null;
+    }
+  });
 
   async function decide(request: OwnerPairingRequest, approve: boolean) {
     busy = request.claimId;
     error = '';
+    errorClaimId = null;
     try {
       await bridge.decidePairing(request.claimId, approve);
       await onDecision(request, approve);
     } catch (cause) {
       error = safeDetail(cause);
+      errorClaimId = request.claimId;
     } finally {
       busy = null;
     }

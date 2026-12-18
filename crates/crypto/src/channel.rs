@@ -13,12 +13,13 @@ pub const REQUEST_AAD_DOMAIN: &str = "whalerein/v1/request";
 pub const EVENT_AAD_DOMAIN: &str = "whalerein/v1/event";
 pub const NONCE_LEN: usize = 12;
 pub const NONCE_COUNTER_OFFSET: usize = 4;
-const WINDOW_WORDS: usize = 64;
-pub const REPLAY_WINDOW: u64 = (WINDOW_WORDS * 64) as u64;
+/// Authenticated receive window per direction, in records (WIRE.md v1).
+pub const REPLAY_WINDOW: u64 = 128;
+const WINDOW_WORDS: usize = (REPLAY_WINDOW / 64) as usize;
 pub const MAX_CHANNEL_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MAX_DIRECTION_FRAMES: u64 = 1 << 20;
 
-/// Authenticated receive window for one direction (4096 frames).
+/// Authenticated receive window for one direction ([`REPLAY_WINDOW`] frames).
 struct ReceiveWindow {
     highest: Option<u64>,
     /// Bit 0 of `seen[0]` is `highest`; bit N is `highest - N`.
@@ -375,6 +376,11 @@ pub fn event_aad(aad: &EventAad<'_>) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// WIRE.md: "The receiver keeps an authenticated 128-record window per
+    /// direction." Use the documented literal so a constant change cannot
+    /// silently redefine the expected boundary.
+    const DOCUMENTED_REPLAY_WINDOW: u64 = 128;
+
     fn channel(role: ChannelRole) -> SecureChannel {
         let keys = ChannelKeys {
             c2h: [21; 32],
@@ -392,7 +398,7 @@ mod tests {
         sender
             .state
             .send
-            .store(REPLAY_WINDOW - 1, Ordering::Relaxed);
+            .store(DOCUMENTED_REPLAY_WINDOW - 1, Ordering::Relaxed);
         let newest = sender.seal(b"aad", b"AC-09").unwrap();
         assert_eq!(
             receiver.open(b"wrong-aad", &newest),
@@ -404,10 +410,11 @@ mod tests {
         sender
             .state
             .send
-            .store(REPLAY_WINDOW * 2, Ordering::Relaxed);
+            .store(DOCUMENTED_REPLAY_WINDOW * 2, Ordering::Relaxed);
         let newest = sender.seal(b"aad", b"AC-09").unwrap();
         assert_eq!(receiver.open(b"aad", &newest).unwrap(), b"AC-09");
         assert_eq!(receiver.open(b"aad", &first), Err(CryptoError::Stale));
+        assert_eq!(REPLAY_WINDOW, DOCUMENTED_REPLAY_WINDOW);
 
         let mut invalid = newest.clone();
         invalid.channel_id = "different".into();
@@ -422,6 +429,29 @@ mod tests {
             Err(CryptoError::InvalidNonce)
         );
         assert_eq!(decode_nonce(&[0; 11]), Err(CryptoError::InvalidNonce));
+    }
+
+    #[test]
+    fn rejects_record_outside_the_documented_128_record_window() {
+        let sender = channel(ChannelRole::Device);
+        let receiver = channel(ChannelRole::Host);
+        let frames: Vec<_> = (0..=DOCUMENTED_REPLAY_WINDOW)
+            .map(|_| sender.seal(b"aad", b"AC-09").unwrap())
+            .collect();
+        assert_eq!(decode_nonce(&frames[0].nonce).unwrap(), 0);
+        assert_eq!(
+            decode_nonce(&frames[DOCUMENTED_REPLAY_WINDOW as usize].nonce).unwrap(),
+            DOCUMENTED_REPLAY_WINDOW
+        );
+        // Accept 2..=128, leaving counters 0 and 1 undelivered.
+        for frame in &frames[2..=DOCUMENTED_REPLAY_WINDOW as usize] {
+            assert_eq!(receiver.open(b"aad", frame).unwrap(), b"AC-09");
+        }
+        // Counter 0 is 128 behind the highest accepted counter (128): outside
+        // the documented window, so it must be stale rather than accepted.
+        assert_eq!(receiver.open(b"aad", &frames[0]), Err(CryptoError::Stale));
+        // Counter 1 is 127 behind: still inside the window and accepted.
+        assert_eq!(receiver.open(b"aad", &frames[1]).unwrap(), b"AC-09");
     }
 
     #[test]

@@ -455,6 +455,15 @@ impl SessionListStore {
         Some(token)
     }
 
+    /// True while `token` still owns the active load-more operation.
+    ///
+    /// A reload, filter change, identity reset or completed/failed page
+    /// supersedes an earlier request, whose late failure must not reset the
+    /// current window.
+    pub(crate) fn load_more_is_current(&self, token: OpToken) -> bool {
+        self.loading_more && self.more.accepts(token)
+    }
+
     /// Invalidate the page cursor after `SnapshotRequired` so the controller
     /// can transparently reload page 1.
     pub(crate) fn reset_cursor(&mut self) {
@@ -479,6 +488,7 @@ impl SessionListStore {
         }
         self.query = query.to_owned();
         self.reset_page();
+        self.recompute_local_summaries();
         self.bump();
         true
     }
@@ -641,12 +651,7 @@ impl SessionListStore {
                     .is_none_or(|agent| row.instance_id == agent)
                     && self.cwd_filter.as_deref().is_none_or(|cwd| row.cwd == cwd)
             })
-            .filter(|row| {
-                let needle = self.query.trim().to_lowercase();
-                needle.is_empty()
-                    || row.title.to_lowercase().contains(&needle)
-                    || row.cwd.to_lowercase().contains(&needle)
-            })
+            .filter(|row| crate::api::matches_session_query(&row.title, &row.cwd, &self.query))
             .cloned()
             .collect();
         self.archived_count = pre_archive.iter().filter(|row| row.archived).count() as u32;
@@ -869,6 +874,79 @@ mod tests {
         assert!(!store.set_query("beta"));
         assert!(store.set_shows_archived(true));
         assert!(!store.set_shows_archived(true));
+    }
+
+    #[test]
+    fn local_workspace_summaries_follow_multi_term_search_semantics() {
+        let mut store = SessionListStore::default();
+        let mut matched = summary("matched", "/work/beta", 20, false);
+        matched.title = "alpha release".into();
+        let mut archived = summary("archived", "/work/gamma/beta", 10, true);
+        archived.title = "alpha notes".into();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![matched, archived], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+
+        // `alpha beta` matches both rows across title and cwd even though no
+        // field contains the whole phrase. Local summaries must agree with the
+        // rows `matches_filters` projects for the same query.
+        assert!(store.set_query("alpha beta"));
+        // Changing the Agent filter recomputes the local pre-archive summary.
+        assert!(store.set_agent_filter(Some("agent")));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].session_id, "matched");
+        assert_eq!(snapshot.archived_count, 1);
+        assert_eq!(
+            snapshot
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.cwd.as_str())
+                .collect::<Vec<_>>(),
+            ["/work/beta", "/work/gamma/beta"]
+        );
+    }
+
+    #[test]
+    fn changing_the_query_refreshes_local_workspace_summaries() {
+        let mut store = SessionListStore::default();
+        let mut alpha = summary("alpha", "/work/alpha", 20, false);
+        alpha.title = "alpha release".into();
+        let mut beta = summary("beta", "/work/beta", 10, true);
+        beta.title = "beta notes".into();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![alpha, beta], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(store.snapshot().archived_count, 0);
+        assert!(store.snapshot().workspaces.is_empty());
+
+        // The archive-hidden query matches only the archived row. The local
+        // pre-archive summary must follow the new query immediately, like the
+        // Agent and workspace filters do.
+        assert!(store.set_query("beta"));
+        let snapshot = store.snapshot();
+        assert!(snapshot.rows.is_empty());
+        assert_eq!(snapshot.archived_count, 1);
+        assert_eq!(
+            snapshot
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.cwd.as_str())
+                .collect::<Vec<_>>(),
+            ["/work/beta"]
+        );
     }
 
     #[test]

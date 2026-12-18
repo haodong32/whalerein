@@ -29,15 +29,18 @@ type SequenceStore interface {
 //
 // The meter hands over one UsageBatch per report tick; this adapter keeps only
 // the byte deltas, stamps the durable node sequence and POSTs them. A report
-// is acknowledged with 2xx before the meter clears its windows, so a failed
-// request retries the same bytes on the next tick instead of losing them.
+// is acknowledged with 2xx before the meter clears its windows. A failed
+// request leaves the durable sequence unadvanced, so the meter replays the
+// same frozen samples under that sequence on the next tick; Central
+// deduplicates the batch instead of booking a changed payload.
 type HTTPReporter struct {
-	baseURL  string
-	nodeID   string
-	token    string
-	interval time.Duration
-	client   *http.Client
-	sequence SequenceStore
+	baseURL            string
+	nodeID             string
+	token              string
+	interval           time.Duration
+	reportIntervalHint func() time.Duration
+	client             *http.Client
+	sequence           SequenceStore
 
 	reportMu sync.Mutex
 	mu       sync.Mutex
@@ -54,9 +57,12 @@ type HTTPReporterConfig struct {
 	NodeID   string
 	Token    string
 	Interval time.Duration
-	Timeout  time.Duration
-	Client   *http.Client
-	Sequence SequenceStore
+	// ReportIntervalHint optionally supplies the latest Cloud-advertised usage
+	// report interval. A positive value overrides Interval on each meter tick.
+	ReportIntervalHint func() time.Duration
+	Timeout            time.Duration
+	Client             *http.Client
+	Sequence           SequenceStore
 }
 
 // NewHTTPReporter validates the configuration and builds the reporter.
@@ -80,17 +86,27 @@ func NewHTTPReporter(cfg HTTPReporterConfig) (*HTTPReporter, error) {
 		client = &http.Client{Timeout: timeout}
 	}
 	return &HTTPReporter{
-		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
-		nodeID:   cfg.NodeID,
-		token:    cfg.Token,
-		interval: interval,
-		client:   client,
-		sequence: cfg.Sequence,
+		baseURL:            strings.TrimRight(cfg.BaseURL, "/"),
+		nodeID:             cfg.NodeID,
+		token:              cfg.Token,
+		interval:           interval,
+		reportIntervalHint: cfg.ReportIntervalHint,
+		client:             client,
+		sequence:           cfg.Sequence,
 	}, nil
 }
 
-// ReportInterval implements Reporter.
-func (r *HTTPReporter) ReportInterval() time.Duration { return r.interval }
+// ReportInterval implements Reporter. A positive Cloud hint replaces the
+// configured initial cadence; the meter reads it on every tick, so a near-quota
+// hint takes effect without restarting the run loop.
+func (r *HTTPReporter) ReportInterval() time.Duration {
+	if r.reportIntervalHint != nil {
+		if hint := r.reportIntervalHint(); hint > 0 {
+			return hint
+		}
+	}
+	return r.interval
+}
 
 type usageReportPayload struct {
 	NodeID      string        `json:"nodeId"`
@@ -166,7 +182,8 @@ func (r *HTTPReporter) ReportUsage(ctx context.Context, samples []UsageSample) e
 		allDropped = true
 	}
 	// Only a booked report advances the durable sequence. A lost response
-	// repeats the same sequence, which Central deduplicates.
+	// repeats the same sequence, which Central deduplicates; the caller must
+	// therefore retry the exact samples it sent before.
 	if err := r.sequence.AdvanceUsageReportSequence(ctx, sequence); err != nil {
 		return err
 	}

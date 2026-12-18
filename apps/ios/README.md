@@ -191,15 +191,27 @@ and `CommandReceipt`.
 notifications. `RootView` hands each `scenePhase` change to
 `AppRuntime.scenePhaseDidChange` synchronously, so the opaque privacy shield and
 the rendering pause are in place before the system takes its app-switcher
-snapshot and before any asynchronous work starts.
+snapshot and before any asynchronous work starts. For an accepted `background`
+transition the runtime also requests a UIKit background task assertion
+synchronously, before the first await, through the injected
+`BackgroundExecutionProviding` seam (`UIKitBackgroundExecutionProvider` in
+production, a deterministic fake in unit tests).
 
 - `inactive` shields the root and every presented sheet, pauses the approval
   clock and scroll animation, and keeps the healthy watch, its sequence cursor,
   the Host probe and the event subscription. It performs no network call and
   never shows an artificial offline state.
-- `background` additionally persists the draft and stops the Core watch exactly
-  once. The app-level event consumer stays alive so no second subscription is
-  created.
+- `background` additionally persists the draft, stops the Core watch exactly
+  once and stops the Host monitor before the ordered work returns. The app-level
+  event consumer stays alive so no second subscription is created. The assertion
+  is ended exactly once on completion or by the OS expiration handler, which
+  ends it before the process can be terminated and records
+  `scene.background.expired` in the redacted app log.
+- The assertion is the production lifetime guarantee, and it is bounded: iOS
+  grants roughly 30 seconds. Ordered work runs inside it, but a 60-second Core
+  dispatch can still outlive the window; if expiration fires, the process may
+  suspend before a wedged call settles. The runtime does not claim draft or
+  watch durability beyond the assertion window.
 - `active` after a brief interruption reveals the current authorized view
   without a resubscription. After a real background entry it keeps the shield
   up, restarts exactly one watch from Core's retained cursor, refreshes the
@@ -339,9 +351,12 @@ Tools also provides a shortcut to the same diagnostics view.
 
 ## Tests
 
-- Unit (`WhaleReinTests`, Swift Testing): 364 cases covering invitation parsing,
-  pairing state machine and queued deep links, conversation-first launch
-  restoration, background/foreground suspend and resume, preference migration and
+- Unit (`WhaleReinTests`, Swift Testing): 314 cases (6 gated StreamMarkdown
+  benchmarks skip unless `WHALEREIN_STREAM_MARKDOWN_BENCHMARKS=1`) covering
+  invitation parsing, pairing state machine and queued deep links,
+  conversation-first launch
+  restoration, bounded background assertion ordering/expiration,
+  background/foreground suspend and resume, preference migration and
   corrupt-payload recovery, remote revocation and re-pair routes, switcher
   Host/session selection and error/empty states, Host/session scoping and
   stale-watch filtering, delivery policy, optimistic-send echo deduplication,
@@ -418,6 +433,10 @@ Tools also provides a shortcut to the same diagnostics view.
   background delivery. The in-app `onOpenURL` path and the queued-link behavior
   are covered by unit tests; the UI plan cannot inject an OS URL delivery, so
   the deep-link delivery itself has no UI-automation evidence.
+- Background suspension relies on a UIKit background task assertion bounded by
+  iOS (roughly 30 seconds). Work that outlives the assertion window, such as a
+  Core dispatch wedged for its 60-second bound, may be cut off by suspension;
+  the expiration is logged and the foreground resume reconciles from Core.
 - iPad wide-layout evidence requires an iPad destination; the iPhone UI plan
   skips `WideLayoutUITests` with an explicit device reason. The sidebar uses the
   same 720 pt breakpoint as iPad Split View and Stage Manager windows; a 500 pt

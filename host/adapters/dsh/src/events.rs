@@ -898,6 +898,92 @@ pub fn live_from_native_frame(frame: &Value) -> Option<(String, whalerein_hub::L
     }
 }
 
+/// Rebuild the provisional attempt carried by a follow-opening baseline.
+///
+/// DSH's opening snapshot includes a compact process-local prefix for the
+/// active assistant attempt (`assistantStream.activeAttempt`). Replaying that
+/// prefix as the same `Started` and block updates the frame path emits keeps a
+/// reconnecting watcher's accumulated preview complete. The returned revision
+/// lets the watch reject frames the baseline already covers.
+pub fn live_from_native_baseline(
+    baseline: &Value,
+) -> Option<(String, i64, Vec<whalerein_hub::LiveUpdate>)> {
+    use whalerein_hub::{LiveBlockKind, LiveUpdate};
+    let attempt = baseline.get("activeAttempt")?;
+    let attempt_id = attempt
+        .get("attemptId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let revision = baseline
+        .get("revision")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    let next_index = attempt.get("nextIndex").and_then(Value::as_u64);
+    let mut updates = vec![LiveUpdate::Started {
+        turn: attempt.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32,
+        step: attempt.get("step").and_then(Value::as_u64).unwrap_or(0) as u32,
+    }];
+    let Some(stream) = attempt.get("stream").and_then(Value::as_array) else {
+        return Some((attempt_id, revision, updates));
+    };
+    let mut replayed = 0u64;
+    for record in stream {
+        let record_type = record.get("type").and_then(Value::as_str);
+        match record_type {
+            Some("chunk") => {
+                if next_index.is_some_and(|limit| replayed >= limit) {
+                    break;
+                }
+                if let Some((_, update)) = live_from_native_frame(&serde_json::json!({
+                    "type": "chunk", "attemptId": attempt_id, "chunk": record["chunk"],
+                })) {
+                    updates.push(update);
+                }
+                replayed += 1;
+            }
+            Some("text-chunks" | "reasoning-chunks") => {
+                let (kind, prefix) = if record_type == Some("text-chunks") {
+                    (LiveBlockKind::Text, "text")
+                } else {
+                    (LiveBlockKind::Reasoning, "reasoning")
+                };
+                let block_id = format!(
+                    "{prefix}-{}",
+                    record.get("index").and_then(Value::as_u64).unwrap_or(0)
+                );
+                let Some(texts) = record.get("texts").and_then(Value::as_array) else {
+                    continue;
+                };
+                for text in texts {
+                    if next_index.is_some_and(|limit| replayed >= limit) {
+                        break;
+                    }
+                    if let Some(text) = text.as_str() {
+                        updates.push(LiveUpdate::Delta {
+                            block_id: block_id.clone(),
+                            kind,
+                            text: text.to_string(),
+                        });
+                    }
+                    replayed += 1;
+                }
+            }
+            // Tool activity has no provisional projection; its chunks still
+            // count toward `nextIndex`, which indexes the complete stream.
+            Some("tool-call-chunks") => {
+                let count = record
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len) as u64;
+                replayed = replayed.saturating_add(count);
+            }
+            _ => {}
+        }
+    }
+    Some((attempt_id, revision, updates))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1408,6 +1494,129 @@ mod live_tests {
             ))
         );
     }
+
+    #[test]
+    fn assistant_baseline_replays_accumulated_text_reasoning_and_completed_blocks() {
+        use whalerein_hub::{LiveBlockKind, LiveUpdate};
+        let baseline = serde_json::json!({
+            "revision": 9,
+            "activeAttempt": {
+                "attemptId": "a1", "startedAfterSeq": 1, "turn": 2, "step": 3,
+                "nextIndex": 6,
+                "stream": [
+                    {"type":"reasoning-chunks","time0":1,"index":0,"dt":[1,1],"texts":["think ","more"]},
+                    {"type":"tool-call-chunks","time0":3,"index":1,"dt":[],"id":"call","name":"read","args":["{","}"]},
+                    {"type":"chunk","time":4,"chunk":{"type":"text-delta","index":2,"text":"ans"}},
+                    {"type":"chunk","time":5,"chunk":{
+                        "type":"block-end","index":2,"block":{"type":"text","text":"answer"}
+                    }},
+                    {"type":"chunk","time":6,"chunk":{"type":"text-delta","index":3,"text":"beyond"}}
+                ]
+            }
+        });
+        let (attempt, revision, updates) = live_from_native_baseline(&baseline).unwrap();
+        assert_eq!((attempt.as_str(), revision), ("a1", 9));
+        assert_eq!(
+            updates,
+            vec![
+                LiveUpdate::Started { turn: 2, step: 3 },
+                LiveUpdate::Delta {
+                    block_id: "reasoning-0".into(),
+                    kind: LiveBlockKind::Reasoning,
+                    text: "think ".into(),
+                },
+                LiveUpdate::Delta {
+                    block_id: "reasoning-0".into(),
+                    kind: LiveBlockKind::Reasoning,
+                    text: "more".into(),
+                },
+                LiveUpdate::Delta {
+                    block_id: "text-2".into(),
+                    kind: LiveBlockKind::Text,
+                    text: "ans".into(),
+                },
+                LiveUpdate::Reset {
+                    block_id: "text-2".into(),
+                    kind: LiveBlockKind::Text,
+                    text: "answer".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn assistant_baseline_requires_an_attempt_and_honors_its_chunk_bound() {
+        use whalerein_hub::{LiveBlockKind, LiveUpdate};
+        assert!(live_from_native_baseline(&serde_json::json!({"revision": 3})).is_none());
+        assert!(live_from_native_baseline(&serde_json::json!({
+            "revision": 3,
+            "activeAttempt": {"attemptId": "", "turn": 1, "step": 1}
+        }))
+        .is_none());
+
+        let (attempt, revision, updates) = live_from_native_baseline(&serde_json::json!({
+            "revision": 2,
+            "activeAttempt": {
+                "attemptId": "a2", "nextIndex": 1,
+                "stream": [
+                    {"type":"text-chunks","time0":1,"index":0,"dt":[1],"texts":["first","second"]},
+                    {"type":"mystery"},
+                    {"type":"text-chunks","index":0}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!((attempt.as_str(), revision), ("a2", 2));
+        assert_eq!(
+            updates,
+            vec![
+                LiveUpdate::Started { turn: 0, step: 0 },
+                LiveUpdate::Delta {
+                    block_id: "text-0".into(),
+                    kind: LiveBlockKind::Text,
+                    text: "first".into(),
+                },
+            ]
+        );
+
+        let (attempt, revision, updates) = live_from_native_baseline(&serde_json::json!({
+            "activeAttempt": {
+                "attemptId": "a3",
+                "stream": [
+                    {"type":"tool-call-chunks","index":0},
+                    {"type":"chunk","chunk":{"type":"block-start","index":0,"blockType":"text"}},
+                    {"type":"reasoning-chunks","index":1,"dt":[],"texts":["why"]},
+                    {"type":"chunk","chunk":{"type":"text-delta","index":2,"text":"ok"}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!((attempt.as_str(), revision), ("a3", 0));
+        assert_eq!(
+            updates,
+            vec![
+                LiveUpdate::Started { turn: 0, step: 0 },
+                LiveUpdate::Delta {
+                    block_id: "reasoning-1".into(),
+                    kind: LiveBlockKind::Reasoning,
+                    text: "why".into(),
+                },
+                LiveUpdate::Delta {
+                    block_id: "text-2".into(),
+                    kind: LiveBlockKind::Text,
+                    text: "ok".into(),
+                },
+            ]
+        );
+
+        let (attempt, revision, updates) = live_from_native_baseline(&serde_json::json!({
+            "revision": 7,
+            "activeAttempt": {"attemptId": "a4", "turn": 2, "step": 3}
+        }))
+        .unwrap();
+        assert_eq!((attempt.as_str(), revision), ("a4", 7));
+        assert_eq!(updates, vec![LiveUpdate::Started { turn: 2, step: 3 }]);
+    }
 }
 
 #[cfg(test)]
@@ -1696,19 +1905,26 @@ mod projection_tests {
 
     #[test]
     fn assistant_message_without_text_preserves_non_text_blocks() {
+        // DSH content blocks use `reasoning` and `tool-call`. The earlier
+        // fixture used non-DSH names, which only proved that unknown blocks
+        // become notices and would have passed if real reasoning or tool-call
+        // blocks were dropped.
         let reasoning_only = message_from_event(&event(
             "assistant/message",
             serde_json::json!({
                 "message": {
                     "id": "m-reason",
                     "content": [
-                        {"type": "thinking", "thinking": "checking state"}
+                        {"type": "reasoning", "text": "checking state"}
                     ]
                 }
             }),
         ))
         .expect("reasoning-only assistant message must not be dropped");
-        assert!(!reasoning_only.blocks.is_empty());
+        assert!(matches!(
+            reasoning_only.blocks.as_slice(),
+            [whalerein_hub::HistoryBlock::Reasoning { text }] if text == "checking state"
+        ));
 
         let tool_only = message_from_event(&event(
             "assistant/message",
@@ -1716,13 +1932,17 @@ mod projection_tests {
                 "message": {
                     "id": "m-tool",
                     "content": [
-                        {"type": "tool_use", "id": "call-1", "name": "read_file", "input": {}}
+                        {"type": "tool-call", "id": "call-1", "name": "read_file", "arguments": "{}"}
                     ]
                 }
             }),
         ))
         .expect("tool-call-only assistant message must not be dropped");
-        assert!(!tool_only.blocks.is_empty());
+        assert!(matches!(
+            tool_only.blocks.as_slice(),
+            [whalerein_hub::HistoryBlock::ToolActivity(activity)]
+                if activity.call_id == "call-1" && activity.name == "read_file"
+        ));
 
         let attachment_only = message_from_event(&event(
             "assistant/message",
@@ -1742,6 +1962,9 @@ mod projection_tests {
             }),
         ))
         .expect("attachment-only assistant message must not be dropped");
-        assert!(!attachment_only.blocks.is_empty());
+        assert!(matches!(
+            attachment_only.blocks.as_slice(),
+            [whalerein_hub::HistoryBlock::Attachment(attachment)] if !attachment.available
+        ));
     }
 }

@@ -163,7 +163,17 @@ impl AppController {
                 if error.code() == "snapshot_required" {
                     // The Host changed the inventory or filter scope between
                     // pages. Reload page 1 transparently instead of showing a
-                    // pagination failure to the user.
+                    // pagination failure to the user. Only the current
+                    // load-more may do this: a response superseded by a newer
+                    // load, filter change or Host switch must not reset the
+                    // current window.
+                    let current = {
+                        let state = self.shared.state.lock().expect("app state");
+                        state.session_list.load_more_is_current(token)
+                    };
+                    if !current {
+                        return Ok(());
+                    }
                     self.shared
                         .update(|state| state.session_list.reset_cursor());
                     return self.load_sessions(host_id).await;
@@ -697,7 +707,7 @@ impl AppController {
             Ok(handle) => {
                 let (result, snapshots) = self.shared.mutate(|state| {
                     if state.conversation.session() != Some(&session)
-                        || !state.conversation.has_in_flight_send(&client_id)
+                        || !state.conversation.accepts_send_receipt(&client_id)
                     {
                         return None;
                     }
@@ -732,6 +742,29 @@ impl AppController {
                 Ok(())
             }
             Err(error) => {
+                // The live event lane may already have reconciled this
+                // submission as committed. A command-lane error or timeout
+                // after that proof is not a send failure: converge to settled
+                // (and run the deferred interrupt) instead of stranding the
+                // command banner in Submitted forever.
+                let (converged, snapshots) = self.shared.mutate(|state| {
+                    if state.conversation.session() != Some(&session) {
+                        return None;
+                    }
+                    let should_interrupt = state
+                        .conversation
+                        .converge_send_after_live_commit(&client_id)?;
+                    let conv = state.conversation.snapshot();
+                    super::sync_session_list_from_conversation(state, &session, &conv);
+                    Some(should_interrupt)
+                });
+                if let Some(should_interrupt) = converged {
+                    self.shared.publish(snapshots, Vec::new());
+                    if should_interrupt {
+                        let _ = self.interrupt().await;
+                    }
+                    return Ok(());
+                }
                 // A quota block is the one submission failure that carries a
                 // retry time and keeps the composer text: Core never retries
                 // it by itself, and the user loses nothing they typed.
@@ -892,19 +925,24 @@ impl AppController {
 
     pub(super) async fn refresh_queue(&self) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        self.shared
-            .update_conversation(generation, &session, |conv| conv.begin_queue());
+        // Fence overlapping refreshes so a slower older response cannot apply
+        // on top of a newer queue state.
+        let Some(token) = self.shared.begin_queue(generation, &session) else {
+            return Ok(());
+        };
         match self.shared.backend.load_queue(&session.key()).await {
             Ok(queue) => {
                 self.shared
-                    .update_conversation(generation, &session, |conv| conv.apply_queue(&queue));
+                    .update_conversation(generation, &session, |conv| {
+                        conv.apply_queue(token, &queue);
+                    });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
                     .update_conversation(generation, &session, |conv| {
-                        conv.fail_queue(error.clone());
+                        conv.fail_queue(token, error.clone());
                     });
                 Err(error)
             }
@@ -954,7 +992,10 @@ impl AppController {
                 let error = AppError::from(error);
                 self.shared
                     .update_conversation(generation, &session, |conv| {
-                        conv.fail_queue(error.clone());
+                        // A failed mutation is newer information than any
+                        // in-flight refresh, so supersede it before failing.
+                        let token = conv.begin_queue();
+                        conv.fail_queue(token, error.clone());
                     });
                 Err(error)
             }

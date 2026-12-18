@@ -476,6 +476,39 @@ impl SessionListRequest {
     }
 }
 
+/// Request one complete session inventory assembled from Host pages.
+///
+/// The Host owns aggregation, ordering, filtering and workspace summaries. Core
+/// owns the client policy around them: it resolves an Agent id or display name,
+/// drains every page of the opaque Host cursor, restarts a traversal whose
+/// cursor the Host invalidated as `snapshot_required`, and refuses a cursor
+/// cycle. Callers pass filters and render the assembled list only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInventoryRequest {
+    pub host_id: String,
+    /// Stable Agent id or exact unique display name, trimmed before use.
+    pub agent: Option<String>,
+    /// Case-insensitive title/working-directory search forwarded to the Host.
+    pub query: String,
+    pub include_archived: bool,
+    /// Host page size. `None` selects Core's default; explicit values are
+    /// clamped into the Host's supported range before any request is sent.
+    pub page_limit: Option<u32>,
+}
+
+impl SessionInventoryRequest {
+    /// A complete inventory for one Host with no filters or Agent selector.
+    pub fn new(host_id: impl Into<String>) -> Self {
+        Self {
+            host_id: host_id.into(),
+            agent: None,
+            query: String::new(),
+            include_archived: false,
+            page_limit: None,
+        }
+    }
+}
+
 /// Case-insensitive, whitespace-separated session search.
 ///
 /// Every term must appear in the title or the working directory (`AND`

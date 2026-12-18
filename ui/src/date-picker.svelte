@@ -17,7 +17,7 @@
 </script>
 
 <div class="wr-field">
-  <DatePicker.Root bind:value {locale} {disabled} {...rest}>
+  <DatePicker.Root bind:value {locale} {disabled} calendarLabel={label} {...rest}>
     <DatePicker.Label class="wr-label">{label}</DatePicker.Label><DatePicker.Input
       class="wr-date-input"
     >

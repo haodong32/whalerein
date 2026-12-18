@@ -21,6 +21,26 @@ func (s *Store) CreatePairingToken(ctx context.Context, tokenHash []byte, hostID
 	return nil
 }
 
+// UpsertPairingToken records the current authorization window for a Cloud
+// pairing scope. A retry that presents a refreshed authorization for the same
+// scope extends the stored window; the pairing operation's own deadline still
+// bounds how far that window can be used. Standalone invitations keep using
+// CreatePairingToken so a retry can never extend their expiry.
+func (s *Store) UpsertPairingToken(ctx context.Context, tokenHash []byte, hostID string, expiresAt, at time.Time) error {
+	_, err := s.db.Exec(ctx, `
+		INSERT INTO pairing_tokens (token_hash, host_id, expires_at, created_at, updated_at)
+		VALUES (?1, ?2, ?3, ?4, ?4)
+		ON CONFLICT(token_hash) DO UPDATE SET
+			expires_at = MAX(pairing_tokens.expires_at, excluded.expires_at),
+			updated_at = excluded.updated_at
+		WHERE pairing_tokens.host_id = excluded.host_id`,
+		tokenHash, hostID, expiresAt, at)
+	if err != nil {
+		return fmt.Errorf("upsert pairing token: %w", err)
+	}
+	return nil
+}
+
 // PairingTokenByHash reads a token row by its hash.
 func (s *Store) PairingTokenByHash(ctx context.Context, tokenHash []byte) (PairingToken, error) {
 	var token PairingToken

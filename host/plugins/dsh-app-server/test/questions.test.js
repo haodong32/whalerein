@@ -193,6 +193,30 @@ test('large detail is deferred without changing the inventory stamp or native gu
   close()
 })
 
+test('question content accepts the guard from a list read without admission normalization', async () => {
+  const { agent, call, close, questions, view } = setup()
+  agent.inbox = {
+    nextTurn: [],
+    nextStep: [{ source: { kind: 'user-question-reply', callId: 'queued' } }],
+  }
+  questions[0].question = 'é'.repeat(1100 * 1024)
+  view.active.push({ callId: 'queued', questions, state: 'continued' })
+  const params = { session_id: 'fixture', defer_content: true }
+  const { items: [summary] } = await call('question.list', params)
+  assert.equal(summary.state, 'continued')
+  assert.equal(summary.answerable, true)
+  assert.equal(summary.questions, undefined)
+  assert.ok(summary.content)
+
+  const target = { session_id: params.session_id, question_id: summary.question_id, guard: summary.guard }
+  const chunk = await call('question.content', { ...target, offset: 0 })
+  assert.equal(chunk.serialized_bytes, summary.content.serialized_bytes)
+  const detail = Buffer.from(chunk.data_base64, 'base64')
+  assert.equal(detail.length, summary.content.serialized_bytes)
+  assert.equal(JSON.stringify(JSON.parse(detail)), JSON.stringify(questions))
+  close()
+})
+
 test('batch validation leaves the answer order and exact selections with the source', async () => {
   const { call, capture, close, list, questions } = setup()
   questions.push({ id: 'multi', question: 'Choose values', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] })

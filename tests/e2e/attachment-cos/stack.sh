@@ -199,6 +199,22 @@ for old, new in {
     text = text.replace(old, new, 1)
 if force_path_style == "1":
     text = text.replace('force_path_style: false', 'force_path_style: true', 1)
+# The harness always generates a valid client-reference key and passes it as
+# WHALEREIN_CLIENT_REF_KEY; enable http.client_reference so the rendered config
+# consumes the forwarded key instead of leaving it unused.
+client_reference_commented = (
+    '  # client_reference:\n'
+    '  #   key: "${WHALEREIN_CLIENT_REF_KEY:-}"\n'
+    '  #   window: monthly   # or daily'
+)
+client_reference_active = (
+    '  client_reference:\n'
+    '    key: "${WHALEREIN_CLIENT_REF_KEY:-}"\n'
+    '    window: monthly'
+)
+if client_reference_commented not in text:
+    raise SystemExit("config example is missing the commented client_reference block")
+text = text.replace(client_reference_commented, client_reference_active, 1)
 pathlib.Path(destination).write_text(text)
 PYEOF
     chmod 600 "$WORK_DIR/access.yaml"
@@ -230,7 +246,6 @@ run = pathlib.Path(sys.argv[1])
 values = {
     "admin-token": secrets.token_urlsafe(32),
     "host-token": secrets.token_urlsafe(32),
-    "internal-token": secrets.token_urlsafe(32),
     "client-ref-key": base64.b64encode(secrets.token_bytes(32)).decode(),
     "host-key.hex": secrets.token_hex(32),
 }

@@ -79,7 +79,7 @@ struct StreamMarkdownCodeBlockView: View {
                 .font(theme.captionStrongFont)
                 .foregroundStyle(theme.secondaryLabel)
                 .accessibilityLabel(Text(verbatim: copy.codeBlockTitle))
-                .accessibilityValue(Text(verbatim: languageLabel))
+                .accessibilityValue(Text(verbatim: copy.codeHeaderValue(for: language)))
                 .accessibilityIdentifier(configuration.identifier(.codeHeader, codeOrdinal) ?? "")
             Spacer(minLength: 0)
             if !isDiff {

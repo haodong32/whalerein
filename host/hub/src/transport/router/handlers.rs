@@ -1502,15 +1502,11 @@ impl HostRouter {
         device: &DeviceId,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
-        // Every checked instance advances its own visibility generation, so the
-        // catalog must report the greatest generation in force. Taking the
-        // first row would hide a change to any later instance.
-        let generation = catalog
-            .instances
-            .iter()
-            .map(|instance| instance.visibility_generation)
-            .max()
-            .unwrap_or(0);
+        // The Hub maintains one authority-scoped catalog generation that
+        // advances on every checked-set, checked-incarnation or catalog-visible
+        // availability change. A maximum over per-instance generations would
+        // stall while another Agent holds a higher, independent generation.
+        let generation = catalog.visibility_generation;
         let counts = self.channel_registry.agent_client_counts();
         let instances = catalog
             .instances

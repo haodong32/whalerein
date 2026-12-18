@@ -14,6 +14,7 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
     var bootstrapError: Error?
     var activateError: Error?
     var saveError: Error?
+    var reasoningError: Error?
     var removeCAError: Error?
     private(set) var activateCalls: [String] = []
 
@@ -83,6 +84,7 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
     func remove(path: String, id: String) throws -> AppConfiguration { configuration }
 
     func setReasoningVisible(path: String, visible: Bool) throws -> AppConfiguration {
+        if let reasoningError { throw reasoningError }
         configuration = AppConfiguration(
             documentURL: configuration.documentURL,
             version: configuration.version,

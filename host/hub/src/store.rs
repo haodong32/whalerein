@@ -75,10 +75,24 @@ impl StoreError {
 
 type StoreResult<T> = Result<T, StoreError>;
 
+/// Callback installed by tests to pause a catalog read after its rows were
+/// loaded and before the authority generation is read.
+#[cfg(test)]
+type CatalogReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Callback installed by tests to pause `set_instance_availability` between
+/// its read and its write, exposing the transaction upgrade window.
+#[cfg(test)]
+type AvailabilityWriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Transactional operational store.
 pub struct Store {
     conn: Mutex<Connection>,
     path: PathBuf,
+    #[cfg(test)]
+    catalog_read_hook: Mutex<Option<CatalogReadHook>>,
+    #[cfg(test)]
+    availability_write_hook: Mutex<Option<AvailabilityWriteHook>>,
 }
 
 impl fmt::Debug for Store {
@@ -113,6 +127,10 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
+            #[cfg(test)]
+            catalog_read_hook: Mutex::new(None),
+            #[cfg(test)]
+            availability_write_hook: Mutex::new(None),
         };
         store.migrate()?;
         secure_state_file(path)?;
@@ -128,6 +146,58 @@ impl Store {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Pause a catalog read after its rows were loaded and before the
+    /// authority generation is read.
+    #[cfg(test)]
+    pub(crate) fn set_catalog_read_hook(
+        &self,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .catalog_read_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_catalog_read_hook(&self) {
+        let hook = self
+            .catalog_read_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn run_catalog_read_hook(&self) {}
+
+    /// Pause `set_instance_availability` between its read and its write.
+    #[cfg(test)]
+    pub(crate) fn set_availability_write_hook(&self, hook: Option<AvailabilityWriteHook>) {
+        *self
+            .availability_write_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_availability_write_hook(&self) {
+        let hook = self
+            .availability_write_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn run_availability_write_hook(&self) {}
 
     /// Path of the database file. Diagnostics must not print it.
     pub fn path(&self) -> &Path {

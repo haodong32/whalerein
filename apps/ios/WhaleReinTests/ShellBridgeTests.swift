@@ -19,8 +19,8 @@ struct ShellBridgeTests {
         #expect(bridge.suggestedCreateCwd == "/work/")
     }
 
-    @Test("a confirmed create is located through Core's session list")
-    func createdSessionRowComesFromCore() async throws {
+    @Test("a confirmed create is inserted into Core's session list")
+    func createdSessionAppearsInCoreList() async throws {
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
         let hostId = try #require(bridge.shell?.hosts.first?.hostId)
         await bridge.loadSessions(hostId: hostId)
@@ -40,13 +40,15 @@ struct ShellBridgeTests {
                 )
             )
         )
-        let row = try #require(await bridge.createdSessionRow(hostId: hostId, sessionId: sessionId))
+        bridge.refresh(.sessionList)
+        let row = try #require(
+            bridge.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
+        )
 
         #expect(row.hostId == hostId)
         #expect(row.sessionId == sessionId)
         #expect(row.agentName != nil)
         #expect(row.workspaceName == "alpha")
-        #expect(bridge.sessionRows.contains { $0.sessionId == sessionId })
     }
 
     @Test("unknown scenario id throws unknownScenario")

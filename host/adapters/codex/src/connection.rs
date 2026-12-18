@@ -5,7 +5,7 @@ mod shared_history;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -106,6 +106,14 @@ pub(crate) struct CodexConnection {
     config: ConnectionConfig,
 }
 
+impl Drop for CodexConnection {
+    fn drop(&mut self) {
+        // Dropping a live source connection detaches. The worker tasks only
+        // hold weak references, so this runs as soon as the Host releases it.
+        self.rpc.close();
+    }
+}
+
 impl CodexConnection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
@@ -138,20 +146,23 @@ impl CodexConnection {
             config,
         });
 
-        let handler = Arc::clone(&connection);
+        let handler = Arc::downgrade(&connection);
         let mut notifications = rpc.subscribe();
         tokio::spawn(async move {
-            handler.run_notifications(&mut notifications).await;
+            Self::run_notifications(handler, &mut notifications).await;
         });
-        let requests_handler = Arc::clone(&connection);
+        let requests_handler = Arc::downgrade(&connection);
         tokio::spawn(async move {
-            requests_handler.run_requests(requests).await;
+            Self::run_requests(requests_handler, requests).await;
         });
-        let cleanup = Arc::clone(&connection);
+        let cleanup = Arc::downgrade(&connection);
+        let cleanup_rpc = Arc::clone(&rpc);
         tokio::spawn(async move {
-            cleanup.rpc.wait_closed().await;
-            cleanup.state.approvals.retire_all().await;
-            cleanup.state.questions.retire_all().await;
+            cleanup_rpc.wait_closed().await;
+            if let Some(connection) = cleanup.upgrade() {
+                connection.state.approvals.retire_all().await;
+                connection.state.questions.retire_all().await;
+            }
         });
         connection
     }
@@ -164,35 +175,41 @@ impl CodexConnection {
         now_unix_ms().saturating_add(self.config.approval_ttl.as_millis() as i64)
     }
 
-    async fn run_requests(self: Arc<Self>, mut requests: mpsc::Receiver<ServerRequest>) {
+    async fn run_requests(connection: Weak<Self>, mut requests: mpsc::Receiver<ServerRequest>) {
         while let Some(request) = requests.recv().await {
-            if self.config.read_only {
+            let Some(connection) = connection.upgrade() else {
+                break;
+            };
+            if connection.config.read_only {
                 continue;
             }
             match request.method.as_str() {
                 crate::protocol::server_request::COMMAND_EXECUTION_APPROVAL => {
                     match serde_json::from_value::<CommandApprovalParams>(request.params) {
-                        Ok(params) => self.on_command_approval(request.id, params).await,
+                        Ok(params) => connection.on_command_approval(request.id, params).await,
                         Err(error) => {
-                            self.reject_server_request(request.id, error.to_string())
+                            connection
+                                .reject_server_request(request.id, error.to_string())
                                 .await
                         }
                     }
                 }
                 crate::protocol::server_request::FILE_CHANGE_APPROVAL => {
                     match serde_json::from_value::<FileChangeApprovalParams>(request.params) {
-                        Ok(params) => self.on_file_change_approval(request.id, params).await,
+                        Ok(params) => connection.on_file_change_approval(request.id, params).await,
                         Err(error) => {
-                            self.reject_server_request(request.id, error.to_string())
+                            connection
+                                .reject_server_request(request.id, error.to_string())
                                 .await
                         }
                     }
                 }
                 crate::protocol::server_request::TOOL_USER_INPUT => {
                     match serde_json::from_value::<ToolUserInputParams>(request.params) {
-                        Ok(params) => self.on_tool_user_input(request.id, params).await,
+                        Ok(params) => connection.on_tool_user_input(request.id, params).await,
                         Err(error) => {
-                            self.reject_server_request(request.id, error.to_string())
+                            connection
+                                .reject_server_request(request.id, error.to_string())
                                 .await
                         }
                     }
@@ -200,11 +217,12 @@ impl CodexConnection {
                 other => {
                     // Only methods present in the pinned schema are answered;
                     // anything else is a protocol violation.
-                    self.reject_server_request(
-                        request.id,
-                        format!("unsupported server request {other}"),
-                    )
-                    .await;
+                    connection
+                        .reject_server_request(
+                            request.id,
+                            format!("unsupported server request {other}"),
+                        )
+                        .await;
                 }
             }
         }
@@ -390,14 +408,22 @@ impl CodexConnection {
     }
 
     async fn run_notifications(
-        self: Arc<Self>,
+        connection: Weak<Self>,
         notifications: &mut broadcast::Receiver<crate::rpc::Notification>,
     ) {
         loop {
             match notifications.recv().await {
-                Ok(notification) => self.on_notification(notification).await,
+                Ok(notification) => {
+                    let Some(connection) = connection.upgrade() else {
+                        break;
+                    };
+                    connection.on_notification(notification).await;
+                }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    self.publish(SourceEvent::Gap {
+                    let Some(connection) = connection.upgrade() else {
+                        break;
+                    };
+                    connection.publish(SourceEvent::Gap {
                         scope: "codex".into(),
                         reason: format!("notification stream skipped {skipped} frames"),
                     });
@@ -1780,7 +1806,13 @@ impl CodexConnection {
         };
         let read: ThreadReadResult = serde_json::from_value(value)
             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-        for turn in read.thread.turns.iter().rev() {
+        for turn in read
+            .thread
+            .turns
+            .iter()
+            .rev()
+            .filter(|turn| turn.status != "inProgress")
+        {
             for item in turn.items.iter().rev() {
                 if let Some(message) = item_to_message(item) {
                     if !visit(message) {
@@ -2325,6 +2357,19 @@ mod tests {
         async fn close(&mut self) {}
     }
 
+    struct ChannelReader {
+        receiver: mpsc::UnboundedReceiver<serde_json::Value>,
+    }
+
+    #[async_trait]
+    impl crate::transport::JsonReader for ChannelReader {
+        async fn read(
+            &mut self,
+        ) -> Result<Option<serde_json::Value>, crate::transport::TransportError> {
+            Ok(self.receiver.recv().await)
+        }
+    }
+
     fn test_connection(
         writer: Box<dyn crate::transport::JsonWriter>,
         reader: Box<dyn crate::transport::JsonReader>,
@@ -2358,6 +2403,38 @@ mod tests {
                 platform_os: "macos".into(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_response_without_result_or_error_does_not_confirm_an_interrupt() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        let responder = tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                // A malformed success envelope: `id` with neither `result` nor
+                // `error`. The pinned Codex protocol requires one of them.
+                let response = serde_json::json!({"id": frame["id"]});
+                if inbound.send(response).is_err() {
+                    break;
+                }
+            }
+        });
+        let outcome = connection
+            .execute(NativeCommand::Interrupt {
+                session: NativeSessionId("s1".into()),
+                turn: Some(NativeTurnId("turn-1".into())),
+            })
+            .await
+            .unwrap();
+        assert!(
+            outcome.is_unknown(),
+            "a response without result or error must not confirm the interrupt: {outcome:?}"
+        );
+        responder.abort();
     }
 
     #[tokio::test]

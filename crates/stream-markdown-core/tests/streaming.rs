@@ -294,6 +294,92 @@ fn closed_code_blocks_hit_the_highlight_cache_every_streaming_step() {
 }
 
 #[test]
+fn nested_trailing_open_fence_is_marked_not_closed_only_while_streaming() {
+    fn assert_nested_code(
+        document: &stream_markdown_core::MarkdownDocument,
+        quoted: bool,
+        source: &str,
+    ) {
+        let root_block = root(document, 0);
+        match (quoted, &root_block.kind) {
+            (
+                true,
+                MarkdownBlockKind::Quote {
+                    child_block_ids, ..
+                },
+            ) => assert!(
+                children(document, child_block_ids)
+                    .iter()
+                    .any(|block| matches!(block.kind, MarkdownBlockKind::Code { .. })),
+                "code must stay inside its quote for {source:?}"
+            ),
+            (false, MarkdownBlockKind::List { items, .. }) => assert!(
+                items
+                    .iter()
+                    .any(|item| children(document, &item.child_block_ids)
+                        .iter()
+                        .any(|block| matches!(block.kind, MarkdownBlockKind::Code { .. }))),
+                "code must stay inside its list item for {source:?}"
+            ),
+            _ => panic!("unexpected container for {source:?}: {:?}", root_block.kind),
+        }
+    }
+
+    for (source, quoted) in [
+        ("> ~~~\n> code", true),
+        ("- ~~~\n  code", false),
+        ("> ```\n> code", true),
+    ] {
+        let streamed = streaming(source);
+        assert_arena_integrity(&streamed);
+        assert_nested_code(&streamed, quoted, source);
+        let (is_closed, content) = code_state(&streamed);
+        assert_eq!(content, "code", "content for {source:?}");
+        assert!(!is_closed, "nested open fence must be open for {source:?}");
+
+        assert!(parse(source).blocks.iter().any(|block| matches!(
+            block.kind,
+            MarkdownBlockKind::Code {
+                is_closed: true,
+                ..
+            }
+        )));
+    }
+
+    for (source, quoted) in [
+        ("> ~~~\n> code\n> ~~~\n", true),
+        ("- ~~~\n  code\n  ~~~\n", false),
+        ("> ```\n> code\n> ```\n", true),
+    ] {
+        let document = streaming(source);
+        assert_nested_code(&document, quoted, source);
+        let (is_closed, _) = code_state(&document);
+        assert!(
+            is_closed,
+            "closed nested fence must be closed for {source:?}"
+        );
+    }
+
+    // An indented code block is not a fenced code block, so it has no
+    // unterminated fence to mark open.
+    let (is_closed, _) = code_state(&streaming("    code\n"));
+    assert!(is_closed, "indented code must stay closed");
+}
+
+#[test]
+fn raw_html_block_does_not_mark_an_earlier_closed_code_block_open() {
+    let source = "```\nclosed\n```\n<div>\n~~~\n\\(x\\)\n";
+    let document = streaming(source);
+    assert_arena_integrity(&document);
+    let (is_closed, content) = code_state(&document);
+    assert_eq!(content, "closed\n");
+    assert!(
+        is_closed,
+        "a closed code block before and unrelated to raw HTML must stay closed"
+    );
+}
+
+#[test]
 fn deeply_nested_markdown_does_not_overflow_the_builder() {
     // Adversarial combination: nesting, code, math and tables in one stream.
     let mut source = String::new();

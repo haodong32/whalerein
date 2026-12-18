@@ -15,7 +15,7 @@ use whalerein_core::api::{
     AttachmentLimits, AttachmentReference, Cancellation, ClientService, CreateSessionInput,
     DiagnosticContext, DiagnosticExportMode, DiagnosticExportTarget, DownloadRequest,
     ObservationInterests, PairingDecision, PairingPrompt, PendingQueueAction, SecretStore,
-    SessionEventPayload, SessionKey, SessionModel, WaitReason,
+    SessionEventPayload, SessionInventoryRequest, SessionKey, SessionModel, WaitReason,
 };
 use whalerein_core::conversation::ViewUpdate;
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
@@ -915,7 +915,18 @@ async fn dispatch(
             search,
             limit,
         } => {
-            let mut list = core.sessions_for(host, instance.as_deref()).await?;
+            // Core owns the listing policy: Agent resolution, page bounds,
+            // multi-page assembly and stale-cursor recovery. The CLI forwards
+            // the filters and applies its documented display policy below.
+            let mut list = core
+                .list_all_sessions(&SessionInventoryRequest {
+                    host_id: host.clone(),
+                    agent: instance.clone(),
+                    query: search.clone().unwrap_or_default(),
+                    include_archived: *all,
+                    page_limit: None,
+                })
+                .await?;
             retain_visible_sessions(&mut list, *all);
             if let Some(search) = search {
                 let search = search.to_lowercase();

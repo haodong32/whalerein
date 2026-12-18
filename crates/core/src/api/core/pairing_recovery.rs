@@ -208,7 +208,11 @@ impl Core {
                 .iter_mut()
                 .find(|item| item.claim_id == record.claim_id)
             {
-                if existing.host_id != record.host_id || existing.fingerprint != record.fingerprint
+                if existing.host_id != record.host_id
+                    || !crate::pairing::fingerprints_match(
+                        &existing.fingerprint,
+                        &record.fingerprint,
+                    )
                 {
                     return Err(CoreError::Security(
                         "pairing history identity conflict".into(),
@@ -248,7 +252,11 @@ impl Core {
             .find(|item| item.claim_id == pending.finish.claim_id)
         {
             if record.host_id != pending.config.host_id
-                || pending.config.host_fingerprint.as_ref() != Some(&record.fingerprint)
+                || pending
+                    .config
+                    .host_fingerprint
+                    .as_deref()
+                    .is_none_or(|pin| !crate::pairing::fingerprints_match(pin, &record.fingerprint))
             {
                 return Err(CoreError::Security(
                     "pairing history identity conflict".into(),
@@ -326,7 +334,11 @@ impl Core {
             };
             let mut history = self.pairing_history()?;
             if let Some(existing) = history.iter().find(|item| item.claim_id == record.claim_id) {
-                if existing.host_id != record.host_id || existing.fingerprint != record.fingerprint
+                if existing.host_id != record.host_id
+                    || !crate::pairing::fingerprints_match(
+                        &existing.fingerprint,
+                        &record.fingerprint,
+                    )
                 {
                     return Err(CoreError::Security(
                         "pairing history identity conflict".into(),
@@ -380,6 +392,11 @@ impl Core {
         pending: &PendingPairing,
         expected_marker: Option<&str>,
     ) -> CoreResult<()> {
+        // The pending record is the recovery journal for an already committed
+        // FINISH. Never retain a profile that `load_pending_pairing` would
+        // reject, or a malformed invitation would make recovery unreachable
+        // after the Host commit.
+        pending.config.validate()?;
         let guard =
             crate::security::device::ProfileLock::acquire_admission_waiting(&self.options.data_dir)
                 .map_err(pairing_admission_error)?;
@@ -476,7 +493,11 @@ impl Core {
                 || !crate::api::config::same_access_origin(&config.access_url, &receipt.access_url)
                 || receipt.operation_id.as_deref() != Some(operation_id)
                 || !self.inspect_regional_hosts().await?.iter().any(|host| {
-                    host.host_id == receipt.host_id && host.fingerprint == receipt.fingerprint
+                    host.host_id == receipt.host_id
+                        && crate::pairing::fingerprints_match(
+                            &host.fingerprint,
+                            &receipt.fingerprint,
+                        )
                 })
             {
                 return Err(CoreError::Revoked);
@@ -565,7 +586,12 @@ impl Core {
                 current.host_fingerprints.get(&pending.config.host_id)
             };
             if let Some(existing) = existing {
-                if pending.config.host_fingerprint.as_ref() != Some(existing) {
+                if pending
+                    .config
+                    .host_fingerprint
+                    .as_deref()
+                    .is_none_or(|pin| !crate::pairing::fingerprints_match(pin, existing))
+                {
                     return Err(CoreError::Security(
                         "pending Host fingerprint changed".into(),
                     ));
@@ -635,19 +661,33 @@ impl Core {
         expected_marker: Option<&str>,
         expected_epoch: Option<&str>,
     ) -> CoreResult<()> {
+        // Validate before any admission, credential or fence side effect. An
+        // invalid profile must not clear a revocation fence or store a token.
+        persisted.validate()?;
         let _admission =
             crate::security::device::ProfileLock::acquire_admission_waiting(&self.options.data_dir)
                 .map_err(pairing_admission_error)?;
-        if revoked_commands::marker_in(_admission.directory())?.as_deref() != expected_marker
-            || revoked_commands::pairing_epoch_in(_admission.directory())?.as_deref()
-                != expected_epoch
-        {
+        let marker = revoked_commands::marker_in(_admission.directory())?;
+        let epoch = revoked_commands::pairing_epoch_in(_admission.directory())?;
+        // The confirmed revocation fence is removed before publishing the new
+        // profile so no other process can observe a live profile next to a
+        // confirmed revocation marker. If that publish then fails, the
+        // retained pending FINISH still names the removed fence; accept it
+        // only while the durable epoch proves no later revocation occurred.
+        let marker_matches = marker.as_deref() == expected_marker
+            || (marker.is_none()
+                && expected_marker
+                    .and_then(revoked_commands::confirmed_phase)
+                    .is_some()
+                && expected_epoch.is_some()
+                && epoch.as_deref() == expected_epoch);
+        if !marker_matches || epoch.as_deref() != expected_epoch {
             return Err(CoreError::Revoked);
         }
         let original_device_id = persisted.device_id.clone();
         let device_id = &original_device_id;
         let mut pending_observation = None;
-        if let Some(state) = super::revoked_commands::marker_in(_admission.directory())? {
+        if let Some(state) = marker {
             if super::revoked_commands::confirmed_phase(&state) == Some("conflict") {
                 return Err(CoreError::Unavailable(
                     "revocation cleanup requires manual inspection before pairing".into(),
@@ -717,7 +757,7 @@ impl Core {
                     if current
                         .host_fingerprint
                         .as_ref()
-                        .is_some_and(|existing| existing != &pin)
+                        .is_some_and(|existing| !crate::pairing::fingerprints_match(existing, &pin))
                     {
                         return Err(CoreError::Security("Host fingerprint changed".into()));
                     }
@@ -726,7 +766,7 @@ impl Core {
                     if current
                         .host_fingerprints
                         .get(&persisted.host_id)
-                        .is_some_and(|existing| existing != &pin)
+                        .is_some_and(|existing| !crate::pairing::fingerprints_match(existing, &pin))
                     {
                         return Err(CoreError::Security("Host fingerprint changed".into()));
                     }
@@ -745,9 +785,44 @@ impl Core {
         } else {
             persisted
         };
-        load_or_create_cache_key(&self.options.secrets, device_id)?;
-        crate::security::store_device_token(&self.options.secrets, device_id, token)?;
-        self.config_store().save(&persisted)?;
+        persisted.validate()?;
+        // Capture the exact pre-attempt credentials after any superseded
+        // revocation material was cleared. They are restored only if the
+        // profile write fails before the replacement can be observed.
+        let previous_token = self.options.secrets.load(&keys::device_token(device_id))?;
+        let previous_cache_key = self.options.secrets.load(&keys::cache_key(device_id))?;
+        // Publish the cache key and transport credential before the profile:
+        // once another process can read the new profile, it must be able to
+        // load both. A failure while writing them has not published anything.
+        let credentials = (|| -> CoreResult<()> {
+            load_or_create_cache_key(&self.options.secrets, device_id)?;
+            crate::security::store_device_token(&self.options.secrets, device_id, token)?;
+            Ok(())
+        })();
+        if let Err(error) = credentials {
+            self.restore_pairing_secrets_after_failed_commit(
+                device_id,
+                &previous_token,
+                &previous_cache_key,
+            )?;
+            return Err(error);
+        }
+        if let Err(error) = self.config_store().save(&persisted) {
+            // `write_atomically` can report an error after the replacement was
+            // renamed into place (for example a failed directory sync). Only
+            // roll credentials back when the store is proven not to contain
+            // the replacement; if it is installed or unreadable, keep the
+            // credentials consistent with a possibly paired profile and leave
+            // the retained FINISH for an idempotent retry.
+            if !self.pairing_config_installed_or_unknown(&persisted) {
+                self.restore_pairing_secrets_after_failed_commit(
+                    device_id,
+                    &previous_token,
+                    &previous_cache_key,
+                )?;
+            }
+            return Err(error);
+        }
         // The new profile and credentials are durable; the superseded service
         // observation no longer describes this enrollment.
         if let Some(marker) = pending_observation.as_deref() {
@@ -778,6 +853,50 @@ impl Core {
         self.diagnostics
             .record_stage("core", "pairing", "succeeded", "none");
         Ok(())
+    }
+
+    /// Restore the credentials that existed before a failed profile commit.
+    ///
+    /// A previously paired profile keeps its old transport credential; a fresh
+    /// profile removes the attempt's token and generated cache key.
+    fn restore_pairing_secrets_after_failed_commit(
+        &self,
+        device_id: &str,
+        previous_token: &Option<Vec<u8>>,
+        previous_cache_key: &Option<Vec<u8>>,
+    ) -> CoreResult<()> {
+        let mut failed = false;
+        for (key, previous) in [
+            (keys::device_token(device_id), previous_token),
+            (keys::cache_key(device_id), previous_cache_key),
+        ] {
+            let result = match previous {
+                Some(bytes) => self.options.secrets.save(&key, bytes),
+                None => self.options.secrets.delete(&key),
+            };
+            failed |= result.is_err();
+        }
+        if failed {
+            return Err(CoreError::Internal(
+                "pairing credentials could not be restored after a failed commit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a failed configuration write may already have installed the
+    /// replacement. An unreadable store is treated as indeterminate so the
+    /// credentials are not rolled back from a possibly paired profile.
+    fn pairing_config_installed_or_unknown(&self, expected: &PersistedConfig) -> bool {
+        match self.config_store().load() {
+            Ok(Some(current)) => {
+                let mut expected = expected.clone();
+                expected.schema = current.schema.clone();
+                current == expected
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 }
 

@@ -68,6 +68,7 @@ type Store interface {
 	GetHost(ctx context.Context, hostID string) (store.Host, error)
 	HostDirectory(ctx context.Context, hostID string, tokenHash []byte, now time.Time) (store.HostDirectory, error)
 	CreatePairingToken(ctx context.Context, tokenHash []byte, hostID string, expiresAt time.Time, at time.Time) error
+	UpsertPairingToken(ctx context.Context, tokenHash []byte, hostID string, expiresAt time.Time, at time.Time) error
 	PairingTokenByHash(ctx context.Context, tokenHash []byte) (store.PairingToken, error)
 	IncrementPairingFailure(ctx context.Context, tokenHash []byte, at time.Time) (int, error)
 	CommitPairing(ctx context.Context, tokenHash []byte, hostID, deviceID, fingerprint string, authHash []byte, at time.Time, notice *whalereinv1.HostRequest, operation *store.PairingOperation) (bool, error)
@@ -338,10 +339,11 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 		if !now.Before(scope.ExpiresAt) {
 			return nil, ErrTokenExpired
 		}
-		if phase == whalereinv1.PairingPhase_PAIRING_PHASE_HELLO {
-			if err := s.prepareCloudClaim(ctx, scope, hash, now); err != nil {
-				return nil, err
-			}
+		// Every Cloud attempt verifies its own current authorization, so the
+		// synthetic pairing-token window follows the latest verified one. The
+		// standalone invitation path never refreshes its expiry on retry.
+		if err := s.prepareCloudClaim(ctx, scope, hash, now); err != nil {
+			return nil, err
 		}
 	}
 	var deviceGeneration, hostGeneration int64

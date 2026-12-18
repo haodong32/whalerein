@@ -337,13 +337,13 @@ mod tests {
             "Cloud WebSocket port is invalid"
         );
         assert_eq!(
-            parse_websocket_endpoint("ws://relay.example.test", "Standalone").unwrap(),
-            (
-                "relay.example.test".to_string(),
-                80,
-                "/v1/ws".to_string(),
-                false
-            )
+            parse_websocket_endpoint("ws://127.0.0.1", "Standalone").unwrap(),
+            ("127.0.0.1".to_string(), 80, "/v1/ws".to_string(), false)
+        );
+        // Plaintext WebSocket outside loopback is rejected like plain HTTP.
+        assert_eq!(
+            parse_websocket_endpoint("ws://relay.example.test", "Standalone").unwrap_err(),
+            "Standalone WebSocket URL is invalid"
         );
         assert_eq!(
             parse_websocket_endpoint("wss://relay.example.test", "Standalone").unwrap(),
@@ -389,7 +389,7 @@ mod tests {
         .unwrap();
         std::env::set_var("WHALEREIN_HUB_WS_CA", ca.path());
         let secure = fixture.start(None, Some("wss://relay.example.test"), "install");
-        let plain = fixture.start(None, Some("ws://relay.example.test"), "install");
+        let plain = fixture.start(None, Some("ws://127.0.0.1:8443"), "install");
         std::env::remove_var("WHALEREIN_HUB_WS_CA");
         assert!(secure.error.is_none(), "{:?}", secure.error);
         assert!(secure.config.unwrap().tls.is_some());

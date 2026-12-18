@@ -18,7 +18,6 @@ func setExampleEnv(t *testing.T) {
 		"WHALEREIN_DATABASE_PATH":           filepath.Join(t.TempDir(), "access.db"),
 		"WHALEREIN_ADMIN_TOKEN":             "admin-example-token",
 		"WHALEREIN_HOST_PROVISIONING_TOKEN": "provisioning-example-token",
-		"WHALEREIN_INTERNAL_TOKEN":          "internal-example-token",
 		"WHALEREIN_CLIENT_REF_KEY":          "",
 		"WHALEREIN_STORAGE_BACKEND":         "access-http",
 	} {

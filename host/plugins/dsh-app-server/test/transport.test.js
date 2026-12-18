@@ -243,6 +243,53 @@ test('isolates watch overflow and runs each client cleanup on disconnect', POSIX
   assert.equal(watch.has('fast'), true)
 })
 
+test('collapses queued watch events at the pending-entry cap without dropping the connection', POSIX, async t => {
+  let watchClient
+  const server = await fixture(t, {
+    methods: {
+      'session.watch': ({ watch_id }, client) => {
+        watchClient = client
+        return { watch_id }
+      },
+    },
+  })
+  const client = await peer(t, server.endpoint)
+  await client.call('initialize', INITIALIZE)
+  const watches = ['w0', 'w1', 'w2', 'w3', 'w4', 'extra']
+  for (const id of watches) await client.call('session.watch', { watch_id: id })
+  client.socket.pause()
+  watchClient.notify('session.event', {
+    watch_id: 'w0', session_id: 's', seq: 1, event: 'x'.repeat(4 * 1024 * 1024),
+  })
+  const small = 'y'.repeat(8 * 1024)
+  for (let round = 0; round < 204; round++) {
+    for (const id of watches.slice(0, 5)) {
+      watchClient.notify('session.event', { watch_id: id, session_id: 's', seq: round + 2, event: small })
+    }
+  }
+  for (const id of watches.slice(0, 4)) {
+    watchClient.notify('session.event', { watch_id: id, session_id: 's', seq: 300, event: small })
+  }
+  watchClient.notify('session.event', { watch_id: 'extra', session_id: 's', seq: 301, event: small })
+  client.socket.resume()
+  const received = []
+  const timeout = setTimeout(() => client.socket.destroy(), 3000)
+  try {
+    while (received.length < 2000
+      && (!received.some(message => message.method === 'session.event' && typeof message.params?.event === 'string')
+        || !received.some(message => message.method === 'session.gap' && message.params.watch_id === 'extra'))) {
+      const message = await client.read().catch(() => null)
+      assert.ok(message, 'connection should stay open after watch queue overflow')
+      received.push(message)
+    }
+  } finally {
+    clearTimeout(timeout)
+  }
+  assert.ok(received.some(message => message.method === 'session.gap' && message.params.watch_id === 'extra'))
+  assert.ok(received.some(message =>
+    message.method === 'session.event' && typeof message.params?.event === 'string'))
+})
+
 test('interleaves approval notifications and a 10 MiB attachment on one socket', POSIX, async t => {
   const block = Buffer.alloc(1024 * 1024, 19)
   const digest = createHash('sha256')

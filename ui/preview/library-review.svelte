@@ -48,6 +48,9 @@
   const range = { start: new CalendarDate(2026, 5, 18), end: day };
   let dialogOpen = $state(false);
   let busy = $state(false);
+  let submitted = $state(0);
+  let noticeDismissed = $state(false);
+  let uploadFiles = $state<FileList>();
 </script>
 
 <main data-testid="library-review" class:tooltip-scene={component === 'Tooltip'}>
@@ -123,6 +126,13 @@
       emptyLabel="No matching workspace"
       {options}
       disabled
+    />
+    <Combobox
+      label="Assigned workspace"
+      placeholder="Unassigned"
+      emptyLabel="No matching workspace"
+      {options}
+      value="team"
     />
   {:else if component === 'Calendar'}
     <Calendar label="Choose date" {...navigation} value={day} />
@@ -266,6 +276,35 @@
       </Button>
     </div>
     <Toaster {theme} closeButtonAriaLabel="Dismiss notification" />
+  {:else if component === 'Form'}
+    <form
+      class="form-review"
+      onsubmit={(event) => {
+        event.preventDefault();
+        submitted += 1;
+      }}
+    >
+      <Notice
+        title="Workspace invitation"
+        dismissLabel="Dismiss notice"
+        onDismiss={() => (noticeDismissed = true)}
+      >
+        Review the invitation before continuing.
+      </Notice>
+      {#if noticeDismissed}
+        <p class="wr-field-help" role="status">Notice dismissal requested.</p>
+      {/if}
+      <FileUpload
+        bind:files={uploadFiles}
+        label="Choose files"
+        hint="PDF, PNG or JPG"
+        removeLabel="Clear files"
+      />
+      <div class="row">
+        <Button type="submit">Submit form</Button>
+        <output data-testid="form-submissions">{submitted}</output>
+      </div>
+    </form>
   {/if}
 </main>
 
@@ -314,6 +353,11 @@
     display: grid;
     width: min(100%, 336px);
     gap: 4px;
+  }
+  .form-review {
+    display: grid;
+    gap: 14px;
+    width: 100%;
   }
   .tooltip-scene {
     padding-block-start: 76px;
