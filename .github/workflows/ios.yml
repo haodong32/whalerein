@@ -23,6 +23,7 @@ on:
       - "crates/crypto/**"
       - "crates/endpoint/**"
       - "crates/stream-markdown-core/**"
+      - "crates/stream-markdown-math/**"
       - "proto/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -190,6 +191,20 @@ jobs:
           fi
           DESTINATION="platform=iOS Simulator,id=${SIMULATOR}" \
             "$scan_root/scripts/release-surface-scan.sh"
+
+      - name: Verify the build-channel contract
+        if: matrix.name == 'unit'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          # The channel contract is a build-settings check, so it runs against
+          # the same checkout the Release scan used.
+          scan_root=apps/ios
+          if [[ -d .data/ios-build/source/apps/ios/Vendor/WhaleReinMobile.xcframework ]]; then
+            scan_root=.data/ios-build/source/apps/ios
+          fi
+          "$scan_root/scripts/verify-build-channels.sh"
 
       - name: Upload native results
         if: always()

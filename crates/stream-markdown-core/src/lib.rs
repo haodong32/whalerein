@@ -17,7 +17,7 @@ mod stable_id;
 pub mod highlight;
 
 pub use cache::HighlightCacheStats;
-pub use highlight::{CustomHighlighter, DiffHighlighter, LanguageRegistry, TreeSitterLanguageSpec};
+pub use highlight::{CustomHighlighter, DiffHighlighter, LanguageRegistry};
 pub use ir::{
     AlertKind, HighlightKind, HighlightSpan, InlineKind, InlineLink, InlineSpan, InlineStyle,
     MarkdownBlock, MarkdownBlockKind, MarkdownDocument, MarkdownListItem, TableAlignment,
@@ -35,14 +35,6 @@ pub enum StreamMarkdownError {
     /// A language id or alias was empty or already registered by another entry.
     #[error("invalid language registration: {0}")]
     InvalidRegistration(String),
-    /// A tree-sitter highlight configuration could not be compiled.
-    #[error("invalid highlight configuration for {language}: {reason}")]
-    HighlightConfiguration {
-        /// Language id whose configuration failed.
-        language: String,
-        /// Underlying query/compile error.
-        reason: String,
-    },
 }
 
 /// The parse and highlight entry point.
@@ -77,9 +69,10 @@ impl StreamMarkdownEngine {
 
     /// Highlight one code block. Unknown or filtered languages yield no spans.
     ///
-    /// Blocks larger than [`ParseOptions::max_highlight_bytes`] (32 KB by default) are
-    /// skipped: colouring 32 KB of code costs more than the frame budget the
-    /// host is trying to protect.
+    /// Blocks larger than the 32 KB default are skipped: colouring more code
+    /// than that costs more than the frame budget the host tries to protect.
+    /// `parse_markdown` honours [`ParseOptions::max_highlight_bytes`] instead;
+    /// this direct entry point always applies the default.
     pub fn highlight_code(&self, code: &str, language: Option<&str>) -> Vec<HighlightSpan> {
         if code.len() > usize::try_from(options::DEFAULT_MAX_HIGHLIGHT_BYTES).unwrap_or(usize::MAX)
         {

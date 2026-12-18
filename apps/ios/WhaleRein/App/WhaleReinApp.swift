@@ -14,12 +14,14 @@ struct WhaleReinApp: App {
     @State private var bootstrapTask: Task<AppRuntime?, Never>?
     @State private var pendingURLs: [URL] = []
     @State private var bootstrapGeneration: UInt64 = 0
-    #if DEBUG
+    #if ENABLE_DEV_TOOLS
     @State private var showsBootstrapTools = false
     @State private var fixtureLaunchFailed = false
-    @State private var isEnteringFixture = false
     @State private var isRetryingStartup = false
     @State private var bootstrapFailed = false
+    #endif
+    #if DEBUG
+    @State private var isEnteringFixture = false
     #endif
 
     var body: some Scene {
@@ -35,12 +37,13 @@ struct WhaleReinApp: App {
                 } else {
                     VStack(spacing: 16) {
                         ProgressView()
-                        #if DEBUG
+                        #if ENABLE_DEV_TOOLS
                         Button {
                             showsBootstrapTools = true
                         } label: {
                             Label(DeveloperText.title, systemImage: "hammer")
-                            Text("DEBUG").font(.caption.weight(.semibold))
+                            Text(verbatim: BuildInfo.current.displayLabel)
+                                .font(.caption.weight(.semibold))
                         }
                         .accessibilityIdentifier("developer.bootstrap")
                         #endif
@@ -60,13 +63,13 @@ struct WhaleReinApp: App {
                     Task { await deliverPendingURLs(to: runtime) }
                 }
             }
-            #if DEBUG
+            #if ENABLE_DEV_TOOLS
             .sheet(isPresented: $showsBootstrapTools, onDismiss: {
                 runtime?.router.bootstrapToolsPresented = false
             }) {
                 BootstrapDeveloperToolsView(
-                    selectScenario: { scenario in Task { await enterFixtureFromBootstrap(scenario) } },
-                    isSelecting: isEnteringFixture,
+                    selectScenario: bootstrapSelectScenario,
+                    isSelecting: bootstrapIsSelecting,
                     isRetryingStartup: isRetryingStartup,
                     runtime: runtime,
                     fixtureLaunchFailed: $fixtureLaunchFailed,
@@ -92,14 +95,14 @@ struct WhaleReinApp: App {
         guard runtime == nil, generation == bootstrapGeneration else { return }
         guard let startedRuntime = result else {
             bootstrapTask = nil
-            #if DEBUG
+            #if ENABLE_DEV_TOOLS
             showsBootstrapTools = true
             fixtureLaunchFailed = true
             bootstrapFailed = true
             #endif
             return
         }
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         startedRuntime.router.bootstrapToolsPresented = showsBootstrapTools
         #endif
         runtime = startedRuntime
@@ -121,7 +124,7 @@ struct WhaleReinApp: App {
         }
     }
 
-    /// Release builds never enter a fixture, so the exit hook stays absent.
+    /// Product builds never enter a fixture, so the exit hook stays absent.
     private var fixtureExitAction: ((Bool) async -> Void)? {
         #if DEBUG
         return { openDeveloperTools in
@@ -200,9 +203,29 @@ struct WhaleReinApp: App {
         bootstrapTask = nil
         showsBootstrapTools = false
     }
+    #endif
+
+    #if ENABLE_DEV_TOOLS
+    /// Fixture scenario selection is Debug-only; Preview keeps the developer
+    /// sheet without fixture entry.
+    private var bootstrapSelectScenario: ((Scenario) -> Void)? {
+        #if DEBUG
+        return { scenario in Task { await enterFixtureFromBootstrap(scenario) } }
+        #else
+        return nil
+        #endif
+    }
+
+    private var bootstrapIsSelecting: Bool {
+        #if DEBUG
+        return isEnteringFixture
+        #else
+        return false
+        #endif
+    }
 
     private func openLiveFromBootstrap() async {
-        guard runtime == nil, !isEnteringFixture, !isRetryingStartup else { return }
+        guard runtime == nil, !bootstrapIsSelecting, !isRetryingStartup else { return }
         isRetryingStartup = true
         defer { isRetryingStartup = false }
         bootstrapGeneration &+= 1

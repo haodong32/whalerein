@@ -159,13 +159,13 @@ struct CloudWelcomeView: View {
         .navigationTitle("")
         .inlineNavigationTitle()
         .toolbar {
-            #if DEBUG
+            #if ENABLE_DEV_TOOLS
             if let onOpenDeveloperTools {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: onOpenDeveloperTools) {
                         Image(systemName: "wrench.and.screwdriver")
                     }
-                    .accessibilityLabel(Text(DeveloperText.title))
+                    .accessibilityLabel(Text(L10n.settingsDeveloper.key))
                     .accessibilityIdentifier("cloud.developerTools")
                 }
             }

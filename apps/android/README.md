@@ -1,12 +1,13 @@
 # Android client
 
-The Android client is built with Gradle 9.6.1 and JDK 21. It has three modules:
+The Android client is built with Gradle 9.6.1 and JDK 21. It has four modules:
 
 | Module | Kind | Responsibility |
 |---|---|---|
 | `:app` | Android application | Single Activity, Compose UI, Navigation 3, system Intents, file pickers, locale resources and the composition root. Product flavors are `gms` and `noGms`. |
 | `:state` | Kotlin/JVM library | Screen models, `UiState`, typed Core ports and deterministic JVM tests. It never applies an Android plugin and never imports `android.*`. |
 | `:core-bridge` | Android library | UniFFI Kotlin bindings, Rust library packaging, Keystore-backed `SecretStore`, TLS adapters, the app-facing port implementations and the snapshot-driven `ConversationController` used by the production conversation screen. |
+| `:stream-markdown-compose` | Android library | Host-independent Compose renderer for the Core StreamMarkdown IR; it ships no parser or math engine and the host injects both. |
 
 `state` is a standalone Gradle build consumed by the root build through
 `includeBuild`. It also declares the screen contracts (`ConversationController`
@@ -71,6 +72,8 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@21
 cd apps/android
 ./gradlew :app:assembleNoGmsDebug
 ./gradlew :app:testNoGmsDebugUnitTest
+./gradlew :app:assembleNoGmsPreview
+./gradlew :app:installNoGmsPreview
 ./gradlew :app:bundleNoGmsRelease
 ./gradlew :app:connectedNoGmsDebugAndroidTest
 ```
@@ -79,6 +82,82 @@ cd apps/android
 application ID and one version sequence for both flavors. `noGms` carries no
 Google service dependency, manifest entry or initializer. Release packaging is
 minified and shrunk.
+
+## Build channels
+
+Channels are Android build types, not product flavors: the `services`
+(`gms`/`noGms`) dimension is untouched, so every existing task name
+(`assembleNoGmsDebug`, `bundleNoGmsRelease`, `connectedNoGmsDebugAndroidTest`, …)
+keeps working and `preview` tasks insert the build type directly
+(`assembleNoGmsPreview`).
+
+| Channel | Build type | Developer tools | Optimization | Application ID | Launcher name | Launcher icon |
+|---|---|---|---|---|---|---|
+| `dev` (local) | `debug` | on | none | `com.whalerein.android.debug` | `WhaleRein Dev` | near-black + gold |
+| `preview` (on-device release validation) | `preview` | on | minified + shrunk | `com.whalerein.android.preview` | `WhaleRein Preview` | near-black + lime |
+| `prod` (store / GitHub Releases) | `release` | **off** | minified + shrunk | `com.whalerein.android` | `WhaleRein` | plain mark |
+
+`ENABLE_DEV_TOOLS` is a `BuildConfig` boolean that is `false` by default and in
+`release`; `debug` and `preview` override it to `true`. `BUILD_CHANNEL` is
+`dev`, `preview` or `prod` accordingly. `GIT_COMMIT`, `GIT_BRANCH` and
+`BUILD_TIME` are compiled into `BuildConfig` for the developer-tools screen and
+fall back to `unknown` when git is unavailable, so a detached, dirty or
+archive checkout never fails the build.
+
+`preview` is release-optimized but still locally installable: it is not
+debuggable (it behaves like prod), `versionName` carries a `-preview` suffix,
+and it signs with the official `release` signing config when one is configured,
+otherwise with the built-in debug signing config. `release` keeps the previous
+behaviour: official keystore when present, otherwise unsigned. `preview` is a
+local/self-built artifact only and is never published.
+
+The launcher name is overridden per build type (`src/debug` and `src/preview`
+resources), so `dev` and `preview` are distinguishable from prod on the home
+screen.
+
+The launcher icon differs per channel too, using the same mark with a
+different colorway: the adaptive-icon foreground references `app_icon_mark`,
+and only `src/debug` / `src/preview` override `app_icon_background` and
+`app_icon_mark` (near-black + brand gold for `dev`, near-black + lime for
+`preview`). The vector geometry is shared, so a channel icon cannot drift from
+the product one, and the mark-only `ic_launcher_monochrome` layer stays
+unchanged for themed icons. Icon masters and the generator live in
+[`assets/brand`](../../assets/brand/README.md).
+
+Artifacts are named by flavor and build type:
+`app/build/outputs/apk/noGms/preview/app-noGms-preview.apk` and
+`app/build/outputs/bundle/gms/preview/app-gms-preview.aab`.
+
+Prove the channel contract without packaging or a device (only
+`generate*BuildConfig` runs):
+
+```bash
+apps/android/scripts/verify-build-channels.sh --offline --console=plain
+```
+
+It asserts `ENABLE_DEV_TOOLS`, `BUILD_CHANNEL`, `BUILD_TYPE` and
+`APPLICATION_ID` for all six variants and fails when a prod build exposes the
+developer switch. The Android job of `.github/workflows/full-ci.yml` runs it
+next to the existing assemble step.
+
+### Developer tools
+
+`debug` and `preview` builds expose a **Developer tools** section on the
+profile settings screen (Profiles → Settings): build metadata (version,
+channel, build type, application ID, git commit/branch, build time,
+`ENABLE_DEV_TOOLS`), the official Cloud environment switch
+(Production/Staging/Local, including the Local-development CA picker), and a
+note that applying an environment restarts the app graph. It reuses
+`DebugEnvironmentPicker`; the same switch also remains on the Cloud sign-in
+screen for those channels, and the `app.whalerein.test` App Link host (declared
+by the debug and preview manifests) is accepted only when the switch is
+compiled in.
+
+While a non-production Cloud environment is active, a small `STAGING`/`LOCAL`
+badge stays overlaid at the top-end of the app (a content description announces
+it to accessibility services). Prod builds do not contain the developer-tools
+surface: `ENABLE_DEV_TOOLS` constant-folds to `false`, so R8 removes it from
+`release`.
 
 The Android Release Rust build emits a shared library with size optimization,
 ThinLTO, one codegen unit and RELR relocations. It bundles SQLite without
@@ -148,7 +227,7 @@ native Core graph. The catalog lives in `app/src/debug` and is the same list the
 Each row starts a fresh `ScenarioActivity`, so leaving the scenario disposes its
 back stack, view models and observation subscriptions; opening it again builds
 new fixtures. Debug builds defer the production graph to the first production
-caller (`MainActivity`), while Release builds open it in
+caller (`MainActivity`), while `preview` and `release` builds open it in
 `WhaleReinApplication.onCreate()` as before.
 
 Open the Gallery from Gradle without any IDE run configuration:
@@ -196,6 +275,11 @@ suite; a push that merely keeps the label attached stays on the quick path. The
 full workflow treats mobile binding dependencies and `proto/` changes as
 native Android inputs, so a labeled run tests the bridge suites those inputs
 feed. Performance runs are manual and need a physical-device runner.
+
+The full Android job runs
+`apps/android/scripts/verify-build-channels.sh --console=plain` so a release
+artifact can never ship the developer-tools switch. The quick JDK-only path does
+not need it because it never configures the Android variants.
 
 ## Local device acceptance against the development Cloud
 

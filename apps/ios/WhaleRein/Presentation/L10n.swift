@@ -296,6 +296,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsReasoningNote = "settings.reasoningNote"
     case conversationLoadingEarlier = "conversation.loadingEarlier"
     case conversationLoadEarlier = "conversation.loadEarlier"
+    case conversationWindowCapped = "conversation.windowCapped"
     case conversationAttachment = "conversation.attachment"
     case conversationAttachmentDownload = "conversation.attachment.download"
     case conversationAttachmentDownloading = "conversation.attachment.downloading"
@@ -438,7 +439,11 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsRunningDeliveryQueue = "settings.runningDelivery.queue"
     case settingsRunningDeliverySteer = "settings.runningDelivery.steer"
     case settingsRunningDeliveryNote = "settings.runningDelivery.note"
+    #if ENABLE_DEV_TOOLS
+    /// Developer-tools entry label. Gated so the product binary keeps no
+    /// developer-UI localization key (the Release surface scan checks it).
     case settingsDeveloper = "settings.developer"
+    #endif
     case onboardingConnectSelfHosted = "onboarding.connectSelfHosted"
     case onboardingConnectSelfHostedNote = "onboarding.connectSelfHostedNote"
     case onboardingManualPairing = "onboarding.manualPairing"
@@ -733,6 +738,7 @@ enum L10n {
     static let settingsReasoningNote = L10nKey.settingsReasoningNote
     static let conversationLoadingEarlier = L10nKey.conversationLoadingEarlier
     static let conversationLoadEarlier = L10nKey.conversationLoadEarlier
+    static let conversationWindowCapped = L10nKey.conversationWindowCapped
     static let conversationAttachment = L10nKey.conversationAttachment
     static let conversationAttachmentDownload = L10nKey.conversationAttachmentDownload
     static let conversationAttachmentDownloading = L10nKey.conversationAttachmentDownloading
@@ -812,7 +818,9 @@ enum L10n {
     static let settingsRunningDeliveryQueue = L10nKey.settingsRunningDeliveryQueue
     static let settingsRunningDeliverySteer = L10nKey.settingsRunningDeliverySteer
     static let settingsRunningDeliveryNote = L10nKey.settingsRunningDeliveryNote
+    #if ENABLE_DEV_TOOLS
     static let settingsDeveloper = L10nKey.settingsDeveloper
+    #endif
     static let onboardingConnectSelfHosted = L10nKey.onboardingConnectSelfHosted
     static let onboardingConnectSelfHostedNote = L10nKey.onboardingConnectSelfHostedNote
     static let onboardingManualPairing = L10nKey.onboardingManualPairing

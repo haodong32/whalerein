@@ -89,12 +89,15 @@ final class AppRuntime {
     @ObservationIgnored var pathMonitor: NWPathMonitor?
     @ObservationIgnored var lastNetworkPathSignature: String?
 
-    #if DEBUG
-    var scenarioTransitionFailed = false
+    #if ENABLE_DEV_TOOLS
     /// App-level replacement hook used when a fixture session must return to
     /// the live instance. Injected by the app entry point.
     @ObservationIgnored var exitFixtureHandler: ((Bool) async -> Void)?
     var hidesDeveloperStatus = false
+    #endif
+
+    #if DEBUG
+    var scenarioTransitionFailed = false
     #endif
 
     init(

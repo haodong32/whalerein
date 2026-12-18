@@ -3,9 +3,6 @@
 import SwiftUI
 import QuickLook
 import UniformTypeIdentifiers
-#if canImport(UIKit)
-import UIKit
-#endif
 import WhaleReinMobile
 
 struct AttachmentBlockView: View {
@@ -92,13 +89,8 @@ struct AttachmentBlockView: View {
 
     @ViewBuilder
     private var leading: some View {
-        if isImage, let verifiedURL, let image = UIImage(contentsOfFile: verifiedURL.path) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
+        if isImage, let verifiedURL {
+            AttachmentThumbnail(url: verifiedURL)
         } else {
             Image(systemName: symbol)
                 .font(.title3)

@@ -15,18 +15,11 @@ Apache-2.0`.
 use std::sync::Arc;
 use stream_markdown_core::{
     DiffHighlighter, LanguageRegistry, ParseOptions, StreamMarkdownEngine,
-    TreeSitterLanguageSpec,
 };
 
-let mut registry = LanguageRegistry::new();
-registry.register_tree_sitter(TreeSitterLanguageSpec {
-    id: "rust",
-    aliases: &["rs"],
-    language: tree_sitter_rust::LANGUAGE.into(),
-    highlights_query: tree_sitter_rust::HIGHLIGHTS_QUERY,
-    injections_query: tree_sitter_rust::INJECTIONS_QUERY,
-    locals_query: "",
-})?;
+// `preset-common` registers the bundled rubricator lexers; hosts can also
+// register any `CustomHighlighter` themselves.
+let mut registry = LanguageRegistry::with_enabled_features();
 registry.register_custom("diff", &["patch", "udiff"], Arc::new(DiffHighlighter))?;
 
 let engine = StreamMarkdownEngine::new(registry);
@@ -36,7 +29,7 @@ let spans = engine.highlight_code("fn main() {}", Some("rust"));
 
 `crates/core` (the WhaleRein UniFFI bridge) uses
 `LanguageRegistry::with_enabled_features()` with the `preset-common` feature
-instead of registering grammars by hand.
+instead of registering lexers by hand.
 
 ## Frozen public contract
 
@@ -55,8 +48,8 @@ UniFFI projection and both mobile components:
   `Property`, `Variable`, `Parameter`, `String`, `Escape`, `Number`,
   `Constant`, `Comment`, `Operator`, `Punctuation`, `Attribute`, `Tag`,
   `DiffAdd`, `DiffDelete`, `DiffHunk`).
-- `CustomHighlighter`, `DiffHighlighter`, `TreeSitterLanguageSpec`,
-  `LanguageRegistry`, `StreamMarkdownEngine`, `StreamMarkdownError`.
+- `CustomHighlighter`, `DiffHighlighter`, `LanguageRegistry`,
+  `StreamMarkdownEngine`, `StreamMarkdownError`.
 
 ### Kernel semantics
 
@@ -104,70 +97,67 @@ UniFFI projection and both mobile components:
   `StreamMarkdownEngine::cache_stats()` / `reset_cache_stats()` /
   `cache_capacity()`. Streaming a document re-highlights closed code blocks from
   the cache, so the hit rate for closed blocks is 100 %.
-- **Thread safety.** `StreamMarkdownEngine` is `Send + Sync`; a
-  `thread_local!` `tree-sitter` highlighter is reused per thread, and compiled
-  `HighlightConfiguration`s live behind `Arc`.
+- **Thread safety.** `StreamMarkdownEngine` is `Send + Sync`; rubricator's
+  `Lexer` handles are `&'static` and `Send + Sync`, so highlighting is
+  lock-free apart from the bounded cache.
 
 ## Features
 
-Default: `["highlight", "math"]`. **No grammar is compiled by default**; a host
+Default: `["highlight", "math"]`. **No lexer is compiled by default**; a host
 opts into the languages it ships.
 
 | Feature | Meaning |
 | --- | --- |
-| `highlight` | Pluggable highlight dispatch (tree-sitter is always linked because `TreeSitterLanguageSpec` exposes `tree_sitter::Language`). |
+| `highlight` | Pluggable highlight dispatch. |
 | `math` | `$`/`$$`/`\(...\)`/`\[...\]` math parsing and IR. |
-| `lang-rust` | grammar `tree-sitter-rust` |
-| `lang-swift` | grammar `tree-sitter-swift` |
-| `lang-typescript` | grammars `tree-sitter-typescript` (registers `typescript` and `tsx`) |
-| `lang-javascript` | grammar `tree-sitter-javascript` (JSX included) |
-| `lang-python` | grammar `tree-sitter-python` |
-| `lang-go` | grammar `tree-sitter-go` |
-| `lang-c` | grammar `tree-sitter-c` |
-| `lang-cpp` | grammar `tree-sitter-cpp` |
-| `lang-java` | grammar `tree-sitter-java` |
-| `lang-kotlin` | grammar `tree-sitter-kotlin-sg` |
-| `lang-bash` | grammar `tree-sitter-bash` |
-| `lang-json` | grammar `tree-sitter-json` |
-| `lang-toml` | grammar `tree-sitter-toml-ng` |
-| `lang-yaml` | grammar `tree-sitter-yaml` |
-| `lang-html` | grammar `tree-sitter-html` |
-| `lang-css` | grammar `tree-sitter-css` |
-| `lang-sql` | grammar `tree-sitter-sequel` |
+| `lang-lexer` | Internal: enables the bundled rubricator backend (every `lang-*` turns it on). |
+| `lang-rust` | rubricator `rust` lexer |
+| `lang-swift` | rubricator `swift` lexer |
+| `lang-typescript` | rubricator `typescript` plus JSX data for `tsx` |
+| `lang-javascript` | rubricator `javascript` lexer |
+| `lang-python` | rubricator `python` lexer |
+| `lang-go` | rubricator `go` lexer |
+| `lang-c` | rubricator `c` lexer |
+| `lang-cpp` | rubricator `cpp` lexer |
+| `lang-java` | rubricator `java` lexer |
+| `lang-kotlin` | rubricator `kotlin` lexer |
+| `lang-bash` | rubricator `bash` lexer |
+| `lang-json` | rubricator `json` lexer |
+| `lang-toml` | rubricator `toml` lexer |
+| `lang-yaml` | rubricator `yaml` lexer |
+| `lang-html` | rubricator `html` lexer |
+| `lang-css` | rubricator `css` lexer |
+| `lang-sql` | rubricator `sql` lexer |
 | `preset-common` | all 17 languages above; what WhaleRein ships |
 
-## Grammar resolution notes
+## Lexer notes
 
-All grammars are registry dependencies (no git dependencies), resolved against
-`tree-sitter 0.25.10` / `tree-sitter-highlight 0.25.10` and verified by
-`cargo test -p stream-markdown-core --all-features`, which highlights a
-CJK/emoji snippet in every bundled language plus `diff`.
+The bundled backend is [rubricator](https://crates.io/crates/rubricator) 0.7,
+Pygments' lexers compiled to Rust. The dependency is pinned to `=0.7.0` because
+the generated token tables are the crate's compatibility surface; each `lang-*`
+feature enables exactly one lexer, and `lang-typescript` also enables
+rubricator's JSX data because `tsx` is registered from it.
 
-| Language | Dependency | Why |
-| --- | --- | --- |
-| Kotlin | `tree-sitter-kotlin-sg` 0.4.1 | The canonical `tree-sitter-kotlin` 0.3.8 pins `tree-sitter` 0.20 (incompatible `Language` ABI) and packages no highlight query. `tree-sitter-kotlin-sg` is the maintained ast-grep fork with a query. |
-| TOML | `tree-sitter-toml-ng` 0.7.0 | `tree-sitter-toml` 0.20 pins an incompatible `tree-sitter`. |
-| SQL | `tree-sitter-sequel` 0.3.13 | `tree-sitter-sql` on crates.io is a 0.0.2 placeholder; `tree-sitter-sequel` is the maintained PostgreSQL-flavoured SQL grammar. |
-
-Two query-level workarounds worth knowing:
-
-- **`@spell` sanitisation.** Some grammar queries annotate a capture twice
-  (`(comment) @comment @spell`). `tree-sitter-highlight` keeps the *last*
-  capture of a node, so the annotation would silently drop the real highlight;
-  `LanguageRegistry` strips `@spell` at registration time.
-- **Inherited queries.** The packaged TypeScript and C++ queries only cover the
-  language-specific supplement, so `preset-common` concatenates the JavaScript
-  query into TypeScript/TSX and the C query into C++ (both grammars are supersets
-  of their base). When only the language-specific feature is enabled, a small
-  built-in fallback query keeps comments/literals/keywords highlighted.
+- **Token mapping.** Pygments token names map onto `HighlightKind` through a
+  longest-prefix table (`Keyword.Type` → `Type`, `Name.Function` → `Function`,
+  `Literal.String` → `String`, `Comment.Preproc` → `Attribute`, …). A bare
+  `Name`, `Text`, `Whitespace` and `Error` stay unclassified, matching Pygments'
+  default style. `Method` and `Parameter` therefore have no bundled producer;
+  they remain available for host highlighters.
+- **Offsets.** `HighlightSpan` stays a UTF-8 byte range into the caller's code.
+  rubricator normalises input as Pygments does (drops a leading BOM, folds
+  CRLF/CR into LF); the backend maps those offsets back so spans always slice
+  the original string, including comments whose token carries the line end.
+- **Aliases.** The registry keeps its own alias table (`rs`, `ts`, `jsx`, …), so
+  `canonical()` results are unchanged from the previous tree-sitter build.
 
 ## Verification
 
 Run from the worktree root:
 
 ```bash
-cargo test -p stream-markdown-core                       # default features, zero grammars
-cargo test -p stream-markdown-core --all-features        # 17 grammars + diff
+cargo test -p stream-markdown-core                       # default features, zero lexers
+cargo test -p stream-markdown-core --all-features        # 17 lexers + tsx + diff
 cargo clippy -p stream-markdown-core --all-targets --all-features -- -D warnings
 cargo fmt -p stream-markdown-core --check
 cargo llvm-cov -p stream-markdown-core --all-features --summary-only
@@ -194,7 +184,7 @@ cargo bench -p stream-markdown-core --all-features --no-run
 
 # Criterion groups: parse_cold, parse_streaming_step, highlight_per_language,
 # adversarial_guard. Add --features preset-common (or --all-features) for the
-# tree-sitter numbers; the default build only benchmarks the grammar-less path.
+# lexer numbers; the default build only benchmarks the lexer-less path.
 cargo bench -p stream-markdown-core --all-features
 
 # Stable JSON baseline (release profile: the AC-2 budgets are release numbers).
@@ -212,7 +202,7 @@ AC-2 budgets enforced by the report: `chat_typical_10kb.md` cold parse P95
 first close = 100 %, >32 KB fence skip ≤ 2 ms, 500-level flattening ≤ 5 ms.
 
 Anti-regression rule (plan section 8.3): after any `pulldown-cmark`,
-`tree-sitter`, grammar or IR/cache change, rerun `bench_report` and diff it
+`rubricator`, lexer or IR/cache change, rerun `bench_report` and diff it
 against the committed baseline. A **20 % regression** on the critical scenarios
 (chat cold parse, streaming step P95) or a closed-fence hit rate **below
 100 %** blocks the merge. See [docs/stream-markdown.md](../../docs/stream-markdown.md)

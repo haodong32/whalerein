@@ -104,4 +104,23 @@
     <string name="access_debug_ca_hint">已选择本地 Cloud 的开发 CA。</string>
     <string name="access_debug_ca_required">本地 Cloud 需要先选择 mkcert 开发 CA 才能应用。</string>
     <string name="access_debug_apply">应用并重启</string>
+
+    <!-- Developer tools (compiled in for the debug and preview build types only). -->
+    <string name="access_developer_tools_title">开发者工具</string>
+    <string name="access_developer_tools_note">应用 Cloud 环境会为当前配置重启应用状态图。</string>
+    <string name="access_developer_version">版本</string>
+    <string name="access_developer_channel">构建通道</string>
+    <string name="access_developer_build_type">构建类型</string>
+    <string name="access_developer_application_id">应用 ID</string>
+    <string name="access_developer_git_commit">Git 提交</string>
+    <string name="access_developer_git_branch">Git 分支</string>
+    <string name="access_developer_build_time">构建时间</string>
+    <string name="access_developer_dev_tools">开发者工具已编译</string>
+    <string name="access_developer_enabled">已启用</string>
+    <string name="access_developer_disabled">已禁用</string>
+    <string name="access_developer_environment_cancelled">已取消环境更改。</string>
+    <!-- The visual marks stay untranslated so they read the same on every device. -->
+    <string name="access_environment_watermark_staging">STAGING</string>
+    <string name="access_environment_watermark_local">LOCAL</string>
+    <string name="access_environment_watermark_description">当前 Cloud 环境：%1$s</string>
 </resources>

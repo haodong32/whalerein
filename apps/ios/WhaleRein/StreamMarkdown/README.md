@@ -12,7 +12,7 @@ License: `MIT OR Apache-2.0`.
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| Parser + highlighter | `crates/stream-markdown-core` | CommonMark/GFM, math, alerts, details, arena IR, 17 grammars + `diff` |
+| Parser + highlighter | `crates/stream-markdown-core` | CommonMark/GFM, math, alerts, details, arena IR, 17 languages + `diff` |
 | Binding | `WhaleReinMobile` (generated from `crates/core/uniffi.toml`) | `MarkdownDocument`, `MarkdownBlock`, `MarkdownHighlightSpan`, … |
 | This component | `apps/ios/WhaleRein/StreamMarkdown/` | SwiftUI rendering of that IR |
 

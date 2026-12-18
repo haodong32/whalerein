@@ -39,7 +39,7 @@ struct StreamMarkdownCodeBlockView: View {
     }
 
     /// Spans from the Rust IR, or a host fallback highlighter when the language
-    /// has no registered grammar.
+    /// has no registered lexer.
     private var resolvedSpans: [MarkdownHighlightSpan] {
         if !spans.isEmpty { return spans }
         return configuration.fallbackHighlighter?(content, language) ?? []

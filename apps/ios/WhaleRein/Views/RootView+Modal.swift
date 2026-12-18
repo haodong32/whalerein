@@ -7,14 +7,14 @@ extension RootView {
         if route == .invitation, runtime.activeInstance?.isStandalone != true {
             return false
         }
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         guard !runtime.router.bootstrapToolsPresented else { return false }
         #endif
         return runtime.router.presented == route
     }
 
     func updateRootSheet(_ route: AppRoute, presented: Bool) {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         guard !runtime.router.bootstrapToolsPresented else { return }
         #endif
         if !presented, runtime.router.presented == route {
@@ -27,7 +27,7 @@ extension RootView {
     }
 
     func handleModalDismissal() {
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         let opensDeveloperTools = opensDeveloperToolsAfterSettings
         opensDeveloperToolsAfterSettings = false
         if opensDeveloperTools {

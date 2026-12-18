@@ -156,7 +156,9 @@ fun AppNavHost(
                 ProfileSettingsRoute(
                     dependencies = dependencies,
                     instanceId = com.whalerein.android.state.core.InstanceId(key.instanceId),
+                    platform = platform,
                     onNavigate = ::navigate,
+                    onRestartGraph = onRestartGraph,
                 )
             }
             entry<SessionsKey>(

@@ -8,6 +8,7 @@ operates existing sessions over the existing encrypted transport.
 | To do | Read |
 | --- | --- |
 | Build or generate the project | [Build](#build) |
+| Build a channel or check the channel contract | [Build channels](#build-channels) |
 | Run or select tests | [Test plans](#test-plans), [Local integration stack](#local-integration-stack) |
 | Understand CI coverage | [CI](#ci) |
 | Change launch, navigation, configuration, composer, diagnostics or questions | [iOS client behavior](ios-behavior.md) |
@@ -81,6 +82,40 @@ xcodebuild build -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
   -derivedDataPath .data/ios-derived/catalyst CODE_SIGNING_ALLOWED=NO
 ```
 
+### Build channels
+
+The three build configurations are the channel axis:
+
+| Configuration | Channel | Dev tools | Optimization | Bundle identifier | App icon |
+| --- | --- | --- | --- | --- | --- |
+| `Debug` | `dev` | on | `-Onone` | `com.whalerein.ios` | `AppIconDev` |
+| `Preview` | `preview` | on | `-O` | `com.whalerein.ios.preview` | `AppIconPreview` |
+| `Release` | `prod` | off | `-O` | `com.whalerein.ios` | `AppIcon` |
+
+`ENABLE_DEV_TOOLS` is the compile-time switch for developer tools and
+developer-only behavior. `Debug` and `Preview` define it and `Release` does
+not, so the switch fails closed. `DEBUG` remains only on `Debug` for fixtures,
+the State Gallery, `-ui-scenario` and test-only material. The `WhaleRein-Dev`,
+`WhaleRein-Preview` and `WhaleRein-Prod` schemes default their Run and Analyze
+actions to the Debug, Preview and Release configurations; the existing
+`WhaleRein` scheme stays the tests and CI entry point.
+
+Preview has its own bundle identifier so it can sit next to prod on one device;
+Debug shares the prod identifier and replaces it. Every channel keeps the
+`whalerein` URL scheme because Core only accepts `whalerein://auth/callback`
+and `ASWebAuthenticationSession` captures the callback in-process. Preview is a
+local validation artifact: it is never published, `release-surface-scan.sh`
+scans only the prod `Release` build, and `verify-build-channels.sh` asserts the
+contract from build settings without building.
+
+```bash
+CONFIGURATION=Preview apps/ios/scripts/build.sh
+apps/ios/scripts/verify-build-channels.sh
+```
+
+Operational commands, scheme behavior and build metadata are documented in the
+[iOS README](../apps/ios/README.md#build-channels).
+
 ## Test plans
 
 | Plan | Command | Covers |
@@ -108,13 +143,16 @@ python3 apps/ios/scripts/architecture_gate.py
 apps/ios/scripts/release-surface-scan.sh
 ```
 
-The Debug Developer Tools entry is available before pairing and in Settings.
-Its State Gallery lists the same catalog and creates a fresh temporary data
-root for each fixture activation. Exiting a fixture returns to the live runtime.
-Developer status appears in a translucent, draggable overlay that does not
-change the app's layout. Developer Tools can hide the overlay for the current
-run; return to Developer Tools to show it again. Restarting the app restores
-the indicator.
+Developer Tools is compiled into the Debug and Preview channels and is
+available before pairing and in Settings; Release has none. The panel shows the
+build channel and metadata, the service/environment selector (Staging, Local),
+the developer-status toggle, Diagnostics, Core revision and data location.
+State Gallery, fixture scenario selection and fixture reset remain Debug-only
+and use the same scenario catalog as previews and UI tests; exiting a fixture
+returns to the live runtime. Developer status is a compact `STAGING` or `LOCAL`
+watermark in the top-trailing corner, shown only when the active instance is
+not production. Developer Tools can hide it for the current run; restarting the
+app restores it. It never renders in Release.
 
 ### VoiceOver verification
 
@@ -151,17 +189,18 @@ stays skipped in the Unit plan).
 ## CI
 
 `.github/workflows/ios.yml` reports the required `iOS gate` on every PR. A PR
-that touches iOS sources runs the `Unit` plan, which also compiles the Release
-configuration for the Release surface scan, so Debug-only code cannot reach
-`main`. The `UI` shards and the iOS 18 unit job run on `run-full-ci`, `main`
-pushes, nightly and manual dispatch (`unit`, `smoke`, `full`, `integration`).
-See [CI test tiers](testing.md#ci-test-tiers).
+that touches iOS sources runs the `Unit` plan, which also compiles the prod
+`Release` configuration for the Release surface scan and runs
+`verify-build-channels.sh`, so developer-tool code cannot reach `main`. The
+`UI` shards and the iOS 18 unit job run on `run-full-ci`, `main` pushes,
+nightly and manual dispatch (`unit`, `smoke`, `full`, `integration`). See
+[CI test tiers](testing.md#ci-test-tiers).
 
 ## Security and accessibility
 
 Secrets live in the device-only Keychain namespace and never in UserDefaults or
-the app container. The one exception is the Debug-only local Cloud instance
-(`cloud-local`), which uses a 0700, complete-file-protection, backup-excluded
+the app container. The one exception is the local Cloud instance (`cloud-local`)
+in Debug builds, which uses a 0700, complete-file-protection, backup-excluded
 file store beside its materialized configuration because the local test stack is
 used from Simulator builds where the Keychain identity may be absent. Every
 other instance, including Staging and production, keeps the Keychain store.

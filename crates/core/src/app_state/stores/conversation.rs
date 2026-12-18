@@ -15,7 +15,7 @@ use crate::app_state::policy::CapabilityProjection;
 use crate::app_state::snapshot::{
     AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
-    ApprovalItem, AttachmentSummary, ComposerCapabilities, ConversationAvailability,
+    ApprovalItem, AttachmentSummary, BlockPayload, ComposerCapabilities, ConversationAvailability,
     ConversationSnapshot, HistoryView, ItemState, LivePreview, LoadStatus, PreviewKind,
     QueueItemAction, QueueItemView, QueueView, QuotaState, SessionRef, TimelineItem, WaitPhase,
     WaitView, WatchView,
@@ -28,6 +28,44 @@ use crate::app_state::timeline::{
 
 /// One submission from this client, identified before the Host answers.
 type SendId = String;
+
+/// Upper bound on the transcript window retained in memory.
+///
+/// History pages load into the same ordered timeline as the live tail, so
+/// without a bound a long browsing session keeps every loaded page resident and
+/// every structural snapshot copies it across the FFI. Bounding the window is
+/// the single policy that keeps both costs fixed.
+pub(crate) const WINDOW_MAX_ITEMS: usize = 1_000;
+/// Upper bound on block text retained by the window. Tool output dominates here,
+/// so an item count alone would not bound memory.
+pub(crate) const WINDOW_MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes of display text in one timeline item. Approximate on purpose: it only
+/// has to bound growth, not account for allocator overhead.
+fn item_text_bytes(item: &TimelineItem) -> usize {
+    item.blocks
+        .iter()
+        .map(|block| match &block.payload {
+            BlockPayload::Text { text } | BlockPayload::Reasoning { text } => text.len(),
+            BlockPayload::Tool {
+                summary,
+                progress,
+                failure_code,
+                output,
+                ..
+            } => {
+                summary.as_deref().map_or(0, str::len)
+                    + progress.as_deref().map_or(0, str::len)
+                    + failure_code.as_deref().map_or(0, str::len)
+                    + output.as_deref().map_or(0, str::len)
+            }
+            BlockPayload::Notice { summary, .. } => summary.as_deref().map_or(0, str::len),
+            BlockPayload::Attachment {
+                media_type, name, ..
+            } => media_type.len() + name.len(),
+        })
+        .sum()
+}
 
 /// Lifecycle of one submission. Terminal entries stay in `sends` so an event
 /// that arrives late can still be attributed to the submission it belongs to.
@@ -151,7 +189,76 @@ impl ConversationStore {
     }
 
     fn bump(&mut self) {
+        self.enforce_window();
         self.revision += 1;
+    }
+
+    fn window_text_bytes(&self) -> usize {
+        self.timeline.iter().map(item_text_bytes).sum()
+    }
+
+    /// Display-text bytes currently held by the window. Exposed for the
+    /// property test that keeps the bound honest.
+    #[cfg(test)]
+    pub(crate) fn timeline_text_bytes(&self) -> usize {
+        self.window_text_bytes()
+    }
+
+    /// Prepends a history page when it fits the window budget.
+    ///
+    /// Refusing keeps the window and the paging continuation consistent: the
+    /// stored continuation still names the current head, so a later attempt
+    /// cannot splice an older page across a gap.
+    fn prepend_within_window(&mut self, incoming: Vec<TimelineItem>) -> bool {
+        let items = self.timeline.len().saturating_add(incoming.len());
+        let bytes = self.window_text_bytes() + incoming.iter().map(item_text_bytes).sum::<usize>();
+        if items > WINDOW_MAX_ITEMS || bytes > WINDOW_MAX_TEXT_BYTES {
+            return false;
+        }
+        prepend_history(&mut self.timeline, incoming);
+        true
+    }
+
+    /// Stops older paging at the memory budget.
+    ///
+    /// The stored continuation is left untouched: it still names the page
+    /// before the current head, so nothing is spliced across a gap. Reopening
+    /// the conversation installs a fresh window and continuation.
+    fn cap_window(&mut self) {
+        self.history.window_capped = true;
+        self.history.loading = false;
+        self.history.error = None;
+        self.bump();
+    }
+
+    /// Enforces the window budget after any mutation.
+    ///
+    /// The oldest items are dropped until the window fits. One item larger than
+    /// the byte budget is kept, so a single huge tool result cannot blank the
+    /// transcript.
+    fn enforce_window(&mut self) {
+        let len = self.timeline.len();
+        let mut bytes = self.window_text_bytes();
+        if len <= WINDOW_MAX_ITEMS && bytes <= WINDOW_MAX_TEXT_BYTES {
+            return;
+        }
+        let mut dropped = 0usize;
+        while dropped + 1 < len
+            && (len - dropped > WINDOW_MAX_ITEMS || bytes > WINDOW_MAX_TEXT_BYTES)
+        {
+            bytes = bytes.saturating_sub(item_text_bytes(&self.timeline[dropped]));
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.timeline.drain(0..dropped);
+        }
+        // A trimmed head no longer matches the paging continuation, and a
+        // single item above the byte budget blocks every further page, so
+        // either way older history stays unavailable until the window is
+        // replaced.
+        if dropped > 0 || bytes > WINDOW_MAX_TEXT_BYTES {
+            self.history.window_capped = true;
+        }
     }
 
     /// Whether the Host or an accepted/settled submission owns an active turn.
@@ -285,7 +392,8 @@ impl ConversationStore {
             composer.can_interrupt = false;
         }
         let mut history = self.history.clone();
-        history.can_load_older = is_live && history.has_more && !history.loading;
+        history.can_load_older =
+            is_live && history.has_more && !history.loading && !history.window_capped;
         let delivery = projection.delivery_selection(running, self.selected_delivery);
         ConversationSnapshot {
             revision: self.revision,
@@ -918,9 +1026,22 @@ impl ConversationStore {
             .iter()
             .map(|message| item_from_message(message, None))
             .collect();
-        match snapshot.continuity {
-            HistoryContinuity::Replacement => replace_history(&mut self.timeline, incoming),
-            HistoryContinuity::Continuous => prepend_history(&mut self.timeline, incoming),
+        let accepted = match snapshot.continuity {
+            HistoryContinuity::Replacement => {
+                replace_history(&mut self.timeline, incoming);
+                // A replacement page is a fresh window; the budget check after
+                // this update recomputes whether it still fits.
+                self.history.window_capped = false;
+                true
+            }
+            HistoryContinuity::Continuous => self.prepend_within_window(incoming),
+        };
+        if !accepted {
+            if matches!(snapshot.page.source, HistorySource::Online) {
+                self.restore_live_on_event();
+            }
+            self.cap_window();
+            return;
         }
         self.history_continuation = snapshot
             .page
@@ -1007,7 +1128,10 @@ impl ConversationStore {
             .iter()
             .map(|message| item_from_message(message, None))
             .collect();
-        prepend_history(&mut self.timeline, incoming);
+        if !self.prepend_within_window(incoming) {
+            self.cap_window();
+            return;
+        }
         self.history_continuation = page
             .continuation
             .as_ref()
@@ -1036,6 +1160,7 @@ impl ConversationStore {
             .map(|message| item_from_message(message, None))
             .collect();
         replace_history(&mut self.timeline, incoming);
+        self.history.window_capped = false;
         self.history.loading = false;
         self.history.cached = true;
         self.history.has_more = false;
@@ -1057,6 +1182,12 @@ impl ConversationStore {
 
     pub(crate) fn history_continuation(&self) -> Option<String> {
         self.history_continuation.clone()
+    }
+
+    /// Whether the transcript window stopped accepting older pages because it
+    /// reached its memory budget.
+    pub(crate) fn history_window_capped(&self) -> bool {
+        self.history.window_capped
     }
 
     // -- commands -----------------------------------------------------------
@@ -1864,6 +1995,17 @@ mod tests {
         }
     }
 
+    fn history_page(messages: Vec<ConversationMessage>, continuation: Option<&str>) -> HistoryPage {
+        HistoryPage {
+            source: HistorySource::Online,
+            projection: "p".into(),
+            complete: false,
+            messages,
+            activities: Vec::new(),
+            continuation: continuation.map(|value| value.parse().expect("continuation")),
+        }
+    }
+
     fn opened() -> ConversationStore {
         let mut store = ConversationStore::default();
         store.open(&session());
@@ -2050,6 +2192,167 @@ mod tests {
         store.fail_older_history(AppError::from_code("timeout"));
         assert!(store.snapshot().history.error.is_some());
         assert_eq!(store.history_continuation(), None);
+    }
+
+    #[test]
+    fn older_pages_stop_at_the_window_bound() {
+        let mut store = opened();
+        for page in 0..10 {
+            let messages = (0..100)
+                .map(|index| {
+                    let at = i64::from(page * 100 + index);
+                    message(&format!("p{page}-m{index}"), "body", MessageRole::User, at)
+                })
+                .collect();
+            store.begin_older_history();
+            store.apply_older_page(&history_page(messages, Some(&format!("c{page}"))));
+        }
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
+        assert!(!snapshot.history.window_capped);
+        assert!(snapshot.history.can_load_older);
+
+        store.begin_older_history();
+        store.apply_older_page(&history_page(
+            vec![message("older", "body", MessageRole::User, -1)],
+            Some("c10"),
+        ));
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
+        assert!(snapshot.history.window_capped);
+        assert!(!snapshot.history.can_load_older);
+        assert!(!snapshot.history.loading);
+        // A refused page must not advance the continuation, or the next page
+        // would splice in front of a head that is no longer in the window.
+        assert_eq!(store.history_continuation().as_deref(), Some("c9"));
+    }
+
+    #[test]
+    fn a_replacement_page_restores_paging() {
+        let mut store = opened();
+        store.history.window_capped = true;
+
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: history_page(vec![message("m1", "one", MessageRole::User, 1)], Some("c1")),
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+
+        let snapshot = store.snapshot();
+        assert!(!snapshot.history.window_capped);
+        assert!(snapshot.history.can_load_older);
+    }
+
+    #[test]
+    fn live_commits_evict_the_oldest_inside_the_bound() {
+        let mut store = opened();
+        let messages = (0..WINDOW_MAX_ITEMS)
+            .map(|index| {
+                message(
+                    &format!("m{index}"),
+                    "body",
+                    MessageRole::User,
+                    i64::try_from(index).unwrap_or(0),
+                )
+            })
+            .collect();
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: history_page(messages, Some("c0")),
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        assert_eq!(store.snapshot().timeline.len(), WINDOW_MAX_ITEMS);
+
+        for index in 0..3 {
+            store.apply_event(&conversation(ViewUpdate::Message {
+                message: message(
+                    &format!("live{index}"),
+                    "reply",
+                    MessageRole::Assistant,
+                    i64::try_from(WINDOW_MAX_ITEMS + index).unwrap_or(0),
+                ),
+                origin: None,
+                preview_prefix: None,
+            }));
+        }
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
+        assert_eq!(
+            snapshot.timeline.first().map(|item| item.item_id.as_str()),
+            Some("m3")
+        );
+        assert_eq!(
+            snapshot.timeline.last().map(|item| item.item_id.as_str()),
+            Some("live2")
+        );
+        assert!(snapshot.history.window_capped);
+        assert!(!snapshot.history.can_load_older);
+    }
+
+    #[test]
+    fn the_byte_budget_bounds_large_pages() {
+        let mut store = opened();
+        let body = "x".repeat(256 * 1024);
+        let messages = (0..20)
+            .map(|index| {
+                message(
+                    &format!("b{index}"),
+                    &body,
+                    MessageRole::Assistant,
+                    i64::from(index),
+                )
+            })
+            .collect();
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: history_page(messages, None),
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.timeline.len() < 20);
+        assert_eq!(
+            snapshot.timeline.last().map(|item| item.item_id.as_str()),
+            Some("b19")
+        );
+        assert!(snapshot.history.window_capped);
+    }
+
+    #[test]
+    fn a_single_oversized_message_is_kept() {
+        let mut store = opened();
+        let body = "x".repeat(WINDOW_MAX_TEXT_BYTES + 1);
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: history_page(
+                    vec![message("huge", &body, MessageRole::Assistant, 1)],
+                    None,
+                ),
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.timeline.len(), 1);
+        assert_eq!(snapshot.timeline[0].item_id, "huge");
+        assert!(snapshot.history.window_capped);
+    }
+
+    #[test]
+    fn window_capped_only_appears_in_the_projection_when_set() {
+        let mut store = opened();
+        let value = serde_json::to_value(store.snapshot().history).expect("history json");
+        assert!(value.get("window_capped").is_none());
+
+        store.history.window_capped = true;
+        let value = serde_json::to_value(store.snapshot().history).expect("history json");
+        assert_eq!(value["window_capped"], serde_json::Value::Bool(true));
     }
 
     #[test]

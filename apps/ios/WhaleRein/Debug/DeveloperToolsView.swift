@@ -1,4 +1,4 @@
-#if DEBUG
+#if ENABLE_DEV_TOOLS
 import SwiftUI
 
 struct DeveloperToolsView: View {
@@ -12,18 +12,15 @@ struct DeveloperToolsView: View {
     @State private var confirmsReset = false
     @State private var resetFailed = false
 
+    private var stagingBuild: Bool {
+        runtime.options.staging
+            || Bundle.main.bundleIdentifier?.hasSuffix(".staging") == true
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    LabeledContent(
-                        DeveloperText.build,
-                        value: DeveloperText.buildLabel(
-                            staging: runtime.options.staging
-                                || Bundle.main.bundleIdentifier?.hasSuffix(".staging") == true
-                        )
-                    )
-                }
+                DeveloperBuildSection(staging: stagingBuild)
                 DeveloperEnvironmentSection(
                     runtime: runtime,
                     serviceSelection: serviceSelection,
@@ -36,6 +33,7 @@ struct DeveloperToolsView: View {
                     Text(DeveloperText.hideStatusBarsHelp)
                 }
                 Section {
+                    #if DEBUG
                     Button {
                         showsGallery = true
                     } label: {
@@ -48,12 +46,14 @@ struct DeveloperToolsView: View {
                         Label("StreamMarkdown Showcase", systemImage: "doc.richtext")
                     }
                     .accessibilityIdentifier("developer.markdownShowcase")
+                    #endif
                     Button {
                         showsDiagnostics = true
                     } label: {
                         Label(L10n.diagnosticsTitle.key, systemImage: "stethoscope")
                     }
                 }
+                #if DEBUG
                 if runtime.environment.usesFixtures {
                     Section(DeveloperText.fixtureData) {
                         Button(DeveloperText.resetFixture, role: .destructive) {
@@ -62,6 +62,7 @@ struct DeveloperToolsView: View {
                         .accessibilityIdentifier("developer.resetFixture")
                     }
                 }
+                #endif
                 DeveloperInformationSection(runtime: runtime)
             }
             .navigationTitle(Text(DeveloperText.title))
@@ -71,6 +72,15 @@ struct DeveloperToolsView: View {
                     Button(L10n.commonDone.key) { dismiss() }
                 }
             }
+            .sheet(isPresented: $showsDiagnostics) {
+                DiagnosticsView(model: runtime.diagnostics)
+                    .modifier(RuntimeContextMarker(
+                        environment: runtime.activeInstance?.environment,
+                        isFixture: runtime.environment.usesFixtures,
+                        hidesDeveloperStatus: runtime.hidesDeveloperStatus
+                    ))
+            }
+            #if DEBUG
             .sheet(isPresented: $showsGallery) {
                 StateGalleryView()
                     .modifier(RuntimeContextMarker(
@@ -82,14 +92,6 @@ struct DeveloperToolsView: View {
             .sheet(isPresented: $showsMarkdownShowcase) {
                 StreamMarkdownShowcaseView()
             }
-            .sheet(isPresented: $showsDiagnostics) {
-                DiagnosticsView(model: runtime.diagnostics)
-                    .modifier(RuntimeContextMarker(
-                        environment: runtime.activeInstance?.environment,
-                        isFixture: runtime.environment.usesFixtures,
-                        hidesDeveloperStatus: runtime.hidesDeveloperStatus
-                    ))
-            }
             .confirmationDialog(Text(DeveloperText.resetFixtureConfirm), isPresented: $confirmsReset) {
                 Button(DeveloperText.resetFixture, role: .destructive) {
                     let scenario = runtime.environment.scenario
@@ -100,6 +102,44 @@ struct DeveloperToolsView: View {
             }
             .alert(Text(DeveloperText.fixtureError), isPresented: $resetFailed) {
                 Button(L10n.commonDone.key, role: .cancel) { }
+            }
+            #endif
+        }
+    }
+}
+
+/// Build-variant metadata: channel, version, build number and git provenance.
+struct DeveloperBuildSection: View {
+    var staging = false
+    private var info: BuildInfo { BuildInfo.current }
+
+    var body: some View {
+        Section {
+            LabeledContent(DeveloperText.build, value: DeveloperText.buildLabel(staging: staging))
+                .accessibilityIdentifier("developer.build.label")
+            LabeledContent(DeveloperText.channel, value: info.displayLabel)
+                .accessibilityIdentifier("developer.build.channel")
+            LabeledContent(DeveloperText.version, value: info.version)
+                .accessibilityIdentifier("developer.build.version")
+            LabeledContent(DeveloperText.buildNumber, value: info.buildNumber)
+                .accessibilityIdentifier("developer.build.buildNumber")
+            LabeledContent(DeveloperText.commit) {
+                Text(verbatim: info.gitCommit)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("developer.build.commit")
+            }
+            LabeledContent(DeveloperText.branch) {
+                Text(verbatim: info.gitBranch)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("developer.build.branch")
+            }
+            LabeledContent(DeveloperText.buildTime) {
+                Text(verbatim: info.buildTime)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("developer.build.time")
             }
         }
     }
@@ -114,6 +154,7 @@ struct DeveloperEnvironmentSection: View {
 
     var body: some View {
         Section(DeveloperText.environment) {
+            #if DEBUG
             if runtime.environment.usesFixtures {
                 Text(DeveloperText.fixture)
                 Button(DeveloperText.exitFixture) {
@@ -136,15 +177,19 @@ struct DeveloperEnvironmentSection: View {
                     }
                 }
                 .accessibilityIdentifier("developer.tools.switchEnvironment")
-            } else if serviceSelection.configuration != nil {
-                ServiceSelectionView(showsDeveloperOptions: true, context: serviceSelection)
-            } else {
-                Text(DeveloperText.configurationUnavailable).foregroundStyle(.secondary)
-                Button(L10n.commonRetry.key) {
-                    Task { configurationRetryFailed = !(await runtime.retryConfiguration()) }
-                }
-                if configurationRetryFailed {
-                    Text(DeveloperText.configurationUnavailable).foregroundStyle(.red)
+            }
+            #endif
+            if !runtime.environment.usesFixtures {
+                if serviceSelection.configuration != nil {
+                    ServiceSelectionView(showsDeveloperOptions: true, context: serviceSelection)
+                } else {
+                    Text(DeveloperText.configurationUnavailable).foregroundStyle(.secondary)
+                    Button(L10n.commonRetry.key) {
+                        Task { configurationRetryFailed = !(await runtime.retryConfiguration()) }
+                    }
+                    if configurationRetryFailed {
+                        Text(DeveloperText.configurationUnavailable).foregroundStyle(.red)
+                    }
                 }
             }
         }

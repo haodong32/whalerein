@@ -7,8 +7,8 @@ logic and no WhaleRein dependency.
 
 ## Zero host dependencies
 
-`build.gradle.kts` depends only on the Compose BOM, Compose UI, foundation and
-Material 3 (plus JUnit for unit tests). It does **not** depend on `:app`,
+`build.gradle.kts` depends only on the Compose BOM, Compose UI, foundation,
+Material 3 and kotlinx-coroutines (plus JUnit for unit tests). It does **not** depend on `:app`,
 `:state`, `:core-bridge` or any `com.whalerein.*` artifact, so it can be forked
 into a standalone repository without touching the app.
 
@@ -45,14 +45,14 @@ hosts localize by passing `StreamMarkdownCopy`).
 The module ships **no** math engine. Formulas render through the host-supplied
 `MathRenderer`; when none is configured — or the LaTeX is invalid/streaming — they
 degrade to selectable monospace raw LaTeX (`MathFallbackPolicy`), with
-`contentDescription = latex` for TalkBack. In WhaleRein today formulas therefore
-render as monospaced text; a host can inject any renderer via
-`StreamMarkdownConfig.mathRenderer` without changing this module.
+`contentDescription = latex` for TalkBack. The app injects the RaTeX-backed
+`RustMathRenderer` through `StreamMarkdownConfig.mathRenderer`; a host can inject
+any other renderer without changing this module.
 
 JLaTeXMath was evaluated for this component and rejected: its Android repackage
-is GPL-2.0 (see `.local-docs/acceptance/android-math-poc.md` for the AGP 9.5/R8 PoC
-and license evidence). A host that accepts a math engine's license implements
-`MathRenderer` outside this module.
+is GPL-2.0, which is incompatible with this module's distribution terms. A host
+that accepts a math engine's license implements `MathRenderer` outside this
+module.
 
 ## Behavior guarantees
 

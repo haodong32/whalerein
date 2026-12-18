@@ -1,7 +1,7 @@
 //! Built-in diff highlighter.
 //!
 //! Pure Rust and dependency free: unified diff bodies are tinted line by line
-//! so the host renderer can paint added/removed/hunk lines without a grammar.
+//! so the host renderer can paint added/removed/hunk lines without a lexer.
 //! Offsets are UTF-8 byte offsets, exactly like every other [`HighlightSpan`].
 
 use super::CustomHighlighter;
