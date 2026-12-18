@@ -3,7 +3,7 @@
 // Every construct the component renders is represented here: headings, inline
 // styling, links, images (alt only), inline/block formulas, nested ordered and
 // task lists, quotes and all five GitHub alerts, `<details>`, footnotes, rules,
-// the 17 registered grammars plus the `tsx` alias and `diff`, a 40-row table and
+// the 17 registered languages plus the `tsx` alias and `diff`, a 40-row table and
 // deep nesting. The text is synthetic: no user content, no secrets, no network
 // URLs are fetched by the renderer.
 
@@ -109,7 +109,7 @@ enum StreamMarkdownShowcaseSample {
             "",
             deepNesting,
             "",
-            "## 17 grammars, the tsx alias and diff",
+            "## 17 languages, the tsx alias and diff",
             "",
         ]
         for (language, snippet) in languageSnippets {
@@ -187,7 +187,7 @@ enum StreamMarkdownShowcaseSample {
         return lines.joined(separator: "\n")
     }
 
-    /// The 17 grammars assembled by WhaleRein's host bridge, the `tsx` alias and
+    /// The 17 languages assembled by WhaleRein's host bridge, the `tsx` alias and
     /// a `diff` block. Snippets are deliberately tiny: the showcase exercises the
     /// language dispatch, not full programs.
     private static let languageSnippets: [(String, String)] = [

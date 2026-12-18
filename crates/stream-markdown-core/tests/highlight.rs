@@ -1,8 +1,8 @@
 //! Highlighting golden tests: registry, cache, UTF-8 offsets and every bundled
-//! grammar.
+//! lexer.
 //!
 //! Most assertions are feature gated on `lang-*`/`preset-common`, so imports are
-//! intentionally allowed to be unused in grammar-less builds.
+//! intentionally allowed to be unused in lexer-less builds.
 #![allow(unused_imports)]
 
 mod common;
@@ -17,7 +17,7 @@ use stream_markdown_core::{
 };
 
 #[test]
-fn the_kernel_ships_no_grammar_by_default() {
+fn the_kernel_ships_no_lexer_by_default() {
     let registry = LanguageRegistry::new();
     assert_eq!(registry.languages().count(), 0);
     assert_eq!(registry.canonical("rust"), None);
@@ -71,6 +71,7 @@ fn unknown_and_absent_languages_return_empty_spans_without_errors() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn unicode_offsets_are_utf8_bytes_and_never_overlap() {
     #[cfg(feature = "lang-rust")]
     {
@@ -90,14 +91,17 @@ fn unicode_offsets_are_utf8_bytes_and_never_overlap() {
             .iter()
             .find(|span| span.kind == HighlightKind::Comment)
             .expect("comment span");
+        // Pygments' comment token includes the line end; the slice still
+        // starts at the `//` and covers the CJK/emoji text.
         assert_eq!(
-            &code[comment.start as usize..comment.end as usize],
+            code[comment.start as usize..comment.end as usize].trim_end(),
             "// 注释 🚀"
         );
     }
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn cache_records_hits_and_misses_per_language_and_code() {
     #[cfg(feature = "lang-rust")]
     {
@@ -123,6 +127,7 @@ fn cache_records_hits_and_misses_per_language_and_code() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn parse_time_highlighting_respects_options() {
     #[cfg(feature = "lang-rust")]
     {
@@ -165,6 +170,7 @@ fn parse_time_highlighting_respects_options() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn oversized_code_blocks_skip_highlighting() {
     #[cfg(feature = "lang-rust")]
     {
@@ -187,6 +193,7 @@ fn oversized_code_blocks_skip_highlighting() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "lang-rust"), ignore = "requires the lang-rust feature")]
 fn engine_is_shareable_across_threads() {
     #[cfg(feature = "lang-rust")]
     {
@@ -218,6 +225,10 @@ fn engine_is_shareable_across_threads() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "preset-common"),
+    ignore = "requires the preset-common feature"
+)]
 fn every_bundled_language_highlights_typical_syntax() {
     #[cfg(feature = "preset-common")]
     {
@@ -228,6 +239,11 @@ fn every_bundled_language_highlights_typical_syntax() {
         assert!(registry.languages().count() >= 18);
         let engine = StreamMarkdownEngine::new(registry);
 
+        // Pygments token classes differ from tree-sitter captures in a few
+        // intentional ways, so the required kinds are the ones the Pygments
+        // lexers actually emit: JavaScript/TypeScript function declarations are
+        // `Name` (unclassified), HTML/TSX attributes are `Name.Attribute`
+        // (Property), YAML keys are tags, and JSON keys are tags.
         let cases: &[(&str, &str, &[HighlightKind])] = &[
             (
                 "rust",
@@ -238,7 +254,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                     HighlightKind::Function,
                     HighlightKind::Type,
                     HighlightKind::String,
-                    HighlightKind::Constant,
+                    HighlightKind::Number,
                 ],
             ),
             (
@@ -258,7 +274,6 @@ fn every_bundled_language_highlights_typical_syntax() {
                 &[
                     HighlightKind::Comment,
                     HighlightKind::Keyword,
-                    HighlightKind::Function,
                     HighlightKind::Type,
                     HighlightKind::Number,
                     HighlightKind::String,
@@ -271,7 +286,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                     HighlightKind::Comment,
                     HighlightKind::Keyword,
                     HighlightKind::Tag,
-                    HighlightKind::Attribute,
+                    HighlightKind::Property,
                     HighlightKind::String,
                 ],
             ),
@@ -281,7 +296,6 @@ fn every_bundled_language_highlights_typical_syntax() {
                 &[
                     HighlightKind::Comment,
                     HighlightKind::Keyword,
-                    HighlightKind::Function,
                     HighlightKind::Number,
                     HighlightKind::String,
                 ],
@@ -319,6 +333,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                     HighlightKind::Type,
                     HighlightKind::Number,
                     HighlightKind::String,
+                    HighlightKind::Attribute,
                 ],
             ),
             (
@@ -338,6 +353,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                 &[
                     HighlightKind::Comment,
                     HighlightKind::Keyword,
+                    HighlightKind::Function,
                     HighlightKind::Type,
                     HighlightKind::Number,
                     HighlightKind::String,
@@ -360,8 +376,8 @@ fn every_bundled_language_highlights_typical_syntax() {
                 "#!/bin/bash\n# 注释 🚀\ngreet() { local x=42; echo \"hi $1 值 🚀\"; }",
                 &[
                     HighlightKind::Comment,
-                    HighlightKind::Function,
                     HighlightKind::String,
+                    HighlightKind::Variable,
                 ],
             ),
             (
@@ -371,6 +387,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                     HighlightKind::String,
                     HighlightKind::Number,
                     HighlightKind::Constant,
+                    HighlightKind::Tag,
                 ],
             ),
             (
@@ -378,9 +395,9 @@ fn every_bundled_language_highlights_typical_syntax() {
                 "# 注释 🚀\n[package]\nname = \"value 🚀\"\ncount = 42\n",
                 &[
                     HighlightKind::Comment,
+                    HighlightKind::Keyword,
                     HighlightKind::String,
                     HighlightKind::Number,
-                    HighlightKind::Type,
                 ],
             ),
             (
@@ -388,9 +405,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                 "# 注释 🚀\nname: 值 🚀\ncount: 42\nok: true\n",
                 &[
                     HighlightKind::Comment,
-                    HighlightKind::Property,
-                    HighlightKind::String,
-                    HighlightKind::Number,
+                    HighlightKind::Tag,
                     HighlightKind::Constant,
                 ],
             ),
@@ -400,7 +415,7 @@ fn every_bundled_language_highlights_typical_syntax() {
                 &[
                     HighlightKind::Comment,
                     HighlightKind::Tag,
-                    HighlightKind::Attribute,
+                    HighlightKind::Property,
                     HighlightKind::String,
                 ],
             ),
@@ -409,7 +424,8 @@ fn every_bundled_language_highlights_typical_syntax() {
                 "/* 注释 🚀 */\n.card { color: #fff; margin: 42px; content: \"值 🚀\"; }",
                 &[
                     HighlightKind::Comment,
-                    HighlightKind::Property,
+                    HighlightKind::Keyword,
+                    HighlightKind::Type,
                     HighlightKind::String,
                     HighlightKind::Number,
                 ],
@@ -419,7 +435,6 @@ fn every_bundled_language_highlights_typical_syntax() {
                 "-- comment\nSELECT id, name FROM users WHERE age > 42; /* 注释 🚀 */",
                 &[
                     HighlightKind::Keyword,
-                    HighlightKind::Type,
                     HighlightKind::Number,
                     HighlightKind::Comment,
                 ],
@@ -461,6 +476,10 @@ fn every_bundled_language_highlights_typical_syntax() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "preset-common"),
+    ignore = "requires the preset-common feature"
+)]
 fn aliases_resolve_to_their_canonical_language() {
     #[cfg(feature = "preset-common")]
     {

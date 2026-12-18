@@ -34,7 +34,7 @@ pub const STREAMING_STEPS: usize = 200;
 
 /// The 17 languages WhaleRein ships through `preset-common`, in report order.
 ///
-/// `tsx` is a second registered id for the TypeScript grammar and is not listed
+/// `tsx` is a second registered id for the TypeScript lexer and is not listed
 /// separately, matching the plan's "17 languages + diff" wording.
 pub const PRESET_LANGUAGES: [&str; 17] = [
     "rust",
@@ -139,7 +139,7 @@ pub fn extract_fence<'a>(text: &'a str, language: &str) -> &'a str {
     &rest[..end]
 }
 
-/// Engine with every grammar this build enables plus the `diff` highlighter.
+/// Engine with every lexer this build enables plus the `diff` highlighter.
 ///
 /// With the default feature set the registry only holds `diff`, which keeps the
 /// benchmark harness compiling (and `adversarial_guard` meaningful) without

@@ -82,7 +82,7 @@ fn text_and_font_commands_render_visible_output() {
     for latex in [
         r"\text{a#b}",
         r"\text{http://x}",
-        r"\text{100%}",
+        r"\text{100\%}",
         r"\text{if $a \oplus b$}",
         r"\mathbf{v}",
         r"\bf v",
@@ -220,7 +220,7 @@ fn operators_scripts_and_accents_render() {
         r"a\!b",
         r"a\quad b",
         r"a\qquad b",
-        r"\middle|",
+        r"\left(a\middle|b\right)",
         r"\not= \not\in",
         r"\sqrt[3]{x}",
         r"\sqrt{x}",

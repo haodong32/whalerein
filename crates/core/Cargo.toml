@@ -3,7 +3,7 @@ name = "whalerein-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.87"
+rust-version = "1.94"
 description = "WhaleRein client core"
 
 [lib]
@@ -22,8 +22,8 @@ protocol-testing = ["whalerein-crypto/protocol-testing"]
 # policy wrappers). Mobile builds enable this; the CLI and unit tests use plain
 # Rust values.
 ffi = ["dep:uniffi", "dep:stream-markdown-core"]
-# Optional Rust-side offline LaTeX math renderer (MiTeX + Typst). Enabled by
-# Android builds; iOS keeps this disabled and uses native SwiftMath instead.
+# Optional Rust-side offline LaTeX math renderer (RaTeX). Enabled by Android
+# builds; iOS keeps this disabled and uses native SwiftMath instead.
 math-render = ["dep:stream-markdown-math"]
 # Bindings generator entry point; only needed when producing Swift/Kotlin sources.
 bindgen = ["ffi", "uniffi/cli"]

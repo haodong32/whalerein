@@ -7,7 +7,7 @@ One dense fenced block per bundled language plus a unified diff. The
 `highlight_per_language` benchmark parses this file once (highlighting off),
 then re-highlights each block in isolation to measure per-language throughput
 in MB/s. Every block carries comments, strings, numbers and at least one
-function so the tree-sitter queries have something to colour.
+function so the lexers have something to colour.
 
 ## rust
 
