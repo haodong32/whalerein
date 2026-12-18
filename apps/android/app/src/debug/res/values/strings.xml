@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The dev channel shares the prod application id prefix but replaces the
+         prod install; keep the launcher name distinct from a prod build on a
+         second device/profile. -->
+    <string name="app_name">WhaleRein Dev</string>
+</resources>

@@ -30,6 +30,7 @@ fun ProfileSettingsScreen(
     onRefresh: () -> Unit,
     onNavigate: (Route) -> Unit,
     modifier: Modifier = Modifier,
+    developerTools: (@Composable () -> Unit)? = null,
 ) {
     val scope = state.storageScopes[profile.instance]
     AccessScaffold(
@@ -108,6 +109,7 @@ fun ProfileSettingsScreen(
                 Text(text = stringResource(R.string.access_back))
             }
         }
+        developerTools?.invoke()
         state.error?.let { failure ->
             Text(
                 text = failure.message,

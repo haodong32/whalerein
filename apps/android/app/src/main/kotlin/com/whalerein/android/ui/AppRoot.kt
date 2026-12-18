@@ -1,6 +1,7 @@
 package com.whalerein.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -10,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +31,7 @@ import com.whalerein.android.BuildConfig
 import com.whalerein.android.R
 import com.whalerein.android.navigation.AppNavHost
 import com.whalerein.android.platform.ActivityPlatform
+import com.whalerein.android.state.access.DebugEnvironmentAware
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.DiagnosticSink
 import com.whalerein.android.state.core.InstanceId
@@ -55,12 +58,30 @@ fun AppRoot(
             sink = container.diagnostics.sink,
         )
 
-        is AppGraphState.Ready -> AppNavHost(
-            dependencies = current.dependencies,
-            appLinks = container.appLinks,
-            platform = platform,
-            onRestartGraph = container::restart,
-        )
+        is AppGraphState.Ready -> {
+            val dependencies = current.dependencies
+            // Resolve once per graph so a debug environment switch (which
+            // restarts the graph) refreshes the watermark.
+            val cloudEnvironment = remember(dependencies) {
+                (dependencies as? DebugEnvironmentAware)
+                    ?.let { runCatching { it.debugCloudEnvironment.current() }.getOrNull() }
+                    ?: "production"
+            }
+            Box(modifier = Modifier.fillMaxSize()) {
+                AppNavHost(
+                    dependencies = dependencies,
+                    appLinks = container.appLinks,
+                    platform = platform,
+                    onRestartGraph = container::restart,
+                )
+                if (BuildConfig.ENABLE_DEV_TOOLS) {
+                    EnvironmentWatermark(
+                        environment = cloudEnvironment,
+                        modifier = Modifier.align(Alignment.TopEnd),
+                    )
+                }
+            }
+        }
     }
 }
 

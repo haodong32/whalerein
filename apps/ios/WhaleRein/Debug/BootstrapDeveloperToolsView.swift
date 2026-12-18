@@ -1,9 +1,12 @@
-#if DEBUG
+#if ENABLE_DEV_TOOLS
 import SwiftUI
 
+/// Developer sheet shown while the app is bootstrapping or after a startup
+/// failure. Fixture scenario selection is Debug-only; Preview keeps build
+/// metadata, diagnostics and the environment switch.
 struct BootstrapDeveloperToolsView: View {
     @Environment(\.dismiss) private var dismiss
-    let selectScenario: (Scenario) -> Void
+    var selectScenario: ((Scenario) -> Void)? = nil
     let isSelecting: Bool
     let isRetryingStartup: Bool
     let runtime: AppRuntime?
@@ -41,13 +44,23 @@ struct BootstrapDeveloperToolsView: View {
                         Text(DeveloperText.startupLoading).foregroundStyle(.secondary)
                     }
                 }
-                Section {
-                    NavigationLink {
-                        StateGalleryContent(currentScenario: nil, isApplying: isSelecting, select: selectScenario)
-                    } label: {
-                        Label("State Gallery", systemImage: "square.grid.2x2")
+                #if DEBUG
+                if let selectScenario {
+                    Section {
+                        NavigationLink {
+                            StateGalleryContent(
+                                currentScenario: nil,
+                                isApplying: isSelecting,
+                                select: selectScenario
+                            )
+                        } label: {
+                            Label("State Gallery", systemImage: "square.grid.2x2")
+                        }
+                        .accessibilityIdentifier("developer.bootstrap.gallery")
                     }
-                    .accessibilityIdentifier("developer.bootstrap.gallery")
+                }
+                #endif
+                Section {
                     if runtime != nil {
                         Button {
                             showsDiagnostics = true
@@ -77,9 +90,11 @@ struct BootstrapDeveloperToolsView: View {
                         ))
                 }
             }
+            #if DEBUG
             .alert(Text(DeveloperText.fixtureError), isPresented: $fixtureLaunchFailed) {
                 Button(L10n.commonDone.key, role: .cancel) { }
             }
+            #endif
         }
     }
 }

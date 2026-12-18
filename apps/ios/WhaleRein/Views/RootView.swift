@@ -11,7 +11,7 @@ struct RootView: View {
     @State private var management: ConversationManagement?
     @State var forkingSessionId: String?
     @State var forkFailure: ForkFailure?
-    #if DEBUG
+    #if ENABLE_DEV_TOOLS
     @State var opensDeveloperToolsAfterSettings = false
     #endif
 
@@ -35,6 +35,7 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .developerEnvironmentWatermark(environmentWatermarkText)
         .animation(.snappy(duration: 0.2), value: forkingSessionId)
         .alert(
             L10nKey.conversationForkFailedTitle.string,
@@ -60,7 +61,7 @@ struct RootView: View {
         }
         .modifier(StandalonePairingPromptModifier(runtime: runtime))
         .task {
-            #if DEBUG
+            #if ENABLE_DEV_TOOLS
             runtime.exitFixtureHandler = onExitFixture
             #endif
             await runtime.start()
@@ -101,7 +102,7 @@ struct RootView: View {
                 isStandalone: app.activeInstance?.isStandalone == true,
                 onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
                 onDeveloperTools: {
-                    #if DEBUG
+                    #if ENABLE_DEV_TOOLS
                     opensDeveloperToolsAfterSettings = true
                     app.dismissSheet()
                     #endif
@@ -157,7 +158,7 @@ struct RootView: View {
             .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
         }
-        #if DEBUG
+        #if ENABLE_DEV_TOOLS
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
             DeveloperToolsView(
                 runtime: runtime,
@@ -167,9 +168,11 @@ struct RootView: View {
                 .modifier(runtimeContextMarker)
                 .privacyShield(app.isPrivacyShieldVisible)
         }
+        #if DEBUG
         .alert(Text(DeveloperText.fixtureError), isPresented: Bindable(runtime).scenarioTransitionFailed) {
             Button(L10n.commonDone.key, role: .cancel) { }
         }
+        #endif
         #endif
     }
 
@@ -194,7 +197,7 @@ struct RootView: View {
             ) {
                 Task { await app.openStandalonePairing() }
             } onOpenDeveloperTools: {
-                #if DEBUG
+                #if ENABLE_DEV_TOOLS
                 runtime.router.showsDeveloperTools = true
                 #endif
             }

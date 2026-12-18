@@ -8,13 +8,14 @@
 - **No service leaks in Views.** Views read `@Observable` state from `AppStateBridge` or `Presentation/*Model.swift`; never call services directly or use `as?` in Views.
 - **Explicit assembly.** `AppEnvironment` and `AppRuntime` own dependency wiring.
 - **One scenario source.** Debug, previews, and UI tests consume Rust built-in scenarios (`-ui-scenario <id>`) through `Debug/Scenario/ScenarioCatalog.swift`.
-- **Debug stays out of Release.** Keep scenario/debug code under `Debug/`, `Fixtures/`, or `#if DEBUG`.
+- **Build channels, not `DEBUG`, gate capabilities.** `Debug` is the `dev` channel, `Preview` the Release-optimized `preview` channel, and `Release` the `prod` channel. Developer tools and developer-only behaviour are compiled with `#if ENABLE_DEV_TOOLS` (Debug and Preview only). Fixture/scenario/test-only code stays under `Debug/`, `Fixtures/`, or `#if DEBUG`; `Release` must contain neither surface.
 - **File budgets:** `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
 
 ## Commands
 
 ```bash
 ./repo generate ios                                        # after editing project.yml
+apps/ios/scripts/verify-build-channels.sh                  # ENABLE_DEV_TOOLS / optimization / bundle id per channel
 python3 apps/ios/scripts/architecture_gate.py --thin-shell # enforced in CI
 ./repo test ios-unit --fast                                # fast local incremental unit run
 ./repo test ios-unit --only AppStateBridgeTests            # full hermetic unit run

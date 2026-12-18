@@ -46,6 +46,7 @@ import com.whalerein.android.state.core.Route
 import com.whalerein.android.ui.access.CloudSignInScreen
 import com.whalerein.android.ui.access.DebugEnvironmentPicker
 import com.whalerein.android.ui.access.DirectoryScreen
+import com.whalerein.android.ui.access.DeveloperToolsPanel
 import com.whalerein.android.ui.access.ProfileSettingsScreen
 import com.whalerein.android.ui.access.ProfilesScreen
 import com.whalerein.android.ui.access.StandaloneSetupScreen
@@ -186,7 +187,7 @@ fun CloudSignInRoute(
             onNavigate = onNavigate,
             modifier = Modifier.weight(1f),
         )
-        if (BuildConfig.DEBUG && debug != null) {
+        if (BuildConfig.ENABLE_DEV_TOOLS && debug != null) {
             DebugEnvironmentPicker(
                 current = debugEnvironment,
                 hasCa = debugCaPem != null,
@@ -292,7 +293,9 @@ fun ProfilesRoute(
 fun ProfileSettingsRoute(
     dependencies: AppDependencies,
     instanceId: InstanceId,
+    platform: ActivityPlatform?,
     onNavigate: (Route) -> Unit,
+    onRestartGraph: () -> Unit,
 ) {
     val viewModel: ProfilesViewModel = viewModel(
         factory = viewModelFactory {
@@ -315,6 +318,19 @@ fun ProfileSettingsRoute(
         StartupFallback(failure = state.error, onRetry = viewModel::refresh, onOpenDiagnostics = null)
         return
     }
+    val debugEnvironment = (dependencies as? DebugEnvironmentAware)?.debugCloudEnvironment
+    val developerTools: (@Composable () -> Unit)? =
+        if (BuildConfig.ENABLE_DEV_TOOLS && debugEnvironment != null) {
+            {
+                DeveloperToolsPanel(
+                    debugEnvironment = debugEnvironment,
+                    platform = platform,
+                    onRestartGraph = onRestartGraph,
+                )
+            }
+        } else {
+            null
+        }
     ProfileSettingsScreen(
         state = state,
         profile = profile,
@@ -323,6 +339,7 @@ fun ProfileSettingsRoute(
         onRefresh = viewModel::refresh,
         onNavigate = onNavigate,
         modifier = Modifier.fillMaxSize(),
+        developerTools = developerTools,
     )
 }
 

@@ -17,9 +17,19 @@ fi
 DESTINATION="${DESTINATION:-platform=iOS Simulator,name=iPhone 17,OS=26.4.1}"
 CONFIGURATION="${CONFIGURATION:-Debug}"
 
+case "${CONFIGURATION}" in
+  Debug) CHANNEL=dev ;;
+  Preview) CHANNEL=preview ;;
+  Release) CHANNEL=prod ;;
+  *)
+    echo "Unknown CONFIGURATION '${CONFIGURATION}'; expected Debug, Preview or Release." >&2
+    exit 2
+    ;;
+esac
+
 bash "$IOS_DIR/scripts/generate-project.sh"
 
-echo "Building WhaleRein (${CONFIGURATION}) for ${DESTINATION}"
+echo "Building WhaleRein (${CONFIGURATION}, channel ${CHANNEL}) for ${DESTINATION}"
 xcodebuild \
   -project "${IOS_DIR}/WhaleRein.xcodeproj" \
   -scheme WhaleRein \
