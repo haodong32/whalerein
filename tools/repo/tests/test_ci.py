@@ -142,22 +142,35 @@ def test_android_device_policy_respects_labels_and_push_tiers(
     "path",
     [
         "apps/ios/WhaleRein/App/WhaleReinApp.swift",
-        "contracts/client-environment/catalog.json",
-        "crates/cloud-account/src/secrets.rs",
-        "crates/core/src/api.rs",
-        "crates/crypto/src/lib.rs",
-        "proto/v1/whalerein.proto",
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
         "tools/repo/src/repo/testing.py",
         "repo",
         ".github/workflows/ios.yml",
         ".github/actions/select-ios-simulator/action.yml",
     ],
 )
-def test_ios_build_filter_tracks_app_binding_and_shared_inputs(path):
+def test_ios_filter_runs_the_unit_plan_for_app_owned_inputs(path):
     assert ci.ios_build_selected(ROOT, [path])
+    assert not ci.ios_bindings_selected(ROOT, [path])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "contracts/client-environment/catalog.json",
+        "crates/cloud-account/src/secrets.rs",
+        "crates/core/src/api.rs",
+        "crates/crypto/src/lib.rs",
+        "crates/stream-markdown-core/src/lib.rs",
+        "crates/stream-markdown-math/src/lib.rs",
+        "proto/v1/whalerein.proto",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+    ],
+)
+def test_ios_filter_rebuilds_bindings_for_shared_inputs(path):
+    assert ci.ios_bindings_selected(ROOT, [path])
+    assert not ci.ios_build_selected(ROOT, [path])
 
 
 @pytest.mark.parametrize(
@@ -165,6 +178,7 @@ def test_ios_build_filter_tracks_app_binding_and_shared_inputs(path):
 )
 def test_ios_build_filter_ignores_unrelated_inputs(path):
     assert not ci.ios_build_selected(ROOT, [path])
+    assert not ci.ios_bindings_selected(ROOT, [path])
 
 
 def test_ios_workflow_push_paths_cover_every_ios_build_input():
@@ -173,10 +187,23 @@ def test_ios_workflow_push_paths_cover_every_ios_build_input():
     push = workflow.split("  push:\n", 1)[1].split("  schedule:", 1)[0]
     patterns = re.findall(r'^\s+- "([^"]+)"$', push, re.MULTILINE)
     assert patterns, "ios.yml push paths not found"
-    inputs = (*ci.IOS_BUILD_INPUTS, *ci._mobile_project_inputs(ROOT))
+    inputs = (
+        *ci.IOS_APP_INPUTS,
+        *ci.IOS_BINDING_INPUTS,
+        *ci._mobile_project_inputs(ROOT),
+    )
     for entry in inputs:
         sample = entry + "sample" if entry.endswith("/") else entry
         assert any(fnmatch.fnmatchcase(sample, pattern) for pattern in patterns), entry
+
+
+def test_ios_bindings_job_pins_the_primary_lane():
+    """The bindings job must not drift from the matrix's image/Xcode pin."""
+    workflow = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  bindings:\n", 1)[1].split("\n  integration:\n", 1)[0]
+    assert f"runs-on: {ci.IOS_PRIMARY['runner']}" in job
+    assert f'XCODE_VERSION: "{ci.IOS_PRIMARY["xcode"]}"' in job
+    assert f"/Applications/Xcode_{ci.IOS_PRIMARY['xcode']}.app" in job
 
 
 def test_ios_binding_fingerprint_inputs_are_selected_by_the_planner():
@@ -191,7 +218,9 @@ def test_ios_binding_fingerprint_inputs_are_selected_by_the_planner():
         if not location.exists():
             continue
         sample = f"{entry}/sample" if location.is_dir() else entry
-        assert ci.ios_build_selected(ROOT, [sample]), entry
+        assert ci.ios_build_selected(ROOT, [sample]) or ci.ios_bindings_selected(ROOT, [sample]), (
+            entry
+        )
 
 
 def test_node_packages_measure_browser_coverage_when_src_runs_in_chromium():
@@ -242,11 +271,16 @@ def test_ios_matrix_pins_one_image_xcode_and_runtime_per_lane():
     for job in ci.ios_matrix("full")["include"]:
         assert job["name"] != "unit-ios18" or job["runner"] == "macos-15"
         assert job["name"] == "unit-ios18" or job["runner"] == "xcode-27"
-    assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, True)
-    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (False, True)
-    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False)
-    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "unit", []) == (True, False)
+    assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, False, True)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (
+        False,
+        False,
+        True,
+    )
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False, False)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "unit", []) == (True, False, False)
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "run-full-ci", "full", []) == (
+        False,
         False,
         False,
     )
@@ -255,21 +289,35 @@ def test_ios_matrix_pins_one_image_xcode_and_runtime_per_lane():
     ) == (
         True,
         False,
+        False,
     )
 
 
-def test_ios_pull_requests_build_the_unit_plan():
-    """A pull request compiles the Release configuration through the unit plan."""
+def test_ios_pull_requests_split_the_app_plan_from_the_bindings_build():
+    """Only app-owned inputs can introduce a Release-only Swift break."""
     app_path = "apps/ios/WhaleRein/App/WhaleReinApp.swift"
     assert ci.ios_light("pull_request", "synchronize", "") is True
     assert ci.ios_light("pull_request", "labeled", "run-full-ci") is False
     assert ci.ios_light("push", "", "") is False
-    assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", [app_path]) == (True, False)
+    assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", [app_path]) == (
+        True,
+        False,
+        False,
+    )
     assert ci.ios_changes(ROOT, "pull_request", "opened", "", "", ["apps/ios/README.md"]) == (
+        True,
+        False,
+        False,
+    )
+    assert ci.ios_changes(
+        ROOT, "pull_request", "synchronize", "", "", ["crates/core/src/api.rs"]
+    ) == (
+        False,
         True,
         False,
     )
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", ["docs/testing.md"]) == (
+        False,
         False,
         False,
     )
@@ -277,7 +325,11 @@ def test_ios_pull_requests_build_the_unit_plan():
 
 def test_unknown_events_do_not_request_heavy_work():
     assert ci.android_device_changes(ROOT, "unknown", "", "", ["crates/core/src/api.rs"]) is False
-    assert ci.ios_changes(ROOT, "unknown", "", "", "", ["crates/core/src/api.rs"]) == (False, False)
+    assert ci.ios_changes(ROOT, "unknown", "", "", "", ["crates/core/src/api.rs"]) == (
+        False,
+        False,
+        False,
+    )
 
 
 def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
@@ -316,8 +368,8 @@ def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
     )
     ci.main()
     output = capsys.readouterr().out.splitlines()
-    assert output[:2] == ["build=true", "integration=false"]
-    assert json.loads(output[2].removeprefix("matrix="))["include"][0]["target"] == "ios-unit"
+    assert output[:3] == ["build=true", "bindings=false", "integration=false"]
+    assert json.loads(output[3].removeprefix("matrix="))["include"][0]["target"] == "ios-unit"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -336,10 +388,10 @@ def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
     )
     ci.main()
     output = capsys.readouterr().out.splitlines()
-    assert output[:2] == ["build=true", "integration=false"]
-    assert [job["name"] for job in json.loads(output[2].removeprefix("matrix="))["include"]] == [
-        "unit"
-    ]
+    # An ordinary PR that only touches shared inputs rebuilds the bindings and
+    # leaves the app plan to the full matrix.
+    assert output[:3] == ["build=false", "bindings=true", "integration=false"]
+    assert json.loads(output[3].removeprefix("matrix=")) == {"include": []}
 
 
 def test_shared_inputs_do_not_schedule_android_state():

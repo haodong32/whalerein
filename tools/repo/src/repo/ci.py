@@ -36,21 +36,28 @@ ANDROID_DEVICE_INPUTS = (
     ".github/workflows/full-ci.yml",
 )
 
-# The iOS workflow owns the application, its binding and the local stack. It
-# also reacts to the shared Rust/protocol inputs that feed the XCFramework.
-IOS_BUILD_INPUTS = (
+# Inputs that can change the iOS application or the lane that verifies it. A
+# pull request touching them runs the unit plan, which compiles the prod
+# Release configuration, scans the surface and runs the channel contract.
+IOS_APP_INPUTS = (
     "apps/ios/",
-    "contracts/client-environment/",
-    "crates/cloud-account/",
-    "crates/stream-markdown-core/",
-    "proto/",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
     "tools/repo/",
     "repo",
     ".github/workflows/ios.yml",
     ".github/actions/select-ios-simulator/",
+)
+
+# Inputs that only feed the XCFramework. A pull request touching them rebuilds
+# the simulator bindings instead of the app plan: a Rust, protocol or
+# dependency change cannot introduce a Release-only Swift break, and the full
+# matrix still runs on main, the merge queue, nightly and dispatch. The
+# application path set above stays authoritative for the heavier plan.
+IOS_BINDING_INPUTS = (
+    "contracts/client-environment/",
+    "proto/",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
 )
 
 
@@ -192,8 +199,13 @@ def android_device_changes(
 
 
 def ios_build_selected(root: Path, paths: list[str]) -> bool:
-    """Whether an iOS path set changes the app, its binding or the workflow."""
-    inputs = IOS_BUILD_INPUTS + _mobile_project_inputs(root)
+    """Whether an iOS path set changes the application or the lane itself."""
+    return any(_matches(path, IOS_APP_INPUTS) for path in paths)
+
+
+def ios_bindings_selected(root: Path, paths: list[str]) -> bool:
+    """Whether an iOS path set only needs the simulator XCFramework rebuilt."""
+    inputs = IOS_BINDING_INPUTS + _mobile_project_inputs(root)
     return any(_matches(path, inputs) for path in paths)
 
 
@@ -247,21 +259,30 @@ def ios_matrix(suite: str = "", light: bool = False) -> dict:
 
 def ios_changes(
     root: Path, event: str, action: str, label: str, suite: str, paths: list[str]
-) -> tuple[bool, bool]:
-    """Return ``(build, integration)`` for the iOS workflow event."""
+) -> tuple[bool, bool, bool]:
+    """Return ``(build, bindings, integration)`` for the iOS workflow event.
+
+    A pull request that touches the application or its CI lane runs the unit
+    plan. One that only touches the XCFramework inputs rebuilds the simulator
+    bindings: that is enough to catch a Rust, protocol or dependency break
+    without waiting for the full app plan. ``main``, the merge queue, nightly
+    and dispatch still ask for the whole matrix, which keeps the heavier plan
+    authoritative for every shared input.
+    """
     if ios_light(event, action, label):
-        # A pull request that touches iOS sources still builds and tests the
-        # unit plan, so Debug-only code cannot merge into a Release
-        # configuration that does not compile.
-        return ios_build_selected(root, paths), False
+        # Debug-only Swift cannot reach a Release configuration that does not
+        # compile, but only app-owned inputs can introduce that break.
+        if ios_build_selected(root, paths):
+            return True, False, False
+        return False, ios_bindings_selected(root, paths), False
     if event in ("pull_request", "merge_group"):
-        build = ios_build_selected(root, paths)
+        build = ios_build_selected(root, paths) or ios_bindings_selected(root, paths)
     elif event in ("workflow_dispatch", "schedule", "push"):
         build = suite != "integration"
     else:
         build = False
     integration = event == "schedule" or (event == "workflow_dispatch" and suite == "integration")
-    return build, integration
+    return build, False, integration
 
 
 def run_projects(root: Path, projects: list[str]) -> None:
@@ -397,12 +418,13 @@ def main() -> None:
             if args.event in ("pull_request", "merge_group")
             else []
         )
-        build, integration = ios_changes(
+        build, bindings, integration = ios_changes(
             root, args.event, args.action, args.label, args.suite, paths
         )
         light = ios_light(args.event, args.action, args.label)
         matrix = ios_matrix(args.suite, light=light) if build else {"include": []}
         print("build=" + str(build).lower())
+        print("bindings=" + str(bindings).lower())
         print("integration=" + str(integration).lower())
         print("matrix=" + json.dumps(matrix, separators=(",", ":")))
     elif args.operation in ("plan", "native-plan"):

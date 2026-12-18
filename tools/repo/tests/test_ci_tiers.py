@@ -74,6 +74,7 @@ def test_ios_pull_request_builds_the_unit_plan_for_ios_changes(tmp_path):
     )
     assert code == 0
     assert outputs["build"] == "true"
+    assert outputs["bindings"] == "false"
     assert outputs["integration"] == "false"
     assert [job["target"] for job in json.loads(outputs["matrix"])["include"]] == ["ios-unit"]
 
@@ -97,6 +98,32 @@ def test_ios_pull_request_skips_native_for_unrelated_changes(tmp_path, action, l
     assert code == 0
     assert outputs == {
         "build": "false",
+        "bindings": "false",
+        "integration": "false",
+        "matrix": '{"include":[]}',
+    }
+
+
+def test_ios_pull_request_rebuilds_bindings_for_shared_inputs(tmp_path):
+    """A Rust or dependency change proves the XCFramework still builds."""
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\nprintf 'crates/core/src/lib.rs\\n'\n")
+    git.chmod(0o755)
+    code, outputs = execute(
+        tmp_path,
+        "ios.yml",
+        "Compare the tested revision",
+        EVENT="pull_request",
+        ACTION="synchronize",
+        LABEL="",
+        BASE_SHA="base",
+        HEAD_SHA="head",
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+    )
+    assert code == 0
+    assert outputs == {
+        "build": "false",
+        "bindings": "true",
         "integration": "false",
         "matrix": '{"include":[]}',
     }
@@ -119,6 +146,7 @@ def test_requested_ios_detects_core_without_requiring_swift_changes(tmp_path):
     )
     assert code == 0
     assert outputs["build"] == "true"
+    assert outputs["bindings"] == "false"
     jobs = json.loads(outputs["matrix"])["include"]
     assert [(job["target"], job["shard"]) for job in jobs] == [
         ("ios-unit", ""),
@@ -187,6 +215,8 @@ def test_ios_gate_requires_selected_stack_integration(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
+        BINDINGS_REQUIRED="false",
+        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="true",
         INTEGRATION_RESULT=result,
         INTEGRATION_RUNNER="self-hosted-macos",
@@ -204,6 +234,8 @@ def test_ios_gate_records_a_missing_stack_runner_as_skipped(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
+        BINDINGS_REQUIRED="false",
+        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="true",
         INTEGRATION_RESULT=result,
         INTEGRATION_RUNNER="",
@@ -242,6 +274,8 @@ def test_ios_gate_requires_successful_selection_even_when_build_is_skipped(tmp_p
         CHANGES_RESULT=changes,
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
+        BINDINGS_REQUIRED="false",
+        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="false",
         INTEGRATION_RESULT="skipped",
         ARCHITECTURE_RESULT="success",
@@ -258,6 +292,26 @@ def test_requested_ios_full_ui_failure_blocks_gate(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="true",
         NATIVE_RESULT=result,
+        BINDINGS_REQUIRED="false",
+        BINDINGS_RESULT="skipped",
+        INTEGRATION_REQUIRED="false",
+        INTEGRATION_RESULT="skipped",
+        ARCHITECTURE_RESULT="success",
+    )
+    assert (code == 0) == (result == "success")
+
+
+@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", "success"])
+def test_ios_gate_requires_the_selected_bindings_build(tmp_path, result):
+    code, _ = execute(
+        tmp_path,
+        "ios.yml",
+        "Check required results",
+        CHANGES_RESULT="success",
+        NATIVE_REQUIRED="false",
+        NATIVE_RESULT="skipped",
+        BINDINGS_REQUIRED="true",
+        BINDINGS_RESULT=result,
         INTEGRATION_REQUIRED="false",
         INTEGRATION_RESULT="skipped",
         ARCHITECTURE_RESULT="success",
@@ -274,6 +328,8 @@ def test_ios_architecture_gate_blocks_the_gate(tmp_path, result):
         CHANGES_RESULT="success",
         NATIVE_REQUIRED="false",
         NATIVE_RESULT="skipped",
+        BINDINGS_REQUIRED="false",
+        BINDINGS_RESULT="skipped",
         INTEGRATION_REQUIRED="false",
         INTEGRATION_RESULT="skipped",
         ARCHITECTURE_RESULT=result,

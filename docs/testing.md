@@ -159,10 +159,13 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 
 - Label triggers (`run-full-ci`, `run-integration`) apply only to that exact
   revision; after pushing new commits, remove and re-add the label.
-- A PR that touches iOS sources runs the iOS `Unit` plan (`.github/workflows/ios.yml`),
-  which compiles the Release configuration for the Release surface scan. The
-  iOS `UI` shards and the iOS 18 unit job still wait for `run-full-ci`, `main`,
-  the merge queue, nightly or dispatch.
+- A PR that touches `apps/ios`, the iOS CI lane or `./repo` runs the iOS `Unit`
+  plan (`.github/workflows/ios.yml`), which compiles the Release configuration
+  for the Release surface scan. A PR that only touches the XCFramework inputs
+  (`crates/*`, `proto/`, `Cargo.*`, `rust-toolchain.toml`) rebuilds the
+  simulator bindings instead. The iOS `UI` shards and the iOS 18 unit job still
+  wait for `run-full-ci`, `main`, the merge queue, nightly or dispatch, which
+  keep the full matrix authoritative for every shared input.
 - The iOS lanes pin the image that carries their Xcode and simulator runtime
   (`xcode-27` with Xcode 27.2 and iOS 27; `macos-15` with Xcode 16.4 and iOS 18).
   `iOS gate` can still sit in the queue: GitHub runs at most five concurrent

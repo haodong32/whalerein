@@ -170,13 +170,15 @@ check the Developer Tools entry, current scenario, and selectable Gallery rows.
 Apple's [accessibility testing guide](https://developer.apple.com/documentation/accessibility/performing-accessibility-testing-for-your-app)
 describes testing with VoiceOver on a physical device.
 
-Each GitHub-hosted job pins one image/Xcode/simulator-runtime lane in
-`tools/repo/src/repo/ci.py`, because GitHub installs one Xcode major per macOS
-image and only the per-Xcode image carries the newest one. The Unit and UI plans
-run on `xcode-27` with Xcode 27.2 and an iOS 27 simulator. Full verification adds
-the deployment baseline: the Unit plan on `macos-15` with Xcode 16.4 and an iOS
-18 simulator. A lane that the runner cannot satisfy fails on the runner
-inventory, not on a device name an image may have retired.
+Each GitHub-hosted job pins one image/Xcode/simulator-runtime lane, because
+GitHub installs one Xcode major per macOS image and only the per-Xcode image
+carries the newest one. The native matrix pins its lanes in
+`tools/repo/src/repo/ci.py`; the bindings job reuses the primary lane and a test
+keeps the two equal. The Unit and UI plans run on `xcode-27` with Xcode 27.2 and
+an iOS 27 simulator. Full verification adds the deployment baseline: the Unit
+plan on `macos-15` with Xcode 16.4 and an iOS 18 simulator. A lane that the
+runner cannot satisfy fails on the runner inventory, not on a device name an
+image may have retired.
 
 Waiting in the queue is an account limit rather than a job defect. GitHub runs at
 most five concurrent macOS jobs across all repositories of one account, and a
@@ -201,14 +203,19 @@ stays skipped in the Unit plan).
 ## CI
 
 `.github/workflows/ios.yml` reports the required `iOS gate` on every PR. A PR
-that touches iOS sources runs the `Unit` plan, which also compiles the prod
-`Release` configuration for the Release surface scan and runs
-`verify-build-channels.sh`, so developer-tool code cannot reach `main`. The
-`UI` shards and the iOS 18 unit job run on `run-full-ci`, `main` pushes,
-nightly and manual dispatch (`unit`, `smoke`, `full`, `integration`). The
-required gate waits for a macOS runner when the account already runs five macOS
-jobs elsewhere, so a revision can take tens of minutes to report on a busy day.
-See [CI test tiers](testing.md#ci-test-tiers).
+that touches `apps/ios/`, the iOS CI lane or `./repo` runs the `Unit` plan,
+which also compiles the prod `Release` configuration for the Release surface
+scan and runs `verify-build-channels.sh`, so developer-tool code cannot reach
+`main`. A PR that only touches the XCFramework inputs (`crates/*`, `proto/`,
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`) rebuilds the simulator
+bindings instead: it proves the Rust side still compiles for iOS, and those
+paths cannot introduce a Release-only Swift break. The `UI` shards and the
+iOS 18 unit job run on `run-full-ci`, `main` pushes, nightly and manual
+dispatch (`unit`, `smoke`, `full`, `integration`), which keep the full matrix
+authoritative for every shared input. The required gate waits for a macOS
+runner when the account already runs five macOS jobs elsewhere, so a revision
+can take tens of minutes to report on a busy day. See
+[CI test tiers](testing.md#ci-test-tiers).
 
 ## Security and accessibility
 
