@@ -1056,7 +1056,12 @@ async fn attachments_download_and_export_outcomes_are_recorded() {
         .next()
         .expect("transfer");
     assert!(transfer.verified);
-    assert_eq!(transfer.local_path.as_deref(), Some("/tmp/image.png"));
+    // The download joins the destination with the OS separator.
+    let expected = std::path::Path::new("/tmp")
+        .join("image.png")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(transfer.local_path.as_deref(), Some(expected.as_str()));
     let session = SessionRef::new("host-local", "session-idle");
     controller
         .dispatch(AppAction::RecordAttachmentExport {
