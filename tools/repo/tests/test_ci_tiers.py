@@ -128,6 +128,9 @@ def test_requested_ios_detects_core_without_requiring_swift_changes(tmp_path):
         ("ios-ui", "3/4"),
         ("ios-ui", "4/4"),
     ]
+    # Every job pins the image that carries its Xcode and simulator runtime, so
+    # the workflow cannot fall back to a runner that has neither.
+    assert (jobs[0]["runner"], jobs[0]["xcode"], jobs[0]["ios_major"]) == ("xcode-27", "27.2", "27")
     compatibility = next(job for job in jobs if job["name"] == "unit-ios18")
     assert (compatibility["runner"], compatibility["xcode"], compatibility["ios_major"]) == (
         "macos-15",

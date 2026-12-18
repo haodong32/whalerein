@@ -4,6 +4,12 @@ name: iOS
 # sources runs the unit plan, which also compiles the Release configuration for
 # the surface scan; the UI shards and the iOS 18 unit job run on the run-full-ci
 # label event, main, merge queue, nightly or dispatch.
+#
+# `tools/repo` pins the image, Xcode and simulator runtime of every lane, so
+# this workflow never chooses a runner of its own. The account runs at most five
+# concurrent macOS jobs across all its repositories, and one unit job holds a
+# slot for roughly forty minutes, so several branches pushing at once queue
+# behind each other regardless of the image.
 
 on:
   # No path filter: the `iOS gate` check is required on main, so every PR
@@ -94,11 +100,11 @@ jobs:
     name: iOS native verification (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ${{ matrix.runner || 'xcode-27' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      XCODE_VERSION: ${{ matrix.xcode || '27.2' }}
-      DEVELOPER_DIR: ${{ format('/Applications/Xcode_{0}.app/Contents/Developer', matrix.xcode || '27.2') }}
+      XCODE_VERSION: ${{ matrix.xcode }}
+      DEVELOPER_DIR: ${{ format('/Applications/Xcode_{0}.app/Contents/Developer', matrix.xcode) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
@@ -109,7 +115,22 @@ jobs:
           lfs: true
 
       - name: Verify the Xcode version
-        run: xcodebuild -version
+        run: |
+          set -euo pipefail
+          # A lane pins one image/Xcode pair, so a mismatch means the workflow
+          # and the runner image drifted: fail with the inventory instead of
+          # letting xcodebuild report a missing SDK far from the cause.
+          if [[ ! -d "${DEVELOPER_DIR}" ]]; then
+            echo "Xcode ${XCODE_VERSION} is not installed at ${DEVELOPER_DIR}." >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null >&2 || true
+            exit 1
+          fi
+          xcodebuild -version
+          reported="$(xcodebuild -version | sed -n 's/^Xcode //p' | head -n 1)"
+          if [[ "${reported}" != "${XCODE_VERSION}" ]]; then
+            echo "Expected Xcode ${XCODE_VERSION}, the runner reports ${reported}." >&2
+            exit 1
+          fi
 
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -128,16 +149,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .data/ios-build/source/target
-          key: rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          # No revision in the key: the job restores the same target directory
+          # and lets Cargo rebuild what changed, instead of uploading a fresh
+          # multi-gigabyte cache on every revision.
+          key: rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
             rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Select an available iPhone simulator
         id: simulator
         uses: ./.github/actions/select-ios-simulator
         with:
-          ios-major: ${{ matrix.ios_major || '27' }}
+          ios-major: ${{ matrix.ios_major }}
 
       - name: Boot the iPhone simulator
         timeout-minutes: 8

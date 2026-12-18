@@ -207,6 +207,19 @@ def ios_light(event: str, action: str, label: str) -> bool:
     return event == "pull_request" and (action != "labeled" or label != "run-full-ci")
 
 
+# ``runner`` selects a GitHub-hosted macOS image, ``xcode`` the Xcode installed
+# on it, and ``ios_major`` the simulator runtime the plan requires. A lane is
+# one tuple, so a job cannot request an Xcode that its image does not carry;
+# GitHub installs exactly one Xcode major per macOS image, and only the
+# per-Xcode image carries the newest one.
+IOS_PRIMARY = {"runner": "xcode-27", "xcode": "27.2", "ios_major": "27"}
+IOS_BASELINE = {"runner": "macos-15", "xcode": "16.4", "ios_major": "18"}
+
+
+def _ios_job(name: str, target: str, lane: dict[str, str], shard: str = "") -> dict:
+    return {"name": name, "target": target, "shard": shard, **lane}
+
+
 def ios_matrix(suite: str = "", light: bool = False) -> dict:
     """The native iOS job matrix for a workflow dispatch suite or pull request.
 
@@ -214,27 +227,21 @@ def ios_matrix(suite: str = "", light: bool = False) -> dict:
     configuration for the surface scan, which no Debug-only run ever compiles.
     The stack integration plan has its own job and runner, so it is never part
     of the native unit/UI matrix.
+
+    Every lane is explicit so the workflow cannot fall back to an image that
+    lacks the Xcode or the simulator runtime a plan needs.
     """
     if suite == "integration":
         return {"include": []}
-    jobs = [{"name": "unit", "target": "ios-unit", "shard": ""}]
+    jobs = [_ios_job("unit", "ios-unit", IOS_PRIMARY)]
     if light:
         return {"include": jobs}
     if suite == "smoke":
-        jobs.append({"name": "smoke", "target": "ios-ui-smoke", "shard": ""})
+        jobs.append(_ios_job("smoke", "ios-ui-smoke", IOS_PRIMARY))
     elif suite != "unit":
-        jobs.append(
-            {
-                "name": "unit-ios18",
-                "target": "ios-unit",
-                "shard": "",
-                "runner": "macos-15",
-                "xcode": "16.4",
-                "ios_major": "18",
-            }
-        )
+        jobs.append(_ios_job("unit-ios18", "ios-unit", IOS_BASELINE))
         for index in range(1, 5):
-            jobs.append({"name": f"ui-{index}", "target": "ios-ui", "shard": f"{index}/4"})
+            jobs.append(_ios_job(f"ui-{index}", "ios-ui", IOS_PRIMARY, shard=f"{index}/4"))
     return {"include": jobs}
 
 

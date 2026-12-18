@@ -210,7 +210,8 @@ def test_ios_matrix_selects_the_requested_suite():
         "ios-unit",
         "ios-ui-smoke",
     ]
-    assert [job["target"] for job in ci.ios_matrix("full")["include"]] == [
+    full = ci.ios_matrix("full")["include"]
+    assert [job["target"] for job in full] == [
         "ios-unit",
         "ios-unit",
         "ios-ui",
@@ -221,6 +222,26 @@ def test_ios_matrix_selects_the_requested_suite():
     assert ci.ios_matrix("integration") == {"include": []}
     assert [job["target"] for job in ci.ios_matrix(light=True)["include"]] == ["ios-unit"]
     assert [job["target"] for job in ci.ios_matrix("full", light=True)["include"]] == ["ios-unit"]
+
+
+def test_ios_matrix_pins_one_image_xcode_and_runtime_per_lane():
+    """A job must never inherit a runner that lacks its Xcode or simulator."""
+    lanes = {
+        (job["runner"], job["xcode"], job["ios_major"])
+        for suite, light in (
+            ("unit", False),
+            ("smoke", False),
+            ("full", False),
+            ("full", True),
+            ("", True),
+        )
+        for job in ci.ios_matrix(suite, light=light)["include"]
+    }
+    assert lanes == {("xcode-27", "27.2", "27"), ("macos-15", "16.4", "18")}
+    # The newest Xcode and the deployment baseline never share a lane.
+    for job in ci.ios_matrix("full")["include"]:
+        assert job["name"] != "unit-ios18" or job["runner"] == "macos-15"
+        assert job["name"] == "unit-ios18" or job["runner"] == "xcode-27"
     assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, True)
     assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (False, True)
     assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False)

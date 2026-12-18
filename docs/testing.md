@@ -163,6 +163,11 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   which compiles the Release configuration for the Release surface scan. The
   iOS `UI` shards and the iOS 18 unit job still wait for `run-full-ci`, `main`,
   the merge queue, nightly or dispatch.
+- The iOS lanes pin the image that carries their Xcode and simulator runtime
+  (`xcode-27` with Xcode 27.2 and iOS 27; `macos-15` with Xcode 16.4 and iOS 18).
+  `iOS gate` can still sit in the queue: GitHub runs at most five concurrent
+  macOS jobs per account, and one Unit job holds a slot for about forty minutes,
+  so simultaneous branch pushes serialise. See [iOS CI](ios.md#ci).
 - Scheduled integration skips execution only when an exact input-fingerprint
   success receipt exists for the frozen `main` commit; manual and release
   `workflow_call` runs always execute.
