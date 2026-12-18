@@ -87,3 +87,15 @@ debug = false
 [profile.dev.package.ab_glyph]
 opt-level = 2
 debug = false
+
+[profile.dev.package.ttf-parser]
+opt-level = 2
+debug = false
+
+[profile.dev.package.fontdb]
+opt-level = 2
+debug = false
+
+[profile.dev.package.ratex-unicode-font]
+opt-level = 2
+debug = false

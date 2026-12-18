@@ -3,7 +3,7 @@
 //! `ratex-parser` parses the LaTeX math source, `ratex-layout` lays it out into
 //! a display list with KaTeX's font metrics, and `ratex-render` rasterizes it to
 //! premultiplied RGBA8888 with the bundled KaTeX fonts. Results are cached in a
-//! bounded LRU so repeated streaming and scroll frames are O(1).
+//! bounded LRU so repeated streaming and scroll frames avoid re-rasterizing.
 //!
 //! The engine keeps the same public contract the previous MiTeX + Typst
 //! implementation exposed: [`render_math`] returns premultiplied RGBA8888 plus
@@ -24,8 +24,9 @@ use xxhash_rust::xxh3::xxh3_64;
 pub struct RenderedMath {
     pub width_px: u32,
     pub height_px: u32,
-    /// Distance from the bottom edge of the image to the typographic baseline,
-    /// in logical points (i.e. already divided by `scale`).
+    /// Typographic descent from the baseline to the bottom of the ink, in
+    /// logical points (already divided by `scale`). The image's bottom padding
+    /// is not included; use [`Self::baseline_fraction`] to place the baseline.
     pub descent_pt: f32,
     /// Fraction of the image height where the baseline sits from the top
     /// (`0.0` = top edge, `1.0` = bottom edge).
@@ -70,6 +71,7 @@ struct CacheKey {
 
 struct MathCache {
     capacity: usize,
+    bytes: usize,
     entries: HashMap<CacheKey, Option<RenderedMath>>,
     order: VecDeque<CacheKey>,
 }
@@ -78,6 +80,7 @@ impl MathCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            bytes: 0,
             entries: HashMap::with_capacity(capacity.max(1)),
             order: VecDeque::with_capacity(capacity.max(1)),
         }
@@ -97,32 +100,67 @@ impl MathCache {
             if let Some(pos) = self.order.iter().position(|k| *k == key) {
                 self.order.remove(pos);
             }
-        } else if self.entries.len() >= self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
+            self.remove_entry(key);
+        }
+        let incoming = entry_bytes(&value);
+        while self.entries.len() >= self.capacity
+            || (self.bytes > 0 && self.bytes + incoming > MAX_CACHE_BYTES)
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.remove_entry(evicted);
+            if self.entries.is_empty() {
+                break;
             }
         }
         self.entries.insert(key, value);
+        self.bytes += incoming;
         self.order.push_back(key);
     }
+
+    fn remove_entry(&mut self, key: CacheKey) {
+        if let Some(removed) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(entry_bytes(&removed));
+        }
+    }
+}
+
+fn entry_bytes(value: &Option<RenderedMath>) -> usize {
+    value.as_ref().map_or(0, |rendered| rendered.rgba.len())
 }
 
 static CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
 const DEFAULT_CACHE_CAPACITY: usize = 256;
+/// Byte budget for cached rasters; large formulas are evicted before this grows.
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LATEX_BYTES: usize = 4_096;
+/// Cap on rasterized pixels per formula. `ratex-render` allows up to 16.7 M
+/// pixels (66 MB of RGBA), which one chat message could turn into an OOM or a
+/// multi-hundred-millisecond main-thread stall, so cap well below that.
+const MAX_RENDER_PIXELS: u64 = 4_000_000;
 
 /// System CJK fonts probed when the host did not set `RATEX_UNICODE_FONT`.
 ///
 /// RaTeX discovers CJK/emoji fallback faces for glyphs missing from KaTeX's
 /// fonts; its built-in probe paths only cover desktop operating systems, so
-/// Android needs one of these to render `\text{中文}` inside formulas.
+/// Android needs one of these to render `\text{中文}` inside formulas. Entries
+/// may carry RaTeX's `path#family` selector: a bare collection path resolves to
+/// face 0, which is the Japanese face of Android's Noto CJK collection.
 const CJK_FONT_CANDIDATES: &[&str] = &[
+    "/system/fonts/NotoSansCJK-Regular.ttc#Noto Sans CJK SC",
+    "/system/fonts/NotoSansCJK-VF.otf.ttc#Noto Sans CJK SC",
+    "/system/fonts/NotoSansCJK-wght-400-900.otf.ttc#Noto Sans CJK SC",
     "/system/fonts/NotoSansSC-Regular.otf",
     "/system/fonts/NotoSansHans-Regular.otf",
     "/system/fonts/NotoSansSC-Regular.ttf",
-    "/system/fonts/NotoSansCJK-Regular.ttc",
     "/system/fonts/DroidSansFallback.ttf",
 ];
+
+/// Candidate specs probed for the CJK fallback, in priority order.
+fn unicode_font_candidates() -> &'static [&'static str] {
+    CJK_FONT_CANDIDATES
+}
 
 fn cache() -> &'static Mutex<MathCache> {
     CACHE.get_or_init(|| Mutex::new(MathCache::new(DEFAULT_CACHE_CAPACITY)))
@@ -133,6 +171,9 @@ fn cache() -> &'static Mutex<MathCache> {
 pub fn warm_up() {
     configure_unicode_font();
     let _ = render_math("x", MathRenderOptions::default());
+    // `x` never misses a glyph, so also render CJK text to initialize the
+    // unicode fallback instead of paying that cost on the first 中文 formula.
+    let _ = render_math(r"\text{中}", MathRenderOptions::default());
 }
 
 /// Typesets and rasterizes a LaTeX math expression into premultiplied RGBA8888.
@@ -200,6 +241,11 @@ fn render_uncached(
         return None;
     }
 
+    let pixel_estimate = estimated_pixels(&display_list, font_size_pt, scale);
+    if pixel_estimate > MAX_RENDER_PIXELS {
+        return None;
+    }
+
     // Display formulas get breathing room so tall radicals are not clipped;
     // inline formulas keep a sub-pixel margin to stay on the text baseline.
     let padding_pt = if display_mode { 2.0 } else { 0.5 };
@@ -249,10 +295,28 @@ fn baseline_metrics(
     let fraction = if height_px == 0 {
         0.78
     } else {
-        (baseline_px / f64::from(height_px)).clamp(0.05, 0.99) as f32
+        let fraction = baseline_px / f64::from(height_px);
+        if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0) as f32
+        } else {
+            0.78
+        }
     };
     let descent_pt = (display_list.depth.max(0.0) * f64::from(font_size_pt)) as f32;
     (descent_pt, fraction)
+}
+
+/// Upper bound for the raster size `ratex-render` will allocate for `list`.
+fn estimated_pixels(display_list: &ratex_types::DisplayList, font_size_pt: f32, scale: f32) -> u64 {
+    let em_px = f64::from(font_size_pt) * f64::from(scale);
+    let pad_px = 2.0 * f64::from(scale);
+    let width = (display_list.width.max(0.0) * em_px + 2.0 * pad_px).ceil();
+    let height = ((display_list.height.max(0.0) + display_list.depth.max(0.0)) * em_px
+        + 2.0 * pad_px)
+        .ceil();
+    let width = width.clamp(0.0, u64::MAX as f64) as u64;
+    let height = height.clamp(0.0, u64::MAX as f64) as u64;
+    width.saturating_mul(height)
 }
 
 /// Decodes `ratex-render`'s RGBA8 PNG into straight-alpha pixels.
@@ -262,7 +326,11 @@ fn baseline_metrics(
 fn decode_rgba_png(source: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(source));
     let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.info();
+    if u64::from(info.width) * u64::from(info.height) > MAX_RENDER_PIXELS {
+        return None;
+    }
+    let mut buffer = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buffer).ok()?;
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
         return None;
@@ -283,7 +351,12 @@ fn premultiply_rgba(pixels: &mut [u8]) {
 }
 
 /// Points RaTeX's CJK fallback at a system font when the host has not chosen
-/// one. Runs once; a later `RATEX_UNICODE_FONT` set by the host always wins.
+/// one. Runs once per process.
+///
+/// RaTeX resolves the fallback on its first lookup and caches it, so a host
+/// value only wins if it is set before the first render. This also mutates the
+/// process environment, so it must not run concurrently with other environment
+/// users; Android calls [`warm_up`] during startup for that reason.
 fn configure_unicode_font() {
     static CONFIGURED: OnceLock<()> = OnceLock::new();
     CONFIGURED.get_or_init(|| {
@@ -292,12 +365,17 @@ fn configure_unicode_font() {
         }
         let Some(path) = CJK_FONT_CANDIDATES
             .iter()
-            .find(|path| std::path::Path::new(path).is_file())
+            .find(|spec| std::path::Path::new(candidate_path(spec)).is_file())
         else {
             return;
         };
         std::env::set_var("RATEX_UNICODE_FONT", path);
     });
+}
+
+/// Splits RaTeX's `path#family` font spec into the filesystem path.
+fn candidate_path(spec: &str) -> &str {
+    spec.split('#').next().unwrap_or(spec)
 }
 
 #[cfg(test)]
@@ -522,15 +600,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a system font with CJK glyphs"]
     fn cjk_text_uses_unicode_fallback_when_available() {
-        if ratex_unicode_font::load_unicode_font_data().is_none() {
-            eprintln!("skipping CJK fallback assertion: no system Unicode font");
-            return;
-        }
         let rendered = render_math(r"\text{速度} = \frac{s}{t}", MathRenderOptions::default())
             .expect("renders");
         assert!(rendered.width_px > 0);
         assert!(rendered.rgba.chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn oversized_single_rule_returns_none() {
+        // `\rule` can request a huge square from a 17-byte formula; the size
+        // estimate must reject it before the raster is allocated.
+        let rendered = render_math(
+            r"\rule{60em}{60em}",
+            MathRenderOptions {
+                font_size_pt: 17.0,
+                scale: 3.0,
+                color_rgba: 0x111827FF,
+                display_mode: false,
+            },
+        );
+        assert!(rendered.is_none());
+    }
+
+    #[test]
+    fn cjk_candidates_use_family_selectors_for_collections() {
+        let candidates = unicode_font_candidates();
+        assert!(!candidates.is_empty());
+        for spec in candidates {
+            assert!(!spec.is_empty());
+            assert!(candidate_path(spec).starts_with("/system/fonts/"));
+        }
+        // Android's Noto CJK collection orders Japanese first, so the probe
+        // must select the Simplified Chinese family explicitly.
+        assert!(
+            candidates
+                .iter()
+                .any(|spec| spec.contains("#Noto Sans CJK SC")),
+            "expected a family-selected CJK collection candidate"
+        );
+        // Variable-font builds ship different file names than the static TTC.
+        assert!(candidates
+            .iter()
+            .any(|spec| spec.contains("NotoSansCJK-VF.otf.ttc")));
+    }
+
+    #[test]
+    fn cache_evicts_by_byte_budget() {
+        let key = |hash: u64| CacheKey {
+            latex_hash: hash,
+            latex_len: 1,
+            font_size_bits: 17.0_f32.to_bits(),
+            scale_bits: 3.0_f32.to_bits(),
+            color_rgba: 0x111827FF,
+            display_mode: false,
+        };
+        let big = |len: usize| {
+            Some(RenderedMath {
+                width_px: 1,
+                height_px: 1,
+                descent_pt: 0.0,
+                baseline_fraction: 0.5,
+                rgba: vec![0; len],
+            })
+        };
+        let mut cache = MathCache::new(4);
+        cache.insert(key(1), big(MAX_CACHE_BYTES / 2));
+        cache.insert(key(2), big(MAX_CACHE_BYTES / 2));
+        // A third half-budget raster overflows the budget, so key(1) goes.
+        cache.insert(key(3), big(MAX_CACHE_BYTES / 2));
+        assert!(cache.get(key(1)).is_none());
+        assert!(cache.get(key(2)).is_some());
+        assert!(cache.get(key(3)).is_some());
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
     }
 
     #[test]

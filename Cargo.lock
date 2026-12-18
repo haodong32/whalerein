@@ -5503,7 +5503,7 @@ dependencies = [
 name = "stream-markdown-math"
 version = "0.1.0"
 dependencies = [
- "png 0.18.1",
+ "png 0.17.16",
  "ratex-layout",
  "ratex-parser",
  "ratex-render",

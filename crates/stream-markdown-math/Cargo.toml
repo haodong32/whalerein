@@ -18,7 +18,7 @@ ratex-render = { version = "0.1.16", default-features = false, features = ["embe
 ratex-types = "0.1.16"
 # `ratex-render` only exposes PNG output; the FFI contract is premultiplied
 # RGBA8888, so decode the PNG instead of reimplementing its rasterizer.
-png = "0.18"
+png = "0.17"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
