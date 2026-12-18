@@ -99,6 +99,9 @@ targets:
               exit 1
             fi
           done
+          # SwiftPM ships the resource bundle with its own seal that covers the
+          # deleted files; drop it so nothing validates a stale envelope.
+          rm -rf "${bundle%/mathFonts.bundle}/_CodeSignature"
 
   WhaleReinMobile:
     templates: [iOS]

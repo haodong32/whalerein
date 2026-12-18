@@ -15,11 +15,12 @@ previews, and UI/unit tests.
 
 ## Math fonts
 
-SwiftMath ships twelve math fonts and the app renders with the package's default
-(`latinmodern-math`) only. The `WhaleRein` target's post-build script in
-`project.yml` deletes the other eleven font/plist pairs from
-`SwiftMath_SwiftMath.bundle`, which keeps the installed app about 6.5 MB
-smaller. `WhaleReinTests/MathFontSourceScanTests.swift` fails if app sources ever
+SwiftMath ships twelve math fonts and the app renders only with the package's
+default (`MathImage` uses `MathFont.latinModernFont`, i.e. `latinmodern-math`).
+The `WhaleRein` target's post-build script in `project.yml` deletes the other
+eleven font/plist pairs from `SwiftMath_SwiftMath.bundle` (and the package's
+now-stale nested signature) before the app is signed, which keeps the installed
+app about 6.5 MB smaller. `WhaleReinTests/MathFontSourceScanTests.swift` fails if app sources ever
 reference another SwiftMath font, so selecting one requires updating the
 keep-list, the test and this note together.
 
