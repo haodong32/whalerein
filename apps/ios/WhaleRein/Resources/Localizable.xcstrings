@@ -1824,6 +1824,23 @@
         }
       }
     },
+    "conversation.windowCapped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Earlier messages are no longer loaded to keep the conversation within its memory budget."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "为控制内存占用，已停止加载更早的消息。"
+          }
+        }
+      }
+    },
     "conversation.loadingEarlier" : {
       "extractionState" : "manual",
       "localizations" : {

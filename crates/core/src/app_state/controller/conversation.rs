@@ -401,6 +401,12 @@ impl AppController {
         let (session, generation) = self.session_scope()?;
         let continuation = {
             let state = self.shared.state.lock().expect("app state");
+            if state.conversation.history_window_capped() {
+                // The window is at its memory budget; requesting another page
+                // would either be refused or splice a gap across the trimmed
+                // head. Reopening the conversation restores paging.
+                return Ok(());
+            }
             state.conversation.history_continuation()
         };
         self.shared
