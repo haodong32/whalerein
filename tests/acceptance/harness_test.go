@@ -206,7 +206,9 @@ func (c *wsClient) request(t *testing.T, frame wireFrame) error {
 	c.waiters[frame.MessageID] = waiter
 	c.waitersMu.Unlock()
 	if err := c.writeFrame(frame); err != nil {
-		t.Fatalf("write frame: %v", err)
+		// Callers decide what a lost write means: a normal test fails, while the
+		// shutdown journey treats the server closing on purpose as teardown.
+		return fmt.Errorf("write frame: %w", err)
 	}
 	select {
 	case response := <-waiter:
@@ -274,11 +276,22 @@ func (c *wsClient) nextCorrelated(t *testing.T, prefix, correlation string, time
 // reply lanes of the durable command lane.
 func (c *wsClient) ensureRequestLanes(t *testing.T, hostID, deviceID string) {
 	t.Helper()
+	if err := c.subscribeRequestLanes(t, hostID, deviceID); err != nil {
+		t.Fatalf("%v", err)
+	}
+}
+
+// subscribeRequestLanes is ensureRequestLanes without test failure. Journeys
+// that drive a live client through a deliberate shutdown expect the subscribe
+// acknowledgement to be lost, and must stop polling instead of failing.
+func (c *wsClient) subscribeRequestLanes(t *testing.T, hostID, deviceID string) error {
+	t.Helper()
 	for _, lane := range []string{"receipt", "state", "heartbeat-ack"} {
 		if err := c.subscribe(t, deviceChannel(hostID, deviceID, lane)); err != nil {
-			t.Fatalf("subscribe %s lane: %v", lane, err)
+			return fmt.Errorf("subscribe %s lane: %w", lane, err)
 		}
 	}
+	return nil
 }
 
 // submitCommandWS publishes a durable command over the WebSocket request lane
@@ -320,19 +333,33 @@ func (c *wsClient) readRequestWS(t *testing.T, hostID, deviceID, requestID strin
 // readRequestWSWithin is readRequestWS with an explicit reply deadline.
 func (c *wsClient) readRequestWSWithin(t *testing.T, hostID, deviceID, requestID string, timeout time.Duration) (*whalereinv1.RequestState, uint32) {
 	t.Helper()
-	c.ensureRequestLanes(t, hostID, deviceID)
+	state, code, err := c.readRequestTolerant(t, hostID, deviceID, requestID, timeout)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	return state, code
+}
+
+// readRequestTolerant is readRequestWSWithin that reports a lost connection
+// instead of failing the test, so a caller driving a deliberate server
+// shutdown can treat the teardown as the poll loop's stop condition.
+func (c *wsClient) readRequestTolerant(t *testing.T, hostID, deviceID, requestID string, timeout time.Duration) (*whalereinv1.RequestState, uint32, error) {
+	t.Helper()
+	if err := c.subscribeRequestLanes(t, hostID, deviceID); err != nil {
+		return nil, 0, err
+	}
 	if err := c.publishWithCorrelation(t, deviceChannel(hostID, deviceID, "read"), requestID, nil); err != nil {
-		t.Fatalf("publish read: %v", err)
+		return nil, 0, fmt.Errorf("publish read: %w", err)
 	}
 	reply, ok := c.nextCorrelated(t, deviceChannel(hostID, deviceID, "state"), requestID, timeout)
 	if !ok {
-		return nil, 0
+		return nil, 0, nil
 	}
 	state := &whalereinv1.RequestState{}
 	if err := proto.Unmarshal(reply.Body, state); err != nil {
-		t.Fatalf("decode request state: %v", err)
+		return nil, 0, fmt.Errorf("decode request state: %w", err)
 	}
-	return state, reply.ErrorCode
+	return state, reply.ErrorCode, nil
 }
 
 func hostChannel(hostID, suffix string) string {
