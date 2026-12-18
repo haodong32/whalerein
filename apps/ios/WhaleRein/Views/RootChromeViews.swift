@@ -99,12 +99,18 @@ struct ConversationRootPlaceholderView: View {
                 ContentUnavailableView {
                     Label(L10n.conversationNoHostsTitle.key, systemImage: "desktopcomputer")
                 } description: {
-                    Text(L10n.hostsEmpty.key)
+                    Text(
+                        app.activeInstance?.isStandalone == true
+                            ? L10n.hostsEmpty.key
+                            : L10n.hostsEmptyCloud.key
+                    )
                 } actions: {
-                    Button(L10n.hostsAdd.key) {
-                        app.openManualPairing()
+                    if app.activeInstance?.isStandalone == true {
+                        Button(L10n.hostsAdd.key) {
+                            app.openManualPairing()
+                        }
+                        .accessibilityIdentifier("conversation.addHost")
                     }
-                    .accessibilityIdentifier("conversation.addHost")
 
                     Button(L10n.commonRetry.key) {
                         Task { await app.bootstrapConversation() }

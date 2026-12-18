@@ -37,6 +37,7 @@ import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.Outcome
+import kotlinx.coroutines.CompletableDeferred
 
 class FakeClock(
     var nowMillis: Long = 1_000_000L,
@@ -182,6 +183,8 @@ class FakeProfilePort : ProfilePort {
         Outcome.Success(ProfileValidation.Valid(it))
     }
     var activationResults: ArrayDeque<Outcome<ProfileActivation>> = ArrayDeque()
+    /** When set, [activate] suspends until the test completes it. */
+    var activateGate: CompletableDeferred<Unit>? = null
     var saveResult: Outcome<Profile>? = null
     var removeResult: Outcome<Unit>? = null
     var storageScopeResult: Outcome<ProfileStorageScope>? = null
@@ -209,6 +212,7 @@ class FakeProfilePort : ProfilePort {
 
     override suspend fun activate(instance: InstanceId): Outcome<ProfileActivation> {
         activationCalls += instance
+        activateGate?.await()
         activationResults.removeFirstOrNull()?.let { return it }
         val target = listedProfiles.firstOrNull { it.instance == instance }
             ?: return Outcome.Failure(CoreFailure("profile_missing", "missing", false))
@@ -249,9 +253,12 @@ class FakeDirectoryPort : DirectoryPort {
     var currentSessionResult: Outcome<CloudSession?> = Outcome.Success(null)
     val connectCalls: MutableList<HostId> = mutableListOf()
     val selectCalls: MutableList<HostId> = mutableListOf()
+    val listInstances: MutableList<InstanceId> = mutableListOf()
 
-    override suspend fun list(instance: InstanceId): Outcome<List<DirectoryHostView>> =
-        listResult ?: Outcome.Success(listedHosts.toList())
+    override suspend fun list(instance: InstanceId): Outcome<List<DirectoryHostView>> {
+        listInstances += instance
+        return listResult ?: Outcome.Success(listedHosts.toList())
+    }
 
     override suspend fun connect(instance: InstanceId, hostId: HostId): Outcome<HostConnection> {
         connectCalls += hostId

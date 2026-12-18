@@ -50,6 +50,7 @@ private func previewSettings(
         setReasoningVisible: { _ in nil },
         setDefaultRunningDelivery: { _ in nil },
         onSignOutCloud: {},
+        isStandalone: true,
         onAddHost: {}
     )
 }
@@ -73,6 +74,7 @@ private func previewSettings(
         setReasoningVisible: { _ in nil },
         setDefaultRunningDelivery: { _ in nil },
         onSignOutCloud: {},
+        isStandalone: true,
         onAddHost: {}
     )
 }

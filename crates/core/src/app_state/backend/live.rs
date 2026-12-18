@@ -140,6 +140,10 @@ fn recovery_signals(core: &Core) -> Vec<RecoverySignal> {
 }
 
 impl CoreBackend for LiveCoreBackend {
+    fn service(&self) -> crate::api::ClientService {
+        self.core.client_config().service
+    }
+
     fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
         Box::pin(async move {
             let status = self.core.status().await?;
@@ -1185,6 +1189,7 @@ mod tests {
         assert!(!shell.paired);
         assert!(!shell.signed_in);
         assert!(shell.hosts.is_empty());
+        assert_eq!(backend.service(), ClientService::Standalone);
 
         assert!(backend.connect_host("host-1").await.is_err());
         backend.disconnect_host("host-1");

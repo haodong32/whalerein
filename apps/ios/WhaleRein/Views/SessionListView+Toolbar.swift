@@ -48,9 +48,11 @@ extension SessionListView {
             }
         }
 
-        Section {
-            Button(action: onAddHost) {
-                Label(L10n.cloudPairSelfHosted.key, systemImage: "qrcode")
+        if let onAddHost {
+            Section {
+                Button(action: onAddHost) {
+                    Label(L10n.cloudPairSelfHosted.key, systemImage: "qrcode")
+                }
             }
         }
     }
