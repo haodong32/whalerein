@@ -389,7 +389,7 @@ fn configure_unicode_font() {
         if std::env::var_os("RATEX_UNICODE_FONT").is_some() {
             return;
         }
-        let Some(path) = CJK_FONT_CANDIDATES
+        let Some(path) = unicode_font_candidates()
             .iter()
             .find(|spec| std::path::Path::new(candidate_path(spec)).is_file())
         else {
