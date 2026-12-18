@@ -297,11 +297,17 @@ pub mod keys {
     }
 }
 
+/// The helpers below are shared by the two encrypted file backends: the Unix
+/// file store (`unix`, always built for tests) and the Windows DPAPI slot
+/// (`keyring` + `windows`). A target that builds neither would see them as
+/// dead code under `clippy -D warnings`, so gate them to their real users.
+#[cfg(any(unix, test, all(feature = "keyring", windows)))]
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(data).into()
 }
 
+#[cfg(any(unix, test, all(feature = "keyring", windows)))]
 fn sha256_hex(data: &[u8]) -> String {
     let digest = sha256_bytes(data);
     let mut encoded = String::with_capacity(digest.len() * 2);
@@ -314,6 +320,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// Durable atomic replace: temp in the same directory, fsync file, rename,
 /// fsync directory. A failure never removes the previous complete document.
+#[cfg(any(unix, test, all(feature = "keyring", windows)))]
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), SecretError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};

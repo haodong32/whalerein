@@ -1244,7 +1244,9 @@ mod tests {
 #[cfg(test)]
 mod harness_tests {
     use super::*;
-    use crate::test_support::{env_lock, keychain_lock, standalone_app, MockApp};
+    #[cfg(target_os = "macos")]
+    use crate::test_support::keychain_lock;
+    use crate::test_support::{env_lock, standalone_app, MockApp};
 
     #[test]
     fn runtime_accessors_explain_a_missing_service() {
