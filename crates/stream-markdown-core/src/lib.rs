@@ -17,7 +17,7 @@ mod stable_id;
 pub mod highlight;
 
 pub use cache::HighlightCacheStats;
-pub use highlight::{CustomHighlighter, DiffHighlighter, LanguageRegistry, TreeSitterLanguageSpec};
+pub use highlight::{CustomHighlighter, DiffHighlighter, LanguageRegistry};
 pub use ir::{
     AlertKind, HighlightKind, HighlightSpan, InlineKind, InlineLink, InlineSpan, InlineStyle,
     MarkdownBlock, MarkdownBlockKind, MarkdownDocument, MarkdownListItem, TableAlignment,
@@ -35,14 +35,6 @@ pub enum StreamMarkdownError {
     /// A language id or alias was empty or already registered by another entry.
     #[error("invalid language registration: {0}")]
     InvalidRegistration(String),
-    /// A tree-sitter highlight configuration could not be compiled.
-    #[error("invalid highlight configuration for {language}: {reason}")]
-    HighlightConfiguration {
-        /// Language id whose configuration failed.
-        language: String,
-        /// Underlying query/compile error.
-        reason: String,
-    },
 }
 
 /// The parse and highlight entry point.

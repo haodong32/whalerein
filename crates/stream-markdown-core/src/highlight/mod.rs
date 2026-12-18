@@ -1,18 +1,25 @@
 //! Pluggable syntax highlighting.
 //!
-//! The kernel never colours anything itself: hosts register tree-sitter
-//! grammars or custom highlighters, and the dispatcher returns semantic spans.
-//! [`LanguageRegistry::with_enabled_features`] is a convenience preset that
-//! registers only the grammars enabled by this build's `lang-*` features.
+//! The kernel never colours anything itself: hosts register highlighters, and
+//! the dispatcher returns semantic spans. [`LanguageRegistry::with_enabled_features`]
+//! is a convenience preset that registers only the lexers enabled by this
+//! build's `lang-*` features; the bundled backend is rubricator, Pygments'
+//! lexers compiled to Rust.
 
 mod diff;
 mod presets;
 mod registry;
 
+#[cfg(feature = "lang-lexer")]
+mod rubricator;
+
 pub use crate::cache::HighlightCacheStats;
 pub use crate::ir::{HighlightKind, HighlightSpan};
 pub use diff::DiffHighlighter;
-pub use registry::{CustomHighlighter, LanguageRegistry, TreeSitterLanguageSpec};
+pub use registry::{CustomHighlighter, LanguageRegistry};
+
+#[cfg(feature = "lang-lexer")]
+pub(crate) use rubricator::RubricatorHighlighter;
 
 use crate::cache::HighlightCache;
 

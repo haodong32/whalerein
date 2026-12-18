@@ -3,7 +3,7 @@ name = "whalerein-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.87"
+rust-version = "1.94"
 description = "WhaleRein client core"
 
 [lib]

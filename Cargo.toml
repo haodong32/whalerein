@@ -21,7 +21,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.94"
 
 [workspace.dependencies]
 whalerein-proto = { path = "proto/v1/bindings/rust" }
