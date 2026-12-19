@@ -9,8 +9,8 @@ pub use http::{
     AccessClient, AccessError, AccessErrorKind, HostDirectoryPreview, RelayObjectStreamError,
 };
 pub use ws::{
-    backoff_delay, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, RequestLaneClient,
-    RequestLaneSlot, WsConnectionEvent, WsSettings,
+    backoff_delay, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, Recycle,
+    RequestLaneClient, RequestLaneSlot, WsConnectionEvent, WsSettings,
 };
 
 #[cfg(test)]

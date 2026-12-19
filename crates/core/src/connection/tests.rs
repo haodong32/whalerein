@@ -274,3 +274,213 @@ async fn a_route_hook_stop_still_clears_the_running_handle() {
     );
     server.abort();
 }
+
+fn query_request(id: &str, ttl: Duration) -> HostRequest {
+    HostRequest {
+        request_id: id.into(),
+        host_id: "host-1".into(),
+        device_id: "device-1".into(),
+        channel_id: "chan-1".into(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + ttl.as_millis() as i64,
+        relay_version: crate::access::transport::RELAY_EPOCH_V6,
+        kind: whalerein_proto::RequestKind::Query as i32,
+        ..Default::default()
+    }
+}
+
+async fn scripted_connection() -> (
+    Arc<HostConnection>,
+    crate::api::test_support::ScriptedWsServer,
+) {
+    let server = crate::api::test_support::ScriptedWsServer::start().await;
+    let settings = WsSettings::parse(&server.url()).expect("settings");
+    let connection = test_connection(settings, "host-1", "device-1", "token");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.wait_ready(&Cancellation::new()),
+    )
+    .await
+    .expect("connection became ready")
+    .expect("ready");
+    (connection, server)
+}
+
+async fn wait_for_connections(server: &crate::api::test_support::ScriptedWsServer, count: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.connections() < count {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {count} connections, got {}",
+            server.connections()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_state(connection: &HostConnection, state: ConnectionState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connection.snapshot().state != state {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {state:?}, got {:?}",
+            connection.snapshot().state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_missed_reply_budget_retires_once_and_the_next_generation_serves() {
+    let (connection, server) = scripted_connection().await;
+    server.ignore_queries(1);
+    let budget = QueryPolicy::Read {
+        attempt_budget: Duration::from_millis(100),
+    };
+    let error = connection
+        .query(
+            &query_request("q-1", Duration::from_secs(2)),
+            &Cancellation::new(),
+            budget,
+        )
+        .await
+        .expect_err("the ignored query must miss its reply budget");
+    assert!(matches!(error, CoreError::Timeout));
+    assert_eq!(connection.snapshot().state, ConnectionState::Reconnecting);
+
+    wait_for_connections(&server, 2).await;
+    wait_for_state(&connection, ConnectionState::Connected).await;
+    let result = connection
+        .query(
+            &query_request("q-2", Duration::from_secs(5)),
+            &Cancellation::new(),
+            budget,
+        )
+        .await
+        .expect("the replacement generation serves a new query");
+    assert_eq!(result.request_id, "q-2");
+    assert_eq!(server.connections(), 2);
+    assert_eq!(server.seen_queries(), 2);
+}
+
+#[tokio::test]
+async fn a_reply_inside_the_budget_does_not_retire_the_generation() {
+    let (connection, server) = scripted_connection().await;
+    server.query_delay(Duration::from_millis(50));
+    let result = connection
+        .query(
+            &query_request("q-1", Duration::from_secs(2)),
+            &Cancellation::new(),
+            QueryPolicy::Read {
+                attempt_budget: Duration::from_millis(500),
+            },
+        )
+        .await
+        .expect("the delayed reply is inside the budget");
+    assert_eq!(result.request_id, "q-1");
+    assert_eq!(server.connections(), 1);
+    assert_eq!(connection.snapshot().state, ConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn a_deadline_truncated_read_does_not_retire_the_generation() {
+    let (connection, server) = scripted_connection().await;
+    server.ignore_queries(1);
+    let error = connection
+        .query(
+            &query_request("q-1", Duration::from_millis(80)),
+            &Cancellation::new(),
+            QueryPolicy::Read {
+                attempt_budget: Duration::from_secs(1),
+            },
+        )
+        .await
+        .expect_err("the final short attempt still times out");
+    assert!(matches!(error, CoreError::Timeout));
+    assert_eq!(server.connections(), 1);
+    assert_eq!(connection.snapshot().state, ConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn a_caller_deadline_policy_never_retires_the_generation() {
+    let (connection, server) = scripted_connection().await;
+    server.ignore_queries(1);
+    let error = connection
+        .query(
+            &query_request("q-1", Duration::from_millis(100)),
+            &Cancellation::new(),
+            QueryPolicy::CallerDeadline,
+        )
+        .await
+        .expect_err("the wait deadline expires");
+    assert!(matches!(error, CoreError::Timeout));
+    assert_eq!(server.connections(), 1);
+    assert_eq!(connection.snapshot().state, ConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn concurrent_budget_misses_retire_the_generation_once() {
+    let (connection, server) = scripted_connection().await;
+    server.ignore_queries(3);
+    let budget = QueryPolicy::Read {
+        attempt_budget: Duration::from_millis(100),
+    };
+    let mut tasks = Vec::new();
+    for index in 0..3 {
+        let connection = connection.clone();
+        tasks.push(tokio::spawn(async move {
+            connection
+                .query(
+                    &query_request(&format!("q-{index}"), Duration::from_secs(2)),
+                    &Cancellation::new(),
+                    budget,
+                )
+                .await
+        }));
+    }
+    for task in tasks {
+        assert!(task.await.expect("join").is_err());
+    }
+    wait_for_connections(&server, 2).await;
+    wait_for_state(&connection, ConnectionState::Connected).await;
+    assert_eq!(server.connections(), 2);
+}
+
+#[tokio::test]
+async fn a_late_recycle_for_an_older_generation_is_ignored() {
+    let (connection, server) = scripted_connection().await;
+    let generation = connection.generation();
+    connection.recycle_for(generation.saturating_sub(1), "reply_timeout");
+    assert_eq!(connection.snapshot().state, ConnectionState::Connected);
+    assert_eq!(server.connections(), 1);
+
+    connection.recycle_for(generation, "reply_timeout");
+    assert_eq!(connection.snapshot().state, ConnectionState::Reconnecting);
+    wait_for_connections(&server, 2).await;
+    wait_for_state(&connection, ConnectionState::Connected).await;
+}
+
+#[tokio::test]
+async fn a_request_lane_transport_failure_reports_its_generation_for_recycling() {
+    let (connection, server) = scripted_connection().await;
+    server.close_on_command();
+    let lane = connection.request_lane().expect("request lane");
+    assert!(lane.is_ready());
+    let request = HostRequest {
+        request_id: "req-1".into(),
+        command_id: "cmd-1".into(),
+        host_id: "host-1".into(),
+        device_id: "device-1".into(),
+        channel_id: "chan-1".into(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
+        relay_version: crate::access::transport::RELAY_EPOCH_V6,
+        kind: whalerein_proto::RequestKind::Command as i32,
+        ..Default::default()
+    };
+    let error = lane
+        .submit(&request)
+        .await
+        .expect_err("the peer closed before a receipt");
+    assert!(error.is_retryable_transport());
+    wait_for_connections(&server, 2).await;
+    wait_for_state(&connection, ConnectionState::Connected).await;
+}
