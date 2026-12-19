@@ -572,6 +572,27 @@ impl SessionManagementStore {
         }
     }
 
+    /// Confirm a selection receipt and fence out session-model reads that
+    /// started before it.
+    ///
+    /// Applying the receipt and advancing the session-model read generation
+    /// must be one transaction: a passive read already in flight when the
+    /// selection commits is then rejected instead of overwriting the
+    /// authoritative read-back that follows. Returns the token that read-back
+    /// must use, or `None` when the selection was superseded or the scope
+    /// switched and no read-back should run.
+    pub(crate) fn confirm_selection(
+        &mut self,
+        selection: OpToken,
+        handle: &CommandHandle,
+    ) -> Option<OpToken> {
+        if !self.selection_fence.accepts(selection) {
+            return None;
+        }
+        self.apply_selection_receipt(selection, handle);
+        Some(self.prepare_session_model_read())
+    }
+
     pub(crate) fn fail_selection(&mut self, token: OpToken, error: AppError) {
         if !self.selection_fence.accepts(token) {
             return;
@@ -1290,6 +1311,130 @@ mod tests {
         assert!(selection.default_persistence_confirmed);
         assert!(selection.submitted);
         assert!(selection.command.expect("command").command_id.is_some());
+    }
+
+    fn session_model(next: ModelChoice) -> SessionModel {
+        SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: None,
+            default_is_fallback: false,
+            next: Some(next),
+            pending_known: true,
+        }
+    }
+
+    fn selection_handle() -> CommandHandle {
+        let mut command = handle(OnlineStatus::Succeeded, None);
+        command.command_id = "cmd-selection".into();
+        command.model_selection = Some(ModelSelectionReceipt {
+            selected: Some(choice()),
+            effect_scope: "session".into(),
+            default_persistence: "persisted".into(),
+        });
+        command
+    }
+
+    #[test]
+    fn confirm_selection_fences_a_passive_model_read_started_while_selecting() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.seed_catalog(catalog());
+        let selection_gen = store.begin_selection(&choice(), true);
+        // A catalog load starts a passive read while the selection is in flight.
+        let passive_read = store.prepare_session_model_read();
+        let read_back = store
+            .confirm_selection(selection_gen, &selection_handle())
+            .expect("selection is current");
+        store.apply_session_model(read_back, session_model(choice()));
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.selection.status, MutationStatus::Confirmed);
+        assert_eq!(
+            snapshot
+                .session_model
+                .as_ref()
+                .and_then(|model| model.next.as_ref())
+                .and_then(|next| next.effort.as_deref()),
+            Some("high")
+        );
+        assert_eq!(
+            snapshot
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.effective.as_ref())
+                .and_then(|effective| effective.effort.as_deref()),
+            Some("high")
+        );
+
+        // The read started before confirmation must not overwrite the read-back.
+        let stale_choice = ModelChoice {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: Some("low".into()),
+        };
+        store.apply_session_model(passive_read, session_model(stale_choice));
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot
+                .session_model
+                .as_ref()
+                .and_then(|model| model.next.as_ref())
+                .and_then(|next| next.effort.as_deref()),
+            Some("high")
+        );
+        assert_eq!(
+            snapshot
+                .effective_model
+                .as_ref()
+                .and_then(|effective| effective.effort.as_deref()),
+            Some("high")
+        );
+        assert_eq!(
+            snapshot
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.effective.as_ref())
+                .and_then(|effective| effective.effort.as_deref()),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn confirm_selection_returns_none_when_superseded_or_scope_changed() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        store.seed_catalog(catalog());
+        let first = store.begin_selection(&choice(), true);
+        let second = store.begin_selection(&choice(), true);
+        assert!(store
+            .confirm_selection(first, &selection_handle())
+            .is_none());
+        assert_eq!(
+            store.snapshot().selection.status,
+            MutationStatus::Submitting,
+            "a superseded selection must not project its receipt"
+        );
+        assert!(store
+            .confirm_selection(second, &selection_handle())
+            .is_some());
+        assert_eq!(store.snapshot().selection.status, MutationStatus::Confirmed);
+
+        let before_switch = store.begin_selection(&choice(), true);
+        store.set_scope("host-b", Some("s2"));
+        assert!(store
+            .confirm_selection(before_switch, &selection_handle())
+            .is_none());
+        assert_eq!(store.snapshot().selection.status, MutationStatus::Idle);
+
+        // Returning to the original scope mints new fences; the old token stays dead.
+        let across_round_trip = store.begin_selection(&choice(), true);
+        store.set_scope("host-a", Some("s1"));
+        assert!(store
+            .confirm_selection(across_round_trip, &selection_handle())
+            .is_none());
+        assert_eq!(store.snapshot().selection.status, MutationStatus::Idle);
+        assert!(store.snapshot().session_model.is_none());
     }
 
     #[test]
