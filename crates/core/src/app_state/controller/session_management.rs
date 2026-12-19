@@ -5,15 +5,17 @@ use super::*;
 impl AppController {
     pub(super) async fn load_model_catalog(&self) -> AppResult<()> {
         let session = self.session()?;
-        let (token, catalog_generation, model_generation) = self.shared.mutate_mut(|state| {
+        let Some((token, catalog_generation, model_generation)) = self.shared.mutate_mut(|state| {
+            if !state.session_management.is_active_session(&session) {
+                return None;
+            }
             let token = state.identity_scope();
-            state
-                .session_management
-                .set_scope(&session.host_id, Some(&session.session_id));
             let catalog_generation = state.session_management.begin_catalog();
             let model_generation = state.session_management.prepare_session_model_read();
-            (token, catalog_generation, model_generation)
-        });
+            Some((token, catalog_generation, model_generation))
+        }) else {
+            return Ok(());
+        };
         let key = session.key();
         match self.shared.backend.load_model_catalog(&key).await {
             Ok(catalog) => {
@@ -49,28 +51,45 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model(&self, session: &SessionRef) -> AppResult<()> {
-        let (token, generation) = self.shared.mutate_mut(|state| {
+        let (token, generation, active) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
-            state
-                .session_management
-                .set_scope(&session.host_id, Some(&session.session_id));
-            (token, state.session_management.begin_session_model())
+            let active = state.session_management.is_active_session(session);
+            let generation = if active {
+                state.session_management.begin_session_model()
+            } else {
+                state
+                    .session_management
+                    .begin_inspection_session_model(session)
+            };
+            (token, generation, active)
         });
         match self.shared.backend.read_session_model(&session.key()).await {
             Ok(model) => {
                 self.shared.commit(&token, |state| {
-                    state
-                        .session_management
-                        .apply_session_model(generation, model)
+                    if active {
+                        state
+                            .session_management
+                            .apply_session_model(generation, model)
+                    } else {
+                        state
+                            .session_management
+                            .apply_inspection_session_model(generation, model)
+                    }
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared.commit(&token, |state| {
-                    state
-                        .session_management
-                        .fail_session_model(generation, error.clone())
+                    if active {
+                        state
+                            .session_management
+                            .fail_session_model(generation, error.clone())
+                    } else {
+                        state
+                            .session_management
+                            .fail_inspection_session_model(generation, error.clone())
+                    }
                 });
                 Err(error)
             }
@@ -200,14 +219,19 @@ impl AppController {
         host_id: &str,
         instance_id: Option<&str>,
     ) -> AppResult<()> {
-        let (token, generation) = self.shared.mutate_mut(|state| {
+        let Some((token, generation)) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
-            // The action reads a Host catalog, not a session catalog. Rebind the
-            // scope even when the open session belongs to the same Host so its
-            // passive model and selection cannot stand in for a new session.
+            if state.session_management.has_active_session() {
+                return None;
+            }
+            // The action reads a Host catalog, not a session catalog. It may
+            // define the host-level projection only while no conversation is
+            // open; an open conversation always keeps its active scope.
             state.session_management.set_scope(host_id, None);
-            (token, state.session_management.begin_catalog())
-        });
+            Some((token, state.session_management.begin_catalog()))
+        }) else {
+            return Ok(());
+        };
         match self
             .shared
             .backend
@@ -233,12 +257,15 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model_catalog(&self, session: &SessionRef) -> AppResult<()> {
-        let (token, generation) = self.shared.mutate_mut(|state| {
+        let (token, generation, active) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
-            state
-                .session_management
-                .set_scope(&session.host_id, Some(&session.session_id));
-            (token, state.session_management.begin_catalog())
+            let active = state.session_management.is_active_session(session);
+            let generation = if active {
+                state.session_management.begin_catalog()
+            } else {
+                state.session_management.begin_inspection_catalog(session)
+            };
+            (token, generation, active)
         });
         match self
             .shared
@@ -248,16 +275,28 @@ impl AppController {
         {
             Ok(catalog) => {
                 self.shared.commit(&token, |state| {
-                    state.session_management.apply_catalog(generation, catalog)
+                    if active {
+                        state.session_management.apply_catalog(generation, catalog)
+                    } else {
+                        state
+                            .session_management
+                            .apply_inspection_catalog(generation, catalog)
+                    }
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared.commit(&token, |state| {
-                    state
-                        .session_management
-                        .fail_catalog(generation, error.clone())
+                    if active {
+                        state
+                            .session_management
+                            .fail_catalog(generation, error.clone())
+                    } else {
+                        state
+                            .session_management
+                            .fail_inspection_catalog(generation, error.clone())
+                    }
                 });
                 Err(error)
             }
@@ -287,21 +326,41 @@ impl AppController {
             model: model.to_owned(),
             effort: effort.map(str::to_owned),
         };
-        let contained = {
-            let state = self.shared.state.lock().expect("app state");
-            state.session_management.contains(&choice)
-        };
-        if !contained {
-            self.shared.update(|state| {
-                state.session_management.begin_selection(&choice, false);
-            });
-            return Err(AppError::new(ErrorCode::StaleCatalog));
-        }
-        let (token, selection_generation) = self.shared.mutate_mut(|state| {
+        // The active conversation and a non-active inspected session use
+        // separate projection slots; both share the same catalog/selection
+        // rules and the same identity fence.
+        let (started, active) = self.shared.mutate_mut(|state| {
+            let active = state.session_management.is_active_session(session);
+            let contained = if active {
+                state.session_management.contains(&choice)
+            } else {
+                state
+                    .session_management
+                    .inspection_contains(session, &choice)
+            };
+            if !contained {
+                if active {
+                    state.session_management.begin_selection(&choice, false);
+                } else {
+                    let _ = state
+                        .session_management
+                        .begin_inspection_selection(session, &choice, false);
+                }
+                return (None, active);
+            }
             let token = state.identity_scope();
-            let selection_generation = state.session_management.begin_selection(&choice, true);
-            (token, selection_generation)
+            let selection_generation = if active {
+                state.session_management.begin_selection(&choice, true)
+            } else {
+                state
+                    .session_management
+                    .begin_inspection_selection(session, &choice, true)
+            };
+            (Some((token, selection_generation)), active)
         });
+        let Some((token, selection_generation)) = started else {
+            return Err(AppError::new(ErrorCode::StaleCatalog));
+        };
         match self
             .shared
             .backend
@@ -309,15 +368,50 @@ impl AppController {
             .await
         {
             Ok(handle) => {
+                if let Some(error) = super::conversation::command_handle_failure(&handle) {
+                    self.shared.commit(&token, |state| {
+                        if active {
+                            state
+                                .session_management
+                                .fail_selection(selection_generation, error.clone())
+                        } else {
+                            state
+                                .session_management
+                                .fail_inspection_selection(selection_generation, error.clone())
+                        }
+                    });
+                    return Err(error);
+                }
+                if handle.model_selection.is_none() {
+                    let error = AppError::new(ErrorCode::UnknownResult);
+                    self.shared.commit(&token, |state| {
+                        if active {
+                            state
+                                .session_management
+                                .fail_selection(selection_generation, error.clone())
+                        } else {
+                            state
+                                .session_management
+                                .fail_inspection_selection(selection_generation, error.clone())
+                        }
+                    });
+                    return Err(error);
+                }
                 // Commit the receipt and open the read-back generation in one
                 // transaction so a passive model read started while the
                 // selection was in flight cannot overwrite the read-back.
                 let Some(model_generation) = self
                     .shared
                     .commit(&token, |state| {
-                        state
-                            .session_management
-                            .confirm_selection(selection_generation, &handle)
+                        if active {
+                            state
+                                .session_management
+                                .confirm_selection(selection_generation, &handle)
+                        } else {
+                            state
+                                .session_management
+                                .confirm_inspection_selection(selection_generation, &handle)
+                        }
                     })
                     .flatten()
                 else {
@@ -325,9 +419,15 @@ impl AppController {
                 };
                 if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
                     self.shared.commit(&token, |state| {
-                        state
-                            .session_management
-                            .apply_session_model(model_generation, model)
+                        if active {
+                            state
+                                .session_management
+                                .apply_session_model(model_generation, model)
+                        } else {
+                            state
+                                .session_management
+                                .apply_inspection_session_model(model_generation, model)
+                        }
                     });
                 }
                 Ok(())
@@ -335,9 +435,15 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared.commit(&token, |state| {
-                    state
-                        .session_management
-                        .fail_selection(selection_generation, error.clone())
+                    if active {
+                        state
+                            .session_management
+                            .fail_selection(selection_generation, error.clone())
+                    } else {
+                        state
+                            .session_management
+                            .fail_inspection_selection(selection_generation, error.clone())
+                    }
                 });
                 Err(error)
             }
@@ -353,8 +459,7 @@ impl AppController {
         let created_cwd = request.cwd.clone();
         let (token, generation) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
-            state.session_management.set_scope(host_id, None);
-            (token, state.session_management.begin_create())
+            (token, state.session_management.begin_create(host_id))
         });
         let input = CreateSessionInput {
             cwd: request.cwd,
@@ -395,10 +500,10 @@ impl AppController {
     pub(super) async fn fork_session_at(&self, session: &SessionRef) -> AppResult<()> {
         let (token, generation) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
-            state
-                .session_management
-                .set_scope(&session.host_id, Some(&session.session_id));
-            (token, state.session_management.begin_fork())
+            // A fork mutates the target session; it does not change what the
+            // user is inspecting. Keep the management scope on the open or
+            // attached session and retain the confirmed child independently.
+            (token, state.session_management.begin_fork(&session.host_id))
         });
         match self.shared.backend.fork_session(&session.key()).await {
             Ok(outcome) => {

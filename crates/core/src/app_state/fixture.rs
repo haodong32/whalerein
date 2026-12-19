@@ -230,6 +230,48 @@ pub struct FixtureSpec {
     /// Seed a verified Cloud account with the fixture's current app session.
     #[serde(default)]
     pub cloud_signed_in: bool,
+    /// The fixture Host reports the device as revoked when sessions load.
+    #[serde(default)]
+    pub session_list_revoked: bool,
+    /// The fixture Host reports the device as revoked when history is observed.
+    #[serde(default)]
+    pub session_history_revoked: bool,
+    /// The fixture Host reports the device as revoked when session details load.
+    #[serde(default)]
+    pub session_details_revoked: bool,
+    /// The fixture Host reports the device as revoked when a draft is loaded.
+    #[serde(default)]
+    pub draft_revoked: bool,
+    /// The fixture Host reports the device as revoked when Cloud sign-in is cancelled.
+    #[serde(default)]
+    pub cloud_auth_cancel_revoked: bool,
+    /// The fixture Host reports the device as revoked when reading the Cloud directory.
+    #[serde(default)]
+    pub cloud_directory_revoked: bool,
+    /// The fixture Host reports the device as revoked when creating a session.
+    #[serde(default)]
+    pub create_revoked: bool,
+    /// The fixture Host reports the device as revoked when selecting a default host.
+    #[serde(default)]
+    pub default_host_revoked: bool,
+    /// The fixture Host reports the device as revoked when revoking the device.
+    #[serde(default)]
+    pub revoke_device_revoked: bool,
+    /// The fixture Host reports the device as revoked when loading the shell.
+    #[serde(default)]
+    pub shell_revoked: bool,
+    /// The fixture Host reports the device as revoked when loading diagnostics.
+    #[serde(default)]
+    pub diagnostics_revoked: bool,
+    /// The fixture Host reports the device as revoked when starting the host monitor.
+    #[serde(default)]
+    pub host_monitor_revoked: bool,
+    /// The fixture Host reports the device as revoked when accepting a send.
+    #[serde(default)]
+    pub send_revoked: bool,
+    /// The local forget-device operation fails.
+    #[serde(default)]
+    pub forget_device_failure: bool,
     /// Cloud computer directory, when the fixture seeds a signed-in account.
     #[serde(default)]
     pub cloud_directory: Vec<CloudDirectoryHostEntry>,
@@ -240,6 +282,9 @@ pub struct FixtureSpec {
     /// Fail the pairing attempt before a prompt is published.
     #[serde(default)]
     pub pairing_fails: bool,
+    /// The fixture Host reports the device as revoked while pairing.
+    #[serde(default)]
+    pub pairing_revoked: bool,
     /// Never publish a pairing prompt, exercising the prompt window.
     #[serde(default)]
     pub pairing_silent: bool,
@@ -499,6 +544,11 @@ impl AppController {
             paged_history: spec.paged_history,
             approval_changed_once: spec.approval_changed_once,
             approval_conflict_empty: false,
+            approval_command: None,
+            question_command: None,
+            queue_command: None,
+            model_selection_command: None,
+            interrupt_command: None,
             delay_question_removal: spec.delay_question_removal,
             stream_on_open: spec.stream_on_open,
             watch_ended_on_open: spec.watch_ended_on_open,
@@ -510,8 +560,25 @@ impl AppController {
             host_connection_code: spec.host_connection_code.clone(),
             cloud_failure: false,
             cloud_unauthorized: false,
+            session_list_revoked: spec.session_list_revoked,
+            session_history_revoked: spec.session_history_revoked,
+            session_details_revoked: spec.session_details_revoked,
+            draft_revoked: spec.draft_revoked,
+            cloud_auth_cancel_revoked: spec.cloud_auth_cancel_revoked,
+            cloud_directory_revoked: spec.cloud_directory_revoked,
+            create_revoked: spec.create_revoked,
+            default_host_revoked: spec.default_host_revoked,
+            revoke_device_revoked: spec.revoke_device_revoked,
+            shell_revoked: spec.shell_revoked,
+            shell_protocol_incompatible: false,
+            shell_device_access: None,
+            diagnostics_revoked: spec.diagnostics_revoked,
+            host_monitor_revoked: spec.host_monitor_revoked,
+            send_revoked: spec.send_revoked,
             cloud_auth_complete_timeout: false,
             pairing_fails: spec.pairing_fails,
+            pairing_revoked: spec.pairing_revoked,
+            forget_device_failure: spec.forget_device_failure,
             pairing_silent: spec.pairing_silent,
             pairing_prompt: spec
                 .pairing_prompt

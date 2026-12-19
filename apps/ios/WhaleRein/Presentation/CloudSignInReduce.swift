@@ -5,6 +5,12 @@ import Foundation
 struct CloudState: Equatable, Sendable {
     var phase: CloudSignInPhase = .signedOut
     var directory: CloudDirectoryState = .idle
+    /// True while the visible directory rows come from the latest successful
+    /// read for the current account. A failed refresh may retain `.loaded`
+    /// rows for display but clears this so Host actions cannot act on them.
+    var directoryFresh = false
+    /// A directory read is in flight without replacing visible data.
+    var directoryRefreshing = false
     var errorCode: AppErrorCode?
     /// Core could not confirm the remote sign-out; it retries on the next call.
     var logoutPending = false
@@ -57,10 +63,14 @@ enum CloudReduce {
         case .restoreStarted:
             guard state.phase == .signedOut else { break }
             state.phase = .restoring
+            state.directoryFresh = false
+            state.directoryRefreshing = false
 
         case .restored(let account, let pending):
             state.logoutPending = pending
             state.phase = account.map(CloudSignInPhase.signedIn) ?? .signedOut
+            state.directoryFresh = false
+            state.directoryRefreshing = false
             if account == nil {
                 state.directory = .idle
                 state.connectingHostId = nil
@@ -69,6 +79,8 @@ enum CloudReduce {
         case .restoreFailed(let code):
             state.phase = .signedOut
             state.directory = .idle
+            state.directoryFresh = false
+            state.directoryRefreshing = false
             state.errorCode = code
             state.connectingHostId = nil
 
@@ -76,7 +88,10 @@ enum CloudReduce {
             state.errorCode = nil
             state.wasCancelled = false
             state.phase = .starting
+            state.authPresented = false
+            state.directoryFresh = false
             state.connectingHostId = nil
+            state.directoryRefreshing = false
 
         case .authorizing:
             state.phase = .authorizing
@@ -93,13 +108,17 @@ enum CloudReduce {
             state.authPresented = false
             state.wasCancelled = true
             state.errorCode = nil
+            state.directoryFresh = false
             state.connectingHostId = nil
+            state.directoryRefreshing = false
 
         case .signInFailed(let code):
             state.phase = .signedOut
             state.authPresented = false
             state.errorCode = code
+            state.directoryFresh = false
             state.connectingHostId = nil
+            state.directoryRefreshing = false
 
         case .completionStarted:
             state.phase = .completing
@@ -108,24 +127,43 @@ enum CloudReduce {
             state.phase = .signedIn(account)
             state.logoutPending = false
             state.errorCode = nil
+            state.authPresented = false
+            state.directoryFresh = false
 
         case .completionFailed(let code):
             state.phase = .signedOut
             state.directory = .idle
+            state.directoryFresh = false
             state.errorCode = code
             state.connectingHostId = nil
+            state.directoryRefreshing = false
 
         case .directoryStarted:
             guard state.phase.isSignedIn else { break }
-            state.directory = .loading
+            state.directoryRefreshing = true
+            state.errorCode = nil
+            if case .loaded = state.directory {} else if case .empty = state.directory {} else {
+                state.directory = .loading
+            }
 
         case .directoryLoaded(let hosts):
             guard state.phase.isSignedIn else { break }
+            state.directoryFresh = true
+            state.directoryRefreshing = false
             state.directory = hosts.isEmpty ? .empty : .loaded(hosts)
+            state.errorCode = nil
 
         case .directoryFailed(let code):
             guard state.phase.isSignedIn else { break }
-            state.directory = .unavailable(code)
+            state.directoryFresh = false
+            state.directoryRefreshing = false
+            if case .loaded = state.directory {
+                state.errorCode = code
+            } else if case .empty = state.directory {
+                state.errorCode = code
+            } else {
+                state.directory = .unavailable(code)
+            }
 
         case .connectStarted(let hostId):
             guard state.phase.isSignedIn, state.connectingHostId == nil else { break }
@@ -141,24 +179,40 @@ enum CloudReduce {
 
         case .sessionVerified(let account):
             guard state.phase.isSignedIn else { break }
+            let previous = state.account
             state.phase = .signedIn(account)
+            if previous != account {
+                state.directoryFresh = false
+            }
 
         case .sessionRevoked:
             state.logoutPending = true
             state.phase = .signedOut
             state.directory = .idle
+            state.directoryFresh = false
             state.errorCode = .revoked
+            state.authPresented = false
             state.connectingHostId = nil
+            state.directoryRefreshing = false
 
         case .errorRaised(let code):
             state.errorCode = code
+            state.authPresented = false
+            state.directoryRefreshing = false
+            state.connectingHostId = nil
+            if case .loading = state.directory {
+                state.directory = .unavailable(code)
+            }
 
         case .signedOut(let pending), .signedOutLocally(let pending):
             state.logoutPending = pending
             state.phase = .signedOut
             state.directory = .idle
+            state.directoryFresh = false
             state.errorCode = nil
+            state.authPresented = false
             state.connectingHostId = nil
+            state.directoryRefreshing = false
         }
         return state
     }

@@ -113,6 +113,9 @@ def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
     class FakeRunner:
         out = FakeOut()
 
+        def __init__(self, output="Test run with 1 tests in 1 suite passed"):
+            self.output = output
+
         def require(self, tool):
             pass
 
@@ -132,7 +135,13 @@ def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
                     }
                 }
                 return SimpleNamespace(ok=True, stdout=json.dumps(payload), tail=lambda: "")
-            return SimpleNamespace(ok=True, stdout="", tail=lambda: "")
+            return SimpleNamespace(
+                ok=True,
+                stdout="",
+                stderr="",
+                output=self.output,
+                tail=lambda: "",
+            )
 
     monkeypatch.setattr(ios.sys, "platform", "darwin")
     data, code = ios.run_ios_fast(FakeRunner(), tmp_path, case_filter="AppStateBridgeTests")
@@ -144,6 +153,15 @@ def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
     # Simulator builds must keep their ad-hoc signature: iOS 27 rejects
     # unsigned apps that access the Keychain with errSecMissingEntitlement.
     assert "CODE_SIGNING_ALLOWED=NO" not in calls[1]
+
+    data, code = ios.run_ios_fast(
+        FakeRunner(output="Executed 0 tests, with 0 failures (0 unexpected) in 0.000 seconds"),
+        tmp_path,
+        case_filter="DefinitelyNoSuchFastTest",
+    )
+    assert code == 2
+    assert data["ok"] is False
+    assert data["error"] == "unmatched-case-filter"
 
 
 def test_unit_runner_executes_distinct_languages_in_parallel_with_opt_in(

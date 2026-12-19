@@ -8,6 +8,25 @@
 import SwiftUI
 import WhaleReinMobile
 
+/// A reference token so an in-flight create can be invalidated when the sheet
+/// is cancelled or interactively dismissed, even after SwiftUI destroys the
+/// view's state.
+final class SessionCreateSubmissionToken {
+    private(set) var isCancelled = false
+
+    func cancel() {
+        isCancelled = true
+    }
+}
+
+/// The runtime activation a create sheet was opened under. A completion may
+/// navigate or surface a retained-result notice only while this snapshot still
+/// matches the live runtime and the runtime is still an active pair.
+struct SessionCreateLifecycle: Equatable, Sendable {
+    let activationGeneration: UInt64
+    let lifecycleEpoch: UInt64
+}
+
 struct SessionCreateView: View {
     @Environment(\.dismiss) var dismiss
 
@@ -16,6 +35,15 @@ struct SessionCreateView: View {
     /// Open the confirmed created session by identity; Core resolves its
     /// inventory row even when the visible list filters would hide it.
     let openConversation: (String, String) -> Void
+    /// Report a confirmed create whose sheet is gone so the root can show a
+    /// one-time retained-session notice instead of navigating unexpectedly.
+    var onRetainedResult: ((String, String) -> Void)?
+    /// Snapshot captured when this sheet was created; completions are dropped
+    /// after an identity transition or runtime replacement.
+    var lifecycle: SessionCreateLifecycle?
+    /// Runtime-side validator for `lifecycle` (generation/epoch still match and
+    /// the shell is still paired and not access-blocked).
+    var lifecycleIsCurrent: ((SessionCreateLifecycle) -> Bool)?
 
     @State var agentId: String?
     @State var directory: DirectoryChoice
@@ -24,6 +52,10 @@ struct SessionCreateView: View {
     @State var showsPathRequired = false
     @State var isSubmitting = false
     @State var errorKey: L10nKey?
+    @State var submission = SessionCreateSubmissionToken()
+    #if DEBUG
+    var createOverride: ((String, SessionCreateRequest) async -> String?)?
+    #endif
     @FocusState var customPathFocused: Bool
 
     enum DirectoryChoice: Equatable {
@@ -43,22 +75,30 @@ struct SessionCreateView: View {
         initialAgentId: String? = nil,
         initialCwd: String? = nil,
         bridge: AppStateBridge?,
-        openConversation: @escaping (String, String) -> Void
+        openConversation: @escaping (String, String) -> Void,
+        onRetainedResult: ((String, String) -> Void)? = nil,
+        lifecycle: SessionCreateLifecycle? = nil,
+        lifecycleIsCurrent: ((SessionCreateLifecycle) -> Bool)? = nil
     ) {
         self.hostId = hostId
         self.bridge = bridge
         self.openConversation = openConversation
+        self.onRetainedResult = onRetainedResult
+        self.lifecycle = lifecycle
+        self.lifecycleIsCurrent = lifecycleIsCurrent
 
         let onlineIds = Self.onlineAgentIds(bridge: bridge, hostId: hostId)
         let remembered = SessionCreateMemory.load(hostId: hostId)
         let resolved = Self.resolveAgentId(
-            selected: bridge?.agentFilter,
+            selected: bridge?.sessionHostId == hostId ? bridge?.agentFilter : nil,
             initial: initialAgentId ?? remembered?.agentId,
             onlineAgentIds: onlineIds
         )
         _agentId = State(initialValue: resolved)
 
-        let recentCwds = bridge?.recentWorkspaces(prioritizing: resolved).map(\.cwd) ?? []
+        let recentCwds = bridge?
+            .recentWorkspaces(for: hostId, prioritizing: resolved)
+            .map(\.cwd) ?? []
         let rememberedChoice = SessionCreateMemory.resolveDirectory(
             remembered: remembered,
             explicitCwd: initialCwd,
@@ -85,7 +125,10 @@ struct SessionCreateView: View {
             .navigationSubtitleIfPresent(agentSubtitle)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10nKey.commonCancel.key) { dismiss() }
+                    Button(L10nKey.commonCancel.key) {
+                        submission.cancel()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -117,6 +160,7 @@ struct SessionCreateView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .onDisappear { submission.cancel() }
             .sheet(isPresented: $showsCustomPath) {
                 customPathSheet
             }

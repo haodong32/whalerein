@@ -2449,6 +2449,66 @@ async fn paged_observation_cancellation_fences_the_held_reply_on_reopen() {
 }
 
 #[tokio::test]
+async fn a_local_cache_read_failure_never_becomes_history_unavailable() {
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    let huge = crate::api::test_support::history_message("row-huge", &"x".repeat(4096));
+    {
+        let mut host = access.host.lock().unwrap();
+        host.history_messages = vec![huge];
+        host.history_positions = (0..=1)
+            .map(|index| (history_position(index), index))
+            .collect();
+        host.history_cut = history_position(1);
+    }
+    let mut seeded = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(10, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let page = next_history_snapshot(&mut seeded).await;
+    assert_eq!(snapshot_ids(&page), ["row-huge"]);
+    seeded.close().await;
+
+    // The Host now has a small online message, while the cache still holds the
+    // oversized row. Opening a conversation with a small page budget must
+    // ignore the local cache failure and settle on the online baseline.
+    set_source_history(&access, 1);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(10, 512),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let mut saw_snapshot = false;
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(event) = observation.next_event().await else {
+                break;
+            };
+            match event.payload {
+                SessionEventPayload::HistoryUnavailable { code } => {
+                    panic!("local cache failure surfaced as history unavailable: {code}");
+                }
+                SessionEventPayload::HistorySnapshot(_) => {
+                    saw_snapshot = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "the online history baseline did not arrive");
+    assert!(saw_snapshot, "the online history baseline did not arrive");
+    observation.close().await;
+}
+
+#[tokio::test]
 async fn paged_observation_active_projection_rotation_replaces_and_fences_old_pages() {
     use crate::api::{test_support::HistoryReadGate, HistoryContinuity};
     use crate::history::HistoryPageRequest;

@@ -3,6 +3,24 @@ import XCTest
 import WhaleReinMobile
 
 @MainActor
+private final class DefaultHostGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    var isWaiting: Bool { continuation != nil }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+@MainActor
 final class AppStateBridgeTests: XCTestCase {
     func testScenarioProjectsConversationAndModelStores() throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
@@ -152,11 +170,146 @@ final class AppStateBridgeTests: XCTestCase {
         )
     }
 
+    func testDefaultHostSelectionReportsFailure() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+
+        let code = await bridge.selectDefaultHost("missing-host")
+
+        XCTAssertEqual(code, .unavailable)
+    }
+
+    func testConcurrentDefaultHostSelectionsCoalesceToTheNewestIntent() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let gate = DefaultHostGate()
+        var arrivals: [String] = []
+        bridge.defaultHostSelectionRequestObserver = { arrivals.append($0) }
+        bridge.selectDefaultHostBeforeDispatch = { hostId in
+            if hostId == "missing-host" {
+                await gate.wait()
+            }
+        }
+
+        let superseded = Task { await bridge.selectDefaultHost("missing-host") }
+        while arrivals.count < 1 { await Task.yield() }
+        while !gate.isWaiting { await Task.yield() }
+        let latest = Task { await bridge.selectDefaultHost("host-local") }
+        while arrivals.count < 2 { await Task.yield() }
+
+        gate.release()
+        let supersededCode = await superseded.value
+        let latestCode = await latest.value
+        bridge.refresh(.shell)
+
+        XCTAssertNil(
+            supersededCode,
+            "a superseded selection must not surface its stale error"
+        )
+        XCTAssertNil(latestCode)
+        XCTAssertEqual(bridge.shell?.defaultHost, "host-local")
+    }
+
+    func testAFailedResendRestoresTheDraftWhenNoBubbleRemains() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        bridge.draftText = ""
+
+        await bridge.resend(text: "retry failed message")
+
+        XCTAssertEqual(
+            bridge.draftText,
+            "retry failed message",
+            "a resend that fails before Core creates an optimistic item must not lose the message text"
+        )
+    }
+
+    func testStaleActionErrorDoesNotSurfaceAfterTheRouteMoves() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let open = try XCTUnwrap(bridge.conversation?.session)
+        let moved = SessionRef(hostId: open.hostId, sessionId: "session-other")
+        bridge.conversationRoute = moved
+
+        await bridge.resolveApproval(id: "missing-approval", allow: true)
+
+        XCTAssertNil(
+            bridge.conversationActionError,
+            "a failure for the old route must not surface on the new one"
+        )
+    }
+
+    func testSendAfterRouteMovePersistsDraftForTheOriginalSession() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let original = try XCTUnwrap(bridge.conversation?.session)
+        bridge.draftText = "draft for the original session"
+        bridge.conversationRoute = SessionRef(
+            hostId: original.hostId,
+            sessionId: "session-other"
+        )
+
+        await bridge.send(delivery: .send)
+
+        XCTAssertEqual(
+            bridge.draftText,
+            "",
+            "the moved-to route's composer must not inherit the old session's text"
+        )
+        XCTAssertEqual(
+            try bridge.readDraft(hostId: original.hostId, sessionId: original.sessionId),
+            "draft for the original session",
+            "the cleared draft must be restored for the session that owned it"
+        )
+    }
+
+    func testResendAfterRouteMovePersistsDraftForTheOriginalSession() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let hostId = try XCTUnwrap(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        let row = try XCTUnwrap(bridge.sessionRows.first)
+        await bridge.openConversation(hostId: row.hostId, sessionId: row.sessionId, title: row.title)
+        let original = try XCTUnwrap(bridge.conversation?.session)
+        bridge.conversationRoute = SessionRef(
+            hostId: original.hostId,
+            sessionId: "session-other"
+        )
+
+        await bridge.resend(text: "retry failed message")
+
+        XCTAssertEqual(
+            try bridge.readDraft(hostId: original.hostId, sessionId: original.sessionId),
+            "retry failed message",
+            "a resend rejected after a route move must keep the text as the original draft"
+        )
+    }
+
     func testUnknownScenarioReportsATypedCode() {
         XCTAssertThrowsError(try AppStateBridge.scenario("missing")) { error in
             XCTAssertEqual((error as? FfiError)?.code, .unknownScenario)
             XCTAssertEqual(error.appErrorCode, .invalidInput)
         }
+    }
+
+    func testRetainedCreateFallbackReturnsTheRetainedSessionId() throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let hostId = try XCTUnwrap(bridge.shell?.hosts.first?.hostId)
+        var management = try XCTUnwrap(bridge.sessionManagement)
+        management.revision += 1
+        management.create.sessionId = nil
+        management.retainedMutation = AppRetainedMutation(
+            kind: "create",
+            hostId: hostId,
+            sessionId: "session-retained"
+        )
+        bridge.apply(.sessionManagement(management))
+
+        XCTAssertEqual(bridge.retainedMutation?.sessionId, "session-retained")
+        XCTAssertEqual(
+            bridge.retainedSessionId(kind: "create", hostId: hostId),
+            "session-retained"
+        )
+        XCTAssertNil(
+            bridge.retainedSessionId(kind: "create", hostId: "other-host")
+        )
+        XCTAssertNil(
+            bridge.retainedSessionId(kind: "fork", hostId: hostId)
+        )
     }
 
     private func settledPairing(_ bridge: AppStateBridge) async -> PairingSnapshot? {

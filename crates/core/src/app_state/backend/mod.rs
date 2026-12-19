@@ -950,7 +950,13 @@ mod tests {
             })
             .await
             .is_err());
-        assert_eq!(management().catalog_status, LoadStatus::Failed);
+        assert_eq!(
+            management()
+                .inspection
+                .expect("session catalog inspection")
+                .catalog_status,
+            LoadStatus::Failed
+        );
 
         assert!(controller
             .dispatch(AppAction::LoadSessionModel {
@@ -958,7 +964,13 @@ mod tests {
             })
             .await
             .is_err());
-        assert_eq!(management().session_model_status, LoadStatus::Failed);
+        assert_eq!(
+            management()
+                .inspection
+                .expect("session model inspection")
+                .session_model_status,
+            LoadStatus::Failed
+        );
 
         assert!(controller
             .dispatch(AppAction::CreateSession {

@@ -79,6 +79,8 @@ enum AppErrorCode: String, CaseIterable, Codable, Sendable {
     case configuration
     case staleHistory
     case invalidInput
+    /// No conversation is open for the requested action.
+    case notOpen
 }
 
 struct SessionServiceError: Error, Equatable, LocalizedError, Sendable {
@@ -147,12 +149,7 @@ extension AppSessionDetail {
 }
 
 extension AppModelProviderView: @retroactive Identifiable {}
-extension AppModelEntryView: @retroactive Identifiable {
-    var defaultEffortDisplayName: String? {
-        guard !defaultEffort.isEmpty else { return nil }
-        return efforts.first(where: { $0.id == defaultEffort })?.name ?? defaultEffort
-    }
-}
+extension AppModelEntryView: @retroactive Identifiable {}
 extension AppModelEffortView: @retroactive Identifiable {}
 extension AppModelProviderFailureView: @retroactive Identifiable {}
 

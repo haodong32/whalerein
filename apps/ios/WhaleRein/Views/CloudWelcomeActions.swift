@@ -45,12 +45,18 @@ struct CloudWelcomeActions: View {
 /// welcome page never doubles as a half-signed-in state.
 struct CloudSignInProgressView: View {
     let phase: CloudSignInPhase
+    var onCancel: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 12) {
             ProgressView()
             Text(phase == .completing ? L10n.cloudCompleting.key : L10n.cloudSigningIn.key)
                 .foregroundStyle(.secondary)
+            if let onCancel {
+                Button(L10n.commonCancel.key, action: onCancel)
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("cloud.signIn.cancel")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)

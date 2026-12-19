@@ -69,10 +69,12 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             query: String::new(),
             shows_archived: false,
             archived_count: 0,
+            empty_reason: None,
             suggested_create_cwd: "/".into(),
         },
         conversation: ConversationSnapshot {
             revision: 0,
+            generation: 0,
             session: None,
             status: LoadStatus::Idle,
             error: None,

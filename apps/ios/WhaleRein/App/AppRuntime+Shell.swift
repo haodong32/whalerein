@@ -5,6 +5,11 @@ import Foundation
 import Network
 import WhaleReinMobile
 
+private struct PairingLifecycle: Equatable {
+    let epoch: UInt64
+    let generation: UInt64
+}
+
 @MainActor
 extension AppRuntime {
     func start() async {
@@ -44,8 +49,42 @@ extension AppRuntime {
     }
 
     func launchRestore() async {
-        defer { didFinishLaunchRestore = true }
+        guard !didFinishLaunchRestore else { return }
         let generation = activationGeneration
+        if let task = launchRestoreTask {
+            if launchRestoreGeneration == generation {
+                await task.value
+                return
+            }
+            task.cancel()
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performLaunchRestore(generation: generation)
+        }
+        launchRestoreTask = task
+        launchRestoreGeneration = generation
+        await task.value
+        if launchRestoreGeneration == generation {
+            launchRestoreTask = nil
+            launchRestoreGeneration = nil
+        }
+    }
+
+    private func performLaunchRestore(generation: UInt64) async {
+        guard generation == activationGeneration else { return }
+        defer {
+            if generation == activationGeneration {
+                didFinishLaunchRestore = true
+                dismissInvitationSheetIfInlineRootIsVisible()
+            }
+        }
+        #if DEBUG
+        if let probe = launchRestoreProbe {
+            await probe(generation)
+            guard generation == activationGeneration else { return }
+        }
+        #endif
         var autoOpenedHostId: String?
         if let cloud = cloudSignIn {
             await cloud.restore()
@@ -53,54 +92,109 @@ extension AppRuntime {
             guard generation == activationGeneration else { return }
         }
         if let bridge {
-            try? await bridge.dispatch(.refreshShell)
+            do {
+                try await bridge.dispatch(.refreshShell)
+            } catch {
+                guard generation == activationGeneration else { return }
+            }
+            guard generation == activationGeneration else { return }
             bridge.refresh(.shell)
-            isPaired = bridge.shell?.auth == .paired
+            if let access = bridge.shell?.access {
+                applyCoreAccess(access)
+            }
+            if isAccessBlocked { return }
+            refreshPairedState()
             let shell = bridge.shell
-            selectedHostId = AppRuntime.launchHostSelection(
-                autoOpenedHostId: autoOpenedHostId,
-                lastSessionHostId: shell?.lastSession?.hostId,
-                defaultHostId: shell?.defaultHost,
-                onlineHostIds: shell?.hosts.filter(\.online).map(\.hostId) ?? [],
-                firstHostId: shell?.hosts.first?.hostId
+            applySelectedHost(
+                AppRuntime.launchHostSelection(
+                    autoOpenedHostId: autoOpenedHostId,
+                    lastSessionHostId: shell?.lastSession?.hostId,
+                    defaultHostId: shell?.defaultHost,
+                    onlineHostIds: shell?.hosts.filter(\.online).map(\.hostId) ?? [],
+                    firstHostId: shell?.hosts.first?.hostId
+                )
             )
-            bridge.selectedHostId = selectedHostId
         }
         if isPaired {
-            didFinishLaunchRestore = true
+            if generation == activationGeneration {
+                didFinishLaunchRestore = true
+            }
             await bootstrapConversation()
+            guard generation == activationGeneration else { return }
         }
+    }
+
+    /// Bootstrap owns the activation's first Host and session load. The paired
+    /// workbench appears before bootstrap finishes because `didFinishLaunchRestore`
+    /// is set first, so the list's automatic refresh must not start a competing
+    /// session load (which would supersede bootstrap's token and let bootstrap
+    /// observe an empty in-flight page).
+    private var isBootstrapInFlight: Bool {
+        bootstrappingGeneration == activationGeneration
+            && bootstrappingEpoch == bootstrapEpoch
+    }
+
+    private func loadSessionsForRuntime(hostId: String) async {
+        guard let bridge else { return }
+        #if DEBUG
+        if let probe = sessionLoadProbe {
+            await probe(hostId)
+        }
+        #endif
+        await bridge.loadSessions(hostId: hostId)
     }
 
     func bootstrapConversation() async {
         let generation = activationGeneration
-        guard isPaired, conversation == nil, !didBootstrap, bootstrappingGeneration != generation else { return }
+        let epoch = bootstrapEpoch
+        let linkSequenceAtStart = deepLinkSequence
+        let hadPendingLink = pendingDeepLink != nil
+        guard isPaired, conversation == nil, !didBootstrap,
+              bootstrappingGeneration != generation || bootstrappingEpoch != epoch
+        else { return }
         bootstrappingGeneration = generation
+        bootstrappingEpoch = epoch
         rootState = .restoring
         defer {
-            if bootstrappingGeneration == generation {
+            if bootstrappingGeneration == generation, bootstrappingEpoch == epoch {
                 bootstrappingGeneration = nil
+                bootstrappingEpoch = nil
             }
         }
 
         await bridge?.loadHosts()
-        guard generation == activationGeneration, isPaired else { return }
+        if let access = bridge?.shell?.access {
+            applyCoreAccess(access)
+        }
+        guard generation == activationGeneration,
+              epoch == bootstrapEpoch,
+              isPaired,
+              !isAccessBlocked
+        else { return }
 
-        if bridge?.hostsLoadStatus == .failed, let code = bridge?.hostsLoadError {
-            if code == .revoked {
-                enterRevoked()
-            } else if code == .protocolVersionIncompatible {
-                rootState = .upgradeRequired(code)
-            } else {
+        if let code = bridge?.hostsLoadError {
+            if bridge?.hostsLoadStatus == .failed {
                 rootState = .failed(code)
+                return
             }
-            return
+        }
+
+        if let error = bridge?.sessionList?.error {
+            let code = AppStateBridge.appErrorCode(error.code)
+            if bridge?.sessionList?.displayState == .failed {
+                rootState = .failed(code)
+                return
+            }
         }
 
         let hosts = bridge?.hosts ?? []
         guard !hosts.isEmpty else {
             rootState = .empty(.noHosts)
             return
+        }
+        if case let .openSession(targetHostId, _, _) = pendingDeepLink,
+           !hosts.contains(where: { $0.hostId == targetHostId }) {
+            pendingDeepLink = nil
         }
 
         // A runtime replaced while backgrounded must not start its Host probe
@@ -118,40 +212,55 @@ extension AppRuntime {
                 ?? hosts.first(where: { $0.online })
                 ?? hosts[0]
         }
-        selectedHostId = host.hostId
-        bridge?.selectHost(host.hostId)
+        applySelectedHost(host.hostId)
 
-        await bridge?.loadSessions(hostId: host.hostId)
-        guard generation == activationGeneration, isPaired else { return }
-        if bridge?.sessionList?.displayState == .failed,
-           let error = bridge?.sessionList?.error {
-            let code = AppStateBridge.appErrorCode(error.code)
-            if code == .revoked {
-                enterRevoked()
-            } else if code == .protocolVersionIncompatible {
-                rootState = .upgradeRequired(code)
-            } else {
-                rootState = .failed(code)
-            }
-            return
+        await loadSessionsForRuntime(hostId: host.hostId)
+        bridge?.refresh(.shell)
+        if let access = bridge?.shell?.access {
+            applyCoreAccess(access)
         }
-
-        let sessions = bridge?.sessionRows ?? []
-        if case let .openSession(targetHostId, targetSessionId, _) = pendingDeepLink {
-            pendingDeepLink = nil
-            if targetHostId == host.hostId {
-                didBootstrap = true
-                let targetTitle = sessions.first(where: {
-                    $0.sessionId == targetSessionId
-                })?.title ?? ""
-                openConversation(
-                    hostId: host.hostId,
-                    sessionId: targetSessionId,
-                    title: targetTitle
-                )
+        guard generation == activationGeneration,
+              epoch == bootstrapEpoch,
+              isPaired,
+              !isAccessBlocked
+        else { return }
+        if let error = bridge?.sessionList?.error {
+            let code = AppStateBridge.appErrorCode(error.code)
+            if bridge?.sessionList?.displayState == .failed {
+                rootState = .failed(code)
                 return
             }
         }
+
+        // A conversation opened while bootstrap was awaiting (a deep link or a
+        // user selection) owns the root. Resolve a link that arrived during the
+        // load, then skip the default restore if a link was requested or
+        // consumed during this pass; otherwise an unrelated last session would
+        // replace the target.
+        if conversation != nil {
+            didBootstrap = true
+            return
+        }
+        let linkActivity = hadPendingLink || deepLinkSequence != linkSequenceAtStart
+        if pendingDeepLink != nil || linkActivity {
+            resolvePendingDeepLink()
+            if conversation != nil {
+                didBootstrap = true
+                return
+            }
+            if pendingDeepLink != nil {
+                didBootstrap = true
+                return
+            }
+            if linkActivity {
+                pendingDeepLink = nil
+                didBootstrap = true
+                rootState = .ready
+                return
+            }
+        }
+
+        let sessions = bridge?.sessionRows ?? []
         guard !sessions.isEmpty else {
             pendingDeepLink = nil
             rootState = .empty(.noSessions)
@@ -186,34 +295,64 @@ extension AppRuntime {
     /// Deep-link / push-notification entry point. Routes directly to the target
     /// host and session, overriding the default cold-start landing.
     func handleDeepLink(_ target: DeepLinkTarget) {
+        guard !isRevoked else { return }
+        deepLinkSequence &+= 1
         pendingDeepLink = target
         guard isPaired else { return }
-        switch target {
-        case let .openSession(hostId, sessionId, _):
-            Task { [weak self] in
-                guard let self else { return }
-                if self.selectedHostId != hostId {
-                    await self.selectHostInSwitcher(hostId)
-                } else if self.bridge?.sessionRows.isEmpty != false {
-                    await self.bridge?.loadSessions(hostId: hostId)
-                }
-                // Only the current target may open; a newer link or bootstrap
-                // that already consumed this one wins.
-                guard self.pendingDeepLink == target,
-                      (self.bridge?.hosts ?? []).contains(where: { $0.hostId == hostId })
-                else { return }
-                let title = self.bridge?.sessionRows.first(where: {
-                    $0.hostId == hostId && $0.sessionId == sessionId
-                })?.title ?? ""
-                self.pendingDeepLink = nil
-                self.openConversation(hostId: hostId, sessionId: sessionId, title: title)
+        resolvePendingDeepLink()
+    }
+
+    /// Consume the single pending deep-link target once the Host list is
+    /// authoritative for the current activation. A target missing from an
+    /// in-flight list stays pending so the completing load can resolve it.
+    func resolvePendingDeepLink() {
+        guard !isRevoked, isPaired, let target = pendingDeepLink,
+              case let .openSession(hostId, sessionId, _) = target,
+              let bridge
+        else { return }
+        guard bridge.hostsLoadStatus != .loading else { return }
+        guard bridge.hosts.contains(where: { $0.hostId == hostId }) else {
+            if bridge.hostsLoadStatus == .ready || bridge.hostsLoadStatus == .failed {
+                pendingDeepLink = nil
             }
+            return
         }
+        let title = bridge.sessionRows.first(where: {
+            $0.hostId == hostId && $0.sessionId == sessionId
+        })?.title ?? ""
+        pendingDeepLink = nil
+        openConversation(hostId: hostId, sessionId: sessionId, title: title)
     }
 
     func retryLaunch() async {
+        // A blocked root (failed / upgrade required) can own an open
+        // conversation from before the failure. Bootstrap only restores when
+        // none is open, so a retry that keeps the stale conversation would be
+        // a no-op; drop it before re-attempting the authoritative load.
+        if conversation != nil {
+            bridge?.closeConversation()
+            conversation = nil
+        }
         didBootstrap = false
+        // A pairing-time incompatibility leaves the runtime unpaired, where
+        // `bootstrapConversation` cannot run. A fresh launch restore re-reads
+        // the authoritative access/shell state instead: it re-enters the
+        // welcome/pairing root when the Host is compatible again, and only
+        // re-presents the upgrade surface when it is not.
+        if !isPaired {
+            didFinishLaunchRestore = false
+            await launchRestore()
+            return
+        }
         await bootstrapConversation()
+    }
+
+    /// Single recovery entry for a root blocked on launch (failed / upgrade
+    /// required). `RootChromeViews` routes the upgrade placeholder here instead
+    /// of calling the launch internals inline, so the wire from the button to
+    /// the recovery path is one named seam.
+    func retryBlockedRoot() async {
+        await retryLaunch()
     }
 
     @discardableResult
@@ -221,6 +360,8 @@ extension AppRuntime {
         guard !environment.usesFixtures, !isSwitchingInstance else {
             return environment.configuration != nil
         }
+        isSwitchingInstance = true
+        defer { isSwitchingInstance = false }
         let rootDir = environment.dataDirectory
         let config: AppConfigurationStore
         do {
@@ -271,21 +412,25 @@ extension AppRuntime {
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         activationGeneration &+= 1
+        lifecycleEpoch &+= 1
         let generation = activationGeneration
+        clearActivationScopedPresentation()
         bridge = newBridge
         bootstrapError = nextBootstrapError
         activeInstance = active
         dataDirectory = rootDir
+        didFinishLaunchRestore = false
+        rootState = .restoring
         reasoningVisible = config.reasoningVisible
         defaultRunningDelivery = config.defaultRunningDelivery
         conversation = nil
         didBootstrap = false
-        isPaired = newBridge?.shell?.auth == .paired
-        isRevoked = false
+        refreshPairedState()
         prefersInvitationAfterDeviceReset = false
-        selectedHostId = newBridge?.shell?.lastSession?.hostId
-            ?? newBridge?.shell?.defaultHost
-        newBridge?.selectedHostId = selectedHostId
+        applySelectedHost(
+            newBridge?.shell?.lastSession?.hostId
+                ?? newBridge?.shell?.defaultHost
+        )
         pairing = PairingModel(bridge: newBridge)
         diagnostics = DiagnosticsModel(
             bridge: newBridge,
@@ -320,6 +465,9 @@ extension AppRuntime {
     /// inventory row even when the visible session list filters hide it, so a
     /// confirmed create never depends on the row appearing in the filtered list.
     func openConversation(hostId: String, sessionId: String, title: String = "") {
+        // A late create/fork/notice/retained completion must never navigate an
+        // unpaired, signed-out, revoked or access-blocked runtime.
+        guard !isRevoked, isPaired, !isAccessBlocked else { return }
         bridge?.dataDirectory = AppStorageLocations.shellInstanceDirectory(
             for: activeInstance,
             rootDirectory: environment.dataDirectory,
@@ -336,8 +484,7 @@ extension AppRuntime {
             && bridge?.openSessionId == sessionId
             && bridge?.conversation?.status != .failed
         conversation = next
-        selectedHostId = hostId
-        bridge?.selectHost(hostId)
+        applySelectedHost(hostId)
         isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == hostId
         dismissSheet()
         rootState = .ready
@@ -358,90 +505,282 @@ extension AppRuntime {
         bridge?.closeConversation()
     }
 
+    /// The cached marker belongs to the active conversation, never to another
+    /// session whose details happen to be inspected at the same time.
+    func isCachedConversation(hostId: String, sessionId: String) -> Bool {
+        isOfflineCached
+            && conversation?.hostId == hostId
+            && conversation?.sessionId == sessionId
+    }
+
     func refreshSwitcher() async {
+        guard !isRevoked else { return }
+        let generation = activationGeneration
         await bridge?.loadHosts()
-        guard let hostId = selectedHostId ?? bridge?.hosts.first?.hostId else { return }
-        selectedHostId = hostId
-        bridge?.selectHost(hostId)
-        await bridge?.loadSessions(hostId: hostId)
-        isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == conversation?.hostId
+        guard generation == activationGeneration, let bridge else { return }
+        if let access = bridge.shell?.access {
+            applyCoreAccess(access)
+        }
+        guard !isAccessBlocked else { return }
+        // Ownership: bootstrap owns the first Host and session load for an
+        // activation. The list can refresh the Host list here, but it must not
+        // start a competing session load while bootstrap is still running.
+        guard !isBootstrapInFlight else { return }
+        resolvePendingDeepLink()
+        let hosts = bridge.hosts
+        let selected = selectedHostId.flatMap { id in
+            hosts.contains(where: { $0.hostId == id }) ? id : nil
+        }
+        let defaultHost = bridge.shell?.defaultHost.flatMap { id in
+            hosts.contains(where: { $0.hostId == id }) ? id : nil
+        }
+        let hostId = selected
+            ?? defaultHost
+            ?? hosts.first(where: \.online)?.hostId
+            ?? hosts.first?.hostId
+        applySelectedHost(hostId)
+        if let active = conversation,
+           !hosts.contains(where: { $0.hostId == active.hostId }) {
+            closeConversation()
+            rootState = hosts.isEmpty ? .empty(.noHosts) : .ready
+        }
+        guard let hostId else {
+            rootState = .empty(.noHosts)
+            return
+        }
+        await loadSessionsForRuntime(hostId: hostId)
+        guard generation == activationGeneration else { return }
+        bridge.refresh(.shell)
+        if let access = bridge.shell?.access {
+            applyCoreAccess(access)
+        }
+        guard !isAccessBlocked else { return }
+        rootState = Self.rootStateAfterHostSwitch(
+            current: rootState,
+            conversationOpen: conversation != nil,
+            hostsEmpty: bridge.hosts.isEmpty,
+            hostHasSessions: !bridge.sessionRows.isEmpty
+        )
+        isOfflineCached = (bridge.sessionList?.showingCached ?? false)
+            && bridge.sessionHostId == conversation?.hostId
+    }
+
+    /// Re-project the root placeholder once a Host switch has loaded the new
+    /// Host's session list. The sidebar and the detail column must agree even
+    /// when no conversation is open, so a stale `.empty(.noSessions)` cannot
+    /// outlive the Host that produced it. Blocking or in-flight root states
+    /// keep their own meaning.
+    nonisolated static func rootStateAfterHostSwitch(
+        current: RootState,
+        conversationOpen: Bool,
+        hostsEmpty: Bool,
+        hostHasSessions: Bool
+    ) -> RootState {
+        // An open conversation owns the detail column; its placeholder is not
+        // what the user sees.
+        guard !conversationOpen else { return current }
+        switch current {
+        case .revoked, .upgradeRequired, .restoring:
+            return current
+        case .ready, .empty, .failed:
+            if hostsEmpty { return .empty(.noHosts) }
+            return hostHasSessions ? .ready : .empty(.noSessions)
+        }
     }
 
     func selectHostInSwitcher(_ hostId: String) async {
-        guard isPaired, (bridge?.hosts ?? []).contains(where: { $0.hostId == hostId }) else { return }
-        selectedHostId = hostId
-        bridge?.selectHost(hostId)
-        await bridge?.loadSessions(hostId: hostId)
-    }
-
-    func selectSessionInSwitcher(_ session: SessionSummary) {
-        guard let hostId = selectedHostId ?? bridge?.sessionHostId, !hostId.isEmpty else { return }
-        openConversation(hostId: hostId, session: session)
+        let generation = activationGeneration
+        guard isPaired, !isBootstrapInFlight,
+              (bridge?.hosts ?? []).contains(where: { $0.hostId == hostId })
+        else { return }
+        applySelectedHost(hostId)
+        await loadSessionsForRuntime(hostId: hostId)
+        guard generation == activationGeneration, let bridge else { return }
+        bridge.refresh(.shell)
+        if let access = bridge.shell?.access {
+            applyCoreAccess(access)
+        }
+        rootState = Self.rootStateAfterHostSwitch(
+            current: rootState,
+            conversationOpen: conversation != nil,
+            hostsEmpty: bridge.hosts.isEmpty,
+            hostHasSessions: !bridge.sessionRows.isEmpty
+        )
     }
 
     func finishPairing(hostId: String) {
+        guard !isRevoked else { return }
+        let discardedQueuedLink = pairing.hasQueuedLink
         bridge?.closeConversation()
         conversation = nil
-        isPaired = true
-        isRevoked = false
+        bootstrapEpoch &+= 1
+        bootstrappingGeneration = nil
+        bootstrappingEpoch = nil
+        pairing.reset()
+        if discardedQueuedLink {
+            presentNotice(.pairingLinkDiscarded)
+        }
+        refreshPairedState(overriding: true)
         prefersInvitationAfterDeviceReset = false
-        selectedHostId = hostId
+        applySelectedHost(hostId)
         didBootstrap = false
         dismissSheet()
         Task { await bootstrapConversation() }
     }
 
     func deviceDidReset() {
+        clearIdentityScopedFiles()
+        lifecycleEpoch &+= 1
+        notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
         pendingDeepLink = nil
-        bridge?.selectedHostId = nil
+        pairing.reset()
+        applySelectedHost(nil)
         SessionCreateMemory.clearAll()
-        isPaired = false
-        isRevoked = false
+        isOfflineCached = false
+        refreshPairedState(overriding: false)
+        revocationForgetError = nil
         // A reset can only route into invitation pairing from Standalone. A
         // Cloud instance returns to the account welcome/directory root.
         prefersInvitationAfterDeviceReset = activeInstance?.isStandalone == true
         didBootstrap = false
+        bootstrapEpoch &+= 1
+        bootstrappingGeneration = nil
+        bootstrappingEpoch = nil
         rootState = .restoring
+        dismissOwnedSheets()
         dismissSheet()
     }
 
     func cloudDidSignOut() {
+        clearIdentityScopedFiles()
+        guard !isRevoked else { return }
+        lifecycleEpoch &+= 1
+        notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
         pendingDeepLink = nil
-        bridge?.selectedHostId = nil
+        pairing.reset()
+        applySelectedHost(nil)
         SessionCreateMemory.clearAll()
-        isPaired = false
-        isRevoked = false
+        isOfflineCached = false
+        refreshPairedState(overriding: false)
+        revocationForgetError = nil
         prefersInvitationAfterDeviceReset = false
         didBootstrap = false
+        bootstrapEpoch &+= 1
+        bootstrappingGeneration = nil
+        bootstrappingEpoch = nil
         rootState = .restoring
+        dismissOwnedSheets()
         dismissSheet()
     }
 
     func enterRevoked() {
+        clearIdentityScopedFiles()
+        guard !isRevoked else { return }
+        lifecycleEpoch &+= 1
+        notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
-        isRevoked = true
+        pendingDeepLink = nil
+        pendingStandalonePairingURL = nil
+        isStandalonePairingPromptVisible = false
+        pairing.reset()
+        applySelectedHost(nil)
+        isOfflineCached = false
+        refreshPairedState(overriding: false)
+        rootState = .revoked
+        revocationForgetError = nil
+        didBootstrap = false
+        bootstrapEpoch &+= 1
+        bootstrappingGeneration = nil
+        bootstrappingEpoch = nil
+        dismissOwnedSheets()
         dismissSheet()
+    }
+
+    /// Project Core's authoritative shell access state into the single root
+    /// lifecycle state. `.none` is a no-op: repair and reset flows own recovery.
+    func applyCoreAccess(_ access: AccessState) {
+        switch access {
+        case .revoked:
+            enterRevoked()
+        case .upgradeRequired(let error):
+            rootState = .upgradeRequired(AppStateBridge.appErrorCode(error.code))
+        case .none:
+            break
+        }
+    }
+
+    /// One explicit transition for an access failure Core cannot observe as a
+    /// dispatch error: the asynchronous Standalone pairing outcome.
+    func applyUnobservedAccessFailure(_ code: AppErrorCode) {
+        switch code {
+        case .revoked:
+            enterRevoked()
+        case .protocolVersionIncompatible:
+            rootState = .upgradeRequired(code)
+        default:
+            break
+        }
+    }
+
+    /// Present a result the user must still decide on after the originating
+    /// surface is gone. One notice is live at a time; a newer result replaces
+    /// the older one.
+    func presentNotice(_ notice: AppNotice) {
+        self.notice = notice
+    }
+
+    func dismissNotice() {
+        notice = nil
+    }
+
+    /// Open the session named by a retained create/fork result, then clear the
+    /// notice so it cannot reprompt after the user acted on it.
+    func openNoticeSession() {
+        guard case let .sessionCreated(hostId, sessionId, title) = notice else { return }
+        notice = nil
+        guard isPaired, !isAccessBlocked else { return }
+        openConversation(hostId: hostId, sessionId: sessionId, title: title ?? "")
     }
 
     func beginRepairAfterRevocation() {
         guard activeInstance?.isStandalone == true else { return }
-        isRevoked = false
-        isPaired = false
+        pairing.reset()
+        // Core keeps ShellSnapshot.access until an authoritative healthy load
+        // or a confirmed pairing clears it. Repair therefore resets the local
+        // root and relies on the pairing flow to clear Core's retained access
+        // state; a revoked pairing outcome re-enters revoked through the
+        // runtime's access handler before pairing succeeds.
+        rootState = .restoring
+        refreshPairedState(overriding: false)
+        revocationForgetError = nil
         prefersInvitationAfterDeviceReset = true
         dismissSheet()
     }
 
     func forgetAfterRevocation() async {
-        try? await bridge?.forgetDevice()
-        deviceDidReset()
+        revocationForgetError = nil
+        let generation = activationGeneration
+        guard let bridge else {
+            deviceDidReset()
+            return
+        }
+        do {
+            try await bridge.forgetDevice()
+            guard generation == activationGeneration else { return }
+            revocationForgetError = nil
+            deviceDidReset()
+        } catch {
+            guard generation == activationGeneration else { return }
+            revocationForgetError = error.appErrorCode
+        }
     }
 
     @discardableResult
@@ -481,11 +820,31 @@ extension AppRuntime {
     /// Invitation pairing exists only in Standalone mode. Cloud computers are
     /// authorized by signing in with the same account on the desktop Hub.
     func openManualPairing() {
-        guard activeInstance?.isStandalone == true else {
+        guard !isRevoked, activeInstance?.isStandalone == true else {
             appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
             return
         }
         router.present(.invitation)
+    }
+
+    private var currentPairingLifecycle: PairingLifecycle {
+        PairingLifecycle(epoch: lifecycleEpoch, generation: activationGeneration)
+    }
+
+    /// The pairing flow may either stay on the same activation or perform the
+    /// one Standalone switch it requested. Any other lifecycle transition
+    /// invalidates the captured work.
+    private func pairingLifecycleIsCurrent(
+        from start: PairingLifecycle,
+        to end: PairingLifecycle
+    ) -> Bool {
+        guard !isRevoked, end == currentPairingLifecycle else { return false }
+        if end.generation == start.generation {
+            return end.epoch == start.epoch
+        }
+        return end.generation == start.generation &+ 1
+            && end.epoch == start.epoch &+ 1
+            && activeInstance?.isStandalone == true
     }
 
     /// Switch to the Standalone instance when needed, then open invitation
@@ -493,7 +852,11 @@ extension AppRuntime {
     /// invitation sheet is never presented while a Cloud instance is active.
     @discardableResult
     func openStandalonePairing() async -> Bool {
-        guard await ensureStandaloneForPairing() else { return false }
+        guard !isRevoked else { return false }
+        let start = currentPairingLifecycle
+        guard let end = await ensureStandaloneForPairing(),
+              pairingLifecycleIsCurrent(from: start, to: end)
+        else { return false }
         presentInvitationIfNeeded()
         return true
     }
@@ -504,38 +867,46 @@ extension AppRuntime {
     /// succeeds.
     @discardableResult
     func confirmStandalonePairingLink() -> Task<Void, Never>? {
-        guard let url = pendingStandalonePairingURL else { return nil }
+        guard !isRevoked, let url = pendingStandalonePairingURL else { return nil }
         pendingStandalonePairingURL = nil
         isStandalonePairingPromptVisible = false
         return Task { [weak self] in
-            guard let self else { return }
-            guard await self.ensureStandaloneForPairing() else { return }
+            guard let self, !self.isRevoked else { return }
+            let start = self.currentPairingLifecycle
+            guard let end = await self.ensureStandaloneForPairing(),
+                  self.pairingLifecycleIsCurrent(from: start, to: end)
+            else { return }
             self.presentInvitationIfNeeded()
             await self.pairing.handleOpenURL(url)
         }
     }
 
-    private func ensureStandaloneForPairing() async -> Bool {
+    private func ensureStandaloneForPairing() async -> PairingLifecycle? {
+        guard !isRevoked, !isSwitchingInstance else { return nil }
         standaloneSwitchError = nil
         if activeInstance?.isStandalone == true {
-            return true
+            return currentPairingLifecycle
         }
         guard let standalone = standaloneServiceOption() else {
             standaloneSwitchError = .configuration
             appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
-            return false
+            return nil
         }
         if let error = await switchToService(standalone) {
-            standaloneSwitchError = error
-            appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
-            return false
+            if !isRevoked {
+                standaloneSwitchError = error
+                appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+            }
+            return nil
         }
-        guard activeInstance?.isStandalone == true else {
-            standaloneSwitchError = .configuration
-            appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
-            return false
+        guard !isRevoked, activeInstance?.isStandalone == true else {
+            if !isRevoked {
+                standaloneSwitchError = .configuration
+                appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
+            }
+            return nil
         }
-        return true
+        return currentPairingLifecycle
     }
 
     /// Dismiss the Cloud-mode switch prompt and discard the pending link.
@@ -570,6 +941,15 @@ extension AppRuntime {
         router.present(.invitation)
     }
 
+    /// A link delivered during launch opens the modal invitation sheet because
+    /// the inline surface is not available yet. Once recovery renders the
+    /// inline invitation, drop that modal route so only one pairing surface
+    /// remains.
+    private func dismissInvitationSheetIfInlineRootIsVisible() {
+        guard showsInlineInvitation, bridge != nil, router.presented == .invitation else { return }
+        router.dismiss()
+    }
+
     func dismissInvitationSheet() {
         if pairing.isBusy || pairing.prompt != nil {
             Task { await pairing.cancel() }
@@ -579,6 +959,14 @@ extension AppRuntime {
 
     func dismissSheet() {
         router.dismiss()
+    }
+
+    /// Dismiss the sheets `RootView` owns. Router routes are dismissed by
+    /// `dismissSheet`; this covers presentation whose content carries
+    /// identity-scoped session data (details, create) and must not survive the
+    /// identity that opened it.
+    func dismissOwnedSheets() {
+        presentation.dismissOwnedSheets()
     }
 
     @discardableResult
@@ -716,6 +1104,12 @@ extension AppRuntime {
             if transition.resumesObservation {
                 await resumeObservationAfterBackground(transition)
             }
+            // A path change received while inactive or while the resume
+            // reconnect was in flight was recorded, not consumed. Replay it
+            // once the active resume has revealed the scene (or immediately for
+            // an inactive -> active transition, which has no resume step).
+            guard scene.isCurrent(transition) else { return }
+            await reconcileDeferredNetworkPathChange()
         }
     }
 
@@ -787,10 +1181,10 @@ extension AppRuntime {
 
     /// Observe iOS network path transitions (e.g. Wi-Fi <-> Cellular or offline
     /// recovery) so foreground WebSocket connections do not wait for keepalive
-    /// timeout. The scene lifecycle owns suspension and resume, so only an
-    /// active, resumed, paired and unrevoked shell may reconnect: a background
-    /// or revoked/unpaired scene has no live watch to speed up, and reacting to
-    /// a path change there would undo the ordered pause/resume contract.
+    /// timeout. The scene lifecycle owns suspension and resume, so callbacks
+    /// only record the newest desired path; reconnects run while the scene is
+    /// active and resumed, and a change deferred by an inactive scene or an
+    /// in-flight resume is replayed when observation becomes active again.
     func startNetworkPathMonitor() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
@@ -811,29 +1205,115 @@ extension AppRuntime {
         monitor.start(queue: DispatchQueue(label: "com.whalerein.ios.network-path"))
     }
 
+    /// Handle one path update. Callbacks only record the newest desired
+    /// signature and intent epoch; a single MainActor drain reconciles it, so
+    /// overlapping callbacks cannot commit signatures out of order.
     func handleNetworkPathChange(isSatisfied: Bool, interfaceSignature: String) async {
         let nextSignature = isSatisfied ? interfaceSignature : "unsatisfied"
-        defer { lastNetworkPathSignature = nextSignature }
-        guard let previous = lastNetworkPathSignature,
-              previous != nextSignature,
-              isSatisfied,
-              scene.isActiveAndResumed,
-              !isRevoked,
-              isPaired,
-              let bridge else {
+        networkPathIntentEpoch &+= 1
+        // First observation while the scene is active is a baseline, not a
+        // change. First observation while deferred stays pending so returning
+        // to active can reconcile it (there is no earlier baseline to compare).
+        if lastNetworkPathSignature == nil,
+           pendingNetworkPathSignature == nil,
+           networkPathDrainTask == nil,
+           scene.isActiveAndResumed {
+            lastNetworkPathSignature = nextSignature
             return
         }
-        let hostIds = bridge.hosts.map(\.hostId)
-        if !hostIds.isEmpty {
-            bridge.startHostMonitor(hostIds: hostIds)
+        pendingNetworkPathSignature = nextSignature
+        // The drain already in flight owns this callback: it will re-read the
+        // newest pending signature after its current await. Do not block the
+        // monitor callback behind that gated reconnect.
+        guard networkPathDrainTask == nil else { return }
+        await drainPendingNetworkPathChanges()
+    }
+
+    /// Replay a path change that arrived while the scene was inactive or a
+    /// foreground resume reconnect was still in flight. Called after an active
+    /// transition, once the ordered resume (if any) has exposed observation.
+    func reconcileDeferredNetworkPathChange() async {
+        guard pendingNetworkPathSignature != nil || networkPathDrainTask != nil else { return }
+        await drainPendingNetworkPathChanges()
+    }
+
+    /// Keep at most one drain alive. A callback arriving while the worker is
+    /// awaiting a reconnect updates pending intent; the worker re-reads it
+    /// after the await. The outer loop also picks up a callback that landed as
+    /// the previous worker was finishing, so no newest intent is left behind.
+    private func drainPendingNetworkPathChanges() async {
+        while scene.isActiveAndResumed,
+              pendingNetworkPathSignature != nil || networkPathDrainTask != nil {
+            if let running = networkPathDrainTask {
+                await running.value
+                if networkPathDrainTask == running {
+                    networkPathDrainTask = nil
+                }
+                continue
+            }
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.processPendingNetworkPathChanges()
+            }
+            networkPathDrainTask = task
+            await task.value
+            if networkPathDrainTask == task {
+                networkPathDrainTask = nil
+            }
         }
-        if conversation != nil {
-            await bridge.reconnectConversation()
+    }
+
+    /// Process the newest pending intent serially. The signature is committed
+    /// only after the awaited reconnect settles and only if no newer callback
+    /// arrived while it was in flight; a stale completion never overwrites a
+    /// newer path. Offline/revoked/unpaired changes are recorded as seen
+    /// without a reconnect.
+    private func processPendingNetworkPathChanges() async {
+        while scene.isActiveAndResumed, let desired = pendingNetworkPathSignature {
+            pendingNetworkPathSignature = nil
+            let epoch = networkPathIntentEpoch
+            let previous = lastNetworkPathSignature
+            if desired == previous {
+                lastNetworkPathSignature = desired
+                continue
+            }
+            guard desired != "unsatisfied",
+                  !isRevoked,
+                  isPaired,
+                  let bridge else {
+                lastNetworkPathSignature = desired
+                continue
+            }
+            let hostIds = bridge.hosts.map(\.hostId)
+            if !hostIds.isEmpty {
+                bridge.startHostMonitor(hostIds: hostIds)
+            }
+            if conversation != nil {
+                #if DEBUG
+                if let probe = networkPathReconnectProbe {
+                    await probe()
+                }
+                #endif
+                await bridge.reconnectConversation()
+            }
+            // Re-read the newest intent after the await. A completion that is
+            // no longer the newest must not overwrite the newer signature.
+            if networkPathIntentEpoch != epoch {
+                if pendingNetworkPathSignature == desired {
+                    pendingNetworkPathSignature = nil
+                    lastNetworkPathSignature = desired
+                }
+                continue
+            }
+            lastNetworkPathSignature = desired
         }
     }
 
     func handleOpenURL(_ url: URL) async {
+        guard !isRevoked else { return }
+        let generation = activationGeneration
         if CloudSignInModel.isCloudCallback(url) {
+            guard generation == activationGeneration else { return }
             await cloudSignIn?.receiveCallback(url)
             return
         }
@@ -846,6 +1326,7 @@ extension AppRuntime {
             isStandalonePairingPromptVisible = true
             return
         }
+        guard generation == activationGeneration else { return }
         presentInvitationIfNeeded()
         await pairing.handleOpenURL(url)
     }
@@ -864,11 +1345,16 @@ extension AppRuntime {
 
     func removeLocalCA() async -> AppErrorCode? {
         guard let config = environment.configuration else { return .configuration }
+        if activeInstance?.id == "cloud-local" {
+            guard let target = config.instances.first(where: { $0.id != "cloud-local" }) else {
+                return .configuration
+            }
+            if let code = await switchInstance(id: target.id) {
+                return code
+            }
+        }
         do {
             _ = try config.removeCloudCA(instanceID: "cloud-local")
-            if activeInstance?.id == "cloud-local" {
-                return await switchInstance(id: "cloud-local")
-            }
             return nil
         } catch {
             return error.appErrorCode
@@ -895,6 +1381,33 @@ extension AppRuntime {
         return await switchInstance(id: option.id)
     }
 
+    /// Replacement installs a new activation. Notices, pending links and
+    /// pairing prompts belong to the old one and must not survive the swap.
+    /// Files and decoded pixels belong to the identity that fetched them. On
+    /// revocation, sign-out or device reset the instance's attachment tree and
+    /// the process-wide image cache must not outlive that identity.
+    private func clearIdentityScopedFiles() {
+        if let dataDirectory = bridge?.dataDirectory {
+            let downloads = dataDirectory.appendingPathComponent(
+                AppStorageLocations.attachmentsDirectoryName,
+                isDirectory: true
+            )
+            try? FileManager.default.removeItem(at: downloads)
+        }
+        ImagePipeline.shared.purge()
+    }
+
+    private func clearActivationScopedPresentation() {
+        notice = nil
+        presentation.dismissOwnedSheets()
+        // A pairing link is app-level intent: switching to the target
+        // Standalone instance is how the user confirms it, so the pending URL
+        // and prompt survive the switch. Only presentation from the previous
+        // activation is dropped.
+        standaloneSwitchError = nil
+        pendingDeepLink = nil
+    }
+
     func switchInstance(id: String) async -> AppErrorCode? {
         guard !isSwitchingInstance,
               let config = environment.configuration,
@@ -904,25 +1417,31 @@ extension AppRuntime {
         isSwitchingInstance = true
         defer { isSwitchingInstance = false }
         do {
+            let lifecycle = lifecycleEpoch
             let newBridge = try await environment.makeBridge(for: target)
+            guard lifecycle == lifecycleEpoch else { return .cancelled }
             _ = try config.activate(id: id)
             bridge?.closeConversation()
             bridge?.stopHostMonitor()
             activationGeneration &+= 1
+            lifecycleEpoch &+= 1
             let generation = activationGeneration
+            clearActivationScopedPresentation()
             bridge = newBridge
             bootstrapError = nil
             activeInstance = target
             dataDirectory = target.dataDirectory
+            didFinishLaunchRestore = false
+            rootState = .restoring
             conversation = nil
             didBootstrap = false
-            isPaired = newBridge.shell?.auth == .paired
-            isRevoked = false
+            refreshPairedState()
             prefersInvitationAfterDeviceReset = false
-            selectedHostId = newBridge.shell?.lastSession?.hostId
-                ?? newBridge.shell?.defaultHost
+            applySelectedHost(
+                newBridge.shell?.lastSession?.hostId
+                    ?? newBridge.shell?.defaultHost
+            )
             defaultRunningDelivery = config.defaultRunningDelivery
-            newBridge.selectedHostId = selectedHostId
             pairing = PairingModel(bridge: newBridge)
             diagnostics = DiagnosticsModel(
                 bridge: newBridge,
@@ -983,15 +1502,19 @@ extension AppRuntime {
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         activationGeneration &+= 1
+        lifecycleEpoch &+= 1
         let generation = activationGeneration
+        clearActivationScopedPresentation()
         bridge = newBridge
         conversation = nil
         didBootstrap = false
-        isPaired = newBridge.shell?.auth == .paired
-        isRevoked = false
-        selectedHostId = newBridge.shell?.lastSession?.hostId
-            ?? newBridge.shell?.defaultHost
-        newBridge.selectedHostId = selectedHostId
+        didFinishLaunchRestore = false
+        rootState = .restoring
+        refreshPairedState()
+        applySelectedHost(
+            newBridge.shell?.lastSession?.hostId
+                ?? newBridge.shell?.defaultHost
+        )
         pairing = PairingModel(bridge: newBridge)
         diagnostics = DiagnosticsModel(
             bridge: newBridge,
@@ -1001,7 +1524,17 @@ extension AppRuntime {
                 instanceId: activeInstance?.id
             )
         )
+        settings = SettingsModel(
+            bridge: newBridge,
+            appVersion: environment.appVersion,
+            dataDirectory: environment.dataDirectory,
+            isStaging: options.staging || activeInstance?.environment == .staging,
+            isFixtureBacked: environment.usesFixtures,
+            onDeviceReset: {},
+            appLog: appLog
+        )
         accountSettings = AccountSettingsModel(bridge: newBridge)
+        cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: activeInstance)
         installCallbacks()
         await start()
         reconcileSceneAfterRuntimeReplacement(generation: generation)

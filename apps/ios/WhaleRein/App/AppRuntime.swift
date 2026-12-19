@@ -19,6 +19,37 @@ enum RootState: Equatable, Sendable {
     case empty(RootEmptyReason)
     case failed(AppErrorCode)
     case upgradeRequired(AppErrorCode)
+    case revoked
+}
+
+/// The single root surface selected for the current runtime state. Kept pure so
+/// root routing (including locked-Keychain recovery) is testable without SwiftUI.
+enum RootContent: Equatable, Sendable {
+    case revoked
+    case upgradeRequired
+    case restoring
+    case paired
+    case cloudSignIn
+    case keychainLocked
+    case unavailable(AppErrorCode)
+    case invitation
+}
+
+/// One-shot notice that outlives the surface which produced it: a Host mutation
+/// whose confirmed result arrived after its sheet was dismissed, or an
+/// invitation link that was queued while another pairing step was in progress.
+enum AppNotice: Equatable, Identifiable {
+    case pairingLinkDiscarded
+    case sessionCreated(hostId: String, sessionId: String, title: String?)
+
+    var id: String {
+        switch self {
+        case .pairingLinkDiscarded:
+            return "pairingLinkDiscarded"
+        case let .sessionCreated(hostId, sessionId, _):
+            return "sessionCreated:\(hostId)/\(sessionId)"
+        }
+    }
 }
 
 @MainActor
@@ -32,6 +63,10 @@ final class AppRuntime {
 
     var environment: AppEnvironment
     let router: AppRouter
+    /// Root-owned sheets and dialogs. Kept on the runtime so identity-loss
+    /// transitions can dismiss presentation that belongs to the previous
+    /// identity; see `RootPresentation`.
+    let presentation = RootPresentation()
     let options: LaunchOptions
     var bridge: AppStateBridge?
     var activeInstance: AppInstance?
@@ -56,6 +91,9 @@ final class AppRuntime {
     }
 
     var pendingDeepLink: DeepLinkTarget?
+    /// Monotonic count of deep links handed to the runtime. An in-flight
+    /// bootstrap uses it to detect a link that arrived after its start snapshot.
+    @ObservationIgnored var deepLinkSequence: UInt64 = 0
     /// Standalone invitation link received while a Cloud instance is active.
     /// Held until the user confirms the switch prompt or cancels it.
     var pendingStandalonePairingURL: URL?
@@ -67,13 +105,35 @@ final class AppRuntime {
     var rootState: RootState = .restoring
     var selectedHostId: String?
     var isPaired: Bool = false
-    var isRevoked: Bool = false
+    /// Derived from the single root lifecycle state owned by Core's access
+    /// projection and the runtime's repair/reset transitions.
+    var isRevoked: Bool { rootState == .revoked }
+
+    /// Single writer for cached Host selection so the runtime and bridge agree.
+    func applySelectedHost(_ id: String?) {
+        selectedHostId = id
+        bridge?.selectedHostId = id
+    }
+
+    /// Single writer for the cached paired projection. Explicit overrides cover
+    /// revocation/sign-out/reset repairs that intentionally outrun a stale shell.
+    func refreshPairedState(overriding: Bool? = nil) {
+        isPaired = overriding ?? (bridge?.shell?.auth == .paired)
+    }
+    var isAccessBlocked: Bool {
+        switch rootState {
+        case .revoked, .upgradeRequired: true
+        default: false
+        }
+    }
+    var revocationForgetError: AppErrorCode?
+    /// A result the user still needs to see after the originating surface left.
+    var notice: AppNotice?
     var isPrivacyShieldVisible: Bool = false
     var isOfflineCached: Bool = false
     var prefersInvitationAfterDeviceReset: Bool = false
     var reasoningVisible: Bool = false
     var defaultRunningDelivery: AppDeliveryChoice = .queue
-    var defaultRunningDeliveryError: L10nKey?
 
     var activationGeneration: UInt64 = 0
     var scene = AppSceneLifecycle()
@@ -84,10 +144,30 @@ final class AppRuntime {
     let fileManager: FileManager
     var didBootstrap = false
     var bootstrappingGeneration: UInt64?
+    var bootstrappingEpoch: UInt64?
+    /// Invalidates an in-flight bootstrap across pairing/revocation/reset
+    /// boundaries that do not replace the runtime.
+    @ObservationIgnored var bootstrapEpoch: UInt64 = 0
+    /// Invalidates pairing/lifecycle work across revocation, reset, sign-out
+    /// and runtime replacement.
+    @ObservationIgnored var lifecycleEpoch: UInt64 = 0
     var didFinishLaunchRestore = false
     var scenePhase: AppScenePhase = .active
     @ObservationIgnored var pathMonitor: NWPathMonitor?
+    /// Last path signature reconciled with the live scene. Used as the baseline
+    /// for deciding whether a newer path intent needs a reconnect.
     @ObservationIgnored var lastNetworkPathSignature: String?
+    /// Newest path signature received from the monitor but not yet reconciled.
+    /// Kept while the scene is inactive or a foreground resume is in flight.
+    @ObservationIgnored var pendingNetworkPathSignature: String?
+    /// Monotonic intent token; a reconnect that finishes after a newer callback
+    /// must not commit its stale signature over the newer intent.
+    @ObservationIgnored var networkPathIntentEpoch: UInt64 = 0
+    /// Single MainActor drain for path reconciliation. One worker processes the
+    /// newest pending intent; overlapping callbacks collapse into it.
+    @ObservationIgnored var networkPathDrainTask: Task<Void, Never>?
+    @ObservationIgnored var launchRestoreTask: Task<Void, Never>?
+    @ObservationIgnored var launchRestoreGeneration: UInt64?
 
     #if ENABLE_DEV_TOOLS
     /// App-level replacement hook used when a fixture session must return to
@@ -98,6 +178,13 @@ final class AppRuntime {
 
     #if DEBUG
     var scenarioTransitionFailed = false
+    /// Test seam for observing one launch-restore pass. Nil in normal use.
+    @ObservationIgnored var launchRestoreProbe: ((UInt64) async -> Void)?
+    /// Test seam for gating/reporting runtime-initiated session list loads.
+    @ObservationIgnored var sessionLoadProbe: ((String) async -> Void)?
+    /// Test seam for gating/observing the network-path reconnect worker before
+    /// it dispatches `.reconnectConversation`.
+    @ObservationIgnored var networkPathReconnectProbe: (() async -> Void)?
     #endif
 
     init(
@@ -118,9 +205,6 @@ final class AppRuntime {
         self.router = router ?? AppRouter()
         self.appLog = appLog
         self.fileManager = fileManager
-        self.isPaired = bridge?.shell?.auth == .paired
-        self.selectedHostId = bridge?.shell?.lastSession?.hostId
-            ?? bridge?.shell?.defaultHost
         self.reasoningVisible = environment.configuration?.configuration.reasoningVisible ?? false
         self.defaultRunningDelivery = environment.configuration?.defaultRunningDelivery ?? .queue
 
@@ -146,7 +230,11 @@ final class AppRuntime {
         self.cloudSignIn = nil
         self.launchInterval = AppSignposts.beginLaunch()
         self.cloudSignIn = makeCloudSignIn(bridge: bridge, instance: environment.activeInstance)
-        bridge?.selectedHostId = self.selectedHostId
+        refreshPairedState()
+        applySelectedHost(
+            bridge?.shell?.lastSession?.hostId
+                ?? bridge?.shell?.defaultHost
+        )
         installCallbacks()
     }
 
@@ -172,6 +260,17 @@ final class AppRuntime {
             guard let self, self.activationGeneration == generation else { return }
             self.cloudSignIn?.markSignedOutLocally(pending: pending)
             self.cloudDidSignOut()
+        }
+        bridge?.onAccessStateChanged = { [weak self] access in
+            guard let self, self.activationGeneration == generation else { return }
+            self.applyCoreAccess(access)
+        }
+        if let access = bridge?.shell?.access {
+            applyCoreAccess(access)
+        }
+        pairing.onAccessLoss = { [weak self] code in
+            guard let self, self.activationGeneration == generation else { return }
+            self.applyUnobservedAccessFailure(code)
         }
     }
 
@@ -323,5 +422,26 @@ final class AppRuntime {
                 #endif
             }()
         )
+    }
+}
+
+extension AppRuntime {
+    /// Resolve the root surface from the current lifecycle, activation and
+    /// bootstrap failure. A Keychain-locked cold launch has no bridge, so it
+    /// must be recognized before the generic unavailable fallback.
+    var rootContent: RootContent {
+        if case .revoked = rootState { return .revoked }
+        if case .upgradeRequired = rootState { return .upgradeRequired }
+        if bridge == nil,
+           bootstrapError == .keychainUnavailable || rootState == .failed(.keychainUnavailable) {
+            return .keychainLocked
+        }
+        if bridge != nil && !didFinishLaunchRestore { return .restoring }
+        if isPaired { return .paired }
+        if cloudSignIn != nil, !prefersInvitationAfterDeviceReset { return .cloudSignIn }
+        if bridge == nil, !prefersInvitationAfterDeviceReset {
+            return .unavailable(bootstrapError ?? .configuration)
+        }
+        return .invitation
     }
 }

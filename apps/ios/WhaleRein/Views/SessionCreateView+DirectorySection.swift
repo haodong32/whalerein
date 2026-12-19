@@ -7,7 +7,7 @@ import WhaleReinMobile
 extension SessionCreateView {
     var recentWorkspaces: [WorkspaceSummaryView] {
         guard let bridge else { return [] }
-        return bridge.recentWorkspaces(prioritizing: effectiveAgentId)
+        return bridge.recentWorkspaces(for: hostId, prioritizing: effectiveAgentId)
     }
 
     var directorySection: some View {
@@ -105,7 +105,7 @@ extension SessionCreateView {
         if case let .custom(path) = directory {
             draftPath = path
         } else {
-            draftPath = bridge?.suggestedCreateCwd ?? "/"
+            draftPath = bridge?.suggestedCreateCwd(for: hostId) ?? "/"
         }
         showsPathRequired = false
         showsCustomPath = true
@@ -143,6 +143,7 @@ extension SessionCreateView {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
             .task {
+                showsPathRequired = false
                 try? await Task.sleep(for: .milliseconds(150))
                 customPathFocused = true
             }

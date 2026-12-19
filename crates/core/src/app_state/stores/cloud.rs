@@ -9,6 +9,7 @@ use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
     CloudDirectoryHostEntry, CloudSnapshot,
 };
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
 /// Error scopes used by [`CloudSnapshot::error_scope`].
 pub(crate) const SCOPE_AUTH: &str = "auth";
@@ -92,6 +93,14 @@ pub(crate) struct CloudStore {
     error_scope: String,
     auth_generation: u64,
     account_generation: u64,
+    /// True once this process has observed a Cloud account. A cold shell
+    /// refresh may discover the locally retained account; after an account
+    /// has been observed and cleared, a late signed-in shell result must not
+    /// resurrect it.
+    account_seen: bool,
+    /// Latest directory read; an older read's success or failure must not
+    /// replace the result of a newer read for the same account.
+    directory_read: OpFence,
 }
 
 impl CloudStore {
@@ -150,6 +159,9 @@ impl CloudStore {
     /// Replace the whole projection, used only by deterministic seeding.
     pub(crate) fn replace(&mut self, snapshot: CloudSnapshot) {
         self.account_generation = self.account_generation.wrapping_add(1);
+        if snapshot.account.is_some() {
+            self.account_seen = true;
+        }
         self.platform = snapshot.platform;
         self.environment = snapshot.environment;
         self.auth_attempt = snapshot.auth_attempt;
@@ -187,6 +199,9 @@ impl CloudStore {
     /// Merge the account fields read with the shell, keeping per-screen reads
     /// (sessions, directory, attempt) intact for the same account identity.
     pub(crate) fn apply_shell(&mut self, cloud: CloudSnapshot) {
+        if cloud.account.is_some() {
+            self.account_seen = true;
+        }
         let changes_account = match (&self.identity, cloud.account.as_ref()) {
             (CloudIdentity::SignedIn(active), Some(account)) => !active.same_identity(account),
             (CloudIdentity::SignedIn(_), None) => true,
@@ -258,6 +273,27 @@ impl CloudStore {
         self.account_generation
     }
 
+    pub(crate) fn has_seen_account(&self) -> bool {
+        self.account_seen
+    }
+
+    pub(crate) fn begin_directory_read(&mut self) -> OpToken {
+        let token = self.directory_read.begin();
+        self.begin(SCOPE_DIRECTORY);
+        token
+    }
+
+    /// Reserve a directory fence for a refresh triggered by another
+    /// operation (for example a successful connect) without forcing the
+    /// directory into a full loading state.
+    pub(crate) fn fence_directory_read(&mut self) -> OpToken {
+        self.directory_read.begin()
+    }
+
+    pub(crate) fn directory_read_applies(&self, token: OpToken) -> bool {
+        self.directory_read.accepts(token)
+    }
+
     pub(crate) fn directory_host_ids(&self) -> Vec<&str> {
         match &self.identity {
             CloudIdentity::SignedIn(active) => active
@@ -301,6 +337,7 @@ impl CloudStore {
     }
 
     pub(crate) fn account(&mut self, account: CloudAccountProfile) {
+        self.account_seen = true;
         let changes_account = !matches!(
             &self.identity,
             CloudIdentity::SignedIn(active) if active.same_identity(&account)

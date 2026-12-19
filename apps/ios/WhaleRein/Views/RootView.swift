@@ -7,15 +7,34 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedSessionId: String?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State var showsCreate = false
-    @State private var management: ConversationManagement?
-    @State var forkingSessionId: String?
-    @State var forkFailure: ForkFailure?
     #if ENABLE_DEV_TOOLS
     @State var opensDeveloperToolsAfterSettings = false
     #endif
 
+    /// Root-owned sheets live on the runtime so identity-loss transitions can
+    /// dismiss them (a sheet's content carries identity-scoped session data).
+    private var presentation: Bindable<RootPresentation> {
+        Bindable(app.presentation)
+    }
+
+    /// Compatibility accessors: fork presentation is stored on the runtime so
+    /// identity transitions and activation replacement can clear it.
+    var forkingSessionId: String? {
+        get { app.presentation.forkingSessionId }
+        set { app.presentation.forkingSessionId = newValue }
+    }
+
+    var forkFailure: ForkFailure? {
+        get { app.presentation.forkFailure }
+        set { app.presentation.forkFailure = newValue }
+    }
+
     var body: some View {
+        // Read the runtime-owned sheet state so this root observes it: an
+        // identity-loss transition clears the state, and the presented sheet
+        // must be dismissed with the identity that opened it.
+        let _ = app.presentation.management
+        let _ = app.presentation.showsCreate
         ZStack {
             content
             if app.isPrivacyShieldVisible {
@@ -30,36 +49,20 @@ struct RootView: View {
             hidesDeveloperStatus: developerStatusHidden
         ))
         .overlay(alignment: .top) {
-            if forkingSessionId != nil {
+            if app.presentation.forkingSessionId != nil {
                 forkProgressBanner
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .developerEnvironmentWatermark(environmentWatermarkText)
-        .animation(.snappy(duration: 0.2), value: forkingSessionId)
-        .alert(
-            L10nKey.conversationForkFailedTitle.string,
-            isPresented: Binding(
-                get: { forkFailure != nil },
-                set: { if !$0 { forkFailure = nil } }
-            ),
-            presenting: forkFailure
-        ) { failure in
-            Button(L10nKey.commonRetry.string) {
-                forkFailure = nil
-                startFork(hostId: failure.hostId, sessionId: failure.sessionId)
-            }
-            Button(L10nKey.conversationForkRefresh.string) {
-                forkFailure = nil
-                Task { await app.refreshSwitcher() }
-            }
-            Button(L10nKey.commonClose.string, role: .cancel) {
-                forkFailure = nil
-            }
-        } message: { failure in
-            Text(verbatim: failure.message)
-        }
+        .animation(.snappy(duration: 0.2), value: app.presentation.forkingSessionId)
+        .modifier(ForkFailureAlert(
+            failure: presentation.forkFailure,
+            onRetry: { failure in startFork(hostId: failure.hostId, sessionId: failure.sessionId) },
+            onRefresh: { Task { await app.refreshSwitcher() } }
+        ))
         .modifier(StandalonePairingPromptModifier(runtime: runtime))
+        .modifier(AppNoticeAlert(runtime: runtime))
         .task {
             #if ENABLE_DEV_TOOLS
             runtime.exitFixtureHandler = onExitFixture
@@ -74,6 +77,7 @@ struct RootView: View {
         .onChange(of: app.conversation) { _, active in
             selectedSessionId = active.map { "\($0.hostId)/\($0.sessionId)" }
         }
+        .modifier(HostListReconciliationModifier(runtime: app))
         .onChange(of: selectedSessionId) { _, value in
             guard let value else {
                 if app.conversation != nil {
@@ -108,39 +112,17 @@ struct RootView: View {
                     #endif
                 }
             )
+            .id(app.activationGeneration)
             .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
         }
-        .sheet(item: $management) { item in
-            if let bridge = app.bridge {
-                Group {
-                    switch item {
-                    case .details(let hostId, let sessionId):
-                        SessionDetailsView(
-                            hostId: hostId,
-                            sessionId: sessionId,
-                            bridge: bridge,
-                            cached: app.isOfflineCached
-                        )
-                    }
-                }
-                .modifier(runtimeContextMarker)
-                .privacyShield(app.isPrivacyShieldVisible)
-            }
+        .sheet(item: presentation.management) { item in
+            ownedDetailsSheet(item)
         }
-        .sheet(isPresented: $showsCreate) {
-            if let hostId = createTargetHostId,
-               let bridge = app.bridge {
-                SessionCreateView(
-                    hostId: hostId,
-                    bridge: bridge,
-                    openConversation: { hostId, sessionId in
-                        app.openConversation(hostId: hostId, sessionId: sessionId)
-                    }
-                )
-                .modifier(runtimeContextMarker)
-                .privacyShield(app.isPrivacyShieldVisible)
-            }
+        .sheet(isPresented: presentation.showsCreate, onDismiss: {
+            app.presentation.createHostId = nil
+        }) {
+            ownedCreateSheet
         }
         .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
             DiagnosticsView(model: app.diagnostics)
@@ -178,37 +160,44 @@ struct RootView: View {
 
     @ViewBuilder
     private var content: some View {
-        if app.isRevoked {
+        switch app.rootContent {
+        case .revoked:
             RevokedDeviceView(app: app)
-        } else if app.bridge != nil && !app.didFinishLaunchRestore {
+        case .upgradeRequired:
+            ConversationRootPlaceholderView(app: app)
+        case .restoring:
             VStack(spacing: 12) {
                 WhaleReinMarkView(size: 40)
                 ProgressView()
                 Text(L10n.conversationRestoring.key).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if app.isPaired {
+        case .paired:
             pairedRoot
-        } else if let cloud = app.cloudSignIn, !app.prefersInvitationAfterDeviceReset {
-            CloudSignInRootView(
-                cloud: cloud,
-                serviceSelection: serviceSelection,
-                appState: app.bridge
-            ) {
-                Task { await app.openStandalonePairing() }
-            } onOpenDeveloperTools: {
-                #if ENABLE_DEV_TOOLS
-                runtime.router.showsDeveloperTools = true
-                #endif
+        case .cloudSignIn:
+            if let cloud = app.cloudSignIn {
+                CloudSignInRootView(
+                    cloud: cloud,
+                    serviceSelection: serviceSelection,
+                    appState: app.bridge
+                ) {
+                    Task { await app.openStandalonePairing() }
+                } onOpenDeveloperTools: {
+                    #if ENABLE_DEV_TOOLS
+                    runtime.router.showsDeveloperTools = true
+                    #endif
+                }
             }
-        } else if app.bridge == nil, !app.prefersInvitationAfterDeviceReset {
+        case .keychainLocked:
+            KeychainLockedView(app: app)
+        case .unavailable(let code):
             ContentUnavailableView {
                 Label(
                     app.activeInstance?.service == .cloud ? L10n.cloudWelcomeTitle.key : L10n.appName.key,
                     systemImage: app.activeInstance?.service == .cloud ? "icloud.slash" : "exclamationmark.triangle"
                 )
             } description: {
-                Text(L10nKey.errorKey(for: app.bootstrapError ?? .configuration).key)
+                Text(L10nKey.errorKey(for: code).key)
             } actions: {
                 Button(L10n.commonRetry.key) {
                     Task { _ = await app.retryConfiguration() }
@@ -216,7 +205,7 @@ struct RootView: View {
                 .accessibilityIdentifier("cloud.retry")
             }
             .accessibilityIdentifier("cloud.unavailable")
-        } else {
+        case .invitation:
             InvitationView(
                 pairing: app.pairing,
                 onDismiss: { app.dismissInvitationSheet() }
@@ -238,13 +227,30 @@ struct RootView: View {
                     onSelectHost: { await app.selectHostInSwitcher($0) },
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
                     onOpenSession: { hostId, sessionId in
+                        guard app.isPaired, !app.isAccessBlocked else { return }
                         app.openConversation(hostId: hostId, sessionId: sessionId)
                     },
-                    onDetails: { management = .details(hostId: $0.hostId, sessionId: $0.sessionId) },
+                    onDetails: {
+                        app.presentation.management = .details(
+                            hostId: $0.hostId,
+                            sessionId: $0.sessionId
+                        )
+                    },
                     onFork: { startFork(hostId: $0.hostId, sessionId: $0.sessionId) },
                     onAddHost: app.activeInstance?.isStandalone == true ? { app.openManualPairing() } : nil,
-                    onSettings: { app.router.present(.settings) }
+                    onSettings: { app.router.present(.settings) },
+                    onRetainedCreate: { hostId, sessionId in
+                        guard app.isPaired, !app.isAccessBlocked else { return }
+                        app.presentNotice(
+                            .sessionCreated(hostId: hostId, sessionId: sessionId, title: "")
+                        )
+                    },
+                    createLifecycle: currentCreateLifecycle,
+                    createLifecycleIsCurrent: { lifecycle in
+                        createLifecycleIsCurrent(lifecycle)
+                    }
                 )
+                .id(app.activationGeneration)
             }
         } detail: {
             conversationContent
@@ -271,7 +277,10 @@ struct RootView: View {
                 isCached: app.isOfflineCached,
                 onToggleReasoning: { app.setReasoningVisible(!app.reasoningVisible) },
                 onShowDetails: {
-                    management = .details(hostId: active.hostId, sessionId: active.sessionId)
+                    app.presentation.management = .details(
+                        hostId: active.hostId,
+                        sessionId: active.sessionId
+                    )
                 },
                 onFork: {
                     startFork(hostId: active.hostId, sessionId: active.sessionId)

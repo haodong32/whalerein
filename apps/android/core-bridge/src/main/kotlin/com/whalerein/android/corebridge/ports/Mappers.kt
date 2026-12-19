@@ -4,8 +4,14 @@ import com.whalerein.android.corebridge.BridgeFailure
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.corebridge.AppError
+import com.whalerein.android.corebridge.AppQuestionBatchView
+import com.whalerein.android.corebridge.ApprovalItem
 import com.whalerein.android.corebridge.ErrorCode
 import com.whalerein.android.corebridge.FfiException
+import com.whalerein.android.corebridge.QueueItemView
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
+import com.whalerein.android.state.conversation.Guard
+import com.whalerein.android.state.core.SessionRef
 
 /** Stable, redacted failure for any unexpected bridge throwable. */
 internal fun Throwable.toCoreFailure(): CoreFailure = when (this) {
@@ -37,6 +43,24 @@ private fun failureMessage(code: String): String = when (code) {
 /** Classification for a projection failure that arrived inside a snapshot. */
 internal fun AppError.toCoreFailure(): CoreFailure =
     CoreFailure(code.failureCode(), code.failureMessage(), retryable)
+
+/**
+ * Stable failure for an AppError carried by a snapshot or expected result:
+ * lowercase wire code, no message, preserving retryability.
+ */
+internal fun AppError.toStableCoreFailure(): CoreFailure =
+    CoreFailure(code.name.lowercase(), "", retryable = retryable)
+
+internal fun SessionRef.toAppSessionRef(
+    sessionId: String = this.sessionId.value,
+): AppSessionRef = AppSessionRef(host.hostId.value, sessionId)
+
+internal fun ApprovalItem.toGuard(): Guard = Guard("$approvalId:$version")
+
+internal fun AppQuestionBatchView.toGuard(): Guard =
+    Guard(guardToken.ifEmpty { "$batchId:$phase" })
+
+internal fun QueueItemView.toGuard(): Guard = Guard(deliveryId ?: itemId)
 
 /**
  * `:state` vocabulary for one projection code. The two capability prompts keep

@@ -1473,7 +1473,6 @@ impl CommandService {
     /// The durable request lane is not ready. Production has one transport:
     /// submit and reads wait for the next subscribed generation of the shared
     /// connection within the remaining request budget.
-    #[allow(dead_code)]
     fn lane_unavailable() -> AccessError {
         AccessError::transport("the host request lane is not ready")
     }

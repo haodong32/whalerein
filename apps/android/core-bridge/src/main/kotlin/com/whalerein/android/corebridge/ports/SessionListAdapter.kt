@@ -17,11 +17,9 @@ import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.SessionRef
 import com.whalerein.android.corebridge.AppAction
-import com.whalerein.android.corebridge.AppError
 import com.whalerein.android.corebridge.MutationStatus
 import com.whalerein.android.corebridge.SessionCreateRequest
 import com.whalerein.android.corebridge.AppSessionDetail
-import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import com.whalerein.android.corebridge.SessionRow
 
 /**
@@ -65,12 +63,12 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
 
     override suspend fun details(session: SessionRef): Outcome<SessionDetails> = suspendOutcome {
         val bridge = controller
-        bridge.dispatch(AppAction.LoadSessionDetails(session.toAppRef()))
+        bridge.dispatch(AppAction.LoadSessionDetails(session.toAppSessionRef()))
         val management = bridge.sessionManagementSnapshot()
         val detail = management?.details
         if (detail == null) {
             throw CoreFailureException(
-                management?.detailsError.toFailure()
+                management?.detailsError?.toStableCoreFailure()
                     ?: CoreFailure(SessionListFailureCodes.DETAILS_REQUIRED, "The session is unavailable."),
             )
         }
@@ -117,7 +115,7 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
                 // not discard it, otherwise a retry would create a second
                 // session.
                 val details = runCatching {
-                    bridge.dispatch(AppAction.LoadSessionDetails(session.toAppRef()))
+                    bridge.dispatch(AppAction.LoadSessionDetails(session.toAppSessionRef()))
                     val detail = bridge.sessionManagementSnapshot()?.details
                     if (detail != null &&
                         detail.hostId == host.hostId.value &&
@@ -132,12 +130,12 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
             }
 
             MutationStatus.UNCERTAIN -> throw CoreFailureException(
-                create.error.toFailure()
+                create.error?.toStableCoreFailure()
                     ?: CoreFailure("uncertain", "The create result is unconfirmed.", retryable = true),
             )
 
             MutationStatus.FAILED -> throw CoreFailureException(
-                create.error.toFailure()
+                create.error?.toStableCoreFailure()
                     ?: CoreFailure("internal", "The session could not be created."),
             )
 
@@ -155,7 +153,7 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
         // A resolved turn id from session details selects the same latest-turn
         // fork; it is not a second wire field and must not be rejected.
         val bridge = controller
-        bridge.dispatch(AppAction.ForkSessionAt(session.toAppRef()))
+        bridge.dispatch(AppAction.ForkSessionAt(session.toAppSessionRef()))
         val fork = bridge.sessionManagementSnapshot()?.fork
             ?: throw CoreFailureException(CoreFailure("internal", "The fork result is unavailable."))
         when (fork.status) {
@@ -178,13 +176,13 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
                 val detail = fork.child?.takeIf {
                     it.hostId == session.host.hostId.value && it.sessionId == childId
                 } ?: runCatching {
-                    bridge.dispatch(AppAction.LoadSessionDetails(child.toAppRef()))
+                    bridge.dispatch(AppAction.LoadSessionDetails(child.toAppSessionRef()))
                     bridge.sessionManagementSnapshot()?.details?.takeIf {
                         it.hostId == session.host.hostId.value && it.sessionId == childId
                     }
                 }.getOrNull()
                     ?: throw CoreFailureException(
-                        fork.childError.toFailure()
+                        fork.childError?.toStableCoreFailure()
                             ?: CoreFailure(
                                 SessionListFailureCodes.DETAILS_REQUIRED,
                                 "The forked session details could not be read.",
@@ -199,12 +197,12 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
             }
 
             MutationStatus.UNCERTAIN -> throw CoreFailureException(
-                fork.error.toFailure()
+                fork.error?.toStableCoreFailure()
                     ?: CoreFailure("uncertain", "The fork result is unconfirmed.", retryable = true),
             )
 
             MutationStatus.FAILED -> throw CoreFailureException(
-                fork.error.toFailure()
+                fork.error?.toStableCoreFailure()
                     ?: CoreFailure("internal", "The session could not be forked."),
             )
 
@@ -227,9 +225,6 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
     }
 }
 
-private fun SessionRef.toAppRef(): AppSessionRef =
-    AppSessionRef(host.hostId.value, sessionId.value)
-
 private fun SessionRow.toSummary(): SessionSummary = SessionSummary(
     sessionId = com.whalerein.android.state.core.SessionId(sessionId),
     title = title.ifEmpty { null },
@@ -250,10 +245,6 @@ private fun AppSessionDetail.toDetails(session: SessionRef): SessionDetails = Se
     updatedAtMillis = updatedAtUnixMs,
     cached = false,
 )
-
-private fun AppError?.toFailure(): CoreFailure? = this?.let {
-    CoreFailure(it.code.name.lowercase(), "", it.retryable)
-}
 
 private fun notFound(message: String): CoreFailure =
     CoreFailure(SessionListFailureCodes.DETAILS_REQUIRED, message)

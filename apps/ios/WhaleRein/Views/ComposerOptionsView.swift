@@ -4,13 +4,56 @@
 import SwiftUI
 import WhaleReinMobile
 
+enum ComposerOptionsSource {
+    case active
+    case inspection
+}
+
 struct ComposerOptionsView: View {
     @Environment(\.dismiss) private var dismiss
     let bridge: AppStateBridge
     let hostId: String
     let sessionId: String
+    let source: ComposerOptionsSource
 
-    var management: SessionManagementSnapshot? { bridge.sessionManagement }
+    struct Projection {
+        let picker: ModelPickerView?
+        let effectiveModel: EffectiveModelView?
+        let catalogStatus: LoadStatus
+        let catalogError: AppError?
+        let sessionModelStatus: LoadStatus
+        let selection: ModelSelectionView
+    }
+
+    var management: Projection? {
+        switch source {
+        case .active:
+            guard let snapshot = bridge.sessionManagement,
+                  snapshot.session?.hostId == hostId,
+                  snapshot.session?.sessionId == sessionId
+            else { return nil }
+            return Projection(
+                picker: snapshot.picker,
+                effectiveModel: snapshot.effectiveModel,
+                catalogStatus: snapshot.catalogStatus,
+                catalogError: snapshot.catalogError,
+                sessionModelStatus: snapshot.sessionModelStatus,
+                selection: snapshot.selection
+            )
+        case .inspection:
+            guard let inspection = bridge.inspection(for: hostId, sessionId: sessionId) else {
+                return nil
+            }
+            return Projection(
+                picker: inspection.picker,
+                effectiveModel: inspection.effectiveModel,
+                catalogStatus: inspection.catalogStatus,
+                catalogError: inspection.catalogError,
+                sessionModelStatus: inspection.sessionModelStatus,
+                selection: inspection.selection
+            )
+        }
+    }
     var picker: ModelPickerView? { management?.picker }
     private var effective: EffectiveModelView? { picker?.effective ?? management?.effectiveModel }
     var isModelLoading: Bool {

@@ -15,22 +15,21 @@ struct SessionDetailsView: View {
 
     @State private var showsModelOptions = false
     @State private var showsTechnical = false
-    @State private var copiedKey: String?
+    @State private var copyFeedback = CopyFeedback()
 
     private var row: SessionRow? {
         bridge?.sessionRows.first { $0.hostId == hostId && $0.sessionId == sessionId }
     }
 
-    private var management: SessionManagementSnapshot? {
-        guard let snapshot = bridge?.sessionManagement,
-              snapshot.session?.hostId == hostId,
-              snapshot.session?.sessionId == sessionId
-        else { return nil }
-        return snapshot
+    private var inspection: AppSessionInspection? {
+        bridge?.inspection(for: hostId, sessionId: sessionId)
     }
 
     private var detail: AppSessionDetail? {
-        guard let detail = management?.details, detail.sessionId == sessionId else { return nil }
+        guard let detail = inspection?.details,
+              detail.hostId == hostId,
+              detail.sessionId == sessionId
+        else { return nil }
         return detail
     }
 
@@ -51,12 +50,24 @@ struct SessionDetailsView: View {
             }
             .task(id: "\(hostId)/\(sessionId)") {
                 guard let bridge else { return }
+                guard !Task.isCancelled else { return }
                 await bridge.loadSessionDetails(hostId: hostId, sessionId: sessionId)
+                guard !Task.isCancelled else { return }
                 await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
+            }
+            .onChange(of: "\(hostId)/\(sessionId)") { _, _ in
+                copyFeedback.reset()
+                showsTechnical = false
+                showsModelOptions = false
             }
             .sheet(isPresented: $showsModelOptions) {
                 if let bridge {
-                    ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
+                    ComposerOptionsView(
+                        bridge: bridge,
+                        hostId: hostId,
+                        sessionId: sessionId,
+                        source: .inspection
+                    )
                         .privacyShieldFromEnvironment()
                 }
             }
@@ -121,7 +132,7 @@ struct SessionDetailsView: View {
     private var agentName: String {
         if let name = row?.agentName, !name.isEmpty { return name }
         if let instanceId = row?.instanceId,
-           let name = management?.agents.first(where: { $0.agentId == instanceId })?.name,
+           let name = bridge?.agentName(forInstanceId: instanceId, hostId: hostId),
            !name.isEmpty {
             return name
         }
@@ -186,7 +197,7 @@ struct SessionDetailsView: View {
     }
 
     private var effectiveModel: EffectiveModelView? {
-        management?.picker?.effective ?? management?.effectiveModel
+        inspection?.picker?.effective ?? inspection?.effectiveModel
     }
 
     private var modelSummary: String {
@@ -212,7 +223,7 @@ struct SessionDetailsView: View {
                 if let instanceId = row?.instanceId, !instanceId.isEmpty {
                     clipboardRow(L10nKey.sessionsDetailsAgent.string, value: instanceId, key: "instance")
                 }
-                if let origin = row?.agentOrigin ?? management?.details?.origin, !origin.isEmpty {
+                if let origin = row?.agentOrigin ?? inspection?.details?.origin, !origin.isEmpty {
                     clipboardRow(L10nKey.sessionsDetailsOrigin.string, value: origin, key: "origin")
                 }
                 if let parent = detail?.parentSessionId, !parent.isEmpty {
@@ -232,11 +243,7 @@ struct SessionDetailsView: View {
     private func clipboardRow(_ label: String, value: String, key: String) -> some View {
         Button {
             PlatformPasteboard.setString(value)
-            copiedKey = key
-            Task {
-                try? await Task.sleep(for: .seconds(1.5))
-                if copiedKey == key { copiedKey = nil }
-            }
+            copyFeedback.markCopied(key)
         } label: {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -250,9 +257,11 @@ struct SessionDetailsView: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
-                Image(systemName: copiedKey == key ? "checkmark" : "doc.on.doc")
+                Image(systemName: copyFeedback.copiedKey == key ? "checkmark" : "doc.on.doc")
                     .font(.caption2)
-                    .foregroundStyle(copiedKey == key ? Color.green : Color.secondary)
+                    .foregroundStyle(
+                        copyFeedback.copiedKey == key ? Color.green : Color.secondary
+                    )
                     .accessibilityHidden(true)
             }
             .contentShape(Rectangle())

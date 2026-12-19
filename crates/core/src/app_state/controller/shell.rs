@@ -23,12 +23,17 @@ impl AppController {
                         .map(|account| (account.account_id.clone(), account.issuer.clone()));
                     let mut applied = false;
                     let mut superseded = false;
+                    let may_discover_account =
+                        expected.is_none() && status.signed_in && status_account.is_some();
                     self.shared.commit(&token, |state| {
                         if !state.shell.load_accepts(load) {
                             superseded = true;
                             return;
                         }
-                        if status_account.as_ref() != expected.as_ref() {
+                        let account_matches = status_account.as_ref() == expected.as_ref();
+                        if !account_matches
+                            && !(may_discover_account && !state.shell.cloud_has_seen_account())
+                        {
                             return;
                         }
                         state.apply_shell_load(load, status);
@@ -698,22 +703,41 @@ impl AppController {
     }
 
     pub(super) async fn cloud_directory(&self) -> AppResult<()> {
-        let (token, failure_token) =
-            self.begin_cloud_read(crate::app_state::stores::cloud::SCOPE_DIRECTORY);
+        let (token, failure_token, read_token) = self.shared.mutate_mut(|state| {
+            let success = state.account_scope(AccountScope::ReadOrReview);
+            let failure = state.account_scope(AccountScope::SignedIn);
+            let read = state.mutate_cloud(|cloud| cloud.begin_directory_read());
+            (success, failure, read)
+        });
         match self.shared.backend.cloud_directory().await {
             Ok(hosts) => {
                 self.shared.commit(&token, |state| {
-                    state.mutate_cloud(|cloud| cloud.directory(hosts));
+                    state.mutate_cloud(|cloud| {
+                        if cloud.directory_read_applies(read_token) {
+                            cloud.directory(hosts);
+                        }
+                    });
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                if !self.fail_cloud_account_read(
-                    &failure_token,
-                    crate::app_state::stores::cloud::SCOPE_DIRECTORY,
-                    error.clone(),
-                ) {
+                let applied = self
+                    .shared
+                    .commit(&failure_token, |state| {
+                        state.mutate_cloud(|cloud| {
+                            if !cloud.directory_read_applies(read_token) {
+                                return false;
+                            }
+                            cloud.fail(
+                                crate::app_state::stores::cloud::SCOPE_DIRECTORY,
+                                error.clone(),
+                            );
+                            true
+                        })
+                    })
+                    .unwrap_or(false);
+                if !applied {
                     return Ok(());
                 }
                 Err(error)
@@ -728,11 +752,21 @@ impl AppController {
         if whalerein_proto::validate_id(whalerein_proto::IdKind::Host, host_id).is_err() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let token = self.shared.mutate_mut(|state| {
+        let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
+            let in_directory = state
+                .shell
+                .snapshot()
+                .cloud
+                .directory
+                .iter()
+                .any(|entry| entry.host_id == host_id);
+            if !in_directory {
+                return Err(AppError::new(ErrorCode::NotFound));
+            }
             let token = state.scope(AccountScope::SignedIn);
             state.mutate_cloud(|cloud| cloud.connect_started(host_id));
-            token
-        });
+            Ok(token)
+        })?;
         let outcome = match self.shared.backend.connect_cloud(host_id).await {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -760,9 +794,16 @@ impl AppController {
         }
         // Connecting grants directory visibility; refresh it so the caller sees
         // the confirmed enrollment without a second user action.
+        let read_token = self
+            .shared
+            .mutate_mut(|state| state.mutate_cloud(|cloud| cloud.fence_directory_read()));
         if let Ok(hosts) = self.shared.backend.cloud_directory().await {
             self.shared.commit(&token, |state| {
-                state.mutate_cloud(|cloud| cloud.directory(hosts));
+                state.mutate_cloud(|cloud| {
+                    if cloud.directory_read_applies(read_token) {
+                        cloud.directory(hosts);
+                    }
+                });
             });
         }
         Ok(())

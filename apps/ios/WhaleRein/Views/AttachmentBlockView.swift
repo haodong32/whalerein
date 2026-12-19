@@ -19,6 +19,9 @@ struct AttachmentBlockView: View {
     @State private var sheetURL: URL?
     @State private var showsTextSheet = false
     @State private var localError = false
+    #if DEBUG
+    var beginDownloadOverride: (() async throws -> Void)?
+    #endif
 
     private var sessionRef: SessionRef { SessionRef(hostId: hostId, sessionId: sessionId) }
     private var transfer: AttachmentTransfer? {
@@ -27,11 +30,57 @@ struct AttachmentBlockView: View {
     private var isDownloading: Bool {
         transfer?.state == .queued || transfer?.state == .running
     }
+    private var displayName: String {
+        AttachmentCardPresentation.displayName(name)
+    }
     private var verifiedURL: URL? {
         guard let transfer, transfer.state == .completed, transfer.verified,
               let path = transfer.localPath, !path.isEmpty
         else { return nil }
         return URL(fileURLWithPath: path)
+    }
+    private var failureMessage: String? {
+        AttachmentCardPresentation.failureMessage(
+            state: transfer?.state,
+            error: transfer?.error,
+            localError: localError
+        )
+    }
+    private var localFileMissing: Bool {
+        guard let transfer, transfer.state == .completed, transfer.verified,
+              let path = transfer.localPath, !path.isEmpty
+        else { return false }
+        return !FileManager.default.fileExists(atPath: path)
+    }
+    private var unavailableMessage: String? {
+        AttachmentCardPresentation.unavailableMessage(
+            available: available,
+            fileExists: !localFileMissing
+        )
+    }
+    private var isUnavailable: Bool {
+        unavailableMessage != nil
+    }
+    private var accessibilityLabelText: String {
+        AttachmentCardPresentation.accessibilityLabel(
+            name: name,
+            failure: failureMessage,
+            unavailable: unavailableMessage,
+            isDownloading: isDownloading
+        )
+    }
+    private var accessibilityHintText: String {
+        AttachmentCardPresentation.accessibilityHint(
+            isDownloading: isDownloading,
+            unavailable: unavailableMessage
+        )
+    }
+    private var progressValueText: String {
+        guard isDownloading, let transfer else { return "" }
+        return AttachmentCardPresentation.progressValue(
+            received: transfer.received,
+            total: transfer.total
+        )
     }
     private var isImage: Bool { mediaType.hasPrefix("image/") || mediaType == "image" }
     private var isText: Bool {
@@ -50,7 +99,7 @@ struct AttachmentBlockView: View {
             HStack(spacing: 10) {
                 leading
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: name.isEmpty ? L10n.conversationAttachment.string : name)
+                    Text(verbatim: displayName)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -59,6 +108,20 @@ struct AttachmentBlockView: View {
                         Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    }
+                    if let failureMessage {
+                        Text(failureMessage)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("attachment.error.\(attachmentRef)")
+                    }
+                    if let unavailableMessage {
+                        Text(unavailableMessage)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("attachment.unavailable.\(attachmentRef)")
                     }
                 }
                 Spacer(minLength: 6)
@@ -69,16 +132,22 @@ struct AttachmentBlockView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!available)
-        .opacity(available ? 1 : 0.55)
+        .disabled(isUnavailable)
+        .opacity(isUnavailable ? 0.55 : 1)
+        .accessibilityLabel(Text(accessibilityLabelText))
+        .accessibilityValue(Text(progressValueText))
+        .accessibilityHint(Text(accessibilityHintText))
         .quickLookPreview($previewURL)
         .sheet(isPresented: $showsTextSheet) {
             if let sheetURL {
                 AttachmentPreviewSheet(
                     url: sheetURL,
-                    name: name,
+                    name: displayName,
                     mediaType: mediaType,
-                    isMarkdown: extensionName == "md" || extensionName == "markdown"
+                    isMarkdown: AttachmentCardPresentation.isMarkdown(
+                        name: name,
+                        mediaType: mediaType
+                    )
                 )
                 .privacyShieldFromEnvironment()
             }
@@ -89,7 +158,7 @@ struct AttachmentBlockView: View {
 
     @ViewBuilder
     private var leading: some View {
-        if isImage, let verifiedURL {
+        if isImage, let verifiedURL, !localFileMissing {
             AttachmentThumbnail(url: verifiedURL)
         } else {
             Image(systemName: symbol)
@@ -175,86 +244,39 @@ struct AttachmentBlockView: View {
                 hostId: hostId,
                 sessionId: sessionId
             )
-            let slot = attachmentRef
-                .unicodeScalars
-                .map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }
-                .joined()
-            let staging = base.appendingPathComponent(slot.isEmpty ? "item" : String(slot.prefix(64)), isDirectory: true)
+            let staging = base.appendingPathComponent(
+                AppStorageLocations.attachmentSlot(for: attachmentRef),
+                isDirectory: true
+            )
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            #if DEBUG
+            if let beginDownloadOverride {
+                try await beginDownloadOverride()
+            } else {
+                try await bridge.dispatch(.beginAttachmentDownload(
+                    session: SessionRef(hostId: hostId, sessionId: sessionId),
+                    attachmentRef: attachmentRef,
+                    destination: staging.path,
+                    fileName: nil,
+                    overwrite: overwrite,
+                    mediaType: mediaType,
+                    name: name
+                ))
+            }
+            #else
             try await bridge.dispatch(.beginAttachmentDownload(
                 session: SessionRef(hostId: hostId, sessionId: sessionId),
                 attachmentRef: attachmentRef,
                 destination: staging.path,
-                // The card shows the Source display name, which is a filename
-                // suggestion rather than an explicit local name. Core rejects
-                // path separators in explicit names and sanitizes the Source
-                // suggestion to its last component when no explicit name is
-                // supplied.
                 fileName: nil,
                 overwrite: overwrite,
                 mediaType: mediaType,
                 name: name
             ))
+            #endif
             bridge.refresh(.attachments)
         } catch {
             localError = true
         }
-    }
-}
-
-struct AttachmentPreviewSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let url: URL
-    let name: String
-    let mediaType: String
-    let isMarkdown: Bool
-
-    @State private var copied = false
-
-    private var text: String {
-        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-    }
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if isMarkdown {
-                    ScrollView {
-                        MarkdownView(text: text, messageId: url.lastPathComponent)
-                            .padding()
-                    }
-                } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(CodeHighlighter.highlight(text, language: language))
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding()
-                    }
-                }
-            }
-            .navigationTitle(name)
-            .inlineNavigationTitle()
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    ShareLink(item: url) {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    Button {
-                        PlatformPasteboard.setString(text)
-                        copied = true
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    }
-                    Button(L10n.commonDone.key) { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private var language: String? {
-        let ext = url.pathExtension
-        return ext.isEmpty ? mediaType : ext
     }
 }

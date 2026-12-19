@@ -39,14 +39,6 @@ enum SessionCreateMemory {
         UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
-    static func initialTitle(forCwd cwd: String?) -> String {
-        if let cwd, !cwd.isEmpty {
-            let last = URL(fileURLWithPath: cwd).lastPathComponent
-            if !last.isEmpty && last != "/" { return last }
-        }
-        return L10n.sessionsCreateTitle.string
-    }
-
     /// Resolve the create sheet's directory choice. An explicit choice (a
     /// folder context) wins; otherwise the Host's remembered entry applies,
     /// including an explicit "Use defaults" choice stored as a nil cwd. Only a

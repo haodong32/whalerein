@@ -1,0 +1,36 @@
+// Root-owned presentation state that must not outlive the identity or
+// activation that produced it. RootView binds its sheets and fork surface here
+// (instead of holding `@State`) so revocation, sign-out, device reset or an
+// activation replacement can dismiss them with the same transition that resets
+// the rest of the identity-scoped runtime state.
+//
+// Router-presented routes (settings, diagnostics, invitation, developer tools)
+// keep their own lifecycle; only surfaces this root opened are owned here.
+
+import Observation
+
+@MainActor
+@Observable
+final class RootPresentation {
+    /// Session Details sheet, if presented.
+    var management: ConversationManagement?
+    /// New-conversation sheet, if presented.
+    var showsCreate = false
+    /// Host captured when the create sheet was presented, so a Host switch or
+    /// dismissal race cannot retarget the sheet's content.
+    var createHostId: String?
+    /// Fork progress banner and failure alert are root-owned presentation too;
+    /// they must disappear with the identity/activation that started the fork.
+    var forkingSessionId: String?
+    var forkFailure: ForkFailure?
+
+    /// Drop every root-owned surface that belongs to the identity being torn
+    /// down, including sheets, the fork banner and the fork failure alert.
+    func dismissOwnedSheets() {
+        management = nil
+        showsCreate = false
+        createHostId = nil
+        forkingSessionId = nil
+        forkFailure = nil
+    }
+}

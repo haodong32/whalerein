@@ -67,6 +67,7 @@ struct CloudDirectoryHostRow: View {
                 cloud.openHost(host)
             }
             .glassButtonStyle(controlSize: .small)
+            .disabled(!cloud.isDirectoryFresh)
             .accessibilityIdentifier("cloud.host.open.\(host.hostId)")
         case .eligible(let online) where online:
             Button {
@@ -79,7 +80,7 @@ struct CloudDirectoryHostRow: View {
                 }
             }
             .glassButtonStyle(prominent: true, controlSize: .small)
-            .disabled(cloud.isConnectingHostId != nil)
+            .disabled(cloud.isConnectingHostId != nil || !cloud.isDirectoryFresh)
             .accessibilityIdentifier("cloud.host.connect.\(host.hostId)")
         case .eligible, .unavailable:
             EmptyView()

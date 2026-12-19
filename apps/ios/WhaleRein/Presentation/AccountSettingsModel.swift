@@ -23,7 +23,6 @@ struct AccountAppSession: Identifiable, Equatable, Sendable {
     let isCurrent: Bool
 
     var id: String { sessionId }
-    var expiresAtDate: Date { Date(timeIntervalSince1970: TimeInterval(expiresAt)) }
     var isActive: Bool { state == .active }
 
     var stateKey: L10nKey {
@@ -44,7 +43,6 @@ struct AccountSessionRevocation: Equatable, Sendable {
     let affectedSessionIds: [String]
 
     var isPending: Bool { state == .pending }
-    var isConfirmed: Bool { state == .revoked }
 }
 
 /// What the Cloud app-session section should render. `.loading` also covers
@@ -97,7 +95,11 @@ final class AccountSettingsModel {
     private let bridge: AppStateBridge?
     private let statusService: (any InstanceStatusService)?
     private let cloud: (any CloudAccountService)?
+    private var sessionsLoadGeneration: UInt64 = 0
+    private var overviewGeneration: UInt64 = 0
+    private var defaultHostSelectionGeneration: UInt64 = 0
     private var currentSessionId: String?
+    private var lastLoadedSessions: [AccountAppSession] = []
 
     /// Called only when the current app session is affected (single current
     /// revocation or any account-wide revocation). The flag is true while the
@@ -126,73 +128,101 @@ final class AccountSettingsModel {
     /// Settings only shows the Cloud app-session section for a signed-in Cloud
     /// account; standalone and signed-out instances have no sessions to manage.
     var showsAppSessions: Bool { isCloud && isSignedIn }
-    var canManageSessions: Bool { isCloud && isSignedIn && cloud != nil }
     var isBusy: Bool { revokingScope != nil }
-
-    var statusSubtitleKey: L10nKey? {
-        guard let status else { return nil }
-        if status.accountState == .signedOut && status.remoteSignoutPending {
-            return .settingsStatusPendingSignOut
-        }
-        return nil
-    }
 
     // MARK: - Load
 
     /// Loads typed status first so unavailable/offline sections render even when
     /// the Host or account listing fails independently.
     func load() async {
+        guard !isBusy else { return }
+        overviewGeneration &+= 1
+        sessionsLoadGeneration &+= 1
+        let generation = overviewGeneration
         // A fresh Settings visit starts a new presentation: an old revocation
         // banner or status line must not leak into a later sign-in.
         state.revocation = .idle
         state.statusKey = nil
         state.sessions = .idle
-        await loadStatus()
-        await loadHosts()
+        lastLoadedSessions = []
+        currentSessionId = nil
+        await loadStatus(generation: generation)
+        guard generation == overviewGeneration else { return }
+        await loadHosts(generation: generation)
+        guard generation == overviewGeneration else { return }
         await loadSessions()
     }
 
     /// Loads instance status and connected computers without fetching Cloud app
     /// sessions, for Settings screens that do not render the session list.
     func loadOverview() async {
+        guard !isBusy else { return }
+        overviewGeneration &+= 1
+        sessionsLoadGeneration &+= 1
+        let generation = overviewGeneration
         state.revocation = .idle
         state.statusKey = nil
-        await loadStatus()
-        await loadHosts()
+        state = AccountReduce.reduce(state, .sessionsLoaded([]))
+        lastLoadedSessions = []
+        currentSessionId = nil
+        await loadStatus(generation: generation)
+        guard generation == overviewGeneration else { return }
+        await loadHosts(generation: generation)
     }
 
     func loadStatus() async {
+        guard !isBusy else { return }
+        overviewGeneration &+= 1
+        await loadStatus(generation: overviewGeneration)
+    }
+
+    private func loadStatus(generation: UInt64) async {
         guard let statusService else {
+            guard generation == overviewGeneration else { return }
             state = AccountReduce.reduce(state, .statusFailed(.unavailable))
             return
         }
+        guard generation == overviewGeneration else { return }
         state = AccountReduce.reduce(state, .statusLoadStarted)
         do {
             let loaded = try await statusService.instanceStatus()
+            guard generation == overviewGeneration else { return }
             state = AccountReduce.reduce(state, .statusLoaded(loaded))
         } catch {
+            guard generation == overviewGeneration else { return }
             state = AccountReduce.reduce(state, .statusFailed(Self.code(for: error)))
         }
     }
 
     func loadHosts() async {
+        guard !isBusy else { return }
+        overviewGeneration &+= 1
+        await loadHosts(generation: overviewGeneration)
+    }
+
+    private func loadHosts(generation: UInt64) async {
+        guard generation == overviewGeneration else { return }
         guard let status else { return }
         guard status.accountState != .signedOut,
               status.deviceAccess != .signInRequired,
               status.deviceAccess != .unpaired else {
+            guard generation == overviewGeneration else { return }
             hosts = []
             return
         }
         guard let bridge else {
+            guard generation == overviewGeneration else { return }
             hosts = []
             state = AccountReduce.reduce(state, .defaultHostFailed(.integrationUnavailable))
             return
         }
         do {
             try await bridge.dispatch(.refreshShell)
+            guard generation == overviewGeneration else { return }
             hosts = bridge.shell?.hosts ?? []
             state = AccountReduce.reduce(state, .defaultHostSucceeded)
         } catch {
+            guard generation == overviewGeneration else { return }
             hosts = []
             let code = error.appErrorCode
             if code != .notPaired {
@@ -207,17 +237,22 @@ final class AccountSettingsModel {
             state = AccountReduce.reduce(state, .sessionsLoaded([]))
             return
         }
+        guard !isBusy else { return }
         guard status.service == .cloud, status.accountState == .signedIn else {
             currentSessionId = nil
             state = AccountReduce.reduce(state, .sessionsLoaded([]))
             return
         }
+        sessionsLoadGeneration &+= 1
+        let generation = sessionsLoadGeneration
         state = AccountReduce.reduce(state, .sessionsLoadStarted)
         currentSessionId = nil
         do {
             let current = try await statusService?.currentCloudSessionId()
+            guard generation == sessionsLoadGeneration else { return }
             currentSessionId = current
             let listed = try await cloud.cloudAccountSessions()
+            guard generation == sessionsLoadGeneration else { return }
             let sessions = listed.map { session in
                 AccountAppSession(
                     sessionId: session.sessionId,
@@ -227,8 +262,10 @@ final class AccountSettingsModel {
                     isCurrent: session.sessionId == current
                 )
             }
+            lastLoadedSessions = sessions
             state = AccountReduce.reduce(state, .sessionsLoaded(sessions))
         } catch {
+            guard generation == sessionsLoadGeneration else { return }
             state = AccountReduce.reduce(state, .sessionsFailed(Self.code(for: error)))
         }
     }
@@ -237,14 +274,20 @@ final class AccountSettingsModel {
 
     func selectDefaultHost(_ hostId: String) async {
         guard let statusService, !isBusy else { return }
+        defaultHostSelectionGeneration &+= 1
+        let generation = defaultHostSelectionGeneration
+        let previousDefaultHostId = state.defaultHostId
         state = AccountReduce.reduce(state, .message(nil))
         state = AccountReduce.reduce(state, .defaultHostSelected(hostId))
         do {
             try await statusService.selectDefaultHost(hostId: hostId)
+            guard generation == defaultHostSelectionGeneration else { return }
             state = AccountReduce.reduce(state, .defaultHostSelected(hostId))
             state = AccountReduce.reduce(state, .message(.settingsDefaultSaved))
             await loadStatus()
         } catch {
+            guard generation == defaultHostSelectionGeneration else { return }
+            state.defaultHostId = previousDefaultHostId
             state = AccountReduce.reduce(state, .defaultHostFailed(Self.code(for: error)))
         }
     }
@@ -269,6 +312,11 @@ final class AccountSettingsModel {
         scope: AccountSessionScope,
         operation: () async throws -> CloudAccountSessionState
     ) async {
+        if case .loading = state.sessions {
+            state = AccountReduce.reduce(state, .sessionsLoaded(lastLoadedSessions))
+        }
+        overviewGeneration &+= 1
+        sessionsLoadGeneration &+= 1
         state = AccountReduce.reduce(state, .revokeStarted(scope))
         state = AccountReduce.reduce(state, .message(nil))
         do {
@@ -286,6 +334,7 @@ final class AccountSettingsModel {
                 affectedSessionIds: affected
             )
             state = AccountReduce.reduce(state, .revokeSettled(result))
+            lastLoadedSessions = state.sessions.value ?? lastLoadedSessions
             let affectsCurrent: Bool
             switch scope {
             case .one(let id):

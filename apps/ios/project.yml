@@ -113,6 +113,11 @@ targets:
     postBuildScripts:
       - name: Trim unused SwiftMath fonts
         basedOnDependencyAnalysis: false
+        # The SwiftPM resource copy runs in parallel with post-build scripts.
+        # Declare the copied bundle as an input so the trim cannot observe a
+        # partially copied app bundle on a clean or incremental build.
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/SwiftMath_SwiftMath.bundle
         script: |
           # SwiftMath ships 12 math fonts (7.36 MB). The app only renders with
           # MTFontManager.defaultFont, which is latinmodern-math, so keep that

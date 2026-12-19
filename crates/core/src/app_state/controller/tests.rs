@@ -2,8 +2,9 @@ use super::*;
 use crate::app_state::backend::CoreBackend;
 use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
 use crate::app_state::snapshot::{
-    AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState, LoadStatus,
-    MutationStatus, QueueItemAction, QuotaState, SessionStatus, ShellSnapshot, TransferState,
+    AccessState, AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState,
+    LoadStatus, MutationStatus, QueueItemAction, QuotaState, SessionStatus, ShellSnapshot,
+    TransferState,
 };
 use crate::conversation::{RunPhase, SessionState, ViewUpdate};
 use std::time::Duration;
@@ -143,6 +144,102 @@ async fn observer_receives_structural_snapshots() {
 }
 
 #[tokio::test]
+async fn scoped_dispatch_reaches_the_open_conversation() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let conversation = all(&controller).conversation;
+    let open = conversation
+        .session
+        .expect("scenario seeds an open conversation");
+    let generation = conversation.generation;
+
+    controller
+        .dispatch_scoped(&open, generation, AppAction::Interrupt)
+        .await
+        .expect("scoped interrupt for the open conversation");
+
+    let conversation = all(&controller).conversation;
+    assert_eq!(conversation.session, Some(open));
+    assert_eq!(
+        conversation.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Settled,
+        "the scoped action reaches the open conversation's normal interrupt path"
+    );
+}
+
+#[tokio::test]
+async fn scoped_dispatch_for_another_session_is_rejected_without_commanding() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let before = all(&controller).conversation;
+    let open = before
+        .session
+        .clone()
+        .expect("scenario seeds an open conversation");
+    let generation = before.generation;
+    let other = SessionRef::new(open.host_id.clone(), "session-other");
+
+    let error = controller
+        .dispatch_scoped(&other, generation, AppAction::Interrupt)
+        .await
+        .expect_err("a scoped action for another session must be rejected");
+    assert_eq!(error.code, ErrorCode::NotOpen);
+
+    let after = all(&controller).conversation;
+    assert_eq!(after.session, Some(open));
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.command, before.command);
+    assert_eq!(after.composer, before.composer);
+}
+
+#[tokio::test]
+async fn scoped_dispatch_with_old_generation_after_reopen_is_rejected() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let initial = all(&controller).conversation;
+    let open = initial
+        .session
+        .clone()
+        .expect("scenario seeds an open conversation");
+    let old_generation = initial.generation;
+    let other = SessionRef::new(open.host_id.clone(), "session-other");
+
+    controller
+        .dispatch(AppAction::OpenConversation { session: other })
+        .await
+        .expect("open another session");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: open.clone(),
+        })
+        .await
+        .expect("reopen the original session");
+
+    let reopened = all(&controller).conversation;
+    assert_eq!(reopened.session, Some(open.clone()));
+    assert!(
+        reopened.generation > old_generation,
+        "reopening the same session must advance its open generation"
+    );
+    let before = reopened.clone();
+
+    let error = controller
+        .dispatch_scoped(&open, old_generation, AppAction::Interrupt)
+        .await
+        .expect_err("a stale generation for the reopened session must be rejected");
+    assert_eq!(error.code, ErrorCode::NotOpen);
+    let after = all(&controller).conversation;
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.command, before.command);
+
+    controller
+        .dispatch_scoped(&open, reopened.generation, AppAction::Interrupt)
+        .await
+        .expect("the current generation reaches the reopened conversation");
+    assert_eq!(
+        all(&controller).conversation.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Settled
+    );
+}
+
+#[tokio::test]
 async fn forking_an_explicit_session_reports_the_child() {
     let (controller, _) = scenario_controller("sessions.multi-workspace");
     controller
@@ -209,7 +306,7 @@ async fn cancelling_an_active_wait_reports_it() {
 }
 
 #[tokio::test]
-async fn host_catalog_load_clears_the_session_scope() {
+async fn host_catalog_load_preserves_the_active_conversation_scope() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     let session = SessionRef::new("host-local", "session-idle");
     controller
@@ -230,8 +327,12 @@ async fn host_catalog_load_clears_the_session_scope() {
         .expect("host catalog");
     let management = all(&controller).session_management;
     assert_eq!(management.host_id, "host-local");
-    assert!(management.session.is_none());
-    assert!(management.session_model.is_none());
+    assert_eq!(
+        management.session,
+        Some(session),
+        "a Host catalog read must not displace the open conversation"
+    );
+    assert!(management.session_model.is_some());
 }
 
 #[test]
@@ -534,6 +635,42 @@ async fn approvals_resolve_and_questions_answer() {
 }
 
 #[tokio::test]
+async fn a_rejected_queue_action_reports_failure() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            queue_command: Some(crate::api::OnlineStatus::Rejected),
+            ..Default::default()
+        },
+    );
+    let error = controller
+        .dispatch(AppAction::QueueAction {
+            item_id: "item-1".to_owned(),
+            action: QueueItemAction::Remove,
+            text: None,
+        })
+        .await
+        .expect_err("a rejected queue receipt must report failure");
+    assert_eq!(error.code, ErrorCode::HostRejected);
+}
+
+#[tokio::test]
+async fn a_rejected_interrupt_reports_failure() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            interrupt_command: Some(crate::api::OnlineStatus::Rejected),
+            ..Default::default()
+        },
+    );
+    let error = controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect_err("a rejected interrupt must report failure");
+    assert_eq!(error.code, ErrorCode::HostRejected);
+}
+
+#[tokio::test]
 async fn model_selection_is_policy_checked_and_applied() {
     let (controller, _) = scenario_controller("management.model-picker");
     controller
@@ -593,6 +730,36 @@ async fn model_selection_is_policy_checked_and_applied() {
         .await
         .expect("clear");
     assert!(!all(&stale).session_management.picker.expect("picker").stale);
+}
+
+#[tokio::test]
+async fn a_rejected_model_selection_is_not_confirmed() {
+    let controller = scenario_controller_with_behavior(
+        "management.model-picker",
+        crate::app_state::scenario::ScenarioBehavior {
+            model_selection_command: Some(crate::api::OnlineStatus::Rejected),
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadModelCatalog)
+        .await
+        .expect("catalog");
+    let error = controller
+        .dispatch(AppAction::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: Some("low".to_owned()),
+        })
+        .await
+        .expect_err("a rejected model selection must report failure");
+    assert_eq!(error.code, ErrorCode::HostRejected);
+    let selection = all(&controller).session_management.selection;
+    assert_eq!(selection.status, MutationStatus::Failed);
+    assert_eq!(
+        selection.error.expect("selection error").code,
+        ErrorCode::HostRejected
+    );
 }
 
 #[tokio::test]
@@ -745,6 +912,136 @@ async fn session_management_reads_details_agents_and_catalogs() {
             .providers
             .len(),
         1
+    );
+}
+
+#[tokio::test]
+async fn inspecting_another_session_leaves_the_active_management_projection_intact() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let active = SessionRef::new("host-local", "session-idle");
+    let inspected = SessionRef::new("host-local", "session-other");
+    let before = all(&controller).session_management;
+    assert_eq!(before.session, Some(active.clone()));
+    assert!(before.catalog.is_some());
+    assert!(before.picker.is_some());
+    assert!(before.session_model.is_some());
+
+    controller
+        .dispatch(AppAction::LoadSessionDetails {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect details");
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management.session,
+        Some(active.clone()),
+        "details inspection must not rebind the active session"
+    );
+    assert_eq!(management.catalog, before.catalog);
+    assert_eq!(management.picker, before.picker);
+    assert_eq!(management.session_model, before.session_model);
+    let inspection = management.inspection.expect("inspection projection");
+    assert_eq!(inspection.session, inspected);
+    assert_eq!(inspection.details_status, LoadStatus::Ready);
+    assert_eq!(
+        inspection.details.expect("inspected details").session_id,
+        "session-other"
+    );
+
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect catalog");
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect model");
+    let management = all(&controller).session_management;
+    assert_eq!(management.session, Some(active));
+    assert_eq!(management.catalog, before.catalog);
+    assert_eq!(management.picker, before.picker);
+    assert_eq!(management.session_model, before.session_model);
+    let inspection = management.inspection.expect("inspection projection");
+    assert_eq!(inspection.session, inspected);
+    assert_eq!(inspection.catalog_status, LoadStatus::Ready);
+    assert_eq!(inspection.session_model_status, LoadStatus::Ready);
+    assert!(inspection.catalog.is_some());
+    assert!(inspection.picker.is_some());
+    assert!(inspection.effective_model.is_some());
+}
+
+#[tokio::test]
+async fn identity_reset_clears_the_inspection_projection() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let inspected = SessionRef::new("host-local", "session-other");
+    controller
+        .dispatch(AppAction::LoadSessionDetails {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect details");
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect catalog");
+    assert!(all(&controller).session_management.inspection.is_some());
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget device");
+    let management = all(&controller).session_management;
+    assert!(
+        management.inspection.is_none(),
+        "identity reset must drop the inspection projection"
+    );
+    assert!(management.details.is_none());
+}
+
+#[tokio::test]
+async fn selecting_a_model_for_the_inspected_session_keeps_the_active_selection() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let active = SessionRef::new("host-local", "session-idle");
+    let inspected = SessionRef::new("host-local", "session-other");
+    let active_selection_before = all(&controller).session_management.selection;
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect catalog");
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: inspected.clone(),
+        })
+        .await
+        .expect("inspect model");
+    controller
+        .dispatch(AppAction::SelectModelAt {
+            session: inspected.clone(),
+            provider: "openai".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: Some("low".to_owned()),
+        })
+        .await
+        .expect("select inspected model");
+
+    let management = all(&controller).session_management;
+    assert_eq!(management.session, Some(active));
+    assert_eq!(management.selection, active_selection_before);
+    let inspection = management.inspection.expect("inspection projection");
+    assert_eq!(inspection.session, inspected);
+    assert_eq!(inspection.selection.status, MutationStatus::Confirmed);
+    assert_eq!(
+        inspection.selection.effect_scope.as_deref(),
+        Some("session")
     );
 }
 
@@ -1068,6 +1365,7 @@ async fn attachments_download_and_export_outcomes_are_recorded() {
             session: session.clone(),
             attachment_ref: "attachment-1".to_owned(),
             outcome: AppExportOutcome::Exported,
+            generation: transfer.generation,
         })
         .await
         .expect("export");
@@ -1322,6 +1620,92 @@ async fn a_stale_snapshot_required_load_more_cannot_reset_the_current_host() {
 }
 
 #[tokio::test]
+async fn a_stale_open_does_not_replace_a_newer_reconnect_observation() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.last_session_entered = Some(Arc::clone(&entered));
+    backend.last_session_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    let session = SessionRef::new("host", "session");
+    let open = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::OpenConversation { session })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ReconnectConversation)
+        .await
+        .expect("reconnect");
+    release.notify_one();
+    open.await.expect("open task").expect("open result");
+
+    assert_eq!(
+        calls
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the stale open must not replace the newer reconnect observation"
+    );
+}
+
+#[tokio::test]
+async fn a_session_filter_for_another_host_cannot_switch_the_list_back() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(crate::api::SessionList {
+        sessions: Vec::new(),
+        source: "remote".into(),
+        complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: Vec::new(),
+    });
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-a".into(),
+        })
+        .await
+        .expect("load a");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-b".into(),
+        })
+        .await
+        .expect("load b");
+    assert_eq!(all(&controller).session_list.host_id, "host-b");
+
+    controller
+        .dispatch(AppAction::SetSessionAgentFilter {
+            host_id: "host-a".into(),
+            agent_id: Some("agent".into()),
+        })
+        .await
+        .expect("stale agent filter");
+    let after_agent = all(&controller).session_list;
+    assert_eq!(after_agent.host_id, "host-b");
+    assert_eq!(after_agent.agent_filter, None);
+
+    controller
+        .dispatch(AppAction::SetSessionWorkspaceFilter {
+            host_id: "host-a".into(),
+            cwd: Some("/work".into()),
+        })
+        .await
+        .expect("stale workspace filter");
+    let after_workspace = all(&controller).session_list;
+    assert_eq!(after_workspace.host_id, "host-b");
+    assert_eq!(after_workspace.cwd_filter, None);
+}
+
+#[tokio::test]
 async fn disconnecting_an_inactive_host_keeps_the_active_host() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     let host = |id: &str| crate::api::HostInfo {
@@ -1514,6 +1898,34 @@ async fn device_lifecycle_and_default_host_are_applied() {
         .await
         .expect("revoke device");
     assert!(shell(&controller).hosts.is_empty());
+}
+
+#[tokio::test]
+async fn revoking_a_cloud_host_clears_its_session_and_conversation_projections() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let before = all(&controller);
+    assert_eq!(before.session_list.host_id, "host-local");
+    assert!(!before.session_list.rows.is_empty());
+    assert!(before.conversation.session.is_some());
+
+    controller
+        .dispatch(AppAction::RevokeCloudHost {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("revoke host");
+
+    let after = all(&controller);
+    assert!(after.shell.hosts.is_empty());
+    assert!(
+        after.session_list.rows.is_empty(),
+        "a revoked Host must not leave its sessions visible"
+    );
+    assert!(after.session_list.host_id.is_empty());
+    assert!(
+        after.conversation.session.is_none(),
+        "a revoked Host must not leave its conversation open"
+    );
 }
 
 #[tokio::test]
@@ -1948,6 +2360,64 @@ async fn shell_load_keeps_a_same_account_signed_out_status() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the same-account signed-out status applies on the first load"
+    );
+}
+
+#[tokio::test]
+async fn refresh_shell_adopts_the_locally_retained_cloud_account() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let status = crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-a".into(),
+            display_name: "Host A".into(),
+            online: true,
+            ..Default::default()
+        }],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account.clone()),
+            current_session_id: Some("session-a".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(status.clone());
+    backend.shell_after = Some(status);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot
+            .cloud
+            .account
+            .expect("retained cloud account")
+            .account_id,
+        account.account_id,
+        "the first shell load must adopt a locally retained signed-in account"
+    );
+    assert_eq!(
+        snapshot
+            .hosts
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["host-a"]
+    );
+    assert_eq!(
+        calls.shell_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "an initial account discovery is not a stale account switch"
     );
 }
 
@@ -2477,6 +2947,64 @@ async fn a_late_cloud_directory_error_does_not_outlive_sign_out() {
 }
 
 #[tokio::test]
+async fn an_older_cloud_directory_failure_does_not_overwrite_a_newer_success() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_dir_hold_first = true;
+    backend.cloud_dir_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Unavailable(
+            "older directory read failed".into(),
+        )),
+        Ok(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+            host_id: "host-new".into(),
+            display_name: "New Host".into(),
+            ..Default::default()
+        }]),
+    ])));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+
+    let older = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("newer directory read");
+    release.notify_one();
+    older
+        .await
+        .expect("older task")
+        .expect("older read outcome");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud
+            .directory
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["host-new"]
+    );
+    assert!(
+        cloud.error.is_none(),
+        "an older directory failure must not replace the newer successful result"
+    );
+}
+
+#[tokio::test]
 async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -2512,6 +3040,116 @@ async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
     assert!(
         cloud.account.is_none(),
         "a late account refresh must not sign the user back in after sign-out"
+    );
+}
+
+#[tokio::test]
+async fn connecting_a_host_absent_from_the_cloud_directory_rejects_without_backend_io() {
+    let mut backend = BarrierBackend::new();
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-loaded".into(),
+        display_name: "Loaded Host".into(),
+        ..Default::default()
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+
+    let error = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-absent".into(),
+        })
+        .await
+        .expect_err("a Host outside the loaded directory cannot be connected");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(
+        backend
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "validation must reject before the backend connect starts"
+    );
+}
+
+#[tokio::test]
+async fn a_connect_refresh_cannot_be_overwritten_by_an_older_directory_failure() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_dir_hold_first = true;
+    backend.cloud_dir_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Unavailable(
+            "older directory read failed".into(),
+        )),
+    ])));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-loaded".into(),
+        display_name: "Loaded Host".into(),
+        ..Default::default()
+    }]);
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: Some("connect-a".into()),
+        host_id: "host-a".into(),
+        device_id: "device-a".into(),
+        fingerprint: "ab".repeat(32),
+    });
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller.shared.update(|state| {
+        state.mutate_cloud(|cloud| {
+            cloud.directory(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+                host_id: "host-a".into(),
+                ..Default::default()
+            }]);
+        });
+    });
+
+    let older = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-a".into(),
+        })
+        .await
+        .expect("connect");
+    release.notify_one();
+    let _ = older.await.expect("older task");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud
+            .directory
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["host-loaded"]
+    );
+    assert!(
+        cloud.error.is_none(),
+        "an older directory failure must not overwrite the connect refresh"
     );
 }
 
@@ -2568,6 +3206,10 @@ async fn a_late_cloud_connect_does_not_cross_into_a_new_account() {
         device_id: "device-a".into(),
         fingerprint: "ab".repeat(32),
     });
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-a".into(),
+        ..Default::default()
+    }]);
     *backend.cloud_account.lock().expect("cloud account") =
         Some(crate::app_state::scenario::scenario_cloud_account());
     let backend = Arc::new(backend);
@@ -2578,6 +3220,10 @@ async fn a_late_cloud_connect_does_not_cross_into_a_new_account() {
         })
         .await
         .expect("sign in account a");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("cloud directory");
     let connect = {
         let controller = controller.clone();
         tokio::spawn(async move {
@@ -3124,6 +3770,170 @@ async fn pairing_prompt_approve_projects_the_host_and_outcome() {
 }
 
 #[tokio::test]
+async fn revoked_action_projects_shell_access_and_returns_error() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            session_list_revoked: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(shell(&controller).access, AccessState::None);
+
+    let error = controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect_err("a revoked Host read must keep returning its error");
+    assert_eq!(error.code, ErrorCode::Revoked);
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+}
+
+#[tokio::test]
+async fn protocol_incompatible_action_projects_upgrade_required() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            shell_protocol_incompatible: true,
+            ..Default::default()
+        },
+    );
+
+    let error = controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect_err("an incompatible shell read must keep returning its error");
+    assert_eq!(error.code, ErrorCode::ProtocolIncompatible);
+    match shell(&controller).access {
+        AccessState::UpgradeRequired(error) => {
+            assert_eq!(error.code, ErrorCode::ProtocolIncompatible);
+        }
+        other => panic!("expected UpgradeRequired, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_authoritative_shell_load_clears_the_access_failure() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            session_list_revoked: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect_err("seed revoked access");
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("a successful authoritative shell load");
+    assert_eq!(shell(&controller).access, AccessState::None);
+}
+
+#[tokio::test]
+async fn an_unhealthy_device_grant_keeps_the_access_failure_after_a_shell_load() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            session_list_revoked: true,
+            shell_device_access: Some("revoked".to_owned()),
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect_err("seed revoked access");
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+
+    // `RefreshShell` succeeds and the shell reports paired/signed-in, but the
+    // device grant itself is still revoked: this is not a recovery.
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("the shell load itself succeeds");
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+}
+
+#[tokio::test]
+async fn a_confirmed_pairing_clears_the_access_failure() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            session_list_revoked: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect_err("seed revoked access");
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start pairing");
+    let prompt = wait_pairing(&controller, |pairing| pairing.prompt.is_some())
+        .await
+        .prompt
+        .expect("pairing prompt");
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: Some(prompt.fingerprint),
+        })
+        .await
+        .expect("approve pairing");
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    assert!(pairing.outcome.expect("pairing outcome").code.is_none());
+    assert_eq!(shell(&controller).access, AccessState::None);
+}
+
+#[tokio::test]
+async fn an_ordinary_failure_does_not_change_the_access_state() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            session_list_revoked: true,
+            interrupt_command: Some(crate::api::OnlineStatus::Rejected),
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect_err("seed revoked access");
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+
+    let error = controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect_err("rejected interrupt");
+    assert_eq!(error.code, ErrorCode::HostRejected);
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::Revoked,
+        "an ordinary recoverable failure must not change the access state"
+    );
+}
+
+#[tokio::test]
 async fn pairing_reject_reports_cancelled_without_a_host() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -3430,6 +4240,7 @@ enum SendFailure {
     None,
     Error,
     Timeout,
+    Quota,
 }
 
 struct BarrierBackend {
@@ -3456,12 +4267,22 @@ struct BarrierBackend {
     describe: Option<crate::app_state::backend::AttachmentDescriptor>,
     cloud_dir_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_dir_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_dir_hold_first: bool,
+    cloud_dir_calls: std::sync::atomic::AtomicUsize,
+    cloud_dir_sequence: Option<
+        std::sync::Mutex<
+            std::collections::VecDeque<
+                crate::api::CoreResult<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
+            >,
+        >,
+    >,
     cloud_directory: Option<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
     cloud_refresh_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_refresh_release: Option<Arc<tokio::sync::Notify>>,
     cloud_connect_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_connect_release: Option<Arc<tokio::sync::Notify>>,
     cloud_connect: Option<crate::app_state::snapshot::CloudConnectOutcome>,
+    cloud_connect_calls: std::sync::atomic::AtomicUsize,
     cloud_auth_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
     cloud_signout_entered: Option<Arc<tokio::sync::Notify>>,
@@ -3477,6 +4298,13 @@ struct BarrierBackend {
     send_entered: Arc<tokio::sync::Notify>,
     send_release: Arc<tokio::sync::Notify>,
     send_failure: SendFailure,
+    draft_entered: Option<Arc<tokio::sync::Notify>>,
+    draft_release: Option<Arc<tokio::sync::Notify>>,
+    draft_value: Option<String>,
+    saved_drafts: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    recovery_entered: Option<Arc<tokio::sync::Notify>>,
+    recovery_release: Option<Arc<tokio::sync::Notify>>,
+    recovery_result: Option<SendFollowResult>,
     queue_entered: Option<Arc<tokio::sync::Notify>>,
     queue_release: Option<Arc<tokio::sync::Notify>>,
     queue_results: std::sync::Mutex<
@@ -3485,6 +4313,7 @@ struct BarrierBackend {
     queue_calls: std::sync::atomic::AtomicUsize,
     interrupt_calls: std::sync::atomic::AtomicUsize,
     download_release: Arc<tokio::sync::Notify>,
+    download_calls: std::sync::atomic::AtomicUsize,
     select_entered: Arc<tokio::sync::Notify>,
     select_release: Arc<tokio::sync::Notify>,
     create_entered: Arc<tokio::sync::Notify>,
@@ -3499,6 +4328,22 @@ struct BarrierBackend {
     session_models: std::sync::Mutex<
         std::collections::VecDeque<crate::api::CoreResult<crate::api::SessionModel>>,
     >,
+    last_session_entered: Option<Arc<tokio::sync::Notify>>,
+    last_session_release: Option<Arc<tokio::sync::Notify>>,
+    observe_calls: std::sync::atomic::AtomicUsize,
+}
+
+fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
+    crate::app_state::backend::ShellStatus {
+        paired: true,
+        hosts: vec![crate::api::HostInfo {
+            host_id: host_id.to_owned(),
+            display_name: format!("Host {host_id}"),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    }
 }
 
 impl BarrierBackend {
@@ -3522,12 +4367,16 @@ impl BarrierBackend {
             describe: None,
             cloud_dir_entered: None,
             cloud_dir_release: None,
+            cloud_dir_hold_first: false,
+            cloud_dir_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_dir_sequence: None,
             cloud_directory: None,
             cloud_refresh_entered: None,
             cloud_refresh_release: None,
             cloud_connect_entered: None,
             cloud_connect_release: None,
             cloud_connect: None,
+            cloud_connect_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_auth_entered: None,
             cloud_auth_release: None,
             cloud_signout_entered: None,
@@ -3543,12 +4392,20 @@ impl BarrierBackend {
             send_entered: Arc::new(tokio::sync::Notify::new()),
             send_release: Arc::new(tokio::sync::Notify::new()),
             send_failure: SendFailure::None,
+            draft_entered: None,
+            draft_release: None,
+            draft_value: None,
+            saved_drafts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            recovery_entered: None,
+            recovery_release: None,
+            recovery_result: None,
             queue_entered: None,
             queue_release: None,
             queue_results: std::sync::Mutex::new(std::collections::VecDeque::new()),
             queue_calls: std::sync::atomic::AtomicUsize::new(0),
             interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
             download_release: Arc::new(tokio::sync::Notify::new()),
+            download_calls: std::sync::atomic::AtomicUsize::new(0),
             select_entered: Arc::new(tokio::sync::Notify::new()),
             select_release: Arc::new(tokio::sync::Notify::new()),
             create_entered: Arc::new(tokio::sync::Notify::new()),
@@ -3559,6 +4416,9 @@ impl BarrierBackend {
             read_model_release: None,
             read_model_calls: std::sync::atomic::AtomicUsize::new(0),
             session_models: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            last_session_entered: None,
+            last_session_release: None,
+            observe_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -3729,6 +4589,8 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::snapshot::CloudConnectOutcome>,
     > {
+        self.cloud_connect_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let entered = self.cloud_connect_entered.clone();
         let release = self.cloud_connect_release.clone();
         let outcome = self.cloud_connect.clone();
@@ -3749,10 +4611,27 @@ impl CoreBackend for BarrierBackend {
         let entered = self.cloud_dir_entered.clone();
         let release = self.cloud_dir_release.clone();
         let directory = self.cloud_directory.clone();
+        let call = self
+            .cloud_dir_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hold = if self.cloud_dir_hold_first {
+            call == 0
+        } else {
+            entered.is_some() && release.is_some()
+        };
+        let sequenced = self
+            .cloud_dir_sequence
+            .as_ref()
+            .and_then(|results| results.lock().expect("cloud directory results").pop_front());
         Box::pin(async move {
-            if let (Some(entered), Some(release)) = (entered, release) {
-                entered.notify_one();
-                release.notified().await;
+            if hold {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            if let Some(result) = sequenced {
+                return result;
             }
             directory.ok_or(crate::api::CoreError::Unsupported)
         })
@@ -3973,6 +4852,73 @@ impl CoreBackend for BarrierBackend {
             })
         })
     }
+    fn load_draft(
+        &self,
+        key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<Option<String>>> {
+        let entered = self.draft_entered.clone();
+        let release = self.draft_release.clone();
+        let value = self.draft_value.clone();
+        let key = key.clone();
+        let saved = self
+            .saved_drafts
+            .lock()
+            .expect("saved drafts")
+            .get(&format!("{}/{}", key.host_id, key.session_id))
+            .cloned();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(value.or(saved))
+        })
+    }
+    fn save_draft(
+        &self,
+        key: &crate::api::SessionKey,
+        text: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let key = format!("{}/{}", key.host_id, key.session_id);
+        if text.is_empty() {
+            self.saved_drafts.lock().expect("saved drafts").remove(&key);
+        } else {
+            self.saved_drafts
+                .lock()
+                .expect("saved drafts")
+                .insert(key, text.to_owned());
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn clear_draft(
+        &self,
+        key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.saved_drafts
+            .lock()
+            .expect("saved drafts")
+            .remove(&format!("{}/{}", key.host_id, key.session_id));
+        Box::pin(async { Ok(()) })
+    }
+    fn recover_retained_send(
+        &self,
+        _operation_id: &str,
+        _follow: bool,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Option<crate::app_state::backend::SendFollowResult>>,
+    > {
+        let entered = self.recovery_entered.clone();
+        let release = self.recovery_release.clone();
+        let result = self.recovery_result.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(result)
+        })
+    }
     fn send_message(
         &self,
         session: &crate::api::SessionKey,
@@ -3995,6 +4941,13 @@ impl CoreBackend for BarrierBackend {
                     ));
                 }
                 SendFailure::Timeout => return Err(crate::api::CoreError::Timeout),
+                SendFailure::Quota => {
+                    return Err(crate::api::CoreError::QuotaExhausted {
+                        meter: None,
+                        reset_at: None,
+                        retry_after_ms: Some(1_000),
+                    });
+                }
             }
             Ok(crate::api::CommandHandle {
                 command_id: format!("cmd-{}", session.session_id),
@@ -4102,9 +5055,26 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::SessionSubscription>,
     > {
+        self.observe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
             let (_tx, rx) = tokio::sync::mpsc::channel(4);
             Ok(crate::app_state::backend::SessionSubscription { events: rx })
+        })
+    }
+
+    fn set_last_session(
+        &self,
+        _session: crate::app_state::snapshot::LastSessionRef,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let entered = self.last_session_entered.clone();
+        let release = self.last_session_release.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(())
         })
     }
     fn load_diagnostics(
@@ -4138,6 +5108,8 @@ impl CoreBackend for BarrierBackend {
         cancel: crate::api::Cancellation,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::DownloadOutcome>>
     {
+        self.download_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let release = Arc::clone(&self.download_release);
         Box::pin(async move {
             release.notified().await;
@@ -4219,6 +5191,182 @@ async fn stale_older_history_and_send_do_not_corrupt_newly_opened_conversation()
 }
 
 #[tokio::test]
+async fn stale_draft_load_does_not_overwrite_a_reopened_conversation() {
+    let mut backend = BarrierBackend::new();
+    backend.draft_entered = Some(Arc::new(tokio::sync::Notify::new()));
+    backend.draft_release = Some(Arc::new(tokio::sync::Notify::new()));
+    backend.draft_value = Some("stale draft".to_owned());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+    let load = controller.clone();
+    let target = session_a.clone();
+    let task = tokio::spawn(async move {
+        load.dispatch(AppAction::LoadDraft { session: target })
+            .await
+    });
+    backend
+        .draft_entered
+        .as_ref()
+        .expect("draft gate")
+        .notified()
+        .await;
+
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_b })
+        .await
+        .expect("open b");
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_a })
+        .await
+        .expect("reopen a");
+    backend
+        .draft_release
+        .as_ref()
+        .expect("draft gate")
+        .notify_one();
+    task.await.expect("join load").expect("load draft");
+
+    let reopened = conversation(&controller);
+    assert!(
+        reopened.draft.is_none(),
+        "a draft read started by an earlier opening must not land in the reopen: {:?}",
+        reopened.draft
+    );
+}
+
+#[tokio::test]
+async fn stale_retained_send_recovery_does_not_settle_a_reopened_conversation() {
+    let mut backend = BarrierBackend::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.recovery_entered = Some(entered.clone());
+    backend.recovery_release = Some(release.clone());
+    backend.recovery_result = Some(crate::app_state::backend::SendFollowResult {
+        operation_id: "send-stale".to_owned(),
+        session: crate::api::SessionKey {
+            host_id: "host".to_owned(),
+            session_id: "session-a".to_owned(),
+        },
+        reply: None,
+        receipt: Some(crate::api::CommandHandle {
+            request_id: "req-stale".to_owned(),
+            command_id: "cmd-stale".to_owned(),
+            status: crate::api::OnlineStatus::Succeeded,
+            message_id: Some("msg-stale".to_owned()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        }),
+        message: None,
+        read_error: None,
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+    let recover = controller.clone();
+    let task = tokio::spawn(async move {
+        recover
+            .dispatch(AppAction::RecoverRetainedSend {
+                operation_id: "send-stale".to_owned(),
+                follow: true,
+            })
+            .await
+    });
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_b })
+        .await
+        .expect("open b");
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_a })
+        .await
+        .expect("reopen a");
+    release.notify_one();
+    task.await
+        .expect("join recover")
+        .expect("recover retained send");
+
+    let reopened = conversation(&controller);
+    assert!(
+        reopened.command.command_id.is_none(),
+        "a recovered receipt from an earlier opening must not settle the reopen: {:?}",
+        reopened.command
+    );
+    assert!(
+        reopened.timeline.is_empty(),
+        "a recovered message from an earlier opening must not enter the reopen: {:?}",
+        reopened.timeline
+    );
+}
+
+#[tokio::test]
+async fn quota_draft_restores_for_the_original_session_after_a_switch() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Quota;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+    let send = controller.clone();
+    let task = tokio::spawn(async move {
+        send.dispatch(AppAction::SendMessage {
+            text: "typed in a".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+    });
+    backend.send_entered.notified().await;
+
+    controller
+        .dispatch(AppAction::OpenConversation { session: session_b })
+        .await
+        .expect("open b");
+    backend.send_release.notify_one();
+    let error = task.await.expect("join send").expect_err("quota block");
+    assert_eq!(error.code, ErrorCode::QuotaExhausted);
+
+    assert_eq!(
+        backend
+            .saved_drafts
+            .lock()
+            .expect("saved drafts")
+            .get("host/session-a")
+            .map(String::as_str),
+        Some("typed in a"),
+        "the quota failure must restore the draft for the original session, not the new one"
+    );
+    let current = conversation(&controller);
+    assert_eq!(current.session, Some(SessionRef::new("host", "session-b")));
+    assert!(current.draft.is_none());
+}
+
+#[tokio::test]
 async fn forgetting_identity_closes_the_open_conversation() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     assert!(conversation(&controller).session.is_some());
@@ -4233,9 +5381,15 @@ async fn forgetting_identity_closes_the_open_conversation() {
 
 #[tokio::test]
 async fn cancelling_attachment_wakes_transfer_waiter_immediately() {
-    let backend = Arc::new(BarrierBackend::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    let backend = Arc::new(backend);
     let controller = AppController::new(backend.clone());
     let session = SessionRef::new("host", "session-a");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
 
     controller
         .dispatch(AppAction::BeginAttachmentDownload {
@@ -4358,10 +5512,16 @@ async fn close_and_reopen_same_session_fences_stale_generation_deltas() {
 
 #[tokio::test]
 async fn two_sessions_can_download_and_cancel_the_same_attachment_ref_independently() {
-    let backend = Arc::new(BarrierBackend::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    let backend = Arc::new(backend);
     let controller = AppController::new(backend.clone());
     let s1 = SessionRef::new("host", "session-1");
     let s2 = SessionRef::new("host", "session-2");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
 
     controller
         .dispatch(AppAction::BeginAttachmentDownload {
@@ -4435,6 +5595,12 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
 
     // 1. Delayed SelectModelAt on host-a/session-1 after switching to host-b/session-2.
     controller
+        .dispatch(AppAction::OpenConversation {
+            session: s1.clone(),
+        })
+        .await
+        .expect("open s1");
+    controller
         .dispatch(AppAction::LoadSessionModelCatalog {
             session: s1.clone(),
         })
@@ -4454,7 +5620,7 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     });
     backend.select_entered.notified().await;
     controller
-        .dispatch(AppAction::LoadSessionModelCatalog {
+        .dispatch(AppAction::OpenConversation {
             session: s2.clone(),
         })
         .await
@@ -4478,19 +5644,28 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     });
     backend.create_entered.notified().await;
     controller
-        .dispatch(AppAction::LoadSessionModelCatalog {
-            session: s2.clone(),
+        .dispatch(AppAction::OpenConversation {
+            session: s1.clone(),
         })
         .await
-        .expect("switch to s2 after create");
+        .expect("switch to s1 after create");
     backend.create_release.notify_one();
     create_task.await.expect("join create").expect("create ok");
     let mgmt = all(&controller).session_management;
-    assert_eq!(mgmt.session, Some(s2.clone()));
+    assert_eq!(mgmt.session, Some(s1.clone()));
     assert_eq!(mgmt.create.status, MutationStatus::Idle);
     assert!(mgmt.create.session_id.is_none());
+    let retained = mgmt
+        .retained_mutation
+        .expect("confirmed create is retained");
+    assert_eq!(retained.kind, "create");
+    assert_eq!(retained.host_id, "host-a");
+    assert_eq!(retained.session_id, "created-on-host-a");
 
-    // 3. Delayed ForkSessionAt on host-a/session-1 after switching to host-b/session-2.
+    // 3. Delayed ForkSessionAt on host-a/session-1 after switching to
+    // host-a/session-1 while the fork is in flight. Fork itself no longer
+    // rebinds the management scope, but the in-flight result is still fenced
+    // from the new scope and retained independently.
     let fork_ctrl = controller.clone();
     let fork_session = s1.clone();
     let fork_task = tokio::spawn(async move {
@@ -4502,7 +5677,7 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     });
     backend.fork_entered.notified().await;
     controller
-        .dispatch(AppAction::LoadSessionModelCatalog {
+        .dispatch(AppAction::OpenConversation {
             session: s2.clone(),
         })
         .await
@@ -4513,6 +5688,49 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     assert_eq!(mgmt.session, Some(s2));
     assert_eq!(mgmt.fork.status, MutationStatus::Idle);
     assert!(mgmt.fork.child_session_id.is_none());
+    let retained = mgmt.retained_mutation.expect("confirmed fork is retained");
+    assert_eq!(retained.kind, "fork");
+    assert_eq!(retained.host_id, "host-a");
+    assert_eq!(retained.session_id, "child-of-session-1");
+}
+
+#[tokio::test]
+async fn forking_another_session_keeps_the_management_scope_on_the_open_session() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    let open = SessionRef::new("host-local", "session-a");
+    let target = SessionRef::new("host-local", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: open.clone(),
+        })
+        .await
+        .expect("open session a");
+    let before = all(&controller).session_management.session;
+    assert_eq!(before, Some(open.clone()));
+
+    controller
+        .dispatch(AppAction::ForkSessionAt { session: target })
+        .await
+        .expect("fork session b");
+    wait_until(&controller, |controller| {
+        all(controller).session_management.fork.status == MutationStatus::Confirmed
+    })
+    .await;
+
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management.session,
+        Some(open),
+        "forking another session must not rebind the inspected management scope"
+    );
+    let fork = management.fork;
+    assert_eq!(fork.child_session_id.as_deref(), Some("session-b-fork"));
+    let retained = management
+        .retained_mutation
+        .expect("confirmed fork is retained");
+    assert_eq!(retained.kind, "fork");
+    assert_eq!(retained.host_id, "host-local");
+    assert_eq!(retained.session_id, "session-b-fork");
 }
 
 fn gpt_session_model(effort: &str) -> crate::api::SessionModel {
@@ -4676,10 +5894,17 @@ async fn late_selection_after_scope_switch_does_not_read_or_pollute_the_new_sess
         })
         .await
         .expect("load session B model");
+    // No conversation is open, so a model load for another session binds the
+    // session-keyed inspection projection, not the active management slot.
     let before = all(&controller).session_management;
-    assert_eq!(before.session, Some(s2.clone()));
     assert_eq!(
-        before
+        before.session, None,
+        "inspection must not bind the active session slot"
+    );
+    let before_inspection = before.inspection.as_ref().expect("inspected session");
+    assert_eq!(before_inspection.session, s2);
+    assert_eq!(
+        before_inspection
             .session_model
             .as_ref()
             .and_then(|model| model.next.as_ref())
@@ -4691,15 +5916,20 @@ async fn late_selection_after_scope_switch_does_not_read_or_pollute_the_new_sess
     select_task.await.expect("join select").expect("select ok");
 
     let management = all(&controller).session_management;
-    assert_eq!(management.session, Some(s2.clone()));
+    assert_eq!(management.session, None);
     assert_eq!(
         management.selection.status,
         MutationStatus::Idle,
-        "a superseded selection must stay idle in the new scope"
+        "a superseded selection must stay idle"
     );
     assert!(management.selection.command.is_none());
+    let inspection = management
+        .inspection
+        .as_ref()
+        .expect("inspection projection");
+    assert_eq!(inspection.session, s2);
     assert_eq!(
-        management
+        inspection
             .session_model
             .as_ref()
             .and_then(|model| model.next.as_ref())
@@ -4708,7 +5938,7 @@ async fn late_selection_after_scope_switch_does_not_read_or_pollute_the_new_sess
         "the late selection on session A must not write session B's model"
     );
     assert!(
-        management.picker.is_none(),
+        inspection.picker.is_none(),
         "session B has no catalog, so the selection badge cannot leak into it"
     );
     assert_eq!(
@@ -4722,9 +5952,15 @@ async fn late_selection_after_scope_switch_does_not_read_or_pollute_the_new_sess
 
 #[tokio::test]
 async fn forget_device_cancels_in_flight_attachment_downloads() {
-    let backend = Arc::new(BarrierBackend::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    let backend = Arc::new(backend);
     let controller = AppController::new(backend.clone());
     let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
 
     controller
         .dispatch(AppAction::BeginAttachmentDownload {
@@ -4758,6 +5994,456 @@ async fn forget_device_cancels_in_flight_attachment_downloads() {
             .all(|transfer| transfer.session != session || transfer.attachment_ref != "att-1"),
         "forget must clear the cancelled transfer projection"
     );
+}
+
+#[tokio::test]
+async fn identity_reset_during_download_begin_never_starts_a_transfer() {
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    let controller = AppController::new(Arc::new(backend));
+    let session = SessionRef::new("host", "session-reset-begin");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
+    let begin_controller = controller.clone();
+    let begin_session = session.clone();
+    let entered_thread = Arc::clone(&entered);
+    let release_thread = Arc::clone(&release);
+
+    let handle = std::thread::spawn(move || {
+        let gate = move || {
+            entered_thread.wait();
+            release_thread.wait();
+        };
+        begin_controller.begin_attachment_download_with_gate(
+            &begin_session,
+            "att-reset-begin",
+            "/tmp/whalerein-att-reset-begin".into(),
+            Some("reset.txt".into()),
+            true,
+            "text/plain",
+            "reset.txt",
+            &gate,
+        )
+    });
+
+    entered.wait();
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget device");
+    release.wait();
+    handle.join().expect("join begin").expect("begin download");
+
+    assert!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .is_empty(),
+        "a download registered before reset must not survive the reset gap"
+    );
+}
+
+fn seed_reconcile_projections(
+    controller: &AppController,
+    host_id: &str,
+    session_id: &str,
+) -> crate::api::Cancellation {
+    let session = SessionRef::new(host_id, session_id);
+    controller.shared.update(|state| {
+        let load = state.session_list.begin_load(host_id);
+        state.session_list.apply_page(
+            load,
+            host_id,
+            &crate::api::SessionList {
+                sessions: vec![crate::api::SessionSummary {
+                    session_id: session_id.to_owned(),
+                    title: "Reconcile".to_owned(),
+                    cwd: "/work".to_owned(),
+                    created_at_unix_ms: 1,
+                    updated_at_unix_ms: 2,
+                    running: false,
+                    agent_available: true,
+                    blank: false,
+                    parent_session_id: String::new(),
+                    origin: String::new(),
+                    history_cursor: String::new(),
+                    source_capabilities: None,
+                    queued_prompts: 0,
+                    archived: false,
+                    instance_id: "agent".to_owned(),
+                    needs_confirmation: false,
+                }],
+                source: "remote".to_owned(),
+                complete: true,
+                next_cursor: None,
+                archived_count: 0,
+                workspaces: Vec::new(),
+            },
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.conversation.open(&session);
+        state
+            .session_management
+            .set_scope(host_id, Some(session_id));
+        state
+            .attachments
+            .begin_download(&session, "att-reconcile", "file.txt", "text/plain");
+    });
+    let cancellation = crate::api::Cancellation::new();
+    controller
+        .shared
+        .downloads
+        .lock()
+        .expect("download lock")
+        .insert((session, "att-reconcile".into()), cancellation.clone());
+    cancellation
+}
+
+#[tokio::test]
+async fn host_reconciliation_clears_projections_and_cancels_downloads_for_every_trigger() {
+    #[derive(Clone, Copy, Debug)]
+    enum Trigger {
+        ShellLoadRemoval,
+        CloudAccountChange,
+        IdentityReset,
+    }
+
+    let host_id = "host-reconcile";
+    let session_id = "session-reconcile";
+
+    for trigger in [
+        Trigger::ShellLoadRemoval,
+        Trigger::CloudAccountChange,
+        Trigger::IdentityReset,
+    ] {
+        let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+        account_b.account_id = "account-b".into();
+        let (controller, backend) = match trigger {
+            Trigger::ShellLoadRemoval => {
+                let mut empty_shell = paired_host_shell(host_id);
+                empty_shell.hosts.clear();
+                let mut backend = BarrierBackend::new();
+                backend.shell_sequence =
+                    Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+                        paired_host_shell(host_id),
+                        empty_shell,
+                    ])));
+                let backend = Arc::new(backend);
+                let controller = AppController::new(backend.clone());
+                controller
+                    .dispatch(AppAction::RefreshShell)
+                    .await
+                    .expect("initial shell");
+                (controller, backend)
+            }
+            Trigger::CloudAccountChange => {
+                let mut account_a = crate::app_state::scenario::scenario_cloud_account();
+                account_a.account_id = "account-a".into();
+                let mut backend = BarrierBackend::new();
+                backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+                    signed_in: true,
+                    service: "whalerein_cloud".into(),
+                    cloud: crate::app_state::snapshot::CloudSnapshot {
+                        account: Some(account_a.clone()),
+                        ..Default::default()
+                    },
+                    hosts: vec![crate::api::HostInfo {
+                        host_id: host_id.to_owned(),
+                        display_name: "Cloud Host".into(),
+                        online: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+                let backend = Arc::new(backend);
+                let controller = AppController::new(backend.clone());
+                controller
+                    .dispatch(AppAction::RefreshShell)
+                    .await
+                    .expect("cloud shell");
+                (controller, backend)
+            }
+            Trigger::IdentityReset => {
+                let mut backend = BarrierBackend::new();
+                backend.shell_first = Some(paired_host_shell(host_id));
+                let backend = Arc::new(backend);
+                let controller = AppController::new(backend.clone());
+                controller
+                    .dispatch(AppAction::RefreshShell)
+                    .await
+                    .expect("shell");
+                (controller, backend)
+            }
+        };
+
+        let cancellation = seed_reconcile_projections(&controller, host_id, session_id);
+
+        match trigger {
+            Trigger::ShellLoadRemoval => {
+                controller
+                    .dispatch(AppAction::RefreshShell)
+                    .await
+                    .expect("host removal shell");
+            }
+            Trigger::CloudAccountChange => {
+                *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+                controller
+                    .dispatch(AppAction::RefreshCloudAccount)
+                    .await
+                    .expect("account switch");
+            }
+            Trigger::IdentityReset => {
+                controller
+                    .dispatch(AppAction::ForgetDevice)
+                    .await
+                    .expect("forget device");
+            }
+        }
+
+        let snapshots = all(&controller);
+        assert!(
+            snapshots.session_list.rows.is_empty(),
+            "{trigger:?}: session rows must be cleared"
+        );
+        assert!(
+            snapshots.conversation.session.is_none(),
+            "{trigger:?}: conversation must be cleared"
+        );
+        assert!(
+            snapshots.session_management.host_id.is_empty(),
+            "{trigger:?}: management projection must be cleared"
+        );
+        assert!(
+            snapshots.attachments.transfers.is_empty(),
+            "{trigger:?}: attachment projections must be cleared"
+        );
+        assert!(
+            cancellation.is_cancelled(),
+            "{trigger:?}: in-flight download must be cancelled"
+        );
+        assert!(
+            controller
+                .shared
+                .downloads
+                .lock()
+                .expect("download lock")
+                .is_empty(),
+            "{trigger:?}: cancelled download entry must be removed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_a_host_cancels_its_in_flight_attachment_downloads() {
+    let host_shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-a".into(),
+            display_name: "Host A".into(),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let empty_shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        host_shell,
+        empty_shell,
+    ])));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+    let session = SessionRef::new("host-a", "session-1");
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: session.clone(),
+            attachment_ref: "att-host-removal".into(),
+            destination: "/tmp/att-host-removal".into(),
+            file_name: Some("att.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "att.txt".into(),
+        })
+        .await
+        .expect("begin download");
+    tokio::task::yield_now().await;
+    assert_eq!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .len(),
+        1
+    );
+
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("host removal shell");
+
+    assert!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .is_empty(),
+        "a Host removed by the shell load must cancel its in-flight download"
+    );
+    backend.download_release.notify_waiters();
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn begin_after_host_removal_does_not_resurrect_a_transfer() {
+    let empty_shell = crate::app_state::backend::ShellStatus {
+        paired: true,
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_sequence = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        paired_host_shell("host-a"),
+        empty_shell,
+    ])));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("initial shell");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("host removal shell");
+
+    let session = SessionRef::new("host-a", "session-1");
+    let error = controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: session.clone(),
+            attachment_ref: "att-after-removal".into(),
+            destination: "/tmp/att-after-removal".into(),
+            file_name: Some("att.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "att.txt".into(),
+        })
+        .await
+        .expect_err("a removed Host must not start a download");
+    assert_eq!(error.code, crate::app_state::error::ErrorCode::NotFound);
+    tokio::task::yield_now().await;
+
+    let transfers = all(&controller).attachments.transfers;
+    assert!(
+        transfers.iter().all(|transfer| transfer.session != session
+            || transfer.attachment_ref != "att-after-removal"),
+        "a removed Host must not regain an attachment transfer"
+    );
+    assert!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .is_empty(),
+        "a removed Host must not register a download cancellation"
+    );
+    assert_eq!(
+        backend
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the backend must not be asked to download for a removed Host"
+    );
+}
+
+#[tokio::test]
+async fn changing_cloud_account_cancels_previous_host_downloads() {
+    let mut account_a = crate::app_state::scenario::scenario_cloud_account();
+    account_a.account_id = "account-a".into();
+    let mut account_b = account_a.clone();
+    account_b.account_id = "account-b".into();
+    let cloud_shell = crate::app_state::backend::ShellStatus {
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account_a.clone()),
+            ..Default::default()
+        },
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".into(),
+            display_name: "Cloud Host".into(),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    let session = SessionRef::new("host-cloud", "session-cloud");
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session,
+            attachment_ref: "att-cloud-account".into(),
+            destination: "/tmp/att-cloud-account".into(),
+            file_name: Some("att.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "att.txt".into(),
+        })
+        .await
+        .expect("begin download");
+    tokio::task::yield_now().await;
+    assert_eq!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .len(),
+        1
+    );
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::RefreshCloudAccount)
+        .await
+        .expect("account switch");
+
+    assert!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .is_empty(),
+        "a Cloud account change must cancel the previous Host's downloads"
+    );
+    backend.download_release.notify_waiters();
+    tokio::task::yield_now().await;
 }
 
 #[tokio::test]
@@ -5264,6 +6950,84 @@ async fn approval_conflict_refresh_clears_session_list_needs_confirmation() {
         row(&controller).expect("row after conflict refresh").status,
         SessionStatus::NeedsConfirmation,
         "session list row must follow the refreshed approval state"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_approval_receipt_keeps_the_card_and_reports_failure() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            approval_command: Some(crate::api::OnlineStatus::Rejected),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !conversation(&controller).approvals.is_empty(),
+        "fixture should start with a pending approval"
+    );
+
+    let error = controller
+        .dispatch(AppAction::Approve {
+            approval_id: "approval-1".to_owned(),
+        })
+        .await
+        .expect_err("a rejected approval command is not a resolved approval");
+
+    assert_eq!(error.code, ErrorCode::HostRejected);
+    let conversation = conversation(&controller);
+    assert!(
+        conversation
+            .approvals
+            .iter()
+            .any(|approval| approval.approval_id == "approval-1"),
+        "a rejected command must leave the approval actionable"
+    );
+    assert_eq!(
+        conversation.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Rejected
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_answer_receipt_keeps_the_question_and_reports_failure() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            question_command: Some(crate::api::OnlineStatus::Rejected),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !conversation(&controller).questions.batches.is_empty(),
+        "fixture should start with an open question"
+    );
+
+    let error = controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "q1".to_owned(),
+                selected: vec!["Yes".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect_err("a rejected answer command is not a resolved question");
+
+    assert_eq!(error.code, ErrorCode::HostRejected);
+    let conversation = conversation(&controller);
+    assert!(
+        conversation
+            .questions
+            .batches
+            .iter()
+            .any(|batch| batch.batch_id == "batch-1"),
+        "a rejected command must leave the question answerable"
+    );
+    assert_eq!(
+        conversation.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Rejected
     );
 }
 

@@ -33,8 +33,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case pairingConfirm = "pairing.confirm"
     case pairingOwnerApproval = "pairing.ownerApproval"
     case sessionsCreateAgent = "sessions.create.agent"
-    case sessionsAllAgents = "sessions.allAgents"
-    case sessionsChooseAgent = "sessions.create.chooseAgent"
     case pairingDecline = "pairing.decline"
     case pairingExpiryNote = "pairing.expiryNote"
     case pairingLostResultNote = "pairing.lostResultNote"
@@ -81,14 +79,11 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationPreview = "conversation.preview"
     case conversationStop = "conversation.stop"
     case conversationSend = "conversation.send"
-    case conversationMessageSending = "conversation.messageSending"
-    case conversationMessageFailed = "conversation.messageFailed"
     case conversationDeliverySend = "conversation.delivery.send"
     case conversationDeliverySteer = "conversation.delivery.steer"
     case conversationDeliveryQueue = "conversation.delivery.queue"
     case conversationDeliveryUnsupported = "conversation.deliveryUnsupported"
     case conversationDraftPlaceholder = "conversation.draftPlaceholder"
-    case conversationReadOnly = "conversation.readOnly"
     case conversationEmpty = "conversation.empty"
     case conversationToolResult = "conversation.toolResult"
     case conversationShowDetails = "conversation.showDetails"
@@ -135,6 +130,16 @@ enum L10nKey: String, CaseIterable, Sendable {
     case diagnosticsRefresh = "diagnostics.refresh"
     case diagnosticsFullReport = "diagnostics.fullReport"
     case diagnosticsCapturedAt = "diagnostics.capturedAt"
+    case diagnosticsRedactionMessageContent = "diagnostics.redaction.messageContent"
+    case diagnosticsRedactionToolArguments = "diagnostics.redaction.toolArguments"
+    case diagnosticsRedactionDraftText = "diagnostics.redaction.draftText"
+    case diagnosticsRedactionPrivateKeys = "diagnostics.redaction.privateKeys"
+    case diagnosticsRedactionDeviceTokens = "diagnostics.redaction.deviceTokens"
+    case diagnosticsRedactionPairingTokens = "diagnostics.redaction.pairingTokens"
+    case diagnosticsRedactionFullCiphertext = "diagnostics.redaction.fullCiphertext"
+    case diagnosticsRedactionHostAndDeviceIds = "diagnostics.redaction.hostAndDeviceIds"
+    case diagnosticsRedactionWorkspaceAuthorityAndAgentIdentities = "diagnostics.redaction.workspaceAuthorityAndAgentIdentities"
+    case diagnosticsRedactionDirectoryNamesAndLocalHostIdentities = "diagnostics.redaction.directoryNamesAndLocalHostIdentities"
     case cloudWelcomeTitle = "cloud.welcomeTitle"
     case cloudWelcomeSubtitle = "cloud.welcomeSubtitle"
     case cloudLoginHeadline = "cloud.loginHeadline"
@@ -191,7 +196,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsStatusAccount = "settings.status.account"
     case settingsStatusDeviceAccess = "settings.status.deviceAccess"
     case settingsStatusDefaultHost = "settings.status.defaultHost"
-    case settingsStatusPendingSignOut = "settings.status.pendingSignOut"
     case settingsStatusTestingEnvironment = "settings.status.testingEnvironment"
     case settingsStatusUnavailable = "settings.status.unavailable"
     case settingsServiceCloud = "settings.service.cloud"
@@ -291,6 +295,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case pairingLinkQueued = "pairing.linkQueued"
     case errorStaleHistory = "error.staleHistory"
     case errorInvalidInput = "error.invalidInput"
+    case errorNotOpen = "error.notOpen"
     case settingsAppSection = "settings.appSection"
     case settingsReasoning = "settings.reasoning"
     case settingsReasoningNote = "settings.reasoningNote"
@@ -324,11 +329,14 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsStatusOnlineAgents = "sessions.status.onlineAgents"
     case sessionsStatusConnecting = "sessions.status.connecting"
     case sessionsStatusOfflineCached = "sessions.status.offlineCached"
-    case sessionsStatusError = "sessions.status.error"
     case sessionsFilterAll = "sessions.filter.all"
+    case sessionsFilteredEmpty = "sessions.filtered.empty"
+    case sessionsClearFilters = "sessions.clearFilters"
     case sessionsProjectActive = "sessions.project.active"
     case sessionsProjectCount = "sessions.project.count"
     case sessionsProjectEmpty = "sessions.project.empty"
+    case sessionsProjectStale = "sessions.project.stale"
+    case sessionsArchivedOnly = "sessions.archivedOnly"
     case sessionsCreateAgentDefault = "sessions.create.agentDefault"
     case sessionsCreateCustomPathTitle = "sessions.create.customPathTitle"
     case sessionsCreateCustomPathApply = "sessions.create.customPathApply"
@@ -348,6 +356,16 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsConnectedComputersCloudFooter = "settings.connectedComputersCloudFooter"
     case modelProviderFailed = "model.providerFailed"
 
+    // One-shot notices: results that arrive after the originating surface is
+    // gone, and invitations that were queued while another pairing was busy.
+    case commonOpen = "common.open"
+    case noticeSessionCreatedTitle = "notice.sessionCreated.title"
+    case noticeSessionCreatedMessage = "notice.sessionCreated.message"
+    case pairingDiscardedTitle = "pairing.discarded.title"
+    case pairingDiscardedMessage = "pairing.discarded.message"
+    case sessionsEmptyComputer = "sessions.emptyComputer"
+    case sessionsEmptyNoProjects = "sessions.emptyNoProjects"
+
     var key: LocalizedStringKey { LocalizedStringKey(rawValue) }
 
     var string: String { String(localized: String.LocalizationValue(rawValue)) }
@@ -366,33 +384,21 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsDetailsUpdated = "sessions.details.updated"
     case sessionsDetailsParent = "sessions.details.parent"
     case sessionsDetailsOrigin = "sessions.details.origin"
-    case sessionsDetailsQueue = "sessions.details.queue"
     case sessionsDetailsCached = "sessions.details.cached"
-    case sessionsDetailsLive = "sessions.details.live"
-    case sessionsDetailsUnavailable = "sessions.details.unavailable"
     case sessionsForkAction = "sessions.fork.action"
-    case sessionsForkTitle = "sessions.fork.title"
     case sessionsReceiptSubmitted = "sessions.receipt.submitted"
     case sessionsReceiptUncertain = "sessions.receipt.uncertain"
     case sessionsReceiptFailed = "sessions.receipt.failed"
     case sessionsReceiptConfirmed = "sessions.receipt.confirmed"
     case sessionsReceiptLookup = "sessions.receipt.lookup"
-    case sessionsOpen = "sessions.open"
     case modelTitle = "model.title"
-    case modelNext = "model.next"
-    case modelLastUsed = "model.lastUsed"
-    case modelSourceDefault = "model.sourceDefault"
     case modelFallback = "model.fallback"
     case modelDefaultEffort = "model.defaultEffort"
     case modelDefaultEffectDisclosure = "model.defaultEffectDisclosure"
     case modelPartial = "model.partial"
     case modelUnavailable = "model.unavailable"
-    case modelSessionUnavailable = "model.sessionUnavailable"
-    case modelSessionAccepted = "model.sessionAccepted"
-    case modelSessionRejected = "model.sessionRejected"
     case modelDefaultUnconfirmed = "model.defaultUnconfirmed"
     case modelStale = "model.stale"
-    case modelPendingUnknown = "model.pendingUnknown"
     case modelReload = "model.reload"
     case sessionsSearch = "sessions.search"
     case sessionsAgentOnline = "sessions.agent.online"
@@ -478,10 +484,12 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsDeviceManagement = "settings.deviceManagement"
     case settingsDeviceManagementResetSection = "settings.deviceManagement.reset"
     case settingsDeviceManagementRevokeSection = "settings.deviceManagement.revoke"
+    case settingsDeviceManagementWorking = "settings.deviceManagement.working"
     case settingsForgetNote = "settings.forgetNote"
     case settingsRevokeNote = "settings.revokeNote"
     case settingsSignOutConfirmTitle = "settings.signOut.confirmTitle"
     case settingsSignOutConfirmMessage = "settings.signOut.confirmMessage"
+    case settingsSignOutWorking = "settings.signOut.working"
 }
 
 extension L10nKey {
@@ -623,6 +631,16 @@ enum L10n {
     static let diagnosticsRefresh = L10nKey.diagnosticsRefresh
     static let diagnosticsFullReport = L10nKey.diagnosticsFullReport
     static let diagnosticsCapturedAt = L10nKey.diagnosticsCapturedAt
+    static let diagnosticsRedactionMessageContent = L10nKey.diagnosticsRedactionMessageContent
+    static let diagnosticsRedactionToolArguments = L10nKey.diagnosticsRedactionToolArguments
+    static let diagnosticsRedactionDraftText = L10nKey.diagnosticsRedactionDraftText
+    static let diagnosticsRedactionPrivateKeys = L10nKey.diagnosticsRedactionPrivateKeys
+    static let diagnosticsRedactionDeviceTokens = L10nKey.diagnosticsRedactionDeviceTokens
+    static let diagnosticsRedactionPairingTokens = L10nKey.diagnosticsRedactionPairingTokens
+    static let diagnosticsRedactionFullCiphertext = L10nKey.diagnosticsRedactionFullCiphertext
+    static let diagnosticsRedactionHostAndDeviceIds = L10nKey.diagnosticsRedactionHostAndDeviceIds
+    static let diagnosticsRedactionWorkspaceAuthorityAndAgentIdentities = L10nKey.diagnosticsRedactionWorkspaceAuthorityAndAgentIdentities
+    static let diagnosticsRedactionDirectoryNamesAndLocalHostIdentities = L10nKey.diagnosticsRedactionDirectoryNamesAndLocalHostIdentities
     static let cloudWelcomeTitle = L10nKey.cloudWelcomeTitle
     static let cloudWelcomeSubtitle = L10nKey.cloudWelcomeSubtitle
     static let cloudLoginHeadline = L10nKey.cloudLoginHeadline
@@ -733,6 +751,7 @@ enum L10n {
     static let pairingLinkQueued = L10nKey.pairingLinkQueued
     static let errorStaleHistory = L10nKey.errorStaleHistory
     static let errorInvalidInput = L10nKey.errorInvalidInput
+    static let errorNotOpen = L10nKey.errorNotOpen
     static let settingsAppSection = L10nKey.settingsAppSection
     static let settingsReasoning = L10nKey.settingsReasoning
     static let settingsReasoningNote = L10nKey.settingsReasoningNote
@@ -845,10 +864,12 @@ enum L10n {
     static let settingsDeviceManagement = L10nKey.settingsDeviceManagement
     static let settingsDeviceManagementResetSection = L10nKey.settingsDeviceManagementResetSection
     static let settingsDeviceManagementRevokeSection = L10nKey.settingsDeviceManagementRevokeSection
+    static let settingsDeviceManagementWorking = L10nKey.settingsDeviceManagementWorking
     static let settingsForgetNote = L10nKey.settingsForgetNote
     static let settingsRevokeNote = L10nKey.settingsRevokeNote
     static let settingsSignOutConfirmTitle = L10nKey.settingsSignOutConfirmTitle
     static let settingsSignOutConfirmMessage = L10nKey.settingsSignOutConfirmMessage
+    static let settingsSignOutWorking = L10nKey.settingsSignOutWorking
 }
 
 // Selected-instance status, default computer and app sign-in sections.
@@ -858,7 +879,6 @@ extension L10n {
     static let settingsStatusAccount = L10nKey.settingsStatusAccount
     static let settingsStatusDeviceAccess = L10nKey.settingsStatusDeviceAccess
     static let settingsStatusDefaultHost = L10nKey.settingsStatusDefaultHost
-    static let settingsStatusPendingSignOut = L10nKey.settingsStatusPendingSignOut
     static let settingsStatusTestingEnvironment = L10nKey.settingsStatusTestingEnvironment
     static let settingsStatusUnavailable = L10nKey.settingsStatusUnavailable
     static let settingsServiceCloud = L10nKey.settingsServiceCloud
@@ -884,6 +904,13 @@ extension L10n {
     static let settingsAppSessionsPending = L10nKey.settingsAppSessionsPending
     static let settingsAppSessionsRevoked = L10nKey.settingsAppSessionsRevoked
     static let settingsDiagnosticsOpen = L10nKey.settingsDiagnosticsOpen
+    static let commonOpen = L10nKey.commonOpen
+    static let noticeSessionCreatedTitle = L10nKey.noticeSessionCreatedTitle
+    static let noticeSessionCreatedMessage = L10nKey.noticeSessionCreatedMessage
+    static let pairingDiscardedTitle = L10nKey.pairingDiscardedTitle
+    static let pairingDiscardedMessage = L10nKey.pairingDiscardedMessage
+    static let sessionsEmptyComputer = L10nKey.sessionsEmptyComputer
+    static let sessionsEmptyNoProjects = L10nKey.sessionsEmptyNoProjects
 }
 
 // Transcript actions and question/tool presentation strings.

@@ -4,10 +4,6 @@ package com.whalerein.android.corebridge.appstate
 
 import com.whalerein.android.state.conversation.ForkSessionUiState
 import com.whalerein.android.state.conversation.SessionForkController
-import com.whalerein.android.state.core.CoreFailure
-import com.whalerein.android.state.core.HostId
-import com.whalerein.android.state.core.HostRef
-import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.SessionId
 import com.whalerein.android.state.core.SessionRef
 import kotlinx.coroutines.CoroutineScope
@@ -19,9 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
-import com.whalerein.android.corebridge.MutationStatus
 import com.whalerein.android.corebridge.SessionRef as AppSessionRef
-import com.whalerein.android.corebridge.StoreSnapshot
 
 class SessionForkControllerImpl(
     private val controller: AppControllerBridge,
@@ -37,43 +31,49 @@ class SessionForkControllerImpl(
     init {
         scope.launch {
             controller.snapshot.collect { snapshot ->
-                val management = when (snapshot) {
-                    is StoreSnapshot.All -> snapshot.v1.sessionManagement
-                    is StoreSnapshot.SessionManagement -> snapshot.v1
-                    else -> return@collect
-                }
                 val parent = target ?: return@collect
-                if (management.revision <= minRevision) return@collect
-                if (management.session?.hostId != parent.host.hostId.value ||
-                    management.session?.sessionId != parent.sessionId.value
+                val management = ManagementMutationProjection.managementFor(
+                    snapshot,
+                    minRevision,
+                ) ?: return@collect
+                // Fork is a mutation with its own result and does not rebind
+                // the inspected management scope. Attribute the result by its
+                // parent session when Core provides one instead of requiring
+                // management.session to equal the fork target.
+                val fork = management.fork
+                if (fork.parentSessionId != null &&
+                    fork.parentSessionId != parent.sessionId.value
                 ) {
                     return@collect
                 }
-                val fork = management.fork
-                _state.value = when (fork.status) {
-                    MutationStatus.IDLE -> ForkSessionUiState.Idle
-                    MutationStatus.SUBMITTING -> ForkSessionUiState.InFlight
-                    MutationStatus.CONFIRMED -> fork.childSessionId?.let { child ->
-                        ForkSessionUiState.Forked(
-                            child = SessionRef(parent.host, SessionId(child)),
-                            workingDirectoryAvailable = fork.workingDirectory != null,
-                        )
-                    } ?: ForkSessionUiState.Failed(failure(fork.error))
-                    MutationStatus.UNCERTAIN ->
-                        ForkSessionUiState.Unconfirmed(failure(fork.error))
-                    MutationStatus.FAILED ->
-                        if (fork.error?.code?.name == "UNSUPPORTED") {
-                            ForkSessionUiState.Unsupported
-                        } else {
-                            ForkSessionUiState.Failed(failure(fork.error))
-                        }
+                val outcome = ManagementMutationProjection.project(
+                    management = management,
+                    kind = "fork",
+                    hostId = parent.host.hostId.value,
+                    status = fork.status,
+                    slotSessionId = fork.childSessionId,
+                    error = fork.error,
+                )
+                _state.value = when (outcome) {
+                    ManagementMutationOutcome.Idle -> ForkSessionUiState.Idle
+                    ManagementMutationOutcome.Submitting -> ForkSessionUiState.InFlight
+                    is ManagementMutationOutcome.Confirmed -> ForkSessionUiState.Forked(
+                        child = SessionRef(parent.host, SessionId(outcome.sessionId)),
+                        workingDirectoryAvailable = !outcome.retained &&
+                            fork.workingDirectory != null,
+                    )
+                    is ManagementMutationOutcome.Unconfirmed ->
+                        ForkSessionUiState.Unconfirmed(outcome.failure)
+                    ManagementMutationOutcome.Unsupported -> ForkSessionUiState.Unsupported
+                    is ManagementMutationOutcome.Failed ->
+                        ForkSessionUiState.Failed(outcome.failure)
                 }
             }
         }
     }
 
     override fun fork(session: SessionRef) {
-        minRevision = currentManagementRevision()
+        minRevision = ManagementMutationProjection.currentRevision(controller.snapshot.value)
         target = session
         _state.value = ForkSessionUiState.InFlight
         scope.launch {
@@ -87,20 +87,11 @@ class SessionForkControllerImpl(
 
     override fun reset() {
         target = null
-        minRevision = currentManagementRevision()
+        minRevision = ManagementMutationProjection.currentRevision(controller.snapshot.value)
         _state.value = ForkSessionUiState.Idle
-    }
-
-    private fun currentManagementRevision(): ULong = when (val snap = controller.snapshot.value) {
-        is StoreSnapshot.All -> snap.v1.sessionManagement.revision
-        is StoreSnapshot.SessionManagement -> snap.v1.revision
-        else -> 0uL
     }
 
     override fun close() {
         scope.cancel()
     }
-
-    private fun failure(error: com.whalerein.android.corebridge.AppError?): CoreFailure =
-        CoreFailure(error?.code?.name?.lowercase() ?: "internal", "", error?.retryable ?: false)
 }

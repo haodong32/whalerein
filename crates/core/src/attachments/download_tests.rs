@@ -1118,6 +1118,74 @@ async fn cancellation_during_the_object_stream_removes_staging() {
     assert!(text.contains("download_cancel"));
 }
 
+#[tokio::test]
+async fn cancellation_after_the_final_progress_callback_prevents_commit() {
+    let (directory, core, access) = paired().await;
+    let bytes = vec![7u8; 64 * 1024 + 3];
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = true;
+        host.put_attachment(attachment(
+            "session-1",
+            "attachment-1",
+            "cancel-before-commit.bin",
+            bytes,
+        ));
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let cancellation = Cancellation::new();
+    let cancel_on_final = cancellation.clone();
+    let error = core
+        .download_attachment(request(&destination), &cancellation, |progress| {
+            if progress.total > 0 && progress.received == progress.total {
+                cancel_on_final.cancel();
+            }
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "cancelled");
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+}
+
+#[tokio::test]
+async fn stale_partial_staging_files_are_swept_on_the_next_download() {
+    let (directory, core, access) = paired().await;
+    access.host.lock().unwrap().put_attachment(attachment(
+        "session-1",
+        "attachment-1",
+        "sweep.txt",
+        b"fresh bytes".to_vec(),
+    ));
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let orphan = destination.join(".whalerein-download-orphan.part");
+    std::fs::write(&orphan, b"old").unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&orphan)
+        .unwrap();
+    file.set_modified(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60),
+    )
+    .unwrap();
+    drop(file);
+    let fresh = destination.join(".whalerein-download-fresh.part");
+    std::fs::write(&fresh, b"new").unwrap();
+
+    core.download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap();
+
+    assert!(!orphan.exists(), "an old orphaned partial must be swept");
+    assert!(
+        fresh.exists(),
+        "a recent partial is kept for a live transfer"
+    );
+}
+
 fn stream_frames(key: &[u8; 32], nonce: &[u8; 7], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     use chacha20poly1305::aead::stream::EncryptorBE32;
     let mut encryptor = EncryptorBE32::<ChaCha20Poly1305>::new(

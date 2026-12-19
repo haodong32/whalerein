@@ -6,11 +6,12 @@ use crate::api::{SessionList, SessionListRequest, SourceAvailability, SourceInst
 
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{
-    project_workspace_summaries, session_status, sort_session_rows, suggested_create_cwd,
+    project_workspace_summaries, session_list_empty_reason, session_status, sort_session_rows,
+    suggested_create_cwd,
 };
 use crate::app_state::snapshot::{
-    SessionListAgentSummary, SessionListDisplayState, SessionListSnapshot, SessionRow,
-    SessionStatus, WorkspaceSummaryView,
+    SessionListAgentSummary, SessionListDisplayState, SessionListEmptyReason, SessionListSnapshot,
+    SessionRow, SessionStatus, WorkspaceSummaryView,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -82,6 +83,7 @@ impl SessionListStore {
                 })
                 .count() as u32;
         }
+        let empty_reason = self.empty_reason(rows.len());
         SessionListSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
@@ -100,8 +102,31 @@ impl SessionListStore {
             query: self.query.clone(),
             shows_archived: self.shows_archived,
             archived_count: self.archived_count,
+            empty_reason,
             suggested_create_cwd: suggested_create_cwd(&self.workspaces),
         }
+    }
+
+    /// Explain a completed page with no visible rows. Loading and failed states
+    /// own their own copy, so they never carry an empty reason.
+    fn empty_reason(&self, visible_rows: usize) -> Option<SessionListEmptyReason> {
+        match self.display_state {
+            SessionListDisplayState::Loading | SessionListDisplayState::Failed => None,
+            SessionListDisplayState::Content | SessionListDisplayState::Empty => {
+                session_list_empty_reason(
+                    self.complete,
+                    visible_rows,
+                    self.has_active_filter(),
+                    self.shows_archived,
+                    self.archived_count,
+                )
+            }
+        }
+    }
+
+    /// Whether a search query or an Agent/workspace filter narrows the list.
+    fn has_active_filter(&self) -> bool {
+        self.agent_filter.is_some() || self.cwd_filter.is_some() || !self.query.trim().is_empty()
     }
 
     /// Resolve one row from the Host-scoped inventory regardless of the
@@ -814,6 +839,162 @@ mod tests {
             store.snapshot().display_state,
             SessionListDisplayState::Empty
         );
+        // No filter is active, so the unfiltered "no sessions yet" copy owns
+        // this state.
+        assert_eq!(store.snapshot().empty_reason, None);
+    }
+
+    #[test]
+    fn a_filtered_empty_page_reports_the_filtered_reason() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(store.snapshot().empty_reason, None);
+
+        // A server-side Agent filter that matches nothing is not an empty Host.
+        assert!(store.set_agent_filter(Some("missing-agent")));
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Empty);
+        assert_eq!(
+            snapshot.empty_reason,
+            Some(SessionListEmptyReason::Filtered)
+        );
+
+        // Clearing the filter returns the unfiltered copy.
+        assert!(store.set_agent_filter(None));
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(store.snapshot().empty_reason, None);
+    }
+
+    #[test]
+    fn a_search_with_no_matches_reports_the_filtered_reason() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![summary("a", "/w", 1, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert!(store.set_query("does-not-match"));
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Empty);
+        assert_eq!(
+            snapshot.empty_reason,
+            Some(SessionListEmptyReason::Filtered)
+        );
+    }
+
+    #[test]
+    fn an_archived_only_page_reports_the_archived_reason() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut page = list(Vec::new(), "remote", true);
+        page.archived_count = 2;
+        store.apply_page(token, "host", &page, &HashMap::new(), &[], false);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Empty);
+        assert_eq!(
+            snapshot.empty_reason,
+            Some(SessionListEmptyReason::ArchivedOnly)
+        );
+
+        // Revealing archived rows projects content and drops the reason.
+        assert!(store.set_shows_archived(true));
+        let token = store.begin_load("host");
+        let mut page = list(vec![summary("old", "/w", 1, true)], "remote", true);
+        page.archived_count = 2;
+        store.apply_page(token, "host", &page, &HashMap::new(), &[], false);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.display_state, SessionListDisplayState::Content);
+        assert_eq!(snapshot.empty_reason, None);
+        assert_eq!(snapshot.rows.len(), 1);
+    }
+
+    #[test]
+    fn an_archived_only_search_match_points_at_the_archive_toggle() {
+        // A query that only matches an archived row is both filtered and
+        // archived-only; the archived toggle is the direct reveal action.
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(vec![summary("old", "/w", 1, true)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert!(store.set_query("session old"));
+        let token = store.begin_load("host");
+        let mut page = list(Vec::new(), "remote", true);
+        page.archived_count = 1;
+        store.apply_page(token, "host", &page, &HashMap::new(), &[], false);
+        assert_eq!(
+            store.snapshot().empty_reason,
+            Some(SessionListEmptyReason::ArchivedOnly)
+        );
+    }
+
+    #[test]
+    fn loading_failure_and_incomplete_pages_carry_no_empty_reason() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        assert_eq!(store.snapshot().empty_reason, None);
+        store.fail(token, AppError::from_code("host_offline"));
+        assert_eq!(store.snapshot().empty_reason, None);
+
+        // A paged (incomplete) empty page is still loading, not empty.
+        assert!(store.set_query("later"));
+        let token = store.begin_load("host");
+        store.apply_page(
+            token,
+            "host",
+            &list(Vec::new(), "remote", false),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(
+            store.snapshot().display_state,
+            SessionListDisplayState::Content
+        );
+        assert_eq!(store.snapshot().empty_reason, None);
     }
 
     #[test]

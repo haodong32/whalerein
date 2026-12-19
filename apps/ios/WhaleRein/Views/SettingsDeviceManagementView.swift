@@ -3,6 +3,18 @@
 
 import SwiftUI
 
+enum SettingsDeviceManagementPresentation {
+    static func progressKey(for phase: SettingsPhase) -> L10nKey? {
+        if case .performing = phase { return .settingsDeviceManagementWorking }
+        return nil
+    }
+
+    static func isActionDisabled(phase: SettingsPhase) -> Bool {
+        if case .performing = phase { return true }
+        return false
+    }
+}
+
 struct SettingsDeviceManagementView: View {
     let settings: SettingsModel
 
@@ -38,6 +50,19 @@ struct SettingsDeviceManagementView: View {
                 Text(L10n.settingsRevokeNote.key)
             }
 
+            if let progressKey = SettingsDeviceManagementPresentation.progressKey(
+                for: settings.state.phase
+            ) {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(progressKey.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("settings.deviceManagement.progress")
+                }
+            }
             if let statusKey = settings.statusKey {
                 Section {
                     Text(statusKey.key)
@@ -80,5 +105,6 @@ struct SettingsDeviceManagementView: View {
             }
             .accessibilityIdentifier("settings.confirm")
         }
+        .onAppear { settings.clearOutcome() }
     }
 }

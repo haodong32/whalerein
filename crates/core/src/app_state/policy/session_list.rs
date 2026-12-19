@@ -1,7 +1,9 @@
 //! Session list filtering, sorting, and workspace summary policy.
 
 use crate::api::SessionSummary;
-use crate::app_state::snapshot::{SessionRow, SessionStatus, WorkspaceSummaryView};
+use crate::app_state::snapshot::{
+    SessionListEmptyReason, SessionRow, SessionStatus, WorkspaceSummaryView,
+};
 
 // ---------------------------------------------------------------------------
 // Session list projection
@@ -116,6 +118,28 @@ pub(crate) fn sort_session_rows(rows: &mut [SessionRow]) {
             .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
+}
+
+/// Classify why a completed session-list page has no visible rows.
+///
+/// Returning `None` means the Host genuinely has no sessions, so shells keep
+/// the unfiltered "no sessions yet" copy. `ArchivedOnly` wins over `Filtered`
+/// because the archived toggle is the direct way to reveal those rows; the
+/// filter is still visible in the toolbar.
+pub(crate) fn session_list_empty_reason(
+    complete: bool,
+    visible_rows: usize,
+    filter_active: bool,
+    shows_archived: bool,
+    archived_count: u32,
+) -> Option<SessionListEmptyReason> {
+    if !complete || visible_rows > 0 {
+        return None;
+    }
+    if !shows_archived && archived_count > 0 {
+        return Some(SessionListEmptyReason::ArchivedOnly);
+    }
+    filter_active.then_some(SessionListEmptyReason::Filtered)
 }
 
 /// Locally project workspace summaries from cached rows.

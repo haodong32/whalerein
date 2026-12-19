@@ -175,6 +175,32 @@ impl MobileAppController {
         }
     }
 
+    /// Execute one user intent for a specific open conversation.
+    ///
+    /// The Core controller validates that `session` is still the open
+    /// conversation at the `generation` the caller observed, so a switch or a
+    /// reopen of the same session between the platform tap and this call
+    /// returns `NotOpen` instead of retargeting the action.
+    pub fn dispatch_scoped(
+        &self,
+        session: state::SessionRef,
+        generation: u64,
+        action: AppAction,
+    ) -> Result<(), FfiError> {
+        let controller = &self.controller;
+        match self.runtime.handle().block_on(async {
+            tokio::time::timeout(
+                DISPATCH_TIMEOUT,
+                controller.dispatch_scoped(&session, generation, action),
+            )
+            .await
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(FfiError::from(error)),
+            Err(_) => Err(FfiError::timeout()),
+        }
+    }
+
     /// Read one persisted draft without projecting it into the open
     /// conversation.
     ///

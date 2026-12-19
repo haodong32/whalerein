@@ -10,6 +10,12 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     // MARK: - Device lifecycle
 
     func forgetDevice() async throws {
+        #if DEBUG
+        if let forgetDeviceOverride {
+            try await forgetDeviceOverride()
+            return
+        }
+        #endif
         try await dispatchMapped(.forgetDevice)
     }
 
@@ -48,7 +54,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
 
     func diagnosticsLocalHosts(for capture: DiagnosticsCapture) async -> [DiagnosticsLocalHost] {
         guard !capture.localHostRefs.isEmpty else { return [] }
-        guard let directory = try? await cloudHosts() else { return [] }
+        let directory = (shell?.cloud.directory ?? []).map(Self.map(host:))
         var byID: [String: CloudDirectoryHost] = [:]
         for host in directory { byID[host.hostId] = host }
         return capture.localHostRefs.compactMap { label, ref in
@@ -88,9 +94,15 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     }
 
     func selectDefaultHost(hostId: String) async throws {
-        try await dispatchMapped(.selectDefaultHost(hostId: hostId))
-        await Task.yield()
-        refreshAll()
+        switch await selectDefaultHostCoalesced(hostId) {
+        case .success:
+            await Task.yield()
+            refreshAll()
+        case .superseded:
+            return
+        case .failure(let code):
+            throw SessionServiceError(code)
+        }
     }
 
     func currentCloudSessionId() async throws -> String? {
@@ -123,7 +135,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     }
 
     func cloudAuthCancel() async {
-        try? await dispatch(.cloudAuthCancel)
+        await dispatchBestEffort(.cloudAuthCancel)
         refresh(.shell)
     }
 

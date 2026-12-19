@@ -6,7 +6,6 @@ import android.security.keystore.KeyProperties
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
-import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -23,7 +22,6 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class AndroidKeystoreCrypto(
     private val alias: String,
-    private val random: SecureRandom = SecureRandom(),
 ) : SecretCrypto {
     private val lock = Any()
     @Volatile

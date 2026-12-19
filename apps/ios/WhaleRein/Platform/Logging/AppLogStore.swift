@@ -146,8 +146,9 @@ final class AppLogStore: @unchecked Sendable {
         }
     }
 
-    /// Writes the bounded, redacted snapshot to an app-private staging file and
-    /// returns its URL. Replaces any previous staging file.
+    /// Writes the bounded, redacted snapshot to a unique app-private staging
+    /// file and returns its URL. Older snapshots are swept so a late result can
+    /// only ever own the file it created.
     func exportSnapshot() async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             writer.async {
@@ -155,13 +156,42 @@ final class AppLogStore: @unchecked Sendable {
                     guard !self.lock.locked({ self.isClosed }) else { throw StoreError.ioFailure }
                     self.drain()
                     let staging = self.exportDirectory
-                    try? self.fileManager.removeItem(at: staging)
                     try self.fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
-                    let target = staging.appendingPathComponent("whalerein-log.jsonl")
-                    try self.fileManager.copyItem(at: self.currentURL, to: target)
+                    let target = staging.appendingPathComponent(
+                        "whalerein-log-\(UUID().uuidString).jsonl"
+                    )
+                    // The bounded store keeps the previous segment in
+                    // `rotatedURL`; a support export must include both or the
+                    // events before the last rotation (often the ones leading
+                    // up to a failure) are silently lost.
+                    var snapshot = try self.segmentData(at: self.rotatedURL)
+                    snapshot.append(try self.segmentData(at: self.currentURL))
+                    try snapshot.write(to: target, options: .atomic)
+                    self.removeExportSnapshots(except: target)
                     return target
                 })
             }
+        }
+    }
+
+    /// Segment bytes, or empty data when the segment has not been created yet
+    /// (a reset or a first export before any record).
+    private func segmentData(at url: URL) throws -> Data {
+        guard fileManager.fileExists(atPath: url.path) else { return Data() }
+        return try Data(contentsOf: url)
+    }
+
+    private func removeExportSnapshots(except target: URL) {
+        let contents = (try? fileManager.contentsOfDirectory(
+            at: exportDirectory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        for url in contents
+        where url != target
+            && url.lastPathComponent.hasPrefix("whalerein-log")
+            && url.pathExtension == "jsonl"
+        {
+            try? fileManager.removeItem(at: url)
         }
     }
 

@@ -45,7 +45,6 @@ import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.InstanceKind
 import com.whalerein.android.state.core.Outcome
-import com.whalerein.android.state.core.SessionId
 import com.whalerein.android.state.core.SessionRef
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -628,8 +627,8 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
             ?: return ExternalAuthorization.Unauthorized
         val hostId = target.hostId
         val hostRevoked = hostId?.let { host ->
-            shell?.hosts
-                ?.firstOrNull { it.hostId == host.value }
+            shell.hosts
+                .firstOrNull { it.hostId == host.value }
                 ?.connectionState == "revoked"
         } ?: false
         val hostGrantRevoked = if (kind == InstanceKind.Cloud && hostId != null) {

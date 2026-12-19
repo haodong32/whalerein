@@ -13,6 +13,7 @@ extension SessionCreateView {
                 AgentOption(id: $0.agentId, name: $0.name, isOnline: $0.availability == "online")
             }
         }
+        guard bridge.sessionHostId == hostId else { return [] }
         return bridge.sessionAgents.map {
             AgentOption(id: $0.agentId, name: $0.name, isOnline: $0.isOnline)
         }

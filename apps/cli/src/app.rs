@@ -14,8 +14,9 @@ use tokio::sync::broadcast::error::RecvError;
 use whalerein_core::api::Core;
 use whalerein_core::app_state::{
     live_backend, scenario_by_id, scenario_summaries, AppAction, AppController, AppDeliveryChoice,
-    AppError, AppEvent, ErrorCode, ItemState, LoadStatus, QuestionAnswerInput,
-    SessionCreateRequest, SessionRef, StoreScope, StoreSnapshot, TimelineItem,
+    AppError, AppEvent, ConversationAvailability, ConversationSnapshot, ErrorCode, ItemState,
+    LoadStatus, MutationStatus, QuestionAnswerInput, SessionCreateRequest, SessionRef, StoreScope,
+    StoreSnapshot, TimelineItem,
 };
 
 use crate::cli::{AppCommand, AppStore, Command, Delivery};
@@ -107,7 +108,19 @@ async fn execute(
                 return failure(command, &error);
             }
             wait_ready(controller).await;
-            completed(command, &controller.snapshot(StoreScope::Conversation))
+            let snapshot = controller.snapshot(StoreScope::Conversation);
+            if let StoreSnapshot::Conversation(conversation) = &snapshot {
+                if let Some((error, message)) = open_projection_failure(conversation) {
+                    return failure_with_snapshot(
+                        command,
+                        &snapshot,
+                        error.code.as_str(),
+                        exit_code(error.code),
+                        message,
+                    );
+                }
+            }
+            completed(command, &snapshot)
         }
         AppCommand::Models => {
             if let Err(error) = controller.dispatch(AppAction::LoadModelCatalog).await {
@@ -159,7 +172,17 @@ async fn execute(
             {
                 return failure(command, &error);
             }
-            completed(command, &controller.snapshot(StoreScope::SessionManagement))
+            let snapshot = controller.snapshot(StoreScope::SessionManagement);
+            if let StoreSnapshot::SessionManagement(management) = &snapshot {
+                if let Some((code, exit, message)) = lifecycle_projection_failure(
+                    management.create.status,
+                    management.create.reason_code.as_deref(),
+                    management.create.error.as_ref(),
+                ) {
+                    return failure_with_snapshot(command, &snapshot, &code, exit, message);
+                }
+            }
+            completed(command, &snapshot)
         }
         AppCommand::Fork => {
             let session = match controller.snapshot(StoreScope::Conversation) {
@@ -178,7 +201,17 @@ async fn execute(
             {
                 return failure(command, &error);
             }
-            completed(command, &controller.snapshot(StoreScope::SessionManagement))
+            let snapshot = controller.snapshot(StoreScope::SessionManagement);
+            if let StoreSnapshot::SessionManagement(management) = &snapshot {
+                if let Some((code, exit, message)) = lifecycle_projection_failure(
+                    management.fork.status,
+                    management.fork.reason_code.as_deref(),
+                    management.fork.error.as_ref(),
+                ) {
+                    return failure_with_snapshot(command, &snapshot, &code, exit, message);
+                }
+            }
+            completed(command, &snapshot)
         }
         AppCommand::OlderHistory => {
             if let Err(error) = controller.dispatch(AppAction::LoadOlderHistory).await {
@@ -260,15 +293,29 @@ async fn wait_ready(controller: &AppController) {
     for _ in 0..200 {
         if let StoreSnapshot::Conversation(snapshot) = controller.snapshot(StoreScope::Conversation)
         {
-            if snapshot.session.is_some() && snapshot.status == LoadStatus::Ready {
+            if snapshot.status == LoadStatus::Failed {
                 return;
             }
-            if snapshot.status == LoadStatus::Failed {
+            if snapshot.session.is_some()
+                && snapshot.status == LoadStatus::Ready
+                && initial_history_settled(&snapshot)
+            {
                 return;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A State event can mark the conversation ready before the first bounded
+/// history page settles. Wait for that page (or its failure/cap) so `app open`
+/// reports the real first projection instead of the intermediate empty one.
+fn initial_history_settled(snapshot: &ConversationSnapshot) -> bool {
+    !snapshot.history.loading
+        && (snapshot.history.complete
+            || snapshot.history.error.is_some()
+            || snapshot.history.window_capped
+            || !snapshot.timeline.is_empty())
 }
 
 async fn watch(
@@ -371,8 +418,7 @@ fn parse_answers(values: &[String]) -> Result<Vec<QuestionAnswerInput>, AppError
 }
 
 fn completed(command: &Command, snapshot: &StoreSnapshot) -> CliOutcome {
-    let value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
-    let data = json!({"schema": "whalerein/app-state/v1", "snapshot": value});
+    let data = snapshot_data(snapshot);
     CliOutcome::success(command, data, render_snapshot(snapshot))
 }
 
@@ -412,6 +458,121 @@ fn item_text(item: &TimelineItem) -> String {
 fn failure(command: &Command, error: &AppError) -> CliOutcome {
     let exit = exit_code(error.code);
     CliOutcome::local_failure(command, error.code.as_str(), error.to_string(), exit)
+}
+
+fn snapshot_data(snapshot: &StoreSnapshot) -> Value {
+    let value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
+    json!({"schema": "whalerein/app-state/v1", "snapshot": value})
+}
+
+fn failure_with_snapshot(
+    command: &Command,
+    snapshot: &StoreSnapshot,
+    code: &str,
+    exit: u8,
+    message: String,
+) -> CliOutcome {
+    let mut outcome = CliOutcome::local_failure(command, code, message.clone(), exit);
+    outcome.data = Some(snapshot_data(snapshot));
+    outcome.human = format!("error: {message} ({code})\n{}", render_snapshot(snapshot));
+    outcome
+}
+
+/// Map one projected lifecycle result to the same CLI failure contract as
+/// `session create`/`session fork`. A dispatch that returned Ok with a
+/// FAILED/UNKNOWN Host receipt is still a failed command.
+fn lifecycle_projection_failure(
+    status: MutationStatus,
+    reason_code: Option<&str>,
+    error: Option<&AppError>,
+) -> Option<(String, u8, String)> {
+    match status {
+        MutationStatus::Failed => {
+            if let Some(reason) = reason_code {
+                let code = crate::output::lifecycle_reason_error_code(reason)
+                    .unwrap_or("operation_failed");
+                let exit = crate::output::lifecycle_reason_exit_code(reason);
+                Some((
+                    code.to_owned(),
+                    exit,
+                    format!("Host reported failure: {reason}"),
+                ))
+            } else if let Some(error) = error {
+                Some((
+                    error.code.as_str().to_owned(),
+                    exit_code(error.code),
+                    format!("Host reported failure: {error}"),
+                ))
+            } else {
+                Some((
+                    "operation_failed".to_owned(),
+                    5,
+                    "Host reported failure without a reason".to_owned(),
+                ))
+            }
+        }
+        MutationStatus::Uncertain => Some((
+            "unknown".to_owned(),
+            7,
+            "Host reported an uncertain outcome; reconcile before retrying".to_owned(),
+        )),
+        MutationStatus::Idle | MutationStatus::Submitting | MutationStatus::Confirmed => None,
+    }
+}
+
+/// `app open` waits for the first projection. A failed, non-live or still
+/// loading projection is not a successful open even when the dispatch itself
+/// returned Ok.
+fn open_projection_failure(snapshot: &ConversationSnapshot) -> Option<(AppError, String)> {
+    match snapshot.status {
+        LoadStatus::Failed => {
+            let error = snapshot
+                .error
+                .clone()
+                .unwrap_or_else(|| AppError::new(ErrorCode::Unavailable));
+            let message = match &snapshot.error {
+                Some(error) => format!("Conversation failed to open: {error}"),
+                None => "Conversation failed to open".to_owned(),
+            };
+            Some((error, message))
+        }
+        LoadStatus::Loading => Some((
+            AppError::new(ErrorCode::Timeout),
+            "Conversation did not become ready".to_owned(),
+        )),
+        LoadStatus::Idle => Some((
+            AppError::new(ErrorCode::NotOpen),
+            "Conversation did not open".to_owned(),
+        )),
+        LoadStatus::Ready => {
+            if let Some(error) = &snapshot.error {
+                return Some((
+                    error.clone(),
+                    format!("Conversation is unavailable: {error}"),
+                ));
+            }
+            if snapshot.availability != ConversationAvailability::Live {
+                return Some((
+                    AppError::new(ErrorCode::Unavailable),
+                    format!("Conversation is not live ({:?})", snapshot.availability),
+                ));
+            }
+            if !initial_history_settled(snapshot) {
+                return Some((
+                    AppError::new(ErrorCode::Unavailable),
+                    "Conversation history did not settle after opening".to_owned(),
+                ));
+            }
+            if snapshot.history.window_capped {
+                return Some((
+                    AppError::new(ErrorCode::Unavailable),
+                    "Conversation history window is capped; reopen the conversation to restore paging"
+                        .to_owned(),
+                ));
+            }
+            None
+        }
+    }
 }
 
 fn exit_code(code: ErrorCode) -> u8 {
@@ -500,6 +661,49 @@ fn render_snapshot(snapshot: &StoreSnapshot) -> String {
                 snapshot.catalog_status,
                 snapshot.picker.as_ref().is_some_and(|picker| picker.stale)
             )];
+            if snapshot.create.status != MutationStatus::Idle
+                || snapshot.create.session_id.is_some()
+                || snapshot.create.error.is_some()
+                || snapshot.create.reason_code.is_some()
+            {
+                lines.push(format!(
+                    "create: {:?} session: {} error: {} reason: {}",
+                    snapshot.create.status,
+                    snapshot.create.session_id.as_deref().unwrap_or("-"),
+                    snapshot
+                        .create
+                        .error
+                        .as_ref()
+                        .map(|error| error.code.as_str())
+                        .unwrap_or("-"),
+                    snapshot.create.reason_code.as_deref().unwrap_or("-")
+                ));
+            }
+            if snapshot.fork.status != MutationStatus::Idle
+                || snapshot.fork.child_session_id.is_some()
+                || snapshot.fork.error.is_some()
+                || snapshot.fork.reason_code.is_some()
+            {
+                lines.push(format!(
+                    "fork: {:?} parent: {} child: {} error: {} reason: {}",
+                    snapshot.fork.status,
+                    snapshot.fork.parent_session_id.as_deref().unwrap_or("-"),
+                    snapshot.fork.child_session_id.as_deref().unwrap_or("-"),
+                    snapshot
+                        .fork
+                        .error
+                        .as_ref()
+                        .map(|error| error.code.as_str())
+                        .unwrap_or("-"),
+                    snapshot.fork.reason_code.as_deref().unwrap_or("-")
+                ));
+            }
+            if let Some(retained) = &snapshot.retained_mutation {
+                lines.push(format!(
+                    "retained: {} host: {} session: {}",
+                    retained.kind, retained.host_id, retained.session_id
+                ));
+            }
             if let Some(picker) = &snapshot.picker {
                 lines.push(format!(
                     "groups: {} models: {} effective: {}",
@@ -642,6 +846,73 @@ mod tests {
         assert_eq!(
             data["snapshot"]["state"]["fork"]["child_session_id"],
             "session-idle-fork"
+        );
+        assert!(
+            outcome.human.contains("fork: Confirmed"),
+            "human output must name the fork result: {}",
+            outcome.human
+        );
+        assert!(
+            outcome.human.contains("session-idle-fork"),
+            "human output must print the forked child id: {}",
+            outcome.human
+        );
+    }
+
+    #[test]
+    fn projected_lifecycle_failures_match_session_command_exit_codes() {
+        let failed =
+            lifecycle_projection_failure(MutationStatus::Failed, Some("WORKSPACE_NOT_FOUND"), None)
+                .expect("failed projection");
+        assert_eq!(failed.0, "not_found");
+        assert_eq!(failed.1, 3);
+        assert!(failed.2.contains("WORKSPACE_NOT_FOUND"));
+
+        let unknown =
+            lifecycle_projection_failure(MutationStatus::Uncertain, None, None).expect("unknown");
+        assert_eq!(unknown.0, "unknown");
+        assert_eq!(unknown.1, 7);
+
+        assert!(lifecycle_projection_failure(MutationStatus::Confirmed, None, None).is_none());
+    }
+
+    #[test]
+    fn open_projection_failures_cover_failed_loading_offline_and_capped() {
+        let controller =
+            AppController::for_scenario("conversation.idle-ready").expect("controller");
+        let StoreSnapshot::Conversation(mut snapshot) =
+            controller.snapshot(StoreScope::Conversation)
+        else {
+            panic!("conversation snapshot");
+        };
+        assert!(open_projection_failure(&snapshot).is_none());
+
+        snapshot.status = LoadStatus::Failed;
+        snapshot.error = Some(AppError::new(ErrorCode::Unavailable));
+        assert_eq!(
+            open_projection_failure(&snapshot).expect("failed").0.code,
+            ErrorCode::Unavailable
+        );
+
+        snapshot.status = LoadStatus::Loading;
+        snapshot.error = None;
+        assert_eq!(
+            open_projection_failure(&snapshot).expect("loading").0.code,
+            ErrorCode::Timeout
+        );
+
+        snapshot.status = LoadStatus::Ready;
+        snapshot.availability = ConversationAvailability::HostOffline;
+        assert_eq!(
+            open_projection_failure(&snapshot).expect("offline").0.code,
+            ErrorCode::Unavailable
+        );
+
+        snapshot.availability = ConversationAvailability::Live;
+        snapshot.history.window_capped = true;
+        assert_eq!(
+            open_projection_failure(&snapshot).expect("capped").0.code,
+            ErrorCode::Unavailable
         );
     }
 

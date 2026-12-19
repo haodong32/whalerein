@@ -10,10 +10,11 @@ struct SettingsSupportView: View {
     @Environment(\.runtimeDisplayContext) private var runtimeDisplayContext
     @State private var showDiagnostics = false
 
-    /// Identity is the prepared file URL, so a redraw cannot re-present it.
+    /// Identity is the export operation id, so a stale completion cannot claim
+    /// a newer snapshot.
     private struct LogShareFile: Identifiable {
         let url: URL
-        var id: URL { url }
+        let id: UInt64
     }
 
     var body: some View {
@@ -28,12 +29,21 @@ struct SettingsSupportView: View {
                 .modifier(runtimeMarker)
                 .privacyShieldFromEnvironment()
         }
-        .sheet(item: Binding(
-            get: { settings.logShareURL.map(LogShareFile.init(url:)) },
-            set: { if $0 == nil { settings.dismissLogShare() } }
+        .sheet(item: Binding<LogShareFile?>(
+            get: {
+                guard let url = settings.logShareURL,
+                      let id = settings.logShareID
+                else { return nil }
+                return LogShareFile(url: url, id: id)
+            },
+            set: { newValue, _ in
+                if newValue == nil, !settings.isPreparingLogExport {
+                    settings.dismissLogShare()
+                }
+            }
         )) { file in
             ShareSheet(url: file.url) { completed in
-                settings.completeLogShare(completed: completed)
+                settings.completeLogShare(completed: completed, id: file.id)
             }
         }
         .onDisappear {

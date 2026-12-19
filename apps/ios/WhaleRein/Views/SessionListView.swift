@@ -22,6 +22,12 @@ struct SessionListView: View {
     /// joins by signing in with the same account on the desktop Hub.
     let onAddHost: (() -> Void)?
     let onSettings: () -> Void
+    /// Report a confirmed create whose sheet is gone so the root can show a
+    /// retained-session notice without navigating unexpectedly.
+    var onRetainedCreate: ((String, String) -> Void)? = nil
+    /// Runtime activation captured for a create sheet opened from this list.
+    var createLifecycle: SessionCreateLifecycle? = nil
+    var createLifecycleIsCurrent: ((SessionCreateLifecycle) -> Bool)? = nil
 
     enum ViewMode: String {
         case recent
@@ -30,6 +36,10 @@ struct SessionListView: View {
 
     @State var searchText = ""
     @State var createContext: SessionCreateContext?
+    /// The workspace scope a pushed project drill-down applied, if any. The
+    /// root never sets a workspace scope, so a scope without this marker is a
+    /// late dispatch from a drill-down that already popped.
+    @State var activeProjectScopeCwd: String?
     @SceneStorage("sessions.viewMode") private var viewModeRaw = ViewMode.recent.rawValue
 
     var viewMode: ViewMode {
@@ -47,12 +57,49 @@ struct SessionListView: View {
         bridge.hosts.first { $0.hostId == bridge.selectedHostId } ?? bridge.hosts.first
     }
 
+    /// The selected Host changes before Core has published its Host-scoped
+    /// rows. Treat that gap as loading instead of rendering the previous
+    /// Host's row snapshot under the new Host's title.
+    var effectiveDisplayState: SessionListDisplayState {
+        AppStateBridge.sessionListDisplayState(
+            bridge.sessionList,
+            forHostId: host?.hostId ?? bridge.selectedHostId
+        )
+    }
+
     var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Core's explanation for a completed page with no visible rows.
+    var emptyReason: SessionListEmptyReason? {
+        bridge.sessionList?.emptyReason
+    }
+
+    var hostsPresentation: SessionListHostsPresentation {
+        Self.hostsOverlayState(
+            hostsEmpty: bridge.hosts.isEmpty,
+            loadStatus: bridge.hostsLoadStatus,
+            loadError: bridge.hostsLoadError
+        )
+    }
+
+    var sessionOverlay: SessionListOverlay {
+        Self.sessionOverlayState(
+            displayState: effectiveDisplayState,
+            emptyReason: emptyReason,
+            visibleRowCount: bridge.sessionRows.count,
+            filterActive: bridge.agentFilter != nil || bridge.cwdFilter != nil,
+            isSearching: isSearching,
+            hasInlineError: AppStateBridge.inlineSessionListError(bridge.sessionList) != nil
+        )
+    }
+
     var hasArchivedControl: Bool {
-        bridge.archivedCount > 0 || bridge.showsArchived
+        guard effectiveDisplayState == .content || effectiveDisplayState == .empty else {
+            return false
+        }
+        return bridge.archivedCount > 0 || bridge.showsArchived
     }
 
     /// Pinned rows derived from Core's single row source; search never pins.
@@ -87,7 +134,10 @@ struct SessionListView: View {
                     initialAgentId: context.agentId,
                     initialCwd: context.cwd,
                     bridge: bridge,
-                    openConversation: onOpenSession
+                    openConversation: onOpenSession,
+                    onRetainedResult: onRetainedCreate,
+                    lifecycle: createLifecycle,
+                    lifecycleIsCurrent: createLifecycleIsCurrent
                 )
                 .privacyShieldFromEnvironment()
             }
@@ -108,12 +158,40 @@ struct SessionListView: View {
         .searchable(text: $searchText, prompt: Text(L10nKey.sessionsSearch.key))
         .refreshable { await onRefresh() }
         .task(id: searchText) { await submitSearch() }
-        .onAppear { clearProjectFilterIfNeeded() }
+        .onAppear {
+            // The root list is the visible screen again, so no project
+            // drill-down owns a workspace scope any more.
+            activeProjectScopeCwd = nil
+            clearProjectFilterIfNeeded()
+        }
+        .onChange(of: bridge.cwdFilter) { _, _ in clearProjectFilterIfNeeded() }
+        .onChange(of: activeProjectScopeCwd) { _, scope in
+            guard scope == nil else { return }
+            clearProjectFilterIfNeeded()
+        }
     }
 
     @ViewBuilder
     private var contentSections: some View {
-        if bridge.displayState == .content {
+        if effectiveDisplayState == .content {
+            if let error = AppStateBridge.inlineSessionListError(bridge.sessionList) {
+                Section {
+                    HStack(spacing: 10) {
+                        Label(
+                            L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key,
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        Spacer(minLength: 8)
+                        Button(L10n.commonRetry.key) {
+                            Task { await onRefresh() }
+                        }
+                        .font(.footnote)
+                    }
+                    .accessibilityIdentifier("sessions.inlineError")
+                }
+            }
             if isSearching || viewMode == .recent {
                 if !activeSessions.isEmpty {
                     Section {
@@ -167,7 +245,8 @@ struct SessionListView: View {
         async let support: Void = loadCreateSupportIfNeeded(hostId: host.hostId)
         async let refresh: Void = refreshSessionsIfNeeded(hostId: host.hostId)
         _ = await (support, refresh)
-        if selectedId == nil, let active = currentSession {
+        guard !Task.isCancelled else { return }
+        if selectedId == nil, let active = currentSession, active.hostId == host.hostId {
             selectedId = "\(active.hostId)/\(active.sessionId)"
         }
     }
@@ -185,13 +264,18 @@ struct SessionListView: View {
     }
 
     /// Clear a project scope left by `ProjectSessionsView` when the root list is
-    /// shown again. Core reloads page 1 for the unfiltered list.
+    /// shown again, or a late one that lands after the drill-down popped. Core
+    /// reloads page 1 for the unfiltered list.
     private func clearProjectFilterIfNeeded() {
-        guard bridge.cwdFilter != nil, bridge.sessionHostId == host?.hostId else { return }
+        guard Self.shouldClearProjectScope(
+            cwdFilter: bridge.cwdFilter,
+            activeProjectScopeCwd: activeProjectScopeCwd,
+            listHostId: bridge.sessionHostId,
+            rootHostId: host?.hostId
+        ) else { return }
         Task { await bridge.setSessionWorkspaceFilter(nil) }
     }
 }
-
 struct SessionCreateContext: Identifiable {
     let hostId: String
     let agentId: String?

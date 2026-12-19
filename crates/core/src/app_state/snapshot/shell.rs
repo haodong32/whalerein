@@ -9,6 +9,20 @@ use crate::app_state::error::AppError;
 // Shell
 // ---------------------------------------------------------------------------
 
+/// Core-owned authorization lifecycle state.
+///
+/// Terminal authorization failures are projected here so every client can
+/// derive "revoked" or "upgrade required" without reconstructing it from
+/// action errors.
+#[derive(Default, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum AccessState {
+    #[default]
+    None,
+    Revoked,
+    UpgradeRequired(AppError),
+}
+
 /// Pairing/account view of the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +244,9 @@ pub enum RecoverySignal {
 pub struct ShellSnapshot {
     pub revision: u64,
     pub auth: AuthState,
+    /// Core-owned access lifecycle state (`None`, `Revoked`, or upgrade).
+    #[serde(default)]
+    pub access: AccessState,
     pub hosts: Vec<HostRow>,
     pub active_host: Option<String>,
     /// Host persisted by Core as this instance's default.

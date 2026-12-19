@@ -428,16 +428,43 @@ pub(crate) fn reconcile_optimistic(
     Some(client_id.unwrap_or_default())
 }
 
+/// Authority of an empty history replacement.
+///
+/// A replacement page carries no cut/watermark, so committed live items that
+/// raced with the page cannot be distinguished from stale rows. Authority is
+/// therefore explicit: only an authoritative online complete empty replacement
+/// clears the committed window; a cache, partial or suppressed-only empty page
+/// preserves the existing window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmptyReplacement {
+    /// An authoritative online complete replacement: an empty page clears the
+    /// committed range.
+    Authoritative,
+    /// A cache, partial or otherwise non-authoritative replacement: an empty
+    /// page preserves the existing committed range.
+    PreserveCommitted,
+}
+
 /// Replace the committed range with a fresh history page.
 ///
 /// Committed live items at or after the page's newest timestamp survive when
 /// absent from the page: a page is a bounded window, not an instruction to
-/// forget messages received at or after its cut.
-pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
+/// forget messages received at or after its cut. An empty replacement clears
+/// the committed range only when the caller supplies
+/// [`EmptyReplacement::Authoritative`] and the raw page was actually empty; a
+/// page whose only rows were suppressed internal notices is not an empty
+/// authoritative page.
+pub(crate) fn replace_history(
+    items: &mut Vec<TimelineItem>,
+    incoming: Vec<TimelineItem>,
+    empty: EmptyReplacement,
+) {
+    let raw_empty = incoming.is_empty();
     let incoming: Vec<TimelineItem> = incoming
         .into_iter()
         .filter(|item| !is_suppressed_internal_notice(item))
         .collect();
+    let preserve_newer = !raw_empty || empty == EmptyReplacement::PreserveCommitted;
     let cutoff = incoming
         .iter()
         .map(|item| item.authored_at_unix_ms)
@@ -445,15 +472,19 @@ pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<Timel
         .unwrap_or(i64::MIN);
     let incoming_ids: std::collections::HashSet<&str> =
         incoming.iter().map(|item| item.item_id.as_str()).collect();
-    let newer: Vec<TimelineItem> = items
-        .iter()
-        .filter(|item| {
-            !is_optimistic(item)
-                && item.authored_at_unix_ms >= cutoff
-                && !incoming_ids.contains(item.item_id.as_str())
-        })
-        .cloned()
-        .collect();
+    let newer: Vec<TimelineItem> = if preserve_newer {
+        items
+            .iter()
+            .filter(|item| {
+                !is_optimistic(item)
+                    && item.authored_at_unix_ms >= cutoff
+                    && !incoming_ids.contains(item.item_id.as_str())
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let optimistic: Vec<TimelineItem> = items.drain(..).filter(is_optimistic).collect();
     items.extend(incoming);
     items.extend(newer);
@@ -781,6 +812,7 @@ mod tests {
         replace_history(
             &mut items,
             vec![committed("h1", "h1", 20), committed("h2", "h2", 30)],
+            EmptyReplacement::PreserveCommitted,
         );
         assert_eq!(
             items
@@ -801,6 +833,7 @@ mod tests {
         replace_history(
             &mut items,
             vec![committed("h1", "h1", 20), committed("h2", "h2-fresh", 30)],
+            EmptyReplacement::PreserveCommitted,
         );
         assert_eq!(
             items
@@ -810,6 +843,77 @@ mod tests {
             vec!["h1", "h2", "live-same-ms"]
         );
         assert_eq!(text_of(&items[1]), Some("h2-fresh"));
+    }
+
+    #[test]
+    fn empty_history_replacement_clears_the_previous_window() {
+        let mut items = vec![
+            committed("old", "old", 10),
+            optimistic_user_item("local-1", "pending", 20),
+        ];
+        replace_history(&mut items, Vec::new(), EmptyReplacement::Authoritative);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["local-1"],
+            "an empty authoritative page must not preserve the stale committed window"
+        );
+    }
+
+    #[test]
+    fn non_authoritative_empty_history_replacement_preserves_the_window() {
+        let mut items = vec![
+            committed("old", "old", 10),
+            optimistic_user_item("local-1", "pending", 20),
+        ];
+        replace_history(&mut items, Vec::new(), EmptyReplacement::PreserveCommitted);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old", "local-1"],
+            "a cache or partial empty page must not clear committed rows"
+        );
+    }
+
+    #[test]
+    fn suppressed_only_history_replacement_preserves_the_window() {
+        let mut items = vec![committed("old", "old", 10)];
+        let suppressed = TimelineItem {
+            item_id: "n-time".into(),
+            role: ItemRole::Notice,
+            state: ItemState::Committed,
+            blocks: vec![TimelineBlock {
+                block_id: "n-time:b".into(),
+                streaming: false,
+                payload: BlockPayload::Notice {
+                    category: "context".into(),
+                    state: "completed".into(),
+                    summary: Some("Runtime context updated".into()),
+                },
+            }],
+            authored_at_unix_ms: 20,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+            turn_duration_ms: None,
+        };
+        replace_history(
+            &mut items,
+            vec![suppressed],
+            EmptyReplacement::Authoritative,
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old"],
+            "a page whose only rows were suppressed must not be treated as an empty authoritative page"
+        );
     }
 
     #[test]
@@ -1260,6 +1364,7 @@ mod tests {
                 make_notice("n-time", "context", "Runtime context updated", 5),
                 make_notice("n-compact", "context", "Compaction checkpoint updated", 20),
             ],
+            EmptyReplacement::PreserveCommitted,
         );
         assert!(!items.iter().any(|item| item.item_id == "n-time"));
         assert!(items.iter().any(|item| item.item_id == "n-compact"));
@@ -1339,6 +1444,7 @@ mod tests {
                     15,
                 ),
             ],
+            EmptyReplacement::PreserveCommitted,
         );
         assert!(items.iter().any(|item| item.item_id == "n-warning"));
         assert!(!items.iter().any(|item| item.item_id == "n-time"));

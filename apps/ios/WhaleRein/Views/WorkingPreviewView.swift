@@ -108,6 +108,9 @@ struct WorkingPreviewView: View {
                 }
             }
         }
+        .onChange(of: live.attemptId) { _, _ in
+            reasoningExpanded = false
+        }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

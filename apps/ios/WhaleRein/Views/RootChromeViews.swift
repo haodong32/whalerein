@@ -50,12 +50,14 @@ struct RevokedDeviceView: View {
                     .padding(.horizontal, 24)
 
                 VStack(spacing: 12) {
-                    Button(L10n.revokedPair.key) {
-                        app.beginRepairAfterRevocation()
+                    if app.activeInstance?.isStandalone == true {
+                        Button(L10n.revokedPair.key) {
+                            app.beginRepairAfterRevocation()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .accessibilityIdentifier("revoked.pair")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .accessibilityIdentifier("revoked.pair")
 
                     Button(L10n.revokedForget.key, role: .destructive) {
                         isForgetting = true
@@ -70,6 +72,13 @@ struct RevokedDeviceView: View {
                     .accessibilityIdentifier("revoked.forget")
                 }
                 .padding(.top, 8)
+                if let error = app.revocationForgetError {
+                    Text(L10nKey.errorKey(for: error).key)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("revoked.forgetError")
+                }
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -77,6 +86,53 @@ struct RevokedDeviceView: View {
             .navigationTitle(L10n.appName.key)
             .inlineNavigationTitle()
         }
+    }
+}
+
+/// Locked-Keychain guidance shared by the paired placeholder and the cold-launch
+/// root. When no bridge exists yet, retry must reload configuration/bridge;
+/// when the bridge already exists, re-running bootstrap is sufficient.
+struct KeychainLockedView: View {
+    let app: AppRuntime
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Spacer(minLength: 0)
+            Image(systemName: "lock.circle")
+                .font(.system(size: 44))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(L10n.keychainLockedTitle.key)
+                .font(.title3.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("keychain.locked.title")
+            Text(L10n.keychainLockedBody.key)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Text(L10n.errorKeychainUnavailable.key)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("keychain.locked.error")
+            Button(L10n.commonRetry.key) {
+                Task {
+                    if app.bridge == nil {
+                        _ = await app.retryConfiguration()
+                    } else {
+                        await app.retryLaunch()
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .accessibilityIdentifier("keychain.retry")
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("keychain.locked")
     }
 }
 
@@ -129,37 +185,9 @@ struct ConversationRootPlaceholderView: View {
                     .accessibilityIdentifier("conversation.retry")
                 }
             case .failed(.keychainUnavailable):
-                VStack(spacing: 16) {
-                    Spacer(minLength: 0)
-                    Image(systemName: "lock.circle")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Text(L10n.keychainLockedTitle.key)
-                        .font(.title3.weight(.semibold))
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("keychain.locked.title")
-                    Text(L10n.keychainLockedBody.key)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Text(L10n.errorKeychainUnavailable.key)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("keychain.locked.error")
-                    Button(L10n.commonRetry.key) {
-                        Task { await app.retryLaunch() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .accessibilityIdentifier("keychain.retry")
-                    Spacer(minLength: 0)
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("keychain.locked")
+                KeychainLockedView(app: app)
+            case .revoked:
+                RevokedDeviceView(app: app)
             case .failed(let code):
                 ContentUnavailableView {
                     Label(
@@ -192,7 +220,12 @@ struct ConversationRootPlaceholderView: View {
                 } actions: {
                     Button(L10n.commonRetry.key) {
                         Task {
-                            await app.bootstrapConversation()
+                            // `bootstrapConversation` is gated on a fresh
+                            // bootstrap and on no open conversation; a
+                            // mid-session incompatibility has both, so the
+                            // recovery entry has to reset that gate and
+                            // re-attempt the authoritative Host/session load.
+                            await app.retryBlockedRoot()
                         }
                     }
                     .accessibilityIdentifier("conversation.upgradeRetry")

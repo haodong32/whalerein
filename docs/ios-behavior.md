@@ -42,6 +42,11 @@ available in Settings.
 Forget and revoke return to the invitation flow and clear the conversation and
 switcher state.
 
+A confirmed create or fork result that arrives after its sheet was dismissed is
+retained by Core and surfaced as a one-time "session created, open?" notice
+instead of being reported as a failure; a normal in-sheet success still opens
+the session directly.
+
 The composer displays a pending queue above the input only while it has items.
 Outgoing messages enter the transcript when submitted; sending, failed, and
 unconfirmed states appear with their own message, while accepted messages have
@@ -101,7 +106,11 @@ running still presents the sheet, so startup does not drop it. A
 `whalerein://pair` link opened while a Cloud instance is active stores the URL
 and raises a switch
 confirmation instead of presenting pairing; confirming switches to Standalone
-and then forwards the link, while cancelling stays in Cloud. The active
+and then forwards the link, while cancelling stays in Cloud. A second
+invitation link that was queued while another pairing step was running is
+dropped by a successful confirmation and surfaced as a one-time "invitation not
+processed" notice to reopen it; a failure, decline or cancel drains it back
+instead. The active
 instance's `isStandalone` flag is the only mode test; Cloud mode is never
 inferred from a missing Cloud model. Cloud Settings hides the device-management
 forget/revoke page, and a device reset can never route a Cloud instance into
@@ -175,7 +184,10 @@ in the shell snapshot. Questions are `loading`, `current`, `stale`,
 `unsupported`, and only a complete current collection can mean that no pending
 questions exist. A batch carries its session, source epoch, version, digest,
 phase and answerable/content-unavailable flags; edits survive an unchanged guard
-and are discarded when the guard changes. The UI requires an explicit review
+and are discarded when the guard changes. Its projection includes an opaque
+`guard_token` derived from those guard fields; the UI keys the editable draft
+and row identity on that token so a replacement batch with a new guard starts
+empty. The UI requires an explicit review
 before submitting and Core revalidates the guard at invocation. The answer task
 is independent of the visible observation, so closing or replacing a view does
 not cancel it, and there is no discovery polling loop.

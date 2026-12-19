@@ -5,7 +5,6 @@ package com.whalerein.android.corebridge.appstate
 import com.whalerein.android.state.conversation.CreateSessionUiState
 import com.whalerein.android.state.conversation.SessionCreateController
 import com.whalerein.android.state.conversation.CreateSessionInput
-import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.SessionId
 import com.whalerein.android.state.core.SessionRef
@@ -18,9 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.whalerein.android.corebridge.AppAction
-import com.whalerein.android.corebridge.MutationStatus
 import com.whalerein.android.corebridge.SessionCreateRequest
-import com.whalerein.android.corebridge.StoreSnapshot
 
 class SessionCreateControllerImpl(
     private val controller: AppControllerBridge,
@@ -36,36 +33,43 @@ class SessionCreateControllerImpl(
     init {
         scope.launch {
             controller.snapshot.collect { snapshot ->
-                val management = when (snapshot) {
-                    is StoreSnapshot.All -> snapshot.v1.sessionManagement
-                    is StoreSnapshot.SessionManagement -> snapshot.v1
-                    else -> return@collect
-                }
                 val scoped = host ?: return@collect
-                if (management.revision <= minRevision) return@collect
-                if (management.hostId != scoped.hostId.value) return@collect
+                val management = ManagementMutationProjection.managementFor(
+                    snapshot,
+                    minRevision,
+                ) ?: return@collect
+                // Create no longer rebinds the inspected management scope; the
+                // result is identified by the single create slot (a newer
+                // operation replaces it), matching the fork contract. The
+                // revision gate above keeps older snapshots from re-emitting a
+                // previous result, so the Host check is unnecessary here.
                 val create = management.create
-                _state.value = when (create.status) {
-                    MutationStatus.IDLE -> CreateSessionUiState.Idle
-                    MutationStatus.SUBMITTING -> CreateSessionUiState.InFlight
-                    MutationStatus.CONFIRMED -> create.sessionId?.let { id ->
-                        CreateSessionUiState.Created(SessionRef(scoped, SessionId(id)))
-                    } ?: CreateSessionUiState.Failed(failure(create.error))
-                    MutationStatus.UNCERTAIN ->
-                        CreateSessionUiState.Unconfirmed(failure(create.error))
-                    MutationStatus.FAILED ->
-                        if (create.error?.code?.name == "UNSUPPORTED") {
-                            CreateSessionUiState.Unsupported
-                        } else {
-                            CreateSessionUiState.Failed(failure(create.error))
-                        }
+                val outcome = ManagementMutationProjection.project(
+                    management = management,
+                    kind = "create",
+                    hostId = scoped.hostId.value,
+                    status = create.status,
+                    slotSessionId = create.sessionId,
+                    error = create.error,
+                )
+                _state.value = when (outcome) {
+                    ManagementMutationOutcome.Idle -> CreateSessionUiState.Idle
+                    ManagementMutationOutcome.Submitting -> CreateSessionUiState.InFlight
+                    is ManagementMutationOutcome.Confirmed -> CreateSessionUiState.Created(
+                        SessionRef(scoped, SessionId(outcome.sessionId)),
+                    )
+                    is ManagementMutationOutcome.Unconfirmed ->
+                        CreateSessionUiState.Unconfirmed(outcome.failure)
+                    ManagementMutationOutcome.Unsupported -> CreateSessionUiState.Unsupported
+                    is ManagementMutationOutcome.Failed ->
+                        CreateSessionUiState.Failed(outcome.failure)
                 }
             }
         }
     }
 
     override fun create(host: HostRef, input: CreateSessionInput) {
-        this.minRevision = currentManagementRevision()
+        this.minRevision = ManagementMutationProjection.currentRevision(controller.snapshot.value)
         this.host = host
         _state.value = CreateSessionUiState.InFlight
         scope.launch {
@@ -86,20 +90,11 @@ class SessionCreateControllerImpl(
 
     override fun reset() {
         host = null
-        minRevision = currentManagementRevision()
+        minRevision = ManagementMutationProjection.currentRevision(controller.snapshot.value)
         _state.value = CreateSessionUiState.Idle
-    }
-
-    private fun currentManagementRevision(): ULong = when (val snap = controller.snapshot.value) {
-        is StoreSnapshot.All -> snap.v1.sessionManagement.revision
-        is StoreSnapshot.SessionManagement -> snap.v1.revision
-        else -> 0uL
     }
 
     override fun close() {
         scope.cancel()
     }
-
-    private fun failure(error: com.whalerein.android.corebridge.AppError?): CoreFailure =
-        CoreFailure(error?.code?.name?.lowercase() ?: "internal", "", error?.retryable ?: false)
 }

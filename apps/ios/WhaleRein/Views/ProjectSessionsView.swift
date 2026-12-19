@@ -7,12 +7,16 @@
 import SwiftUI
 import WhaleReinMobile
 
+/// Which Host owns Core's session list relative to this fixed-Host drill-down.
 struct ProjectSessionsView: View {
     let hostId: String
     let project: WorkspaceSummaryView
     let agentName: String?
     let bridge: AppStateBridge
     @Binding var selectedId: String?
+    /// Workspace scope this drill-down owns; the root list uses it to clear a
+    /// late scope dispatched after this screen popped.
+    @Binding var activeProjectScopeCwd: String?
     let onSelect: (SessionRow) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
@@ -20,7 +24,26 @@ struct ProjectSessionsView: View {
 
     var body: some View {
         List(selection: $selectedId) {
-            if bridge.displayState == .content, !bridge.sessionRows.isEmpty {
+            if overlay == .content,
+               let error = AppStateBridge.inlineSessionListError(bridge.sessionList) {
+                Section {
+                    HStack(spacing: 10) {
+                        Label(
+                            L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key,
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        Spacer(minLength: 8)
+                        Button(L10n.commonRetry.key) {
+                            Task { await reload() }
+                        }
+                        .font(.footnote)
+                    }
+                    .accessibilityIdentifier("project.inlineError")
+                }
+            }
+            if overlay == .content, !bridge.sessionRows.isEmpty {
                 Section {
                     ForEach(bridge.sessionRows) { session in
                         SessionNavigationRow(
@@ -36,6 +59,15 @@ struct ProjectSessionsView: View {
                 if bridge.hasMoreSessions {
                     paginationFooter
                 }
+            }
+            // The drill-down covers the root list, so it owns the archive
+            // visibility control for the project scope. Without it, revealing
+            // archived rows here would have no way to hide them again.
+            if Self.showsArchivedControl(
+                archivedCount: bridge.archivedCount,
+                showsArchived: bridge.showsArchived
+            ) {
+                archivedToggle
             }
         }
         .listStyle(.insetGrouped)
@@ -56,6 +88,7 @@ struct ProjectSessionsView: View {
             }
         }
         .task { await activate() }
+        .onDisappear { releaseProjectScope() }
     }
 
     private var subtitle: String? {
@@ -63,6 +96,29 @@ struct ProjectSessionsView: View {
             return "\(project.cwd) · \(agentName)"
         }
         return project.cwd
+    }
+
+    private var effectiveDisplayState: SessionListDisplayState {
+        AppStateBridge.sessionListDisplayState(bridge.sessionList, forHostId: hostId)
+    }
+
+    private var hostScope: ProjectHostScope {
+        Self.hostScope(
+            listHostId: bridge.sessionList?.hostId ?? "",
+            projectHostId: hostId,
+            hostExists: bridge.host(hostId) != nil
+        )
+    }
+
+    private var overlay: ProjectSessionsOverlay {
+        Self.overlayState(
+            hostScope: hostScope,
+            displayState: effectiveDisplayState,
+            emptyReason: bridge.sessionList?.emptyReason,
+            visibleRowCount: bridge.sessionRows.count,
+            filterActive: bridge.agentFilter != nil || bridge.cwdFilter != nil,
+            hasInlineError: AppStateBridge.inlineSessionListError(bridge.sessionList) != nil
+        )
     }
 
     private var paginationFooter: some View {
@@ -83,9 +139,35 @@ struct ProjectSessionsView: View {
         }
     }
 
+    private var archivedToggle: some View {
+        Section {
+            Button {
+                bridge.setShowsArchived(!bridge.showsArchived)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "archivebox")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(bridge.showsArchived ? L10nKey.sessionsHideArchived.key : L10nKey.sessionsShowArchived.key)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(verbatim: "\(bridge.archivedCount)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("project.archivedToggle")
+        }
+    }
+
     @ViewBuilder
     private var stateOverlay: some View {
-        switch bridge.displayState {
+        switch overlay {
+        case .content:
+            EmptyView()
         case .loading:
             ProgressView(L10nKey.sessionsLoading.key)
                 .foregroundStyle(.secondary)
@@ -93,19 +175,73 @@ struct ProjectSessionsView: View {
                 .accessibilityIdentifier("project.loading")
         case .failed:
             failureState
-        case .empty:
-            ContentUnavailableView {
-                Label(L10nKey.sessionsProjectEmpty.key, systemImage: "folder")
-            } description: {
-                Text(verbatim: project.cwd)
-            } actions: {
-                Button(L10nKey.commonRetry.key) { Task { await reload() } }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityIdentifier("project.empty")
-        case .content:
-            EmptyView()
+        case .stale:
+            staleScopeState
+        case .projectEmpty:
+            projectEmptyState
+        case .filteredEmpty:
+            filteredEmptyState
+        case .archivedOnly:
+            archivedOnlyState
         }
+    }
+
+    private var projectEmptyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsProjectEmpty.key, systemImage: "folder")
+        } description: {
+            Text(verbatim: project.cwd)
+        } actions: {
+            Button(L10nKey.commonRetry.key) { Task { await reload() } }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("project.empty")
+    }
+
+    /// The app switched to another computer while this fixed-Host drill-down
+    /// stayed on screen. Retry re-scopes Core to this project's Host instead of
+    /// spinning forever; the navigation bar still offers Back.
+    private var staleScopeState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsProjectStale.key, systemImage: "desktopcomputer")
+        } description: {
+            Text(verbatim: project.cwd)
+        } actions: {
+            Button(L10n.commonRetry.key) { Task { await activate() } }
+                .accessibilityIdentifier("project.stale.retry")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("project.stale")
+    }
+
+    private var filteredEmptyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsFilteredEmpty.key, systemImage: "line.3.horizontal.decrease.circle")
+        } actions: {
+            Button(L10nKey.sessionsClearFilters.key) {
+                Task {
+                    await bridge.setSessionAgentFilter(nil)
+                    await bridge.setSessionWorkspaceFilter(project.cwd)
+                }
+            }
+            .accessibilityIdentifier("project.clearFilters")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("project.filteredEmpty")
+    }
+
+    /// Every matching session is archived and archived rows are hidden.
+    private var archivedOnlyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsArchivedOnly.key, systemImage: "archivebox")
+        } actions: {
+            Button(L10nKey.sessionsShowArchived.key) {
+                bridge.setShowsArchived(true)
+            }
+            .accessibilityIdentifier("project.archivedOnly.showArchived")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("project.archivedOnly")
     }
 
     private var failureState: some View {
@@ -116,19 +252,35 @@ struct ProjectSessionsView: View {
         } description: {
             Text(L10nKey.errorKey(for: code).key)
         } actions: {
-            Button(L10nKey.commonRetry.key) { Task { await reload() } }
+            Button(L10n.commonRetry.key) { Task { await reload() } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("project.failed")
     }
 
+    /// Apply this project's Core scope. Popping the screen cancels the task, so
+    /// the scope must never be dispatched after the drill-down is gone — the
+    /// root list would stay filtered with no project screen to explain it.
     private func activate() async {
         guard !hostId.isEmpty else { return }
+        activeProjectScopeCwd = project.cwd
         if bridge.sessionHostId != hostId {
             await bridge.loadSessions(hostId: hostId)
+            guard !Task.isCancelled, bridge.sessionHostId == hostId else { return }
         }
+        // Cancellation can arrive while the load above was in flight, or
+        // between activation and this dispatch when the Host was already
+        // current. Check immediately before mutating Core's root filter.
+        guard !Task.isCancelled else { return }
         // The Core action reloads page 1 when the filter actually changes.
         await bridge.setSessionWorkspaceFilter(project.cwd)
+    }
+
+    /// Hand the root list back to the unfiltered view when this drill-down is
+    /// left; the root clears the scope once this marker is gone.
+    private func releaseProjectScope() {
+        guard activeProjectScopeCwd == project.cwd else { return }
+        activeProjectScopeCwd = nil
     }
 
     private func reload() async {

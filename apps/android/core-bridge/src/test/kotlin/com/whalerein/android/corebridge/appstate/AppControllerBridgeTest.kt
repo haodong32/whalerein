@@ -1,6 +1,5 @@
 package com.whalerein.android.corebridge.appstate
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -33,7 +32,8 @@ class AppControllerBridgeTest {
     fun `dispatch sends through the shared composer`() = runBlocking {
         val bridge = AppControllerBridge.scenario("conversation.idle-ready")
         try {
-            bridge.dispatch(
+            bridge.dispatchScoped(
+                com.whalerein.android.corebridge.SessionRef("host-local", "session-idle"),
                 AppAction.SendMessage(text = "hello", delivery = AppDeliveryChoice.QUEUE),
             )
             val conversation = (bridge.snapshot.value as StoreSnapshot.Conversation).v1

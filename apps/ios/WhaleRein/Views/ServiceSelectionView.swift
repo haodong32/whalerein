@@ -178,6 +178,10 @@ struct ServiceSelectionView: View {
     private func importLocalCA(_ result: Result<[URL], Error>) {
         errorKey = nil
         guard let pem = readPEM(result) else {
+            if case .failure(let error) = result,
+               (error as NSError).code == NSUserCancelledError {
+                return
+            }
             errorKey = .errorConfiguration
             return
         }

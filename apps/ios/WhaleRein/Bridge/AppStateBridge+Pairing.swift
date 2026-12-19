@@ -18,11 +18,12 @@ extension AppStateBridge {
                 timeout: .seconds(20)
             )
         } catch {
-            try? await dispatch(.pairingCancel)
+            await dispatchBestEffort(.pairingCancel)
             throw pairingError(error)
         }
         guard let prompt = pairing.prompt else {
-            throw SessionServiceError(Self.pairingErrorCode(pairing.outcome?.code))
+            let code = Self.pairingErrorCode(pairing.outcome?.code)
+            throw SessionServiceError(code)
         }
         guard let accessURL = URL(string: prompt.accessUrl) else {
             throw SessionServiceError(.invalidInvitation)
@@ -58,11 +59,12 @@ extension AppStateBridge {
             throw pairingError(error)
         }
         if let hostId = pairing.outcome?.hostId, !hostId.isEmpty { return }
-        throw SessionServiceError(Self.pairingErrorCode(pairing.outcome?.code))
+        let code = Self.pairingErrorCode(pairing.outcome?.code)
+        throw SessionServiceError(code)
     }
 
     func cancelPairing() async {
-        try? await dispatch(.pairingCancel)
+        await dispatchBestEffort(.pairingCancel)
     }
 
     private func pairingError(_ error: Error) -> Error {
@@ -81,6 +83,7 @@ extension AppStateBridge {
         case "invalid_argument", "invalid_input": return .invalidInvitation
         case "host_offline": return .hostOffline
         case "revoked": return .revoked
+        case "protocol_version_incompatible": return .protocolVersionIncompatible
         case "conflict": return .conflict
         case "unavailable": return .unavailable
         case "not_paired": return .notPaired

@@ -36,6 +36,17 @@ Only four primitives cross the module boundary:
 `AppError` is a flat, content-free code plus a retryability bit, so no Host
 message, path or token reaches a shell.
 
+Shells dispatch conversation content actions through a scoped entry
+(`dispatch_scoped`). The shell passes both the target session and the open
+generation from `ConversationSnapshot.generation`. The controller binds that
+generation to the dispatch task and every conversation handler resolves its
+scope through the binding, so closing, pausing, or reopening the same session
+invalidates earlier actions with `not_open` instead of retargeting the new
+opening. A session switch on another thread is likewise rejected when the
+handler checks the generation. Lifecycle intents (`OpenConversation`, pause,
+reconnect, close) stay unscoped because they describe the open conversation
+itself.
+
 ## Two update channels
 
 - **Snapshot channel** (`StoreSnapshot`): one document per store, each with its
@@ -54,14 +65,27 @@ CLI.
 | --- | --- | --- |
 | `ShellStore` | Auth/pairing, Hosts, active Host, recovery signals, retained operations, Cloud account | `AuthState`, `HostRow[]`, `RecoverySignal[]`, retained/pending operations, `CloudSnapshot`, `PairingSnapshot` |
 | `SessionListStore` | Host-scoped inventory, sort, filter, workspace grouping | sorted `SessionRow[]`, `WorkspaceGroupView[]`, cached/archived flags |
-| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions | `TimelineItem[]`, `LivePreview`, composer/delivery, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
-| `SessionManagementStore` | Catalog, effective model badge, details, Agents, create/fork/select | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, session detail/Agents, mutation states |
+| `ConversationStore` | History + live merge, optimistic sends, queue, approvals, questions | `generation` for the open lifecycle, `TimelineItem[]`, `LivePreview`, composer/delivery, `QueueView`, `ApprovalItem[]`, `QuestionsView` |
+| `SessionManagementStore` | Active catalog/model, session-keyed inspection (details/model), Agents, create/fork/select, retained mutation outcome | `ModelCatalogView`, `ModelPickerView`, `EffectiveModelView`, `inspection` details/model projection, session detail/Agents, mutation states, `retained_mutation` |
 | `AttachmentStore` | Verified downloads, export outcome and described metadata | `AttachmentTransfer[]` with progress and verified result, attachment descriptors |
 | `DiagnosticsStore` | Redacted capture and export | exact document text/bytes, Host report, capture id, sizes, export path |
 
 `SessionManagementStore` recomputes the model picker from the catalog and the
 passive session model, so the "default effort is really `high`" class of bug is
 decided once.
+
+A confirmed create/fork result is retained in `retained_mutation` independently
+of the inspected management scope. A result that arrives after the user moved on
+is therefore never reported as a failure: shells may open it, show a one-shot
+notice, or ignore it, while the scoped `create`/`fork` display keeps its own
+operation fence.
+
+Fork and create do not rebind the inspected management scope: each mutates its
+target and reports through its own fence and the retained result. Details and
+model inspection for a session are projected into a session-keyed `inspection`
+slot, independent of the active open conversation's scope, so inspecting
+another session never displaces the composer's model or selection and no
+shell-side restoration is needed.
 
 ## Policies
 
@@ -72,6 +96,8 @@ decided once.
 | Catalog fingerprint | Stable structural identity; a selection is rejected as `stale_catalog` when the loaded catalog no longer contains it. |
 | Timeline merge | Committed items ordered by authored time; optimistic items stay last; reconciliation prefers the committed `delivery_id`, then identical user text. |
 | History | `Replacement` swaps the committed range but keeps newer live items; `Continuous` prepends older pages and dedupes by message id. |
+| History authority | Only an online, complete empty replacement clears the committed window; cache, partial and suppressed-only empty pages preserve it. |
+| Attachment commit | The staging commit is the linearization point. A cancel observed before it aborts without a file; a cancel that arrives after it is ignored and the transfer finishes `Completed`. A cancelled transfer keeps its generation fence so a restart fences the old task. |
 | Command lifecycle | Submitted → accepted → settled / uncertain / rejected, with optimistic bubble state kept in sync. |
 | Recovery | Pending commands, cache rebuild, authorization and revocation flags become shell signals. |
 
@@ -116,6 +142,13 @@ above:
 
 The stores never expose raw Core messages, paths or transport records; the
 projections carry only the fields a shell renders.
+
+Host and Cloud-account reconciliation is part of the commit pipeline rather than
+individual store updates: the mutation wrapper captures the Host set and Cloud
+account generation before a change, derives removed Hosts once (including a Host
+that stayed in the Shell but changed Cloud account), clears sibling projections
+through one call, cancels removed-Host downloads after the state lock is
+released, and publishes once. A store never clears another store's projections.
 
 ## Cloud domain
 

@@ -5,6 +5,24 @@ import Testing
 import WhaleReinMobile
 @testable import WhaleRein
 
+@MainActor
+private final class ForgetGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    var isWaiting: Bool { continuation != nil }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 @Suite("AppRuntime thin shell")
 @MainActor
 struct AppRuntimeTests {
@@ -46,6 +64,55 @@ struct AppRuntimeTests {
         return condition()
     }
 
+    private let pairingInvitation =
+        "whalerein://pair?access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
+    private let queuedPairingInvitation =
+        "whalerein://pair?access=https%3A%2F%2Fstudio-other.access.whalerein.test&token=fixturetoken5678&host=studio-other"
+
+    private var pairingPrompt: PairingPrompt {
+        PairingPrompt(
+            hostId: "studio-mac",
+            accessURL: URL(string: "https://studio-mac.access.whalerein.test")!,
+            fingerprint: "fingerprint",
+            fingerprintDisplay: "Fingerprint",
+            displayName: "Studio Mac",
+            osFamily: "macOS",
+            expiresAt: Date(timeIntervalSince1970: 2_000)
+        )
+    }
+
+    private func makeFixtureRuntime(json: String) throws -> (AppRuntime, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinRuntimeTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
+        let bridge = try AppStateBridge.fixture(json)
+        bridge.dataDirectory = dir
+        let env = AppEnvironment(
+            appVersion: "0.1.0-test",
+            dataDirectory: dir,
+            scenario: .normal,
+            clock: SystemClock(),
+            uuid: UUID.init,
+            configuration: config,
+            activeInstance: config.activeInstance,
+            usesFixtures: true,
+            bridgeFactory: { _ in try AppStateBridge.fixture(json) },
+            backgroundExecution: FakeBackgroundExecutionProvider()
+        )
+        return (AppRuntime(environment: env, bridge: bridge), dir)
+    }
+
+    private func makeUnpairedStandaloneRuntime() async throws -> (AppRuntime, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinRuntimeTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let config = try AppComposition.makeConfigurationStore(dataDirectory: dir)
+        try config.activate(id: "standalone")
+        let runtime = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: dir))
+        return (runtime, dir)
+    }
+
     @Test("launchRestore adopts paired hosts from Core and opens the first session")
     func launchRestoreOpensSession() async throws {
         let (runtime, dir) = try makeRuntime()
@@ -56,6 +123,38 @@ struct AppRuntimeTests {
         #expect(runtime.rootState == .ready)
         #expect(runtime.conversation != nil)
         #expect(runtime.selectedHostId != nil)
+    }
+
+    @Test("cached host and paired projections stay aligned across lifecycle transitions")
+    func cachedProjectionsStayAligned() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        #expect(runtime.selectedHostId == bridge.selectedHostId)
+        #expect(runtime.isPaired)
+
+        await runtime.refreshSwitcher()
+        #expect(runtime.selectedHostId == bridge.selectedHostId)
+
+        let hostId = try #require(runtime.selectedHostId)
+        runtime.handleDeepLink(.openSession(hostId: hostId, sessionId: "session-b"))
+        #expect(runtime.selectedHostId == bridge.selectedHostId)
+
+        #expect(await runtime.switchInstance(id: "cloud-production") == nil)
+        let switched = try #require(runtime.bridge)
+        #expect(runtime.selectedHostId == switched.selectedHostId)
+
+        runtime.deviceDidReset()
+        #expect(runtime.selectedHostId == nil)
+        #expect(switched.selectedHostId == nil)
+        #expect(!runtime.isPaired)
+
+        runtime.enterRevoked()
+        #expect(runtime.selectedHostId == nil)
+        #expect(switched.selectedHostId == nil)
+        #expect(!runtime.isPaired)
     }
 
     @Test("scene transitions toggle privacy shield immediately")
@@ -260,6 +359,23 @@ struct AppRuntimeTests {
         )
     }
 
+    @Test("refreshSwitcher repairs a selected Host that is no longer authorized")
+    func refreshSwitcherRepairsStaleHostSelection() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let authorizedHost = try #require(bridge.hosts.first?.hostId)
+
+        runtime.selectedHostId = "ghost-host"
+        bridge.selectedHostId = "ghost-host"
+        await runtime.refreshSwitcher()
+
+        #expect(runtime.selectedHostId == authorizedHost)
+        #expect(bridge.selectedHostId == authorizedHost)
+        #expect(bridge.sessionHostId == authorizedHost)
+    }
+
     @Test("only an active, resumed, paired and unrevoked scene reconnects on a path change")
     func pathChangeReconnectsOnlyWhenAuthorized() async throws {
         let (runtime, dir) = try makeRuntime()
@@ -275,14 +391,14 @@ struct AppRuntimeTests {
         #expect(bridge.conversation?.availability == .reconnecting)
         await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "wifi")
 
-        runtime.isRevoked = true
+        runtime.rootState = .revoked
         await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "cellular")
         #expect(
             bridge.conversation?.availability == .reconnecting,
             "a revoked shell must not reconnect"
         )
 
-        runtime.isRevoked = false
+        runtime.rootState = .ready
         runtime.isPaired = false
         await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "wifi-2")
         #expect(
@@ -311,5 +427,1063 @@ struct AppRuntimeTests {
         #expect(!runtime.isPaired)
         #expect(runtime.conversation == nil)
         #expect(!runtime.prefersInvitationAfterDeviceReset)
+    }
+
+    @Test("a Cloud sign-out does not clear the revoked state")
+    func cloudSignOutDoesNotClearRevoked() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.enterRevoked()
+
+        runtime.cloudDidSignOut()
+
+        #expect(runtime.isRevoked)
+        #expect(!runtime.isPaired)
+    }
+
+    @Test("a revoked runtime ignores a switcher refresh")
+    func revokedRuntimeIgnoresSwitcherRefresh() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.enterRevoked()
+
+        await runtime.refreshSwitcher()
+
+        #expect(runtime.selectedHostId == nil)
+        #expect(runtime.isRevoked)
+    }
+
+    @Test("a revoked runtime ignores a new deep link")
+    func revokedRuntimeIgnoresDeepLink() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.enterRevoked()
+
+        runtime.handleDeepLink(.openSession(hostId: "host-local", sessionId: "session-idle"))
+
+        #expect(runtime.pendingDeepLink == nil)
+        #expect(runtime.isRevoked)
+    }
+
+    @Test("the cached marker belongs only to the active conversation")
+    func cachedMarkerIsScopedToActiveConversation() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.conversation = AppRuntime.ActiveConversation(
+            hostId: "host-a",
+            sessionId: "session-a",
+            title: "A"
+        )
+        runtime.isOfflineCached = true
+
+        #expect(runtime.isCachedConversation(hostId: "host-a", sessionId: "session-a"))
+        #expect(!runtime.isCachedConversation(hostId: "host-a", sessionId: "session-b"))
+        #expect(!runtime.isCachedConversation(hostId: "host-b", sessionId: "session-a"))
+    }
+
+    @Test("a device reset starts a clean invitation flow")
+    func deviceResetClearsInvitation() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.pairing.updateInvitation("whalerein://pair?v=1&host=host-local&token=old")
+
+        runtime.deviceDidReset()
+
+        #expect(runtime.pairing.invitationText.isEmpty)
+        #expect(runtime.pairing.phase == .editing)
+    }
+
+    @Test("a Cloud sign-out starts a clean invitation flow")
+    func cloudSignOutClearsInvitation() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        runtime.pairing.updateInvitation("whalerein://pair?v=1&host=host-local&token=old")
+
+        runtime.cloudDidSignOut()
+
+        #expect(runtime.pairing.invitationText.isEmpty)
+        #expect(runtime.pairing.phase == .editing)
+    }
+
+    @Test("successful pairing with a queued invitation presents the discarded-link notice")
+    func queuedPairingLinkNoticeOnSuccess() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let prompt = pairingPrompt
+        runtime.pairing.pairOverride = { _ in prompt }
+        runtime.pairing.decideOverride = { _, _ in }
+        runtime.pairing.updateInvitation(pairingInvitation)
+        await runtime.pairing.submit()
+        #expect(runtime.pairing.phase == .awaitingConfirmation(prompt))
+
+        await runtime.pairing.handleOpenURL(URL(string: queuedPairingInvitation)!)
+        #expect(runtime.pairing.hasQueuedLink)
+
+        await runtime.pairing.confirm()
+
+        #expect(runtime.notice == .pairingLinkDiscarded)
+        #expect(!runtime.pairing.hasQueuedLink)
+        #expect(runtime.isPaired)
+
+        runtime.dismissNotice()
+        #expect(runtime.notice == nil)
+    }
+
+    @Test("successful pairing without a queued invitation leaves no notice")
+    func noQueuedPairingLinkNoticeOnSuccess() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let prompt = pairingPrompt
+        runtime.pairing.pairOverride = { _ in prompt }
+        runtime.pairing.decideOverride = { _, _ in }
+        runtime.pairing.updateInvitation(pairingInvitation)
+        await runtime.pairing.submit()
+        #expect(!runtime.pairing.hasQueuedLink)
+
+        await runtime.pairing.confirm()
+
+        #expect(runtime.notice == nil)
+        #expect(runtime.isPaired)
+    }
+
+    @Test("a pairing notice is cleared by dismissal and an identity transition")
+    func pairingNoticeClears() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.presentNotice(.pairingLinkDiscarded)
+        runtime.dismissNotice()
+        #expect(runtime.notice == nil)
+
+        runtime.presentNotice(.pairingLinkDiscarded)
+        runtime.enterRevoked()
+        #expect(runtime.notice == nil)
+    }
+
+    @Test("launch restore is coalesced per activation and stale passes cannot publish")
+    func launchRestoreCoalescesPerActivation() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gate = ForgetGate()
+        var passes: [UInt64] = []
+        let firstGeneration = runtime.activationGeneration
+        runtime.launchRestoreProbe = { generation in
+            passes.append(generation)
+            if generation == firstGeneration {
+                await gate.wait()
+            }
+        }
+
+        let first = Task { await runtime.launchRestore() }
+        #expect(await waitUntil { passes == [firstGeneration] })
+        let sameGeneration = Task { await runtime.launchRestore() }
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(
+            passes == [firstGeneration],
+            "a concurrent call in the same activation must share the restore task"
+        )
+
+        runtime.activationGeneration &+= 1
+        let nextGeneration = runtime.activationGeneration
+        let replacement = Task { await runtime.launchRestore() }
+        #expect(await waitUntil { passes.contains(nextGeneration) })
+        await replacement.value
+
+        gate.release()
+        await first.value
+        await sameGeneration.value
+        #expect(passes == [firstGeneration, nextGeneration])
+    }
+
+    @Test("entering the revoked state clears pairing so no session action can continue")
+    func revokedClearsPairedState() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        #expect(runtime.isPaired)
+        runtime.pendingDeepLink = .openSession(
+            hostId: "host-a",
+            sessionId: "session-a"
+        )
+
+        runtime.enterRevoked()
+
+        #expect(!runtime.isPaired)
+        #expect(runtime.conversation == nil)
+        #expect(!runtime.isOfflineCached)
+        #expect(runtime.pendingDeepLink == nil)
+    }
+
+    @Test("a revoked runtime ignores a new conversation open")
+    func revokedRuntimeIgnoresConversationOpen() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        runtime.enterRevoked()
+
+        runtime.openConversation(hostId: "host-local", sessionId: "session-idle", title: "")
+
+        #expect(runtime.conversation == nil)
+    }
+
+    @Test("a late pairing completion cannot clear the revoked state")
+    func latePairingCompletionDoesNotClearRevoked() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.enterRevoked()
+
+        runtime.finishPairing(hostId: "host-local")
+
+        #expect(runtime.isRevoked)
+        #expect(!runtime.isPaired)
+    }
+
+    @Test("a revoked session list with cached rows enters the revoked state")
+    func revokedSessionListWithCachedRowsEntersRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "session_list_revoked": true,
+          "sessions": [
+            {
+              "session_id": "s-001",
+              "title": "Cached session",
+              "cwd": "/work",
+              "created_at_unix_ms": 1,
+              "updated_at_unix_ms": 2,
+              "running": false,
+              "agent_available": true,
+              "blank": false,
+              "parent_session_id": "",
+              "origin": "native",
+              "history_cursor": "",
+              "source_capabilities": null,
+              "queued_prompts": 0,
+              "archived": false,
+              "instance_id": ""
+            }
+          ]
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+
+        #expect(runtime.isRevoked)
+        #expect(!runtime.isPaired)
+        #expect(runtime.conversation == nil)
+    }
+
+    @Test("a revoked conversation observation enters the revoked state")
+    func revokedConversationObservationEntersRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "session_history_revoked": true,
+          "sessions": [
+            {
+              "session_id": "s-001",
+              "title": "Cached session",
+              "cwd": "/work",
+              "created_at_unix_ms": 1,
+              "updated_at_unix_ms": 2,
+              "running": false,
+              "agent_available": true,
+              "blank": false,
+              "parent_session_id": "",
+              "origin": "native",
+              "history_cursor": "",
+              "source_capabilities": null,
+              "queued_prompts": 0,
+              "archived": false,
+              "instance_id": ""
+            }
+          ]
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+        #expect(!runtime.isPaired)
+    }
+
+    @Test("a direct bridge retry routes a revoked conversation open")
+    func directBridgeRevokedOpenRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "session_history_revoked": true,
+          "sessions": [
+            {
+              "session_id": "s-001",
+              "title": "Cached session",
+              "cwd": "/work",
+              "created_at_unix_ms": 1,
+              "updated_at_unix_ms": 2,
+              "running": false,
+              "agent_available": true,
+              "blank": false,
+              "parent_session_id": "",
+              "origin": "native",
+              "history_cursor": "",
+              "source_capabilities": null,
+              "queued_prompts": 0,
+              "archived": false,
+              "instance_id": ""
+            }
+          ]
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        #expect(!runtime.isRevoked)
+        await runtime.bridge?.openConversation(
+            hostId: "studio-mac",
+            sessionId: "s-001",
+            title: "Cached session"
+        )
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("revocation removes downloaded attachment files and decoded images")
+    func revocationClearsIdentityScopedFiles() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let dataDirectory = try #require(runtime.bridge?.dataDirectory)
+        let downloads = dataDirectory.appendingPathComponent("downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let file = downloads.appendingPathComponent("host-local/session-idle/report.txt")
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("secret".utf8).write(to: file)
+
+        runtime.enterRevoked()
+
+        #expect(!FileManager.default.fileExists(atPath: downloads.path))
+    }
+
+    @Test("a revoked send routes the runtime to the revoked state")
+    func revokedSendRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "send_revoked": true,
+          "sessions": [
+            {
+              "session_id": "s-001",
+              "title": "Cached session",
+              "cwd": "/work",
+              "created_at_unix_ms": 1,
+              "updated_at_unix_ms": 2,
+              "running": false,
+              "agent_available": true,
+              "blank": false,
+              "parent_session_id": "",
+              "origin": "native",
+              "history_cursor": "",
+              "source_capabilities": null,
+              "queued_prompts": 0,
+              "archived": false,
+              "instance_id": ""
+            }
+          ]
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let ready = await waitUntil {
+            runtime.bridge?.openHostId == "studio-mac"
+                && runtime.bridge?.openSessionId == "s-001"
+        }
+        #expect(ready)
+        runtime.bridge?.draftText = "hello"
+        await runtime.bridge?.send(delivery: .send)
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked session-details read routes the runtime to the revoked state")
+    func revokedSessionDetailsReadRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "session_details_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        #expect(!runtime.isRevoked)
+        await runtime.bridge?.loadSessionDetails(
+            hostId: "studio-mac",
+            sessionId: "s-001"
+        )
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked hidden-session detail refresh routes the runtime to revoked")
+    func revokedHiddenSessionDetailRefreshRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-hidden",
+          "session_details_revoked": true,
+          "sessions": [
+            {
+              "session_id": "s-other",
+              "title": "Other session",
+              "cwd": "/work",
+              "created_at_unix_ms": 1,
+              "updated_at_unix_ms": 2,
+              "running": false,
+              "agent_available": true,
+              "blank": false,
+              "parent_session_id": "",
+              "origin": "native",
+              "history_cursor": "",
+              "source_capabilities": null,
+              "queued_prompts": 0,
+              "archived": false,
+              "instance_id": ""
+            }
+          ]
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked draft load during conversation open routes to revoked")
+    func revokedDraftLoadRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "draft_revoked": true,
+          "sessions": [
+            {
+              "session_id": "s-001",
+              "title": "Cached session",
+              "cwd": "/work",
+              "created_at_unix_ms": 1,
+              "updated_at_unix_ms": 2,
+              "running": false,
+              "agent_available": true,
+              "blank": false,
+              "parent_session_id": "",
+              "origin": "native",
+              "history_cursor": "",
+              "source_capabilities": null,
+              "queued_prompts": 0,
+              "archived": false,
+              "instance_id": ""
+            }
+          ]
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked pairing start routes the runtime to the revoked state")
+    func revokedPairingStartRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "pairing_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        runtime.pairing.updateInvitation(
+            "whalerein://pair?access=https://host.example&token=token-1234&host=studio-mac"
+        )
+        await runtime.pairing.submit()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked Cloud auth cancel routes the runtime to the revoked state")
+    func revokedCloudAuthCancelRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "cloud_auth_cancel_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        await runtime.bridge?.cloudAuthCancel()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked session create routes the runtime to the revoked state")
+    func revokedSessionCreateRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "create_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        _ = await runtime.bridge?.createSession(
+            hostId: "studio-mac",
+            request: SessionCreateRequest(
+                cwd: nil,
+                workspaceId: nil,
+                agentPreset: nil,
+                preferredSessionId: nil,
+                instanceId: nil
+            )
+        )
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked default-host selection routes the runtime to the revoked state")
+    func revokedDefaultHostSelectionRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "default_host_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        _ = await runtime.bridge?.selectDefaultHost("studio-mac")
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked device-revocation failure routes the runtime to the revoked state")
+    func revokedDeviceRevocationFailureRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "revoke_device_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        _ = try? await runtime.bridge?.revokeDevice()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked shell refresh during launch restore enters the revoked state")
+    func revokedShellRefreshDuringLaunchEntersRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "shell_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+
+        #expect(runtime.isRevoked)
+    }
+
+    @Test("a revoked diagnostics capture routes the runtime to the revoked state")
+    func revokedDiagnosticsCaptureRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "diagnostics_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        await runtime.diagnostics.load()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a revoked host-monitor start routes the runtime to the revoked state")
+    func revokedHostMonitorStartRoutesToRevoked() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "host_monitor_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let revoked = await waitUntil { runtime.isRevoked }
+
+        #expect(revoked)
+    }
+
+    @Test("a failed forget after revocation preserves state and surfaces the error")
+    func failedForgetAfterRevocationPreservesState() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "forget_device_failure": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        runtime.enterRevoked()
+
+        await runtime.forgetAfterRevocation()
+
+        #expect(runtime.isRevoked)
+        #expect(runtime.revocationForgetError == .conflict)
+    }
+
+    @Test("removing the Local CA switches away from the active Local instance first")
+    func removeLocalCASwitchesAway() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = try #require(runtime.environment.configuration)
+        _ = try config.enableLocal(pem: "pem-bundle")
+
+        #expect(await runtime.switchInstance(id: "cloud-local") == nil)
+        #expect(runtime.activeInstance?.id == "cloud-local")
+
+        #expect(await runtime.removeLocalCA() == nil)
+        #expect(config.configuration.instance(id: "cloud-local") == nil)
+        #expect(runtime.activeInstance?.id != "cloud-local")
+    }
+
+    @Test("switching instances drops a deep link that belonged to the old instance")
+    func switchInstanceDropsPendingDeepLink() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.pendingDeepLink = .openSession(
+            hostId: "studio-mac",
+            sessionId: "s-001"
+        )
+
+        #expect(await runtime.switchInstance(id: "cloud-production") == nil)
+        #expect(runtime.pendingDeepLink == nil)
+    }
+
+    @Test("a deep link for a Host absent from a ready shell is discarded")
+    func missingHostDeepLinkIsDiscarded() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+
+        runtime.handleDeepLink(.openSession(hostId: "missing-host", sessionId: "s-001"))
+
+        #expect(await waitUntil { runtime.pendingDeepLink == nil })
+    }
+
+    @Test("a missing Host deep link is discarded after a failed Host load")
+    func missingHostDeepLinkAfterFailedHostLoadIsDiscarded() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        bridge.hostsLoadStatus = .failed
+
+        runtime.handleDeepLink(.openSession(hostId: "missing-host", sessionId: "s-001"))
+
+        #expect(await waitUntil { runtime.pendingDeepLink == nil })
+    }
+
+    @Test("a missing Host deep link is discarded during launch bootstrap")
+    func missingHostDeepLinkIsDiscardedDuringBootstrap() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.pendingDeepLink = .openSession(
+            hostId: "missing-host",
+            sessionId: "s-001"
+        )
+
+        await runtime.launchRestore()
+
+        #expect(runtime.pendingDeepLink == nil)
+    }
+
+    @Test("a late forget after revocation cannot reset a replaced runtime")
+    func lateForgetAfterGenerationChangeIsIgnored() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let gate = ForgetGate()
+        bridge.forgetDeviceOverride = { await gate.wait() }
+
+        let forget = Task { await runtime.forgetAfterRevocation() }
+        #expect(await waitUntil { gate.isWaiting })
+        runtime.activationGeneration &+= 1
+        runtime.isPaired = true
+        gate.release()
+        await forget.value
+
+        #expect(runtime.isPaired)
+    }
+
+    @Test("a fork that straddles an identity transition cannot open, notice, or fail")
+    func forkAcrossRevocationIsDropped() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        let sessionId = "session-a"
+        let gate = ForgetGate()
+        bridge.forkSessionOverride = { _, _ in
+            await gate.wait()
+            return "\(sessionId)-fork"
+        }
+        let view = RootView(runtime: runtime)
+        runtime.presentation.forkingSessionId = "\(hostId)/\(sessionId)"
+
+        let fork = Task { await view.runFork(hostId: hostId, sessionId: sessionId) }
+        #expect(await waitUntil { gate.isWaiting })
+        runtime.enterRevoked()
+        gate.release()
+        await fork.value
+
+        #expect(runtime.presentation.forkingSessionId == nil)
+        #expect(runtime.presentation.forkFailure == nil)
+        #expect(runtime.notice == nil)
+        #expect(runtime.conversation == nil)
+    }
+
+    @Test("a revoked shell snapshot drives the revoked root state")
+    func revokedShellSnapshotDrivesRootState() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "shell_revoked": true,
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+
+        #expect(runtime.bridge?.shell?.access == AccessState.revoked)
+        #expect(runtime.rootState == .revoked)
+        #expect(runtime.isRevoked)
+    }
+
+    @Test("an upgrade-required shell access snapshot drives the upgrade root state")
+    func upgradeRequiredShellAccessDrivesRootState() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        var snapshot = try #require(bridge.shell)
+        snapshot.revision += 1
+        snapshot.access = .upgradeRequired(
+            AppError(code: .protocolIncompatible, retryable: false)
+        )
+
+        bridge.apply(.shell(snapshot))
+
+        #expect(runtime.rootState == .upgradeRequired(.protocolVersionIncompatible))
+    }
+
+    @Test("bootstrap owns the first session load while the list auto-refresh joins it")
+    func bootstrapOwnsInitialSessionLoad() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gate = ForgetGate()
+        var loads: [String] = []
+        runtime.sessionLoadProbe = { hostId in
+            loads.append(hostId)
+            if loads.count == 1 { await gate.wait() }
+        }
+
+        let restore = Task { await runtime.launchRestore() }
+        #expect(await waitUntil { loads.count == 1 })
+
+        await runtime.refreshSwitcher()
+        #expect(
+            loads.count == 1,
+            "the workbench list must not start a session load that supersedes bootstrap's"
+        )
+
+        gate.release()
+        await restore.value
+        #expect(runtime.rootState == .ready)
+        #expect(!(runtime.bridge?.sessionRows.isEmpty ?? true))
+    }
+
+    @Test("a deep link opened while bootstrap awaits sessions is not replaced by default restore")
+    func deepLinkDuringBootstrapIsNotReplacedByDefaultRestore() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let gate = ForgetGate()
+        var loads: [String] = []
+        runtime.sessionLoadProbe = { hostId in
+            loads.append(hostId)
+            if loads.count == 1 { await gate.wait() }
+        }
+
+        let restore = Task { await runtime.launchRestore() }
+        #expect(await waitUntil { loads.count == 1 })
+
+        runtime.handleDeepLink(.openSession(hostId: "host-local", sessionId: "session-b"))
+        #expect(runtime.conversation?.sessionId == "session-b")
+
+        gate.release()
+        await restore.value
+        #expect(runtime.conversation?.sessionId == "session-b")
+        #expect(runtime.pendingDeepLink == nil)
+        #expect(runtime.rootState == .ready)
+    }
+
+    @Test("a deep link for a missing Host resolves when the in-flight Host load completes")
+    func deepLinkResolvesAfterHostLoadCompletes() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        runtime.closeConversation()
+
+        let target = AppRuntime.DeepLinkTarget.openSession(
+            hostId: "host-local",
+            sessionId: "session-b"
+        )
+        var stale = try #require(bridge.shell)
+        stale.revision += 1
+        stale.hosts = []
+        bridge.apply(.shell(stale))
+        bridge.hostsLoadStatus = .loading
+
+        runtime.handleDeepLink(target)
+        #expect(runtime.pendingDeepLink == target)
+        #expect(runtime.conversation == nil)
+
+        await runtime.refreshSwitcher()
+        #expect(runtime.pendingDeepLink == nil)
+        #expect(runtime.conversation?.sessionId == "session-b")
+        #expect(runtime.rootState == .ready)
+    }
+
+    @Test("switching instances clears identity-scoped state owned by the old activation")
+    func switchInstanceClearsIdentityScopedState() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let previousBridge = try #require(runtime.bridge)
+        // Seed everything the previous identity owned: its sheets carry
+        // identity-scoped session data and one-shot notices/links.
+        runtime.presentation.management = .details(hostId: "studio-mac", sessionId: "s-001")
+        runtime.presentation.createHostId = "studio-mac"
+        runtime.presentation.showsCreate = true
+        runtime.presentNotice(.sessionCreated(hostId: "studio-mac", sessionId: "s-001", title: nil))
+        runtime.standaloneSwitchError = .unavailable
+        runtime.pendingDeepLink = .openSession(hostId: "studio-mac", sessionId: "s-001")
+
+        #expect(await runtime.switchInstance(id: "cloud-production") == nil)
+
+        // The activation was rebuilt rather than carried over.
+        #expect(runtime.activeInstance?.id == "cloud-production")
+        #expect(runtime.bridge !== previousBridge)
+        // Sheets and one-shot presentation from the old identity are gone.
+        #expect(runtime.presentation.management == nil)
+        #expect(!runtime.presentation.showsCreate)
+        #expect(runtime.presentation.createHostId == nil)
+        #expect(runtime.notice == nil)
+        #expect(runtime.standaloneSwitchError == nil)
+        #expect(runtime.pendingDeepLink == nil)
+        // The fixture document for the new instance lists no sessions, so the
+        // documented end state is an empty session list for its only Host, not
+        // a conversation left open by the previous activation.
+        #expect(runtime.conversation == nil)
+        #expect(runtime.selectedHostId == "studio-mac")
+        #expect(runtime.rootState == .empty(.noSessions))
+    }
+
+    @Test("switching instances keeps app-level pairing intent")
+    func switchInstanceKeepsAppLevelPairingIntent() async throws {
+        let json = """
+        {
+          "host_id": "studio-mac",
+          "active_session": "s-001",
+          "sessions": []
+        }
+        """
+        let (runtime, dir) = try makeFixtureRuntime(json: json)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        runtime.pendingStandalonePairingURL = URL(string: pairingInvitation)
+        runtime.isStandalonePairingPromptVisible = true
+
+        #expect(await runtime.switchInstance(id: "cloud-production") == nil)
+
+        // A pairing link is app-level intent: switching to the target
+        // Standalone instance is how it is confirmed, so it survives the
+        // replacement even though identity-scoped presentation is dropped.
+        #expect(runtime.pendingStandalonePairingURL != nil)
+        #expect(runtime.isStandalonePairingPromptVisible)
+    }
+
+    @Test("retryConfiguration clears activation-scoped state when the reloaded document replaces the runtime")
+    func retryConfigurationClearsActivationScopedState() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinRetryStateTest-\(UUID().uuidString)", isDirectory: true)
+        let document = AppStorageLocations.appConfigurationURL(in: rootDir)
+        try FileManager.default.createDirectory(
+            at: document.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+        try "version = 1\n[app\n".write(to: document, atomically: true, encoding: .utf8)
+        let runtime = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
+        #expect(runtime.activeInstance == nil)
+
+        runtime.presentNotice(.pairingLinkDiscarded)
+        runtime.pendingStandalonePairingURL = URL(string: pairingInvitation)
+        runtime.isStandalonePairingPromptVisible = true
+        runtime.standaloneSwitchError = .unavailable
+        runtime.pendingDeepLink = .openSession(hostId: "old-host", sessionId: "old-session")
+
+        try FileManager.default.removeItem(at: document)
+        #expect(await runtime.retryConfiguration())
+        #expect(runtime.activeInstance?.id == "cloud-production")
+        #expect(runtime.notice == nil)
+        #expect(runtime.pendingStandalonePairingURL != nil)
+        #expect(runtime.isStandalonePairingPromptVisible)
+        #expect(runtime.standaloneSwitchError == nil)
+        #expect(runtime.pendingDeepLink == nil)
+    }
+
+    @Test("a pairing link presented during launch hands off to the inline invitation")
+    func startupPairingLinkDismissesModalInvitation() async throws {
+        let (runtime, dir) = try await makeUnpairedStandaloneRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(!runtime.isPaired)
+        let gate = ForgetGate()
+        runtime.launchRestoreProbe = { _ in await gate.wait() }
+        let restore = Task { await runtime.launchRestore() }
+        #expect(await waitUntil { gate.isWaiting })
+
+        let prompt = pairingPrompt
+        runtime.pairing.pairOverride = { _ in prompt }
+        await runtime.handleOpenURL(URL(string: pairingInvitation)!)
+        #expect(runtime.router.presented == .invitation)
+        #expect(runtime.pairing.prompt != nil)
+
+        gate.release()
+        await restore.value
+        #expect(runtime.router.presented == nil)
     }
 }

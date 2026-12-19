@@ -967,21 +967,28 @@ pub fn error_action(code: &str) -> &'static str {
 /// preflight failures prove that no native effect happened; post-entry failures
 /// stay unavailable unless the reason itself is more specific.
 pub fn lifecycle_reason_exit_code(reason_code: &str) -> u8 {
+    lifecycle_reason_classification(reason_code).1
+}
+
+/// Shared wire-name and exit classification for a lifecycle `reason_code`.
+fn lifecycle_reason_classification(reason_code: &str) -> (Option<&'static str>, u8) {
     for prefix in ["PREFLIGHT_", "NATIVE_"] {
         if let Some(suffix) = reason_code.strip_prefix(prefix) {
             return whalerein_core::api::classify_error_code(suffix)
-                .map_or(5, |error| error.exit_code);
+                .map_or((None, 5), |error| (Some(error.name), error.exit_code));
         }
     }
     match reason_code {
-        "INVALID_ARGUMENT" => 2,
-        "WORKSPACE_NOT_FOUND" | "PRESET_NOT_FOUND" | "SOURCE_NOT_FOUND" => 3,
-        "WORKSPACE_UNAVAILABLE" | "PRESET_UNAVAILABLE" | "SOURCE_NO_COMPLETE_TURN" => 8,
+        "INVALID_ARGUMENT" => (Some("invalid_argument"), 2),
+        "WORKSPACE_NOT_FOUND" | "PRESET_NOT_FOUND" | "SOURCE_NOT_FOUND" => (Some("not_found"), 3),
+        "WORKSPACE_UNAVAILABLE" | "PRESET_UNAVAILABLE" | "SOURCE_NO_COMPLETE_TURN" => {
+            (Some("conflict"), 8)
+        }
         // A Host process interrupted before the native effect proves the
         // operation did not happen; it is an availability failure (retryable
-        // is false, so nothing retries automatically).
-        "PROCESS_INTERRUPTED" => 5,
-        _ => 5,
+        // is false, so nothing retries automatically). Other non-wire reasons
+        // keep the same generic phase exit and no wire name.
+        _ => (None, 5),
     }
 }
 
@@ -1836,20 +1843,8 @@ pub fn lifecycle_error_code(handle: &CommandHandle) -> &'static str {
 /// Wire error name for a lifecycle `reason_code`, so the envelope's `code` and
 /// `exit` agree. Reasons without a wire code keep the CLI-level
 /// `operation_failed` name and their phase exit code.
-fn lifecycle_reason_error_code(reason_code: &str) -> Option<&'static str> {
-    for prefix in ["PREFLIGHT_", "NATIVE_"] {
-        if let Some(suffix) = reason_code.strip_prefix(prefix) {
-            return whalerein_core::api::classify_error_code(suffix).map(|error| error.name);
-        }
-    }
-    match reason_code {
-        "INVALID_ARGUMENT" => Some("invalid_argument"),
-        "WORKSPACE_NOT_FOUND" | "PRESET_NOT_FOUND" | "SOURCE_NOT_FOUND" => Some("not_found"),
-        "WORKSPACE_UNAVAILABLE" | "PRESET_UNAVAILABLE" | "SOURCE_NO_COMPLETE_TURN" => {
-            Some("conflict")
-        }
-        _ => None,
-    }
+pub fn lifecycle_reason_error_code(reason_code: &str) -> Option<&'static str> {
+    lifecycle_reason_classification(reason_code).0
 }
 
 pub fn command_data(handle: &CommandHandle) -> Value {

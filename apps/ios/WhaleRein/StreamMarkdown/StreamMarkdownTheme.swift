@@ -130,7 +130,6 @@ struct StreamMarkdownSyntaxColors {
 /// Fonts, colours and metrics injected into every rendered block.
 struct StreamMarkdownTheme {
     var bodyFont: Font = .body
-    var calloutFont: Font = .callout
     var captionFont: Font = .caption
     var captionStrongFont: Font = .caption.weight(.semibold)
     var codeFont: Font = .system(.footnote, design: .monospaced)
@@ -146,7 +145,6 @@ struct StreamMarkdownTheme {
     ]
     var blockSpacing: CGFloat = 10
     var listItemSpacing: CGFloat = 5
-    var listIndent: CGFloat = 16
     var codeCornerRadius: CGFloat = 10
     var codePadding: CGFloat = 12
     var tableCornerRadius: CGFloat = 10

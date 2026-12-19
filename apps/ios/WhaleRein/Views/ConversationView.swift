@@ -58,6 +58,10 @@ struct ConversationView: View {
                         .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
                 }
             }
+            .onAppear { bridge.defaultRunningDelivery = defaultRunningDelivery }
+            .onChange(of: defaultRunningDelivery) { _, value in
+                bridge.defaultRunningDelivery = value
+            }
             .task { StreamMarkdownEngine.warmUp() }
             .navigationTitle(resolvedTitle)
             .inlineNavigationTitle()
@@ -161,7 +165,10 @@ struct ConversationView: View {
             && conversation.approvals.isEmpty
             && conversation.questions.batches.isEmpty
             && bridge.live.isEmpty
-            && !bridge.isSending
+            && !bridge.isSending(
+                hostId: conversation.session?.hostId ?? hostId,
+                sessionId: conversation.session?.sessionId ?? sessionId
+            )
             && !conversation.running
     }
 

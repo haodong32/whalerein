@@ -56,10 +56,6 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     var isLocal: Bool {
         service == .cloud && environment == .local
     }
-
-    var isCloudProduction: Bool {
-        service == .cloud && (environment == .production || environment == nil)
-    }
 }
 
 struct AppConfiguration: Equatable, Sendable {

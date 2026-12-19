@@ -451,10 +451,11 @@ async fn run_owner(
             .publish_cache(&core, &mut conversation, &mut sink)
             .await
         {
-            sink.publish(SessionEventPayload::HistoryUnavailable {
-                code: error.code().into(),
-            })
-            .await;
+            // The local transcript cache is a best-effort accelerator. Its
+            // failure says nothing about the Host's history availability, so
+            // the online baseline must decide the conversation state.
+            core.diagnostics
+                .record_stage("core", "history_cache", "unavailable", error.code());
         }
     }
     loop {

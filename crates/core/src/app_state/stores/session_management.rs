@@ -12,8 +12,9 @@ use crate::app_state::policy::{
     catalog_view, effective_model_view, is_choice_contained, picker_view,
 };
 use crate::app_state::snapshot::{
-    AppSessionAgent, AppSessionDetail, CreateSessionView, ForkSessionView, LoadStatus,
-    ModelSelectionView, MutationStatus, SessionManagementSnapshot, SessionRef,
+    AppRetainedMutation, AppSessionAgent, AppSessionDetail, AppSessionInspection,
+    CreateSessionView, ForkSessionView, LoadStatus, ModelSelectionView, MutationStatus,
+    SessionManagementSnapshot, SessionRef,
 };
 use crate::app_state::stores::conversation::command_view;
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
@@ -59,12 +60,38 @@ pub(crate) struct SessionManagementStore {
     selection_fence: OpFence,
     create: CreateSessionView,
     create_fence: OpFence,
+    create_host_id: String,
+    /// The create currently allowed to project/retain a completion: its
+    /// operation token and the Host captured when it began. A newer create
+    /// supersedes it; a scope change does not.
+    create_pending: Option<(OpToken, String)>,
     fork: ForkSessionView,
     fork_fence: OpFence,
+    fork_host_id: String,
+    /// The fork currently allowed to project/retain a completion.
+    fork_pending: Option<(OpToken, String)>,
+    /// Last confirmed create/fork, kept outside the inspected scope.
+    retained_mutation: Option<AppRetainedMutation>,
+    /// Details are an inspection read: the target is the inspected session,
+    /// not the active conversation scope.
     details: Option<AppSessionDetail>,
     details_fence: OpFence,
     details_status: LoadStatus,
     details_error: Option<AppError>,
+    /// Independently keyed model inspection slot for a session that is not the
+    /// active open conversation.
+    inspection_target: Option<SessionRef>,
+    inspection_catalog: Option<ModelCatalog>,
+    inspection_catalog_fence: OpFence,
+    inspection_catalog_status: LoadStatus,
+    inspection_catalog_error: Option<AppError>,
+    inspection_stale: bool,
+    inspection_model: Option<SessionModel>,
+    inspection_model_fence: OpFence,
+    inspection_model_status: LoadStatus,
+    inspection_model_error: Option<AppError>,
+    inspection_selection: ModelSelectionView,
+    inspection_selection_fence: OpFence,
     agents: Vec<AppSessionAgent>,
     agents_host_id: String,
     agents_fence: OpFence,
@@ -97,9 +124,21 @@ impl SessionManagementStore {
         self.create_fence.invalidate();
         self.fork_fence.invalidate();
         self.details_fence.invalidate();
+        self.inspection_catalog_fence.invalidate();
+        self.inspection_model_fence.invalidate();
+        self.inspection_selection_fence.invalidate();
         self.agents_fence.invalidate();
         self.support_fence.invalidate();
         self.scope = Scope::default();
+        self.inspection_target = None;
+        self.inspection_catalog = None;
+        self.inspection_catalog_status = LoadStatus::Idle;
+        self.inspection_catalog_error = None;
+        self.inspection_stale = false;
+        self.inspection_model = None;
+        self.inspection_model_status = LoadStatus::Idle;
+        self.inspection_model_error = None;
+        self.inspection_selection = ModelSelectionView::default();
         self.catalog = None;
         self.catalog_status = LoadStatus::Idle;
         self.catalog_error = None;
@@ -110,6 +149,9 @@ impl SessionManagementStore {
         self.selection = ModelSelectionView::default();
         self.create = CreateSessionView::default();
         self.fork = ForkSessionView::default();
+        self.create_pending = None;
+        self.fork_pending = None;
+        self.retained_mutation = None;
         self.details = None;
         self.details_status = LoadStatus::Idle;
         self.details_error = None;
@@ -152,7 +194,6 @@ impl SessionManagementStore {
             self.selection_fence.invalidate();
             self.create_fence.invalidate();
             self.fork_fence.invalidate();
-            self.details_fence.invalidate();
             self.scope = Scope::default();
             self.catalog = None;
             self.catalog_status = LoadStatus::Idle;
@@ -164,9 +205,59 @@ impl SessionManagementStore {
             self.selection = ModelSelectionView::default();
             self.create = CreateSessionView::default();
             self.fork = ForkSessionView::default();
+            self.create_pending = None;
+            self.fork_pending = None;
+            changed = true;
+        }
+        if self
+            .inspection_target
+            .as_ref()
+            .is_some_and(|target| removed_hosts.iter().any(|host| host == &target.host_id))
+        {
+            self.details_fence.invalidate();
+            self.inspection_catalog_fence.invalidate();
+            self.inspection_model_fence.invalidate();
+            self.inspection_selection_fence.invalidate();
+            self.inspection_target = None;
+            self.inspection_catalog = None;
+            self.inspection_catalog_status = LoadStatus::Idle;
+            self.inspection_catalog_error = None;
+            self.inspection_stale = false;
+            self.inspection_model = None;
+            self.inspection_model_status = LoadStatus::Idle;
+            self.inspection_model_error = None;
+            self.inspection_selection = ModelSelectionView::default();
             self.details = None;
             self.details_status = LoadStatus::Idle;
             self.details_error = None;
+            changed = true;
+        }
+        if self
+            .retained_mutation
+            .as_ref()
+            .is_some_and(|retained| removed_hosts.iter().any(|host| host == &retained.host_id))
+        {
+            self.retained_mutation = None;
+            changed = true;
+        }
+        if self
+            .create_pending
+            .as_ref()
+            .is_some_and(|(_, host_id)| removed_hosts.iter().any(|host| host == host_id))
+        {
+            self.create_pending = None;
+            self.create_fence.invalidate();
+            self.create = CreateSessionView::default();
+            changed = true;
+        }
+        if self
+            .fork_pending
+            .as_ref()
+            .is_some_and(|(_, host_id)| removed_hosts.iter().any(|host| host == host_id))
+        {
+            self.fork_pending = None;
+            self.fork_fence.invalidate();
+            self.fork = ForkSessionView::default();
             changed = true;
         }
         if !self.agents_host_id.is_empty()
@@ -200,6 +291,10 @@ impl SessionManagementStore {
             .as_ref()
             .and_then(|picker| picker.effective.clone())
             .or_else(|| effective_model_view(None, self.session_model.as_ref()));
+        let inspection = self
+            .inspection_target
+            .as_ref()
+            .map(|target| self.inspection_view(target));
         SessionManagementSnapshot {
             revision: self.revision,
             host_id: self.scope.host_id.clone(),
@@ -218,6 +313,8 @@ impl SessionManagementStore {
             selection: self.selection.clone(),
             create: self.create.clone(),
             fork: self.fork.clone(),
+            retained_mutation: self.retained_mutation.clone(),
+            inspection,
             details: self.details.clone(),
             details_status: self.details_status,
             details_error: self.details_error.clone(),
@@ -234,9 +331,95 @@ impl SessionManagementStore {
         }
     }
 
+    /// Whether `session` is the currently attached active conversation scope.
+    pub(crate) fn is_active_session(&self, session: &SessionRef) -> bool {
+        !session.host_id.is_empty()
+            && !session.session_id.is_empty()
+            && self.scope.host_id == session.host_id
+            && self.scope.session_id == session.session_id
+    }
+
+    pub(crate) fn has_active_session(&self) -> bool {
+        !self.scope.session_id.is_empty()
+    }
+
+    fn inspection_view(&self, target: &SessionRef) -> AppSessionInspection {
+        let active = self.is_active_session(target);
+        let (
+            catalog,
+            catalog_status,
+            catalog_error,
+            model,
+            model_status,
+            model_error,
+            selection,
+            stale,
+        ) = if active {
+            (
+                self.catalog.as_ref(),
+                self.catalog_status,
+                self.catalog_error.as_ref(),
+                self.session_model.as_ref(),
+                self.session_model_status,
+                self.session_model_error.as_ref(),
+                &self.selection,
+                self.stale,
+            )
+        } else {
+            (
+                self.inspection_catalog.as_ref(),
+                self.inspection_catalog_status,
+                self.inspection_catalog_error.as_ref(),
+                self.inspection_model.as_ref(),
+                self.inspection_model_status,
+                self.inspection_model_error.as_ref(),
+                &self.inspection_selection,
+                self.inspection_stale,
+            )
+        };
+        let catalog_view = catalog.map(catalog_view);
+        let picker = catalog.map(|catalog| picker_view(catalog, model, stale));
+        let effective_model = picker
+            .as_ref()
+            .and_then(|picker| picker.effective.clone())
+            .or_else(|| effective_model_view(None, model));
+        AppSessionInspection {
+            session: target.clone(),
+            details: self.details.clone(),
+            details_status: self.details_status,
+            details_error: self.details_error.clone(),
+            catalog: catalog_view,
+            catalog_status,
+            catalog_error: catalog_error.cloned(),
+            picker,
+            effective_model,
+            session_model: model.map(|model| model.clone().into()),
+            session_model_status: model_status,
+            session_model_error: model_error.cloned(),
+            selection: selection.clone(),
+        }
+    }
+
     pub(crate) fn set_scope(&mut self, host_id: &str, session_id: Option<&str>) {
         let session_id = session_id.unwrap_or_default();
         if !self.scope.matches(host_id, session_id) {
+            // If the session being inspected was the active one, keep its
+            // model projection available through the inspection slot after the
+            // conversation moves to another scope.
+            if let (Some(previous), Some(target)) =
+                (self.scope.ref_of(), self.inspection_target.clone())
+            {
+                if previous == target {
+                    self.inspection_catalog = self.catalog.clone();
+                    self.inspection_catalog_status = self.catalog_status;
+                    self.inspection_catalog_error = self.catalog_error.clone();
+                    self.inspection_stale = self.stale;
+                    self.inspection_model = self.session_model.clone();
+                    self.inspection_model_status = self.session_model_status;
+                    self.inspection_model_error = self.session_model_error.clone();
+                    self.inspection_selection = self.selection.clone();
+                }
+            }
             self.scope = Scope {
                 host_id: host_id.to_owned(),
                 session_id: session_id.to_owned(),
@@ -273,10 +456,6 @@ impl SessionManagementStore {
             self.create_fence.invalidate();
             self.fork = ForkSessionView::default();
             self.fork_fence.invalidate();
-            self.details = None;
-            self.details_fence.invalidate();
-            self.details_status = LoadStatus::Idle;
-            self.details_error = None;
             self.bump();
         }
         if !host_id.is_empty() && self.agents_host_id != host_id {
@@ -386,8 +565,50 @@ impl SessionManagementStore {
         self.bump();
     }
 
+    /// Move the inspection slot to one session, discarding data for another
+    /// target and restoring per-session cached model state when present.
+    fn set_inspection_target(&mut self, session: &SessionRef) {
+        if self.inspection_target.as_ref() == Some(session) {
+            return;
+        }
+        self.inspection_target = Some(session.clone());
+        let cache_key = if !session.host_id.is_empty() && !session.session_id.is_empty() {
+            Some((session.host_id.clone(), session.session_id.clone()))
+        } else {
+            None
+        };
+        self.inspection_catalog = cache_key
+            .as_ref()
+            .and_then(|key| self.cached_catalogs.get(key).cloned());
+        self.inspection_catalog_fence.invalidate();
+        self.inspection_catalog_status = if self.inspection_catalog.is_some() {
+            LoadStatus::Ready
+        } else {
+            LoadStatus::Idle
+        };
+        self.inspection_catalog_error = None;
+        self.inspection_stale = false;
+        self.inspection_model = cache_key
+            .as_ref()
+            .and_then(|key| self.cached_session_models.get(key).cloned());
+        self.inspection_model_fence.invalidate();
+        self.inspection_model_status = if self.inspection_model.is_some() {
+            LoadStatus::Ready
+        } else {
+            LoadStatus::Idle
+        };
+        self.inspection_model_error = None;
+        self.inspection_selection = ModelSelectionView::default();
+        self.inspection_selection_fence.invalidate();
+        self.details_fence.invalidate();
+        self.details = None;
+        self.details_status = LoadStatus::Idle;
+        self.details_error = None;
+        self.bump();
+    }
+
     pub(crate) fn begin_details(&mut self, session: &SessionRef) -> OpToken {
-        self.set_scope(&session.host_id, Some(&session.session_id));
+        self.set_inspection_target(session);
         let token = self.details_fence.begin();
         self.details_status = LoadStatus::Loading;
         self.details_error = None;
@@ -396,10 +617,10 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn apply_details(&mut self, token: OpToken, detail: AppSessionDetail) {
-        if !self.details_fence.accepts(token)
-            || detail.host_id != self.scope.host_id
-            || detail.session_id != self.scope.session_id
-        {
+        let target_matches = self.inspection_target.as_ref().is_some_and(|target| {
+            target.host_id == detail.host_id && target.session_id == detail.session_id
+        });
+        if !self.details_fence.accepts(token) || !target_matches {
             return;
         }
         self.details = Some(detail);
@@ -409,11 +630,181 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn fail_details(&mut self, token: OpToken, error: AppError) {
-        if !self.details_fence.accepts(token) {
+        if !self.details_fence.accepts(token) || self.inspection_target.is_none() {
             return;
         }
         self.details_status = LoadStatus::Failed;
         self.details_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn begin_inspection_catalog(&mut self, session: &SessionRef) -> OpToken {
+        self.set_inspection_target(session);
+        let token = self.inspection_catalog_fence.begin();
+        self.inspection_catalog_status = LoadStatus::Loading;
+        self.inspection_catalog_error = None;
+        self.bump();
+        token
+    }
+
+    pub(crate) fn apply_inspection_catalog(&mut self, token: OpToken, catalog: ModelCatalog) {
+        if !self.inspection_catalog_fence.accepts(token) {
+            return;
+        }
+        if let Some(target) = &self.inspection_target {
+            if !target.host_id.is_empty() && !target.session_id.is_empty() {
+                self.cached_catalogs.insert(
+                    (target.host_id.clone(), target.session_id.clone()),
+                    catalog.clone(),
+                );
+            }
+        }
+        self.inspection_catalog = Some(catalog);
+        self.inspection_catalog_status = LoadStatus::Ready;
+        self.inspection_catalog_error = None;
+        self.inspection_stale = false;
+        if self.inspection_selection.status == MutationStatus::Failed
+            && self
+                .inspection_selection
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == crate::app_state::error::ErrorCode::StaleCatalog)
+        {
+            self.inspection_selection = ModelSelectionView::default();
+        }
+        self.bump();
+    }
+
+    pub(crate) fn fail_inspection_catalog(&mut self, token: OpToken, error: AppError) {
+        if !self.inspection_catalog_fence.accepts(token) {
+            return;
+        }
+        self.inspection_catalog_status = LoadStatus::Failed;
+        self.inspection_catalog_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn begin_inspection_session_model(&mut self, session: &SessionRef) -> OpToken {
+        self.set_inspection_target(session);
+        let token = self.inspection_model_fence.begin();
+        self.inspection_model_status = LoadStatus::Loading;
+        self.inspection_model_error = None;
+        self.bump();
+        token
+    }
+
+    pub(crate) fn prepare_inspection_session_model_read(
+        &mut self,
+        session: &SessionRef,
+    ) -> OpToken {
+        self.set_inspection_target(session);
+        self.inspection_model_fence.begin()
+    }
+
+    pub(crate) fn apply_inspection_session_model(&mut self, token: OpToken, model: SessionModel) {
+        if !self.inspection_model_fence.accepts(token) {
+            return;
+        }
+        if let Some(target) = &self.inspection_target {
+            if !target.host_id.is_empty() && !target.session_id.is_empty() {
+                self.cached_session_models.insert(
+                    (target.host_id.clone(), target.session_id.clone()),
+                    model.clone(),
+                );
+            }
+        }
+        self.inspection_model = Some(model);
+        self.inspection_model_status = LoadStatus::Ready;
+        self.inspection_model_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_inspection_session_model(&mut self, token: OpToken, error: AppError) {
+        if !self.inspection_model_fence.accepts(token) {
+            return;
+        }
+        self.inspection_model_status = LoadStatus::Failed;
+        self.inspection_model_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn inspection_contains(&self, session: &SessionRef, choice: &ModelChoice) -> bool {
+        self.inspection_target.as_ref() == Some(session)
+            && self
+                .inspection_catalog
+                .as_ref()
+                .is_some_and(|catalog| is_choice_contained(catalog, choice))
+    }
+
+    pub(crate) fn begin_inspection_selection(
+        &mut self,
+        session: &SessionRef,
+        choice: &ModelChoice,
+        contained: bool,
+    ) -> OpToken {
+        self.set_inspection_target(session);
+        let token = self.inspection_selection_fence.begin();
+        if contained {
+            self.inspection_stale = false;
+            self.inspection_selection = ModelSelectionView {
+                status: MutationStatus::Submitting,
+                selected: Some(choice.into()),
+                default_persistence: None,
+                error: None,
+                ..ModelSelectionView::default()
+            };
+        } else {
+            self.inspection_stale = true;
+            self.inspection_selection = ModelSelectionView {
+                status: MutationStatus::Failed,
+                selected: Some(choice.into()),
+                default_persistence: None,
+                error: Some(AppError::from_code("stale_catalog")),
+                ..ModelSelectionView::default()
+            };
+        }
+        self.bump();
+        token
+    }
+
+    pub(crate) fn apply_inspection_selection_receipt(
+        &mut self,
+        token: OpToken,
+        handle: &CommandHandle,
+    ) {
+        if !self.inspection_selection_fence.accepts(token) {
+            return;
+        }
+        let Some(receipt) = &handle.model_selection else {
+            return;
+        };
+        self.inspection_selection = ModelSelectionView {
+            status: MutationStatus::Confirmed,
+            selected: receipt.selected.as_ref().map(Into::into),
+            default_persistence: Some(receipt.default_persistence.clone()),
+            error: None,
+            effect_scope: Some(receipt.effect_scope.clone()),
+            command: Some(command_view(handle)),
+            default_persistence_confirmed: matches!(
+                receipt.default_persistence.to_ascii_lowercase().as_str(),
+                "persisted" | "confirmed" | "succeeded"
+            ),
+            submitted: !handle.command_id.is_empty(),
+        };
+        self.bump();
+    }
+
+    pub(crate) fn fail_inspection_selection(&mut self, token: OpToken, error: AppError) {
+        if !self.inspection_selection_fence.accepts(token) {
+            return;
+        }
+        let status = match error.code {
+            crate::app_state::error::ErrorCode::UnknownResult
+            | crate::app_state::error::ErrorCode::Timeout => MutationStatus::Uncertain,
+            _ => MutationStatus::Failed,
+        };
+        self.inspection_selection.status = status;
+        self.inspection_selection.error = Some(error);
         self.bump();
     }
 
@@ -593,6 +984,23 @@ impl SessionManagementStore {
         Some(self.prepare_session_model_read())
     }
 
+    /// Inspection-scope counterpart of [`Self::confirm_selection`]: apply the
+    /// receipt and open the inspected session's model-read generation in one
+    /// transaction so a passive read started while the selection was in flight
+    /// cannot overwrite the read-back.
+    pub(crate) fn confirm_inspection_selection(
+        &mut self,
+        selection: OpToken,
+        handle: &CommandHandle,
+    ) -> Option<OpToken> {
+        if !self.inspection_selection_fence.accepts(selection) {
+            return None;
+        }
+        self.apply_inspection_selection_receipt(selection, handle);
+        let target = self.inspection_target.clone()?;
+        Some(self.prepare_inspection_session_model_read(&target))
+    }
+
     pub(crate) fn fail_selection(&mut self, token: OpToken, error: AppError) {
         if !self.selection_fence.accepts(token) {
             return;
@@ -608,6 +1016,7 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn clear_stale(&mut self) {
+        let mut changed = false;
         if self.stale {
             self.stale = false;
             if self.selection.status == MutationStatus::Failed
@@ -617,12 +1026,33 @@ impl SessionManagementStore {
             {
                 self.selection = ModelSelectionView::default();
             }
+            changed = true;
+        }
+        if self.inspection_stale {
+            self.inspection_stale = false;
+            if self.inspection_selection.status == MutationStatus::Failed
+                && self
+                    .inspection_selection
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| {
+                        error.code == crate::app_state::error::ErrorCode::StaleCatalog
+                    })
+            {
+                self.inspection_selection = ModelSelectionView::default();
+            }
+            changed = true;
+        }
+        if changed {
             self.bump();
         }
     }
 
-    pub(crate) fn begin_create(&mut self) -> OpToken {
+    pub(crate) fn begin_create(&mut self, host_id: &str) -> OpToken {
+        self.create_host_id = host_id.to_owned();
+        self.retained_mutation = None;
         let token = self.create_fence.begin();
+        self.create_pending = Some((token, host_id.to_owned()));
         self.create = CreateSessionView {
             status: MutationStatus::Submitting,
             ..CreateSessionView::default()
@@ -632,14 +1062,41 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn apply_create(&mut self, token: OpToken, handle: &CommandHandle) {
+        // Only the current pending create may project or retain. A newer
+        // create supersedes this token (fully ignored); a scope change leaves
+        // the pending entry intact so its result is still retained under the
+        // Host captured when it began.
+        let host_id = if let Some((pending, host_id)) = &self.create_pending {
+            if *pending != token {
+                return;
+            }
+            host_id.clone()
+        } else if self.create_fence.accepts(token) {
+            // A repeated completion for the just-finished create.
+            self.create_host_id.clone()
+        } else {
+            return;
+        };
+        self.create_pending = None;
+        let receipt = handle.lifecycle_receipt.as_ref();
+        let confirmed_session_id = confirmed_session_id(receipt);
+        let has_identity = confirmed_session_id.is_some();
+        let retained_changed = if let Some(session_id) = confirmed_session_id {
+            self.retained_mutation = Some(AppRetainedMutation {
+                kind: "create".to_owned(),
+                host_id,
+                session_id,
+            });
+            true
+        } else {
+            false
+        };
         if !self.create_fence.accepts(token) {
+            if retained_changed {
+                self.bump();
+            }
             return;
         }
-        let receipt = handle.lifecycle_receipt.as_ref();
-        let has_identity = receipt.is_some_and(|receipt| {
-            !receipt.session_id.is_empty()
-                && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
-        });
         let session_id = receipt
             .map(|receipt| receipt.session_id.clone())
             .filter(|id| !id.is_empty());
@@ -661,6 +1118,13 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn fail_create(&mut self, token: OpToken, error: AppError) {
+        if self
+            .create_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == token)
+        {
+            self.create_pending = None;
+        }
         if !self.create_fence.accepts(token) {
             return;
         }
@@ -673,8 +1137,11 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn begin_fork(&mut self) -> OpToken {
+    pub(crate) fn begin_fork(&mut self, host_id: &str) -> OpToken {
+        self.fork_host_id = host_id.to_owned();
+        self.retained_mutation = None;
         let token = self.fork_fence.begin();
+        self.fork_pending = Some((token, host_id.to_owned()));
         self.fork = ForkSessionView {
             status: MutationStatus::Submitting,
             ..ForkSessionView::default()
@@ -684,14 +1151,39 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn apply_fork(&mut self, token: OpToken, outcome: &ForkOutcome) -> bool {
+        // Same per-operation ownership as create: the Host captured when this
+        // fork began belongs to its retention, and a newer fork supersedes it
+        // completely. A scope change only fences the scoped display.
+        let host_id = if let Some((pending, host_id)) = &self.fork_pending {
+            if *pending != token {
+                return false;
+            }
+            host_id.clone()
+        } else if self.fork_fence.accepts(token) {
+            self.fork_host_id.clone()
+        } else {
+            return false;
+        };
+        self.fork_pending = None;
+        let receipt = outcome.handle.lifecycle_receipt.as_ref();
+        let confirmed_session_id = confirmed_session_id(receipt);
+        let created = confirmed_session_id.is_some();
+        let retained_changed = if let Some(session_id) = confirmed_session_id {
+            self.retained_mutation = Some(AppRetainedMutation {
+                kind: "fork".to_owned(),
+                host_id,
+                session_id,
+            });
+            true
+        } else {
+            false
+        };
         if !self.fork_fence.accepts(token) {
+            if retained_changed {
+                self.bump();
+            }
             return false;
         }
-        let receipt = outcome.handle.lifecycle_receipt.as_ref();
-        let created = receipt.is_some_and(|receipt| {
-            !receipt.session_id.is_empty()
-                && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
-        });
         self.fork = ForkSessionView {
             status: lifecycle_status(outcome.handle.status, receipt),
             child_session_id: created
@@ -741,6 +1233,13 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn fail_fork(&mut self, token: OpToken, error: AppError) {
+        if self
+            .fork_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == token)
+        {
+            self.fork_pending = None;
+        }
         if !self.fork_fence.accepts(token) {
             return;
         }
@@ -751,6 +1250,16 @@ impl SessionManagementStore {
         };
         self.bump();
     }
+}
+
+/// The session identity a lifecycle receipt confirms as created.
+fn confirmed_session_id(receipt: Option<&LifecycleReceipt>) -> Option<String> {
+    receipt
+        .filter(|receipt| {
+            !receipt.session_id.is_empty()
+                && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
+        })
+        .map(|receipt| receipt.session_id.clone())
 }
 
 /// Project the operation outcome, not only the command transport status.
@@ -844,7 +1353,7 @@ mod tests {
     fn a_scope_change_clears_a_previous_create_result() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", None);
-        let create_gen = store.begin_create();
+        let create_gen = store.begin_create("host");
         store.apply_create(
             create_gen,
             &handle(
@@ -861,6 +1370,253 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.create.status, MutationStatus::Idle);
         assert!(snapshot.create.session_id.is_none());
+    }
+
+    #[test]
+    fn retained_create_survives_a_scope_change() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        let create_gen = store.begin_create("host-a");
+        store.set_scope("host-b", Some("s2"));
+        store.apply_create(
+            create_gen,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "created-on-a", false)),
+            ),
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.host_id, "host-b");
+        assert_eq!(snapshot.create.status, MutationStatus::Idle);
+        assert!(snapshot.create.session_id.is_none());
+        let retained = snapshot.retained_mutation.expect("retained create");
+        assert_eq!(retained.kind, "create");
+        assert_eq!(retained.host_id, "host-a");
+        assert_eq!(retained.session_id, "created-on-a");
+    }
+
+    #[test]
+    fn retained_fork_survives_a_scope_change() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("parent"));
+        let fork_gen = store.begin_fork("host-a");
+        store.set_scope("host-b", Some("s2"));
+        assert!(!store.apply_fork(
+            fork_gen,
+            &ForkOutcome {
+                handle: handle(
+                    OnlineStatus::Succeeded,
+                    Some(receipt("READY", "child-on-a", false)),
+                ),
+                working_directory: Some("/work".into()),
+                working_directory_error: None,
+            },
+        ));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.host_id, "host-b");
+        assert_eq!(snapshot.fork.status, MutationStatus::Idle);
+        assert!(snapshot.fork.child_session_id.is_none());
+        let retained = snapshot.retained_mutation.expect("retained fork");
+        assert_eq!(retained.kind, "fork");
+        assert_eq!(retained.host_id, "host-a");
+        assert_eq!(retained.session_id, "child-on-a");
+    }
+
+    #[test]
+    fn a_superseded_create_cannot_retain_under_the_new_host() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        let first = store.begin_create("host-a");
+        store.set_scope("host-b", Some("s2"));
+        let second = store.begin_create("host-b");
+
+        store.apply_create(
+            first,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "created-on-a", false)),
+            ),
+        );
+        assert!(
+            store.snapshot().retained_mutation.is_none(),
+            "a superseded create must not retain its result under the newer Host"
+        );
+
+        store.apply_create(
+            second,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "created-on-b", false)),
+            ),
+        );
+        let retained = store
+            .snapshot()
+            .retained_mutation
+            .expect("the current create is retained");
+        assert_eq!(retained.kind, "create");
+        assert_eq!(retained.host_id, "host-b");
+        assert_eq!(retained.session_id, "created-on-b");
+    }
+
+    #[test]
+    fn a_superseded_fork_cannot_retain_under_the_new_host() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        let first = store.begin_fork("host-a");
+        store.set_scope("host-b", Some("s2"));
+        let second = store.begin_fork("host-b");
+
+        assert!(!store.apply_fork(
+            first,
+            &ForkOutcome {
+                handle: handle(
+                    OnlineStatus::Succeeded,
+                    Some(receipt("READY", "child-on-a", false)),
+                ),
+                working_directory: Some("/work".into()),
+                working_directory_error: None,
+            },
+        ));
+        assert!(
+            store.snapshot().retained_mutation.is_none(),
+            "a superseded fork must not retain its result under the newer Host"
+        );
+
+        assert!(store.apply_fork(
+            second,
+            &ForkOutcome {
+                handle: handle(
+                    OnlineStatus::Succeeded,
+                    Some(receipt("READY", "child-on-b", false)),
+                ),
+                working_directory: Some("/work".into()),
+                working_directory_error: None,
+            },
+        ));
+        let retained = store
+            .snapshot()
+            .retained_mutation
+            .expect("the current fork is retained");
+        assert_eq!(retained.kind, "fork");
+        assert_eq!(retained.host_id, "host-b");
+        assert_eq!(retained.session_id, "child-on-b");
+    }
+
+    #[test]
+    fn a_later_successful_create_replaces_the_retained_result() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        let first = store.begin_create("host-a");
+        store.apply_create(
+            first,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "first", false)),
+            ),
+        );
+        assert_eq!(
+            store
+                .snapshot()
+                .retained_mutation
+                .expect("first retained")
+                .session_id,
+            "first"
+        );
+
+        let second = store.begin_create("host-a");
+        assert!(store.snapshot().retained_mutation.is_none());
+        store.apply_create(
+            second,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "second", false)),
+            ),
+        );
+        let retained = store.snapshot().retained_mutation.expect("second retained");
+        assert_eq!(retained.kind, "create");
+        assert_eq!(retained.host_id, "host-a");
+        assert_eq!(retained.session_id, "second");
+    }
+
+    #[test]
+    fn identity_reset_clears_the_retained_mutation() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        let create_gen = store.begin_create("host-a");
+        store.apply_create(
+            create_gen,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "created", false)),
+            ),
+        );
+        assert!(store.snapshot().retained_mutation.is_some());
+
+        store.reset_identity();
+        let snapshot = store.snapshot();
+        assert!(snapshot.retained_mutation.is_none());
+        assert_eq!(snapshot.create.status, MutationStatus::Idle);
+    }
+
+    #[test]
+    fn removing_the_retained_host_clears_the_mutation() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host-a", Some("s1"));
+        let create_gen = store.begin_create("host-a");
+        store.apply_create(
+            create_gen,
+            &handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "created", false)),
+            ),
+        );
+
+        store.clear_hosts(&["host-b".to_owned()]);
+        assert!(store.snapshot().retained_mutation.is_some());
+        store.clear_hosts(&["host-a".to_owned()]);
+        assert!(store.snapshot().retained_mutation.is_none());
+    }
+
+    #[test]
+    fn inspection_slot_survives_scope_changes_and_unrelated_host_removal() {
+        let mut store = SessionManagementStore::default();
+        let inspected = SessionRef::new("host-b", "s1");
+        store.set_scope("host-a", Some("active"));
+        let details = store.begin_details(&inspected);
+        store.apply_details(details, detail("host-b", "s1"));
+        assert_eq!(
+            store
+                .snapshot()
+                .inspection
+                .expect("inspection")
+                .details
+                .expect("details")
+                .session_id,
+            "s1"
+        );
+
+        store.set_scope("host-a", Some("active-2"));
+        assert!(
+            store.snapshot().inspection.is_some(),
+            "an active scope change must not clear the inspection slot"
+        );
+
+        store.clear_hosts(&["host-a".to_owned()]);
+        let snapshot = store.snapshot();
+        assert!(snapshot.session.is_none());
+        assert_eq!(
+            snapshot
+                .inspection
+                .expect("inspection on another Host")
+                .session,
+            inspected
+        );
+        assert!(snapshot.details.is_some());
+
+        store.clear_hosts(&["host-b".to_owned()]);
+        let snapshot = store.snapshot();
+        assert!(snapshot.inspection.is_none());
+        assert!(snapshot.details.is_none());
     }
 
     #[test]
@@ -982,7 +1738,7 @@ mod tests {
     #[test]
     fn create_requires_a_confirmed_lifecycle_identity() {
         let mut store = SessionManagementStore::default();
-        let create_gen = store.begin_create();
+        let create_gen = store.begin_create("host");
         store.apply_create(
             create_gen,
             &handle(
@@ -994,7 +1750,7 @@ mod tests {
         assert_eq!(snapshot.create.status, MutationStatus::Confirmed);
         assert_eq!(snapshot.create.session_id.as_deref(), Some("new-session"));
 
-        let create_gen = store.begin_create();
+        let create_gen = store.begin_create("host");
         store.apply_create(
             create_gen,
             &handle(OnlineStatus::Succeeded, Some(receipt("FAILED", "", false))),
@@ -1008,7 +1764,7 @@ mod tests {
     #[test]
     fn failed_create_carries_retryability() {
         let mut store = SessionManagementStore::default();
-        let create_gen = store.begin_create();
+        let create_gen = store.begin_create("host");
         store.fail_create(create_gen, AppError::from_code("host_offline"));
         let snapshot = store.snapshot();
         assert_eq!(snapshot.create.status, MutationStatus::Failed);
@@ -1019,12 +1775,19 @@ mod tests {
     #[test]
     fn details_agents_and_create_support_keep_independent_load_states() {
         let mut store = SessionManagementStore::default();
-        let details_gen = store.begin_details(&SessionRef::new("host", "s1"));
+        let inspected = SessionRef::new("host", "s1");
+        let details_gen = store.begin_details(&inspected);
         store.fail_details(details_gen, AppError::from_code("host_offline"));
         let snapshot = store.snapshot();
         assert_eq!(snapshot.details_status, LoadStatus::Failed);
         assert!(snapshot.details.is_none());
-        assert_eq!(snapshot.host_id, "host");
+        assert_eq!(
+            snapshot.host_id, "",
+            "details inspection must not bind the active management scope"
+        );
+        let inspection = snapshot.inspection.expect("inspection projection");
+        assert_eq!(inspection.session, inspected);
+        assert_eq!(inspection.details_status, LoadStatus::Failed);
 
         let agents = store.begin_agents("host");
         store.fail_agents(agents, "host", AppError::from_code("unavailable"));
@@ -1069,6 +1832,7 @@ mod tests {
         let model_a = store.begin_session_model();
         let details_a = store.begin_details(&SessionRef::new("host", "a"));
         store.set_scope("host", Some("b"));
+        let _details_b = store.begin_details(&SessionRef::new("host", "b"));
 
         // Late failures from the previous scope must be ignored too.
         store.fail_catalog(cat_a, AppError::from_code("timeout"));
@@ -1077,7 +1841,7 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
         assert_eq!(snapshot.session_model_status, LoadStatus::Idle);
-        assert_eq!(snapshot.details_status, LoadStatus::Idle);
+        assert_eq!(snapshot.details_status, LoadStatus::Loading);
 
         // Even after the new scope starts its own reads, the previous scope's
         // late success or failure must not overwrite the active request.
@@ -1264,7 +2028,7 @@ mod tests {
     fn a_failed_child_read_keeps_the_confirmed_fork() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("parent"));
-        let fork_gen = store.begin_fork();
+        let fork_gen = store.begin_fork("host");
         assert!(store.apply_fork(
             fork_gen,
             &ForkOutcome {
@@ -1441,7 +2205,7 @@ mod tests {
     fn fork_failure_and_unknown_dispositions_are_not_confirmed() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("parent"));
-        let fork_gen = store.begin_fork();
+        let fork_gen = store.begin_fork("host");
         let mut failed = receipt("FAILED", "", false);
         failed.operation = "fork".into();
         failed.reason_code = Some("SOURCE_NO_COMPLETE_TURN".into());
@@ -1458,7 +2222,7 @@ mod tests {
         assert!(snapshot.fork.child_session_id.is_none());
         assert!(snapshot.fork.error.is_some());
 
-        let fork_gen = store.begin_fork();
+        let fork_gen = store.begin_fork("host");
         let mut unknown = receipt("UNKNOWN", "", true);
         unknown.operation = "fork".into();
         unknown.reconcile_mode = Some("PARENT_SESSION_ID".into());
@@ -1477,7 +2241,7 @@ mod tests {
     fn fork_reports_child_and_directory_errors_separately() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("parent"));
-        let fork_gen = store.begin_fork();
+        let fork_gen = store.begin_fork("host");
         assert!(store.apply_fork(
             fork_gen,
             &ForkOutcome {
@@ -1523,8 +2287,8 @@ mod tests {
         let mut store = SessionManagementStore::default();
         store.set_scope("host-a", Some("s1"));
         let sel_a = store.begin_selection(&choice(), true);
-        let create_a = store.begin_create();
-        let fork_a = store.begin_fork();
+        let create_a = store.begin_create("host-a");
+        let fork_a = store.begin_fork("host-a");
 
         store.set_scope("host-b", Some("s2"));
 
