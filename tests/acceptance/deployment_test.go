@@ -144,8 +144,11 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 				return
 			default:
 			}
-			state, _ := poller.readRequestWSWithin(t, s.hostID, device, requestID, 2*time.Second)
-			_ = state
+			// The shutdown under test closes this connection; that teardown is the
+			// poll loop's stop condition, not a failure.
+			if _, _, err := poller.readRequestTolerant(t, s.hostID, device, requestID, 2*time.Second); err != nil {
+				return
+			}
 			time.Sleep(50 * time.Millisecond)
 		}
 	}()

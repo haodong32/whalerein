@@ -213,14 +213,12 @@ def measure(project, runner):
     if not probe.ok:
         result.error = "cargo llvm-cov is unavailable: " + (probe.tail(300) or "unknown error")
         return result
-    # On Windows the Hub App rustc invocation can exceed the command-line
-    # limit. Cargo then passes a response file whose crate name the LLVM
-    # wrapper cannot see. Apply instrumentation through RUSTFLAGS instead.
-    flags = (
-        ["--no-rustc-wrapper"]
-        if sys.platform == "win32" and project.name == "whalerein-hub-app"
-        else []
-    )
+    # On Windows a large rustc invocation (the Hub App, the math/typst stack)
+    # can exceed the command-line limit. Cargo then passes a response file
+    # whose crate name the LLVM wrapper cannot see. Apply instrumentation
+    # through RUSTFLAGS for every package instead of naming the crates that
+    # happen to cross the limit today.
+    flags = ["--no-rustc-wrapper"] if sys.platform == "win32" else []
     # llvm-cov scans its build directory for executables. A fresh directory
     # keeps cached binaries and other Cargo configurations out of the report.
     with tempfile.TemporaryDirectory(prefix="whalerein-rust-cover-") as target:

@@ -28,6 +28,7 @@ fn bare_invocation(config: &Path) -> Command {
 }
 
 fn invocation(config: &Path) -> Command {
+    #[allow(unused_mut)] // Only the Unix path appends the isolated secrets directory.
     let mut command = bare_invocation(config);
     #[cfg(unix)]
     if let Some(dir) = config.parent() {

@@ -525,7 +525,7 @@ fn code_block(document: &str, heading: &str, language: &str) -> String {
 }
 
 fn hex_decode(text: &str) -> Vec<u8> {
-    assert!(text.len() % 2 == 0, "hex length");
+    assert!(text.len().is_multiple_of(2), "hex length");
     (0..text.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex"))

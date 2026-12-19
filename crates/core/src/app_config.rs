@@ -854,14 +854,11 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
             .find(|instance| instance.id == "standalone")
             .unwrap();
         assert!(
-            standalone
-                .data_dir
-                .ends_with("client/instances/standalone/data"),
+            Path::new(&standalone.data_dir).ends_with("client/instances/standalone/data"),
             "{:?}",
             standalone
         );
-        assert!(standalone
-            .config_path
+        assert!(Path::new(&standalone.config_path)
             .ends_with("client/instances/standalone/instance.toml"));
         assert!(Path::new(&view.path).is_file());
         let active = view.active_instance().unwrap();
@@ -1025,7 +1022,7 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
             .unwrap();
         assert!(standalone.has_standalone_ca);
         let ca_path = standalone.standalone_ca_path.as_deref().unwrap();
-        assert!(ca_path.ends_with("client/instances/standalone/ca.pem"));
+        assert!(Path::new(ca_path).ends_with("client/instances/standalone/ca.pem"));
         assert_eq!(fs::read_to_string(ca_path).unwrap(), VALID_PEM);
         let materialized = fs::read_to_string(
             root.path()

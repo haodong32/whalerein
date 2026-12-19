@@ -29,6 +29,10 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 /// tests that create, read and delete the same service can still race on the
 /// delete-between-clear-and-load window. Holding this lock for the whole test
 /// keeps the assertions deterministic without changing product behaviour.
+///
+/// Every caller is gated on macOS: Linux and Windows never take this lock, so
+/// the helper must not exist there or `clippy -D warnings` reports dead code.
+#[cfg(target_os = "macos")]
 pub(crate) fn keychain_lock() -> std::sync::MutexGuard<'static, ()> {
     static KEYCHAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     KEYCHAIN

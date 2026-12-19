@@ -40,6 +40,11 @@ func TestHostReadyFromSupersededConnectionIsIgnored(t *testing.T) {
 
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 	first := dial(t, url, "host:h:host-credential")
+	// Connection ids follow the accept order and HostConnection treats the
+	// highest id as current, so the first connection must be admitted before
+	// the second dial. Two racing handshakes could otherwise give the earlier
+	// dial the higher id and make this test assert the opposite fence.
+	waitConnections(t, server, 1)
 	second := dial(t, url, "host:h:host-credential")
 	waitConnections(t, server, 2)
 
