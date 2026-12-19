@@ -9,7 +9,7 @@ use whalerein_proto::{
 use super::{HandshakePhase, Runtime};
 use crate::access::{transport, AccessClient};
 use crate::api::{Cancellation, CoreError, CoreResult, OnlineStatus};
-use crate::connection::HostConnection;
+use crate::connection::{HostConnection, QueryPolicy};
 use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
 use crate::pairing::{default_capabilities, PROTOCOL_VERSION};
 use crate::security::{channel_prologue, SecureChannel, StaticIdentity};
@@ -562,7 +562,9 @@ async fn send_handshake(
             ));
         }
     };
-    let result = connection.query(&request, &Cancellation::new()).await?;
+    let result = connection
+        .query(&request, &Cancellation::new(), QueryPolicy::CallerDeadline)
+        .await?;
     transport::validate_host_result_representation(&result).map_err(CoreError::from)?;
     if result.request_id != request.request_id
         || result.host_id != host_id

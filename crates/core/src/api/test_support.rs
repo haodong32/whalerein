@@ -7,7 +7,9 @@
 pub use whalerein_proto as wire;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::pairing::{default_capabilities, PROTOCOL_VERSION};
 use crate::security::{
@@ -55,6 +57,190 @@ impl MockResponse {
             status,
             body: Vec::new(),
             delay_ms: 0,
+        }
+    }
+}
+
+/// A minimal scripted WebSocket peer for transport recovery tests. It accepts
+/// reconnect cycles, can ignore a fixed number of queries, can delay replies,
+/// and can drop the connection on the next command-lane publish.
+pub struct ScriptedWsServer {
+    url: String,
+    shared: Arc<ScriptedWsShared>,
+}
+
+struct ScriptedWsShared {
+    connections: AtomicU64,
+    ignore_queries: AtomicUsize,
+    query_delay_ms: AtomicU64,
+    close_on_command: AtomicBool,
+    seen_queries: AtomicUsize,
+    next_message_id: AtomicU64,
+}
+
+impl ScriptedWsServer {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            whalerein_endpoint::WS_PATH
+        );
+        let shared = Arc::new(ScriptedWsShared {
+            connections: AtomicU64::new(0),
+            ignore_queries: AtomicUsize::new(0),
+            query_delay_ms: AtomicU64::new(0),
+            close_on_command: AtomicBool::new(false),
+            seen_queries: AtomicUsize::new(0),
+            next_message_id: AtomicU64::new(1),
+        });
+        let accept = shared.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let shared = accept.clone();
+                tokio::spawn(async move {
+                    serve_scripted_ws(shared, stream).await;
+                });
+            }
+        });
+        Self { url, shared }
+    }
+
+    pub fn url(&self) -> String {
+        self.url.clone()
+    }
+
+    /// Accepted WebSocket connections, cumulative.
+    pub fn connections(&self) -> u64 {
+        self.shared.connections.load(Ordering::SeqCst)
+    }
+
+    /// Query publications received, including ignored ones.
+    pub fn seen_queries(&self) -> usize {
+        self.shared.seen_queries.load(Ordering::SeqCst)
+    }
+
+    /// Ignore the next `count` query publications.
+    pub fn ignore_queries(&self, count: usize) {
+        self.shared.ignore_queries.store(count, Ordering::SeqCst);
+    }
+
+    /// Delay every query reply by `delay`.
+    pub fn query_delay(&self, delay: Duration) {
+        self.shared
+            .query_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Close the connection when it receives the next command-lane publish.
+    pub fn close_on_command(&self) {
+        self.shared.close_on_command.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn serve_scripted_ws(shared: Arc<ScriptedWsShared>, stream: tokio::net::TcpStream) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let socket = accept_ws_socket(stream).await;
+    let (mut sink, mut incoming) = socket.split();
+    let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = outgoing_rx.recv().await {
+            if sink.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    shared.connections.fetch_add(1, Ordering::SeqCst);
+    while let Some(message) = incoming.next().await {
+        match message {
+            Ok(WsMessage::Binary(bytes)) => {
+                let Ok(frame) = crate::access::ws::Frame::decode(&bytes) else {
+                    break;
+                };
+                match frame.kind {
+                    Some(crate::access::ws::FrameType::Publish)
+                        if frame.channel.ends_with("/query") =>
+                    {
+                        shared.seen_queries.fetch_add(1, Ordering::SeqCst);
+                        let ignored = take_one(&shared.ignore_queries);
+                        if ignored {
+                            continue;
+                        }
+                        let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
+                            continue;
+                        };
+                        let delay =
+                            Duration::from_millis(shared.query_delay_ms.load(Ordering::SeqCst));
+                        let reply_channel =
+                            frame.channel.trim_end_matches("/query").to_owned() + "/reply";
+                        let correlation = frame.correlation.clone();
+                        let result = whalerein_proto::HostResult {
+                            request_id: request.request_id.clone(),
+                            host_id: request.host_id.clone(),
+                            device_id: request.device_id.clone(),
+                            status: OnlineStatus::Succeeded as i32,
+                            command_id: request.command_id.clone(),
+                            channel_id: request.channel_id.clone(),
+                            relay_version: crate::access::transport::RELAY_EPOCH_V6,
+                            ..Default::default()
+                        };
+                        let shared = shared.clone();
+                        let outgoing = outgoing.clone();
+                        tokio::spawn(async move {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let message_id =
+                                shared.next_message_id.fetch_add(1, Ordering::SeqCst).max(1);
+                            let reply = crate::access::ws::Frame {
+                                kind: Some(crate::access::ws::FrameType::Deliver),
+                                flags: crate::access::ws::FLAG_RELIABLE,
+                                message_id,
+                                channel: reply_channel,
+                                correlation,
+                                body: result.encode_to_vec(),
+                                ..Default::default()
+                            };
+                            if let Ok(bytes) = reply.encode() {
+                                let _ = outgoing.send(WsMessage::Binary(bytes.into()));
+                            }
+                        });
+                    }
+                    Some(crate::access::ws::FrameType::Publish)
+                        if frame.channel.ends_with("/command")
+                            && shared.close_on_command.swap(false, Ordering::SeqCst) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(WsMessage::Ping(payload)) => {
+                if outgoing.send(WsMessage::Pong(payload)).is_err() {
+                    break;
+                }
+            }
+            Ok(WsMessage::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    writer.abort();
+}
+
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current == 0 {
+            return false;
+        }
+        match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(next) => current = next,
         }
     }
 }

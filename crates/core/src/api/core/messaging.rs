@@ -785,15 +785,17 @@ impl Core {
                 "command belongs to a different confirmed Host identity".into(),
             ));
         }
-        let _access = self.access_client().await?;
-        let lane = self
-            .connections
-            .running(&pending.host_id)
-            .and_then(|connection| connection.request_lane());
-        let read = match lane {
-            Some(lane) => lane.read(&pending.request_id).await,
+        let access = self.access_client().await?;
+        let read = match self.connections.running(&pending.host_id) {
+            Some(connection) => {
+                let deadline = tokio::time::Instant::now() + access.request_timeout();
+                match connection.wait_request_lane(deadline).await {
+                    Ok(lane) => lane.read(&pending.request_id).await,
+                    Err(error) => Err(error),
+                }
+            }
             #[cfg(any(test, feature = "test-support"))]
-            None => _access.get_request(&pending.request_id).await,
+            None => access.get_request(&pending.request_id).await,
             #[cfg(not(any(test, feature = "test-support")))]
             None => Err(crate::access::http::AccessError::transport(
                 "the host request lane is not ready",

@@ -523,3 +523,50 @@ async fn production_request_lane_waits_for_a_reconnecting_generation() {
         "lane acquisition must wait for the next generation instead of failing fast"
     );
 }
+
+#[tokio::test]
+async fn a_safe_read_retries_on_the_generation_after_a_missed_reply_budget() {
+    let server = crate::api::test_support::ScriptedWsServer::start().await;
+    server.ignore_queries(1);
+    let settings = crate::access::WsSettings::parse(&server.url()).expect("settings");
+    let connection = crate::connection::test_connection(settings, "host-1", "device-1", "token");
+    connection
+        .wait_ready(&crate::api::Cancellation::new())
+        .await
+        .expect("ready");
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:9").unwrap(), None).unwrap());
+    let cache = Arc::new(Cache::open_in_memory([7u8; 32]).unwrap());
+    let service = CommandService::new(access, cache);
+    let request = HostRequest {
+        request_id: "read-1".into(),
+        host_id: "host-1".into(),
+        device_id: "device-1".into(),
+        channel_id: "chan-1".into(),
+        expires_at_unix_ms: now_unix_ms() + 30_000,
+        relay_version: crate::access::transport::RELAY_EPOCH_V6,
+        kind: RequestKind::Query as i32,
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let result = service
+        .query_lane(
+            &connection,
+            &request,
+            true,
+            QueryPolicy::Read {
+                attempt_budget: Duration::from_millis(100),
+            },
+        )
+        .await
+        .expect("the safe read recovers on the replacement generation");
+    assert_eq!(result.request_id, "read-1");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.connections() < 2 {
+        assert!(Instant::now() < deadline, "the connection did not recycle");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.seen_queries(), 2);
+}

@@ -1228,3 +1228,17 @@ fn a_quota_blocked_read_is_transient_and_never_lost_authority() {
     assert!(read_is_transient(&AccessError::transport("down")));
     assert!(!CoreError::from(quota).device_authorization_lost());
 }
+
+#[test]
+fn only_wait_session_uses_the_caller_owned_deadline() {
+    assert_eq!(
+        query_policy(Some(Instant::now())),
+        QueryPolicy::CallerDeadline
+    );
+    assert_eq!(
+        query_policy(None),
+        QueryPolicy::Read {
+            attempt_budget: QUERY_ATTEMPT_BUDGET,
+        }
+    );
+}
