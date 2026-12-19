@@ -22,19 +22,65 @@ runs:
       env:
         IOS_MAJOR: ${{ inputs.ios-major }}
       run: |
-        udid=$(xcrun simctl list devices available --json | python3 -c '
-        import json, os, sys
-        major = os.environ["IOS_MAJOR"]
-        devices = json.load(sys.stdin)["devices"]
-        for runtime in sorted(devices, reverse=True):
-            version = runtime.rsplit(".iOS-", 1)[-1]
-            parts = version.split("-")
-            if major and (parts[0] != major or not all(part.isdecimal() for part in parts)):
+        set -euo pipefail
+        # A runtime identifier carries an optional device suffix
+        # (`...SimRuntime.iOS-27-2-iPhone19-4` next to `...SimRuntime.iOS-27-2`),
+        # so compare parsed version components instead of splitting the string,
+        # and prefer the canonical runtime so a hardware-variant device set
+        # cannot replace the standard iPhone.
+        # A missing runtime must name what the runner does carry: the job cannot
+        # fix a lane that pins an iOS major the image does not install.
+        inventory="$(mktemp)"
+        trap 'rm -f "${inventory}"' EXIT
+        xcrun simctl list devices available --json >"${inventory}"
+        INVENTORY="${inventory}" python3 - <<'PY'
+        import json
+        import os
+        import re
+        import sys
+
+        major = os.environ.get("IOS_MAJOR", "").strip()
+        with open(os.environ["INVENTORY"], encoding="utf-8") as handle:
+            inventory = json.load(handle)["devices"]
+        runtimes = {}
+        for runtime, group in inventory.items():
+            match = re.search(r"\.iOS-(\d+)(?:-(\d+))?", runtime)
+            if not match:
                 continue
-            for device in devices[runtime]:
+            version = tuple(int(part) for part in match.groups(default="0"))
+            variant = bool(runtime[match.end() :])
+            runtimes.setdefault((version, variant), []).extend(group)
+
+        def describe():
+            if not runtimes:
+                return "the runner reports no iOS simulator runtime"
+            versions = {}
+            for (version, _variant), devices in runtimes.items():
+                available = sum(1 for device in devices if device.get("isAvailable"))
+                versions[version] = versions.get(version, 0) + available
+            return "available runtimes: " + ", ".join(
+                f"iOS {'.'.join(str(part) for part in version)} ({available} available)"
+                for version, available in sorted(versions.items(), reverse=True)
+            )
+
+        candidates = []
+        for version, _variant in sorted(runtimes, key=lambda key: (key[0], not key[1]), reverse=True):
+            if major and str(version[0]) != major:
+                continue
+            for device in runtimes[(version, _variant)]:
                 if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
-                    print(device["udid"])
-                    raise SystemExit
-        raise SystemExit("no available iPhone simulator" + (f" for iOS {major}" if major else ""))
-        ')
-        echo "udid=$udid" >> "$GITHUB_OUTPUT"
+                    candidates.append((version, device))
+
+        if not candidates:
+            wanted = f" for iOS {major}" if major else ""
+            print(f"::error::no available iPhone simulator{wanted}; {describe()}")
+            raise SystemExit(1)
+
+        version, device = candidates[0]
+        print(
+            f"Selected {device['name']} on iOS {'.'.join(str(part) for part in version)} "
+            f"({device['udid']})"
+        )
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+            handle.write(f"udid={device['udid']}\n")
+        PY

@@ -2,8 +2,16 @@ name: iOS
 
 # Every PR revision reports the required iOS gate. A PR that touches iOS
 # sources runs the unit plan, which also compiles the Release configuration for
-# the surface scan; the UI shards and the iOS 18 unit job run on the run-full-ci
-# label event, main, merge queue, nightly or dispatch.
+# the surface scan; one that only touches the XCFramework inputs rebuilds the
+# simulator bindings instead. The UI shards and the iOS 18 unit job run on the
+# run-full-ci label event, main, merge queue, nightly or dispatch.
+#
+# `tools/repo` pins the image, Xcode and simulator runtime of the native
+# matrix. The bindings job mirrors the primary lane, and a test keeps the two in
+# step. The account runs at most five concurrent macOS jobs across all its
+# repositories, and one unit job holds a slot for roughly forty minutes, so
+# several branches pushing at once queue behind each other regardless of the
+# image.
 
 on:
   # No path filter: the `iOS gate` check is required on main, so every PR
@@ -62,6 +70,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       build: ${{ steps.diff.outputs.build }}
+      bindings: ${{ steps.diff.outputs.bindings }}
       integration: ${{ steps.diff.outputs.integration }}
       matrix: ${{ steps.diff.outputs.matrix }}
     steps:
@@ -82,7 +91,8 @@ jobs:
           set -euo pipefail
           # The helper owns the path filter, matrix selection and the
           # scheduled/manual stack integration decision, including the unit
-          # plan a pull request runs so the Release configuration is compiled.
+          # plan a pull request runs for app-owned changes and the simulator
+          # bindings it rebuilds for the XCFramework inputs.
           python3 tools/repo/src/repo/ci.py ios-plan \
             --event "${EVENT:-}" \
             --action "${ACTION:-}" \
@@ -95,11 +105,11 @@ jobs:
     name: iOS native verification (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ${{ matrix.runner || 'xcode-27' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      XCODE_VERSION: ${{ matrix.xcode || '27.2' }}
-      DEVELOPER_DIR: ${{ format('/Applications/Xcode_{0}.app/Contents/Developer', matrix.xcode || '27.2') }}
+      XCODE_VERSION: ${{ matrix.xcode }}
+      DEVELOPER_DIR: ${{ format('/Applications/Xcode_{0}.app/Contents/Developer', matrix.xcode) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
@@ -110,7 +120,22 @@ jobs:
           lfs: true
 
       - name: Verify the Xcode version
-        run: xcodebuild -version
+        run: |
+          set -euo pipefail
+          # A lane pins one image/Xcode pair, so a mismatch means the workflow
+          # and the runner image drifted: fail with the inventory instead of
+          # letting xcodebuild report a missing SDK far from the cause.
+          if [[ ! -d "${DEVELOPER_DIR}" ]]; then
+            echo "Xcode ${XCODE_VERSION} is not installed at ${DEVELOPER_DIR}." >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null >&2 || true
+            exit 1
+          fi
+          xcodebuild -version
+          reported="$(xcodebuild -version | sed -n 's/^Xcode //p' | head -n 1)"
+          if [[ "${reported}" != "${XCODE_VERSION}" ]]; then
+            echo "Expected Xcode ${XCODE_VERSION}, the runner reports ${reported}." >&2
+            exit 1
+          fi
 
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -129,16 +154,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .data/ios-build/source/target
-          key: rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          # No revision in the key: the job restores the same target directory
+          # and lets Cargo rebuild what changed, instead of uploading a fresh
+          # multi-gigabyte cache on every revision.
+          key: rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
             rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Select an available iPhone simulator
         id: simulator
         uses: ./.github/actions/select-ios-simulator
         with:
-          ios-major: ${{ matrix.ios_major || '27' }}
+          ios-major: ${{ matrix.ios_major }}
 
       - name: Boot the iPhone simulator
         timeout-minutes: 8
@@ -194,12 +221,11 @@ jobs:
 
       - name: Verify the build-channel contract
         if: matrix.name == 'unit'
-        env:
-          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
         run: |
           set -euo pipefail
           # The channel contract is a build-settings check, so it runs against
-          # the same checkout the Release scan used.
+          # the same checkout the Release scan used. Keep the lane's
+          # DEVELOPER_DIR instead of hard-coding an Xcode path here.
           scan_root=apps/ios
           if [[ -d .data/ios-build/source/apps/ios/Vendor/WhaleReinMobile.xcframework ]]; then
             scan_root=.data/ios-build/source/apps/ios
@@ -219,6 +245,76 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
           retention-days: 7
+
+  bindings:
+    # The XCFramework inputs cannot introduce a Release-only Swift break, so a
+    # pull request that only touches them rebuilds the simulator bindings
+    # instead of the app plan. Anything app-owned takes the unit job above.
+    name: iOS simulator bindings
+    needs: changes
+    if: needs.changes.outputs.bindings == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      XCODE_VERSION: "27.2"
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify the Xcode version
+        run: |
+          set -euo pipefail
+          if [[ ! -d "${DEVELOPER_DIR}" ]]; then
+            echo "Xcode ${XCODE_VERSION} is not installed at ${DEVELOPER_DIR}." >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null >&2 || true
+            exit 1
+          fi
+          xcodebuild -version
+          reported="$(xcodebuild -version | sed -n 's/^Xcode //p' | head -n 1)"
+          if [[ "${reported}" != "${XCODE_VERSION}" ]]; then
+            echo "Expected Xcode ${XCODE_VERSION}, the runner reports ${reported}." >&2
+            exit 1
+          fi
+
+      - name: Set up Rust iOS targets
+        run: rustup target add aarch64-apple-ios-sim
+
+      - name: Install protoc for the bindings build
+        run: brew install protobuf
+
+      - name: Restore the simulator bindings cache
+        id: bindings-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/aarch64-apple-ios-sim
+            target/release
+          key: rust-ios-bindings-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            rust-ios-bindings-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Build the simulator XCFramework
+        env:
+          EFFECTIVE_PLATFORM_NAME: -iphonesimulator
+        run: |
+          set -euo pipefail
+          python3 apps/ios/scripts/prepare-bindings.py
+          echo "Built $(cat apps/ios/Vendor/revision.txt)"
+          test -f apps/ios/Vendor/WhaleReinMobile.xcframework/Info.plist
+
+      - name: Save the simulator bindings cache
+        if: steps.bindings-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/aarch64-apple-ios-sim
+            target/release
+          key: ${{ steps.bindings-cache.outputs.cache-primary-key }}
 
   integration:
     name: iOS stack integration
@@ -301,7 +397,7 @@ jobs:
   gate:
     name: iOS gate
     if: always() && !cancelled()
-    needs: [changes, native, integration, architecture]
+    needs: [changes, native, bindings, integration, architecture]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -310,6 +406,8 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           NATIVE_REQUIRED: ${{ needs.changes.outputs.build }}
           NATIVE_RESULT: ${{ needs.native.result }}
+          BINDINGS_REQUIRED: ${{ needs.changes.outputs.bindings }}
+          BINDINGS_RESULT: ${{ needs.bindings.result }}
           INTEGRATION_REQUIRED: ${{ needs.changes.outputs.integration }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           INTEGRATION_RUNNER: ${{ vars.WHALEREIN_IOS_STACK_RUNNER }}
@@ -321,6 +419,11 @@ jobs:
           case "$NATIVE_REQUIRED" in
             true) test "$NATIVE_RESULT" = success ;;
             false) test "$NATIVE_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
+          case "$BINDINGS_REQUIRED" in
+            true) test "$BINDINGS_RESULT" = success ;;
+            false) test "$BINDINGS_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
           case "$INTEGRATION_REQUIRED" in
