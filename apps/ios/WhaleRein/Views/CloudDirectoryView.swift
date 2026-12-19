@@ -40,8 +40,14 @@ struct CloudDirectoryView: View {
                 Button {
                     Task { await cloud.refreshDirectory() }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    if cloud.isRefreshingDirectory {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
+                .disabled(cloud.isRefreshingDirectory)
                 .accessibilityLabel(L10n.cloudRefresh.key)
                 .accessibilityIdentifier("cloud.refresh")
 

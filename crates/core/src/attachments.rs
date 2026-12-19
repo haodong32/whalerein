@@ -1579,6 +1579,9 @@ impl Core {
             None,
             Some(parts),
         );
+        if cancellation.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
 
         let committed = staging
             .commit(&target, request.overwrite)

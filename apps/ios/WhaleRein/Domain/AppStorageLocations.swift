@@ -111,4 +111,11 @@ enum AppStorageLocations {
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
+
+    /// One collision-free staging directory per opaque attachment reference.
+    /// Sanitizing or truncating the reference itself can map distinct refs to
+    /// one directory and let one download overwrite another.
+    static func attachmentSlot(for attachmentRef: String) -> String {
+        SHA256Digest.hex(Data(attachmentRef.utf8))
+    }
 }

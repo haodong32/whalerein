@@ -40,36 +40,42 @@ extension AppStateBridge {
     }
 
     func loadHosts() async {
-        guard hostsLoadStatus != .loading else { return }
+        if let task = hostsLoadTask {
+            await task.value
+            return
+        }
         hostsLoadStatus = .loading
-        do {
-            try await dispatch(.refreshShell)
-            refresh(.shell)
-            hostsLoadError = nil
-            hostsLoadStatus = .ready
-        } catch {
-            refresh(.shell)
-            if hosts.isEmpty {
-                hostsLoadError = error.appErrorCode
-                hostsLoadStatus = .failed
-            } else {
-                hostsLoadStatus = .ready
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.dispatch(.refreshShell)
+                self.refresh(.shell)
+                self.hostsLoadError = nil
+                self.hostsLoadStatus = .ready
+            } catch {
+                self.refresh(.shell)
+                self.hostsLoadError = error.appErrorCode
+                if self.hosts.isEmpty {
+                    self.hostsLoadStatus = .failed
+                } else {
+                    self.hostsLoadStatus = .ready
+                }
             }
         }
+        hostsLoadTask = task
+        await task.value
+        hostsLoadTask = nil
     }
 
-    func selectHost(_ hostId: String) {
-        guard hosts.contains(where: { $0.hostId == hostId }) else { return }
-        selectedHostId = hostId
-    }
-
-    /// Persist Core's default computer and re-project the shell.
-    func selectDefaultHost(_ hostId: String) async {
-        do {
-            try await dispatch(.selectDefaultHost(hostId: hostId))
-            refresh(.shell)
-        } catch {
-            lastErrorCode = (error as? FfiError)?.code ?? .internal
+    /// Persist Core's default computer and re-project the shell. Selection is
+    /// coalesced by the bridge so only the newest user intent surfaces an error.
+    @discardableResult
+    func selectDefaultHost(_ hostId: String) async -> AppErrorCode? {
+        switch await selectDefaultHostCoalesced(hostId) {
+        case .success, .superseded:
+            return nil
+        case .failure(let code):
+            return code
         }
     }
 
@@ -130,7 +136,7 @@ extension AppStateBridge {
         let task = Task { [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
-            try? await self.dispatch(.stopHostMonitor)
+            await self.dispatchBestEffort(.stopHostMonitor)
             guard !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
             self.isHostMonitorActive = false
         }
@@ -169,6 +175,12 @@ extension AppStateBridge {
         sessionList?.suggestedCreateCwd ?? "/"
     }
 
+    /// Default parent directory only when the list belongs to the target Host.
+    func suggestedCreateCwd(for hostId: String) -> String {
+        guard sessionHostId == hostId else { return "/" }
+        return sessionList?.suggestedCreateCwd ?? "/"
+    }
+
     /// Core-projected folder name for one session. Views never parse `cwd`.
     func workspaceName(forSessionId id: String) -> String? {
         sessionRows.first { $0.sessionId == id }?.workspaceName
@@ -193,8 +205,19 @@ extension AppStateBridge {
         return result
     }
 
+    /// Recent folders for a create target are Host-scoped; never show another
+    /// Host's workspaces while its list is the one currently loaded.
+    func recentWorkspaces(
+        for hostId: String,
+        prioritizing agentId: String?,
+        limit: Int = 8
+    ) -> [WorkspaceSummaryView] {
+        guard sessionHostId == hostId else { return [] }
+        return recentWorkspaces(prioritizing: agentId, limit: limit)
+    }
+
     func loadSessions(hostId: String) async {
-        try? await dispatch(.loadSessions(hostId: hostId))
+        await dispatchBestEffort(.loadSessions(hostId: hostId))
         refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
@@ -203,7 +226,7 @@ extension AppStateBridge {
         guard let list = sessionList, list.hasMore, !list.loadingMore, !list.hostId.isEmpty else {
             return
         }
-        try? await dispatch(.loadMoreSessions(hostId: list.hostId))
+        await dispatchBestEffort(.loadMoreSessions(hostId: list.hostId))
         refresh(.sessionList)
     }
 
@@ -212,7 +235,7 @@ extension AppStateBridge {
         guard !hostId.isEmpty else { return }
         let normalized = agentId?.isEmpty == true ? nil : agentId
         guard normalized != sessionList?.agentFilter else { return }
-        try? await dispatch(.setSessionAgentFilter(hostId: hostId, agentId: normalized))
+        await dispatchBestEffort(.setSessionAgentFilter(hostId: hostId, agentId: normalized))
         refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
@@ -222,7 +245,7 @@ extension AppStateBridge {
         guard !hostId.isEmpty else { return }
         let normalized = cwd?.isEmpty == true ? nil : cwd
         guard normalized != sessionList?.cwdFilter else { return }
-        try? await dispatch(.setSessionWorkspaceFilter(hostId: hostId, cwd: normalized))
+        await dispatchBestEffort(.setSessionWorkspaceFilter(hostId: hostId, cwd: normalized))
         refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
@@ -230,14 +253,14 @@ extension AppStateBridge {
     func setShowsArchived(_ shows: Bool) {
         Task { [weak self] in
             guard let self else { return }
-            try? await self.dispatch(.setShowsArchived(showsArchived: shows))
+            await self.dispatchBestEffort(.setShowsArchived(showsArchived: shows))
             self.refresh(.sessionList)
             await self.refreshHiddenOpenSessionDetails()
         }
     }
 
     func searchSessions(_ query: String) async {
-        try? await dispatch(.searchSessions(query: query))
+        await dispatchBestEffort(.searchSessions(query: query))
         refresh(.sessionList)
         await refreshHiddenOpenSessionDetails()
     }
@@ -280,7 +303,7 @@ extension AppStateBridge {
                   $0.hostId == hostId && $0.sessionId == sessionId
               })
         else { return }
-        await dispatchQuietly(.loadSessionDetails(
+        await dispatchBestEffort(.loadSessionDetails(
             session: SessionRef(hostId: hostId, sessionId: sessionId)
         ))
         refresh(.sessionManagement)
@@ -304,17 +327,30 @@ extension AppStateBridge {
     // MARK: - Session management
 
     func canCreateSession(hostId: String) -> Bool {
-        guard let mgmt = sessionManagement, mgmt.agentsHostId == hostId || mgmt.hostId == hostId else {
+        guard let mgmt = sessionManagement, mgmt.agentsHostId == hostId else {
             return false
         }
         return mgmt.canCreate
     }
 
     func createSupportKnown(hostId: String) -> Bool {
-        guard let mgmt = sessionManagement, mgmt.agentsHostId == hostId || mgmt.hostId == hostId else {
-            return false
-        }
-        return mgmt.createSupportedKnown
+        sessionManagement?.agentsHostId == hostId
+    }
+
+    /// Latest confirmed create/fork result, retained by Core across scope
+    /// changes so a late completion is not reported as a failure.
+    var retainedMutation: AppRetainedMutation? {
+        sessionManagement?.retainedMutation
+    }
+
+    /// Details/model inspection projection for one exact session, independent
+    /// of the active open-conversation scope.
+    func inspection(for hostId: String, sessionId: String) -> AppSessionInspection? {
+        guard let inspection = sessionManagement?.inspection,
+              inspection.session.hostId == hostId,
+              inspection.session.sessionId == sessionId
+        else { return nil }
+        return inspection
     }
 
     func agents(for hostId: String) -> [AppSessionAgent] {
@@ -322,19 +358,31 @@ extension AppStateBridge {
         return mgmt.agents
     }
 
+    /// Resolve one Agent display name only from the catalog loaded for the
+    /// owning Host. A non-open session's details must never borrow an Agent
+    /// name from whichever Host happens to be active in management.
+    func agentName(forInstanceId instanceId: String, hostId: String) -> String? {
+        guard !instanceId.isEmpty else { return nil }
+        guard let name = agents(for: hostId)
+            .first(where: { $0.agentId == instanceId })?.name,
+            !name.isEmpty
+        else { return nil }
+        return name
+    }
+
     func loadCreateSupport(hostId: String) async {
-        try? await dispatch(.loadSessionCreateSupport(hostId: hostId))
-        try? await dispatch(.loadSessionCreateAgents(hostId: hostId))
+        await dispatchBestEffort(.loadSessionCreateSupport(hostId: hostId))
+        await dispatchBestEffort(.loadSessionCreateAgents(hostId: hostId))
         refresh(.sessionManagement)
     }
 
     func loadSessionAgents(hostId: String) async {
-        try? await dispatch(.loadSessionAgents(hostId: hostId))
+        await dispatchBestEffort(.loadSessionAgents(hostId: hostId))
         refresh(.sessionManagement)
     }
 
     func loadSessionDetails(hostId: String, sessionId: String) async {
-        try? await dispatch(.loadSessionDetails(session: SessionRef(hostId: hostId, sessionId: sessionId)))
+        await dispatchBestEffort(.loadSessionDetails(session: SessionRef(hostId: hostId, sessionId: sessionId)))
         refresh(.sessionManagement)
     }
 
@@ -353,15 +401,23 @@ extension AppStateBridge {
             }
         }
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
-        let needsCatalog = forceCatalog
-            || sessionManagement?.catalog == nil
-            || sessionManagement?.hostId != hostId
-            || sessionManagement?.session?.sessionId != sessionId
-            || sessionManagement?.picker?.stale == true
-        if includeCatalog, needsCatalog {
-            try? await dispatch(.loadSessionModelCatalog(session: ref))
+        let active = sessionManagement?.session?.hostId == hostId
+            && sessionManagement?.session?.sessionId == sessionId
+        let needsCatalog: Bool
+        if active {
+            needsCatalog = forceCatalog
+                || sessionManagement?.catalog == nil
+                || sessionManagement?.picker?.stale == true
+        } else {
+            let current = inspection(for: hostId, sessionId: sessionId)
+            needsCatalog = forceCatalog
+                || current?.catalog == nil
+                || current?.picker?.stale == true
         }
-        try? await dispatch(.loadSessionModel(session: ref))
+        if includeCatalog, needsCatalog {
+            await dispatchBestEffort(.loadSessionModelCatalog(session: ref))
+        }
+        await dispatchBestEffort(.loadSessionModel(session: ref))
         refresh(.sessionManagement)
     }
 
@@ -372,7 +428,7 @@ extension AppStateBridge {
         model: String,
         effort: String?
     ) async {
-        try? await dispatch(.selectModelAt(
+        await dispatchBestEffort(.selectModelAt(
             session: SessionRef(hostId: hostId, sessionId: sessionId),
             provider: provider,
             model: model,
@@ -386,7 +442,20 @@ extension AppStateBridge {
         do {
             try await dispatch(.createSession(hostId: hostId, request: request))
             refresh(.sessionManagement)
-            return sessionManagement?.create.sessionId
+            let management = sessionManagement
+            if let sessionId = management?.create.sessionId, !sessionId.isEmpty {
+                return sessionId
+            }
+            if let retained = Self.retainedSessionId(
+                from: management,
+                kind: "create",
+                hostId: hostId
+            ) {
+                return retained
+            }
+            let failureCode = Self.createFailureCode(from: management)
+            lastErrorCode = failureCode
+            return nil
         } catch {
             refresh(.sessionManagement)
             lastErrorCode = (error as? FfiError)?.code ?? .internal
@@ -394,15 +463,90 @@ extension AppStateBridge {
         }
     }
 
-    func forkSession(hostId: String, sessionId: String) async {
-        try? await dispatch(.forkSessionAt(session: SessionRef(hostId: hostId, sessionId: sessionId)))
+    /// Fork a session and return the confirmed child id. When a scope change
+    /// fences the scoped fork display, the retained fork result for this Host
+    /// supplies the child identity instead of turning the operation into a
+    /// failure.
+    @discardableResult
+    func forkSession(hostId: String, sessionId: String) async -> String? {
+        #if DEBUG
+        if let forkSessionOverride {
+            return await forkSessionOverride(hostId, sessionId)
+        }
+        #endif
+        do {
+            try await dispatch(.forkSessionAt(session: SessionRef(hostId: hostId, sessionId: sessionId)))
+        } catch {
+            refresh(.sessionManagement)
+            return nil
+        }
         refresh(.sessionManagement)
+        let management = sessionManagement
+        if let fork = management?.fork,
+           fork.status == .confirmed,
+           let childId = fork.childSessionId,
+           !childId.isEmpty {
+            return childId
+        }
+        return Self.retainedSessionId(from: management, kind: "fork", hostId: hostId)
+    }
+
+    func retainedSessionId(kind: String, hostId: String) -> String? {
+        Self.retainedSessionId(from: sessionManagement, kind: kind, hostId: hostId)
     }
 }
 
 // MARK: - Pure presentation composition
 
 extension AppStateBridge {
+    /// Resolve a retained confirmed session for one Host and mutation kind.
+    nonisolated static func retainedSessionId(
+        from management: SessionManagementSnapshot?,
+        kind: String,
+        hostId: String
+    ) -> String? {
+        guard let retained = management?.retainedMutation,
+              retained.kind == kind,
+              retained.hostId == hostId,
+              !retained.sessionId.isEmpty
+        else { return nil }
+        return retained.sessionId
+    }
+
+    /// The Core create projection carries the Host lifecycle failure even
+    /// though the dispatch itself completed. Surface that reason instead of a
+    /// generic internal error when no session identity was confirmed.
+    nonisolated static func createFailureCode(
+        from management: SessionManagementSnapshot?
+    ) -> ErrorCode? {
+        guard let create = management?.create else { return nil }
+        if let error = create.error { return error.code }
+        switch create.status {
+        case .failed: return .internal
+        case .uncertain: return .unknownResult
+        default: return nil
+        }
+    }
+
+    /// Core keeps a cached list in `.content` when a refresh fails. The error
+    /// still has to be visible beside that list, with retry, rather than being
+    /// hidden behind the success state.
+    nonisolated static func inlineSessionListError(_ snapshot: SessionListSnapshot?) -> AppError? {
+        guard let snapshot, snapshot.displayState == .content else { return nil }
+        return snapshot.error
+    }
+
+    /// Core retains the previous Host's rows until the new Host-scoped load
+    /// begins. Treat that identity gap as loading so the shell never renders
+    /// old-Host rows under the newly selected Host.
+    nonisolated static func sessionListDisplayState(
+        _ snapshot: SessionListSnapshot?,
+        forHostId hostId: String?
+    ) -> SessionListDisplayState {
+        guard let snapshot, let hostId, snapshot.hostId == hostId else { return .loading }
+        return snapshot.displayState
+    }
+
     /// Multi-Agent chips: `[All] [Agent…]` with online dots and amber attention.
     nonisolated static func agentChips(
         agents: [SessionListAgentSummary],

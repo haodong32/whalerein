@@ -19,7 +19,6 @@ import com.whalerein.android.state.conversation.DeliveryMode
 import com.whalerein.android.state.conversation.DraftPort
 import com.whalerein.android.state.conversation.DraftStore
 import com.whalerein.android.state.conversation.FollowMode
-import com.whalerein.android.state.conversation.Guard
 import com.whalerein.android.state.conversation.HistoryPagerStatus
 import com.whalerein.android.state.conversation.HistoryUiState
 import com.whalerein.android.state.conversation.Message
@@ -48,12 +47,12 @@ import com.whalerein.android.state.conversation.WatchEndReason
 import com.whalerein.android.state.conversation.WatchUiState
 import com.whalerein.android.state.core.AttemptId
 import com.whalerein.android.state.core.CoreFailure
-import com.whalerein.android.state.core.HostId
-import com.whalerein.android.state.core.HostRef
-import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.SendId
-import com.whalerein.android.state.core.SessionId
 import com.whalerein.android.state.core.SessionRef
+import com.whalerein.android.corebridge.ports.toAppSessionRef
+import com.whalerein.android.corebridge.ports.toCoreFailure
+import com.whalerein.android.corebridge.ports.toGuard
+import com.whalerein.android.corebridge.ports.toStableCoreFailure
 import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -81,8 +80,6 @@ import com.whalerein.android.corebridge.LiveDelta
 import com.whalerein.android.corebridge.PreviewKind
 import com.whalerein.android.corebridge.QueueItemAction
 import com.whalerein.android.corebridge.QueueItemView
-import com.whalerein.android.corebridge.QueueView
-import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import com.whalerein.android.corebridge.StoreSnapshot
 import com.whalerein.android.corebridge.TimelineItem
 import com.whalerein.android.corebridge.ToolRunState
@@ -175,14 +172,18 @@ class ConversationStateModel(
         scope.launch {
             lifecycle.withLock {
                 if (scoped != session) return@withLock
-                if (attached) {
-                    controller.dispatch(
-                        AppAction.OpenConversation(
-                            AppSessionRef(session.host.hostId.value, session.sessionId.value),
-                        ),
-                    )
-                } else {
-                    controller.dispatch(AppAction.CloseConversation)
+                try {
+                    if (attached) {
+                        controller.dispatch(
+                            AppAction.OpenConversation(session.toAppSessionRef()),
+                        )
+                    } else {
+                        controller.dispatch(AppAction.CloseConversation)
+                    }
+                } catch (error: Throwable) {
+                    if (scoped == session && attached) {
+                        _state.value = _state.value.copy(status = ConversationStatus.Failed)
+                    }
                 }
                 renderCurrent()
             }
@@ -280,8 +281,21 @@ class ConversationStateModel(
     }
 
     override fun selectDeliveryMode(mode: DeliveryMode) {
+        val session = scoped ?: return
+        val previous = _state.value.composer.mode
         scope.launch {
-            controller.dispatch(AppAction.SetDelivery(mode.toChoice()))
+            try {
+                controller.dispatchScoped(
+                    session.toAppSessionRef(),
+                    AppAction.SetDelivery(mode.toChoice()),
+                )
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    _state.value = _state.value.copy(
+                        composer = _state.value.composer.copy(mode = previous),
+                    )
+                }
+            }
         }
         _state.value = _state.value.copy(composer = _state.value.composer.copy(mode = mode))
     }
@@ -310,7 +324,10 @@ class ConversationStateModel(
         scope.launch {
             val sendId = SendId("send-${System.currentTimeMillis()}")
             try {
-                controller.dispatch(AppAction.SendMessage(text, mode.toChoice()))
+                controller.dispatchScoped(
+                    session.toAppSessionRef(),
+                    AppAction.SendMessage(text, mode.toChoice()),
+                )
                 if (followReply) {
                     followRequest = FollowRequest(
                         sendId = sendId,
@@ -318,29 +335,83 @@ class ConversationStateModel(
                         known = known,
                     )
                 }
-            } finally {
                 submitting = false
+                renderCurrent()
+            } catch (error: Throwable) {
+                submitting = false
+                if (scoped == session) {
+                    draft = submittedDraft ?: text
+                    submittedDraft = null
+                    renderCurrent()
+                    _state.value = _state.value.copy(
+                        composer = _state.value.composer.copy(text = draft, submitting = false),
+                        send = SendUiState.DefiniteFailure(error.toCoreFailure()),
+                    )
+                } else {
+                    _state.value = _state.value.copy(
+                        composer = _state.value.composer.copy(submitting = false),
+                    )
+                }
             }
-            renderCurrent()
         }
     }
 
     override fun stop() {
-        scope.launch { controller.dispatch(AppAction.Interrupt) }
-    }
-
-    override fun loadOlder() {
-        scope.launch { controller.dispatch(AppAction.LoadOlderHistory) }
-    }
-
-    override fun loadCached() {
+        val session = scoped ?: return
         scope.launch {
-            runCatching { controller.dispatch(AppAction.LoadCachedHistory) }
-            renderCurrent()
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.Interrupt)
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    _state.value = _state.value.copy(
+                        watch = WatchUiState.Failed(error.toCoreFailure()),
+                    )
+                }
+            }
         }
     }
 
+    override fun loadOlder() {
+        val session = scoped ?: return
+        scope.launch {
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.LoadOlderHistory)
+                renderCurrent()
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    projectHistoryFailure(error)
+                }
+            }
+        }
+    }
+
+    override fun loadCached() {
+        val session = scoped ?: return
+        scope.launch {
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.LoadCachedHistory)
+                renderCurrent()
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    projectHistoryFailure(error)
+                }
+            }
+        }
+    }
+
+    private fun projectHistoryFailure(error: Throwable) {
+        val failure = error.toCoreFailure()
+        renderCurrent()
+        _state.value = _state.value.copy(
+            history = _state.value.history.copy(
+                status = HistoryPagerStatus.Failed(failure),
+                failure = failure,
+            ),
+        )
+    }
+
     override fun recoverSend() {
+        val session = scoped ?: return
         val sendId = when (val send = _state.value.send) {
             is SendUiState.Unconfirmed -> send.sendId
             is SendUiState.FollowTimedOut -> send.sendId
@@ -349,35 +420,75 @@ class ConversationStateModel(
         recovering = sendId
         _state.value = _state.value.copy(send = SendUiState.Recovering(sendId))
         scope.launch {
-            val dispatched = runCatching { controller.dispatch(AppAction.RecoverSend) }.isSuccess
-            if (!dispatched) recovering = null
-            renderCurrent()
-            // A backend without a recovery record leaves the command ambiguous;
-            // release the local marker so the retry affordance returns instead of
-            // spinning forever.
-            if (_state.value.send is SendUiState.Recovering) {
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.RecoverSend)
                 recovering = null
                 renderCurrent()
+                if (_state.value.send is SendUiState.Recovering) {
+                    recovering = null
+                    renderCurrent()
+                }
+            } catch (error: Throwable) {
+                recovering = null
+                if (scoped == session) {
+                    renderCurrent()
+                    _state.value = _state.value.copy(
+                        send = SendUiState.DefiniteFailure(error.toCoreFailure()),
+                    )
+                }
             }
         }
     }
 
     override fun retryContentRead() {
         if (_state.value.send !is SendUiState.ConfirmedUnread) return
+        val session = scoped ?: return
         scope.launch {
-            runCatching { controller.dispatch(AppAction.RetryContentRead) }
-            renderCurrent()
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.RetryContentRead)
+                renderCurrent()
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    renderCurrent()
+                    _state.value = _state.value.copy(
+                        send = SendUiState.DefiniteFailure(error.toCoreFailure()),
+                    )
+                }
+            }
         }
     }
 
     override fun waitForQuiescence() {
+        val session = scoped ?: return
         scope.launch {
-            controller.dispatch(AppAction.WaitForQuiescence(timeoutMs = 120_000uL))
+            try {
+                controller.dispatchScoped(
+                    session.toAppSessionRef(),
+                    AppAction.WaitForQuiescence(timeoutMs = 120_000uL),
+                )
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    _state.value = _state.value.copy(
+                        wait = WaitUiState.Failed(error.toCoreFailure()),
+                    )
+                }
+            }
         }
     }
 
     override fun cancelWait() {
-        scope.launch { controller.dispatch(AppAction.CancelWait) }
+        val session = scoped ?: return
+        scope.launch {
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.CancelWait)
+            } catch (error: Throwable) {
+                if (scoped == session) {
+                    _state.value = _state.value.copy(
+                        wait = WaitUiState.Failed(error.toCoreFailure()),
+                    )
+                }
+            }
+        }
     }
 
     override fun consumeAnnouncement() = Unit
@@ -401,6 +512,9 @@ class ConversationStateModel(
             snapshot.session?.sessionId != session.sessionId.value
         ) {
             return
+        }
+        if (snapshot.watch.ended || snapshot.history.error != null) {
+            live.reset()
         }
         resolveSubmittedDraft(snapshot)
         val items = buildList {
@@ -468,7 +582,7 @@ class ConversationStateModel(
         val view = snapshot.history
         val error = view.error
         val status = when {
-            error != null -> HistoryPagerStatus.Failed(error.toFailure())
+            error != null -> HistoryPagerStatus.Failed(error.toStableCoreFailure())
             view.loading -> HistoryPagerStatus.LoadingOlder
             view.cached -> HistoryPagerStatus.Cached(atEnd = view.complete)
             view.complete -> HistoryPagerStatus.Ready(atEnd = true)
@@ -480,7 +594,7 @@ class ConversationStateModel(
             // The window stops accepting pages once it reaches its memory
             // budget; offering "load older" would be a dead button.
             hasOlder = view.hasMore && !view.windowCapped,
-            failure = error?.toFailure(),
+            failure = error?.toStableCoreFailure(),
         )
     }
 
@@ -502,12 +616,17 @@ class ConversationStateModel(
             AppCommandStatus.SUBMITTED -> SendUiState.Submitting(sendId, session)
             AppCommandStatus.ACCEPTED -> SendUiState.ReceiptOnly(sendId, receipt)
             AppCommandStatus.SETTLED -> command.replyError?.let { error ->
-                SendUiState.ConfirmedUnread(sendId, receipt, error.toFailure())
+                SendUiState.ConfirmedUnread(sendId, receipt, error.toStableCoreFailure())
             } ?: SendUiState.ReceiptOnly(sendId, receipt)
             AppCommandStatus.UNCERTAIN ->
-                SendUiState.Unconfirmed(sendId, command.error?.toFailure() ?: offlineFailure())
+                SendUiState.Unconfirmed(
+                    sendId,
+                    command.error?.toStableCoreFailure() ?: offlineFailure(),
+                )
             AppCommandStatus.REJECTED ->
-                SendUiState.DefiniteFailure(command.error?.toFailure() ?: offlineFailure())
+                SendUiState.DefiniteFailure(
+                    command.error?.toStableCoreFailure() ?: offlineFailure(),
+                )
         }
     }
 
@@ -576,10 +695,14 @@ class ConversationStateModel(
         questions: AppQuestionsView,
     ): PendingEntryUiState {
         if (questions.freshness == AppQuestionFreshness.UNAVAILABLE) {
-            return PendingEntryUiState.Unavailable(questions.error?.toFailure() ?: offlineFailure())
+            return PendingEntryUiState.Unavailable(
+                questions.error?.toStableCoreFailure() ?: offlineFailure(),
+            )
         }
         if (questions.freshness == AppQuestionFreshness.STALE) {
-            return PendingEntryUiState.Stale(questions.error?.toFailure() ?: offlineFailure())
+            return PendingEntryUiState.Stale(
+                questions.error?.toStableCoreFailure() ?: offlineFailure(),
+            )
         }
         val items = buildList<PendingItem> {
             approvals.forEach { add(PendingItem.Approval(approval(it))) }
@@ -635,10 +758,6 @@ class ConversationStateModel(
                         },
                     )
 
-                    else -> MessageBlock(
-                        blockId = block.blockId,
-                        kind = MessageBlockKind.Unknown,
-                    )
                 }
             },
             sequence = 0,
@@ -651,7 +770,7 @@ class ConversationStateModel(
         approvalId = item.approvalId,
         title = item.toolName,
         body = item.reason,
-        guard = Guard("${item.approvalId}:${item.version}"),
+        guard = item.toGuard(),
         expiresAtMillis = item.expiresAtUnixMs.takeIf { it > 0 },
     )
 
@@ -676,13 +795,13 @@ class ConversationStateModel(
                 allowOpenAnswer = question.multiSelect,
             )
         },
-        guard = Guard("${item.batchId}:${item.phase}"),
+        guard = item.toGuard(),
     )
 
     private fun queueItem(item: QueueItemView): PendingQueueItem = PendingQueueItem(
         itemId = item.itemId,
         text = item.text,
-        guard = Guard(item.deliveryId ?: item.itemId),
+        guard = item.toGuard(),
         steerable = item.actions.contains(QueueItemAction.PROMOTE),
     )
 
@@ -701,6 +820,7 @@ class ConversationStateModel(
             is LiveDelta.BlockFinished -> delta.session
             is LiveDelta.AttemptEnded -> delta.session
             is LiveDelta.MessageCommitted -> delta.session
+            is LiveDelta.PreviewCleared -> delta.session
             else -> null
         }
         val active = scoped ?: return
@@ -725,7 +845,8 @@ class ConversationStateModel(
                 refreshPreview()
             }
 
-            is LiveDelta.MessageCommitted, is LiveDelta.AttemptEnded -> {
+            is LiveDelta.MessageCommitted, is LiveDelta.AttemptEnded,
+            is LiveDelta.PreviewCleared -> {
                 live.reset()
                 refreshPreview()
             }
@@ -785,9 +906,6 @@ private fun com.whalerein.android.corebridge.LoadStatus.toStatus(): Conversation
     com.whalerein.android.corebridge.LoadStatus.READY -> ConversationStatus.Ready
     com.whalerein.android.corebridge.LoadStatus.FAILED -> ConversationStatus.Failed
 }
-
-private fun com.whalerein.android.corebridge.AppError.toFailure(): CoreFailure =
-    CoreFailure(code = code.name.lowercase(), message = "", retryable = retryable)
 
 private fun ToolRunState.toActivityState(): ToolActivityState = when (this) {
     ToolRunState.PREPARING -> ToolActivityState.Pending

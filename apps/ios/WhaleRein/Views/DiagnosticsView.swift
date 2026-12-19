@@ -57,7 +57,7 @@ struct DiagnosticsView: View {
                 set: { if $0 == nil { model.dismissShare() } }
             )) { file in
                 ShareSheet(url: file.url) { completed in
-                    model.shareCompleted(completed: completed)
+                    model.shareCompleted(completed: completed, for: file.url)
                 }
             }
         }
@@ -182,7 +182,8 @@ struct DiagnosticsView: View {
             }
             labeled(
                 L10n.diagnosticsRedactionLabel,
-                value: redactedFields.joined(separator: ", ")
+                value: DiagnosticsRedaction.labels(for: redactedFields)
+                    .joined(separator: ", ")
             )
             .accessibilityIdentifier("diagnostics.redaction")
         }

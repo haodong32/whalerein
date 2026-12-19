@@ -51,6 +51,42 @@ struct SwitcherCacheTests {
         #expect(bridge.showsArchived == false)
     }
 
+    @Test("a failed refresh is surfaced while Core keeps the cached rows visible")
+    func inlineErrorAccompaniesCachedContent() async throws {
+        let (bridge, _) = try await loadedBridge()
+        var snapshot = try #require(bridge.sessionList)
+        snapshot.displayState = .content
+        snapshot.error = AppError(code: .hostOffline, retryable: true)
+
+        #expect(
+            AppStateBridge.inlineSessionListError(snapshot)?.code == .hostOffline,
+            "Core keeps cached rows in content state, so the view must still show the refresh error"
+        )
+
+        snapshot.displayState = .failed
+        #expect(
+            AppStateBridge.inlineSessionListError(snapshot) == nil,
+            "the full failure state owns the error when there are no rows"
+        )
+    }
+
+    @Test("the displayed Host identity gaps are loading, not stale rows")
+    func displayStateMatchesTheSelectedHost() async throws {
+        let (bridge, hostId) = try await loadedBridge()
+
+        #expect(
+            AppStateBridge.sessionListDisplayState(bridge.sessionList, forHostId: hostId)
+                == .content
+        )
+        #expect(
+            AppStateBridge.sessionListDisplayState(bridge.sessionList, forHostId: "another-host")
+                == .loading
+        )
+        #expect(
+            AppStateBridge.sessionListDisplayState(nil, forHostId: hostId) == .loading
+        )
+    }
+
     @Test("core workspace filter scopes and restores the rows")
     func workspaceFilterScopesRows() async throws {
         let (bridge, _) = try await loadedBridge()

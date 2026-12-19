@@ -1,9 +1,15 @@
 //! Drafts, session list, conversation observation, history, send, queue, approvals and questions.
 
 use super::*;
+use crate::app_state::stores::op_fence::OpToken;
+
+pub(super) fn command_handle_failure(handle: &CommandHandle) -> Option<AppError> {
+    crate::app_state::stores::conversation::command_handle_failure(handle)
+}
 
 impl AppController {
     pub(super) async fn load_draft(&self, session: &SessionRef) -> AppResult<()> {
+        let generation = self.result_generation_for(session);
         let text = self
             .shared
             .backend
@@ -11,7 +17,9 @@ impl AppController {
             .await
             .map_err(AppError::from)?;
         self.shared.update(|state| {
-            if state.conversation.session() == Some(session) {
+            if generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session))
+            {
                 state.conversation.set_draft(text);
             }
         });
@@ -22,13 +30,16 @@ impl AppController {
         if text.len() > crate::drafts::MAX_DRAFT_BYTES {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        let generation = self.result_generation_for(session);
         self.shared
             .backend
             .save_draft(&session.key(), text)
             .await
             .map_err(AppError::from)?;
         self.shared.update(|state| {
-            if state.conversation.session() == Some(session) {
+            if generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session))
+            {
                 state.conversation.set_draft(Some(text.to_owned()));
             }
         });
@@ -36,13 +47,16 @@ impl AppController {
     }
 
     pub(super) async fn clear_draft(&self, session: &SessionRef) -> AppResult<()> {
+        let generation = self.result_generation_for(session);
         self.shared
             .backend
             .clear_draft(&session.key())
             .await
             .map_err(AppError::from)?;
         self.shared.update(|state| {
-            if state.conversation.session() == Some(session) {
+            if generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session))
+            {
                 state.conversation.clear_draft();
             }
         });
@@ -66,6 +80,45 @@ impl AppController {
             let request = state.session_list.page_request(host_id);
             (scope, page_token, request)
         });
+        self.finish_load_sessions(scope, page_token, request).await
+    }
+
+    /// Apply one list filter and reload only when the list is still scoped to
+    /// the expected Host. The Host check, filter mutation and load start share
+    /// one lock so a queued Host switch cannot be reversed between them.
+    pub(super) async fn reload_sessions_after_change(
+        &self,
+        expected_host: Option<&str>,
+        change: impl FnOnce(&mut crate::app_state::stores::session_list::SessionListStore) -> bool,
+    ) -> AppResult<()> {
+        let Some((scope, page_token, request)) = self.shared.mutate_mut(|state| {
+            let host_id = state.session_list.host_id().to_owned();
+            if host_id.is_empty() {
+                return None;
+            }
+            if expected_host.is_some_and(|expected| expected != host_id) {
+                return None;
+            }
+            if !change(&mut state.session_list) {
+                return None;
+            }
+            let scope = state.identity_scope();
+            let page_token = state.session_list.begin_load(&host_id);
+            let request = state.session_list.page_request(&host_id);
+            Some((scope, page_token, request))
+        }) else {
+            return Ok(());
+        };
+        self.finish_load_sessions(scope, page_token, request).await
+    }
+
+    async fn finish_load_sessions(
+        &self,
+        scope: ScopeToken,
+        page_token: OpToken,
+        request: crate::api::SessionListRequest,
+    ) -> AppResult<()> {
+        let host_id = request.host_id.as_str();
         // Cache-first paint: project cached SQLite rows before the network so
         // the list has content immediately. The page then replaces them.
         let cached = self
@@ -361,6 +414,14 @@ impl AppController {
     }
 
     async fn start_observation(&self, generation: u64, session: &SessionRef) -> AppResult<()> {
+        let _observation_start = self.shared.observation_start.lock().await;
+        let still_open = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.is_current(generation, session)
+        };
+        if !still_open {
+            return Ok(());
+        }
         let key = session.key();
         let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
         let interests = ObservationInterests::paged_conversation(30, packet_bytes);
@@ -470,7 +531,7 @@ impl AppController {
 
     /// Recover the ambiguous send by its original operation identity.
     pub(super) async fn recover_send(&self) -> AppResult<()> {
-        let session = self.session()?;
+        let (session, generation) = self.session_scope()?;
         let view = self
             .shared
             .mutate(|state| state.conversation.command_view().clone())
@@ -490,12 +551,12 @@ impl AppController {
         else {
             return Ok(());
         };
-        self.apply_send_follow(&session, result)
+        self.apply_send_follow(&session, generation, result)
     }
 
     /// Retry only the reply-content read for a settled send.
     pub(super) async fn retry_content_read(&self) -> AppResult<()> {
-        let session = self.session()?;
+        let (session, generation) = self.session_scope()?;
         let view = self
             .shared
             .mutate(|state| state.conversation.command_view().clone())
@@ -515,7 +576,7 @@ impl AppController {
         else {
             return Ok(());
         };
-        self.apply_send_follow(&session, result)
+        self.apply_send_follow(&session, generation, result)
     }
 
     /// Recover one retained send under its original identity.
@@ -531,6 +592,7 @@ impl AppController {
         if operation_id.is_empty() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        let target = self.current_open_scope();
         let result = self
             .shared
             .backend
@@ -565,14 +627,14 @@ impl AppController {
                 .map(|message| item_from_message(message, None)),
             read_error: result.read_error.clone(),
         };
-        let open = {
-            let state = self.shared.state.lock().expect("app state");
-            state.conversation.session() == Some(&session)
-        };
+        let open_generation = target
+            .as_ref()
+            .filter(|(target_session, _)| target_session == &session)
+            .map(|(_, generation)| *generation);
         self.shared
             .update(|state| state.shell.apply_operation(view));
-        if open {
-            self.apply_send_follow(&session, result)
+        if let Some(generation) = open_generation {
+            self.apply_send_follow(&session, generation, result)
         } else {
             Ok(())
         }
@@ -590,6 +652,7 @@ impl AppController {
         let core_reference = reference
             .to_core()
             .ok_or_else(|| AppError::new(ErrorCode::InvalidInput))?;
+        let generation = self.result_generation_for(&reference.session);
         let result = self
             .shared
             .backend
@@ -604,7 +667,11 @@ impl AppController {
                         message: Some(item.clone()),
                         error: None,
                     });
-                    if state.conversation.session() == Some(&reference.session) {
+                    if generation.is_some_and(|generation| {
+                        state
+                            .conversation
+                            .is_current(generation, &reference.session)
+                    }) {
                         state.conversation.apply_recovered_reply(&message);
                         super::sync_conversation_session_list(state, &reference.session);
                     }
@@ -629,10 +696,11 @@ impl AppController {
     pub(super) fn apply_send_follow(
         &self,
         session: &SessionRef,
+        generation: u64,
         result: SendFollowResult,
     ) -> AppResult<()> {
         let (settled, snapshots) = self.shared.mutate(|state| {
-            if state.conversation.session() != Some(session) {
+            if !state.conversation.is_current(generation, session) {
                 return None;
             }
             if let Some(receipt) = result.receipt.as_ref() {
@@ -668,11 +736,13 @@ impl AppController {
     }
 
     pub(super) fn set_delivery(&self, delivery: AppDeliveryChoice) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
         let (capabilities, running) = self.capabilities();
         resolve_delivery(delivery, capabilities.as_ref(), running)?;
-        self.shared.update(|state| {
-            state.conversation.set_delivery(delivery);
-        });
+        self.shared
+            .update_conversation(generation, &session, |conversation| {
+                conversation.set_delivery(delivery);
+            });
         Ok(())
     }
 
@@ -681,7 +751,7 @@ impl AppController {
         text: &str,
         delivery: AppDeliveryChoice,
     ) -> AppResult<()> {
-        let session = self.session()?;
+        let (session, generation) = self.session_scope()?;
         if text.trim().is_empty() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
@@ -689,15 +759,20 @@ impl AppController {
         let delivery = resolve_delivery(delivery, capabilities.as_ref(), running)?;
         let now = self.shared.clock.now_unix_ms();
         let operation_id = crate::api::Core::new_command_id();
-        let client_id = self.shared.mutate_mut(|state| {
+        let Some(client_id) = self.shared.mutate_mut(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return None;
+            }
             state.conversation.set_delivery(delivery);
             state.conversation.clear_draft();
             let client_id = state.conversation.begin_send(text, now, delivery);
             state
                 .conversation
                 .set_send_operation_id(&client_id, operation_id.clone());
-            client_id
-        });
+            Some(client_id)
+        }) else {
+            return Err(AppError::new(ErrorCode::NotOpen));
+        };
         let _ = self.shared.backend.clear_draft(&session.key()).await;
         match self
             .shared
@@ -786,28 +861,59 @@ impl AppController {
                 };
                 let error = AppError::from(error);
                 let kept_draft = self.shared.mutate_mut(|state| {
-                    if state.conversation.session() != Some(&session)
-                        || !state.conversation.has_in_flight_send(&client_id)
-                    {
-                        return false;
-                    }
+                    // A pause bumps the open generation while keeping the same
+                    // conversation and its optimistic send; settle that send
+                    // against the same open session. A close/reopen resets
+                    // `sends`, so a stale receipt cannot settle the new opening.
+                    let current = state.conversation.session() == Some(&session);
                     match quota_retry_at {
-                        Some(retry_at) => {
+                        Some(retry_at) if current => {
+                            if !state.conversation.has_in_flight_send(&client_id) {
+                                return Some((text.to_owned(), false));
+                            }
                             state
                                 .conversation
                                 .fail_send_quota(&client_id, &error, retry_at, text);
                             super::sync_conversation_session_list(state, &session);
-                            true
+                            let draft = state
+                                .conversation
+                                .snapshot()
+                                .draft
+                                .filter(|draft| !draft.is_empty())
+                                .unwrap_or_else(|| text.to_owned());
+                            Some((draft, true))
+                        }
+                        Some(_) => {
+                            // The original open generation is gone. Keep the
+                            // typed text for that session rather than a newly
+                            // opened one.
+                            Some((text.to_owned(), false))
                         }
                         None => {
-                            state.conversation.fail_send(&client_id, &error);
-                            super::sync_conversation_session_list(state, &session);
-                            false
+                            if current && state.conversation.has_in_flight_send(&client_id) {
+                                state.conversation.fail_send(&client_id, &error);
+                                super::sync_conversation_session_list(state, &session);
+                            }
+                            None
                         }
                     }
                 });
-                if kept_draft {
-                    let _ = self.shared.backend.save_draft(&session.key(), text).await;
+                if let Some((draft, current)) = kept_draft {
+                    if current {
+                        let _ = self.shared.backend.save_draft(&session.key(), &draft).await;
+                    } else {
+                        let existing = self
+                            .shared
+                            .backend
+                            .load_draft(&session.key())
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        if existing.is_empty() {
+                            let _ = self.shared.backend.save_draft(&session.key(), &draft).await;
+                        }
+                    }
                 }
                 Err(error)
             }
@@ -871,6 +977,7 @@ impl AppController {
         }
         match self.shared.backend.interrupt(&session.key()).await {
             Ok(handle) => {
+                let failure = command_handle_failure(&handle);
                 let (status, snapshots) = self.shared.mutate(|state| {
                     if !state.conversation.is_current(generation, &session) {
                         return None;
@@ -890,6 +997,9 @@ impl AppController {
                             message_id: handle.message_id.clone(),
                         }],
                     );
+                }
+                if let Some(error) = failure {
+                    return Err(error);
                 }
                 Ok(())
             }
@@ -983,16 +1093,21 @@ impl AppController {
             .await
         {
             Ok(handle) => {
+                let failure = command_handle_failure(&handle);
                 self.apply_command_for(generation, &session, &handle);
                 let still_open = {
                     let state = self.shared.state.lock().expect("app state");
                     state.conversation.is_current(generation, &session)
                 };
-                if still_open {
+                let refresh = if still_open {
                     self.refresh_queue().await
                 } else {
                     Ok(())
+                };
+                if let Some(error) = failure {
+                    return Err(error);
                 }
+                refresh
             }
             Err(error) => {
                 let error = AppError::from(error);
@@ -1034,11 +1149,15 @@ impl AppController {
             .await
         {
             Ok(handle) => {
+                let failure = command_handle_failure(&handle);
+                let resolved = failure.is_none();
                 let (status, snapshots) = self.shared.mutate(|state| {
                     if !state.conversation.is_current(generation, &session) {
                         return None;
                     }
-                    state.conversation.remove_approval(approval_id);
+                    if resolved {
+                        state.conversation.remove_approval(approval_id);
+                    }
                     state.conversation.apply_command_receipt(&handle);
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, &session, &conv);
@@ -1054,6 +1173,9 @@ impl AppController {
                             message_id: None,
                         }],
                     );
+                }
+                if let Some(error) = failure {
+                    return Err(error);
                 }
                 Ok(())
             }
@@ -1139,11 +1261,15 @@ impl AppController {
     ) -> AppResult<()> {
         match result {
             Ok(handle) => {
+                let failure = command_handle_failure(&handle);
+                let resolved = failure.is_none();
                 let (status, snapshots) = self.shared.mutate(|state| {
                     if !state.conversation.is_current(generation, &session) {
                         return None;
                     }
-                    state.conversation.remove_question(batch_id);
+                    if resolved {
+                        state.conversation.remove_question(batch_id);
+                    }
                     state.conversation.apply_command_receipt(&handle);
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, &session, &conv);
@@ -1159,6 +1285,9 @@ impl AppController {
                             message_id: None,
                         }],
                     );
+                }
+                if let Some(error) = failure {
+                    return Err(error);
                 }
                 Ok(())
             }

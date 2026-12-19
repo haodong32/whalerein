@@ -23,7 +23,7 @@ use crate::app_state::snapshot::{
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
     apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
-    prepend_history, reconcile_optimistic, replace_history, text_of,
+    prepend_history, reconcile_optimistic, replace_history, text_of, EmptyReplacement,
 };
 
 /// One submission from this client, identified before the Host answers.
@@ -138,6 +138,11 @@ pub(crate) struct ConversationStore {
     queue_fence: OpFence,
     approvals: Vec<ApprovalInfo>,
     questions: QuestionView,
+    /// Locally resolved approval versions and question batches. Observation
+    /// snapshots that predate a successful command settlement must not revive
+    /// a card the user already acted on.
+    resolved_approvals: Vec<(String, i64)>,
+    resolved_questions: Vec<(String, u64)>,
     command: AppCommandView,
     quota: Option<QuotaState>,
     history: HistoryView,
@@ -172,6 +177,8 @@ impl Default for ConversationStore {
             queue_fence: OpFence::default(),
             approvals: Vec::new(),
             questions: QuestionView::loading(),
+            resolved_approvals: Vec::new(),
+            resolved_questions: Vec::new(),
             command: AppCommandView::default(),
             quota: None,
             history: HistoryView::default(),
@@ -397,6 +404,7 @@ impl ConversationStore {
         let delivery = projection.delivery_selection(running, self.selected_delivery);
         ConversationSnapshot {
             revision: self.revision,
+            generation: self.open_generation,
             session: self.session.clone(),
             status: self.status,
             error: self.error.clone(),
@@ -520,6 +528,8 @@ impl ConversationStore {
         self.queue_fence.invalidate();
         self.approvals.clear();
         self.questions = QuestionView::loading();
+        self.resolved_approvals.clear();
+        self.resolved_questions.clear();
         self.command = AppCommandView::default();
         self.quota = None;
         self.history = HistoryView::default();
@@ -582,7 +592,9 @@ impl ConversationStore {
             self.history.error = Some(error);
         } else if !self.timeline.is_empty() {
             self.status = LoadStatus::Ready;
-            self.history.cached = true;
+            if self.timeline.iter().any(|item| !is_optimistic(item)) {
+                self.history.cached = true;
+            }
             self.history.loading = false;
         }
         self.bump();
@@ -712,6 +724,9 @@ impl ConversationStore {
             SessionEventPayload::Conversation(update) => self.apply_view_update(&session, update),
             SessionEventPayload::Questions(view) => {
                 self.apply_questions(view.clone());
+                if view.freshness == CoreFreshness::Current {
+                    self.restore_live_on_event();
+                }
                 self.bump();
                 vec![LiveDelta::QuestionsChanged {
                     session,
@@ -728,7 +743,7 @@ impl ConversationStore {
             SessionEventPayload::HistoryUnavailable { code } => {
                 let error = AppError::from_code(code);
                 let availability = availability_for_history_code(code);
-                let has_cached = !self.timeline.is_empty();
+                let has_cached = self.timeline.iter().any(|item| !is_optimistic(item));
                 if has_cached {
                     self.status = LoadStatus::Ready;
                     self.history.cached = true;
@@ -766,8 +781,14 @@ impl ConversationStore {
                     state.run_phase,
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
-                let approvals: Vec<ApprovalInfo> =
-                    state.approvals.iter().map(approval_info).collect();
+                let approvals: Vec<ApprovalInfo> = state
+                    .approvals
+                    .iter()
+                    .filter(|approval| {
+                        !self.approval_resolved(&approval.approval_id, approval.version)
+                    })
+                    .map(approval_info)
+                    .collect();
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
@@ -999,7 +1020,6 @@ impl ConversationStore {
             || !self.watch.live
             || self.watch.ended
             || self.watch.reconnecting
-            || self.history.cached
             || self.error.is_some()
             || self.history.error.is_some()
         {
@@ -1008,14 +1028,18 @@ impl ConversationStore {
             self.watch.live = true;
             self.watch.ended = false;
             self.watch.reconnecting = false;
-            self.history.cached = false;
             self.history.error = None;
+            if self.status == LoadStatus::Failed {
+                self.status = LoadStatus::Ready;
+            }
             return true;
         }
         false
     }
 
-    fn apply_questions(&mut self, view: QuestionView) {
+    fn apply_questions(&mut self, mut view: QuestionView) {
+        view.batches
+            .retain(|batch| !self.question_resolved(&batch.batch_id, batch.version));
         self.questions = view;
     }
 
@@ -1028,7 +1052,14 @@ impl ConversationStore {
             .collect();
         let accepted = match snapshot.continuity {
             HistoryContinuity::Replacement => {
-                replace_history(&mut self.timeline, incoming);
+                let empty = if matches!(snapshot.page.source, HistorySource::Online)
+                    && snapshot.page.complete
+                {
+                    EmptyReplacement::Authoritative
+                } else {
+                    EmptyReplacement::PreserveCommitted
+                };
+                replace_history(&mut self.timeline, incoming, empty);
                 // A replacement page is a fresh window; the budget check after
                 // this update recomputes whether it still fits.
                 self.history.window_capped = false;
@@ -1055,6 +1086,12 @@ impl ConversationStore {
         match snapshot.page.source {
             HistorySource::Online => {
                 self.restore_live_on_event();
+                // Every online `HistorySnapshot` is a fresh baseline or repair
+                // merge from the Host, including a `Continuous` baseline after
+                // a cached window. Older-page pagination uses `apply_older_page`
+                // and never comes through this path, so it cannot clear the
+                // cached marker.
+                self.history.cached = false;
             }
             HistorySource::Cache => {
                 self.history.cached = true;
@@ -1159,7 +1196,11 @@ impl ConversationStore {
             .iter()
             .map(|message| item_from_message(message, None))
             .collect();
-        replace_history(&mut self.timeline, incoming);
+        replace_history(
+            &mut self.timeline,
+            incoming,
+            EmptyReplacement::PreserveCommitted,
+        );
         self.history.window_capped = false;
         self.history.loading = false;
         self.history.cached = true;
@@ -1481,7 +1522,7 @@ impl ConversationStore {
             request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
             message_id: handle.message_id.clone(),
             delivery: self.command.delivery,
-            error: None,
+            error: command_handle_failure(handle),
             reply_error: None,
         };
         self.bump();
@@ -1585,11 +1626,26 @@ impl ConversationStore {
     }
 
     pub(crate) fn remove_approval(&mut self, approval_id: &str) -> bool {
+        let version = self
+            .approvals
+            .iter()
+            .find(|approval| approval.approval_id == approval_id)
+            .map(|approval| approval.version);
         let before = self.approvals.len();
         self.approvals
             .retain(|approval| approval.approval_id != approval_id);
         let removed = before != self.approvals.len();
         if removed {
+            if let Some(version) = version {
+                if !self
+                    .resolved_approvals
+                    .iter()
+                    .any(|(id, resolved)| id == approval_id && *resolved >= version)
+                {
+                    self.resolved_approvals
+                        .push((approval_id.to_owned(), version));
+                }
+            }
             self.bump();
         }
         removed
@@ -1604,23 +1660,56 @@ impl ConversationStore {
     }
 
     pub(crate) fn remove_question(&mut self, batch_id: &str) -> bool {
+        let version = self
+            .questions
+            .batches
+            .iter()
+            .find(|batch| batch.batch_id == batch_id)
+            .map(|batch| batch.version);
         let before = self.questions.batches.len();
         self.questions
             .batches
             .retain(|batch| batch.batch_id != batch_id);
         let removed = before != self.questions.batches.len();
         if removed {
+            if let Some(version) = version {
+                if !self
+                    .resolved_questions
+                    .iter()
+                    .any(|(id, resolved)| id == batch_id && *resolved >= version)
+                {
+                    self.resolved_questions.push((batch_id.to_owned(), version));
+                }
+            }
             self.bump();
         }
         removed
     }
 
+    fn approval_resolved(&self, approval_id: &str, version: i64) -> bool {
+        self.resolved_approvals
+            .iter()
+            .any(|(id, resolved)| id == approval_id && *resolved >= version)
+    }
+
+    fn question_resolved(&self, batch_id: &str, version: u64) -> bool {
+        self.resolved_questions
+            .iter()
+            .any(|(id, resolved)| id == batch_id && *resolved >= version)
+    }
+
     pub(crate) fn replace_approvals(&mut self, approvals: Vec<ApprovalInfo>) {
-        self.approvals = approvals;
+        self.approvals = approvals
+            .into_iter()
+            .filter(|approval| !self.approval_resolved(&approval.approval_id, approval.version))
+            .collect();
         self.bump();
     }
 
-    pub(crate) fn replace_questions(&mut self, questions: QuestionView) {
+    pub(crate) fn replace_questions(&mut self, mut questions: QuestionView) {
+        questions
+            .batches
+            .retain(|batch| !self.question_resolved(&batch.batch_id, batch.version));
         self.questions = questions;
         self.bump();
     }
@@ -1659,6 +1748,8 @@ impl ConversationStore {
         self.queue_fence.invalidate();
         self.approvals.clear();
         self.questions = QuestionView::loading();
+        self.resolved_approvals.clear();
+        self.resolved_questions.clear();
         self.command = AppCommandView::default();
         self.quota = None;
         self.history = HistoryView::default();
@@ -1733,6 +1824,25 @@ pub(crate) fn command_status(status: OnlineStatus) -> AppCommandStatus {
             AppCommandStatus::Rejected
         }
         _ => AppCommandStatus::Uncertain,
+    }
+}
+
+/// Map one command receipt to the failure a shell should surface.
+///
+/// This is the single rule for both the store's command projection and the
+/// controller's returned error: accepted/settled receipts succeed, rejected
+/// receipts carry the Host's failure kind, and uncertain/unknown receipts stay
+/// recoverable as an unknown result.
+pub(crate) fn command_handle_failure(handle: &CommandHandle) -> Option<AppError> {
+    match command_status(handle.status) {
+        AppCommandStatus::Accepted | AppCommandStatus::Settled => None,
+        AppCommandStatus::Rejected => Some(AppError::new(match handle.status {
+            OnlineStatus::HostOffline => ErrorCode::HostOffline,
+            _ => ErrorCode::HostRejected,
+        })),
+        AppCommandStatus::Uncertain | AppCommandStatus::Idle | AppCommandStatus::Submitted => {
+            Some(AppError::new(ErrorCode::UnknownResult))
+        }
     }
 }
 
@@ -1835,9 +1945,33 @@ fn questions_view(view: &QuestionView) -> AppQuestionsView {
                         multi_select: item.multi_select,
                     })
                     .collect(),
+                guard_token: question_guard_token(batch),
             })
             .collect(),
     }
+}
+
+/// Derive one opaque token from the exact batch guard fields Core sends when
+/// answering or cancelling (`session_id`, `batch_id`, `source_epoch`, `version`,
+/// `phase`, `answerable`, `content_unavailable` and `digest`). Length-prefixing
+/// keeps arbitrary identifiers unambiguous while remaining deterministic.
+fn question_guard_token(batch: &QuestionBatchInfo) -> String {
+    let mut material = Vec::new();
+    for field in [
+        batch.session_id.as_str(),
+        batch.batch_id.as_str(),
+        batch.source_epoch.as_str(),
+        batch.phase.as_str(),
+    ] {
+        material.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        material.extend_from_slice(field.as_bytes());
+    }
+    material.extend_from_slice(&batch.version.to_be_bytes());
+    material.push(u8::from(batch.answerable));
+    material.push(u8::from(batch.content_unavailable));
+    material.extend_from_slice(&(batch.digest.len() as u64).to_be_bytes());
+    material.extend_from_slice(&batch.digest);
+    crate::util::sha256_hex(&material)
 }
 
 fn queue_action(label: &str) -> Option<QueueItemAction> {
@@ -2402,6 +2536,91 @@ mod tests {
     }
 
     #[test]
+    fn same_batch_id_with_a_changed_guard_gets_a_new_guard_token() {
+        fn batch(version: u64, source_epoch: &str, digest_byte: u8) -> QuestionBatchInfo {
+            QuestionBatchInfo {
+                session_id: "session".into(),
+                batch_id: "batch".into(),
+                source_epoch: source_epoch.into(),
+                version,
+                digest: vec![digest_byte; 32],
+                phase: "QUESTION_OPEN".into(),
+                questions: vec![QuestionItemInfo {
+                    id: "q1".into(),
+                    question: "Continue?".into(),
+                    detail: None,
+                    header: None,
+                    options: Vec::new(),
+                    multi_select: false,
+                    intent: None,
+                }],
+                answerable: true,
+                content_unavailable: false,
+            }
+        }
+
+        fn view(batch: QuestionBatchInfo) -> QuestionView {
+            QuestionView::current(
+                QuestionStamp {
+                    observation_epoch: "observation".into(),
+                    revision: 1,
+                },
+                vec![batch],
+            )
+        }
+
+        fn token(store: &crate::app_state::stores::conversation::ConversationStore) -> String {
+            let snapshot = store.snapshot();
+            let batch = &snapshot.questions.batches[0];
+            assert_eq!(batch.batch_id, "batch");
+            assert!(!batch.guard_token.is_empty());
+            batch.guard_token.clone()
+        }
+
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
+            1, "epoch-a", 0,
+        )))));
+        let version_one = token(&store);
+
+        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
+            2, "epoch-a", 0,
+        )))));
+        let version_two = token(&store);
+        assert_ne!(
+            version_two, version_one,
+            "a batch version change under the same batch_id must invalidate edited UI state"
+        );
+
+        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
+            2, "epoch-b", 0,
+        )))));
+        let epoch_changed = token(&store);
+        assert_ne!(
+            epoch_changed, version_two,
+            "a source epoch change under the same batch_id must invalidate edited UI state"
+        );
+
+        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
+            2, "epoch-b", 1,
+        )))));
+        let digest_changed = token(&store);
+        assert_ne!(
+            digest_changed, epoch_changed,
+            "a digest change under the same batch_id must invalidate edited UI state"
+        );
+
+        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
+            2, "epoch-b", 1,
+        )))));
+        assert_eq!(
+            token(&store),
+            digest_changed,
+            "an unchanged guard must keep the same token"
+        );
+    }
+
+    #[test]
     fn unsupported_question_freshness_and_unavailable_history_are_projected() {
         let mut store = opened();
         store.apply_event(&event(SessionEventPayload::Questions(
@@ -2480,9 +2699,11 @@ mod tests {
         assert!(cached.composer.can_send);
 
         store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        assert_eq!(
-            store.snapshot().availability,
-            ConversationAvailability::Live
+        let after_state = store.snapshot();
+        assert_eq!(after_state.availability, ConversationAvailability::Live);
+        assert!(
+            after_state.history.cached,
+            "a live event must not claim the visible cached window is online history"
         );
 
         store.apply_event(&event(SessionEventPayload::HistorySnapshot(
@@ -2503,6 +2724,249 @@ mod tests {
         assert!(!live.history.cached);
         assert_eq!(live.availability, ConversationAvailability::Live);
         assert!(live.composer.can_send);
+    }
+
+    #[test]
+    fn online_continuous_baseline_clears_cached_provenance() {
+        let mut store = opened();
+        store.apply_cached_history(&[message(
+            "cached-1",
+            "local history",
+            MessageRole::Assistant,
+            1,
+        )]);
+        assert!(store.snapshot().history.cached);
+
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: HistoryPage {
+                    source: HistorySource::Online,
+                    projection: "p1".into(),
+                    complete: true,
+                    messages: vec![message("online-1", "live", MessageRole::Assistant, 2)],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                // A cache-at-head open publishes its online baseline as a
+                // continuous repair merge rather than a replacement.
+                continuity: HistoryContinuity::Continuous,
+            },
+        )));
+
+        let snapshot = store.snapshot();
+        assert!(
+            !snapshot.history.cached,
+            "an accepted online baseline must end cached provenance"
+        );
+        assert!(snapshot.history.complete);
+        assert!(snapshot.composer.can_send);
+    }
+
+    #[test]
+    fn a_stale_state_event_does_not_revive_a_resolved_approval() {
+        let mut store = opened();
+        let approval = approval();
+        store.apply_event(&conversation(ViewUpdate::State(state(
+            false,
+            vec![approval.clone()],
+        ))));
+        assert_eq!(store.snapshot().approvals.len(), 1);
+        assert!(store.remove_approval("approval-1"));
+        assert!(store.snapshot().approvals.is_empty());
+
+        // A State snapshot queued before the approval command settled arrives
+        // after the local success path removed the card.
+        store.apply_event(&conversation(ViewUpdate::State(state(
+            false,
+            vec![approval],
+        ))));
+        assert!(
+            store.snapshot().approvals.is_empty(),
+            "an older State snapshot must not resurrect a resolved approval"
+        );
+    }
+
+    #[test]
+    fn a_stale_questions_event_does_not_revive_an_answered_batch() {
+        let mut store = opened();
+        let view = QuestionView::current(
+            QuestionStamp {
+                observation_epoch: "e".into(),
+                revision: 1,
+            },
+            vec![QuestionBatchInfo {
+                session_id: "session".into(),
+                batch_id: "batch".into(),
+                source_epoch: "e".into(),
+                version: 1,
+                digest: vec![0; 32],
+                phase: "QUESTION_OPEN".into(),
+                questions: vec![QuestionItemInfo {
+                    id: "q1".into(),
+                    question: "Continue?".into(),
+                    detail: None,
+                    header: None,
+                    options: Vec::new(),
+                    multi_select: false,
+                    intent: None,
+                }],
+                answerable: true,
+                content_unavailable: false,
+            }],
+        );
+        store.apply_event(&event(SessionEventPayload::Questions(view.clone())));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+        assert!(store.remove_question("batch"));
+        assert!(store.snapshot().questions.batches.is_empty());
+
+        store.apply_event(&event(SessionEventPayload::Questions(view)));
+        assert!(
+            store.snapshot().questions.batches.is_empty(),
+            "a question collection queued before settlement must not resurrect the batch"
+        );
+    }
+
+    fn replacement_snapshot(
+        source: HistorySource,
+        complete: bool,
+        messages: Vec<ConversationMessage>,
+    ) -> SessionEvent {
+        event(SessionEventPayload::HistorySnapshot(HistorySnapshot {
+            page: HistoryPage {
+                source,
+                projection: "p".into(),
+                complete,
+                messages,
+                activities: Vec::new(),
+                continuation: None,
+            },
+            continuity: HistoryContinuity::Replacement,
+        }))
+    }
+
+    #[test]
+    fn online_complete_empty_replacement_clears_committed_rows_and_keeps_optimistic() {
+        let mut store = opened();
+        store.apply_cached_history(&[message(
+            "cached-1",
+            "local history",
+            MessageRole::Assistant,
+            1,
+        )]);
+        store.begin_send("pending", 2, AppDeliveryChoice::Send);
+
+        store.apply_event(&replacement_snapshot(
+            HistorySource::Online,
+            true,
+            Vec::new(),
+        ));
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].state, ItemState::Pending);
+        assert!(
+            timeline.iter().all(|item| item.item_id != "cached-1"),
+            "an authoritative online complete empty replacement clears committed rows"
+        );
+    }
+
+    #[test]
+    fn cache_empty_replacement_preserves_the_committed_window() {
+        let mut store = opened();
+        store.apply_cached_history(&[message(
+            "cached-1",
+            "local history",
+            MessageRole::Assistant,
+            1,
+        )]);
+
+        store.apply_event(&replacement_snapshot(
+            HistorySource::Cache,
+            true,
+            Vec::new(),
+        ));
+
+        assert!(
+            store
+                .snapshot()
+                .timeline
+                .iter()
+                .any(|item| item.item_id == "cached-1"),
+            "a cache page must never wipe the visible transcript"
+        );
+    }
+
+    #[test]
+    fn incomplete_online_empty_replacement_preserves_the_committed_window() {
+        let mut store = opened();
+        store.apply_cached_history(&[message(
+            "cached-1",
+            "local history",
+            MessageRole::Assistant,
+            1,
+        )]);
+
+        store.apply_event(&replacement_snapshot(
+            HistorySource::Online,
+            false,
+            Vec::new(),
+        ));
+
+        assert!(
+            store
+                .snapshot()
+                .timeline
+                .iter()
+                .any(|item| item.item_id == "cached-1"),
+            "an incomplete online page is not authoritative enough to clear the window"
+        );
+    }
+
+    #[test]
+    fn a_live_event_clears_a_failed_conversation_status() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "host_offline".into(),
+        }));
+        assert_eq!(store.snapshot().status, LoadStatus::Failed);
+
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.availability, ConversationAvailability::Live);
+        assert!(snapshot.error.is_none());
+        assert_ne!(
+            snapshot.status,
+            LoadStatus::Failed,
+            "a live event proves the watch is attached; a stale failed status must not survive"
+        );
+    }
+
+    #[test]
+    fn a_current_question_event_restores_live_availability() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "host_offline".into(),
+        }));
+        assert_eq!(
+            store.snapshot().availability,
+            ConversationAvailability::HostOffline
+        );
+
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::current(
+                QuestionStamp {
+                    observation_epoch: "e".into(),
+                    revision: 2,
+                },
+                Vec::new(),
+            ),
+        )));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.availability, ConversationAvailability::Live);
+        assert!(
+            snapshot.error.is_none(),
+            "a current question collection proves the observation is attached"
+        );
     }
 
     #[test]
@@ -2687,6 +3151,37 @@ mod tests {
         assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
         store.fail_command(&AppError::from_code("conflict"));
         assert_eq!(store.command_status(), AppCommandStatus::Rejected);
+    }
+
+    #[test]
+    fn a_rejected_command_receipt_records_its_failure_code() {
+        let mut store = opened();
+        let mut handle = CommandHandle {
+            request_id: "r".into(),
+            command_id: "c".into(),
+            status: OnlineStatus::Rejected,
+            message_id: None,
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        };
+        store.apply_command_receipt(&handle);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
+        assert_eq!(
+            snapshot.command.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::HostRejected)
+        );
+
+        handle.status = OnlineStatus::HostOffline;
+        store.apply_command_receipt(&handle);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
+        assert_eq!(
+            snapshot.command.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::HostOffline)
+        );
     }
 
     #[test]

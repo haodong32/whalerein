@@ -10,6 +10,11 @@ import com.whalerein.android.state.conversation.PendingEntryUiState
 import com.whalerein.android.state.conversation.PendingItem
 import com.whalerein.android.state.conversation.SendUiState
 import com.whalerein.android.state.conversation.StreamingPreviewItem
+import com.whalerein.android.state.conversation.ToolActivityItem
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.LiveDelta
+import com.whalerein.android.corebridge.ToolRunState
+import com.whalerein.android.corebridge.ports.toGuard
 import com.whalerein.android.state.conversation.WaitUiState
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.Outcome
@@ -17,13 +22,19 @@ import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.SessionId
 import com.whalerein.android.state.core.SessionRef
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.util.concurrent.atomic.AtomicReference
 
 class ConversationStateModelTest {
     private fun session() = SessionRef(
@@ -362,6 +373,154 @@ class ConversationStateModelTest {
             bridge.close()
         }
     }
+
+    @Test
+    fun `failed submit restores draft and clears submitting`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        val model = ConversationStateModel(bridge)
+        val entered = Channel<AppAction>(Channel.UNLIMITED)
+        val release = CompletableDeferred<Unit>()
+        bridge.dispatchBefore = { action ->
+            if (action is AppAction.SendMessage) {
+                entered.trySend(action)
+                release.await()
+            }
+        }
+        try {
+            model.open(session())
+            withTimeout(5_000) { model.state.first { it.status == ConversationStatus.Ready } }
+            model.updateDraft("recovered draft")
+            model.submit()
+            withTimeout(5_000) { entered.receive() }
+            bridge.dispatch(AppAction.CloseConversation)
+            release.complete(Unit)
+            val failed = withTimeout(5_000) {
+                model.state.first { it.send is SendUiState.DefiniteFailure }
+            }
+            val failure = failed.send as SendUiState.DefiniteFailure
+            assertEquals("not_open", failure.failure.code)
+            assertFalse(failed.composer.submitting)
+            assertEquals("recovered draft", failed.composer.text)
+        } finally {
+            release.complete(Unit)
+            model.close()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `cross session scoped dispatch failures never escape uncaught`() = runBlocking {
+        val uncaught = AtomicReference<Throwable?>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught.set(error) }
+        val bridge = AppControllerBridge.scenario("sessions.multi-workspace")
+        val model = ConversationStateModel(bridge)
+        val entered = Channel<AppAction>(Channel.UNLIMITED)
+        val release = CompletableDeferred<Unit>()
+        bridge.dispatchBefore = { action ->
+            if (action is AppAction.SendMessage || action is AppAction.LoadOlderHistory) {
+                entered.trySend(action)
+                release.await()
+            }
+        }
+        try {
+            val a = SessionRef(HostRef(InstanceId("local"), HostId("host-local")), SessionId("session-a"))
+            val b = SessionRef(HostRef(InstanceId("local"), HostId("host-local")), SessionId("session-b"))
+            model.open(a)
+            withTimeout(5_000) { model.state.first { it.session == a && it.status == ConversationStatus.Ready } }
+            model.updateDraft("draft for a")
+            model.submit()
+            withTimeout(5_000) { entered.receive() }
+            model.loadOlder()
+            withTimeout(5_000) { entered.receive() }
+            model.open(b)
+            withTimeout(5_000) { model.state.first { it.session == b && it.status == ConversationStatus.Ready } }
+            release.complete(Unit)
+            withTimeout(5_000) { model.state.first { !it.composer.submitting } }
+            delay(150)
+            assertNull(uncaught.get(), "scoped dispatch failure escaped: ${uncaught.get()}")
+            assertFalse(model.state.value.composer.submitting)
+        } finally {
+            release.complete(Unit)
+            bridge.dispatchBefore = null
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+            model.close()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `preview cleared removes streaming and tool accumulation`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        val model = ConversationStateModel(bridge)
+        try {
+            model.open(session())
+            withTimeout(5_000) { model.state.first { it.status == ConversationStatus.Ready } }
+            val liveField = bridge.javaClass.getDeclaredField("_live").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val liveFlow = liveField.get(bridge) as MutableSharedFlow<LiveDelta>
+            val active = com.whalerein.android.corebridge.SessionRef("host-local", "session-idle")
+            liveFlow.tryEmit(
+                LiveDelta.TextDelta(
+                    session = active,
+                    attemptId = "a-preview",
+                    blockId = "b-preview",
+                    chunk = "stale streaming",
+                    replace = false,
+                    incomplete = false,
+                ),
+            )
+            liveFlow.tryEmit(
+                LiveDelta.ToolDelta(
+                    session = active,
+                    attemptId = "a-preview",
+                    callId = "call-preview",
+                    name = "tool",
+                    summary = "stale tool",
+                    state = ToolRunState.RUNNING,
+                    progress = null,
+                    failureCode = null,
+                ),
+            )
+            withTimeout(5_000) {
+                model.state.first { state ->
+                    state.items.any { it is StreamingPreviewItem } &&
+                        state.items.any { it is ToolActivityItem }
+                }
+            }
+            liveFlow.tryEmit(LiveDelta.PreviewCleared(active))
+            val cleared = withTimeout(5_000) {
+                model.state.first { state ->
+                    state.items.none { it is StreamingPreviewItem || it is ToolActivityItem }
+                }
+            }
+            assertTrue(cleared.items.none { it is StreamingPreviewItem || it is ToolActivityItem })
+        } finally {
+            model.close()
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `question guard follows the core guard token`() {
+        val batch = com.whalerein.android.corebridge.AppQuestionBatchView(
+            batchId = "batch-same",
+            phase = "open",
+            answerable = true,
+            canCancel = true,
+            contentUnavailable = false,
+            questions = emptyList(),
+            guardToken = "guard-one",
+        )
+        val first = batch.toGuard()
+        val second = batch.copy(guardToken = "guard-two").toGuard()
+        assertEquals("guard-one", first.value)
+        assertEquals("guard-two", second.value)
+        assertTrue(first != second)
+        val fallback = batch.copy(guardToken = "").toGuard()
+        assertEquals("batch-same:open", fallback.value)
+    }
+
 }
 
 /** Minimal encrypted-store stand-in shared across model lifetimes. */

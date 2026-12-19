@@ -14,12 +14,12 @@ struct ApprovalCardView: View {
     private var isPending: Bool {
         approval.actionable
     }
-    private var isResolving: Bool { bridge.resolvingApprovalId == approval.approvalId }
+    private var isResolving: Bool { bridge.isResolvingApproval(approval.approvalId) }
     private var isOnline: Bool {
         bridge.conversation?.availability == .live
     }
     private var canAct: Bool {
-        isPending && bridge.resolvingApprovalId == nil && isOnline
+        isPending && !bridge.isResolvingApproval(approval.approvalId) && isOnline
     }
     private var previewDetail: String {
         if !approval.toolName.isEmpty { return approval.toolName }

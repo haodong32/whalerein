@@ -1,11 +1,11 @@
 use super::model::effective_effort;
-use super::session_list::{common_parent_path, display_name};
+use super::session_list::{common_parent_path, display_name, session_list_empty_reason};
 use super::*;
 use crate::api::{
     ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider, ModelProviderFailure,
     SessionCapabilities, SessionModel,
 };
-use crate::app_state::snapshot::{SessionRow, SessionStatus};
+use crate::app_state::snapshot::{SessionListEmptyReason, SessionRow, SessionStatus};
 
 fn capabilities(modes: &[&str], _running: bool) -> SessionCapabilities {
     SessionCapabilities {
@@ -872,4 +872,42 @@ fn effective_model_view_tolerates_an_unknown_provider_or_model() {
     assert_eq!(view.effort.as_deref(), Some("max"));
     assert_eq!(view.effort_name, None);
     assert!(!view.disambiguate_provider);
+}
+
+#[test]
+fn empty_reason_requires_a_completed_row_less_page() {
+    // An in-flight or still-loading page is not a confirmed empty result.
+    assert_eq!(session_list_empty_reason(false, 0, true, false, 3), None);
+    // Rows are visible, so nothing needs explaining.
+    assert_eq!(session_list_empty_reason(true, 2, true, false, 3), None);
+}
+
+#[test]
+fn empty_reason_prefers_archived_only_over_a_filtered_result() {
+    assert_eq!(
+        session_list_empty_reason(true, 0, false, false, 2),
+        Some(SessionListEmptyReason::ArchivedOnly)
+    );
+    // The archive toggle already reveals those rows; the filter still explains
+    // the rest.
+    assert_eq!(
+        session_list_empty_reason(true, 0, true, false, 2),
+        Some(SessionListEmptyReason::ArchivedOnly)
+    );
+}
+
+#[test]
+fn empty_reason_reports_a_filter_only_when_no_archived_rows_are_hidden() {
+    assert_eq!(
+        session_list_empty_reason(true, 0, true, false, 0),
+        Some(SessionListEmptyReason::Filtered)
+    );
+    // With archived rows visible, a zero-row page is genuinely filtered.
+    assert_eq!(
+        session_list_empty_reason(true, 0, true, true, 4),
+        Some(SessionListEmptyReason::Filtered)
+    );
+    // No filter and no hidden archive: the Host really has no sessions.
+    assert_eq!(session_list_empty_reason(true, 0, false, true, 0), None);
+    assert_eq!(session_list_empty_reason(true, 0, false, false, 0), None);
 }

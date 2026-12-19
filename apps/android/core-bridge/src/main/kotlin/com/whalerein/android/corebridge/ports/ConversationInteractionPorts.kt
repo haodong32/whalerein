@@ -29,9 +29,7 @@ import com.whalerein.android.corebridge.AppQuestionBatchView
 import com.whalerein.android.corebridge.ApprovalItem
 import com.whalerein.android.corebridge.ConversationSnapshot
 import com.whalerein.android.corebridge.QuestionAnswerInput
-import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import kotlinx.serialization.json.Json
-import com.whalerein.android.corebridge.StoreSnapshot
 
 /**
  * Approvals and questions projected from the shared conversation snapshot.
@@ -42,9 +40,6 @@ import com.whalerein.android.corebridge.StoreSnapshot
  * machine still owns the authoritative Host submission.
  */
 internal class PendingInputAdapter(private val owner: AndroidCore) : PendingInputPort {
-    private fun appSession(scope: SessionRef) =
-        AppSessionRef(scope.host.hostId.value, scope.sessionId.value)
-
     private suspend fun openAndRead(scope: SessionRef): ConversationSnapshot {
         val bridge = owner.appController()
         val current = bridge.conversationSnapshot()
@@ -53,7 +48,7 @@ internal class PendingInputAdapter(private val owner: AndroidCore) : PendingInpu
         ) {
             return current
         }
-        bridge.dispatch(AppAction.OpenConversation(appSession(scope)))
+        bridge.dispatch(AppAction.OpenConversation(scope.toAppSessionRef()))
         return bridge.conversationSnapshot()
             ?: throw BridgeFailure.Unavailable("The conversation is unavailable.")
     }
@@ -93,14 +88,16 @@ internal class PendingInputAdapter(private val owner: AndroidCore) : PendingInpu
         val conversation = openAndRead(scope)
         val approval = conversation.approvals.firstOrNull { it.approvalId == approvalId }
             ?: return PendingActionOutcome.ResolvedElsewhere
-        if (guard != approval.guard()) {
-            return PendingActionOutcome.GuardChanged(approval.guard())
+        val currentGuard = approval.toGuard()
+        if (guard != currentGuard) {
+            return PendingActionOutcome.GuardChanged(currentGuard)
         }
         if (!approval.state.isPendingApproval()) {
             return PendingActionOutcome.ResolvedElsewhere
         }
         val bridge = owner.appController()
-        bridge.dispatch(
+        bridge.dispatchScoped(
+            scope.toAppSessionRef(),
             if (decision == ApprovalDecision.Approve) {
                 AppAction.Approve(approvalId)
             } else {
@@ -144,8 +141,9 @@ internal class PendingInputAdapter(private val owner: AndroidCore) : PendingInpu
         val conversation = openAndRead(scope)
         val batch = conversation.questions.batches.firstOrNull { it.batchId == batchId }
             ?: return PendingActionOutcome.ResolvedElsewhere
-        if (guard != batch.guard()) {
-            return PendingActionOutcome.GuardChanged(batch.guard())
+        val currentGuard = batch.toGuard()
+        if (guard != currentGuard) {
+            return PendingActionOutcome.GuardChanged(currentGuard)
         }
         if (!batch.answerable) {
             return PendingActionOutcome.ResolvedElsewhere
@@ -158,7 +156,10 @@ internal class PendingInputAdapter(private val owner: AndroidCore) : PendingInpu
             )
         }
         val bridge = owner.appController()
-        bridge.dispatch(AppAction.AnswerQuestions(batchId, inputs))
+        bridge.dispatchScoped(
+            scope.toAppSessionRef(),
+            AppAction.AnswerQuestions(batchId, inputs),
+        )
         when (bridge.conversationSnapshot()?.command?.status) {
             AppCommandStatus.SETTLED, AppCommandStatus.ACCEPTED ->
                 PendingActionOutcome.Applied(batchId)
@@ -202,19 +203,15 @@ private fun String.isPendingApproval(): Boolean {
     return token == "pending"
 }
 
-private fun ApprovalItem.guard(): Guard = Guard("$approvalId:$version")
-
 private fun ApprovalItem.toPendingItem(): PendingItem = PendingItem.Approval(
     PendingApproval(
         approvalId = approvalId,
         title = toolName,
         body = reason,
-        guard = guard(),
+        guard = toGuard(),
         expiresAtMillis = expiresAtUnixMs.takeIf { it > 0 },
     ),
 )
-
-private fun AppQuestionBatchView.guard(): Guard = Guard("$batchId:$phase")
 
 private fun AppQuestionBatchView.toPendingItem(): PendingItem.Questions =
     PendingItem.Questions(
@@ -238,7 +235,7 @@ private fun AppQuestionBatchView.toPendingItem(): PendingItem.Questions =
                     },
                 )
             },
-            guard = guard(),
+            guard = toGuard(),
             title = batchId,
         ),
     )
@@ -254,9 +251,6 @@ private fun AppQuestionBatchView.toPendingItem(): PendingItem.Questions =
 internal class DraftAdapter(private val owner: AndroidCore) : DraftPort {
     private fun controller(): AppControllerBridge = owner.appController()
 
-    private fun appSession(scope: SessionRef, sessionId: String = scope.sessionId.value): AppSessionRef =
-        AppSessionRef(scope.host.hostId.value, sessionId)
-
     override suspend fun load(scope: SessionRef): Outcome<String?> = outcomeOf {
         controller().readDraft(
             scope.host.hostId.value,
@@ -266,12 +260,12 @@ internal class DraftAdapter(private val owner: AndroidCore) : DraftPort {
 
     override suspend fun save(scope: SessionRef, text: String): Outcome<Unit> = suspendOutcome {
         controller().dispatch(
-            AppAction.SaveDraft(appSession(scope), text),
+            AppAction.SaveDraft(scope.toAppSessionRef(), text),
         )
     }
 
     override suspend fun clear(scope: SessionRef): Outcome<Unit> = suspendOutcome {
-        controller().dispatch(AppAction.ClearDraft(appSession(scope)))
+        controller().dispatch(AppAction.ClearDraft(scope.toAppSessionRef()))
     }
 
     override suspend fun savePendingSend(
@@ -280,7 +274,7 @@ internal class DraftAdapter(private val owner: AndroidCore) : DraftPort {
     ): Outcome<Unit> = suspendOutcome {
         controller().dispatch(
             AppAction.SaveDraft(
-                appSession(scope, pendingSendStorageKey(scope.sessionId.value)),
+                scope.toAppSessionRef(pendingSendStorageKey(scope.sessionId.value)),
                 encodePendingSend(record),
             ),
         )
@@ -298,7 +292,9 @@ internal class DraftAdapter(private val owner: AndroidCore) : DraftPort {
 
     override suspend fun clearPendingSend(scope: SessionRef): Outcome<Unit> = suspendOutcome {
         controller().dispatch(
-            AppAction.ClearDraft(appSession(scope, pendingSendStorageKey(scope.sessionId.value))),
+            AppAction.ClearDraft(
+                scope.toAppSessionRef(pendingSendStorageKey(scope.sessionId.value)),
+            ),
         )
     }
 }

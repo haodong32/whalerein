@@ -34,6 +34,8 @@ extension SessionCreateView {
 
     func submit() async {
         guard let bridge, let agentId = effectiveAgentId, canSubmit else { return }
+        let token = submission
+        let startedLifecycle = lifecycle
         isSubmitting = true
         errorKey = nil
         defer { isSubmitting = false }
@@ -53,14 +55,40 @@ extension SessionCreateView {
             preferredSessionId: nil,
             instanceId: agentId
         )
-        guard let sessionId = await bridge.createSession(hostId: hostId, request: request) else {
+        guard let sessionId = await performCreate(hostId: hostId, request: request) else {
+            guard completionIsCurrent(startedLifecycle), !token.isCancelled else { return }
             errorKey = bridge.lastErrorCode
                 .map { L10nKey.errorKey(for: AppStateBridge.appErrorCode($0)) } ?? .errorInternal
+            return
+        }
+        // A confirmation that arrives after the runtime replacement or identity
+        // transition must not reopen a conversation or surface a stale notice.
+        guard completionIsCurrent(startedLifecycle) else { return }
+        guard !token.isCancelled else {
+            onRetainedResult?(hostId, sessionId)
             return
         }
         SessionCreateMemory.save(hostId: hostId, agentId: agentId, cwd: cwd)
         openConversation(hostId, sessionId)
         dismiss()
+    }
+
+    private func completionIsCurrent(_ started: SessionCreateLifecycle?) -> Bool {
+        guard let started else { return true }
+        guard let lifecycleIsCurrent else { return false }
+        return lifecycleIsCurrent(started)
+    }
+
+    private func performCreate(
+        hostId: String,
+        request: SessionCreateRequest
+    ) async -> String? {
+        #if DEBUG
+        if let createOverride {
+            return await createOverride(hostId, request)
+        }
+        #endif
+        return await bridge?.createSession(hostId: hostId, request: request)
     }
 
     static func onlineAgentIds(bridge: AppStateBridge?, hostId: String) -> [String] {
@@ -69,6 +97,7 @@ extension SessionCreateView {
         if !managed.isEmpty {
             return managed.filter { $0.availability == "online" }.map(\.agentId)
         }
+        guard bridge.sessionHostId == hostId else { return [] }
         return bridge.sessionAgents.filter(\.isOnline).map(\.agentId)
     }
 

@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import WhaleReinMobile
 @testable import WhaleRein
 
 @MainActor
@@ -10,6 +11,7 @@ final class FakeInstanceStatusService: InstanceStatusService {
     var status: InstanceStatus
     var currentSessionId: String?
     var statusError: Error?
+    var selectDefaultHostError: Error?
 
     init(status: InstanceStatus, currentSessionId: String? = nil) {
         self.status = status
@@ -23,9 +25,33 @@ final class FakeInstanceStatusService: InstanceStatusService {
 
     func defaultHost() async throws -> String? { status.defaultHost }
 
-    func selectDefaultHost(hostId: String) async throws {}
+    func selectDefaultHost(hostId: String) async throws {
+        if let selectDefaultHostError { throw selectDefaultHostError }
+    }
 
     func currentCloudSessionId() async throws -> String? { currentSessionId }
+}
+
+@MainActor
+final class GatedInstanceStatusService: InstanceStatusService {
+    private(set) var statusRequestCount = 0
+    private var pending: [CheckedContinuation<InstanceStatus, Error>] = []
+
+    func instanceStatus() async throws -> InstanceStatus {
+        statusRequestCount += 1
+        return try await withCheckedThrowingContinuation { continuation in
+            pending.append(continuation)
+        }
+    }
+
+    func release(_ index: Int, with result: Result<InstanceStatus, Error>) {
+        guard pending.indices.contains(index) else { return }
+        pending.remove(at: index).resume(with: result)
+    }
+
+    func defaultHost() async throws -> String? { nil }
+    func selectDefaultHost(hostId: String) async throws {}
+    func currentCloudSessionId() async throws -> String? { nil }
 }
 
 @Suite("Account settings app sessions")
@@ -33,7 +59,8 @@ final class FakeInstanceStatusService: InstanceStatusService {
 struct AccountSettingsModelTests {
     private func status(
         service: InstanceServiceKind = .cloud,
-        accountState: InstanceAccountState = .signedIn
+        accountState: InstanceAccountState = .signedIn,
+        defaultHost: String? = nil
     ) -> InstanceStatus {
         InstanceStatus(
             service: service,
@@ -41,7 +68,7 @@ struct AccountSettingsModelTests {
             instanceId: "cloud-production",
             accountState: accountState,
             remoteSignoutPending: false,
-            defaultHost: nil,
+            defaultHost: defaultHost,
             deviceAccess: .ready,
             configPath: "/tmp/config.toml",
             dataDir: "/tmp"
@@ -210,6 +237,32 @@ struct AccountSettingsModelTests {
         #expect(model.sessions.count == 2)
     }
 
+    @Test("a stale session listing cannot overwrite a completed revocation")
+    func staleSessionListingCannotOverwriteRevocation() async throws {
+        let (model, cloud) = makeModel()
+        var signedOut: [Bool] = []
+        model.onSignedOut = { signedOut.append($0) }
+        await model.load()
+        let current = try #require(model.sessions.first(where: { $0.isCurrent }))
+        let before = cloud.sessionsRequestCount
+        cloud.sessionsGateEnabled = true
+
+        let load = Task { await model.loadSessions() }
+        var spins = 0
+        while cloud.sessionsRequestCount == before && spins < 200 {
+            spins += 1
+            await Task.yield()
+        }
+        #expect(cloud.sessionsRequestCount > before)
+
+        await model.revoke(session: current)
+        cloud.releaseSessions()
+        await load.value
+
+        #expect(model.sessions.first(where: { $0.sessionId == current.sessionId })?.state == .revoked)
+        #expect(signedOut == [false])
+    }
+
     @Test("real revoke through the runtime wiring clears Cloud sign-in presentation")
     func revokedCurrentSessionClearsRuntimeCloudState() async throws {
         let (runtime, directory) = try makePatrolRuntime()
@@ -304,5 +357,141 @@ struct AccountSettingsModelTests {
         #expect(model.statusError == nil)
         #expect(model.sessionsError == nil)
         #expect(model.sessions.isEmpty)
+    }
+
+    @Test("loadOverview clears sessions loaded for an earlier account visit")
+    func loadOverviewClearsLoadedSessions() async throws {
+        let (model, _) = makeModel()
+
+        await model.load()
+        #expect(!model.sessions.isEmpty)
+
+        await model.loadOverview()
+
+        #expect(model.sessions.isEmpty)
+        #expect(model.sessionsPresentation == .empty)
+    }
+
+    @Test("loadOverview ignores a session listing that is already in flight")
+    func loadOverviewInvalidatesInFlightSessionListing() async throws {
+        let (model, cloud) = makeModel()
+        await model.loadStatus()
+        cloud.sessionsGateEnabled = true
+
+        let load = Task { await model.loadSessions() }
+        await cloud.waitForSessionsStart()
+
+        await model.loadOverview()
+        cloud.releaseSessions()
+        await load.value
+
+        #expect(model.sessions.isEmpty)
+        #expect(model.sessionsPresentation == .empty)
+    }
+
+    @Test("a revoked account status read reports the access failure")
+    func revokedStatusReadReportsAccessFailure() async throws {
+        let bridge = try AppStateBridge.fixture("""
+        {
+          "host_id": "studio-mac",
+          "active_session": "",
+          "shell_revoked": true,
+          "sessions": []
+        }
+        """)
+        let model = AccountSettingsModel(bridge: bridge)
+
+        await model.loadStatus()
+        for _ in 0..<100 where bridge.shell?.access != AccessState.revoked {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(model.statusError == .revoked)
+        #expect(bridge.shell?.access == AccessState.revoked)
+    }
+
+    @Test("an older overview cannot overwrite a newer status or Host projection")
+    func olderOverviewCannotOverwriteNewerStatusOrHosts() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let statusService = GatedInstanceStatusService()
+        let model = AccountSettingsModel(
+            bridge: bridge,
+            statusService: statusService,
+            cloud: FakeCloudAccountService()
+        )
+
+        let older = Task { await model.loadOverview() }
+        while statusService.statusRequestCount < 1 {
+            await Task.yield()
+        }
+        let newer = Task { await model.loadOverview() }
+        while statusService.statusRequestCount < 2 {
+            await Task.yield()
+        }
+
+        statusService.release(1, with: .success(status(accountState: .signedIn)))
+        await newer.value
+        let newerHosts = model.hosts
+        #expect(!newerHosts.isEmpty)
+        #expect(model.status?.accountState == .signedIn)
+
+        statusService.release(0, with: .success(status(accountState: .signedOut)))
+        await older.value
+
+        #expect(model.status?.accountState == .signedIn)
+        #expect(model.statusError == nil)
+        #expect(model.hosts == newerHosts)
+    }
+
+    @Test("opening an overview during revocation keeps the operation busy")
+    func overviewDuringRevokeDoesNotClearBusyState() async throws {
+        let (model, cloud) = makeModel()
+        await model.load()
+        let currentRow = model.sessions.first { $0.isCurrent }
+        let current = try #require(currentRow)
+        cloud.revokeGateEnabled = true
+
+        let revocation = Task { await model.revoke(session: current) }
+        while cloud.revokeRequestCount == 0 {
+            await Task.yield()
+        }
+        #expect(model.isBusy)
+
+        await model.loadOverview()
+
+        #expect(model.isBusy)
+        #expect(model.revokingScope == .one(current.sessionId))
+        #expect(model.sessions.count == 2)
+
+        // A second revocation while the first is in flight must be rejected.
+        let other = try #require(model.sessions.first(where: { !$0.isCurrent }))
+        await model.revoke(session: other)
+        #expect(cloud.revokeRequestCount == 1)
+
+        cloud.releaseRevoke(state: .revoked)
+        await revocation.value
+        #expect(!model.isBusy)
+        #expect(model.lastRevocation?.scope == .one(current.sessionId))
+    }
+
+    @Test("a failed default-Host selection restores the previous selection")
+    func defaultHostFailureRestoresPreviousSelection() async throws {
+        let statusService = FakeInstanceStatusService(
+            status: status(defaultHost: "old-host"),
+            currentSessionId: "session-current"
+        )
+        let model = AccountSettingsModel(
+            bridge: nil,
+            statusService: statusService,
+            cloud: FakeCloudAccountService()
+        )
+        await model.loadStatus()
+        #expect(model.defaultHostId == "old-host")
+
+        statusService.selectDefaultHostError = SessionServiceError(.timeout)
+        await model.selectDefaultHost("new-host")
+
+        #expect(model.defaultHostId == "old-host")
+        #expect(model.defaultHostError == .timeout)
     }
 }

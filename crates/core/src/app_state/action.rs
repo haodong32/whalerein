@@ -249,6 +249,8 @@ pub enum AppAction {
         session: SessionRef,
         attachment_ref: String,
         outcome: AppExportOutcome,
+        #[serde(default)]
+        generation: u64,
     },
 
     /// List retained sends and pending control/pairing operations.

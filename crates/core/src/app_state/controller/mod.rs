@@ -28,13 +28,26 @@ use crate::app_state::observer::{
 use crate::app_state::policy::resolve_delivery;
 use crate::app_state::scope::ScopeToken;
 use crate::app_state::snapshot::{
-    AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus, AppDeliveryChoice,
-    AppMessageRead, AppMessageReference, AppRetainedOperation, AppSendReply, AppSessionDetail,
-    QuestionAnswerInput, SessionRef, StoreScope, StoreSnapshot, WaitPhase,
+    AccessState, AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus,
+    AppDeliveryChoice, AppMessageRead, AppMessageReference, AppRetainedOperation, AppSendReply,
+    AppSessionDetail, QuestionAnswerInput, SessionRef, StoreScope, StoreSnapshot, WaitPhase,
 };
 use crate::app_state::stores::conversation::core_queue_action;
 use crate::app_state::stores::AppState;
 use crate::app_state::timeline::item_from_message;
+
+#[derive(Clone)]
+struct ScopedConversationTarget {
+    session: SessionRef,
+    generation: u64,
+}
+
+tokio::task_local! {
+    /// The generation-bound target of a scoped dispatch. Conversation handlers
+    /// resolve their scope through this value so a check made at dispatch entry
+    /// cannot be separated from the target used after an await.
+    static SCOPED_CONVERSATION: ScopedConversationTarget;
+}
 
 /// Cross-platform clock so optimistic timestamps stay deterministic in tests.
 pub trait Clock: Send + Sync + 'static {
@@ -142,6 +155,10 @@ struct Shared {
     clock: Arc<dyn Clock>,
     scopes: Mutex<ScopeTokens>,
     observation: Mutex<Option<Observation>>,
+    /// Serializes the "check generation, then register the backend
+    /// observation" step so a stale open cannot take the slot from a newer
+    /// reconnect after its own check passed.
+    observation_start: tokio::sync::Mutex<()>,
     host_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pairing: Mutex<PairingRuntime>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
@@ -176,20 +193,70 @@ impl Shared {
             .iter()
             .map(|scope| crate::app_state::stores::revision_of(&state, *scope))
             .collect();
+        let hosts_before = state.shell.host_ids();
+        let cloud_only_before = state.shell.cloud_only_host_ids();
+        let cloud_generation_before = state.shell.cloud_account_generation();
         let value = change(&mut state);
+        let mut removed_hosts: Vec<String> = hosts_before
+            .into_iter()
+            .filter(|host_id| !state.shell.has_host(host_id))
+            .collect();
+        if state.shell.cloud_account_generation() != cloud_generation_before {
+            // An account switch can retain the same Host id under a new
+            // account; its sibling-store projections still belong to the old
+            // account, so clear prior Cloud-only hosts even when they remain.
+            removed_hosts.extend(cloud_only_before);
+            removed_hosts.sort();
+            removed_hosts.dedup();
+        }
+        // Clearing sibling projections is part of the same state transition:
+        // snapshot revisions are compared after the Host reconciliation is
+        // applied. This is the single Host-removal reconcile point.
+        state.clear_hosts_from_stores(&removed_hosts);
         let mut snapshots = Vec::new();
         for (index, scope) in SCOPES.iter().enumerate() {
             if crate::app_state::stores::revision_of(&state, *scope) != before[index] {
                 snapshots.push(state.snapshot(*scope));
             }
         }
+        drop(state);
+        if !removed_hosts.is_empty() {
+            self.cancel_downloads_for_hosts(&removed_hosts);
+        }
         (value, snapshots)
+    }
+
+    /// A Host removed by any state transition no longer owns in-flight
+    /// attachment downloads, whether the removal came from a Shell refresh or
+    /// a Cloud account mutation.
+    fn cancel_downloads_for_hosts(&self, removed_hosts: &[String]) {
+        let active: Vec<Cancellation> = {
+            let mut downloads = self.downloads.lock().expect("download lock");
+            let keys: Vec<(SessionRef, String)> = downloads
+                .keys()
+                .filter(|(session, _)| removed_hosts.contains(&session.host_id))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| downloads.remove(&key))
+                .collect()
+        };
+        if active.is_empty() {
+            return;
+        }
+        for cancellation in &active {
+            cancellation.cancel();
+        }
     }
 
     fn publish(&self, snapshots: Vec<StoreSnapshot>, deltas: Vec<LiveDelta>) {
         let mut events: Vec<AppEvent> = snapshots.into_iter().map(AppEvent::Snapshot).collect();
         events.extend(deltas.into_iter().map(AppEvent::Delta));
         self.hub.publish(&events);
+        // State is visible before waiters resume; a Host removal or transfer
+        // transition that wakes a wait must never let it observe an older
+        // Attachments snapshot.
+        self.attachment_changed.notify_waiters();
     }
 
     fn update<T>(&self, change: impl FnOnce(&mut AppState) -> T) -> T {
@@ -528,6 +595,7 @@ impl AppController {
                 clock,
                 scopes: Mutex::new(ScopeTokens::default()),
                 observation: Mutex::new(None),
+                observation_start: tokio::sync::Mutex::new(()),
                 host_monitor: Mutex::new(None),
                 pairing: Mutex::new(PairingRuntime::default()),
                 downloads: Mutex::new(HashMap::new()),
@@ -551,6 +619,7 @@ impl AppController {
                 clock,
                 scopes: Mutex::new(ScopeTokens::default()),
                 observation: Mutex::new(None),
+                observation_start: tokio::sync::Mutex::new(()),
                 host_monitor: Mutex::new(None),
                 pairing: Mutex::new(PairingRuntime::default()),
                 downloads: Mutex::new(HashMap::new()),
@@ -651,12 +720,54 @@ impl AppController {
 
     fn session_scope(&self) -> AppResult<(SessionRef, u64)> {
         let state = self.shared.state.lock().expect("app state");
+        if let Ok(scoped) = SCOPED_CONVERSATION.try_with(Clone::clone) {
+            return if state
+                .conversation
+                .is_current(scoped.generation, &scoped.session)
+            {
+                Ok((scoped.session, scoped.generation))
+            } else {
+                Err(AppError::new(ErrorCode::NotOpen))
+            };
+        }
         state
             .conversation
             .session()
             .cloned()
             .map(|session| (session, state.conversation.generation()))
             .ok_or_else(|| AppError::new(ErrorCode::NotOpen))
+    }
+
+    /// Capture the generation of an explicit-session result target.
+    ///
+    /// Under a scoped dispatch the target generation is authoritative even if
+    /// the same session has since been reopened. An unscoped dispatch only
+    /// captures the generation when that session is actually open.
+    fn result_generation_for(&self, session: &SessionRef) -> Option<u64> {
+        let state = self.shared.state.lock().expect("app state");
+        if let Ok(scoped) = SCOPED_CONVERSATION.try_with(Clone::clone) {
+            return (scoped.session == *session
+                && state.conversation.is_current(scoped.generation, session))
+            .then_some(scoped.generation);
+        }
+        (state.conversation.session() == Some(session)).then(|| state.conversation.generation())
+    }
+
+    /// Capture the current open target and generation before an await whose
+    /// result does not carry its originating generation.
+    fn current_open_scope(&self) -> Option<(SessionRef, u64)> {
+        let state = self.shared.state.lock().expect("app state");
+        if let Ok(scoped) = SCOPED_CONVERSATION.try_with(Clone::clone) {
+            return state
+                .conversation
+                .is_current(scoped.generation, &scoped.session)
+                .then_some((scoped.session, scoped.generation));
+        }
+        state
+            .conversation
+            .session()
+            .cloned()
+            .map(|session| (session, state.conversation.generation()))
     }
 
     fn capabilities(&self) -> (Option<SessionCapabilities>, bool) {
@@ -667,9 +778,51 @@ impl AppController {
         )
     }
 
+    /// Execute one user intent only while `target` is still the open
+    /// conversation at the exact open generation the caller observed.
+    ///
+    /// The target and generation are checked before dispatch and then bound to
+    /// the task for the duration of the action. Conversation handlers resolve
+    /// their target through that binding, so reopening the same session or
+    /// switching sessions on another thread cannot retarget the action.
+    pub async fn dispatch_scoped(
+        &self,
+        target: &SessionRef,
+        generation: u64,
+        action: AppAction,
+    ) -> AppResult<()> {
+        let (open, open_generation) = self.session_scope()?;
+        if &open != target || open_generation != generation {
+            return Err(AppError::new(ErrorCode::NotOpen));
+        }
+        SCOPED_CONVERSATION
+            .scope(
+                ScopedConversationTarget {
+                    session: target.clone(),
+                    generation,
+                },
+                self.dispatch(action),
+            )
+            .await
+    }
+
+    /// Record a terminal access failure in the Shell projection. Other errors
+    /// leave the state unchanged; successful actions do not clear it.
+    fn record_access_failure(&self, error: &AppError) {
+        let access = match error.code {
+            ErrorCode::Revoked => AccessState::Revoked,
+            ErrorCode::ProtocolIncompatible => AccessState::UpgradeRequired(error.clone()),
+            _ => return,
+        };
+        self.shared.update(|state| state.shell.set_access(access));
+    }
+
     /// Execute one user intent.
     pub async fn dispatch(&self, action: AppAction) -> AppResult<()> {
-        match action {
+        if SCOPED_CONVERSATION.try_with(|_| ()).is_ok() {
+            self.session_scope()?;
+        }
+        let result = match action {
             AppAction::RefreshShell => self.refresh_shell().await,
             AppAction::ConnectHost { host_id } => self.connect_host(&host_id).await,
             AppAction::DisconnectHost { host_id } => {
@@ -723,46 +876,26 @@ impl AppController {
             AppAction::LoadSessions { host_id } => self.load_sessions(&host_id).await,
             AppAction::LoadMoreSessions { host_id } => self.load_more_sessions(&host_id).await,
             AppAction::SetSessionAgentFilter { host_id, agent_id } => {
-                let changed = self
-                    .shared
-                    .update(|state| state.session_list.set_agent_filter(agent_id.as_deref()));
-                if changed {
-                    self.load_sessions(&host_id).await
-                } else {
-                    Ok(())
-                }
+                self.reload_sessions_after_change(Some(&host_id), |list| {
+                    list.set_agent_filter(agent_id.as_deref())
+                })
+                .await
             }
             AppAction::SetSessionWorkspaceFilter { host_id, cwd } => {
-                let changed = self
-                    .shared
-                    .update(|state| state.session_list.set_cwd_filter(cwd.as_deref()));
-                if changed {
-                    self.load_sessions(&host_id).await
-                } else {
-                    Ok(())
-                }
+                self.reload_sessions_after_change(Some(&host_id), |list| {
+                    list.set_cwd_filter(cwd.as_deref())
+                })
+                .await
             }
             AppAction::SearchSessions { query } => {
-                let (changed, host_id) = self.shared.update(|state| {
-                    let changed = state.session_list.set_query(&query);
-                    (changed, state.session_list.host_id().to_owned())
-                });
-                if changed && !host_id.is_empty() {
-                    self.load_sessions(&host_id).await
-                } else {
-                    Ok(())
-                }
+                self.reload_sessions_after_change(None, |list| list.set_query(&query))
+                    .await
             }
             AppAction::SetShowsArchived { shows_archived } => {
-                let (changed, host_id) = self.shared.update(|state| {
-                    let changed = state.session_list.set_shows_archived(shows_archived);
-                    (changed, state.session_list.host_id().to_owned())
-                });
-                if changed && !host_id.is_empty() {
-                    self.load_sessions(&host_id).await
-                } else {
-                    Ok(())
-                }
+                self.reload_sessions_after_change(None, |list| {
+                    list.set_shows_archived(shows_archived)
+                })
+                .await
             }
             AppAction::OpenConversation { session } => self.open_conversation(&session).await,
             AppAction::PauseConversation => {
@@ -803,8 +936,12 @@ impl AppController {
             AppAction::Interrupt => self.interrupt().await,
             AppAction::RefreshCommand => self.refresh_command().await,
             AppAction::DiscardLocalItem { item_id } => {
-                self.shared
-                    .update(|state| state.conversation.discard_local_item(&item_id));
+                let (session, generation) = self.session_scope()?;
+                self.shared.update(|state| {
+                    if state.conversation.is_current(generation, &session) {
+                        state.conversation.discard_local_item(&item_id);
+                    }
+                });
                 Ok(())
             }
             AppAction::RecoverSend => self.recover_send().await,
@@ -820,6 +957,7 @@ impl AppController {
                 self.wait_for_quiescence(timeout_ms).await
             }
             AppAction::CancelWait => {
+                self.session_scope()?;
                 self.cancel_wait();
                 Ok(())
             }
@@ -870,11 +1008,6 @@ impl AppController {
                 model,
                 effort,
             } => {
-                self.shared.update(|state| {
-                    state
-                        .session_management
-                        .set_scope(&session.host_id, Some(&session.session_id));
-                });
                 self.select_model_at(&session, &provider, &model, effort.as_deref())
                     .await
             }
@@ -928,11 +1061,12 @@ impl AppController {
                 session,
                 attachment_ref,
                 outcome,
+                generation,
             } => {
                 self.shared.update(|state| {
                     state
                         .attachments
-                        .record_export(&session, &attachment_ref, outcome);
+                        .record_export(&session, &attachment_ref, generation, outcome);
                 });
                 Ok(())
             }
@@ -947,7 +1081,11 @@ impl AppController {
             AppAction::LoadCachedMessageCount { session } => {
                 self.load_cached_message_count(&session).await
             }
+        };
+        if let Err(error) = &result {
+            self.record_access_failure(error);
         }
+        result
     }
 }
 

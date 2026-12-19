@@ -29,6 +29,7 @@ import com.whalerein.android.corebridge.LiveDelta
 import com.whalerein.android.corebridge.MobileAppController
 import com.whalerein.android.corebridge.SessionListSnapshot
 import com.whalerein.android.corebridge.SessionManagementSnapshot
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import com.whalerein.android.corebridge.ShellSnapshot
 import com.whalerein.android.corebridge.StoreScope
 import com.whalerein.android.corebridge.StoreSnapshot
@@ -114,8 +115,30 @@ class AppControllerBridge private constructor(
      * Dispatch one intent. The blocking UniFFI call runs on the IO dispatcher so
      * callers can invoke it from the main thread.
      */
+    internal var dispatchBefore: (suspend (AppAction) -> Unit)? = null
+
     suspend fun dispatch(action: AppAction) {
-        withContext(Dispatchers.IO) { controller.dispatch(action) }
+        withContext(Dispatchers.IO) {
+            dispatchBefore?.invoke(action)
+            controller.dispatch(action)
+        }
+    }
+
+    /**
+     * Dispatch one intent only while `session` is still the open conversation.
+     * Core also checks the conversation's open generation, so reopening the
+     * same session invalidates earlier scoped actions.
+     */
+    suspend fun dispatchScoped(session: AppSessionRef, action: AppAction) {
+        withContext(Dispatchers.IO) {
+            dispatchBefore?.invoke(action)
+            val conversation = conversationSnapshot()
+            val generation = conversation
+                ?.takeIf { it.session == session }
+                ?.generation
+                ?: 0uL
+            controller.dispatchScoped(session, generation, action)
+        }
     }
 
     fun shutdown() {

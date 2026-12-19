@@ -36,10 +36,10 @@ extension SessionListView {
         Section {
             VStack(alignment: .leading, spacing: 10) {
                 hostStatusStrip
-                if bridge.isMultiAgent, bridge.displayState == .content, !isSearching {
+                if bridge.isMultiAgent, effectiveDisplayState == .content, !isSearching {
                     agentChipsBar
                 }
-                if !isSearching, bridge.displayState == .content {
+                if !isSearching, effectiveDisplayState == .content {
                     modePicker
                 }
             }
@@ -118,7 +118,13 @@ extension SessionListView {
             ),
             bridge: bridge,
             selectedId: $selectedId,
+            activeProjectScopeCwd: $activeProjectScopeCwd,
             hostId: bridge.sessionHostId,
+            canCreateEmpty: bridge.canCreateSession(hostId: bridge.sessionHostId)
+                && bridge.hostStatus(
+                    for: bridge.sessionHostId,
+                    fallbackOnline: bridge.host(bridge.sessionHostId)?.online ?? false
+                ).isOnline,
             onSelect: onSelect,
             onDetails: onDetails,
             onFork: onFork,
@@ -128,28 +134,15 @@ extension SessionListView {
                     agentId: project.instanceId,
                     cwd: project.cwd
                 )
+            },
+            onCreateEmpty: {
+                createContext = SessionCreateContext(
+                    hostId: bridge.sessionHostId,
+                    agentId: nil,
+                    cwd: nil
+                )
             }
         )
-    }
-
-    func agentSectionHeader(_ agent: SessionListAgentSummary) -> some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(agent.isOnline ? Color.green : Color(.tertiaryLabel))
-                .frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            Text(verbatim: agent.name)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(agent.isOnline ? Color(.label) : .secondary)
-            Spacer()
-            if !agent.isOnline {
-                Text(L10nKey.sessionsAgentOffline.key)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .textCase(nil)
-        .accessibilityIdentifier("sessions.agent.\(agent.agentId)")
     }
 
     // MARK: - Shared list chrome
@@ -208,21 +201,116 @@ extension SessionListView {
 
     @ViewBuilder
     var stateOverlay: some View {
-        switch bridge.displayState {
+        switch hostsPresentation {
         case .loading:
-            ProgressView(L10nKey.sessionsLoading.key)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityIdentifier("sessions.loading")
+            hostsLoadingState
         case .failed:
-            failureState
-        case .empty:
-            emptyState
+            hostsFailureState
+        case .noHosts:
+            noHostsState
         case .content:
-            if isSearching, bridge.sessionRows.isEmpty {
+            switch sessionOverlay {
+            case .content:
+                EmptyView()
+            case .loading:
+                ProgressView(L10nKey.sessionsLoading.key)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("sessions.loading")
+            case .failed:
+                failureState
+            case .empty:
+                emptyState
+            case .filteredEmpty:
+                filteredEmptyState
+            case .searchEmpty:
                 ContentUnavailableView.search(text: searchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("sessions.searchEmpty")
+            case .archivedOnly:
+                archivedOnlyState
             }
         }
+    }
+
+    private var filteredEmptyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsFilteredEmpty.key, systemImage: "line.3.horizontal.decrease.circle")
+        } actions: {
+            Button(L10nKey.sessionsClearFilters.key) {
+                Task {
+                    await bridge.setSessionAgentFilter(nil)
+                    await bridge.setSessionWorkspaceFilter(nil)
+                }
+            }
+            .accessibilityIdentifier("sessions.clearFilters")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.filteredEmpty")
+    }
+
+    private var noHostsState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.conversationNoHostsTitle.key, systemImage: "desktopcomputer")
+        } description: {
+            Text(
+                isStandaloneShell
+                    ? L10n.hostsEmpty.key
+                    : L10n.hostsEmptyCloud.key
+            )
+        } actions: {
+            if isStandaloneShell, let onAddHost {
+                Button(L10n.hostsAdd.key) {
+                    onAddHost()
+                }
+                .accessibilityIdentifier("sessions.addHost")
+            }
+            Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                .accessibilityIdentifier("sessions.noHostsRetry")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.noHosts")
+    }
+
+    private var hostsLoadingState: some View {
+        ProgressView(L10nKey.sessionsLoading.key)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("sessions.hostsLoading")
+    }
+
+    /// A failed Host load is not an authoritative empty account. Surface the
+    /// failure with retry instead of claiming there are no Hosts.
+    private var hostsFailureState: some View {
+        let code = bridge.hostsLoadError ?? .internalError
+        return ContentUnavailableView {
+            Label(L10nKey.hostsLoadError.key, systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(L10nKey.errorKey(for: code).key)
+        } actions: {
+            Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.hostsFailed")
+    }
+
+    /// Every matching session is archived and archived rows are hidden. The
+    /// archive toggle reveals them without clearing the active filter.
+    private var archivedOnlyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsArchivedOnly.key, systemImage: "archivebox")
+        } actions: {
+            Button(L10nKey.sessionsShowArchived.key) {
+                bridge.setShowsArchived(true)
+            }
+            .accessibilityIdentifier("sessions.archivedOnly.showArchived")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("sessions.archivedOnly")
+    }
+
+    private var isStandaloneShell: Bool {
+        bridge.shell?.service == InstanceServiceKind.standalone.rawValue
     }
 
     private var failureState: some View {
@@ -273,20 +361,41 @@ struct ProjectSectionsView: View {
     let sections: [SessionProjectSection]
     let bridge: AppStateBridge
     @Binding var selectedId: String?
+    /// Workspace scope the pushed drill-down owns; the root uses it to tell a
+    /// live project scope from a late dispatch after the drill-down popped.
+    @Binding var activeProjectScopeCwd: String?
     let hostId: String
+    /// The empty-computer action mirrors the toolbar: available only when the
+    /// Host can create sessions and is online.
+    let canCreateEmpty: Bool
     let onSelect: (SessionRow) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
     let onCreate: (WorkspaceSummaryView) -> Void
+    let onCreateEmpty: () -> Void
 
     @ViewBuilder
     var body: some View {
         if sections.allSatisfy(\.projects.isEmpty) {
-            Section {
-                ContentUnavailableView {
-                    Label(L10nKey.sessionsProjectEmpty.key, systemImage: "folder")
+            switch Self.emptyPresentation(
+                filterActive: bridge.agentFilter != nil || bridge.cwdFilter != nil,
+                sessionsExist: !bridge.sessionRows.isEmpty
+            ) {
+            case .filteredEmpty:
+                Section {
+                    filteredEmptyState
+                        .listRowBackground(Color.clear)
                 }
-                .listRowBackground(Color.clear)
+            case .sessionsWithoutProjects:
+                Section {
+                    emptyComputerState(hasSessions: true)
+                        .listRowBackground(Color.clear)
+                }
+            case .noSessions:
+                Section {
+                    emptyComputerState(hasSessions: false)
+                        .listRowBackground(Color.clear)
+                }
             }
         } else {
             ForEach(sections) { section in
@@ -319,6 +428,44 @@ struct ProjectSectionsView: View {
         }
     }
 
+    private func emptyComputerState(hasSessions: Bool) -> some View {
+        // `hasSessions` comes from the shared empty-presentation decision:
+        // Core skips sessions without a working directory when it groups
+        // workspaces, so "no projects" can coexist with sessions on the Host.
+        return ContentUnavailableView {
+            Label(
+                hasSessions
+                    ? L10nKey.sessionsEmptyNoProjects.key
+                    : L10nKey.sessionsEmptyComputer.key,
+                systemImage: hasSessions ? "folder" : "bubble.left.and.bubble.right"
+            )
+        } actions: {
+            if canCreateEmpty {
+                Button(L10nKey.sessionsCreateTitle.key) {
+                    onCreateEmpty()
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("sessions.emptyComputer.create")
+            }
+        }
+        .accessibilityIdentifier("sessions.emptyComputer")
+    }
+
+    private var filteredEmptyState: some View {
+        ContentUnavailableView {
+            Label(L10nKey.sessionsFilteredEmpty.key, systemImage: "line.3.horizontal.decrease.circle")
+        } actions: {
+            Button(L10nKey.sessionsClearFilters.key) {
+                Task {
+                    await bridge.setSessionAgentFilter(nil)
+                    await bridge.setSessionWorkspaceFilter(nil)
+                }
+            }
+            .accessibilityIdentifier("projects.clearFilters")
+        }
+        .accessibilityIdentifier("projects.filteredEmpty")
+    }
+
     private func projectLink(_ project: WorkspaceSummaryView, agentName: String?) -> some View {
         NavigationLink {
             ProjectSessionsView(
@@ -327,6 +474,7 @@ struct ProjectSectionsView: View {
                 agentName: agentName,
                 bridge: bridge,
                 selectedId: $selectedId,
+                activeProjectScopeCwd: $activeProjectScopeCwd,
                 onSelect: onSelect,
                 onDetails: onDetails,
                 onFork: onFork,

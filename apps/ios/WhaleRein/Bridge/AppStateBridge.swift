@@ -39,9 +39,23 @@ struct LiveReplyState: Sendable {
     }
 }
 
+enum DefaultHostSelectionResult {
+    case success
+    case failure(AppErrorCode)
+    case superseded
+}
+
 @MainActor
 @Observable
 final class AppStateBridge {
+    /// Generation-bound target for one scoped action. The Core conversation's
+    /// open generation advances on close, pause and reopen, so a target
+    /// captured before any of those cannot retarget the next lifecycle.
+    struct ScopedConversationTarget {
+        let session: SessionRef
+        let generation: UInt64
+    }
+
     private(set) var shell: ShellSnapshot?
     private(set) var sessionList: SessionListSnapshot?
     private(set) var conversation: ConversationSnapshot?
@@ -50,6 +64,10 @@ final class AppStateBridge {
     private(set) var diagnostics: DiagnosticsSnapshot?
     private(set) var live = LiveReplyState()
     var lastErrorCode: ErrorCode?
+    /// Called when Core's authoritative shell access state changes.
+    @ObservationIgnored var onAccessStateChanged: ((AccessState) -> Void)?
+    /// Last access state published to the runtime for change detection.
+    @ObservationIgnored private var lastAccessState: AccessState = .none
 
     /// App-owned root directory for staged attachment downloads on the active instance.
     var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()
@@ -57,15 +75,46 @@ final class AppStateBridge {
     var selectedHostId: String?
     var hostsLoadStatus: LoadStatus = .idle
     var hostsLoadError: AppErrorCode?
+    @ObservationIgnored var hostsLoadTask: Task<Void, Never>?
+    private struct DefaultHostSelectionRequest {
+        let hostId: String
+        let continuation: CheckedContinuation<DefaultHostSelectionResult, Never>
+    }
+    @ObservationIgnored private var defaultHostSelectionInFlight = false
+    @ObservationIgnored private var pendingDefaultHostSelection: DefaultHostSelectionRequest?
+    #if DEBUG
+    @ObservationIgnored var forgetDeviceOverride: (() async throws -> Void)?
+    /// Test seam: gate or replace a fork dispatch without touching Core.
+    @ObservationIgnored var forkSessionOverride: ((String, String) async -> String?)?
+    /// Test seams: observe accepted default-Host intents and gate a dispatch
+    /// without replacing Core's selection.
+    @ObservationIgnored var defaultHostSelectionRequestObserver: ((String) -> Void)?
+    @ObservationIgnored var selectDefaultHostBeforeDispatch: ((String) async -> Void)?
+    /// Test seam: intercept one generation-scoped dispatch before Core sees
+    /// it. Tests use it to hold an in-flight action, observe another session,
+    /// or force a deterministic transport failure.
+    @ObservationIgnored var beforeScopedDispatch: (@MainActor (AppAction, ScopedConversationTarget) async throws -> Void)?
+    #endif
 
     /// UI-only conversation view state (disclosure toggles, draft text, in-flight flags).
     var openSessionTitle: String = ""
+    /// Route whose composer is visible. It leads Core's open session while the
+    /// replacement open is still settling, so drafts are saved to the session
+    /// the user is editing rather than the lagging Core snapshot.
+    var conversationRoute: SessionRef?
     var draftText: String = ""
     var selectedDelivery: AppDeliveryChoice?
     var expandedBlockIds: Set<String> = []
-    var isSending = false
-    var resolvingApprovalId: String?
-    var submittingQuestionBatchId: String?
+    /// Running-delivery preference mirrored from the active configuration.
+    /// A resend is a send and must use the same policy as the composer.
+    var defaultRunningDelivery: AppDeliveryChoice = .queue
+    /// Sessions with an in-flight send. Keyed by session identity so one
+    /// session's slow submit never disables another session's composer.
+    var sendingSessionKeys: Set<String> = []
+    /// Approval and question actions are keyed by item identity, not by a
+    /// bridge-wide "something is in flight" flag.
+    var resolvingApprovalIds: Set<String> = []
+    var submittingQuestionBatchIds: Set<String> = []
     var conversationActionError: L10nKey?
     var scrollToBottomNonce: Int = 0
 
@@ -172,10 +221,31 @@ final class AppStateBridge {
         }
     }
 
+    /// Dispatch an action only while `target` is still the open conversation
+    /// at the captured open generation. Mirrors `dispatch`'s error handling;
+    /// Core rejects the action with `NotOpen` if the user switched sessions or
+    /// reopened the same session after the UI captured `target`.
+    func dispatch(_ action: AppAction, in target: ScopedConversationTarget) async throws {
+        do {
+            try await dispatchScopedRaw(action, in: target)
+            lastErrorCode = nil
+        } catch {
+            lastErrorCode = (error as? FfiError)?.code
+            throw error
+        }
+    }
+
     /// Dispatch a best-effort action without changing the surfaced error state.
     /// Late or auxiliary reads must not leak a failure into the active action.
-    func dispatchQuietly(_ action: AppAction) async {
+    func dispatchBestEffort(_ action: AppAction) async {
         try? await dispatchRaw(action)
+    }
+
+    /// Scoped best-effort dispatch: Core rejects an action whose target is no
+    /// longer the open conversation, and a late failure stays off the active
+    /// action's error state.
+    func dispatchBestEffort(_ action: AppAction, in target: ScopedConversationTarget) async {
+        try? await dispatchScopedRaw(action, in: target)
     }
 
     private func dispatchRaw(_ action: AppAction) async throws {
@@ -185,8 +255,130 @@ final class AppStateBridge {
         }.value
     }
 
+    private func dispatchScopedRaw(
+        _ action: AppAction,
+        in target: ScopedConversationTarget
+    ) async throws {
+        #if DEBUG
+        if let beforeScopedDispatch {
+            try await beforeScopedDispatch(action, target)
+        }
+        #endif
+        let controller = self.controller
+        try await Task.detached(priority: .userInitiated) {
+            try controller.dispatchScoped(
+                session: target.session,
+                generation: target.generation,
+                action: action
+            )
+        }.value
+    }
+
+    func isSending(in session: SessionRef?) -> Bool {
+        guard let session else { return false }
+        return isSending(hostId: session.hostId, sessionId: session.sessionId)
+    }
+
+    func isSending(hostId: String, sessionId: String) -> Bool {
+        guard !hostId.isEmpty, !sessionId.isEmpty else { return false }
+        return sendingSessionKeys.contains(Self.conversationScopeKey(hostId: hostId, sessionId: sessionId))
+    }
+
+    func isResolvingApproval(_ approvalId: String) -> Bool {
+        resolvingApprovalIds.contains(approvalId)
+    }
+
+    func isSubmittingQuestion(_ batchId: String) -> Bool {
+        submittingQuestionBatchIds.contains(batchId)
+    }
+
+    nonisolated static func conversationScopeKey(hostId: String, sessionId: String) -> String {
+        "\(hostId)\u{1F}\(sessionId)"
+    }
+
+    /// Shared modern running-delivery resolution for the composer and resend.
+    /// Prefer the user's configured running mode when the source advertises it,
+    /// otherwise fall back to Core's projected default.
+    nonisolated static func resolveRunningDelivery(
+        choices: [AppDeliveryChoice],
+        defaultRunningDelivery: AppDeliveryChoice,
+        defaultChoice: AppDeliveryChoice?
+    ) -> AppDeliveryChoice {
+        if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
+        return defaultChoice ?? choices.first ?? .queue
+    }
+
+    var runningDelivery: AppDeliveryChoice {
+        Self.resolveRunningDelivery(
+            choices: conversation?.delivery.choices ?? [.queue],
+            defaultRunningDelivery: defaultRunningDelivery,
+            defaultChoice: conversation?.delivery.defaultChoice
+        )
+    }
+
     func dispatchIgnoringFailure(_ action: AppAction) {
-        Task { try? await dispatch(action) }
+        Task {
+            _ = try? await dispatch(action)
+        }
+    }
+
+    /// Serialize default-Host selection so only one Core mutation is in flight.
+    /// A newer intent replaces any waiting intent; the superseded caller gets
+    /// `.superseded` and therefore cannot surface a stale error.
+    func selectDefaultHostCoalesced(_ hostId: String) async -> DefaultHostSelectionResult {
+        #if DEBUG
+        defaultHostSelectionRequestObserver?(hostId)
+        #endif
+        return await withCheckedContinuation { continuation in
+            if let pending = pendingDefaultHostSelection {
+                pendingDefaultHostSelection = nil
+                pending.continuation.resume(returning: .superseded)
+            }
+            if defaultHostSelectionInFlight {
+                pendingDefaultHostSelection = DefaultHostSelectionRequest(
+                    hostId: hostId,
+                    continuation: continuation
+                )
+            } else {
+                defaultHostSelectionInFlight = true
+                _ = Task {
+                    await self.runDefaultHostSelection(hostId: hostId, continuation: continuation)
+                }
+            }
+        }
+    }
+
+    private func runDefaultHostSelection(
+        hostId: String,
+        continuation: CheckedContinuation<DefaultHostSelectionResult, Never>
+    ) async {
+        var current = (hostId: hostId, continuation: continuation)
+        while true {
+            #if DEBUG
+            if let gate = selectDefaultHostBeforeDispatch {
+                await gate(current.hostId)
+            }
+            #endif
+            let outcome: DefaultHostSelectionResult
+            do {
+                try await dispatch(.selectDefaultHost(hostId: current.hostId))
+                refresh(.shell)
+                outcome = .success
+            } catch {
+                let code = (error as? FfiError)?.code ?? .internal
+                lastErrorCode = code
+                outcome = .failure(AppStateBridge.appErrorCode(code))
+            }
+            if let pending = pendingDefaultHostSelection {
+                pendingDefaultHostSelection = nil
+                current.continuation.resume(returning: .superseded)
+                current = (pending.hostId, pending.continuation)
+                continue
+            }
+            current.continuation.resume(returning: outcome)
+            defaultHostSelectionInFlight = false
+            return
+        }
     }
 
     func refreshAll() {
@@ -222,7 +414,8 @@ final class AppStateBridge {
         case .protocolIncompatible: return .protocolVersionIncompatible
         case .unauthorized, .authenticationRequired, .authorizationExpired:
             return .security
-        case .notOpen, .unknownScenario, .selectionRequired: return .invalidInput
+        case .notOpen: return .notOpen
+        case .unknownScenario, .selectionRequired: return .invalidInput
         case .instanceUnavailable, .unavailable: return .unavailable
         case .approvalDigestMismatch: return .staleApproval
         case .payloadTooLarge: return .invalidInput
@@ -244,7 +437,7 @@ final class AppStateBridge {
         return .errorInternal
     }
 
-    static func attachmentErrorKey(for error: AppError?) -> L10nKey? {
+    nonisolated static func attachmentErrorKey(for error: AppError?) -> L10nKey? {
         guard let code = error?.code else { return nil }
         switch code {
         case .conflict: return .conversationAttachmentConflict
@@ -287,7 +480,10 @@ final class AppStateBridge {
     func apply(_ snapshot: StoreSnapshot) {
         switch snapshot {
         case let .shell(value):
-            if value.revision >= (shell?.revision ?? 0) { shell = value }
+            if value.revision >= (shell?.revision ?? 0) {
+                shell = value
+                publishAccessIfChanged(value.access)
+            }
         case let .sessionList(value):
             if value.revision >= (sessionList?.revision ?? 0) { sessionList = value }
         case let .conversation(value):
@@ -299,7 +495,10 @@ final class AppStateBridge {
         case let .diagnostics(value):
             if value.revision >= (diagnostics?.revision ?? 0) { diagnostics = value }
         case let .all(value):
-            if value.shell.revision >= (shell?.revision ?? 0) { shell = value.shell }
+            if value.shell.revision >= (shell?.revision ?? 0) {
+                shell = value.shell
+                publishAccessIfChanged(value.shell.access)
+            }
             if value.sessionList.revision >= (sessionList?.revision ?? 0) { sessionList = value.sessionList }
             applyConversation(value.conversation)
             if value.sessionManagement.revision >= (sessionManagement?.revision ?? 0) {
@@ -311,6 +510,12 @@ final class AppStateBridge {
         if let shell {
             resolvePairingWaiters(shell.pairing)
         }
+    }
+
+    private func publishAccessIfChanged(_ access: AccessState) {
+        guard access != lastAccessState else { return }
+        lastAccessState = access
+        onAccessStateChanged?(access)
     }
 
     func resetLivePreview() {

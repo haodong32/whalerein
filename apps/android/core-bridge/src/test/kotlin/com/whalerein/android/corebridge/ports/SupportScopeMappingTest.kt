@@ -6,7 +6,6 @@ import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.support.ForgetMode
 import com.whalerein.android.state.support.ForgetReport
 import com.whalerein.android.state.support.RetentionCertainty
-import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.RevocationScope
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals

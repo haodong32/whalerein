@@ -324,6 +324,11 @@ pub struct AppQuestionBatchView {
     pub can_cancel: bool,
     pub content_unavailable: bool,
     pub questions: Vec<AppQuestionItemView>,
+    /// Opaque identity for the Host-validated guard (`session_id`,
+    /// `source_epoch`, `version`, `phase`, `digest`). Editable UI state is keyed
+    /// on this token so the same `batch_id` with a new guard starts empty.
+    #[serde(default)]
+    pub guard_token: String,
 }
 
 /// Whole question facet for the open conversation.
@@ -507,6 +512,11 @@ pub struct QuotaState {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct ConversationSnapshot {
     pub revision: u64,
+    /// Monotonic identity of the current open lifecycle. A scoped action must
+    /// present the generation it was captured for; closing, pausing, or
+    /// reopening the conversation invalidates earlier generations.
+    #[serde(default)]
+    pub generation: u64,
     pub session: Option<SessionRef>,
     pub status: LoadStatus,
     pub error: Option<AppError>,

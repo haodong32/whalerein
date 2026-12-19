@@ -14,6 +14,83 @@ impl AppController {
         media_type: &str,
         name: &str,
     ) -> AppResult<()> {
+        self.begin_attachment_download_inner(
+            session,
+            attachment_ref,
+            destination,
+            file_name,
+            overwrite,
+            media_type,
+            name,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_attachment_download_with_gate(
+        &self,
+        session: &SessionRef,
+        attachment_ref: &str,
+        destination: String,
+        file_name: Option<String>,
+        overwrite: bool,
+        media_type: &str,
+        name: &str,
+        gate: &(dyn Fn() + Send + Sync),
+    ) -> AppResult<()> {
+        self.begin_attachment_download_inner(
+            session,
+            attachment_ref,
+            destination,
+            file_name,
+            overwrite,
+            media_type,
+            name,
+            Some(gate),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_attachment_download_inner(
+        &self,
+        session: &SessionRef,
+        attachment_ref: &str,
+        destination: String,
+        file_name: Option<String>,
+        overwrite: bool,
+        media_type: &str,
+        name: &str,
+        gate: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> AppResult<()> {
+        let host_present = {
+            let state = self.shared.state.lock().expect("app state");
+            state.shell.has_host(&session.host_id)
+        };
+        if !host_present {
+            return Err(AppError::new(ErrorCode::NotFound));
+        }
+        let key = (session.clone(), attachment_ref.to_owned());
+        // Register the cancellation slot before touching state. Identity reset
+        // drains this map; holding the slot from the start means a reset that
+        // lands in the state/registration gap still cancels this transfer.
+        let scope_token = self.shared.identity_child_token();
+        let cancellation = Cancellation::new();
+        let inserted = {
+            let mut downloads = self.shared.downloads.lock().expect("download lock");
+            if downloads
+                .get(&key)
+                .is_some_and(|current| !current.is_cancelled())
+            {
+                false
+            } else {
+                downloads.insert(key.clone(), cancellation.clone());
+                true
+            }
+        };
+        if !inserted {
+            return Ok(());
+        }
         let ((token, generation), snapshots) = self.shared.mutate(|state| {
             let token = state.identity_scope();
             let generation =
@@ -24,13 +101,23 @@ impl AppController {
         });
         self.shared.publish(snapshots, Vec::new());
         let Some(generation) = generation else {
+            self.remove_download_entry(&key, &cancellation);
             return Ok(());
         };
-        let cancellation = Cancellation::new();
-        self.shared.downloads.lock().expect("download lock").insert(
-            (session.clone(), attachment_ref.to_owned()),
-            cancellation.clone(),
-        );
+        if let Some(gate) = gate {
+            gate();
+        }
+        if scope_token.is_cancelled() || cancellation.is_cancelled() {
+            self.remove_download_entry(&key, &cancellation);
+            cancellation.cancel();
+            self.shared.update(|state| {
+                state
+                    .attachments
+                    .cancel_generation(session, attachment_ref, generation);
+            });
+            self.shared.attachment_changed.notify_waiters();
+            return Ok(());
+        }
         let request = AttachmentRequest {
             key: session.key(),
             reference: attachment_ref.to_owned(),
@@ -39,7 +126,6 @@ impl AppController {
             overwrite,
         };
         let shared = Arc::clone(&self.shared);
-        let scope_token = self.shared.identity_child_token();
         let result_token = token;
         let forward_token = result_token.clone();
         let session = session.clone();
@@ -82,6 +168,16 @@ impl AppController {
             );
         });
         Ok(())
+    }
+
+    fn remove_download_entry(&self, key: &(SessionRef, String), cancellation: &Cancellation) {
+        let mut downloads = self.shared.downloads.lock().expect("download lock");
+        if downloads
+            .get(key)
+            .is_some_and(|current| current.same(cancellation))
+        {
+            downloads.remove(key);
+        }
     }
 
     /// Wait until one transfer is terminal or the caller's budget expires.

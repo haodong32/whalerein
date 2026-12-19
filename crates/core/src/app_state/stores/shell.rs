@@ -7,7 +7,7 @@ use crate::api::{ConnectionSnapshot, HostInfo};
 use crate::app_state::backend::{RetainedOperation, RetainedOperations, ShellStatus};
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
-    AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
+    AccessState, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
     AppRetainedOperation, AuthState, HostRow, LastSessionRef, RecoverySignal, ShellSnapshot,
 };
 use crate::app_state::stores::cloud::CloudStore;
@@ -29,6 +29,7 @@ struct ShellEnv {
 #[derive(Default)]
 struct ShellIdentity {
     auth: AuthState,
+    access: AccessState,
     hosts: Vec<HostRow>,
     active_host: Option<String>,
     default_host: Option<String>,
@@ -78,8 +79,31 @@ impl ShellStore {
         self.identity.cloud.account_generation()
     }
 
+    pub(crate) fn cloud_has_seen_account(&self) -> bool {
+        self.identity.cloud.has_seen_account()
+    }
+
     fn bump(&mut self) {
         self.revision += 1;
+    }
+
+    /// Current Core-owned access lifecycle state.
+    pub(crate) fn access(&self) -> &AccessState {
+        &self.identity.access
+    }
+
+    /// Set the access lifecycle state, bumping only on an actual change.
+    pub(crate) fn set_access(&mut self, access: AccessState) {
+        if self.identity.access != access {
+            self.identity.access = access;
+            self.bump();
+        }
+    }
+
+    /// Clear a retained revocation or upgrade state after authoritative
+    /// recovery, bumping only when there was something to clear.
+    pub(crate) fn clear_access(&mut self) {
+        self.set_access(AccessState::None);
     }
 
     pub(crate) fn snapshot(&self) -> ShellSnapshot {
@@ -87,6 +111,7 @@ impl ShellStore {
         ShellSnapshot {
             revision: self.revision,
             auth: id.auth,
+            access: self.access().clone(),
             hosts: id
                 .hosts
                 .iter()
@@ -184,11 +209,12 @@ impl ShellStore {
         token
     }
 
-    pub(crate) fn apply_load(&mut self, token: OpToken, status: ShellStatus) {
+    pub(crate) fn apply_load(&mut self, token: OpToken, status: ShellStatus) -> bool {
         if !self.load.accepts(token) {
-            return;
+            return false;
         }
         self.apply(status);
+        true
     }
 
     pub(crate) fn load_accepts(&self, token: OpToken) -> bool {
@@ -432,6 +458,21 @@ impl ShellStore {
             .collect()
     }
 
+    pub(crate) fn host_ids(&self) -> Vec<String> {
+        self.identity
+            .hosts
+            .iter()
+            .map(|host| host.host_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn has_host(&self, host_id: &str) -> bool {
+        self.identity
+            .hosts
+            .iter()
+            .any(|host| host.host_id == host_id)
+    }
+
     /// Drop Cloud-derived provenance on every Host after an account change or
     /// sign-out, removing Hosts that are not paired locally.
     ///
@@ -505,9 +546,14 @@ impl ShellStore {
         self.bump();
     }
 
-    /// Apply the terminal result of the pairing attempt.
+    /// Apply the terminal result of the pairing attempt. A confirmed pairing
+    /// is an authoritative recovery and clears a retained access failure.
     pub(crate) fn finish_pairing(&mut self, outcome: AppPairingOutcome) {
+        let recovered = outcome.code.is_none();
         self.identity.pairing.finish(outcome);
+        if recovered {
+            self.identity.access = AccessState::None;
+        }
         self.bump();
     }
 

@@ -40,6 +40,8 @@ pub struct ScenarioBehavior {
     pub send_uncertain: bool,
     /// Report the send as rejected.
     pub send_rejected: bool,
+    /// The Host reports this device as revoked while accepting a send.
+    pub send_revoked: bool,
     /// Refuse the send with a workspace quota block.
     pub send_quota_blocked: bool,
     /// Retry hint carried by the scripted quota block, in milliseconds.
@@ -54,6 +56,16 @@ pub struct ScenarioBehavior {
     /// After an approval conflict, the bounded approval refresh reports the
     /// approval is gone (resolved or expired elsewhere).
     pub approval_conflict_empty: bool,
+    /// Override the approval decision command receipt status.
+    pub approval_command: Option<crate::api::OnlineStatus>,
+    /// Override the question answer command receipt status.
+    pub question_command: Option<crate::api::OnlineStatus>,
+    /// Override the pending queue mutation command receipt status.
+    pub queue_command: Option<crate::api::OnlineStatus>,
+    /// Override the session model selection command receipt status.
+    pub model_selection_command: Option<crate::api::OnlineStatus>,
+    /// Override the interrupt command receipt status.
+    pub interrupt_command: Option<crate::api::OnlineStatus>,
     /// Keep an answered question batch observable briefly before removal.
     pub delay_question_removal: bool,
     /// Stream one assistant reply as soon as the conversation opens.
@@ -77,10 +89,43 @@ pub struct ScenarioBehavior {
     pub cloud_failure: bool,
     /// Report a revoked account session from the Cloud refresh.
     pub cloud_unauthorized: bool,
+    /// The Cloud directory reports this device as revoked.
+    pub cloud_directory_revoked: bool,
+    /// The Host reports this device as revoked while listing sessions.
+    pub session_list_revoked: bool,
+    /// The Host reports this device as revoked while observing history.
+    pub session_history_revoked: bool,
+    /// The Host reports this device as revoked while reading session details.
+    pub session_details_revoked: bool,
+    /// The Host reports this device as revoked while loading a draft.
+    pub draft_revoked: bool,
     /// Lose the native callback-exchange response without a definitive result.
     pub cloud_auth_complete_timeout: bool,
+    /// The Host reports this device as revoked while cancelling Cloud sign-in.
+    pub cloud_auth_cancel_revoked: bool,
+    /// The Host reports this device as revoked while creating a session.
+    pub create_revoked: bool,
+    /// The Host reports this device as revoked while selecting a default host.
+    pub default_host_revoked: bool,
+    /// The Host reports this device as revoked while revoking the device.
+    pub revoke_device_revoked: bool,
+    /// The Host reports this device as revoked while loading the shell.
+    pub shell_revoked: bool,
+    /// The Host reports an incompatible protocol version while loading the shell.
+    pub shell_protocol_incompatible: bool,
+    /// Authoritative shell load reports this device-grant state (defaults from
+    /// the scenario). Exercises the "paired but not granted" recovery hole.
+    pub shell_device_access: Option<String>,
+    /// The Host reports this device as revoked while loading diagnostics.
+    pub diagnostics_revoked: bool,
+    /// The Host reports this device as revoked while starting the host monitor.
+    pub host_monitor_revoked: bool,
     /// Fail the Standalone pairing attempt before any prompt is published.
     pub pairing_fails: bool,
+    /// The Host reports this device as revoked while pairing.
+    pub pairing_revoked: bool,
+    /// Fail the local device-forget operation.
+    pub forget_device_failure: bool,
     /// Never publish a pairing prompt, exercising the prompt window.
     pub pairing_silent: bool,
     /// Confirmed prompt for a pairing attempt. Defaults to the scenario Host.
@@ -301,6 +346,12 @@ impl ScenarioBackend {
 
 impl CoreBackend for ScenarioBackend {
     fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
+        if self.behavior.shell_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
+        if self.behavior.shell_protocol_incompatible {
+            return Box::pin(async { Err(CoreError::ProtocolIncompatible) });
+        }
         let mut status = self.scenario.shell.clone();
         if status.service.is_empty() {
             status.service = "standalone".to_owned();
@@ -315,6 +366,9 @@ impl CoreBackend for ScenarioBackend {
         }
         if status.device_access.is_empty() {
             status.device_access = if status.paired { "ready" } else { "unpaired" }.to_owned();
+        }
+        if let Some(access) = &self.behavior.shell_device_access {
+            status.device_access = access.clone();
         }
         let removed = self.removed_hosts.lock().expect("removed hosts").clone();
         status.hosts.retain(|host| !removed.contains(&host.host_id));
@@ -347,6 +401,9 @@ impl CoreBackend for ScenarioBackend {
         &self,
         host_ids: Vec<String>,
     ) -> BoxFuture<'_, CoreResult<HostMonitorSubscription>> {
+        if self.behavior.host_monitor_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let (sender, changes) = mpsc::channel(16);
         let mut hosts = Vec::new();
         for host_id in host_ids {
@@ -365,6 +422,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn load_draft(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<Option<String>>> {
+        if self.behavior.draft_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let key = Self::key_id(key);
         let value = self.drafts.lock().expect("drafts").get(&key).cloned();
         Box::pin(async move { Ok(value) })
@@ -388,6 +448,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn forget_device(&self) -> BoxFuture<'_, CoreResult<()>> {
+        if self.behavior.forget_device_failure {
+            return Box::pin(async { Err(CoreError::Conflict("forget failed".into())) });
+        }
         self.identity_reset
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.drafts.lock().expect("drafts").clear();
@@ -404,6 +467,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn revoke_device(&self) -> BoxFuture<'_, CoreResult<()>> {
+        if self.behavior.revoke_device_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         self.identity_reset
             .store(true, std::sync::atomic::Ordering::SeqCst);
         *self.default_host.lock().expect("default host") = None;
@@ -449,6 +515,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn cloud_auth_cancel(&self) -> BoxFuture<'_, CoreResult<()>> {
+        if self.behavior.cloud_auth_cancel_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         if self.behavior.cloud_failure {
             return Box::pin(async { Err(CoreError::HostOffline) });
         }
@@ -506,6 +575,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn cloud_directory(&self) -> BoxFuture<'_, CoreResult<Vec<CloudDirectoryHostEntry>>> {
+        if self.behavior.cloud_directory_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         if self.behavior.cloud_failure {
             return Box::pin(async { Err(CoreError::HostOffline) });
         }
@@ -553,6 +625,9 @@ impl CoreBackend for ScenarioBackend {
         let host_id = self.scenario.host_id.clone();
         let device_id = format!("device-{host_id}");
         Box::pin(async move {
+            if behavior.pairing_revoked {
+                return Err(CoreError::Revoked);
+            }
             if behavior.pairing_fails {
                 return Err(CoreError::Unavailable("pairing is unavailable".into()));
             }
@@ -591,6 +666,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        if self.behavior.default_host_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let exists = self
             .scenario
             .shell
@@ -636,7 +714,11 @@ impl CoreBackend for ScenarioBackend {
     ) -> BoxFuture<'_, CoreResult<SessionList>> {
         let request = request.clone();
         let sessions = self.scenario.sessions.clone();
+        let revoked = self.behavior.session_list_revoked;
         Box::pin(async move {
+            if revoked {
+                return Err(CoreError::Revoked);
+            }
             if request.host_id != self.scenario.host_id {
                 return Err(CoreError::NotFound("host".into()));
             }
@@ -700,6 +782,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn load_session_details(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionSummary>> {
+        if self.behavior.session_details_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let session = self
             .known_session(key)
             .ok_or_else(|| CoreError::NotFound("session details are unavailable".into()));
@@ -825,7 +910,11 @@ impl CoreBackend for ScenarioBackend {
             model: model.to_owned(),
             effort: effort.map(str::to_owned),
         };
-        let mut handle = self.handle(OnlineStatus::Succeeded);
+        let status = self
+            .behavior
+            .model_selection_command
+            .unwrap_or(OnlineStatus::Succeeded);
+        let mut handle = self.handle(status);
         handle.model_selection = Some(ModelSelectionReceipt {
             selected: Some(selected),
             effect_scope: "session".to_owned(),
@@ -840,6 +929,9 @@ impl CoreBackend for ScenarioBackend {
         _input: CreateSessionInput,
         _instance_id: Option<&str>,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        if self.behavior.create_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let id = self.next_id();
         let session_id = format!("session-created-{id}");
         let summary = SessionSummary {
@@ -930,6 +1022,9 @@ impl CoreBackend for ScenarioBackend {
         key: &SessionKey,
         continuation: Option<String>,
     ) -> BoxFuture<'_, CoreResult<HistoryPage>> {
+        if self.behavior.session_history_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let session = key.clone();
         let messages = self.scenario.history.clone();
         let short = self.behavior.short_history;
@@ -1008,6 +1103,9 @@ impl CoreBackend for ScenarioBackend {
         text: &str,
         _delivery: DeliveryMode,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        if self.behavior.send_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         if self.behavior.send_quota_blocked {
             let retry_after_ms = self.behavior.quota_retry_after_ms;
             return Box::pin(async move {
@@ -1377,12 +1475,20 @@ impl CoreBackend for ScenarioBackend {
         _action: PendingQueueAction,
         _text: &str,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
-        let handle = self.handle(OnlineStatus::Succeeded);
+        let status = self
+            .behavior
+            .queue_command
+            .unwrap_or(OnlineStatus::Succeeded);
+        let handle = self.handle(status);
         Box::pin(async move { Ok(handle) })
     }
 
     fn interrupt(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<CommandHandle>> {
-        let handle = self.handle(OnlineStatus::Succeeded);
+        let status = self
+            .behavior
+            .interrupt_command
+            .unwrap_or(OnlineStatus::Succeeded);
+        let handle = self.handle(status);
         Box::pin(async move { Ok(handle) })
     }
 
@@ -1421,7 +1527,11 @@ impl CoreBackend for ScenarioBackend {
                 );
             }
         }
-        let handle = self.handle(OnlineStatus::Succeeded);
+        let status = self
+            .behavior
+            .approval_command
+            .unwrap_or(OnlineStatus::Succeeded);
+        let handle = self.handle(status);
         Box::pin(async move { Ok(handle) })
     }
 
@@ -1443,37 +1553,47 @@ impl CoreBackend for ScenarioBackend {
         let batch_id = batch.batch_id.clone();
         let key = key.clone();
         let delay_removal = self.behavior.delay_question_removal;
+        let status = self
+            .behavior
+            .question_command
+            .unwrap_or(OnlineStatus::Succeeded);
+        let accepted_for_removal = matches!(
+            status,
+            OnlineStatus::Succeeded | OnlineStatus::HostAccepted | OnlineStatus::Received
+        );
         let settled = QuestionBatchInfo {
             phase: "QUESTION_SETTLED".to_owned(),
             answerable: false,
             ..batch.clone()
         };
         let backend = self.self_ref.lock().ok().and_then(|weak| weak.upgrade());
-        if let Some(backend) = backend {
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                if delay_removal {
-                    let view = QuestionView::current(
+        if accepted_for_removal {
+            if let Some(backend) = backend {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if delay_removal {
+                        let view = QuestionView::current(
+                            QuestionStamp {
+                                observation_epoch: "scenario".to_owned(),
+                                revision: 2,
+                            },
+                            vec![settled],
+                        );
+                        backend.push_questions(&key, view);
+                        tokio::time::sleep(std::time::Duration::from_millis(6_000)).await;
+                    }
+                    let removed = QuestionView::current(
                         QuestionStamp {
                             observation_epoch: "scenario".to_owned(),
                             revision: 2,
                         },
-                        vec![settled],
+                        Vec::new(),
                     );
-                    backend.push_questions(&key, view);
-                    tokio::time::sleep(std::time::Duration::from_millis(6_000)).await;
-                }
-                let removed = QuestionView::current(
-                    QuestionStamp {
-                        observation_epoch: "scenario".to_owned(),
-                        revision: 2,
-                    },
-                    Vec::new(),
-                );
-                backend.push_questions(&key, removed);
-            });
+                    backend.push_questions(&key, removed);
+                });
+            }
         }
-        let mut handle = self.handle(OnlineStatus::Succeeded);
+        let mut handle = self.handle(status);
         handle.question_receipt = Some(crate::api::QuestionReceiptInfo {
             batch_id,
             phase: "QUESTION_SETTLED".to_owned(),
@@ -1486,6 +1606,9 @@ impl CoreBackend for ScenarioBackend {
         key: &SessionKey,
         interests: ObservationInterests,
     ) -> BoxFuture<'_, CoreResult<SessionSubscription>> {
+        if self.behavior.session_history_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let key = key.clone();
         let scenario = self.scenario.clone();
         let id = Self::key_id(&key);
@@ -1634,6 +1757,9 @@ impl CoreBackend for ScenarioBackend {
     }
 
     fn load_diagnostics(&self) -> BoxFuture<'_, CoreResult<DiagnosticsSnapshot>> {
+        if self.behavior.diagnostics_revoked {
+            return Box::pin(async { Err(CoreError::Revoked) });
+        }
         let cleared = self
             .diagnostics_cleared
             .load(std::sync::atomic::Ordering::SeqCst);

@@ -26,10 +26,6 @@ enum ScenarioEntry: String, Equatable, Sendable, CaseIterable {
     }
 }
 
-struct PresentationOverrides: Equatable, Sendable {
-    var accessibilityTextSize = false
-}
-
 struct FixtureScenario: Equatable, Sendable {
     var initiallyPaired = false
 }
@@ -58,7 +54,6 @@ struct Scenario: Identifiable, Equatable, Sendable {
     let title: String
     let notes: String
     let fixture: FixtureScenario
-    let presentation: PresentationOverrides
     let entry: ScenarioEntry
 
     init(
@@ -67,7 +62,6 @@ struct Scenario: Identifiable, Equatable, Sendable {
         title: String,
         notes: String,
         fixture: FixtureScenario = FixtureScenario(),
-        presentation: PresentationOverrides = PresentationOverrides(),
         entry: ScenarioEntry = .conversation
     ) {
         self.id = id
@@ -75,7 +69,6 @@ struct Scenario: Identifiable, Equatable, Sendable {
         self.title = title
         self.notes = notes
         self.fixture = fixture
-        self.presentation = presentation
         self.entry = entry
     }
 

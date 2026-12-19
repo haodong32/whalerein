@@ -102,9 +102,9 @@ impl AppState {
         let _ = diagnostics;
     }
 
-    /// Mutate the Cloud store and, whenever the Cloud account epoch advances,
-    /// clear Cloud-derived Host projections across every store while keeping
-    /// locally paired Hosts untouched.
+    /// Mutate the Cloud store and remove Cloud-derived Host rows when the
+    /// Cloud account epoch advances. Sibling-store reconciliation is done once
+    /// by `Shared::mutate`, including when a same-id Host survives the switch.
     pub(crate) fn mutate_cloud<T>(
         &mut self,
         change: impl FnOnce(&mut cloud::CloudStore) -> T,
@@ -112,24 +112,31 @@ impl AppState {
         let before = self.shell.cloud_account_generation();
         let out = self.shell.cloud_mutate(change);
         if self.shell.cloud_account_generation() != before {
-            let removed = self.shell.clear_account_derived_hosts();
-            self.clear_hosts_from_stores(&removed);
+            let _ = self.shell.clear_account_derived_hosts();
         }
         out
     }
 
-    /// Apply a fenced shell status and, if the status changed the Cloud
-    /// account, drop projections for the previous account's Cloud-only Hosts.
+    /// Apply a fenced shell status. Sibling-store Host reconciliation is done
+    /// once by `Shared::mutate` after the shell state mutation.
     pub(crate) fn apply_shell_load(
         &mut self,
         token: op_fence::OpToken,
         status: crate::app_state::backend::ShellStatus,
     ) {
-        let before = self.shell.cloud_account_generation();
-        let prior_cloud_only = self.shell.cloud_only_host_ids();
-        self.shell.apply_load(token, status);
-        if self.shell.cloud_account_generation() != before {
-            self.clear_hosts_from_stores(&prior_cloud_only);
+        // A load only proves recovery when the device grant itself is healthy.
+        // A paired/signed-in shell can still report a revoked, revoking,
+        // sign-in-required or unavailable grant, and clearing the access state
+        // in that case would resurrect the UI on a device that Core knows is
+        // revoked.
+        let recovers_access = (status.signed_in || status.paired)
+            && matches!(
+                status.device_access.as_str(),
+                "ready" | "granted" | "unpaired"
+            );
+        let applied = self.shell.apply_load(token, status);
+        if applied && recovers_access {
+            self.shell.clear_access();
         }
     }
 
@@ -137,7 +144,7 @@ impl AppState {
     ///
     /// Uses exhaustive destructuring so adding a new store is a compile error
     /// until its account-switch rule is decided.
-    fn clear_hosts_from_stores(&mut self, removed_hosts: &[String]) {
+    pub(crate) fn clear_hosts_from_stores(&mut self, removed_hosts: &[String]) {
         if removed_hosts.is_empty() {
             return;
         }
@@ -403,8 +410,10 @@ mod tests {
         // the switch.
         let late_load = state.session_list.begin_load("host-cloud");
 
-        // Switch A -> B.
+        // Switch A -> B. Shared::mutate owns Host reconciliation in
+        // production; this store-level test applies the same sibling clear.
         state.mutate_cloud(|cloud| cloud.account(cloud_account("b")));
+        state.clear_hosts_from_stores(&["host-cloud".to_owned()]);
 
         let after_b = state.shell.snapshot();
         assert!(after_b.hosts.is_empty());

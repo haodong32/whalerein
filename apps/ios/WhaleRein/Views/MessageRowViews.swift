@@ -15,7 +15,7 @@ struct MessageRowView: View {
     var precedingWorkBlocks: [TimelineBlock] = []
     @State private var showsFailure = false
     @State private var showsSelectText = false
-    @State private var copied = false
+    @State private var copyFeedback = CopyFeedback()
 
     var body: some View {
         VStack(alignment: item.role == .user ? .trailing : .leading, spacing: 5) {
@@ -231,15 +231,11 @@ struct MessageRowView: View {
             if !fullText.isEmpty {
                 Button {
                     PlatformPasteboard.setString(fullText)
-                    copied = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        copied = false
-                    }
+                    copyFeedback.markCopied()
                 } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    Image(systemName: copyFeedback.isCopied ? "checkmark" : "doc.on.doc")
                         .font(.caption2)
-                        .foregroundStyle(copied ? Color.green : Color.secondary)
+                        .foregroundStyle(copyFeedback.isCopied ? Color.green : Color.secondary)
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
@@ -499,7 +495,7 @@ struct ToolLine: View {
     var questions: [ToolQuestion] = []
     var stepId: String? = nil
     var bridge: AppStateBridge? = nil
-    @State private var copiedOutput = false
+    @State private var copyFeedback = CopyFeedback()
 
     private var trimmedOutput: String? {
         guard let output else { return nil }
@@ -647,15 +643,13 @@ struct ToolLine: View {
 
                             Button {
                                 PlatformPasteboard.setString(text)
-                                copiedOutput = true
-                                Task {
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    copiedOutput = false
-                                }
+                                copyFeedback.markCopied()
                             } label: {
-                                Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
+                                Image(systemName: copyFeedback.isCopied ? "checkmark" : "doc.on.doc")
                                     .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(copiedOutput ? Color.green : Color.secondary)
+                                    .foregroundStyle(
+                                        copyFeedback.isCopied ? Color.green : Color.secondary
+                                    )
                                     .frame(width: 24, height: 24)
                                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     .contentShape(Rectangle())

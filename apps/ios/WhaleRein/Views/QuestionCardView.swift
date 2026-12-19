@@ -9,12 +9,22 @@ struct QuestionCardView: View {
     var pager: PendingSlotPager? = nil
 
     @State private var showsSheet = false
-    @State private var selections: [String: Set<String>] = [:]
-    @State private var customAnswers: [String: String] = [:]
+    @State private var draft: QuestionDraft
     @State private var feedback = 0
 
+    init(
+        bridge: AppStateBridge,
+        batch: AppQuestionBatchView,
+        pager: PendingSlotPager? = nil
+    ) {
+        self.bridge = bridge
+        self.batch = batch
+        self.pager = pager
+        _draft = State(initialValue: QuestionDraft(guardToken: batch.guardToken))
+    }
+
     private var isSubmitting: Bool {
-        bridge.submittingQuestionBatchId == batch.batchId
+        bridge.isSubmittingQuestion(batch.batchId)
     }
 
     private var isLive: Bool {
@@ -22,19 +32,13 @@ struct QuestionCardView: View {
     }
 
     private var hasAnswer: Bool {
-        batch.questions.contains { question in
-            let hasSelection = !(selections[question.id] ?? []).isEmpty
-            let hasCustom = !(customAnswers[question.id] ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return hasSelection || hasCustom
-        }
+        draft.hasAnswer
     }
 
     private var canSubmit: Bool {
         batch.answerable
             && !batch.contentUnavailable
             && !isSubmitting
-            && bridge.submittingQuestionBatchId == nil
             && isLive
             && hasAnswer
     }
@@ -100,6 +104,10 @@ struct QuestionCardView: View {
             questionSheet
                 .privacyShieldFromEnvironment()
         }
+        .onChange(of: batch.guardToken) { _, token in
+            draft.reconcile(guardToken: token)
+            showsSheet = false
+        }
     }
 
     private var questionSheet: some View {
@@ -143,7 +151,7 @@ struct QuestionCardView: View {
                                 Text(L10nKey.commonCancel.key)
                                     .frame(maxWidth: .infinity)
                             }
-                            .disabled(!isLive || isSubmitting || bridge.submittingQuestionBatchId != nil)
+                            .disabled(!isLive || isSubmitting)
                             .accessibilityIdentifier("question.skip.\(batch.batchId)")
                         }
                     }
@@ -185,7 +193,7 @@ struct QuestionCardView: View {
                 .foregroundStyle(.primary)
 
             ForEach(question.options) { option in
-                let selected = selections[question.id, default: []].contains(option.label)
+                let selected = draft.selectedLabels(for: question.id).contains(option.label)
                 Button {
                     toggle(option.label, for: question)
                 } label: {
@@ -220,8 +228,8 @@ struct QuestionCardView: View {
             TextField(
                 L10nKey.questionsCustomPlaceholder.key,
                 text: Binding(
-                    get: { customAnswers[question.id] ?? "" },
-                    set: { customAnswers[question.id] = $0 }
+                    get: { draft.customAnswer(for: question.id) },
+                    set: { draft.setCustom($0, for: question.id) }
                 ),
                 axis: .vertical
             )
@@ -239,33 +247,14 @@ struct QuestionCardView: View {
     }
 
     private func toggle(_ label: String, for question: AppQuestionItemView) {
-        var current = selections[question.id] ?? []
-        if question.multiSelect {
-            if current.contains(label) {
-                current.remove(label)
-            } else {
-                current.insert(label)
-            }
-        } else {
-            current = current.contains(label) ? [] : [label]
-        }
-        selections[question.id] = current
+        draft.toggle(label, for: question)
     }
 
     private func submit() async {
-        let answers = batch.questions.map { question -> QuestionAnswerInput in
-            let chosenSet = selections[question.id] ?? []
-            let offeredOrder = question.options.map(\.label).filter { chosenSet.contains($0) }
-            let extra = chosenSet.subtracting(offeredOrder).sorted()
-            let selected = offeredOrder + extra
-            let trimmed = (customAnswers[question.id] ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return QuestionAnswerInput(
-                id: question.id,
-                selected: selected,
-                custom: trimmed.isEmpty ? nil : trimmed
-            )
-        }
+        // Reconcile immediately before reading the payload so a guard change
+        // that arrived with the current body cannot send old selections.
+        draft.reconcile(guardToken: batch.guardToken)
+        let answers = draft.answers(for: batch)
         await bridge.answerQuestions(batchId: batch.batchId, answers: answers)
         if bridge.conversationActionError == nil {
             showsSheet = false

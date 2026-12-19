@@ -27,11 +27,14 @@ struct AttachmentThumbnail: View {
         .frame(width: pointSize, height: pointSize)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .task(id: url) {
-            decoded = await ImagePipeline.shared.displayImage(
+            decoded = nil
+            let image = await ImagePipeline.shared.displayImage(
                 at: url,
                 fitting: pointSize,
                 scale: displayScale
             )
+            guard !Task.isCancelled else { return }
+            decoded = image
         }
         .accessibilityHidden(true)
     }

@@ -220,8 +220,8 @@ pub use model::{
 };
 pub(crate) use model::{catalog_view, effective_model_view, is_choice_contained, picker_view};
 pub(crate) use session_list::{
-    display_name, project_workspace_summaries, session_status, sort_session_rows,
-    suggested_create_cwd,
+    display_name, project_workspace_summaries, session_list_empty_reason, session_status,
+    sort_session_rows, suggested_create_cwd,
 };
 
 // ---------------------------------------------------------------------------

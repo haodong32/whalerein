@@ -76,6 +76,23 @@ pub enum SessionListDisplayState {
     Failed,
 }
 
+/// Why a completed session-list page has no visible rows.
+///
+/// The display state stays `Empty` so shells keep one empty-state branch, but
+/// an unfiltered "no sessions yet" message is only correct when the Host really
+/// has no sessions. This reason lets every shell render the matching filtered
+/// or archived-only copy instead of misreporting a filtered result as an empty
+/// computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum SessionListEmptyReason {
+    /// An Agent/workspace filter or a search query matched nothing.
+    Filtered,
+    /// The matches exist only among archived sessions, which are hidden.
+    ArchivedOnly,
+}
+
 /// One checked Agent in the session list's Agent switcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -120,6 +137,9 @@ pub struct SessionListSnapshot {
     pub query: String,
     pub shows_archived: bool,
     pub archived_count: u32,
+    /// Why a completed page has no visible rows. `None` when the page still has
+    /// rows or the Host genuinely has no sessions.
+    pub empty_reason: Option<SessionListEmptyReason>,
     /// Suggested parent directory for creating a new session on this Host.
     /// Derived by Core from recent workspaces across POSIX, Windows drive,
     /// and UNC paths so platform shells do not re-implement path parsing.

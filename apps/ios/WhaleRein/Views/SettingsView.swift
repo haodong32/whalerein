@@ -26,6 +26,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var reasoningErrorKey: L10nKey?
     @State private var deliveryErrorKey: L10nKey?
+    @State private var defaultHostErrorKey: L10nKey?
     @State private var confirmSignOut = false
 
     private var accountEmail: String? { cloud?.account?.email }
@@ -106,7 +107,12 @@ struct SettingsView: View {
             if let appState, !appState.hosts.isEmpty {
                 ForEach(appState.hosts) { host in
                     Button {
-                        Task { await appState.selectDefaultHost(host.hostId) }
+                        Task {
+                            defaultHostErrorKey = nil
+                            if let code = await appState.selectDefaultHost(host.hostId) {
+                                defaultHostErrorKey = L10nKey.errorKey(for: code)
+                            }
+                        }
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "desktopcomputer")
@@ -133,6 +139,12 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("settings.host.\(host.hostId)")
                 }
+            if let defaultHostErrorKey {
+                Text(defaultHostErrorKey.key)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("settings.defaultHostError")
+            }
             } else {
                 Text(L10n.settingsComputersEmpty.key)
                     .foregroundStyle(.secondary)
@@ -257,8 +269,23 @@ struct SettingsView: View {
                 } label: {
                     Text(L10n.cloudSignOut.key)
                 }
-                .disabled(settings.isBusy)
+                .disabled(settings.isBusy || cloud?.isSigningOut == true)
                 .accessibilityIdentifier("settings.cloudSignOut")
+                if cloud?.isSigningOut == true {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(L10n.settingsSignOutWorking.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("settings.cloudSignOut.progress")
+                }
+                if let errorKey = cloud?.signOutErrorKey {
+                    Text(errorKey.key)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("settings.cloudSignOutError")
+                }
             }
         }
     }

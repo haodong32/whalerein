@@ -30,13 +30,23 @@ enum SettingsPhase: Equatable, Sendable {
 /// app-private staging file and then offers the system share sheet.
 enum LogExportPhase: Equatable, Sendable {
     case idle
-    case preparing
-    case ready(URL)
-    case failed
+    case preparing(UInt64)
+    case ready(id: UInt64, url: URL)
+    case failed(UInt64)
 
     var fileURL: URL? {
-        if case .ready(let url) = self { return url }
+        if case .ready(_, let url) = self { return url }
         return nil
+    }
+
+    var isPreparing: Bool {
+        if case .preparing = self { return true }
+        return false
+    }
+
+    var failed: Bool {
+        if case .failed = self { return true }
+        return false
     }
 }
 
@@ -68,14 +78,23 @@ struct SettingsState: Equatable, Sendable {
 @Observable
 final class SettingsModel {
     private(set) var state = SettingsState()
+    /// Monotonic id for log-export operations. A preparation and its share
+    /// completion/dismissal all carry this id, so a stale result cannot claim a
+    /// newer export even if an exporter reuses one staging URL.
+    private(set) var logExportSequence: UInt64 = 0
 
     var isBusy: Bool { state.isBusy }
     var statusKey: L10nKey? { state.statusKey }
     var errorKey: L10nKey? { state.errorKey }
     /// Staging URL for the log snapshot currently offered in the share sheet.
     var logShareURL: URL? { state.logExport.fileURL }
-    var isPreparingLogExport: Bool { state.logExport == .preparing }
-    var logExportFailed: Bool { state.logExport == .failed }
+    /// Operation id for the currently prepared log snapshot.
+    var logShareID: UInt64? {
+        if case .ready(let id, _) = state.logExport { return id }
+        return nil
+    }
+    var isPreparingLogExport: Bool { state.logExport.isPreparing }
+    var logExportFailed: Bool { state.logExport.failed }
     let coreRevision: String
     let appVersion: String
     let isStaging: Bool
@@ -85,6 +104,9 @@ final class SettingsModel {
     private let bridge: AppStateBridge?
     private let appLog: AppLog
     var onDeviceReset: () -> Void
+    #if DEBUG
+    var logExportOverride: (() async throws -> URL)?
+    #endif
 
     init(
         bridge: AppStateBridge?,
@@ -109,6 +131,7 @@ final class SettingsModel {
     func requestConfirmation(_ action: SettingsAction) {
         guard !state.isBusy else { return }
         state.phase = .confirming(action)
+        state.statusKey = nil
         state.errorCode = nil
     }
 
@@ -117,33 +140,97 @@ final class SettingsModel {
         state.phase = .idle
     }
 
+    /// A new visit to device management starts without the previous visit's
+    /// success or failure outcome.
+    func clearOutcome() {
+        state.statusKey = nil
+        state.errorCode = nil
+        if case .finished = state.phase {
+            state.phase = .idle
+        }
+    }
+
     /// Prepares the redacted log snapshot on demand. Nothing leaves the device
     /// until the user picks a share destination.
     func prepareLogExport() async {
         // Guard only against re-entry while preparing so a failed export or a
         // finished share can be retried from a single tap.
-        guard state.logExport != .preparing else { return }
-        state.logExport = .preparing
-        let exported = try? await appLog.exportSnapshot()
+        guard !state.logExport.isPreparing else { return }
+        logExportSequence &+= 1
+        let id = logExportSequence
+        discardStagedLogExport()
+        state.logExport = .preparing(id)
+        let exported: URL?
+        #if DEBUG
+        if let logExportOverride {
+            exported = try? await logExportOverride()
+        } else {
+            exported = try? await appLog.exportSnapshot()
+        }
+        #else
+        exported = try? await appLog.exportSnapshot()
+        #endif
         // If the view disappeared and dismissed while export was in flight,
         // drop the stale result instead of presenting a share sheet later.
-        guard state.logExport == .preparing else { return }
+        guard case .preparing(let currentID) = state.logExport, currentID == id else {
+            if let url = exported {
+                discardLateLogExport(url)
+            }
+            return
+        }
         if let url = exported {
-            state.logExport = .ready(url)
+            state.logExport = .ready(id: id, url: url)
         } else {
-            state.logExport = .failed
+            state.logExport = .failed(id)
         }
     }
 
     /// Called when the share sheet reports its outcome; resets the export phase.
-    func completeLogShare(completed: Bool) {
+    func completeLogShare(completed: Bool, id: UInt64) {
         _ = completed
+        guard case .ready(let currentID, _) = state.logExport, currentID == id else { return }
+        discardStagedLogExport()
         state.logExport = .idle
     }
 
-    /// Called when the share sheet is dismissed; resets the export phase.
+    /// Called when the share sheet or Support page is dismissed. A prepared
+    /// snapshot is removed with its file; a preparation in flight is cancelled
+    /// and its late result is discarded.
     func dismissLogShare() {
-        state.logExport = .idle
+        switch state.logExport {
+        case .ready:
+            discardStagedLogExport()
+            state.logExport = .idle
+        case .preparing:
+            // Cancel preparation without touching the file: its late result
+            // sees a non-matching phase and removes the staged snapshot.
+            state.logExport = .idle
+        case .failed:
+            // Failure feedback belongs to the visit that produced it.
+            state.logExport = .idle
+        case .idle:
+            break
+        }
+    }
+
+    private func discardStagedLogExport() {
+        guard let url = state.logExport.fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func discardLateLogExport(_ url: URL) {
+        // A newer export has active ownership of the staging area. Do not
+        // delete the offered file, and do not race a preparation whose result
+        // may share this path in a test/alternate exporter.
+        switch state.logExport {
+        case .ready(_, let currentURL) where currentURL == url:
+            return
+        case .preparing:
+            return
+        case .idle, .failed, .ready:
+            break
+        }
+        try? FileManager.default.removeItem(at: url)
     }
 
     func perform(_ action: SettingsAction) async {

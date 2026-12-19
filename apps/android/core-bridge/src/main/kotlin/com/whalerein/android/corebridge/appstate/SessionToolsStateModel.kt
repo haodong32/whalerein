@@ -2,7 +2,6 @@
 
 package com.whalerein.android.corebridge.appstate
 
-import com.whalerein.android.state.conversation.Guard
 import com.whalerein.android.state.conversation.ModelInfo
 import com.whalerein.android.state.conversation.ModelsUiState
 import com.whalerein.android.state.conversation.PendingQueueItem
@@ -11,7 +10,6 @@ import com.whalerein.android.state.conversation.SessionToolsController
 import com.whalerein.android.state.conversation.SessionToolsUiState
 import com.whalerein.android.state.conversation.ToolsOperation
 import com.whalerein.android.state.conversation.ToolsOperationState
-import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.SessionRef
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,8 +24,11 @@ import com.whalerein.android.corebridge.ConversationSnapshot
 import com.whalerein.android.corebridge.LoadStatus
 import com.whalerein.android.corebridge.QueueItemAction
 import com.whalerein.android.corebridge.SessionManagementSnapshot
-import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import com.whalerein.android.corebridge.StoreSnapshot
+import com.whalerein.android.corebridge.ports.toAppSessionRef
+import com.whalerein.android.corebridge.ports.toCoreFailure
+import com.whalerein.android.corebridge.ports.toGuard
+import com.whalerein.android.corebridge.ports.toStableCoreFailure
 
 class SessionToolsStateModel(
     private val controller: AppControllerBridge,
@@ -42,7 +43,6 @@ class SessionToolsStateModel(
     private var operation: ToolsOperationState = ToolsOperationState.Idle
     private var editingItemId: String? = null
     private var editDraft: String = ""
-    private var renderedRevision = 0uL
 
     init {
         scope.launch {
@@ -67,29 +67,49 @@ class SessionToolsStateModel(
         _state.value = SessionToolsUiState(session = session)
         render()
         scope.launch {
-            controller.dispatch(AppAction.LoadModelCatalog)
-            controller.dispatch(AppAction.ReadSessionModel)
-            controller.dispatch(AppAction.RefreshQueue)
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.LoadModelCatalog)
+                controller.dispatch(AppAction.ReadSessionModel)
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.RefreshQueue)
+            } catch (error: Throwable) {
+                operation = ToolsOperationState.Failed(
+                    ToolsOperation.LoadModels,
+                    error.toCoreFailure(),
+                )
+                renderOperation()
+            }
             render()
         }
     }
 
     override fun refresh() {
+        val session = scoped ?: return
         scope.launch {
-            controller.dispatch(AppAction.LoadModelCatalog)
-            controller.dispatch(AppAction.ReadSessionModel)
-            controller.dispatch(AppAction.RefreshQueue)
+            try {
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.LoadModelCatalog)
+                controller.dispatch(AppAction.ReadSessionModel)
+                controller.dispatchScoped(session.toAppSessionRef(), AppAction.RefreshQueue)
+            } catch (error: Throwable) {
+                operation = ToolsOperationState.Failed(
+                    ToolsOperation.LoadModels,
+                    error.toCoreFailure(),
+                )
+                renderOperation()
+            }
         }
     }
 
     override fun selectModel(modelId: String) {
         val choice = parseChoice(modelId) ?: return
+        val session = scoped ?: return
         operation = ToolsOperationState.InFlight(ToolsOperation.SelectModel)
         renderOperation()
         scope.launch {
             try {
-                controller.dispatch(
-                    AppAction.SelectModel(
+                controller.dispatchScoped(
+                    session.toAppSessionRef(),
+                    AppAction.SelectModelAt(
+                        session = session.toAppSessionRef(),
                         provider = choice.provider,
                         model = choice.model,
                         effort = choice.effort,
@@ -99,7 +119,7 @@ class SessionToolsStateModel(
             } catch (error: Throwable) {
                 operation = ToolsOperationState.Failed(
                     ToolsOperation.SelectModel,
-                    failure(error),
+                    error.toCoreFailure(),
                 )
             }
             render()
@@ -150,14 +170,18 @@ class SessionToolsStateModel(
         action: QueueItemAction,
         text: String?,
     ) {
+        val session = scoped ?: return
         operation = ToolsOperationState.InFlight(kind)
         renderOperation()
         scope.launch {
             try {
-                controller.dispatch(AppAction.QueueAction(itemId, action, text))
+                controller.dispatchScoped(
+                    session.toAppSessionRef(),
+                    AppAction.QueueAction(itemId, action, text),
+                )
                 operation = ToolsOperationState.Applied(kind)
             } catch (error: Throwable) {
-                operation = ToolsOperationState.Failed(kind, failure(error))
+                operation = ToolsOperationState.Failed(kind, error.toCoreFailure())
             }
             render()
         }
@@ -194,7 +218,7 @@ class SessionToolsStateModel(
             return if (error.code.name == "UNSUPPORTED") {
                 ModelsUiState.Unsupported
             } else {
-                ModelsUiState.Unavailable(failureOf(error))
+                ModelsUiState.Unavailable(error.toStableCoreFailure())
             }
         }
         val picker = snapshot.picker ?: return ModelsUiState.Loading
@@ -242,7 +266,7 @@ class SessionToolsStateModel(
                 PendingQueueItem(
                     itemId = item.itemId,
                     text = item.text,
-                    guard = Guard(item.deliveryId ?: item.itemId),
+                    guard = item.toGuard(),
                     steerable = item.actions.contains(QueueItemAction.PROMOTE),
                 )
             },
@@ -259,10 +283,4 @@ class SessionToolsStateModel(
         if (parts.size != 3 || parts[0].isEmpty() || parts[1].isEmpty()) return null
         return Choice(parts[0], parts[1], parts[2].ifEmpty { null })
     }
-
-    private fun failure(error: Throwable): CoreFailure =
-        CoreFailure("internal", error.message.orEmpty(), retryable = false)
-
-    private fun failureOf(error: com.whalerein.android.corebridge.AppError): CoreFailure =
-        CoreFailure(error.code.name.lowercase(), "", retryable = error.retryable)
 }

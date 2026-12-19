@@ -4,6 +4,7 @@
 
 import Foundation
 import Observation
+import WhaleReinMobile
 
 @MainActor
 @Observable
@@ -43,8 +44,16 @@ final class PairingModel {
 
     private let bridge: AppStateBridge?
     var onPaired: ((String) -> Void)?
+    /// Reports terminal access failures from asynchronous pairing outcomes,
+    /// which Core does not see as a dispatch error.
+    var onAccessLoss: ((AppErrorCode) -> Void)?
     private var lastSubmittedInvitation: String?
     private var pendingURL: URL?
+    private var attemptGeneration: UInt64 = 0
+    #if DEBUG
+    var pairOverride: ((String) async throws -> PairingPrompt)?
+    var decideOverride: ((Bool, String?) async throws -> Void)?
+    #endif
 
     init(bridge: AppStateBridge?, onPaired: ((String) -> Void)? = nil) {
         self.bridge = bridge
@@ -64,6 +73,10 @@ final class PairingModel {
         if case .failed = phase { return lastSubmittedInvitation != nil }
         return false
     }
+
+    /// A link that arrived while another pairing step was running. It remains
+    /// queued until it is drained or the attempt is reset.
+    var hasQueuedLink: Bool { pendingURL != nil }
 
     func updateInvitation(_ text: String) {
         invitationText = text
@@ -102,15 +115,19 @@ final class PairingModel {
             break
         }
 
+        attemptGeneration &+= 1
+        let generation = attemptGeneration
         apply(.submitStarted)
         lastSubmittedInvitation = raw
         do {
-            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
-            let prompt = try await bridge.pair(invitation: raw)
+            let prompt = try await performPair(invitation: raw)
+            guard generation == attemptGeneration else { return }
             apply(.submitSucceeded(prompt))
         } catch {
+            guard generation == attemptGeneration else { return }
             fail(error)
         }
+        guard generation == attemptGeneration else { return }
         await drainPendingLinkIfPossible()
     }
 
@@ -121,19 +138,25 @@ final class PairingModel {
 
     func confirm() async {
         guard case .awaitingConfirmation(let prompt) = phase, !isBusy else { return }
+        attemptGeneration &+= 1
+        let generation = attemptGeneration
         apply(.confirmStarted)
         do {
-            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
-            try await bridge.decidePairing(
+            try await performDecide(
                 approved: true,
                 expectedFingerprint: prompt.fingerprint
             )
+            guard generation == attemptGeneration else { return }
             apply(.approved(hostId: prompt.hostId))
-            pendingURL = nil
+            // The success callback may still need to report a queued link that
+            // is about to be dropped; clear it after the callback returns.
             onPaired?(prompt.hostId)
+            pendingURL = nil
         } catch {
+            guard generation == attemptGeneration else { return }
             fail(error)
         }
+        guard generation == attemptGeneration else { return }
         if case .failed = phase {
             await drainPendingLinkIfPossible()
         }
@@ -141,22 +164,31 @@ final class PairingModel {
 
     func decline() async {
         guard prompt != nil, !isBusy else { return }
+        attemptGeneration &+= 1
+        let generation = attemptGeneration
         do {
-            try await bridge?.decidePairing(approved: false, expectedFingerprint: nil)
+            try await performDecide(approved: false, expectedFingerprint: nil)
+            guard generation == attemptGeneration else { return }
             apply(.declined)
         } catch {
+            guard generation == attemptGeneration else { return }
             fail(error)
         }
+        guard generation == attemptGeneration else { return }
         await drainPendingLinkIfPossible()
     }
 
     func cancel() async {
-        await bridge?.cancelPairing()
+        attemptGeneration &+= 1
+        let generation = attemptGeneration
+        await performCancel()
+        guard generation == attemptGeneration else { return }
         apply(.cancelled)
         await drainPendingLinkIfPossible()
     }
 
     func reset() {
+        attemptGeneration &+= 1
         apply(.reset)
         invitationText = ""
         lastSubmittedInvitation = nil
@@ -172,8 +204,47 @@ final class PairingModel {
     }
 
     private func fail(_ error: Error) {
-        let code = (error as? SessionServiceError)?.code ?? .internalError
+        let code: AppErrorCode
+        if let serviceError = error as? SessionServiceError {
+            code = serviceError.code
+        } else if let ffiError = error as? FfiError {
+            code = AppStateBridge.appErrorCode(ffiError.code)
+        } else {
+            code = .internalError
+        }
         apply(.failed(code))
+        onAccessLoss?(code)
+    }
+
+    private func performPair(invitation: String) async throws -> PairingPrompt {
+        #if DEBUG
+        if let pairOverride {
+            return try await pairOverride(invitation)
+        }
+        #endif
+        guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+        return try await bridge.pair(invitation: invitation)
+    }
+
+    private func performDecide(
+        approved: Bool,
+        expectedFingerprint: String?
+    ) async throws {
+        #if DEBUG
+        if let decideOverride {
+            try await decideOverride(approved, expectedFingerprint)
+            return
+        }
+        #endif
+        guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+        try await bridge.decidePairing(
+            approved: approved,
+            expectedFingerprint: expectedFingerprint
+        )
+    }
+
+    private func performCancel() async {
+        await bridge?.cancelPairing()
     }
 }
 

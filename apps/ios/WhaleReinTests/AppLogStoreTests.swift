@@ -125,7 +125,26 @@ final class AppLogStoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(rotated, bounds.segmentBytes)
     }
 
-    func testExportWritesSingleStagingSnapshot() async throws {
+    func testExportIncludesBothRotatedAndCurrentSegments() async throws {
+        let bounds = AppLogStore.Bounds(segmentBytes: 2048)
+        let store = AppLogStore(directory: directory, bounds: bounds)
+        for index in 0..<40 {
+            store.append(makeRecord("event-\(index)"))
+            store.flush()
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.rotatedURL.path))
+        let rotated = try String(contentsOf: store.rotatedURL, encoding: .utf8)
+        XCTAssertFalse(rotated.isEmpty)
+
+        let exported = try await store.exportSnapshot()
+        let text = try String(contentsOf: exported, encoding: .utf8)
+        XCTAssertTrue(
+            text.contains(rotated),
+            "export must include the rotated segment that precedes the current one"
+        )
+    }
+
+    func testEachExportWritesAUniqueStagingSnapshotAndSweepsOlderOnes() async throws {
         let store = AppLogStore(directory: directory)
         store.append(makeRecord("exported"))
         store.flush()
@@ -135,15 +154,17 @@ final class AppLogStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("exported"))
 
         let second = try await store.exportSnapshot()
-        XCTAssertEqual(first, second)
+        XCTAssertNotEqual(first, second)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
-            at: first.deletingLastPathComponent(),
+            at: second.deletingLastPathComponent(),
             includingPropertiesForKeys: nil
         ).count, 1)
 
         store.reset()
         await store.flushPending()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
     }
 
     func testResetDeletesBothSegments() async throws {

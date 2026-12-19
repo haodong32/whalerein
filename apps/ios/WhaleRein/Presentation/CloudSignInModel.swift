@@ -12,7 +12,7 @@ import Observation
 @Observable
 final class CloudSignInModel {
     let fence: CloudSignInFence
-    private let service: any CloudAccountService
+    let service: any CloudAccountService
     private let authenticator: any CloudWebAuthenticator
     /// AppRuntime supplies the live activation check. Tests can flip it to model
     /// a switch that happened while the system sheet was open.
@@ -32,8 +32,12 @@ final class CloudSignInModel {
     var logoutPending: Bool { state.logoutPending }
     var isAuthPresented: Bool { state.authPresented }
     var wasCancelled: Bool { state.wasCancelled }
+    var isRefreshingDirectory: Bool { state.directoryRefreshing }
+    /// The visible directory rows come from the last successful read. A failed
+    /// refresh retains them for context, but open/connect must not act on them.
+    var isDirectoryFresh: Bool { state.directoryFresh }
 
-    private func apply(_ event: CloudEvent) {
+    func apply(_ event: CloudEvent) {
         state = CloudReduce.reduce(state, event)
     }
     /// Set by an explicit local sign-out so the next primary sign-in opens a
@@ -43,19 +47,34 @@ final class CloudSignInModel {
     /// Host auto-opened or auto-connected by the latest restore/sign-in
     /// directory load. Cold-start restore prefers this over stale shell
     /// last-session/default fallbacks.
-    private(set) var autoOpenedHostId: String?
+    var autoOpenedHostId: String?
     /// Invalidates in-flight connect and directory work across sign-in,
     /// sign-out, and account-revocation boundaries.
-    private var connectionEpoch: UInt64 = 0
+    var connectionEpoch: UInt64 = 0
+    /// Only the newest directory read may publish its loading, data or error
+    /// state. A superseded read returning late must not overwrite it.
+    var directoryGeneration: UInt64 = 0
     /// Invalidates an in-flight auto-connect when the user asks to see all hosts.
-    private var autoConnectGeneration: UInt64 = 0
+    var autoConnectGeneration: UInt64 = 0
+    /// Invalidates a pending connect's open callback after an explicit open.
+    var hostOpenGeneration: UInt64 = 0
     /// Non-nil while automatically connecting the sole online host right after sign-in.
-    private(set) var autoConnectingHostName: String?
+    var autoConnectingHostName: String?
     /// Guards auto-routing so a failed auto-connect falls back to the picker without looping.
-    private var hasAttemptedAutoRoute = false
+    var hasAttemptedAutoRoute = false
     /// True while the system sheet owns the attempt. A completion that races a
     /// local cancellation is ignored rather than completing the old attempt.
     private var isAuthenticationActive = false
+    /// OAuth state of the currently authorizing attempt; app-URL callbacks must
+    /// match it instead of completing a newer attempt.
+    private var activeCallbackState: String?
+    var isSigningOut = false
+    /// Last local sign-out failure. Kept separate from `state.errorCode` so a
+    /// directory/connect error is not presented as a sign-out error.
+    private(set) var signOutErrorCode: AppErrorCode?
+    var signOutErrorKey: L10nKey? {
+        signOutErrorCode.map { L10nKey.errorKey(for: $0) }
+    }
 
     init(
         service: any CloudAccountService,
@@ -79,16 +98,17 @@ final class CloudSignInModel {
         }
     }
 
-    private func stillCurrent() -> Bool {
+    func stillCurrent() -> Bool {
         fenceIsCurrent()
     }
 
-    private func beginConnectionEpoch() {
+    func beginConnectionEpoch() {
         connectionEpoch &+= 1
         autoConnectGeneration &+= 1
+        directoryGeneration &+= 1
     }
 
-    private func connectionIsCurrent(epoch: UInt64, account: CloudAccount) -> Bool {
+    func connectionIsCurrent(epoch: UInt64, account: CloudAccount) -> Bool {
         stillCurrent() && connectionEpoch == epoch && phase.account == account
     }
 
@@ -98,8 +118,10 @@ final class CloudSignInModel {
     /// Cloud. A revoked session leaves no signed-in state.
     func restore() async {
         guard phase == .signedOut else { return }
+        signOutErrorCode = nil
         autoOpenedHostId = nil
         beginConnectionEpoch()
+        let epoch = connectionEpoch
         // A retry after an unavailable Keychain must clear the previous failure;
         // otherwise a successfully restored account would still render the old
         // error guidance.
@@ -107,7 +129,7 @@ final class CloudSignInModel {
         apply(.restoreStarted)
         do {
             let status = try await service.cloudStatus()
-            guard stillCurrent() else { return }
+            guard stillCurrent(), connectionEpoch == epoch else { return }
             state.errorCode = nil
             apply(.restored(account: status.account, logoutPending: status.logoutPending))
             guard status.account != nil else { return }
@@ -115,11 +137,17 @@ final class CloudSignInModel {
             // revoked session can never auto-open or auto-connect a computer
             // before Cloud rejects it.
             await verifySession()
-            guard phase.isSignedIn else { return }
+            guard stillCurrent(), connectionEpoch == epoch, phase.isSignedIn else { return }
             await loadDirectory(allowAutoRoute: true)
         } catch {
-            guard stillCurrent() else { return }
-            apply(.restoreFailed(Self.code(for: error)))
+            guard stillCurrent(), connectionEpoch == epoch else { return }
+            let code = Self.code(for: error)
+            if Self.isAuthorizationFailure(code) {
+                apply(.sessionRevoked)
+                onSignedOut?()
+            } else {
+                apply(.restoreFailed(code))
+            }
         }
     }
 
@@ -131,19 +159,23 @@ final class CloudSignInModel {
     /// Verifies the retained session against Cloud. Offline failures keep the
     /// local session; an authorization failure exits it.
     func verifySession() async {
-        guard case .signedIn = phase else { return }
+        guard case .signedIn(let currentAccount) = phase else { return }
+        let epoch = connectionEpoch
         do {
             let account = try await service.cloudRefreshStatus()
-            guard stillCurrent() else { return }
+            guard stillCurrent(),
+                  connectionEpoch == epoch,
+                  phase.account == currentAccount
+            else { return }
             apply(.sessionVerified(account))
         } catch {
             let code = Self.code(for: error)
-            guard code == .security || code == .revoked else { return }
-            guard stillCurrent() else { return }
-            autoOpenedHostId = nil
-            autoConnectingHostName = nil
-            apply(.sessionRevoked)
-            onSignedOut?()
+            guard Self.isAuthorizationFailure(code) else { return }
+            guard stillCurrent(),
+                  connectionEpoch == epoch,
+                  phase.account == currentAccount
+            else { return }
+            endAuthorizedSession()
         }
     }
 
@@ -154,17 +186,31 @@ final class CloudSignInModel {
     /// account.
     func signIn() async {
         guard !isBusy, phase == .signedOut else { return }
+        signOutErrorCode = nil
         autoOpenedHostId = nil
         hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
+        activeCallbackState = nil
         beginConnectionEpoch()
+        let epoch = connectionEpoch
         apply(.signInStarted)
         do {
             let attempt = try await service.cloudAuthStart()
-            guard stillCurrent() else {
-                await service.cloudAuthCancel()
+            guard stillCurrent(), connectionEpoch == epoch, phase == .starting else {
+                if phase == .signedOut {
+                    await service.cloudAuthCancel()
+                }
                 return
             }
+            guard let callbackState = Self.callbackState(attempt.url) else {
+                await service.cloudAuthCancel()
+                guard stillCurrent(), connectionEpoch == epoch, phase == .starting else {
+                    return
+                }
+                apply(.signInFailed(.security))
+                return
+            }
+            activeCallbackState = callbackState
             apply(.authorizing)
             isAuthenticationActive = true
             authenticator.authenticate(
@@ -173,22 +219,30 @@ final class CloudSignInModel {
                 ephemeral: true
             ) { [weak self] callbackURL, error in
                 Task { @MainActor [weak self] in
-                    await self?.authenticationDidFinish(callbackURL: callbackURL, error: error)
+                    await self?.authenticationDidFinish(
+                        callbackURL: callbackURL,
+                        error: error,
+                        epoch: epoch
+                    )
                 }
             }
         } catch {
-            guard stillCurrent() else { return }
+            guard stillCurrent(), connectionEpoch == epoch, phase == .starting else { return }
             apply(.signInFailed(Self.code(for: error)))
         }
     }
 
     /// Cancels an in-flight system sheet and the Core attempt.
     func cancelSignIn() async {
+        guard !phase.isSignedIn else { return }
         isAuthenticationActive = false
+        activeCallbackState = nil
         authenticator.cancel()
+        beginConnectionEpoch()
+        let epoch = connectionEpoch
         apply(.authSheetDismissed)
         await service.cloudAuthCancel()
-        guard !phase.isSignedIn else { return }
+        guard stillCurrent(), connectionEpoch == epoch, !phase.isSignedIn else { return }
         apply(.signInCancelled)
     }
 
@@ -199,22 +253,41 @@ final class CloudSignInModel {
     func receiveCallback(_ url: URL) async {
         guard Self.isCloudCallback(url) else { return }
         guard stillCurrent() else { return }
-        switch phase {
-        case .authorizing, .completing, .starting:
-            await complete(callbackURL: url)
-        case .signedOut, .restoring, .signedIn:
-            // A replayed or late callback can never disturb a current session.
-            return
-        }
+        guard phase == .authorizing else { return }
+        guard let activeCallbackState,
+              Self.callbackState(url) == activeCallbackState
+        else { return }
+        // The URL-handler path takes ownership of this attempt. Retire the
+        // system session so its later completion cannot cancel or fail the
+        // now-signed-in account.
+        isAuthenticationActive = false
+        authenticator.cancel()
+        apply(.authSheetDismissed)
+        await complete(callbackURL: url, epoch: connectionEpoch)
     }
 
-    private func authenticationDidFinish(callbackURL: URL?, error: Error?) async {
-        guard isAuthenticationActive else { return }
+    private func authenticationDidFinish(
+        callbackURL: URL?,
+        error: Error?,
+        epoch: UInt64
+    ) async {
+        guard isAuthenticationActive,
+              stillCurrent(),
+              connectionEpoch == epoch,
+              phase == .authorizing
+        else { return }
         isAuthenticationActive = false
         apply(.authSheetDismissed)
-        guard stillCurrent() else { return }
+        if let callbackURL,
+           Self.callbackState(callbackURL) != activeCallbackState {
+            await service.cloudAuthCancel()
+            guard stillCurrent(), connectionEpoch == epoch else { return }
+            apply(.signInFailed(.security))
+            return
+        }
         if let error {
             await service.cloudAuthCancel()
+            guard stillCurrent(), connectionEpoch == epoch else { return }
             if cloudAuthenticationWasCancelled(error) {
                 apply(.signInCancelled)
             } else {
@@ -224,126 +297,35 @@ final class CloudSignInModel {
         }
         guard let callbackURL, Self.isCloudCallback(callbackURL) else {
             await service.cloudAuthCancel()
+            guard stillCurrent(), connectionEpoch == epoch else { return }
             apply(.signInFailed(.security))
             return
         }
-        await complete(callbackURL: callbackURL)
+        await complete(callbackURL: callbackURL, epoch: epoch)
     }
 
-    private func complete(callbackURL: URL) async {
+    private func complete(callbackURL: URL, epoch: UInt64) async {
+        guard stillCurrent(),
+              connectionEpoch == epoch,
+              phase == .authorizing,
+              let activeCallbackState,
+              Self.callbackState(callbackURL) == activeCallbackState
+        else { return }
         apply(.completionStarted)
         do {
             let account = try await service.cloudAuthComplete(callbackURL: callbackURL)
-            guard stillCurrent() else { return }
+            guard stillCurrent(),
+                  connectionEpoch == epoch,
+                  phase == .completing
+            else { return }
             apply(.completed(account))
             await loadDirectory(allowAutoRoute: true)
         } catch {
-            guard stillCurrent() else { return }
+            guard stillCurrent(),
+                  connectionEpoch == epoch,
+                  phase == .completing
+            else { return }
             apply(.completionFailed(Self.code(for: error)))
-        }
-    }
-
-    // MARK: - Directory
-
-    static func isHostOnline(_ host: CloudDirectoryHost) -> Bool {
-        switch host.access {
-        case .authorized(let online), .eligible(let online):
-            return online
-        case .unavailable:
-            return false
-        }
-    }
-
-    static func landingRoute(for hosts: [CloudDirectoryHost]) -> CloudLandingRoute {
-        let onlineHosts = hosts.filter(isHostOnline)
-        guard onlineHosts.count == 1, let sole = onlineHosts.first else {
-            return .showPicker
-        }
-        switch sole.access {
-        case .authorized:
-            return .openAuthorized(sole)
-        case .eligible(online: true):
-            return .autoConnect(sole)
-        case .eligible, .unavailable:
-            return .showPicker
-        }
-    }
-
-    func showAllHosts() {
-        autoConnectingHostName = nil
-        autoConnectGeneration &+= 1
-    }
-
-    func loadDirectory(allowAutoRoute: Bool = false) async {
-        guard let account = phase.account else { return }
-        let epoch = connectionEpoch
-        apply(.directoryStarted)
-        do {
-            let hosts = try await service.cloudHosts()
-            guard stillCurrent(), connectionEpoch == epoch, phase.account == account else { return }
-            apply(.directoryLoaded(hosts))
-            if allowAutoRoute && !hasAttemptedAutoRoute {
-                hasAttemptedAutoRoute = true
-                switch Self.landingRoute(for: hosts) {
-                case .openAuthorized(let host):
-                    autoOpenedHostId = host.hostId
-                    onOpenHost?(host.hostId)
-                case .autoConnect(let host):
-                    let token = autoConnectGeneration
-                    autoConnectingHostName = host.displayName.isEmpty ? host.hostId : host.displayName
-                    await connect(host, autoRouteToken: token)
-                    autoConnectingHostName = nil
-                case .showPicker:
-                    break
-                }
-            }
-        } catch {
-            guard stillCurrent(), connectionEpoch == epoch, phase.account == account else { return }
-            apply(.directoryFailed(Self.code(for: error)))
-        }
-    }
-
-    /// Opens an authorized computer. An eligible or unavailable row never calls
-    /// the open callback; connecting is a separate Core-confirmed action.
-    func openHost(_ host: CloudDirectoryHost) {
-        guard case .signedIn = phase, case .authorized = host.access else { return }
-        onOpenHost?(host.hostId)
-    }
-
-    /// Connects an eligible computer through Core and opens it as soon as Core
-    /// confirms enrollment and the device grant.
-    func connect(_ host: CloudDirectoryHost, autoRouteToken: UInt64? = nil) async {
-        guard case .signedIn(let account) = phase,
-              host.access == .eligible(online: true)
-        else { return }
-        guard isConnectingHostId == nil else { return }
-        let epoch = connectionEpoch
-        apply(.connectStarted(host.hostId))
-        do {
-            _ = try await service.connectCloud(hostId: host.hostId)
-            guard connectionIsCurrent(epoch: epoch, account: account) else {
-                apply(.connectFinished)
-                return
-            }
-            await loadDirectory(allowAutoRoute: false)
-            guard connectionIsCurrent(epoch: epoch, account: account) else {
-                apply(.connectFinished)
-                return
-            }
-            apply(.connectFinished)
-            if let autoRouteToken, autoRouteToken != autoConnectGeneration {
-                return
-            }
-            if autoRouteToken != nil {
-                autoOpenedHostId = host.hostId
-            }
-            onOpenHost?(host.hostId)
-        } catch {
-            guard connectionIsCurrent(epoch: epoch, account: account) else {
-                apply(.connectFinished)
-                return
-            }
-            apply(.connectFailed(Self.code(for: error)))
         }
     }
 
@@ -353,9 +335,14 @@ final class CloudSignInModel {
     /// revocation. Core already owns the pending remote sign-out record, so this
     /// only clears presentation; it never issues a second revocation.
     func markSignedOutLocally(pending: Bool) {
+        signOutErrorCode = nil
+        isSigningOut = false
+        isAuthenticationActive = false
+        authenticator.cancel()
         autoOpenedHostId = nil
         hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
+        activeCallbackState = nil
         beginConnectionEpoch()
         apply(.signedOutLocally(pending: pending))
     }
@@ -363,19 +350,38 @@ final class CloudSignInModel {
     /// Local sign-out. `logoutPending` records that Cloud could not confirm the
     /// remote revocation; Core retries it on the next account request.
     func signOut() async {
-        guard case .signedIn = phase else { return }
+        guard case .signedIn = phase, !isSigningOut else { return }
+        isSigningOut = true
+        signOutErrorCode = nil
+        defer { isSigningOut = false }
+        activeCallbackState = nil
         beginConnectionEpoch()
+        let epoch = connectionEpoch
         autoOpenedHostId = nil
         do {
             let complete = try await service.cloudSignOut()
-            guard stillCurrent() else { return }
+            guard stillCurrent(),
+                  connectionEpoch == epoch,
+                  case .signedIn = phase
+            else { return }
             hasAttemptedAutoRoute = false
             autoConnectingHostName = nil
             apply(.signedOut(pending: !complete))
+            signOutErrorCode = nil
             onSignedOut?()
         } catch {
-            guard stillCurrent() else { return }
-            apply(.errorRaised(Self.code(for: error)))
+            guard stillCurrent(),
+                  connectionEpoch == epoch,
+                  case .signedIn = phase
+            else { return }
+            let code = Self.code(for: error)
+            if Self.isAuthorizationFailure(code) {
+                endAuthorizedSession()
+            } else {
+                autoConnectingHostName = nil
+                signOutErrorCode = code
+                apply(.errorRaised(code))
+            }
         }
     }
 
@@ -389,7 +395,29 @@ final class CloudSignInModel {
             && url.path == "/callback"
     }
 
-    private static func code(for error: Error) -> AppErrorCode {
+    static func code(for error: Error) -> AppErrorCode {
         (error as? SessionServiceError)?.code ?? .internalError
+    }
+
+    static func isAuthorizationFailure(_ code: AppErrorCode) -> Bool {
+        code == .security || code == .revoked
+    }
+
+    private static func callbackState(_ url: URL) -> String? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "state" })?
+            .value
+    }
+
+    func endAuthorizedSession() {
+        guard case .signedIn = phase else { return }
+        signOutErrorCode = nil
+        isSigningOut = false
+        autoOpenedHostId = nil
+        autoConnectingHostName = nil
+        activeCallbackState = nil
+        apply(.sessionRevoked)
+        onSignedOut?()
     }
 }

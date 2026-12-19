@@ -43,6 +43,12 @@ struct PendingInputSlotView: View {
     let bridge: AppStateBridge
     @State private var index = 0
 
+    /// The row identity includes the guard token so SwiftUI recreates the
+    /// question card (and its draft state) when the batch guard changes.
+    static func questionItemID(batch: AppQuestionBatchView) -> String {
+        "question/\(batch.batchId)/\(batch.guardToken)"
+    }
+
     private enum Item: Identifiable {
         case approval(ApprovalItem)
         case question(AppQuestionBatchView)
@@ -50,7 +56,7 @@ struct PendingInputSlotView: View {
         var id: String {
             switch self {
             case .approval(let value): "approval/\(value.approvalId)"
-            case .question(let value): "question/\(value.batchId)"
+            case .question(let value): PendingInputSlotView.questionItemID(batch: value)
             }
         }
     }

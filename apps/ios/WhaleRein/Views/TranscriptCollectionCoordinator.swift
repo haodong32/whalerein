@@ -5,6 +5,18 @@ import SwiftUI
 import UIKit
 import WhaleReinMobile
 
+/// Visibility rule for the older-history header. A capped window still needs
+/// its explanation row even when no older page is currently fetchable.
+enum TranscriptHistoryHeaderVisibility {
+    static func shows(history: HistoryView?, timelineIsEmpty: Bool) -> Bool {
+        guard let history, !timelineIsEmpty else { return false }
+        return history.loading
+            || history.error != nil
+            || history.hasMore
+            || history.windowCapped
+    }
+}
+
 extension TranscriptCollectionView {
     @MainActor
     final class Coordinator: NSObject, UICollectionViewDelegate {
@@ -89,6 +101,7 @@ extension TranscriptCollectionView {
                         isActiveWorkStep: isActiveWorkStep,
                         precedingWorkBlocks: precedingWorkBlocks
                     )
+                    .id(item.id)
                     .transaction { $0.animation = nil }
                 }
                 .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -190,8 +203,10 @@ extension TranscriptCollectionView {
 
             let timeline = conversation?.timeline ?? []
             let history = conversation?.history
-            let showsHeader = history != nil && !timeline.isEmpty
-                && (history?.loading == true || history?.error != nil || history?.hasMore == true)
+            let showsHeader = TranscriptHistoryHeaderVisibility.shows(
+                history: history,
+                timelineIsEmpty: timeline.isEmpty
+            )
 
             var nextItemsById: [String: TimelineItem] = Dictionary(minimumCapacity: timeline.count)
             var nextShowsTimeDivider: [String: Bool] = Dictionary(minimumCapacity: timeline.count)

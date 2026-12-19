@@ -10,6 +10,24 @@ import WhaleReinMobile
 @Suite("Cloud/Standalone mode isolation")
 @MainActor
 struct CloudStandaloneIsolationTests {
+    @MainActor
+    private final class SwitchGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        var isWaiting: Bool { continuation != nil }
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+            }
+        }
+
+        func release() {
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
     private static func appSourceRoot() -> URL? {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<4 {
@@ -127,6 +145,89 @@ struct CloudStandaloneIsolationTests {
         #expect(runtime.standaloneSwitchError == .unavailable)
         #expect(runtime.activeInstance?.isStandalone == false)
         #expect(runtime.router.presented == nil)
+    }
+
+    @Test("a second Standalone pairing request during the switch raises no stale error")
+    func concurrentStandalonePairingRaisesNoStaleError() async throws {
+        let gate = SwitchGate()
+        let (runtime, directory) = try makeRuntime(bridgeFactory: { _ in
+            await gate.wait()
+            return try AppStateBridge.scenario("sessions.multi-workspace")
+        })
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let first = Task { await runtime.openStandalonePairing() }
+        var spins = 0
+        while !gate.isWaiting && spins < 200 {
+            spins += 1
+            await Task.yield()
+        }
+        #expect(gate.isWaiting)
+
+        let second = await runtime.openStandalonePairing()
+        #expect(!second)
+
+        gate.release()
+        #expect(await first.value)
+        #expect(runtime.standaloneSwitchError == nil)
+        #expect(runtime.activeInstance?.isStandalone == true)
+        #expect(runtime.router.presented == .invitation)
+    }
+
+    @Test("revocation during a Standalone switch cancels the pairing request")
+    func revocationDuringStandaloneSwitchCancelsPairing() async throws {
+        let gate = SwitchGate()
+        let (runtime, directory) = try makeRuntime(bridgeFactory: { _ in
+            await gate.wait()
+            return try AppStateBridge.scenario("sessions.multi-workspace")
+        })
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let first = Task { await runtime.openStandalonePairing() }
+        var spins = 0
+        while !gate.isWaiting && spins < 200 {
+            spins += 1
+            await Task.yield()
+        }
+        #expect(gate.isWaiting)
+
+        runtime.enterRevoked()
+        gate.release()
+
+        let opened = await first.value
+        #expect(!opened)
+        #expect(runtime.isRevoked)
+        #expect(runtime.activeInstance?.isStandalone == false)
+        #expect(runtime.router.presented == nil)
+    }
+
+    @Test("revocation during a pairing-link switch prevents forwarding the link")
+    func revocationDuringPairingLinkSwitchDropsForwarding() async throws {
+        let gate = SwitchGate()
+        let (runtime, directory) = try makeRuntime(bridgeFactory: { _ in
+            await gate.wait()
+            return try AppStateBridge.scenario("sessions.multi-workspace")
+        })
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.handleOpenURL(invitationURL)
+        #expect(runtime.isStandalonePairingPromptVisible)
+
+        let confirmation = runtime.confirmStandalonePairingLink()
+        var spins = 0
+        while !gate.isWaiting && spins < 200 {
+            spins += 1
+            await Task.yield()
+        }
+        #expect(gate.isWaiting)
+
+        runtime.enterRevoked()
+        gate.release()
+        await confirmation?.value
+
+        #expect(runtime.isRevoked)
+        #expect(runtime.activeInstance?.isStandalone == false)
+        #expect(runtime.router.presented == nil)
+        #expect(runtime.pairing.invitationText.isEmpty)
     }
 
     @Test("non-pairing deep links are ignored without prompting to switch or opening pairing")
@@ -251,6 +352,59 @@ struct CloudStandaloneIsolationTests {
         #expect(runtime.activeInstance?.isStandalone == false)
     }
 
+    @Test("a pairing deep link is ignored while the runtime is revoked")
+    func pairingDeepLinkIgnoredWhileRevoked() async throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.enterRevoked()
+
+        await runtime.handleOpenURL(invitationURL)
+
+        #expect(!runtime.isStandalonePairingPromptVisible)
+        #expect(runtime.pendingStandalonePairingURL == nil)
+        #expect(runtime.router.presented == nil)
+        #expect(runtime.isRevoked)
+    }
+
+    @Test("entering revocation clears an existing Standalone pairing prompt")
+    func revocationClearsExistingPairingPrompt() async throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.handleOpenURL(invitationURL)
+        #expect(runtime.isStandalonePairingPromptVisible)
+
+        runtime.enterRevoked()
+
+        #expect(!runtime.isStandalonePairingPromptVisible)
+        #expect(runtime.pendingStandalonePairingURL == nil)
+        #expect(runtime.confirmStandalonePairingLink() == nil)
+    }
+
+    @Test("manual pairing does nothing while the runtime is revoked")
+    func manualPairingIgnoredWhileRevoked() throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.enterRevoked()
+
+        runtime.openManualPairing()
+
+        #expect(runtime.router.presented == nil)
+        #expect(runtime.isRevoked)
+    }
+
+    @Test("the welcome pairing helper does not switch while revoked")
+    func welcomePairingHelperIgnoredWhileRevoked() async throws {
+        let (runtime, directory) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.enterRevoked()
+
+        let opened = await runtime.openStandalonePairing()
+
+        #expect(!opened)
+        #expect(runtime.activeInstance?.isStandalone == false)
+        #expect(runtime.router.presented == nil)
+    }
+
     @Test("a device reset on Standalone still prefers invitation pairing")
     func standaloneDeviceResetPrefersInvitation() throws {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
@@ -266,7 +420,7 @@ struct CloudStandaloneIsolationTests {
     func cloudRevocationRepairIsNoOp() throws {
         let (runtime, directory) = try makeRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
-        runtime.isRevoked = true
+        runtime.rootState = .revoked
 
         runtime.beginRepairAfterRevocation()
 
@@ -279,7 +433,7 @@ struct CloudStandaloneIsolationTests {
     func standaloneRevocationRepairPrefersInvitation() throws {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
         defer { try? FileManager.default.removeItem(at: directory) }
-        runtime.isRevoked = true
+        runtime.rootState = .revoked
 
         runtime.beginRepairAfterRevocation()
 

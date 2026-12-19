@@ -10,7 +10,6 @@ import com.whalerein.android.state.conversation.SessionListFeed
 import com.whalerein.android.state.conversation.SessionListFeedState
 import com.whalerein.android.state.conversation.SessionListStatus
 import com.whalerein.android.state.conversation.SessionSummary
-import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.SessionId
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +25,8 @@ import com.whalerein.android.corebridge.AppAction
 import com.whalerein.android.corebridge.SessionListDisplayState
 import com.whalerein.android.corebridge.SessionListSnapshot as AppSessionListSnapshot
 import com.whalerein.android.corebridge.StoreSnapshot
+import com.whalerein.android.corebridge.ports.toCoreFailure
+import com.whalerein.android.corebridge.ports.toStableCoreFailure
 
 class SessionListFeedImpl(
     private val controller: AppControllerBridge,
@@ -50,15 +51,27 @@ class SessionListFeedImpl(
     override fun open(host: HostRef) {
         this.host = host
         _state.update { it.copy(host = host, status = SessionListStatus.Loading) }
-        scope.launch {
-            controller.dispatch(AppAction.LoadSessions(host.hostId.value))
-        }
+        load(host)
     }
 
     override fun refresh() {
         val host = host ?: return
         _state.update { it.copy(status = SessionListStatus.Loading) }
-        scope.launch { controller.dispatch(AppAction.LoadSessions(host.hostId.value)) }
+        load(host)
+    }
+
+    private fun load(host: HostRef) {
+        scope.launch {
+            try {
+                controller.dispatch(AppAction.LoadSessions(host.hostId.value))
+            } catch (error: Throwable) {
+                if (this@SessionListFeedImpl.host == host) {
+                    _state.update {
+                        it.copy(status = SessionListStatus.Failed, failure = error.toCoreFailure())
+                    }
+                }
+            }
+        }
     }
 
     fun close() {
@@ -90,9 +103,7 @@ class SessionListFeedImpl(
                     )
                 },
                 cached = snapshot.showingCached,
-                failure = snapshot.error?.let { error ->
-                    CoreFailure(error.code.name.lowercase(), "", retryable = error.retryable)
-                },
+                failure = snapshot.error?.toStableCoreFailure(),
             )
         }
     }

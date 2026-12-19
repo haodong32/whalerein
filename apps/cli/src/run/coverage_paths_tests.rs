@@ -649,6 +649,93 @@ async fn app_create_with_several_eligible_agents_uses_the_selection_exit_code() 
 }
 
 #[tokio::test]
+async fn app_create_lifecycle_failure_is_nonzero_and_reports_the_reason() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.create_reply = whalerein_core::api::test_support::LifecycleReply::Failed {
+            reason_code: "WORKSPACE_NOT_FOUND".into(),
+            retryable: true,
+        };
+    }
+    let outcome = f.run(&["app", "create"]).await;
+    assert_eq!(outcome.exit, 3, "{outcome:?}");
+    let value = outcome.to_json();
+    assert_eq!(value["command"], "app.create");
+    assert_eq!(value["error"]["code"], "not_found");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("WORKSPACE_NOT_FOUND"));
+    assert_eq!(
+        value["data"]["snapshot"]["state"]["create"]["status"],
+        "failed"
+    );
+    assert!(
+        outcome
+            .human
+            .contains("Host reported failure: WORKSPACE_NOT_FOUND"),
+        "{}",
+        outcome.human
+    );
+}
+
+#[tokio::test]
+async fn app_create_human_output_names_the_confirmed_session() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+    }
+    let outcome = f.run_text(&["app", "create"]).await;
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    assert!(
+        outcome.human.contains("create: Confirmed"),
+        "{}",
+        outcome.human
+    );
+    assert!(
+        outcome.human.contains("created-1"),
+        "human output must print the created session id: {}",
+        outcome.human
+    );
+}
+
+#[tokio::test]
+async fn app_open_history_failure_is_not_reported_as_success() {
+    let f = Fixture::paired().await;
+    f.access.host.lock().unwrap().history_reverse_error =
+        Some(whalerein_proto::ErrorCode::Unavailable);
+    let outcome = f.run(&["app", "open", "session-1"]).await;
+    assert_ne!(outcome.exit, 0, "{outcome:?}");
+    let value = outcome.to_json();
+    assert_eq!(value["command"], "app.open");
+    assert!(value["error"].is_object(), "{value}");
+    assert!(outcome.human.contains("error:"), "{}", outcome.human);
+}
+
+#[tokio::test]
+async fn app_open_waits_for_the_first_history_projection() {
+    let f = Fixture::paired().await;
+    let outcome = f.run(&["app", "open", "session-1"]).await;
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    let value = outcome.to_json();
+    assert_eq!(
+        value["data"]["snapshot"]["state"]["status"], "ready",
+        "{value}"
+    );
+    assert!(
+        value["data"]["snapshot"]["state"]["timeline"]
+            .as_array()
+            .is_some_and(|timeline| !timeline.is_empty()),
+        "app open must wait for the first history page: {value}"
+    );
+}
+
+#[tokio::test]
 async fn model_set_skips_a_repeated_identical_selection() {
     let f = Fixture::paired().await;
     {

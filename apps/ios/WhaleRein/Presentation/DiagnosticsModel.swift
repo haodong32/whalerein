@@ -61,6 +61,8 @@ final class DiagnosticsModel {
     private let stagingDirectory: URL
 
     private static let fileNamePrefix = "WhaleRein-diagnostics-"
+    /// A staged report older than this cannot belong to an active share.
+    private static let stagedFileRetention: TimeInterval = 48 * 60 * 60
 
     init(
         bridge: AppStateBridge?,
@@ -74,6 +76,7 @@ final class DiagnosticsModel {
         self.stagingDirectory = stagingDirectory
             ?? fileManager.temporaryDirectory
                 .appendingPathComponent("WhaleRein/diagnostics", isDirectory: true)
+        removeStaleStagedFiles()
     }
 
     func localHost(for label: String) -> DiagnosticsLocalHost? { localHosts[label] }
@@ -83,8 +86,19 @@ final class DiagnosticsModel {
     /// Initial load. An existing capture is kept until the user refreshes, so a
     /// reappearing sheet does not silently replace the inspected document.
     func load() async {
+        clearTerminalShareFeedback()
         guard state.load == .idle || state.loadError != nil else { return }
         await captureNow(refresh: false)
+    }
+
+    /// Failure and completion feedback belongs to the visit that produced it.
+    private func clearTerminalShareFeedback() {
+        switch state.share {
+        case .failed, .finished:
+            state.share = .none
+        case .none, .staging, .presented:
+            break
+        }
     }
 
     /// Explicit refresh: always produces a new capture. The previous document
@@ -173,13 +187,16 @@ final class DiagnosticsModel {
     }
 
     /// The system sheet finished (or was cancelled). Cleanup is idempotent.
-    func shareCompleted(completed: Bool) {
+    func shareCompleted(completed: Bool, for url: URL? = nil) {
+        guard case .presented(let current) = state.share else { return }
+        if let url, url != current { return }
         discardPreparedFile()
         state = DiagnosticsReduce.reduce(state, .shareFinished(completed: completed))
     }
 
     /// The sheet was dismissed without a completion callback.
     func dismissShare() {
+        guard state.share.isPresented else { return }
         discardPreparedFile()
         state = DiagnosticsReduce.reduce(state, .shareDismissed)
     }
@@ -228,6 +245,22 @@ final class DiagnosticsModel {
             includingPropertiesForKeys: nil
         )) ?? []
         for url in contents where url.lastPathComponent.hasPrefix(Self.fileNamePrefix) {
+            try? fileManager.removeItem(at: url)
+        }
+    }
+
+    /// Bounded startup sweep: drop reports left by a killed process while
+    /// keeping recent files that an active model may still be sharing.
+    private func removeStaleStagedFiles() {
+        let cutoff = Date().addingTimeInterval(-Self.stagedFileRetention)
+        let contents = (try? fileManager.contentsOfDirectory(
+            at: stagingDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for url in contents where url.lastPathComponent.hasPrefix(Self.fileNamePrefix) {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate
+            guard let modified, modified < cutoff else { continue }
             try? fileManager.removeItem(at: url)
         }
     }

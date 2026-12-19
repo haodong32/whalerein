@@ -21,14 +21,16 @@ struct SessionManagementTests {
         let (bridge, hostId, sessionId) = try await scopedBridge()
 
         await bridge.loadSessionDetails(hostId: hostId, sessionId: sessionId)
-        #expect(bridge.sessionManagement?.detailsStatus == .ready)
-        #expect(bridge.sessionManagement?.details?.sessionId == sessionId)
+        let inspection = try #require(bridge.inspection(for: hostId, sessionId: sessionId))
+        #expect(inspection.detailsStatus == .ready)
+        #expect(inspection.details?.sessionId == sessionId)
 
         await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
-        #expect(bridge.sessionManagement?.catalogStatus == .ready)
-        #expect(bridge.sessionManagement?.catalog != nil)
+        let loaded = try #require(bridge.inspection(for: hostId, sessionId: sessionId))
+        #expect(loaded.catalogStatus == .ready)
+        #expect(loaded.catalog != nil)
 
-        let picker = try #require(bridge.sessionManagement?.picker)
+        let picker = try #require(loaded.picker)
         #expect(picker.groups.count == 1)
         #expect(picker.groups.first?.name == "OpenAI")
         #expect(picker.groups.first?.models.count == 2)
@@ -42,7 +44,10 @@ struct SessionManagementTests {
         let (bridge, hostId, sessionId) = try await scopedBridge()
         await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
 
-        let picker = try #require(bridge.sessionManagement?.picker)
+        let picker = try #require(
+            bridge.sessionManagement?.picker
+                ?? bridge.inspection(for: hostId, sessionId: sessionId)?.picker
+        )
         #expect(picker.showGroups, "one failed provider must switch the picker to grouped rows")
         #expect(picker.failures.count == 1)
         #expect(picker.failures.first?.name == "Anthropic")

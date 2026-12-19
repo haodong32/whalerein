@@ -191,8 +191,8 @@ struct HiddenSessionNavigationTests {
         #expect(!bridge.sessionRows.contains { $0.sessionId == createdId })
 
         let refreshed = await waitUntil {
-            bridge.sessionManagement?.details?.sessionId == createdId
-                && bridge.sessionManagement?.details?.title == "New session"
+            bridge.inspection(for: hostId, sessionId: createdId)?.details?.sessionId == createdId
+                && bridge.inspection(for: hostId, sessionId: createdId)?.details?.title == "New session"
         }
         #expect(refreshed, "the hidden open session must refresh its Core title")
         let view = conversationView(

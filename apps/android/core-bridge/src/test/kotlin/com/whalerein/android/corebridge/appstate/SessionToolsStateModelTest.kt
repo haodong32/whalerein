@@ -52,6 +52,34 @@ class SessionToolsStateModelTest {
     }
 
     @Test
+    fun `select model after route move fails typed not open`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("management.model-picker")
+        val model = SessionToolsStateModel(bridge)
+        try {
+            bridge.dispatch(
+                AppAction.OpenConversation(
+                    com.whalerein.android.corebridge.SessionRef("host-local", "session-models"),
+                ),
+            )
+            model.open(session("session-models"))
+            val ready = withTimeout(5_000) {
+                model.state.first { it.models is ModelsUiState.Ready }
+            }
+            val target = (ready.models as ModelsUiState.Ready).models.first { !it.current }.modelId
+            bridge.dispatch(AppAction.CloseConversation)
+            model.selectModel(target)
+            val failed = withTimeout(5_000) {
+                model.state.first { it.operation is ToolsOperationState.Failed }
+            }
+            val operation = failed.operation as ToolsOperationState.Failed
+            assertEquals("not_open", operation.failure.code)
+        } finally {
+            model.close()
+            bridge.close()
+        }
+    }
+
+    @Test
     fun `queue projects the conversation pending items`() = runBlocking {
         val bridge = AppControllerBridge.scenario("conversation.idle-ready")
         val model = SessionToolsStateModel(bridge)

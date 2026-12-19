@@ -1,0 +1,268 @@
+// Root presentation lifecycle: identity-loss sheet dismissal, the
+// upgrade-required recovery entry, and the detail-placeholder projection after
+// a Host switch. These are deterministic runtime seams; the SwiftUI sheets
+// themselves are not exercised here.
+
+import Foundation
+import Testing
+import WhaleReinMobile
+@testable import WhaleRein
+
+@Suite("Root presentation lifecycle")
+@MainActor
+struct RootPresentationTests {
+    /// Locate one app source file from this test file's path so wiring
+    /// assertions do not depend on the test working directory.
+    private static func appSource(_ relativePath: String) throws -> String {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        for _ in 0..<4 {
+            let candidate = directory.appendingPathComponent("WhaleRein", isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return try String(
+                    contentsOf: candidate.appendingPathComponent(relativePath),
+                    encoding: .utf8
+                )
+            }
+            directory.deleteLastPathComponent()
+        }
+        Issue.record("app source root not found from #filePath")
+        return ""
+    }
+
+    // MARK: - Owned sheets
+
+    private func seededRuntime() throws -> (AppRuntime, URL) {
+        let (runtime, directory) = try makePatrolRuntime()
+        runtime.presentation.management = .details(hostId: "host-a", sessionId: "session-a")
+        runtime.presentation.createHostId = "host-a"
+        runtime.presentation.showsCreate = true
+        runtime.presentation.forkingSessionId = "host-a/session-a"
+        runtime.presentation.forkFailure = ForkFailure(
+            hostId: "host-a",
+            sessionId: "session-a",
+            message: "fork failed"
+        )
+        return (runtime, directory)
+    }
+
+    private func expectNoOwnedSheets(_ runtime: AppRuntime) {
+        // The details/create sheets carry identity-scoped session data, so none
+        // of the owned presentation may survive the identity that opened it.
+        #expect(runtime.presentation.management == nil)
+        #expect(!runtime.presentation.showsCreate)
+        #expect(runtime.presentation.createHostId == nil)
+        #expect(runtime.presentation.forkingSessionId == nil)
+        #expect(runtime.presentation.forkFailure == nil)
+    }
+
+    @Test("revocation dismisses sheets owned by the previous identity")
+    func revocationDismissesOwnedSheets() throws {
+        let (runtime, directory) = try seededRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        runtime.enterRevoked()
+
+        expectNoOwnedSheets(runtime)
+    }
+
+    @Test("cloud sign-out dismisses sheets owned by the previous identity")
+    func signOutDismissesOwnedSheets() throws {
+        let (runtime, directory) = try seededRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        runtime.cloudDidSignOut()
+
+        expectNoOwnedSheets(runtime)
+    }
+
+    @Test("device reset dismisses sheets owned by the previous identity")
+    func deviceResetDismissesOwnedSheets() throws {
+        let (runtime, directory) = try seededRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        runtime.deviceDidReset()
+
+        expectNoOwnedSheets(runtime)
+    }
+
+    @Test("activation replacement dismisses root-owned presentation")
+    func activationReplacementDismissesOwnedSheets() async throws {
+        let (runtime, directory) = try seededRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        #expect(await runtime.switchInstance(id: "cloud-production") == nil)
+
+        expectNoOwnedSheets(runtime)
+    }
+
+    // MARK: - Keychain-locked cold launch
+
+    @Test("a keychain-blocked launch selects the locked-device root")
+    func keychainBlockedLaunchSelectsLockedRoot() throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        runtime.bridge = nil
+        runtime.isPaired = false
+        runtime.cloudSignIn = nil
+        runtime.bootstrapError = .keychainUnavailable
+        runtime.didFinishLaunchRestore = true
+        runtime.rootState = .restoring
+
+        #expect(runtime.rootContent == .keychainLocked)
+
+        runtime.bootstrapError = .configuration
+        #expect(runtime.rootContent == .unavailable(.configuration))
+    }
+
+    // MARK: - Upgrade-required recovery
+
+    @Test("the upgrade placeholder retry re-attempts the Host/session load")
+    func upgradeRetryReattemptsLoad() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.launchRestore()
+
+        // Mid-session incompatibility: bootstrap already finished and a
+        // conversation may be open, so the plain `bootstrapConversation` gate
+        // would make the placeholder's only action a no-op.
+        runtime.rootState = .upgradeRequired(.protocolVersionIncompatible)
+        runtime.didBootstrap = true
+        var loads: [String] = []
+        runtime.sessionLoadProbe = { hostId in loads.append(hostId) }
+
+        // The placeholder's action, not `retryLaunch` directly: the runtime test
+        // must exercise the same entry the view button uses.
+        await runtime.retryBlockedRoot()
+
+        let hostId = try #require(runtime.selectedHostId)
+        #expect(
+            loads == [hostId],
+            "the upgrade retry must re-attempt exactly the selected Host's session load"
+        )
+        #expect(
+            runtime.rootState != .upgradeRequired(.protocolVersionIncompatible),
+            "a successful retry must leave the stuck upgrade root"
+        )
+        #expect(runtime.didBootstrap)
+        // Observable end state, independent of the DEBUG probe: the recovery
+        // reloaded Core's list for that Host and the root is usable again.
+        #expect(runtime.bridge?.sessionHostId == hostId)
+        #expect(!(runtime.bridge?.sessionRows.isEmpty ?? true))
+        #expect(runtime.rootState == .ready)
+    }
+
+    @Test("the upgrade placeholder retry routes to the runtime recovery entry")
+    func upgradePlaceholderRetryIsWired() throws {
+        let source = try Self.appSource("Views/RootChromeViews.swift")
+        let upgrade = try #require(source.range(of: "case .upgradeRequired(let code)"))
+        let retryID = try #require(
+            source.range(
+                of: "conversation.upgradeRetry",
+                range: upgrade.lowerBound..<source.endIndex
+            )
+        )
+        let block = source[upgrade.lowerBound..<retryID.upperBound]
+        #expect(
+            block.contains("retryBlockedRoot()"),
+            "the upgrade placeholder must call the shared runtime recovery entry"
+        )
+        #expect(
+            !block.contains("bootstrapConversation()"),
+            "the upgrade retry must not call the gated bootstrap directly"
+        )
+    }
+
+    // MARK: - Detail placeholder projection
+
+    @Test("a completed Host switch re-projects the detail placeholder")
+    func hostSwitchReprojectsPlaceholder() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.launchRestore()
+        let hostId = try #require(runtime.bridge?.hosts.first?.hostId)
+        runtime.closeConversation()
+        // The previous Host had no sessions; the Host we switch to does.
+        runtime.rootState = .empty(.noSessions)
+
+        await runtime.selectHostInSwitcher(hostId)
+
+        #expect(!(runtime.bridge?.sessionRows.isEmpty ?? true))
+        #expect(
+            runtime.rootState == .ready,
+            "the detail column must agree with the Host the sidebar now lists"
+        )
+    }
+
+    @Test("only a conversation-free, non-blocking root is re-projected")
+    func placeholderProjectionRules() {
+        // Sidebar and detail agree after the switch.
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .empty(.noSessions),
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: true
+            ) == .ready
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .ready,
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: false
+            ) == .empty(.noSessions)
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .empty(.noSessions),
+                conversationOpen: false,
+                hostsEmpty: true,
+                hostHasSessions: false
+            ) == .empty(.noHosts)
+        )
+        // A stale failure placeholder yields to a successful load.
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .failed(.hostOffline),
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: true
+            ) == .ready
+        )
+        // An open conversation owns the detail column.
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .empty(.noSessions),
+                conversationOpen: true,
+                hostsEmpty: false,
+                hostHasSessions: true
+            ) == .empty(.noSessions)
+        )
+        // Blocking and in-flight states keep their own meaning.
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .revoked,
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: true
+            ) == .revoked
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .upgradeRequired(.protocolVersionIncompatible),
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: true
+            ) == .upgradeRequired(.protocolVersionIncompatible)
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .restoring,
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: true
+            ) == .restoring
+        )
+    }
+}

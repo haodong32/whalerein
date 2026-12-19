@@ -48,9 +48,11 @@ struct ComposerView: View {
             && conversation?.availability == .live
     }
     private var runningDelivery: AppDeliveryChoice {
-        let choices = conversation?.delivery.choices ?? [.queue]
-        if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
-        return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
+        AppStateBridge.resolveRunningDelivery(
+            choices: conversation?.delivery.choices ?? [.queue],
+            defaultRunningDelivery: defaultRunningDelivery,
+            defaultChoice: conversation?.delivery.defaultChoice
+        )
     }
     private var idleDelivery: AppDeliveryChoice {
         let choices = conversation?.delivery.choices ?? [.send]
@@ -58,7 +60,9 @@ struct ComposerView: View {
         return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
     }
     private var canAct: Bool {
-        guard !bridge.isSending, !isOffline, hasText else { return false }
+        guard !bridge.isSending(hostId: hostId, sessionId: sessionId), !isOffline, hasText else {
+            return false
+        }
         return conversation?.composer.canSend == true
     }
     private var canStop: Bool {
@@ -101,7 +105,12 @@ struct ComposerView: View {
             inputRow
         }
         .sheet(isPresented: $showsOptions) {
-            ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
+            ComposerOptionsView(
+                bridge: bridge,
+                hostId: hostId,
+                sessionId: sessionId,
+                source: .active
+            )
                 .privacyShieldFromEnvironment()
         }
         .task(id: "\(hostId)/\(sessionId)/\(isOnlineSynced)") {

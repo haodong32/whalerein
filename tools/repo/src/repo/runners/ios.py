@@ -21,6 +21,7 @@ from ..verification import Invocation, VerificationError, run_suite
 PROJECT_GENERATOR = ("bash", "apps/ios/scripts/generate-project.sh")
 
 PLANS = {"ios-unit": "Unit", "ios-ui": "UI", "ios-ui-smoke": "UI", "ios-integration": "Integration"}
+FAST_TEST_COUNT = re.compile(r"(?:Executed|Test run with) (\d+) tests?")
 SMOKE_CASES = {
     "ScenarioSmokeUITests/testIdleReadyScenarioLaunchesIntoConversation",
     "ScenarioSmokeUITests/testModelPickerScenarioLaunchesIntoConversation",
@@ -570,6 +571,20 @@ def run_ios_fast(runner, root, *, case_filter=None, simulator=None):
     result = runner.run(argv, root, timeout=1800)
     if not result.ok:
         runner.out.error(result.tail())
+    elif _fast_test_count(result.output) == 0:
+        runner.out.error(
+            f"ios-unit --fast matched no tests for {only_target}; "
+            "check the Swift Testing --only filter"
+        )
+        data = {
+            "target": "ios-unit",
+            "fast": True,
+            "simulator": udid,
+            "only": only_target,
+            "ok": False,
+            "error": "unmatched-case-filter",
+        }
+        return data, 2
     else:
         runner.out.info(f"ios-unit --fast PASS ({only_target})")
     data = {
@@ -580,6 +595,11 @@ def run_ios_fast(runner, root, *, case_filter=None, simulator=None):
         "ok": bool(result.ok),
     }
     return data, (0 if result.ok else 1)
+
+
+def _fast_test_count(output: str) -> int:
+    """Return the largest executed-test count reported by xcodebuild."""
+    return max((int(match.group(1)) for match in FAST_TEST_COUNT.finditer(output)), default=0)
 
 
 def run_ios(

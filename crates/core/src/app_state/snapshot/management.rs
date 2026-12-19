@@ -462,6 +462,37 @@ pub struct SessionCreateRequest {
     pub instance_id: Option<String>,
 }
 
+/// A confirmed create/fork result retained independently of the currently
+/// inspected management scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppRetainedMutation {
+    /// `create` or `fork`.
+    pub kind: String,
+    pub host_id: String,
+    pub session_id: String,
+}
+
+/// Session-scoped inspection projection (details/model picker) keyed by the
+/// inspected session, independent of the active open conversation's scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppSessionInspection {
+    pub session: SessionRef,
+    pub details: Option<AppSessionDetail>,
+    pub details_status: LoadStatus,
+    pub details_error: Option<AppError>,
+    pub catalog: Option<AppModelCatalogView>,
+    pub catalog_status: LoadStatus,
+    pub catalog_error: Option<AppError>,
+    pub picker: Option<ModelPickerView>,
+    pub effective_model: Option<EffectiveModelView>,
+    pub session_model: Option<AppSessionModelView>,
+    pub session_model_status: LoadStatus,
+    pub session_model_error: Option<AppError>,
+    pub selection: ModelSelectionView,
+}
+
 /// Session-management snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -482,7 +513,14 @@ pub struct SessionManagementSnapshot {
     pub selection: ModelSelectionView,
     pub create: CreateSessionView,
     pub fork: ForkSessionView,
-    /// Last loaded summary for the scoped session.
+    /// Last confirmed create/fork result, independent of the inspected scope.
+    pub retained_mutation: Option<AppRetainedMutation>,
+    /// Independently keyed details/model inspection projection.
+    pub inspection: Option<AppSessionInspection>,
+    /// Last loaded summary for the inspected session.
+    ///
+    /// Kept as a legacy mirror of `inspection.details` for shells that have
+    /// not moved to the session-keyed inspection projection yet.
     pub details: Option<AppSessionDetail>,
     pub details_status: LoadStatus,
     pub details_error: Option<AppError>,
@@ -565,6 +603,11 @@ pub struct AttachmentTransfer {
     pub result: Option<AttachmentResult>,
     pub error: Option<AppError>,
     pub export: Option<AppExportOutcome>,
+    /// Generation of the download task this transfer describes. An export
+    /// outcome is accepted only for the transfer generation it was reported
+    /// against.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Display metadata for one committed attachment occurrence.

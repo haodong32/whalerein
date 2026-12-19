@@ -2,10 +2,14 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::api::{CoreError, CoreResult};
 
 const STAGING_ATTEMPTS: usize = 16;
+/// A partial file older than this cannot belong to an active transfer: the
+/// Host policy caps one transfer well below this window.
+const STAGING_FILE_RETENTION: Duration = Duration::from_secs(48 * 60 * 60);
 
 /// One download-owned staging file. Dropping it removes only its own bytes.
 pub(super) struct StagingFile {
@@ -15,6 +19,7 @@ pub(super) struct StagingFile {
 
 impl StagingFile {
     pub(super) fn create(directory: &Path) -> CoreResult<Self> {
+        sweep_stale_staging_files(directory);
         for _ in 0..STAGING_ATTEMPTS {
             let path = directory.join(format!(
                 ".whalerein-download-{}.part",
@@ -105,6 +110,32 @@ impl StagingFile {
         }
         sync(target.parent().unwrap_or_else(|| Path::new(".")))?;
         Ok(target.to_path_buf())
+    }
+}
+
+/// Remove download-owned partial files left behind by a killed process.
+fn sweep_stale_staging_files(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(".whalerein-download-") || !name.ends_with(".part") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age > STAGING_FILE_RETENTION {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

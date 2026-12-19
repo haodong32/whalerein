@@ -488,8 +488,8 @@ proptest! {
         prop_assume!(host_a != host_b);
         let mut store = SessionManagementStore::default();
         store.set_scope(&host_a, Some("s1"));
-        let create_tok = store.begin_create();
-        let fork_tok = store.begin_fork();
+        let create_tok = store.begin_create(&host_a);
+        let fork_tok = store.begin_fork(&host_a);
         store.set_scope(&host_b, Some("s2"));
 
         store.fail_create(create_tok, AppError::from_code("timeout"));

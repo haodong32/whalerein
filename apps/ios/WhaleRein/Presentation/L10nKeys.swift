@@ -50,6 +50,8 @@ extension L10nKey {
             return .errorStaleHistory
         case .invalidInput:
             return .errorInvalidInput
+        case .notOpen:
+            return .errorNotOpen
         }
     }
 

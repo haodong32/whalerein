@@ -95,7 +95,10 @@ struct CloudWelcomeView: View {
 
     var body: some View {
         if cloud.isBusy {
-            CloudSignInProgressView(phase: cloud.phase)
+            CloudSignInProgressView(
+                phase: cloud.phase,
+                onCancel: { Task { await cloud.cancelSignIn() } }
+            )
         } else {
             welcome
         }

@@ -30,9 +30,6 @@ struct DiagnosticsSummary: Equatable, Sendable {
         fieldNames: []
     )
 
-    var hasDocumentedFields: Bool {
-        !hosts.isEmpty || lastFailure != nil || capturedAt != nil || schema != nil
-    }
 }
 
 /// One anonymous Host row from the capture. `label` is snapshot-local; the
@@ -165,5 +162,30 @@ extension DiagnosticsFailureFact {
     var displayText: String {
         let context = [layer, stage].compactMap { $0 }.joined(separator: " · ")
         return context.isEmpty ? code : "\(context) · \(code)"
+    }
+}
+
+/// Maps Core's redaction identifiers to localized words. Unknown identifiers
+/// remain visible verbatim so a new Core redaction never disappears.
+enum DiagnosticsRedaction {
+    private static let labels: [String: L10nKey] = [
+        "message content": .diagnosticsRedactionMessageContent,
+        "tool arguments": .diagnosticsRedactionToolArguments,
+        "draft text": .diagnosticsRedactionDraftText,
+        "private keys": .diagnosticsRedactionPrivateKeys,
+        "device tokens": .diagnosticsRedactionDeviceTokens,
+        "pairing tokens": .diagnosticsRedactionPairingTokens,
+        "full ciphertext": .diagnosticsRedactionFullCiphertext,
+        "host and device ids": .diagnosticsRedactionHostAndDeviceIds,
+        "workspace, authority, and Agent identities": .diagnosticsRedactionWorkspaceAuthorityAndAgentIdentities,
+        "directory names and local host identities": .diagnosticsRedactionDirectoryNamesAndLocalHostIdentities,
+    ]
+
+    static func label(for token: String) -> String {
+        labels[token]?.string ?? token
+    }
+
+    static func labels(for tokens: [String]) -> [String] {
+        tokens.map(label(for:))
     }
 }

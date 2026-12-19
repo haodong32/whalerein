@@ -133,6 +133,7 @@ impl AttachmentStore {
             result: None,
             error: None,
             export: None,
+            generation,
         });
         self.bump();
         Some(generation)
@@ -179,6 +180,15 @@ impl AttachmentStore {
         true
     }
 
+    /// Record the committed download result.
+    ///
+    /// The staging commit is the linearization point: a cancel observed before
+    /// the commit aborts without a file, but a completion reported after the
+    /// download returned `Ok` means the file exists. Cancel is best-effort
+    /// around that point, so a cancelled transfer that the controller confirms
+    /// as committed is promoted to `Completed` instead of claiming "Cancelled"
+    /// with a file. The cancelled transfer keeps its generation fence; a
+    /// restart replaces the generation and still fences the old task out.
     pub(crate) fn complete(
         &mut self,
         session: &SessionRef,
@@ -186,9 +196,7 @@ impl AttachmentStore {
         generation: u64,
         outcome: &DownloadOutcome,
     ) -> bool {
-        if !self.is_current_generation(session, attachment_ref, generation) {
-            return false;
-        }
+        let current_generation = self.is_current_generation(session, attachment_ref, generation);
         let Some(transfer) = self.transfers.iter_mut().find(|transfer| {
             &transfer.session == session && transfer.attachment_ref == attachment_ref
         }) else {
@@ -196,8 +204,11 @@ impl AttachmentStore {
         };
         if matches!(
             transfer.state,
-            TransferState::Completed | TransferState::Failed | TransferState::Cancelled
+            TransferState::Completed | TransferState::Failed
         ) {
+            return false;
+        }
+        if !current_generation {
             return false;
         }
         transfer.state = TransferState::Completed;
@@ -266,8 +277,9 @@ impl AttachmentStore {
         }
         transfer.state = TransferState::Cancelled;
         transfer.error = Some(AppError::new(crate::app_state::error::ErrorCode::Cancelled));
-        self.current_generation
-            .remove(&Self::transfer_key(session, attachment_ref));
+        // Keep the generation fence on the cancelled transfer so a commit
+        // already in flight for this exact task can still be observed, while a
+        // restarted download replaces the generation and fences the old task.
         self.bump();
         true
     }
@@ -289,6 +301,7 @@ impl AttachmentStore {
         &mut self,
         session: &SessionRef,
         attachment_ref: &str,
+        generation: u64,
         outcome: AppExportOutcome,
     ) -> bool {
         let Some(transfer) = self.transfers.iter_mut().find(|transfer| {
@@ -296,6 +309,9 @@ impl AttachmentStore {
         }) else {
             return false;
         };
+        if transfer.generation != generation || transfer.state != TransferState::Completed {
+            return false;
+        }
         transfer.export = Some(outcome);
         self.bump();
         true
@@ -411,16 +427,12 @@ mod tests {
     fn terminal_transfers_ignore_late_completion_and_failure() {
         let mut store = AttachmentStore::default();
         let s = session();
-        let cancelled = store
-            .begin_download(&s, "cancelled", "a", "text/plain")
+        let failed = store
+            .begin_download(&s, "failed", "a", "text/plain")
             .expect("generation");
-        assert!(store.cancel(&s, "cancelled"));
-        assert!(!store.complete(&s, "cancelled", cancelled, &outcome("/tmp/a")));
-        assert!(!store.fail(&s, "cancelled", cancelled, AppError::from_code("timeout")));
-        let transfer = store.get(&s, "cancelled").expect("cancelled transfer");
-        assert_eq!(transfer.state, TransferState::Cancelled);
-        assert!(transfer.local_path.is_none());
-        assert!(transfer.result.is_none());
+        assert!(store.fail(&s, "failed", failed, AppError::from_code("timeout")));
+        assert!(!store.complete(&s, "failed", failed, &outcome("/tmp/a")));
+        assert!(!store.cancel(&s, "failed"));
 
         let completed = store
             .begin_download(&s, "completed", "a", "text/plain")
@@ -430,6 +442,62 @@ mod tests {
         let transfer = store.get(&s, "completed").expect("completed transfer");
         assert_eq!(transfer.state, TransferState::Completed);
         assert!(transfer.error.is_none());
+    }
+
+    #[test]
+    fn a_committed_result_after_cancel_finishes_completed() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        let generation = store
+            .begin_download(&s, "ref", "a", "text/plain")
+            .expect("generation");
+        assert!(store.cancel(&s, "ref"));
+        assert_eq!(
+            store.get(&s, "ref").expect("transfer").state,
+            TransferState::Cancelled
+        );
+
+        assert!(!store.complete(
+            &s,
+            "ref",
+            generation.wrapping_add(1),
+            &outcome("/tmp/stale")
+        ));
+        assert!(store.complete(&s, "ref", generation, &outcome("/tmp/a")));
+        let transfer = store.get(&s, "ref").expect("transfer");
+        assert_eq!(transfer.state, TransferState::Completed);
+        assert!(transfer.verified);
+        assert_eq!(transfer.local_path.as_deref(), Some("/tmp/a"));
+        assert!(transfer.result.is_some());
+        assert!(transfer.error.is_none());
+
+        let revision = store.revision();
+        assert!(!store.complete(&s, "ref", generation, &outcome("/tmp/b")));
+        assert_eq!(store.revision(), revision);
+        assert_eq!(
+            store
+                .get(&s, "ref")
+                .expect("transfer")
+                .local_path
+                .as_deref(),
+            Some("/tmp/a")
+        );
+    }
+
+    #[test]
+    fn a_cancel_without_a_commit_stays_cancelled() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        let generation = store
+            .begin_download(&s, "ref", "a", "text/plain")
+            .expect("generation");
+        assert!(store.cancel(&s, "ref"));
+        assert!(!store.progress(&s, "ref", generation, 1, 2));
+        assert!(!store.fail(&s, "ref", generation, AppError::from_code("timeout")));
+        let transfer = store.get(&s, "ref").expect("transfer");
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(transfer.local_path.is_none());
+        assert!(transfer.result.is_none());
     }
 
     #[test]
@@ -502,7 +570,7 @@ mod tests {
 
         // Completing and exporting session 2 succeeds independently.
         assert!(store.complete(&s2, "att-1", g2, &outcome("/tmp/second.png")));
-        assert!(store.record_export(&s2, "att-1", AppExportOutcome::Exported));
+        assert!(store.record_export(&s2, "att-1", g2, AppExportOutcome::Exported));
         assert_eq!(
             store.get(&s2, "att-1").expect("s2").state,
             TransferState::Completed
@@ -563,14 +631,38 @@ mod tests {
             .begin_download(&s, "ref", "a", "text/plain")
             .expect("generation");
         store.complete(&s, "ref", generation, &outcome("/tmp/a"));
-        assert!(store.record_export(&s, "ref", AppExportOutcome::Exported));
+        assert!(store.record_export(&s, "ref", generation, AppExportOutcome::Exported));
         assert_eq!(
             store.get(&s, "ref").expect("transfer").export,
             Some(AppExportOutcome::Exported)
         );
-        assert!(!store.record_export(&s, "missing", AppExportOutcome::Failed));
+        assert!(!store.record_export(&s, "missing", 0, AppExportOutcome::Failed));
         assert!(!store.progress(&s, "missing", 0, 1, 2));
         assert!(!store.complete(&s, "missing", 0, &outcome("/x")));
         assert!(!store.fail(&s, "missing", 0, AppError::from_code("internal_error")));
+    }
+
+    #[test]
+    fn stale_export_generations_are_ignored() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        let first = store
+            .begin_download(&s, "ref", "a", "text/plain")
+            .expect("first generation");
+        assert!(store.complete(&s, "ref", first, &outcome("/tmp/a")));
+        assert!(store.record_export(&s, "ref", first, AppExportOutcome::Exported));
+
+        let second = store
+            .begin_download(&s, "ref", "b", "text/plain")
+            .expect("second generation");
+        assert_ne!(first, second);
+        assert!(!store.record_export(&s, "ref", first, AppExportOutcome::Failed));
+        assert!(store.complete(&s, "ref", second, &outcome("/tmp/b")));
+        assert!(!store.record_export(&s, "ref", first, AppExportOutcome::Failed));
+        assert!(store.record_export(&s, "ref", second, AppExportOutcome::Exported));
+        assert_eq!(
+            store.get(&s, "ref").expect("transfer").export,
+            Some(AppExportOutcome::Exported)
+        );
     }
 }
