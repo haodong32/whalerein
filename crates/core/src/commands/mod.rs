@@ -27,7 +27,7 @@ use crate::api::{
     OnlineStatus as DomainStatus, QuestionReceiptInfo,
 };
 use crate::cache::{Cache, CommandIntent};
-use crate::connection::{HostConnection, HostConnections, NoticeEvent, NoticeGuard};
+use crate::connection::{HostConnection, HostConnections, NoticeEvent, NoticeGuard, QueryPolicy};
 use crate::pairing::PROTOCOL_VERSION;
 use crate::security::{decode_frame, encode_frame, RequestAad, SecureChannel};
 use crate::util::{now_unix_ms, random_id, sha256};
@@ -41,6 +41,10 @@ use response::{
 };
 
 pub const REQUEST_TTL_MS: i64 = 30_000;
+/// Ordinary queries wait this long after publication for a reply before the
+/// connection generation is retired. The 30s request TTL leaves room for a
+/// retry on the replacement generation.
+pub const QUERY_ATTEMPT_BUDGET: Duration = Duration::from_secs(12);
 pub const MAX_SUBMIT_ATTEMPTS: u32 = 3;
 /// How long a resumed foreground command waits for a terminal result notice
 /// before spending its reserved authoritative lookup.
@@ -388,7 +392,8 @@ impl CommandService {
             enrollment_generation: 0,
         });
         self.ensure_forwardable(&request)?;
-        let state = self.run_query(&request, safe_to_retry).await?;
+        let policy = query_policy(wait_deadline);
+        let state = self.run_query(&request, safe_to_retry, policy).await?;
         check_result_bound(&state, self.transport.envelope_bytes)?;
         let status = DomainStatus::from_proto(state.status).unwrap_or(DomainStatus::Unknown);
         let result = decrypt_response_raw(channel, &aad, &state).map_err(|error| {
@@ -440,11 +445,12 @@ impl CommandService {
         connection: &Arc<HostConnection>,
         request: &HostRequest,
         safe_to_retry: bool,
+        policy: QueryPolicy,
     ) -> CoreResult<whalerein_proto::HostResult> {
         let cancellation = crate::api::Cancellation::new();
         let mut attempts = 0u32;
         loop {
-            match connection.query(request, &cancellation).await {
+            match connection.query(request, &cancellation, policy).await {
                 Ok(result) => return Ok(result),
                 Err(error)
                     if safe_to_retry
@@ -502,6 +508,7 @@ impl CommandService {
         &self,
         request: &HostRequest,
         safe_to_retry: bool,
+        policy: QueryPolicy,
     ) -> CoreResult<RequestState> {
         let bound = self.admitted_result_bound(request);
         #[cfg(test)]
@@ -519,7 +526,9 @@ impl CommandService {
             return self.resolve_state(state, bound).await;
         }
         let connection = self.connection_for(&request.host_id)?;
-        let result = self.query_lane(&connection, request, safe_to_retry).await?;
+        let result = self
+            .query_lane(&connection, request, safe_to_retry, policy)
+            .await?;
         self.resolve_query_reply(result, bound).await
     }
 
@@ -1492,58 +1501,10 @@ impl CommandService {
         host_id: &str,
         deadline: Instant,
     ) -> Result<RequestLaneClient, AccessError> {
-        if let Some(lane) = self.request_lane_for(host_id) {
-            return Ok(lane);
-        }
-        let Some(connections) = self.connections.as_ref() else {
-            return Err(Self::lane_unavailable());
-        };
-        // A never-opened or deliberately stopped Host is not a reconnect
-        // window: fail fast instead of burning the request budget.
-        let Some(snapshot) = connections.snapshot(host_id) else {
-            return Err(Self::lane_unavailable());
-        };
-        if !matches!(
-            snapshot.state,
-            crate::runtime::ConnectionState::Connecting
-                | crate::runtime::ConnectionState::Connected
-                | crate::runtime::ConnectionState::Reconnecting
-        ) {
-            return Err(Self::lane_unavailable());
-        }
-        let mut changes = connections.subscribe();
-        loop {
-            if let Some(lane) = self.request_lane_for(host_id) {
-                return Ok(lane);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(AccessError::wait_timeout(
-                    "the host request lane did not reconnect in time",
-                ));
-            }
-            match tokio::time::timeout(remaining, changes.recv()).await {
-                Ok(Ok(snapshot)) if snapshot.host_id == host_id => {
-                    if matches!(
-                        snapshot.state,
-                        crate::runtime::ConnectionState::Offline
-                            | crate::runtime::ConnectionState::Disconnected
-                            | crate::runtime::ConnectionState::Revoked
-                    ) {
-                        return Err(Self::lane_unavailable());
-                    }
-                }
-                // Another Host's transition or a lagged receiver: re-check the
-                // lane and keep waiting within the same deadline.
-                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(_)) => return Err(Self::lane_unavailable()),
-                Err(_) => {
-                    return Err(AccessError::wait_timeout(
-                        "the host request lane did not reconnect in time",
-                    ))
-                }
-            }
-        }
+        let connection = self
+            .connection_for(host_id)
+            .map_err(|_| Self::lane_unavailable())?;
+        connection.wait_request_lane(deadline).await
     }
 
     async fn submit_on_lane(
@@ -1720,6 +1681,18 @@ fn safe_query_to_retry(payload: &RequestPayload) -> bool {
                 | Payload::GetQuestion(_)
         )
     )
+}
+
+/// Only `WaitSession` owns its timeout; every other query uses the transport
+/// reply budget. `ReadWaitState` is a quick read, not a long poll.
+fn query_policy(wait_deadline: Option<Instant>) -> QueryPolicy {
+    if wait_deadline.is_some() {
+        QueryPolicy::CallerDeadline
+    } else {
+        QueryPolicy::Read {
+            attempt_budget: QUERY_ATTEMPT_BUDGET,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

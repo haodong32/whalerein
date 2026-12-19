@@ -3486,6 +3486,14 @@ struct BarrierBackend {
     create_release: Arc<tokio::sync::Notify>,
     fork_entered: Arc<tokio::sync::Notify>,
     fork_release: Arc<tokio::sync::Notify>,
+    read_model_entered: Option<Arc<tokio::sync::Notify>>,
+    read_model_release: Option<Arc<tokio::sync::Notify>>,
+    read_model_calls: std::sync::atomic::AtomicUsize,
+    /// Results returned by successive `read_session_model` calls. An empty
+    /// queue preserves the original `Unsupported` behavior.
+    session_models: std::sync::Mutex<
+        std::collections::VecDeque<crate::api::CoreResult<crate::api::SessionModel>>,
+    >,
 }
 
 impl BarrierBackend {
@@ -3542,6 +3550,10 @@ impl BarrierBackend {
             create_release: Arc::new(tokio::sync::Notify::new()),
             fork_entered: Arc::new(tokio::sync::Notify::new()),
             fork_release: Arc::new(tokio::sync::Notify::new()),
+            read_model_entered: None,
+            read_model_release: None,
+            read_model_calls: std::sync::atomic::AtomicUsize::new(0),
+            session_models: std::sync::Mutex::new(std::collections::VecDeque::new()),
         }
     }
 }
@@ -3785,7 +3797,28 @@ impl CoreBackend for BarrierBackend {
         _key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionModel>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let call = self
+            .read_model_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entered = self.read_model_entered.clone();
+        let release = self.read_model_release.clone();
+        let result = self
+            .session_models
+            .lock()
+            .expect("session models")
+            .pop_front()
+            .unwrap_or(Err(crate::api::CoreError::Unsupported));
+        Box::pin(async move {
+            // Hold only the first read so a test can order an in-flight passive
+            // read against the selection's read-back.
+            if call == 0 {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            result
+        })
     }
     fn select_session_model(
         &self,
@@ -4475,6 +4508,211 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     assert_eq!(mgmt.session, Some(s2));
     assert_eq!(mgmt.fork.status, MutationStatus::Idle);
     assert!(mgmt.fork.child_session_id.is_none());
+}
+
+fn gpt_session_model(effort: &str) -> crate::api::SessionModel {
+    crate::api::SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: None,
+        default_is_fallback: false,
+        next: Some(crate::api::ModelChoice {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: Some(effort.into()),
+        }),
+        pending_known: true,
+    }
+}
+
+#[tokio::test]
+async fn select_model_read_back_survives_a_passive_read_started_while_selecting() {
+    let mut backend = BarrierBackend::new();
+    let read_entered = Arc::new(tokio::sync::Notify::new());
+    let read_release = Arc::new(tokio::sync::Notify::new());
+    backend.read_model_entered = Some(Arc::clone(&read_entered));
+    backend.read_model_release = Some(Arc::clone(&read_release));
+    backend
+        .session_models
+        .lock()
+        .expect("session models")
+        .extend([
+            // Passive catalog read: the model before the selection took effect.
+            Ok(gpt_session_model("low")),
+            // Selection read-back: the authoritative post-selection model.
+            Ok(gpt_session_model("high")),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-a", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open conversation");
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: session.clone(),
+        })
+        .await
+        .expect("load catalog");
+
+    let select_controller = controller.clone();
+    let select_session = session.clone();
+    let select_task = tokio::spawn(async move {
+        select_controller
+            .dispatch(AppAction::SelectModelAt {
+                session: select_session,
+                provider: "openai".into(),
+                model: "gpt".into(),
+                effort: Some("high".into()),
+            })
+            .await
+    });
+    backend.select_entered.notified().await;
+
+    // A catalog load starts the passive model read while the selection is in flight.
+    let catalog_controller = controller.clone();
+    let catalog_task = tokio::spawn(async move {
+        catalog_controller
+            .dispatch(AppAction::LoadModelCatalog)
+            .await
+    });
+    read_entered.notified().await;
+
+    // Let the selection confirm and apply its read-back before the passive read
+    // returns the pre-selection model.
+    backend.select_release.notify_one();
+    select_task.await.expect("join select").expect("select ok");
+    read_release.notify_one();
+    catalog_task
+        .await
+        .expect("join catalog")
+        .expect("catalog ok");
+
+    let management = all(&controller).session_management;
+    assert_eq!(management.selection.status, MutationStatus::Confirmed);
+    assert_eq!(
+        management
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.effective.as_ref())
+            .and_then(|effective| effective.effort.as_deref()),
+        Some("high"),
+        "the picker badge must show the confirmed choice"
+    );
+    assert_eq!(
+        management
+            .effective_model
+            .as_ref()
+            .and_then(|effective| effective.effort.as_deref()),
+        Some("high")
+    );
+    assert_eq!(
+        management
+            .session_model
+            .as_ref()
+            .and_then(|model| model.next.as_ref())
+            .and_then(|next| next.effort.as_deref()),
+        Some("high")
+    );
+    assert_eq!(
+        backend
+            .read_model_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the selection read-back must still run after the passive read"
+    );
+}
+
+#[tokio::test]
+async fn late_selection_after_scope_switch_does_not_read_or_pollute_the_new_session() {
+    let backend = BarrierBackend::new();
+    backend
+        .session_models
+        .lock()
+        .expect("session models")
+        .extend([
+            // Session B's model loaded after the scope switch.
+            Ok(gpt_session_model("low")),
+            // A stale read-back for session A if the superseded selection ran one.
+            Ok(gpt_session_model("high")),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let s1 = SessionRef::new("host-a", "session-1");
+    let s2 = SessionRef::new("host-b", "session-2");
+
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: s1.clone(),
+        })
+        .await
+        .expect("load catalog for s1");
+    let select_controller = controller.clone();
+    let select_session = s1.clone();
+    let select_task = tokio::spawn(async move {
+        select_controller
+            .dispatch(AppAction::SelectModelAt {
+                session: select_session,
+                provider: "openai".into(),
+                model: "gpt".into(),
+                effort: Some("high".into()),
+            })
+            .await
+    });
+    backend.select_entered.notified().await;
+
+    // Switch to session B and load its model while A's selection is in flight.
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: s2.clone(),
+        })
+        .await
+        .expect("load session B model");
+    let before = all(&controller).session_management;
+    assert_eq!(before.session, Some(s2.clone()));
+    assert_eq!(
+        before
+            .session_model
+            .as_ref()
+            .and_then(|model| model.next.as_ref())
+            .and_then(|next| next.effort.as_deref()),
+        Some("low")
+    );
+
+    backend.select_release.notify_one();
+    select_task.await.expect("join select").expect("select ok");
+
+    let management = all(&controller).session_management;
+    assert_eq!(management.session, Some(s2.clone()));
+    assert_eq!(
+        management.selection.status,
+        MutationStatus::Idle,
+        "a superseded selection must stay idle in the new scope"
+    );
+    assert!(management.selection.command.is_none());
+    assert_eq!(
+        management
+            .session_model
+            .as_ref()
+            .and_then(|model| model.next.as_ref())
+            .and_then(|next| next.effort.as_deref()),
+        Some("low"),
+        "the late selection on session A must not write session B's model"
+    );
+    assert!(
+        management.picker.is_none(),
+        "session B has no catalog, so the selection badge cannot leak into it"
+    );
+    assert_eq!(
+        backend
+            .read_model_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a superseded selection must skip read-back entirely"
+    );
 }
 
 #[tokio::test]

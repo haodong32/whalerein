@@ -297,11 +297,10 @@ impl AppController {
             });
             return Err(AppError::new(ErrorCode::StaleCatalog));
         }
-        let (token, selection_generation, model_generation) = self.shared.mutate_mut(|state| {
+        let (token, selection_generation) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
             let selection_generation = state.session_management.begin_selection(&choice, true);
-            let model_generation = state.session_management.prepare_session_model_read();
-            (token, selection_generation, model_generation)
+            (token, selection_generation)
         });
         match self
             .shared
@@ -310,11 +309,20 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.shared.commit(&token, |state| {
-                    state
-                        .session_management
-                        .apply_selection_receipt(selection_generation, &handle)
-                });
+                // Commit the receipt and open the read-back generation in one
+                // transaction so a passive model read started while the
+                // selection was in flight cannot overwrite the read-back.
+                let Some(model_generation) = self
+                    .shared
+                    .commit(&token, |state| {
+                        state
+                            .session_management
+                            .confirm_selection(selection_generation, &handle)
+                    })
+                    .flatten()
+                else {
+                    return Ok(());
+                };
                 if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
                     self.shared.commit(&token, |state| {
                         state

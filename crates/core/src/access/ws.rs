@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -326,6 +326,10 @@ impl PublisherSlot {
     pub(crate) fn get(&self) -> Option<Arc<QueryPublisher>> {
         self.inner.lock().expect("ws publisher slot").clone()
     }
+
+    pub(crate) fn clear(&self) {
+        *self.inner.lock().expect("ws publisher slot") = None;
+    }
 }
 
 /// A cloneable handle to the durable request lane of one device connection.
@@ -337,11 +341,47 @@ impl PublisherSlot {
 #[derive(Clone)]
 pub struct RequestLaneClient {
     client: Arc<DeviceWsClient>,
+    fault_reporter: Option<RequestLaneFaultReporter>,
+}
+
+/// Reports that one request-lane RPC failed on the generation it was issued
+/// against, so the connection owner can retire that generation.
+pub(crate) type RequestLaneFaultReporter = Arc<dyn Fn(u64, &'static str) + Send + Sync>;
+
+/// One generation-scoped request to retire a WebSocket session. The target
+/// generation is monotonic, so a late signal from an older session can never
+/// close a newer one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Recycle {
+    pub generation: u64,
+    pub reason: &'static str,
 }
 
 impl RequestLaneClient {
-    pub(crate) fn new(client: Arc<DeviceWsClient>) -> Self {
-        Self { client }
+    pub(crate) fn with_fault_reporter(
+        client: Arc<DeviceWsClient>,
+        fault_reporter: RequestLaneFaultReporter,
+    ) -> Self {
+        Self {
+            client,
+            fault_reporter: Some(fault_reporter),
+        }
+    }
+
+    fn report_failure<T>(&self, generation: Option<u64>, result: &Result<T, AccessError>) {
+        let (Some(generation), Some(reporter), Err(error)) =
+            (generation, &self.fault_reporter, result)
+        else {
+            return;
+        };
+        if !error.is_retryable_transport() {
+            return;
+        }
+        let reason = match error.kind {
+            super::AccessErrorKind::WaitTimeout => "reply_timeout",
+            _ => "transport_error",
+        };
+        reporter(generation, reason);
     }
 
     /// True while this connection holds a live request-lane handle. The lane is
@@ -352,12 +392,27 @@ impl RequestLaneClient {
         self.client.request_slot.get().is_some()
     }
 
+    /// Fail in-flight lane calls and make this generation's lane unavailable
+    /// until the WebSocket loop publishes the next generation's handle.
+    pub(crate) fn invalidate_generation(&self) {
+        self.client.request_slot.clear();
+        self.client
+            .requests
+            .fail_all(&|| AccessError::transport("the WebSocket request lane was recycled"));
+    }
+
     pub async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
-        self.client.submit_request_ws(request).await
+        let generation = self.client.request_generation();
+        let result = self.client.submit_request_ws(request).await;
+        self.report_failure(generation, &result);
+        result
     }
 
     pub async fn read(&self, request_id: &str) -> Result<RequestState, AccessError> {
-        self.client.read_request_ws(request_id).await
+        let generation = self.client.request_generation();
+        let result = self.client.read_request_ws(request_id).await;
+        self.report_failure(generation, &result);
+        result
     }
 
     pub async fn heartbeat(&self, request_id: &str) -> Result<(), AccessError> {
@@ -738,6 +793,8 @@ pub struct DeviceWsClient {
     tls: tokio::sync::OnceCell<Arc<rustls::ClientConfig>>,
     requests: Arc<RequestWaiters>,
     request_slot: Arc<RequestSlot>,
+    /// Generation-scoped retirement signal from the connection owner.
+    recycle: Option<watch::Receiver<Recycle>>,
 }
 
 impl DeviceWsClient {
@@ -773,6 +830,7 @@ impl DeviceWsClient {
             diagnostics,
             requests: Arc::new(RequestWaiters::default()),
             request_slot: Arc::new(RequestSlot::default()),
+            recycle: None,
         }
     }
 
@@ -793,6 +851,17 @@ impl DeviceWsClient {
     pub fn with_permit_expiry(self, expires_at: u64) -> Self {
         self.set_permit_expiry(expires_at);
         self
+    }
+
+    /// Listen for generation-scoped retirement requests from the owner.
+    pub(crate) fn with_recycle(mut self, recycle: watch::Receiver<Recycle>) -> Self {
+        self.recycle = Some(recycle);
+        self
+    }
+
+    /// Generation of the currently published request-lane handle, if any.
+    pub(crate) fn request_generation(&self) -> Option<u64> {
+        self.request_slot.get().map(|handle| handle.generation)
     }
 
     /// The permit this client presents on the next connect or reauth.
@@ -1359,6 +1428,9 @@ impl DeviceWsClient {
             .map(|expires| tokio::time::Instant::now() + permit_renew_delay(expires, now_secs));
         let (permit_updates_tx, mut permit_updates_rx) = mpsc::channel::<PermitRefresh>(2);
         let mut renewal_in_flight = false;
+        let current_generation = *generation;
+        let has_recycle = self.recycle.is_some();
+        let mut recycle_wait = self.recycle.clone();
         loop {
             if should_stop() {
                 let _ = write_message(
@@ -1387,7 +1459,30 @@ impl DeviceWsClient {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let recycle_due = async {
+                match recycle_wait.as_mut() {
+                    Some(receiver) => {
+                        match receiver
+                            .wait_for(|request| request.generation >= current_generation)
+                            .await
+                        {
+                            Ok(request) => request.reason,
+                            Err(_) => "reply_timeout",
+                        }
+                    }
+                    None => std::future::pending::<&'static str>().await,
+                }
+            };
             tokio::select! {
+                reason = recycle_due, if has_recycle => {
+                    return Outcome::Disconnected {
+                        reason,
+                        reason_code: -1,
+                        bytes: 0,
+                        limit: 0,
+                        stable: session_is_stable(connected_at, saw_healthy),
+                    };
+                }
                 incoming = stream.next() => {
                     let Some(incoming) = incoming else {
                         return disconnected_from(
@@ -2846,6 +2941,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_lane_faults_report_the_attempt_generation_and_reason() {
+        let (client, _outbound) = request_client();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reports);
+        let lane = RequestLaneClient::with_fault_reporter(
+            Arc::new(client),
+            Arc::new(move |generation, reason| {
+                sink.lock().expect("reports").push((generation, reason));
+            }),
+        );
+        lane.report_failure(
+            Some(3),
+            &Err::<(), _>(AccessError::wait_timeout("timed out")),
+        );
+        lane.report_failure(Some(3), &Err::<(), _>(AccessError::transport("closed")));
+        lane.report_failure(Some(3), &Err::<(), _>(AccessError::protocol("rejected")));
+        lane.report_failure(None, &Err::<(), _>(AccessError::wait_timeout("timed out")));
+        assert_eq!(
+            *reports.lock().expect("reports"),
+            vec![(3, "reply_timeout"), (3, "transport_error")]
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_waiters_for_the_same_lane_share_one_reply() {
         let waiters = RequestWaiters::default();
@@ -3936,7 +4055,7 @@ mod tests {
             host_id: "host".to_owned(),
             ..Default::default()
         };
-        let lane = RequestLaneClient::new(Arc::clone(&client));
+        let lane = RequestLaneClient::with_fault_reporter(Arc::clone(&client), Arc::new(|_, _| {}));
         assert!(lane.submit(&request).await.is_err());
         assert!(lane.read("request-1").await.is_err());
         assert!(lane.heartbeat("request-1").await.is_err());

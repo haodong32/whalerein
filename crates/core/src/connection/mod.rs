@@ -26,8 +26,8 @@ use tokio::task::JoinHandle;
 use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
 
 use crate::access::{
-    DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, RequestLaneClient, RequestLaneSlot,
-    WsConnectionEvent, WsSettings,
+    AccessError, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, Recycle,
+    RequestLaneClient, RequestLaneSlot, WsConnectionEvent, WsSettings,
 };
 use crate::api::{Cancellation, CoreError, CoreResult};
 use crate::diagnostics::journal::Diagnostics;
@@ -36,6 +36,19 @@ use crate::runtime::{ConnectionState, Runtime};
 
 /// Bounded bytes one observer may queue for live previews.
 const LIVE_QUEUE_CAP: usize = 256 * 1024;
+
+/// How long one attempt waits for a query reply before the generation is
+/// considered dead. The budget starts after the request is published, never
+/// while waiting for the connection to become ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryPolicy {
+    /// Ordinary read: apply the reply budget and retire the generation when a
+    /// full budget is missed.
+    Read { attempt_budget: Duration },
+    /// The caller owns the timeout: `WaitSession` uses its wait deadline and the
+    /// Noise handshake is bounded by `ensure_channel`. Never retire here.
+    CallerDeadline,
+}
 
 /// The authoritative connectivity of one Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +86,12 @@ fn epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Remaining caller deadline, or `None` once the absolute expiry has passed.
+fn remaining_until(expires_at_unix_ms: i64) -> Option<Duration> {
+    let remaining_ms = expires_at_unix_ms.saturating_sub(crate::util::now_unix_ms());
+    (remaining_ms > 0).then(|| Duration::from_millis(remaining_ms as u64))
 }
 
 pub(crate) type RouteRefreshFn = Arc<
@@ -409,12 +428,20 @@ pub(crate) struct HostConnection {
     publisher: Arc<PublisherSlot>,
     request_lane: Arc<RequestLaneSlot>,
     bench: Arc<BenchContext>,
+    diagnostics: Arc<Diagnostics>,
+    /// Requested retirement generation; the WS loop reacts only when its
+    /// own generation is covered.
+    recycle_tx: watch::Sender<Recycle>,
+    /// Serializes "is this still the current connected generation?" with the
+    /// transition that advances the generation on reconnect.
+    recycle_gate: Mutex<()>,
 }
 
 impl HostConnection {
     fn start(input: ConnectionInput, global: broadcast::Sender<ConnectionSnapshot>) -> Arc<Self> {
         let initial = ConnectionSnapshot::new(&input.host_id, ConnectionState::Connecting);
         let (changes, _) = watch::channel(initial);
+        let (recycle_tx, recycle_rx) = watch::channel(Recycle::default());
         let connection = Arc::new(Self {
             host_id: input.host_id.clone(),
             device_id: input.device_id.clone(),
@@ -433,6 +460,9 @@ impl HostConnection {
             publisher: Arc::new(PublisherSlot::default()),
             request_lane: Arc::new(RequestLaneSlot::default()),
             bench: input.diagnostics.bench().clone(),
+            diagnostics: input.diagnostics.clone(),
+            recycle_tx,
+            recycle_gate: Mutex::new(()),
         });
         connection.set_state(ConnectionState::Connecting);
         let owner = Arc::downgrade(&connection);
@@ -443,6 +473,7 @@ impl HostConnection {
             input,
             publisher,
             request_lane,
+            recycle_rx,
         )));
         connection
     }
@@ -462,6 +493,46 @@ impl HostConnection {
     /// Live durable request-lane handle for this connection, when running.
     pub(crate) fn request_lane(&self) -> Option<RequestLaneClient> {
         self.request_lane.get()
+    }
+
+    /// Wait for a ready request lane, bounded by `deadline`. A stopped or
+    /// terminal connection fails fast; a reconnect waits for the next
+    /// subscribed generation instead of using the retired lane.
+    pub(crate) async fn wait_request_lane(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<RequestLaneClient, AccessError> {
+        let mut changes = self.subscribe_state();
+        loop {
+            let state = changes.borrow_and_update().state;
+            if state == ConnectionState::Connected {
+                if let Some(lane) = self.request_lane.get().filter(RequestLaneClient::is_ready) {
+                    return Ok(lane);
+                }
+            } else if matches!(
+                state,
+                ConnectionState::Offline | ConnectionState::Disconnected | ConnectionState::Revoked
+            ) {
+                return Err(AccessError::transport("the host request lane is not ready"));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AccessError::wait_timeout(
+                    "the host request lane did not reconnect in time",
+                ));
+            }
+            match tokio::time::timeout(remaining, changes.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    return Err(AccessError::transport("the host request lane is not ready"))
+                }
+                Err(_) => {
+                    return Err(AccessError::wait_timeout(
+                        "the host request lane did not reconnect in time",
+                    ))
+                }
+            }
+        }
     }
 
     pub(crate) fn host_id(&self) -> &str {
@@ -496,51 +567,84 @@ impl HostConnection {
     /// The waiter is registered before publication; the shared owner validates
     /// the reply identity and the original application deadline. A connection
     /// replacement fails the waiter with a retryable transport error so safe
-    /// reads can reissue with the remaining caller deadline.
+    /// reads can reissue with the remaining caller deadline. A reply budget
+    /// only starts after publication; waiting for the connection to become
+    /// ready is charged to the caller's operation deadline.
     pub(crate) async fn query(
         &self,
         request: &HostRequest,
         cancellation: &Cancellation,
+        policy: QueryPolicy,
     ) -> CoreResult<HostResult> {
         if request.host_id != self.host_id || request.device_id != self.device_id {
             return Err(CoreError::InvalidInput(
                 "query identity does not match this host connection".into(),
             ));
         }
-        let remaining = request
-            .expires_at_unix_ms
-            .saturating_sub(crate::util::now_unix_ms());
-        if remaining <= 0 {
+        let Some(remaining) = remaining_until(request.expires_at_unix_ms) else {
+            return Err(CoreError::Timeout);
+        };
+        let ready = tokio::select! {
+            result = self.wait_ready(cancellation) => result,
+            _ = cancellation.cancelled() => Err(CoreError::Cancelled),
+            _ = tokio::time::sleep(remaining) => Err(CoreError::Timeout),
+        };
+        ready?;
+        if remaining_until(request.expires_at_unix_ms).is_none() {
             return Err(CoreError::Timeout);
         }
-        let exchange = async {
-            self.wait_ready(cancellation).await?;
-            let publisher = self.publisher.get().ok_or_else(|| {
-                CoreError::Unavailable("WebSocket query lane is not ready".into())
-            })?;
-            let generation = self.generation();
-            if generation == 0 {
-                return Err(CoreError::Unavailable(
-                    "WebSocket query lane is not ready".into(),
-                ));
+        let publisher = self
+            .publisher
+            .get()
+            .ok_or_else(|| CoreError::Unavailable("WebSocket query lane is not ready".into()))?;
+        let generation = self.generation();
+        if generation == 0 {
+            return Err(CoreError::Unavailable(
+                "WebSocket query lane is not ready".into(),
+            ));
+        }
+        let (_registration, receiver) =
+            self.queries
+                .register(&self.host_id, &self.device_id, generation, request);
+        if let Err(error) = publisher.publish(request).await {
+            let retryable = error.is_retryable_transport();
+            let error = CoreError::from(error);
+            if retryable {
+                self.recycle_for(generation, "transport_error");
             }
-            let (_registration, receiver) =
-                self.queries
-                    .register(&self.host_id, &self.device_id, generation, request);
-            publisher.publish(request).await.map_err(CoreError::from)?;
-            receiver
-                .await
-                .map_err(|_| CoreError::Unavailable("device connection was interrupted".into()))?
+            return Err(error);
+        }
+        // Publication can consume part of the operation deadline; the reply
+        // window can never extend past the caller's absolute expiry.
+        let Some(remaining) = remaining_until(request.expires_at_unix_ms) else {
+            return Err(CoreError::Timeout);
         };
+        let (reply_wait, full_budget) = match policy {
+            QueryPolicy::Read { attempt_budget } if remaining >= attempt_budget => {
+                (attempt_budget, true)
+            }
+            QueryPolicy::Read { .. } | QueryPolicy::CallerDeadline => (remaining, false),
+        };
+        if reply_wait.is_zero() {
+            return Err(CoreError::Timeout);
+        }
         let result = tokio::select! {
-            result = exchange => result,
+            result = receiver => match result {
+                Ok(result) => result,
+                Err(_) => Err(CoreError::Unavailable("device connection was interrupted".into())),
+            },
             _ = cancellation.cancelled() => Err(CoreError::Cancelled),
-            _ = tokio::time::sleep(Duration::from_millis(remaining as u64)) => Err(CoreError::Timeout),
+            _ = tokio::time::sleep(reply_wait) => {
+                if full_budget {
+                    self.recycle_for(generation, "reply_timeout");
+                }
+                Err(CoreError::Timeout)
+            }
         };
         // The application deadline is authoritative even when the relay
         // delivered the reply late.
         match result {
-            Ok(_) if crate::util::now_unix_ms() > request.expires_at_unix_ms => {
+            Ok(_) if remaining_until(request.expires_at_unix_ms).is_none() => {
                 Err(CoreError::Timeout)
             }
             other => other,
@@ -749,6 +853,27 @@ impl HostConnection {
         }
     }
 
+    /// Retire one live generation after a transport attempt missed its reply
+    /// budget or failed on an already-acquired lane. Generation and state are
+    /// checked under the same gate that advances generations, so a late fault
+    /// report can never retire a newer session.
+    fn recycle_for(&self, generation: u64, reason: &'static str) {
+        let _gate = self.recycle_gate.lock().expect("recycle gate");
+        if self.generation() != generation || self.snapshot().state != ConnectionState::Connected {
+            return;
+        }
+        self.set_state(ConnectionState::Reconnecting);
+        if let Some(lane) = self.request_lane.get() {
+            lane.invalidate_generation();
+        }
+        self.publisher.clear();
+        self.queries
+            .fail_all(&|| CoreError::Unavailable("the host connection was recycled".into()));
+        self.diagnostics
+            .record_stage("core", "transport_recycle", "requested", reason);
+        self.recycle_tx.send_replace(Recycle { generation, reason });
+    }
+
     fn stop(&self) {
         let mut task = self.task.lock().expect("connection task");
         if self.stop.swap(true, Ordering::SeqCst) {
@@ -782,6 +907,7 @@ impl HostConnection {
         input: ConnectionInput,
         publisher: Arc<PublisherSlot>,
         request_lane: Arc<RequestLaneSlot>,
+        recycle_rx: watch::Receiver<Recycle>,
     ) {
         let mut client = DeviceWsClient::with_diagnostics(
             input.settings,
@@ -790,6 +916,7 @@ impl HostConnection {
             input.token,
             input.diagnostics,
         );
+        client = client.with_recycle(recycle_rx);
         if let Some(session) = input.cloud_session {
             client = client.with_cloud_session(session);
         }
@@ -802,8 +929,16 @@ impl HostConnection {
         let route_refresh = input.route_refresh;
         let last_route_check_ms = Arc::new(AtomicU64::new(0));
         let owner_for_refresh = owner.clone();
+        let owner_for_fault = owner.clone();
         let client = Arc::new(client);
-        request_lane.set(RequestLaneClient::new(client.clone()));
+        request_lane.set(RequestLaneClient::with_fault_reporter(
+            client.clone(),
+            Arc::new(move |generation, reason| {
+                if let Some(owner) = owner_for_fault.upgrade() {
+                    owner.recycle_for(generation, reason);
+                }
+            }),
+        ));
         let result = client
             .run(
                 || {
@@ -835,6 +970,7 @@ impl HostConnection {
                         // A host connection is ready once its channels are
                         // subscribed. Fail waiters from earlier generations.
                         WsConnectionEvent::Connected { generation } => {
+                            let _gate = owner.recycle_gate.lock().expect("recycle gate");
                             owner.generation.store(generation, Ordering::SeqCst);
                             owner.queries.fail_before(generation);
                         }
@@ -843,6 +979,7 @@ impl HostConnection {
                             owner.set_state(ConnectionState::Connected);
                         }
                         WsConnectionEvent::Disconnected => {
+                            owner.publisher.clear();
                             owner.interrupt_subscribers(|| {
                                 CoreError::Unavailable("device connection was interrupted".into())
                             });
