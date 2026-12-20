@@ -198,15 +198,32 @@ def android_device_changes(
     return False
 
 
+IOS_TEST_ONLY_INPUTS = (
+    "apps/ios/WhaleReinTests/",
+    "apps/ios/WhaleReinUITests/",
+    "apps/ios/WhaleReinIntegrationTests/",
+)
+
+
 def ios_build_selected(root: Path, paths: list[str]) -> bool:
     """Whether an iOS path set changes the application or the lane itself."""
-    return any(_matches(path, IOS_APP_INPUTS) for path in paths)
+    return any(not path.endswith(".md") and _matches(path, IOS_APP_INPUTS) for path in paths)
 
 
 def ios_bindings_selected(root: Path, paths: list[str]) -> bool:
     """Whether an iOS path set only needs the simulator XCFramework rebuilt."""
     inputs = IOS_BINDING_INPUTS + _mobile_project_inputs(root)
-    return any(_matches(path, inputs) for path in paths)
+    return any(not path.endswith(".md") and _matches(path, inputs) for path in paths)
+
+
+def ios_release_scan_selected(paths: list[str]) -> bool:
+    """Whether a PR's iOS changes can affect the Release-configured app binary."""
+    relevant = [
+        path for path in paths if not path.endswith(".md") and _matches(path, IOS_APP_INPUTS)
+    ]
+    if not relevant:
+        return True
+    return any(not _matches(path, IOS_TEST_ONLY_INPUTS) for path in relevant)
 
 
 def ios_light(event: str, action: str, label: str) -> bool:
@@ -228,11 +245,19 @@ IOS_PRIMARY = {"runner": "xcode-27", "xcode": "27.2", "ios_major": "27"}
 IOS_BASELINE = {"runner": "macos-15", "xcode": "16.4", "ios_major": "18"}
 
 
-def _ios_job(name: str, target: str, lane: dict[str, str], shard: str = "") -> dict:
-    return {"name": name, "target": target, "shard": shard, **lane}
+def _ios_job(
+    name: str, target: str, lane: dict[str, str], shard: str = "", release_scan: bool = False
+) -> dict:
+    return {
+        "name": name,
+        "target": target,
+        "shard": shard,
+        "release_scan": release_scan,
+        **lane,
+    }
 
 
-def ios_matrix(suite: str = "", light: bool = False) -> dict:
+def ios_matrix(suite: str = "", light: bool = False, release_scan: bool = True) -> dict:
     """The native iOS job matrix for a workflow dispatch suite or pull request.
 
     The light matrix keeps the unit plan only. That plan compiles the Release
@@ -245,7 +270,7 @@ def ios_matrix(suite: str = "", light: bool = False) -> dict:
     """
     if suite == "integration":
         return {"include": []}
-    jobs = [_ios_job("unit", "ios-unit", IOS_PRIMARY)]
+    jobs = [_ios_job("unit", "ios-unit", IOS_PRIMARY, release_scan=release_scan)]
     if light:
         return {"include": jobs}
     if suite == "smoke":
@@ -422,7 +447,12 @@ def main() -> None:
             root, args.event, args.action, args.label, args.suite, paths
         )
         light = ios_light(args.event, args.action, args.label)
-        matrix = ios_matrix(args.suite, light=light) if build else {"include": []}
+        release_scan = ios_release_scan_selected(paths) if light else True
+        matrix = (
+            ios_matrix(args.suite, light=light, release_scan=release_scan)
+            if build
+            else {"include": []}
+        )
         print("build=" + str(build).lower())
         print("bindings=" + str(bindings).lower())
         print("integration=" + str(integration).lower())

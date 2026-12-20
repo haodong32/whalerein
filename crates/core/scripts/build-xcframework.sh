@@ -26,6 +26,7 @@ BUILD_ROOT="$ROOT/target/core-mobile-xcframework"
 BINDINGS_DIR="$BUILD_ROOT/bindings"
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT/target"}
 PROFILE=${PROFILE:-release}
+HOST_PROFILE=${HOST_PROFILE:-debug}
 SIM_TARGETS=${SIM_TARGETS:-"aarch64-apple-ios-sim"}
 SIMULATOR_ONLY=${WHALEREIN_MOBILE_SIMULATOR_ONLY:-0}
 
@@ -50,6 +51,17 @@ elif [[ "$PROFILE" == "debug" ]]; then
 else
   PROFILE_DIR="$PROFILE"
   PROFILE_FLAG="--profile=$PROFILE"
+fi
+
+if [[ "$HOST_PROFILE" == "release" ]]; then
+  HOST_PROFILE_DIR="release"
+  HOST_PROFILE_FLAG="--release"
+elif [[ "$HOST_PROFILE" == "debug" ]]; then
+  HOST_PROFILE_DIR="debug"
+  HOST_PROFILE_FLAG="--profile=dev"
+else
+  HOST_PROFILE_DIR="$HOST_PROFILE"
+  HOST_PROFILE_FLAG="--profile=$HOST_PROFILE"
 fi
 
 log() { printf '==> %s\n' "$*" >&2; }
@@ -86,20 +98,28 @@ done
 rm -rf "$BUILD_ROOT"
 mkdir -p "$BUILD_ROOT" "$BINDINGS_DIR"
 
-# --- 1. Build the host library and generate Swift bindings -------------------
-log "Building host library for bindings generation"
-(cd "$ROOT" && cargo build -p whalerein-core --lib --no-default-features "$PROFILE_FLAG" --features bindgen)
-HOST_LIB="$CARGO_TARGET_DIR/$PROFILE_DIR/libwhalerein_core.dylib"
+# --- 1. Build the host library and tools for bindings generation -------------
+# `bindgen` includes `ffi`, so building the host library, `uniffi-bindgen`, and
+# `revision` in one dev-profile pass avoids both a release-mode host build and
+# a feature-flip rebuild of `whalerein-core`.
+log "Building host library and binding tools ($HOST_PROFILE)"
+(cd "$ROOT" && cargo build -p whalerein-core --lib --bin uniffi-bindgen --bin revision \
+  --no-default-features "$HOST_PROFILE_FLAG" --features bindgen)
+HOST_LIB="$CARGO_TARGET_DIR/$HOST_PROFILE_DIR/libwhalerein_core.dylib"
+UNIFFI_BINDGEN="$CARGO_TARGET_DIR/$HOST_PROFILE_DIR/uniffi-bindgen"
+REVISION_BIN="$CARGO_TARGET_DIR/$HOST_PROFILE_DIR/revision"
 [[ -f "$HOST_LIB" ]] || fail "host library not found: $HOST_LIB"
+[[ -x "$UNIFFI_BINDGEN" ]] || fail "uniffi-bindgen not found: $UNIFFI_BINDGEN"
+[[ -x "$REVISION_BIN" ]] || fail "revision binary not found: $REVISION_BIN"
 
 log "Generating Swift bindings"
-(cd "$ROOT" && cargo run -q -p whalerein-core --no-default-features --features bindgen "$PROFILE_FLAG" \
-  --bin uniffi-bindgen -- generate --library "$HOST_LIB" --language swift --config "$CRATE_DIR/uniffi.toml" --out-dir "$BINDINGS_DIR")
+(cd "$ROOT" && "$UNIFFI_BINDGEN" generate --library "$HOST_LIB" --language swift \
+  --config "$CRATE_DIR/uniffi.toml" --out-dir "$BINDINGS_DIR")
 for artifact in WhaleReinMobile.swift WhaleReinMobileFFI.h WhaleReinMobileFFI.modulemap; do
   [[ -f "$BINDINGS_DIR/$artifact" ]] || fail "bindgen did not produce $artifact"
 done
 
-REVISION=$(cd "$ROOT" && cargo run -q -p whalerein-core --no-default-features --features ffi "$PROFILE_FLAG" --bin revision)
+REVISION=$("$REVISION_BIN")
 [[ -n "$REVISION" ]] || fail "revision binary returned an empty revision"
 log "Revision: $REVISION"
 

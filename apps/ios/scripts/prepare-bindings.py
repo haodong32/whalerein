@@ -1,5 +1,6 @@
 """Prepare the Rust bindings before Xcode resolves generated build inputs."""
 
+import argparse
 import fcntl
 import hashlib
 import os
@@ -30,6 +31,7 @@ BUILD_ENV = (
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
     "DEVELOPER_DIR",
+    "HOST_PROFILE",
     "PROFILE",
     "RUSTFLAGS",
     "RUSTUP_TOOLCHAIN",
@@ -38,12 +40,10 @@ BUILD_ENV = (
 )
 
 
-def fingerprint(environment):
+def inputs_fingerprint(root=ROOT):
     digest = hashlib.sha256()
-    for name in BUILD_ENV:
-        digest.update(f"{name}={environment.get(name, '')}\0".encode())
     for relative in INPUTS:
-        path = ROOT / relative
+        path = root / relative
         files = (
             sorted(p for p in path.rglob("*") if p.is_file())
             if path.is_dir()
@@ -51,8 +51,16 @@ def fingerprint(environment):
         )
         for file in files:
             if file.is_file():
-                digest.update(os.fsencode(file.relative_to(ROOT)) + b"\0")
+                digest.update(os.fsencode(file.relative_to(root)) + b"\0")
                 digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def fingerprint(environment):
+    digest = hashlib.sha256()
+    for name in BUILD_ENV:
+        digest.update(f"{name}={environment.get(name, '')}\0".encode())
+    digest.update(inputs_fingerprint(ROOT).encode())
     return digest.hexdigest()
 
 
@@ -90,6 +98,17 @@ def ready(inputs, variant, source):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--print-inputs-hash",
+        action="store_true",
+        help="Print the SHA-256 of the tracked Rust/binding inputs and exit.",
+    )
+    args = parser.parse_args()
+    if args.print_inputs_hash:
+        print(inputs_fingerprint(ROOT))
+        return
+
     environment = dict(os.environ)
     # Xcode exports these Swift settings to the scheme action. Rust's tools
     # warn about them, and the binding build has its own debug settings.
