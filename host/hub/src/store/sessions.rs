@@ -328,7 +328,13 @@ impl Store {
         Ok(true)
     }
 
-    /// Apply a partial page: keep membership, refresh known facts, mark stale.
+    /// Apply a partial page: keep membership, insert/refresh observed facts,
+    /// and leave prior rows that this page did not observe marked stale.
+    ///
+    /// Membership is intentionally not replaced: rows absent from a partial
+    /// page stay active and stale until a completed page confirms their
+    /// removal. Rows observed on this live page are fresh even though the
+    /// inventory collection itself is not complete.
     pub fn apply_partial_inventory(
         &self,
         authority: &str,
@@ -356,30 +362,14 @@ impl Store {
             params![authority, registration],
         )?;
         for summary in sessions {
-            let existing_active: Option<i64> = tx
-                .query_row(
-                    "SELECT active FROM sessions
-                     WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
-                    params![authority, registration, summary.native_id.0],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if existing_active == Some(1) {
-                Self::upsert_session_tx(
-                    &tx,
-                    authority,
-                    registration,
-                    incarnation,
-                    summary,
-                    generation,
-                )?;
-                // Upsert clears stale for its own row; partial pages stay stale.
-                tx.execute(
-                    "UPDATE sessions SET stale = 1
-                     WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
-                    params![authority, registration, summary.native_id.0],
-                )?;
-            }
+            Self::upsert_session_tx(
+                &tx,
+                authority,
+                registration,
+                incarnation,
+                summary,
+                generation,
+            )?;
         }
         tx.commit()?;
         Ok(true)
@@ -519,8 +509,11 @@ impl Store {
             )
             .optional()?;
         if let Some(row) = existing {
+            // The native turn is part of request identity: sources may recycle
+            // a native id in a later turn with otherwise identical fields.
             let same_request = row.native_session == request.session.0
                 && row.public_session == public_session
+                && row.native_turn.as_deref() == request.turn.as_ref().map(|turn| turn.0.as_str())
                 && row.tool_name == request.tool_name
                 && row.call_id == request.call_id
                 && row.reason == request.reason
@@ -661,8 +654,11 @@ impl Store {
             )
             .optional()?;
         if let Some(row) = existing {
+            // The native turn is part of request identity: sources may recycle
+            // a native id in a later turn with otherwise identical fields.
             let same_request = row.native_session == request.session.0
                 && row.public_session == public_session
+                && row.native_turn.as_deref() == request.turn.as_ref().map(|turn| turn.0.as_str())
                 && row.prompt == request.prompt
                 && row.version == request.version
                 && row.expires_at_unix_ms == request.expires_at_unix_ms

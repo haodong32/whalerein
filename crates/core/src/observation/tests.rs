@@ -2133,6 +2133,420 @@ async fn paged_watch_recovers_only_the_tail_after_an_overlapping_reconnect_snaps
     observation.close().await;
 }
 
+async fn pump_until_attach_state(
+    observation: &mut SessionObservation,
+    store: &mut crate::app_state::TestConversationStore,
+) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let event = next_event(observation).await;
+            let _ = store.apply_event(&event);
+            if matches!(
+                event.payload,
+                SessionEventPayload::Conversation(ViewUpdate::State(_))
+            ) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("observation emitted no attach State baseline");
+}
+
+async fn pump_until_history_unavailable(
+    observation: &mut SessionObservation,
+    store: &mut crate::app_state::TestConversationStore,
+    expected: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let event = next_event(observation).await;
+            let _ = store.apply_event(&event);
+            if let SessionEventPayload::HistoryUnavailable { code } = &event.payload {
+                assert_eq!(code, expected, "unexpected history unavailability");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("observation emitted no HistoryUnavailable");
+}
+
+/// Two consecutive attach -> live State -> drop-before-history cycles must
+/// report the second identical interruption again. Otherwise the conversation
+/// store, whose live State cleared the first transport error, is left Live and
+/// Ready with an empty timeline while the watch is actually reconnecting.
+#[tokio::test]
+async fn repeated_observation_interruptions_rearm_history_unavailable_after_live_state() {
+    use crate::api::test_support::HistoryReadGate;
+    use crate::app_state::{ConversationAvailability, SessionRef, TestConversationStore};
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 2);
+    let (entered1, request_entered1) = tokio::sync::oneshot::channel();
+    let (release1, held1) = tokio::sync::oneshot::channel();
+    access.host.lock().unwrap().history_reverse_gate = Some(HistoryReadGate {
+        entered: entered1,
+        release: held1,
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(2, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let mut store = TestConversationStore::default();
+    store.open(&SessionRef::new("host-1", "session-1"));
+
+    // First attach: baseline State is delivered while its history read is held.
+    pump_until_attach_state(&mut observation, &mut store).await;
+    wait_history_request(request_entered1, &access).await;
+
+    // A projection move forces End::Reconnect before the baseline can install.
+    let (entered2, request_entered2) = tokio::sync::oneshot::channel();
+    let (release2, held2) = tokio::sync::oneshot::channel();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.history_reverse_gate = Some(HistoryReadGate {
+            entered: entered2,
+            release: held2,
+        });
+        host.history_watch_projection = Some("projection-2".into());
+        host.history_projection = "projection-2".into();
+    }
+    access.ws.publish_event(&state_event_with_projection(
+        &core,
+        "session-1",
+        "watch-1",
+        2,
+        "projection-2",
+    ));
+    pump_until_history_unavailable(&mut observation, &mut store, "observation_interrupted").await;
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::HostOffline
+    );
+
+    // Second attach: its live State baseline clears the store's transport error.
+    pump_until_attach_state(&mut observation, &mut store).await;
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::Live
+    );
+    assert!(store.snapshot().timeline.is_empty());
+    wait_history_request(request_entered2, &access).await;
+
+    // A second identical interruption must be reported again; before the fix
+    // the dedupe suppresses it and the store stays Live with no error.
+    {
+        let mut host = access.host.lock().unwrap();
+        host.history_watch_projection = Some("projection-3".into());
+        host.history_projection = "projection-3".into();
+    }
+    access.ws.publish_event(&state_event_with_projection(
+        &core,
+        "session-1",
+        "watch-1",
+        3,
+        "projection-3",
+    ));
+    pump_until_history_unavailable(&mut observation, &mut store, "observation_interrupted").await;
+    let snapshot = store.snapshot();
+    assert_eq!(
+        snapshot.availability,
+        ConversationAvailability::HostOffline,
+        "the repeated interruption must not leave the conversation Live"
+    );
+    assert!(
+        snapshot.error.is_some(),
+        "the repeated interruption must remain visible"
+    );
+    assert!(snapshot.history.error.is_some());
+    assert!(snapshot.timeline.is_empty());
+    drop((release1, release2));
+    observation.close().await;
+}
+
+/// The same re-arm applies to the `host_offline` group: after an initial
+/// host_offline failure, a successful reconnect emits its live State baseline
+/// and clears the store error. The next history read failing with the same
+/// host_offline code must be reported again.
+#[tokio::test]
+async fn host_offline_history_failure_is_reported_again_after_reconnect_state() {
+    use crate::app_state::{ConversationAvailability, SessionRef, TestConversationStore};
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 2);
+    {
+        let mut host = access.host.lock().unwrap();
+        host.host_online = false;
+        host.pure_host_offline_reply = true;
+    }
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(2, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let mut store = TestConversationStore::default();
+    store.open(&SessionRef::new("host-1", "session-1"));
+
+    // Initial attach cannot load history while the Host is offline.
+    pump_until_history_unavailable(&mut observation, &mut store, "host_offline").await;
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::HostOffline
+    );
+
+    // The Host returns and the next attach emits its live State baseline; its
+    // history read then fails with the same host_offline code.
+    {
+        let mut host = access.host.lock().unwrap();
+        host.host_online = true;
+        host.history_offline_once = true;
+    }
+    pump_until_attach_state(&mut observation, &mut store).await;
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::Live
+    );
+
+    pump_until_history_unavailable(&mut observation, &mut store, "host_offline").await;
+    let snapshot = store.snapshot();
+    assert_eq!(
+        snapshot.availability,
+        ConversationAvailability::HostOffline,
+        "the repeated host_offline must not leave the conversation Live"
+    );
+    assert!(
+        snapshot.error.is_some(),
+        "the repeated host_offline must remain visible"
+    );
+    assert!(snapshot.timeline.is_empty());
+    observation.close().await;
+}
+
+#[tokio::test]
+async fn retained_history_failure_is_not_reemitted_after_live_state() {
+    use crate::app_state::{ConversationAvailability, SessionRef, TestConversationStore};
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 1);
+    access.host.lock().unwrap().history_reverse_error =
+        Some(whalerein_proto::ErrorCode::Unavailable);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(1, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let mut store = TestConversationStore::default();
+    store.open(&SessionRef::new("host-1", "session-1"));
+
+    pump_until_history_unavailable(&mut observation, &mut store, "unavailable").await;
+    let failed = store.snapshot();
+    assert_eq!(failed.status, crate::LoadStatus::Failed);
+    assert_eq!(
+        failed.history.error.expect("history error").code,
+        crate::ErrorCode::Unavailable
+    );
+
+    // A live State update proves the watch is attached, but the store retains
+    // the baseline history failure for a non-transport code. The observation
+    // retries the history read and sees the same failure again.
+    let reads_before_live = access.host.lock().unwrap().history_reads;
+    access.ws.publish_event(&state_event_with_projection(
+        &core,
+        "session-1",
+        "watch-1",
+        2,
+        "projection-1",
+    ));
+    pump_until_attach_state(&mut observation, &mut store).await;
+    let after_state = store.snapshot();
+    assert_eq!(
+        after_state.status,
+        crate::LoadStatus::Failed,
+        "a live State must not clear a retained baseline history failure"
+    );
+    assert_eq!(
+        after_state.availability,
+        ConversationAvailability::AgentOffline
+    );
+    assert!(after_state.error.is_some());
+    assert_eq!(
+        after_state
+            .history
+            .error
+            .expect("retained history error")
+            .code,
+        crate::ErrorCode::Unavailable
+    );
+
+    // The retried read reports the same retained code. It must stay deduped;
+    // only transport-recoverable failures re-emit after live recovery.
+    // The next lease tick triggers the retried history read (5s interval).
+    let duplicate = tokio::time::timeout(Duration::from_millis(7_000), async {
+        loop {
+            let Some(event) = observation.next_event().await else {
+                return;
+            };
+            if matches!(
+                &event.payload,
+                SessionEventPayload::HistoryUnavailable { code } if code == "unavailable"
+            ) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "a retained baseline failure must not re-emit after a live State update"
+    );
+    let reads_after = access.host.lock().unwrap().history_reads;
+    assert!(
+        reads_after > reads_before_live,
+        "the live State must actually retry the retained history read (before={reads_before_live}, after={reads_after})"
+    );
+    observation.close().await;
+}
+
+#[tokio::test]
+async fn cached_history_retained_failure_rearms_after_live_state() {
+    use crate::app_state::{ConversationAvailability, SessionRef, TestConversationStore};
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 1);
+    // Populate the local cache first; the cache baseline is installed before the
+    // online history read fails with a retained (non-transport) code.
+    core.sync_session(&key).await.unwrap();
+    access.host.lock().unwrap().history_reverse_error = Some(whalerein_proto::ErrorCode::Conflict);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(1, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let mut store = TestConversationStore::default();
+    store.open(&SessionRef::new("host-1", "session-1"));
+
+    let mut cached = false;
+    loop {
+        let event = next_event(&mut observation).await;
+        let _ = store.apply_event(&event);
+        match &event.payload {
+            SessionEventPayload::HistorySnapshot(snapshot)
+                if matches!(snapshot.page.source, crate::history::HistorySource::Cache) =>
+            {
+                cached = true;
+            }
+            SessionEventPayload::HistoryUnavailable { code } => {
+                assert_eq!(code, "conflict");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        cached,
+        "the cache baseline must be installed before the retained failure"
+    );
+    let failed = store.snapshot();
+    assert_eq!(failed.status, crate::LoadStatus::Ready);
+    assert!(failed.history.cached);
+    assert!(!failed.timeline.is_empty());
+    assert_eq!(failed.availability, ConversationAvailability::AgentOffline);
+    assert!(failed.error.is_some());
+
+    // A live State clears the store's availability error while the cached
+    // timeline remains visible.
+    access.ws.publish_event(&state_event_with_projection(
+        &core,
+        "session-1",
+        "watch-1",
+        2,
+        "projection-1",
+    ));
+    loop {
+        let event = next_event(&mut observation).await;
+        let _ = store.apply_event(&event);
+        if let SessionEventPayload::Conversation(ViewUpdate::State(state)) = &event.payload {
+            if state.revision >= 2 {
+                break;
+            }
+        }
+    }
+    let live = store.snapshot();
+    assert_eq!(live.availability, ConversationAvailability::Live);
+    assert!(live.error.is_none());
+    assert!(live.history.cached);
+    assert!(!live.timeline.is_empty());
+
+    // The next failed read repeats the retained code. Because the cached
+    // timeline was cleared by the live State, the failure must be reported
+    // again; suppressing it would leave Live/Ready with a stale cache.
+    let reemitted = tokio::time::timeout(Duration::from_millis(7_000), async {
+        loop {
+            let Some(event) = observation.next_event().await else {
+                return false;
+            };
+            let _ = store.apply_event(&event);
+            if matches!(
+                &event.payload,
+                SessionEventPayload::HistoryUnavailable { code } if code == "conflict"
+            ) {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        reemitted,
+        Ok(true),
+        "a cached-history retained failure must re-emit after live recovery"
+    );
+    let again = store.snapshot();
+    assert_eq!(again.availability, ConversationAvailability::AgentOffline);
+    assert!(again.error.is_some());
+    assert!(again.history.cached);
+    assert!(!again.timeline.is_empty());
+    observation.close().await;
+}
+
+#[tokio::test]
+async fn current_questions_mark_live_recovery_for_history_rearm() {
+    let (events, _received) = tokio::sync::mpsc::channel(4);
+    let key = SessionKey::new("host-1", "session-1").unwrap();
+    let recovery = LiveRecovery::new();
+    let current = QuestionView::current(
+        crate::api::QuestionStamp {
+            observation_epoch: "e".into(),
+            revision: 1,
+        },
+        Vec::new(),
+    );
+    assert!(
+        emit_question(&events, &key, "obs", 1, current, &recovery).await,
+        "current question view must be delivered"
+    );
+    assert!(
+        recovery.take(),
+        "a Current question view can recover the store and must re-arm history reporting"
+    );
+
+    let recovery = LiveRecovery::new();
+    assert!(emit_question(&events, &key, "obs", 1, QuestionView::loading(), &recovery).await);
+    assert!(
+        !recovery.take(),
+        "a Loading question view does not prove attachment and must not re-arm"
+    );
+}
+
 #[tokio::test]
 async fn paged_watch_delivers_messages_after_an_empty_reconnect_snapshot() {
     let (_dir, core, access, key) = setup_paged_observation().await;

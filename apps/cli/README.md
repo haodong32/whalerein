@@ -186,6 +186,14 @@ includes the operation ID when available and uses exit status 7. Explicit
 `session watch` is the only streaming stdout command and emits scoped JSON
 events. Sign-in prompts, progress and diagnostics use stderr.
 
+SIGINT/SIGTERM cancellation and pending-state exit codes follow the
+[CLI signal contract](../../docs/architecture/cli.md#signals-and-cancellation):
+Cloud `device revoke --host` can exit 8 with `revocations_pending` (retry),
+while pending `account revoke-*` and `logout` remain exit 0 with pending
+notices. Prompt lines are capped at 1 MiB, `--stdin` messages at 16 MiB and
+pairing invitations at 16 KiB. A signal delivered before a prompt installs its
+temporary handler may require input or a second signal.
+
 `session history` JSON data contains `target`, `source` (`online` or `cache`),
 `projection`, `complete`, chronological `messages`, folded `activities`,
 `attachments` with `reference` and `save_command`, and a usable `continuation`

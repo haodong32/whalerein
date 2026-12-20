@@ -1333,6 +1333,14 @@ pub(crate) fn map_operation(
             OperationPayload::ListModels,
         )),
         P::SelectSessionModel(select) => {
+            // ListSessions treats a blank selector as absent. Preserve that
+            // normalization so blank and omitted selectors are identical here.
+            let instance_id = select
+                .instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             let model = if select.provider.is_empty() {
                 select.model
             } else {
@@ -1344,6 +1352,7 @@ pub(crate) fn map_operation(
                 OperationPayload::SetModel {
                     model,
                     effort: select.effort,
+                    instance_id,
                 },
             ))
         }

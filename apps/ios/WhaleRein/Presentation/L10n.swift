@@ -215,11 +215,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsDefaultSelect = "settings.default.select"
     case settingsDefaultSaved = "settings.default.saved"
     case settingsDefaultUnavailable = "settings.default.unavailable"
-    case settingsAppSessionsActive = "settings.appSessions.active"
-    case settingsAppSessionsPendingState = "settings.appSessions.pendingState"
-    case settingsAppSessionsRevokedState = "settings.appSessions.revokedState"
-    case settingsAppSessionsPending = "settings.appSessions.pending"
-    case settingsAppSessionsRevoked = "settings.appSessions.revoked"
     case settingsDiagnosticsOpen = "settings.diagnostics.open"
     case errorNotPaired = "error.notPaired"
     case errorRevoked = "error.revoked"
@@ -898,11 +893,6 @@ extension L10n {
     static let settingsDefaultSelect = L10nKey.settingsDefaultSelect
     static let settingsDefaultSaved = L10nKey.settingsDefaultSaved
     static let settingsDefaultUnavailable = L10nKey.settingsDefaultUnavailable
-    static let settingsAppSessionsActive = L10nKey.settingsAppSessionsActive
-    static let settingsAppSessionsPendingState = L10nKey.settingsAppSessionsPendingState
-    static let settingsAppSessionsRevokedState = L10nKey.settingsAppSessionsRevokedState
-    static let settingsAppSessionsPending = L10nKey.settingsAppSessionsPending
-    static let settingsAppSessionsRevoked = L10nKey.settingsAppSessionsRevoked
     static let settingsDiagnosticsOpen = L10nKey.settingsDiagnosticsOpen
     static let commonOpen = L10nKey.commonOpen
     static let noticeSessionCreatedTitle = L10nKey.noticeSessionCreatedTitle

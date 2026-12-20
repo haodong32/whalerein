@@ -193,7 +193,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Blocked(principal) {
 		s.releaseIP(remote)
-		http.Error(w, "blocked", http.StatusForbidden)
+		// A quota block is cost protection, not a credential failure: 429 is
+		// retryable and keeps the client's pairing and grants. A 403 here would
+		// be classified as a terminal credential rejection.
+		http.Error(w, "quota blocked", http.StatusTooManyRequests)
 		return
 	}
 	// Reserve the principal slot before the upgrade so concurrent handshakes

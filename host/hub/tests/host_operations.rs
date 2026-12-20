@@ -143,6 +143,7 @@ async fn every_routed_operation_reaches_the_adapter_and_returns_typed_results() 
             OperationPayload::SetModel {
                 model: "m".into(),
                 effort: Some("high".into()),
+                instance_id: None,
             },
         ),
         op(

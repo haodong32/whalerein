@@ -32,6 +32,9 @@ const (
 	sessionRevokedKind = "session_revoked"
 	hostRemovedKind    = "host_removed"
 	deviceRevokedKind  = "device_revoked"
+	// deviceClearedKind is emitted by client-key rotation to remove the
+	// Host-scoped Device tombstone so the rotated installation can re-pair.
+	deviceClearedKind = "device_cleared"
 )
 
 const (
@@ -86,6 +89,7 @@ type Applier interface {
 type CommandApplier interface {
 	RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error
 	RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error
+	ClearDeviceRevocationFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error
 }
 
 // Config wires the client.
@@ -281,6 +285,25 @@ func (c *Client) Sync(ctx context.Context) error {
 				}
 				if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
 					return fmt.Errorf("revocations: revoke device: %w", err)
+				}
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			case deviceClearedKind:
+				if c.commandApplier == nil {
+					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
+						ErrUnavailable, entry.Kind, entry.Seq)
+				}
+				var payload struct {
+					WorkspaceID string `json:"workspaceId"`
+					HostID      string `json:"hostId"`
+					DeviceID    string `json:"deviceId"`
+				}
+				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+					return fmt.Errorf("revocations: invalid device_cleared payload at seq %d: %w", entry.Seq, err)
+				}
+				if err := c.commandApplier.ClearDeviceRevocationFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
+					return fmt.Errorf("revocations: clear device revocation: %w", err)
 				}
 				if entry.Seq > since {
 					appliedNew = true

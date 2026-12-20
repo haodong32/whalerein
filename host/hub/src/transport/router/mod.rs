@@ -483,6 +483,56 @@ fn lifecycle_response(
     })
 }
 
+/// Build the terminal fork receipt shared by the direct dispatch reply and
+/// recovery from a journal row whose native outcome is uncertain. The parent
+/// public session is the only reconcile key a client can act on.
+fn fork_lifecycle_response(
+    operation_id: &str,
+    disposition: whalerein_proto::LifecycleDisposition,
+    reason_code: &str,
+    parent_session_id: &str,
+) -> ResponsePayload {
+    ResponsePayload {
+        payload: Some(response_payload::Payload::LifecycleReceipt(
+            whalerein_proto::LifecycleReceipt {
+                operation: "fork".into(),
+                disposition: disposition as i32,
+                operation_id: operation_id.into(),
+                phase: "NATIVE".into(),
+                reason_code: reason_code.into(),
+                reconcile_mode: "PARENT_SESSION_ID".into(),
+                reconcile_key: parent_session_id.into(),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// Recover the uncertain Fork lifecycle receipt from a journal row. The stored
+/// public session is the requested parent; an admitted row is still in flight
+/// and must stay generic, while a definitely rejected row keeps its error.
+fn fork_unknown_recovery_payload(row: &crate::store::JournalRow) -> Option<Vec<u8>> {
+    if row.state != crate::store::JournalState::Unknown
+        || row.kind != OperationKind::Fork.wire_code()
+    {
+        return None;
+    }
+    let parent = row
+        .public_session
+        .as_deref()
+        .and_then(|id| PublicSessionId::from_hex(id).ok())?;
+    Some(
+        fork_lifecycle_response(
+            &row.operation_id,
+            whalerein_proto::LifecycleDisposition::Unknown,
+            "NATIVE_OUTCOME_UNCERTAIN",
+            parent.as_str(),
+        )
+        .encode_to_vec(),
+    )
+}
+
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);

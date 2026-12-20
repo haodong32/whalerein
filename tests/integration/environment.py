@@ -40,10 +40,12 @@ def wait(predicate, timeout=60, process=None):
     tail = ""
     if process is not None:
         try:
-            process.output.flush()
-            process.output.seek(0)
-            lines = process.output.read().splitlines()[-8:]
-            tail = "\n" + "\n".join(lines)
+            output = getattr(process, "output", None)
+            if output is not None:
+                output.flush()
+                output.seek(0)
+                lines = output.read().splitlines()[-8:]
+                tail = "\n" + "\n".join(lines)
         except (OSError, ValueError):
             tail = ""
     raise TimeoutError("Expected fixture condition was not observed" + tail)

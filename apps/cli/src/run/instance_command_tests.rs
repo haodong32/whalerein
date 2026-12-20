@@ -843,6 +843,137 @@ async fn cloud_rejects_standalone_invitation_and_fresh_logout_is_idempotent() {
     assert!(!temp.path().join("instance").exists());
 }
 
+#[test]
+fn cloud_revocation_pending_is_reported_as_pending_not_success() {
+    let command = Command::Revoke;
+    let outcome = cloud_revocation_outcome(
+        &command,
+        "host-1",
+        whalerein_core::api::CloudRevocationOutcome {
+            operation_id: "op-1".into(),
+            state: whalerein_core::api::CloudRevocationState::RevocationPending,
+        },
+        "diag-1",
+    );
+    assert_eq!(outcome.exit, 8, "{outcome:?}");
+    let value = outcome.to_json();
+    assert_eq!(value["error"]["code"], "revocations_pending");
+    assert_eq!(value["error"]["action"], "retry");
+    assert_eq!(value["data"]["host_id"], "host-1");
+    assert_eq!(value["data"]["revocation"]["state"], "revocation_pending");
+    assert!(outcome.render().contains("pending"), "{outcome:?}");
+    assert!(outcome.render().contains("host-1"), "{outcome:?}");
+}
+
+#[test]
+fn cloud_revocation_confirmed_stays_success() {
+    let command = Command::Revoke;
+    let outcome = cloud_revocation_outcome(
+        &command,
+        "host-1",
+        whalerein_core::api::CloudRevocationOutcome {
+            operation_id: "op-1".into(),
+            state: whalerein_core::api::CloudRevocationState::Revoked,
+        },
+        "diag-1",
+    );
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    assert!(outcome.error.is_none(), "{outcome:?}");
+    assert_eq!(outcome.to_json()["data"]["revocation"]["state"], "revoked");
+}
+
+#[tokio::test]
+async fn app_watch_stops_promptly_on_interrupt() {
+    let cli = Cli::try_parse_from([
+        "whalerein",
+        "--json",
+        "app",
+        "--scenario",
+        "conversation.idle-ready",
+        "watch",
+        "--seconds",
+        "1",
+    ])
+    .unwrap();
+    let signal = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(400),
+        run_test_cli(cli, Arc::new(MemorySecretStore::new()), signal),
+    )
+    .await
+    .expect("app watch must stop promptly on a signal");
+    assert_eq!(outcome.exit, 2, "{outcome:?}");
+    assert_eq!(outcome.to_json()["error"]["code"], "cancelled");
+    assert_eq!(outcome.to_json()["command"], "app.watch");
+}
+
+#[tokio::test]
+async fn live_app_watch_stops_promptly_on_interrupt() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = write_standalone_config(temp.path());
+    let cli = Cli::try_parse_from([
+        "whalerein",
+        "--json",
+        "--config",
+        config.to_str().unwrap(),
+        "app",
+        "watch",
+        "--seconds",
+        "2",
+    ])
+    .unwrap();
+    let signal = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(1500),
+        run_test_cli(cli, Arc::new(MemorySecretStore::new()), signal),
+    )
+    .await
+    .expect("live app watch must stop promptly on a signal");
+    assert_eq!(outcome.exit, 2, "{outcome:?}");
+    assert_eq!(outcome.to_json()["error"]["code"], "cancelled");
+    assert_eq!(outcome.to_json()["command"], "app.watch");
+}
+
+#[test]
+fn app_interrupt_classifies_read_only_and_mutating_actions() {
+    let send = crate::cli::AppCommand::Send {
+        text: "hello".to_owned(),
+        delivery: None,
+    };
+    let send_command = Command::App {
+        scenario: None,
+        action: send.clone(),
+    };
+    let mutating = app_interruption_outcome(&send_command, &send, "diag-1");
+    assert_eq!(mutating.exit, 7, "{mutating:?}");
+    let value = mutating.to_json();
+    assert_eq!(value["error"]["code"], "unknown");
+    assert_eq!(value["error"]["action"], "refresh");
+    assert_eq!(value["error"]["diagnostic_id"], "diag-1");
+    assert_eq!(value["data"]["effect"], "unobservable");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Do not resend"), "{message}");
+    assert!(message.contains("operation list"), "{message}");
+
+    let watch = crate::cli::AppCommand::Watch { seconds: 30.0 };
+    let watch_command = Command::App {
+        scenario: None,
+        action: watch.clone(),
+    };
+    let read_only = app_interruption_outcome(&watch_command, &watch, "diag-1");
+    assert_eq!(read_only.exit, 2, "{read_only:?}");
+    let value = read_only.to_json();
+    assert_eq!(value["error"]["code"], "cancelled");
+    assert!(!value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Do not resend"));
+}
+
 #[tokio::test]
 async fn watch_timeout_keeps_the_resolved_host_and_session_in_json() {
     let temp = tempfile::tempdir().unwrap();

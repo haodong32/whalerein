@@ -350,6 +350,48 @@ func (s *Store) CompleteCloudDeviceRevocationAt(ctx context.Context, hostID, dev
 	return nil
 }
 
+// ClearCloudDeviceRevocation removes the Host-scoped Device tombstone for one
+// rotation-listed Host and Device. It shares the Host lock with pairing commit,
+// disable and revocation so a clear and a concurrent pair cannot interleave. A
+// Host enrolled under a different workspace is left untouched; otherwise every
+// generation for the pair is removed, including generation-0 foreign
+// tombstones, which is the same fence pairing and grant reads consult. A
+// missing row is an idempotent success. The caller only advances the revocation
+// cursor after this returns nil.
+func (s *Store) ClearCloudDeviceRevocation(ctx context.Context, workspaceID, hostID, deviceID string) error {
+	if workspaceID == "" || hostID == "" || deviceID == "" {
+		return errors.New("store: clear cloud device revocation requires workspace, host and device ids")
+	}
+	tx, err := s.poolBegin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin clear cloud device revocation: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockCloudHost(ctx, tx, hostID); err != nil {
+		return fmt.Errorf("lock cloud host for clear: %w", err)
+	}
+	var enrolledWorkspace string
+	err = tx.QueryRow(ctx, `SELECT workspace_id FROM external_enrollments WHERE host_id=?1`, hostID).Scan(&enrolledWorkspace)
+	switch {
+	case err == nil && enrolledWorkspace != workspaceID:
+		// The Host belongs to another workspace on this node; clearing its
+		// Device fence here would erase another workspace's protection.
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit cloud device clear no-op: %w", err)
+		}
+		return nil
+	case err != nil && !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("read enrollment workspace for clear: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM external_device_revocations WHERE host_id=?1 AND device_id=?2`, hostID, deviceID); err != nil {
+		return fmt.Errorf("clear cloud device revocation: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit cloud device clear: %w", err)
+	}
+	return nil
+}
+
 func loadCloudDeviceRevocation(ctx context.Context, q querier, hostID, deviceID string, enrollmentGeneration int64) (CloudDeviceRevocation, error) {
 	var revocation CloudDeviceRevocation
 	var enforcedAt *time.Time

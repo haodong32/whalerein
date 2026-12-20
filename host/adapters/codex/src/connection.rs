@@ -23,7 +23,7 @@ use crate::identity::now_unix_ms;
 use crate::protocol::{
     method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
     FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
-    NativeItem, NativeThread, ServerRequestResolvedParams, ThreadListResult,
+    NativeItem, NativeThread, NativeTurn, ServerRequestResolvedParams, ThreadListResult,
     ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams, ThreadReadResult,
     ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams,
     TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
@@ -181,6 +181,11 @@ impl CodexConnection {
                 break;
             };
             if connection.config.read_only {
+                // The pinned server broadcasts server-initiated approval and
+                // input requests to every connected client. A local read-only
+                // observer must not race the owner's read-write client with a
+                // fabricated rejection; leave the request pending so the owner
+                // can answer it (or the turn ends and the server resolves it).
                 continue;
             }
             match request.method.as_str() {
@@ -1493,14 +1498,26 @@ impl crate::AgentConnection for CodexConnection {
             NativeCommand::Interrupt { session, turn } => {
                 let turn = match turn {
                     Some(turn) => Some(turn),
-                    None => self
-                        .state
-                        .threads
-                        .lock()
-                        .await
-                        .get(&session.0)
-                        .and_then(|meta| meta.active_turn.clone())
-                        .map(NativeTurnId),
+                    None => {
+                        let cached = self
+                            .state
+                            .threads
+                            .lock()
+                            .await
+                            .get(&session.0)
+                            .and_then(|meta| meta.active_turn.clone())
+                            .map(NativeTurnId);
+                        match cached {
+                            Some(turn) => Some(turn),
+                            None => {
+                                let resolved = self.resolve_active_turn(&session).await?;
+                                if let Some(turn) = &resolved {
+                                    self.cache_active_turn(&session.0, &turn.0).await;
+                                }
+                                resolved
+                            }
+                        }
+                    }
                 };
                 let Some(turn) = turn else {
                     return Ok(rejected(
@@ -1729,6 +1746,74 @@ impl crate::AgentConnection for CodexConnection {
 }
 
 impl CodexConnection {
+    /// Resolve the exact active native turn when no live notification or local
+    /// turn start populated the connection-local cache.
+    ///
+    /// The remote `Interrupt` command carries no turn id, so an already-running
+    /// turn (started before this connection attached, or after a reconnect)
+    /// would otherwise be uninterruptible. Prefer the narrow newest-turns page;
+    /// fall back to `thread/read` when the server does not expose the
+    /// experimental list verb.
+    async fn resolve_active_turn(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<Option<NativeTurnId>, AdapterError> {
+        let result = self
+            .rpc
+            .request(
+                method::THREAD_TURNS_LIST,
+                json!({
+                    "threadId": session.0,
+                    "limit": 4,
+                    "itemsView": "notLoaded",
+                    "sortDirection": "desc",
+                }),
+            )
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let page: TurnsListResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                Ok(active_turn_in(&page.data))
+            }
+            Err(error)
+                if error.message.contains("requires experimentalApi")
+                    || crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound =>
+            {
+                self.resolve_active_turn_via_thread_read(session).await
+            }
+            Err(error) => Err(rpc_reject_to_error(error)),
+        }
+    }
+
+    async fn resolve_active_turn_via_thread_read(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<Option<NativeTurnId>, AdapterError> {
+        let result = self
+            .rpc
+            .request(
+                method::THREAD_READ,
+                json!({"threadId": session.0, "includeTurns": true}),
+            )
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let read: ThreadReadResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                Ok(active_turn_in(&read.thread.turns))
+            }
+            Err(error)
+                if crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(rpc_reject_to_error(error)),
+        }
+    }
+
     /// Scan committed messages newest-first for a read-write thread, falling
     /// back to `thread/read` when `thread/turns/list` requires experimentalApi.
     async fn scan_read_write(
@@ -1823,6 +1908,13 @@ impl CodexConnection {
         }
         Ok(())
     }
+}
+
+fn active_turn_in(turns: &[NativeTurn]) -> Option<NativeTurnId> {
+    turns
+        .iter()
+        .find(|turn| turn.status == "inProgress" && !turn.id.is_empty())
+        .map(|turn| NativeTurnId(turn.id.clone()))
 }
 
 fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {

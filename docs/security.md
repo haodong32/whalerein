@@ -125,11 +125,16 @@ a connection admitted before that reconcile only misses a quota block until it
 is refreshed, and the admission write precedes the blocked re-check on REAUTH
 (so a blocked session can leave exactly one admission record before the close).
 
-The node revocation channel carries session, device, and host revocations
-(`session_revoked`, `device_revoked`, `host_revoked`). When a device revocation
-arrives for a Host that is not currently enrolled on the node, Access persists
-a `generation = 0` foreign revocation tombstone so any later enrollment of that
-Host still rejects the revoked Device. Access pulls a bounded overlap behind
+The node revocation channel carries session, device, and host revocations plus
+explicit rotation clears (`session_revoked`, `device_revoked`, `host_removed`,
+`device_cleared`). When a device revocation arrives for a Host that is not
+currently enrolled on the node, Access persists a `generation = 0` foreign
+revocation tombstone so any later enrollment of that Host still rejects the
+revoked Device. Client-key rotation emits `device_cleared` for each listed
+Host, removing that Host-scoped Device tombstone across all generations so the
+rotated installation can re-pair; a Host enrolled under another workspace is
+left untouched. Older Access nodes skip unknown kinds and retain the tombstone,
+so Access must be upgraded before relying on rotation re-pair. Access pulls a bounded overlap behind
 its durable cursor so a sequence assigned by a slow transaction cannot be
 skipped when a later sequence commits first; fence writes and kicks are
 idempotent, so replay is harmless. Freshness is seeded from the durable cursor

@@ -97,3 +97,13 @@ func TestHostResultPredicateIsGeneratedFromTheStatusMatrix(t *testing.T) {
 		}
 	}
 }
+
+// statusTransitionAllowed reports the matrix decision for tests.
+func statusTransitionAllowed(from, to whalereinv1.OnlineStatus) bool {
+	for _, allowed := range statusTransitions[from] {
+		if allowed == to {
+			return true
+		}
+	}
+	return false
+}

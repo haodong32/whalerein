@@ -909,9 +909,12 @@ func translateAuth(err error) error {
 	var denial *auth.AuthorityDenial
 	if errors.As(err, &denial) {
 		if denial.StatusCode == 503 {
-			return fmt.Errorf("%w: %s", ErrUnavailable, denial.Reason)
+			// Keep the typed denial alongside the relay outcome so the HTTP
+			// boundary can emit the stable authority reason instead of a
+			// generic unavailable status.
+			return errors.Join(ErrUnavailable, denial)
 		}
-		return ErrForbidden
+		return errors.Join(ErrForbidden, denial)
 	}
 	switch {
 	case errors.Is(err, auth.ErrUnauthorized), errors.Is(err, auth.ErrSignatureExpired):

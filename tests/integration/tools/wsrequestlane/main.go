@@ -114,7 +114,6 @@ type lane struct {
 	conn   *websocket.Conn
 	wsURL  string
 	nextID uint64
-	device string
 }
 
 func dial(wsURL, token string) (*websocket.Conn, error) {
@@ -133,12 +132,12 @@ func dial(wsURL, token string) (*websocket.Conn, error) {
 	return conn, nil
 }
 
-func newLane(wsURL, token, device string) (*lane, error) {
+func newLane(wsURL, token string) (*lane, error) {
 	conn, err := dial(wsURL, token)
 	if err != nil {
 		return nil, err
 	}
-	return &lane{conn: conn, wsURL: wsURL, device: device}, nil
+	return &lane{conn: conn, wsURL: wsURL}, nil
 }
 
 func (l *lane) close() { _ = l.conn.CloseNow() }
@@ -265,7 +264,7 @@ func decodeBase64(value string) ([]byte, error) {
 }
 
 func submit(input requestInput) result {
-	conn, err := newLane(os.Getenv("WHALEREIN_REQUEST_LANE_WS"), os.Getenv("WHALEREIN_REQUEST_LANE_TOKEN"), input.DeviceID)
+	conn, err := newLane(os.Getenv("WHALEREIN_REQUEST_LANE_WS"), os.Getenv("WHALEREIN_REQUEST_LANE_TOKEN"))
 	if err != nil {
 		return result{Status: 401, Error: err.Error()}
 	}
@@ -325,7 +324,7 @@ func submit(input requestInput) result {
 }
 
 func read(input requestInput) result {
-	conn, err := newLane(os.Getenv("WHALEREIN_REQUEST_LANE_WS"), os.Getenv("WHALEREIN_REQUEST_LANE_TOKEN"), input.DeviceID)
+	conn, err := newLane(os.Getenv("WHALEREIN_REQUEST_LANE_WS"), os.Getenv("WHALEREIN_REQUEST_LANE_TOKEN"))
 	if err != nil {
 		return result{Status: 401, Error: err.Error()}
 	}
@@ -347,7 +346,7 @@ func read(input requestInput) result {
 }
 
 func heartbeat(input requestInput) result {
-	conn, err := newLane(os.Getenv("WHALEREIN_REQUEST_LANE_WS"), os.Getenv("WHALEREIN_REQUEST_LANE_TOKEN"), input.DeviceID)
+	conn, err := newLane(os.Getenv("WHALEREIN_REQUEST_LANE_WS"), os.Getenv("WHALEREIN_REQUEST_LANE_TOKEN"))
 	if err != nil {
 		return result{Status: 401, Error: err.Error()}
 	}
@@ -368,7 +367,7 @@ func heartbeat(input requestInput) result {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: wsrequestlane submit|read|heartbeat [--device ID] < request.json")
+		fmt.Fprintln(os.Stderr, "usage: wsrequestlane submit|read|heartbeat < request.json")
 		os.Exit(2)
 	}
 	var input requestInput

@@ -33,8 +33,9 @@ const MaxFrameSize = 1 << 20
 
 // Close codes in the application range (RFC 6455 private-use 4000-4999).
 const (
-	// ClosePolicyViolation reports a request the principal may not make. It is
-	// not a revocation: the client may stay connected and correct the request.
+	// ClosePolicyViolation reports a non-quota policy violation that the socket
+	// cannot continue after. Quota blocks, including a blocked-principal REAUTH,
+	// use CloseQuotaExceeded instead.
 	ClosePolicyViolation = 4400
 	ClosePermitExpired   = 4401
 	CloseReauthFailed    = 4402
@@ -43,6 +44,10 @@ const (
 	// CloseIdleTimeout reports a peer that stopped answering keepalives. It is
 	// not a permit expiry: a reconnect with the same or a fresh permit works.
 	CloseIdleTimeout = 4409
+	// CloseQuotaExceeded reports an active workspace quota block. It is a
+	// retryable cost-control close, not a revocation: the client keeps its
+	// pairing and grants and reconnects after the quota reset.
+	CloseQuotaExceeded = 4410
 )
 
 // Stable frame errors.

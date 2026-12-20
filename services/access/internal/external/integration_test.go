@@ -308,6 +308,9 @@ func (nopExternalDeviceGrants) BeginCloudDeviceRevocation(context.Context, strin
 func (nopExternalDeviceGrants) CompleteCloudDeviceRevocationAt(context.Context, string, string, int64, *store.ConnectionRef, time.Time) error {
 	return store.ErrNotFound
 }
+func (nopExternalDeviceGrants) ClearCloudDeviceRevocation(context.Context, string, string, string) error {
+	return store.ErrNotFound
+}
 
 type nopExternalDeviceGrantEnforcer struct{}
 

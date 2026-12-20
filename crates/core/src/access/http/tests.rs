@@ -480,3 +480,38 @@ async fn authority_relay_surfaces_access_rejection() {
     let (result, _) = relay_with_status(409, "{\"code\":\"authority_scope_mismatch\"}").await;
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn self_status_step_sends_the_current_relay_epoch_and_protocol() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let seen = captured.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        *seen.lock().unwrap() = Some(request);
+        MockResponse::empty(400)
+    }))
+    .await;
+    let client = AccessClient::new(server.url(), None).unwrap();
+    let step = whalerein_proto::SelfStatusRequest {
+        grant_id: "grant-1".into(),
+        challenge: vec![7; 32],
+        device_id: "device-1".into(),
+        handshake_frame: vec![1],
+        finish: false,
+    };
+    let error = client.self_status_step("host-1", &step).await.unwrap_err();
+    assert_eq!(error.status, Some(400));
+    let request = captured.lock().unwrap().take().unwrap();
+    assert_eq!(request.method, "POST");
+    assert!(request.path.ends_with("/v1/hosts/host-1/self-status"));
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(
+        body.get("relayVersion")
+            .or_else(|| body.get("relay_version")),
+        Some(&serde_json::json!(crate::access::transport::RELAY_EPOCH_V6))
+    );
+    assert_eq!(
+        body.get("protocolVersion")
+            .or_else(|| body.get("protocol_version")),
+        Some(&serde_json::json!(whalerein_proto::PROTOCOL_VERSION))
+    );
+}

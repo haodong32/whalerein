@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from environment import wait
+from journey_helpers import wait_online
 from native_history_helpers import public_cut_facts, public_history_page
 
 from _native_dsh_support import events, text_fields
@@ -119,6 +120,7 @@ def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id)
     assert len(after[1]) == len(set(after[1])) > len(before[1])
     scenario.access.close()
     scenario.start_access()
+    wait_online(paired_device, scenario.host)
     assert any(
         item["session_id"] == session for item in paired_device.sessions(scenario.host)
     )
@@ -164,4 +166,3 @@ def test_native_approval(
     )
     assert code == 8 and values[-1]["error"]["code"] == "approval_already_resolved"
     assert scenario.approval_facts() == [{"decision": expected, "effect": bool(effects)}]
-

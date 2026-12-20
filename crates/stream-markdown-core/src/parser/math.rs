@@ -12,11 +12,34 @@
 use crate::ir::{InlineKind, InlineSpan};
 use crate::options::ParseOptions;
 use crate::parser::details::{self, DetailFragment};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Hard recursion limit for nested `<details>`; deeper nesting is passed
 /// through as text so hostile input cannot exhaust the stack.
 pub(crate) const MAX_DETAILS_DEPTH: u8 = 8;
+
+// Test-only accounting for raw closer-search work, so the linear-time
+// regression can assert a deterministic bound instead of relying on wall time.
+#[cfg(test)]
+thread_local! {
+    static CLOSE_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scan_work() {
+    CLOSE_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_scan_work() -> usize {
+    CLOSE_SCAN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+fn record_scan_work(bytes: usize) {
+    CLOSE_SCAN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
+}
 
 /// Result of the source pre-pass.
 pub(crate) struct Preprocessed {
@@ -43,6 +66,8 @@ pub(crate) fn preprocess(source: &str, options: &ParseOptions, details_depth: u8
         blocks: BlockState::default(),
         index: 0,
         line_start: 0,
+        backtick_closes: next_backtick_closes(source),
+        prose_region: None,
     }
     .run()
 }
@@ -64,6 +89,26 @@ enum LineAction {
     Prose,
 }
 
+/// Result of classifying one source line, including the container information
+/// the math pre-pass needs to know whether the line continues the same
+/// paragraph or starts a new block.
+#[derive(Clone, Copy, Debug)]
+struct LineAnalysis {
+    action: LineAction,
+    matched_containers: usize,
+    lazy_continuation: bool,
+}
+
+impl LineAnalysis {
+    fn analyzed(action: LineAction, matched_containers: usize) -> Self {
+        Self {
+            action,
+            matched_containers,
+            lazy_continuation: false,
+        }
+    }
+}
+
 /// How an open raw HTML block ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HtmlBlockEnd {
@@ -76,7 +121,7 @@ enum HtmlBlockEnd {
 /// Block state tracked across lines so the source pre-pass recognizes code
 /// blocks inside blockquotes and list items, as well as indented code.
 #[derive(Clone, Debug, Default)]
-struct BlockState {
+pub(crate) struct BlockState {
     containers: Vec<Container>,
     fence: Option<(u8, usize)>,
     fence_containers: usize,
@@ -86,7 +131,17 @@ struct BlockState {
 }
 
 impl BlockState {
-    fn analyze_line(&mut self, line: &str, skip_html_start: bool) -> LineAction {
+    /// Fresh top-level block state for a standalone line scan.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `line` belongs to a fenced, indented or raw HTML code block.
+    pub(crate) fn line_is_code(&mut self, line: &str, skip_html_start: bool) -> bool {
+        self.analyze_line(line, skip_html_start).action == LineAction::Code
+    }
+
+    fn analyze_line(&mut self, line: &str, skip_html_start: bool) -> LineAnalysis {
         let mut cursor = LineCursor::new(line);
         let mut matched = 0usize;
         for (index, container) in self.containers.iter().enumerate() {
@@ -128,7 +183,11 @@ impl BlockState {
             && !interrupts_paragraph(&line[cursor.pos..])
         {
             debug_assert!(self.fence.is_none() && self.html_block.is_none());
-            return LineAction::Prose;
+            return LineAnalysis {
+                action: LineAction::Prose,
+                matched_containers: matched,
+                lazy_continuation: true,
+            };
         }
         self.containers.truncate(matched);
         if self.fence.is_some() && matched < self.fence_containers {
@@ -152,7 +211,7 @@ impl BlockState {
                 }
             }
             self.paragraph_open = false;
-            return LineAction::Code;
+            return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         if let Some(html) = self.html_block {
             match html {
@@ -162,24 +221,24 @@ impl BlockState {
                         self.html_block_containers = 0;
                     }
                     self.paragraph_open = false;
-                    return LineAction::Code;
+                    return LineAnalysis::analyzed(LineAction::Code, matched);
                 }
                 HtmlBlockEnd::BlankLine => {
                     if blank {
                         self.html_block = None;
                         self.html_block_containers = 0;
                         self.paragraph_open = false;
-                        return LineAction::Prose;
+                        return LineAnalysis::analyzed(LineAction::Prose, matched);
                     }
                     self.paragraph_open = false;
-                    return LineAction::Code;
+                    return LineAnalysis::analyzed(LineAction::Code, matched);
                 }
             }
         }
 
         if blank {
             self.paragraph_open = false;
-            return LineAction::Prose;
+            return LineAnalysis::analyzed(LineAction::Prose, matched);
         }
 
         loop {
@@ -217,7 +276,7 @@ impl BlockState {
 
         if line[cursor.pos..].trim().is_empty() {
             self.paragraph_open = false;
-            return LineAction::Prose;
+            return LineAnalysis::analyzed(LineAction::Prose, matched);
         }
         let mut content_cursor = cursor.clone();
         let indent = content_cursor.scan_space_upto(4);
@@ -225,10 +284,10 @@ impl BlockState {
             if self.paragraph_open {
                 // An indented code block cannot interrupt a paragraph; these
                 // lines are lazy paragraph continuations.
-                return LineAction::Prose;
+                return LineAnalysis::analyzed(LineAction::Prose, matched);
             }
             self.paragraph_open = false;
-            return LineAction::Code;
+            return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         cursor = content_cursor;
         let rest = &line[cursor.pos..];
@@ -243,14 +302,14 @@ impl BlockState {
                     self.html_block_containers = self.containers.len();
                 }
                 self.paragraph_open = false;
-                return LineAction::Code;
+                return LineAnalysis::analyzed(LineAction::Code, matched);
             }
         }
         if let Some(open) = fence_opens(rest) {
             self.fence = Some(open);
             self.fence_containers = self.containers.len();
             self.paragraph_open = false;
-            return LineAction::Code;
+            return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         let content = rest.trim_start_matches(' ').trim_end_matches('\r');
         let setext = self.paragraph_open && is_setext_underline(content);
@@ -258,7 +317,7 @@ impl BlockState {
             && !is_atx_heading(content)
             && !is_thematic_break(content)
             && !setext;
-        LineAction::Prose
+        LineAnalysis::analyzed(LineAction::Prose, matched)
     }
 
     /// Details placeholders are emitted at the top level; any container the
@@ -478,6 +537,18 @@ fn is_setext_underline(content: &str) -> bool {
     marker.is_some() && count >= 1
 }
 
+/// Safe closer positions for the current prose region, computed once per
+/// paragraph/block so repeated unmatched delimiters never rescan the document.
+#[derive(Debug)]
+struct ProseRegion {
+    /// The caller's search limit (`source.len()` or a details prefix end).
+    end_limit: usize,
+    /// End of the prose block/paragraph that contains the opener.
+    region_end: usize,
+    paren_closers: Vec<usize>,
+    bracket_closers: Vec<usize>,
+}
+
 struct Scanner<'a> {
     source: &'a str,
     bytes: &'a [u8],
@@ -489,6 +560,11 @@ struct Scanner<'a> {
     blocks: BlockState,
     index: usize,
     line_start: usize,
+    /// Immediate next same-length backtick run per opening run, computed in one
+    /// linear pass so unmatched inline-code runs never rescan the rest.
+    backtick_closes: HashMap<usize, usize>,
+    /// Cached closer positions for the current prose paragraph/block.
+    prose_region: Option<ProseRegion>,
 }
 
 impl Scanner<'_> {
@@ -543,7 +619,8 @@ impl Scanner<'_> {
                 None
             };
         let before_details = details_offset.map(|_| self.blocks.clone());
-        let mut action = self.blocks.analyze_line(line, details_offset.is_some());
+        let mut analysis = self.blocks.analyze_line(line, details_offset.is_some());
+        let mut action = analysis.action;
         if let Some(offset) = details_offset {
             // `details_start` only sees the line's own prefix. A line that
             // continues an open blockquote or list item (including a lazy
@@ -585,7 +662,8 @@ impl Scanner<'_> {
             // or is already code): restore the state and analyze it normally
             // so the line can start a raw HTML block.
             self.blocks = before_details.expect("details candidate saved state");
-            action = self.blocks.analyze_line(line, false);
+            analysis = self.blocks.analyze_line(line, false);
+            action = analysis.action;
         }
         // An empty line sits directly on its newline: there is no line text to
         // consume. Returning `true` here would make no progress (index stays on
@@ -618,19 +696,11 @@ impl Scanner<'_> {
     fn copy_inline_code(&mut self, end: usize) {
         let start = self.index;
         let run = run_length(&self.bytes[start..], b'`');
-        let mut cursor = start + run;
-        while cursor < end {
-            if self.bytes[cursor] == b'`' {
-                let closing = run_length(&self.bytes[cursor..], b'`');
-                if closing == run && cursor + closing <= end {
-                    cursor += closing;
-                    self.out.push_str(&self.source[start..cursor]);
-                    self.index = cursor;
-                    return;
-                }
-                cursor += closing;
-            } else {
-                cursor += 1;
+        if let Some(&close_end) = self.backtick_closes.get(&start) {
+            if close_end <= end {
+                self.out.push_str(&self.source[start..close_end]);
+                self.index = close_end;
+                return;
             }
         }
         self.out.push_str(&self.source[start..start + run]);
@@ -699,11 +769,12 @@ impl Scanner<'_> {
                     // A trailing `\[` while streaming is an open display math
                     // block: leave an open `$$` for the parser to mark as
                     // `is_closed = false`. Anywhere else the backslash-bracket
-                    // stays literal text so following paragraphs survive.
-                    if allow_unclosed_display
-                        && self.options.streaming
-                        && !self.has_blank_line_after(end)
-                    {
+                    // stays literal text so following blocks survive.
+                    let trailing = self
+                        .prose_region
+                        .as_ref()
+                        .is_some_and(|region| region.end_limit == end && region.region_end == end);
+                    if allow_unclosed_display && self.options.streaming && trailing {
                         self.out.push_str("$$");
                         self.index += 2;
                         true
@@ -717,23 +788,122 @@ impl Scanner<'_> {
     }
 
     #[cfg(feature = "math")]
-    fn find_close(&self, needle: &str, end: usize) -> Option<usize> {
+    fn find_close(&mut self, needle: &str, end: usize) -> Option<usize> {
         let from = self.index + 2;
         if from > end {
             return None;
         }
-        let rest = &self.source[from..end];
-        let offset = rest.find(needle)?;
-        if rest[..offset].contains("\n\n") {
-            return None;
+        let reusable = self
+            .prose_region
+            .as_ref()
+            .is_some_and(|region| region.end_limit == end && from < region.region_end);
+        if !reusable {
+            let region_end = if end < self.bytes.len() {
+                end
+            } else {
+                self.prose_region_end()
+            };
+            let (paren_closers, bracket_closers) = self.scan_safe_closers(from, region_end);
+            self.prose_region = Some(ProseRegion {
+                end_limit: end,
+                region_end,
+                paren_closers,
+                bracket_closers,
+            });
         }
-        Some(from + offset)
+        let region = self.prose_region.as_ref()?;
+        let closers = if needle == "\\)" {
+            &region.paren_closers
+        } else {
+            &region.bracket_closers
+        };
+        let position = closers.partition_point(|&closer| closer < from);
+        closers.get(position).copied()
     }
 
     #[cfg(feature = "math")]
-    fn has_blank_line_after(&self, end: usize) -> bool {
-        let from = (self.index + 2).min(end);
-        self.source[from..end].contains("\n\n")
+    fn scan_safe_closers(&self, from: usize, end: usize) -> (Vec<usize>, Vec<usize>) {
+        let mut paren = Vec::new();
+        let mut bracket = Vec::new();
+        let mut index = from;
+        while index < end {
+            #[cfg(test)]
+            record_scan_work(1);
+            match self.bytes[index] {
+                b'`' => {
+                    let run = run_length(&self.bytes[index..end], b'`');
+                    if let Some(&close_end) = self.backtick_closes.get(&index) {
+                        if close_end <= end {
+                            #[cfg(test)]
+                            record_scan_work(close_end - index);
+                            index = close_end;
+                            continue;
+                        }
+                    }
+                    index += run;
+                }
+                b'\\' if index + 1 < end && self.bytes[index + 1] == b')' => {
+                    paren.push(index);
+                    index += 2;
+                }
+                b'\\' if index + 1 < end && self.bytes[index + 1] == b']' => {
+                    bracket.push(index);
+                    index += 2;
+                }
+                _ => {
+                    let character = self.source[index..]
+                        .chars()
+                        .next()
+                        .expect("index always sits on a char boundary");
+                    index += character.len_utf8();
+                }
+            }
+        }
+        (paren, bracket)
+    }
+
+    /// End of the prose block/paragraph that contains the current position.
+    ///
+    /// A closer is only usable while the following lines continue the same
+    /// paragraph and containers. Blank lines, new containers, headings, fences,
+    /// indented code and raw HTML blocks all end the region.
+    #[cfg(feature = "math")]
+    fn prose_region_end(&self) -> usize {
+        let line_end = self.line_end();
+        if !self.blocks.paragraph_open {
+            return line_end;
+        }
+        let mut blocks = self.blocks.clone();
+        let mut next = if line_end < self.source.len() {
+            line_end + 1
+        } else {
+            return self.source.len();
+        };
+        loop {
+            let end = self.source[next..]
+                .find('\n')
+                .map_or(self.source.len(), |offset| next + offset);
+            let line = &self.source[next..end];
+            #[cfg(test)]
+            record_scan_work(line.len());
+            if line.trim().is_empty() {
+                return next;
+            }
+            let before = blocks.clone();
+            let analysis = blocks.analyze_line(line, false);
+            if analysis.action == LineAction::Code
+                || (!analysis.lazy_continuation
+                    && analysis.matched_containers < before.containers.len())
+                || blocks.containers.len() > before.containers.len()
+                || !blocks.paragraph_open
+            {
+                return next;
+            }
+            if end == self.source.len() {
+                return self.source.len();
+            }
+            next = end + 1;
+        }
     }
 }
 
@@ -742,6 +912,37 @@ fn run_length(bytes: &[u8], byte: u8) -> usize {
         .iter()
         .take_while(|&&candidate| candidate == byte)
         .count()
+}
+
+/// For every backtick run in `source`, the end offset of the next run of the
+/// same length, if any. The forward scanner only ever needs that immediate
+/// successor, so one reverse pass removes the repeated suffix scans.
+fn next_backtick_closes(source: &str) -> HashMap<usize, usize> {
+    let bytes = source.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'`' {
+            let run = run_length(&bytes[index..], b'`');
+            runs.push((index, run));
+            index += run;
+        } else {
+            index += 1;
+        }
+    }
+    let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut latest: HashMap<usize, usize> = HashMap::new();
+    for index in (0..runs.len()).rev() {
+        next_same[index] = latest.get(&runs[index].1).copied();
+        latest.insert(runs[index].1, index);
+    }
+    let mut closes = HashMap::with_capacity(runs.len());
+    for (index, &(start, _)) in runs.iter().enumerate() {
+        if let Some(close) = next_same[index] {
+            closes.insert(start, runs[close].0 + runs[close].1);
+        }
+    }
+    closes
 }
 
 /// Offset of a block-level `<details` opening tag in `line`, if any.
@@ -839,7 +1040,7 @@ fn paragraph_end(source: &str, start: usize) -> usize {
 }
 
 /// Byte ranges of the inline code spans in `text`.
-fn inline_code_spans(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn inline_code_spans(text: &str) -> Vec<Range<usize>> {
     scan_inline_code(text).0
 }
 
@@ -850,38 +1051,37 @@ fn inline_code_spans(text: &str) -> Vec<Range<usize>> {
 /// length closes it (CommonMark); an unmatched run is literal text.
 fn scan_inline_code(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
     let bytes = text.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'`' {
+            let run = run_length(&bytes[index..], b'`');
+            runs.push((index, run));
+            index += run;
+        } else {
+            index += 1;
+        }
+    }
+    let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut latest: HashMap<usize, usize> = HashMap::new();
+    for index in (0..runs.len()).rev() {
+        next_same[index] = latest.get(&runs[index].1).copied();
+        latest.insert(runs[index].1, index);
+    }
     let mut spans = Vec::new();
     let mut unmatched = None;
     let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] != b'`' {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        let run = run_length(&bytes[start..], b'`');
-        let mut cursor = start + run;
-        let mut close = None;
-        while cursor < bytes.len() {
-            if bytes[cursor] == b'`' {
-                let closing = run_length(&bytes[cursor..], b'`');
-                if closing == run {
-                    close = Some(cursor + closing);
-                    break;
-                }
-                cursor += closing;
-            } else {
-                cursor += 1;
-            }
-        }
-        match close {
-            Some(end) => {
+    while index < runs.len() {
+        match next_same[index] {
+            Some(close) => {
+                let start = runs[index].0;
+                let end = runs[close].0 + runs[close].1;
                 spans.push(start..end);
-                index = end;
+                index = close + 1;
             }
             None => {
-                unmatched.get_or_insert(start);
-                index = start + run;
+                unmatched.get_or_insert(runs[index].0);
+                index += 1;
             }
         }
     }
@@ -1582,5 +1782,58 @@ mod tests {
         let raw = [true, true, false, false, false, false, false, false];
         let (_, latex) = super::split_trailing_unclosed_math(&spans, &raw).expect("open math");
         assert_eq!(latex, "ac$m$alt[^n]");
+    }
+
+    #[cfg(feature = "math")]
+    #[test]
+    fn latex_pairs_never_end_inside_inline_code() {
+        for source in [
+            "a \\( b `\\)` c",
+            "a \\[ b `\\]` c",
+            "a \\( b `\\)` and `\\(` c",
+        ] {
+            assert_eq!(
+                preprocess_text(source),
+                source,
+                "inline code must not supply a LaTeX closer: {source:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "math")]
+    #[test]
+    fn latex_pairs_never_cross_a_fence_or_raw_html_block() {
+        for source in [
+            "a \\( b\n```\n\\)\n```\n",
+            "a \\[ b\n```\n\\]\n```\n",
+            "a \\( b\n<div>\n\\)\n</div>\n",
+            "a \\[ b\n<div>\n\\]\n</div>\n",
+            "> a \\( b\n> ```\n> \\)\n> ```\n",
+            "> a \\[ b\n> ```\n> \\]\n> ```\n",
+        ] {
+            assert_eq!(
+                preprocess_text(source),
+                source,
+                "a closer inside a code/HTML block must not rewrite the opener: {source:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "math")]
+    #[test]
+    fn repeated_unmatched_latex_openers_scan_linearly() {
+        let single_line = "\\(".repeat(20_000);
+        let one_paragraph = ("\\(".repeat(100) + "\n").repeat(100);
+        for source in [single_line, one_paragraph] {
+            super::reset_scan_work();
+            let text = preprocess_text(&source);
+            let work = super::take_scan_work();
+            assert_eq!(text, source);
+            assert!(
+                work <= source.len() * 8,
+                "closer search scanned {work} bytes for {} bytes of input",
+                source.len()
+            );
+        }
     }
 }

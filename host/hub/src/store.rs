@@ -14,6 +14,13 @@
 //! * Schema migrations are tracked with `PRAGMA user_version`.
 //! * Journal admission is committed before a native call, so a crash leaves an
 //!   `admitted` row that recovery reports as `unknown` instead of replaying it.
+//! * Journal results are limited to the explicit control allowlist
+//!   ([`crate::OperationKind::persists_result`]): create/fork/send/control
+//!   receipts needed for recovery and lifecycle. Query/read results (history
+//!   pages, queue snapshots, attachment pulls, message-reply evidence, catalogs)
+//!   are operational traffic and are never written here; a retried safe read
+//!   re-executes against the source. Schema migration 14 scrubs any legacy
+//!   content-bearing journal results while preserving control recovery rows.
 //! * Every row is namespaced by `authority`; queries always filter on it.
 //!
 //! [`std::fmt::Debug`] for the store and for rows that hold internal

@@ -6,6 +6,15 @@ import Foundation
 import SwiftUI
 import WhaleReinMobile
 
+/// What a tap on an attachment card should do for its current local/source
+/// state. Nil means the card is unavailable and must stay disabled.
+enum AttachmentCardAction: Equatable {
+    case cancelDownload
+    case openLocalCopy
+    case download
+    case redownloadMissingLocalCopy
+}
+
 enum AttachmentCardPresentation {
     static func displayName(_ name: String) -> String {
         name.isEmpty ? L10n.conversationAttachment.string : name
@@ -34,9 +43,26 @@ enum AttachmentCardPresentation {
         return nil
     }
 
-    static func unavailableMessage(available: Bool, fileExists: Bool) -> String? {
-        guard !available || !fileExists else { return nil }
+    static func unavailableMessage(
+        available: Bool,
+        localVerified: Bool,
+        localFileExists: Bool
+    ) -> String? {
+        let localCopyUsable = localVerified && localFileExists
+        guard !localCopyUsable, !available else { return nil }
         return L10n.conversationAttachmentUnavailable.string
+    }
+
+    static func action(
+        isDownloading: Bool,
+        localVerified: Bool,
+        localFileExists: Bool,
+        sourceAvailable: Bool
+    ) -> AttachmentCardAction? {
+        if isDownloading { return .cancelDownload }
+        if localVerified && localFileExists { return .openLocalCopy }
+        guard sourceAvailable else { return nil }
+        return localVerified ? .redownloadMissingLocalCopy : .download
     }
 
     static func accessibilityLabel(

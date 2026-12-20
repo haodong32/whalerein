@@ -212,7 +212,7 @@ func TestSupersededHostDisableLeavesReAddedGenerationUsable(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		published <- h.ws.PublishAcknowledged(ctx, "host/h1/request", []byte("request"), "corr", time.Time{}, 0)
+		published <- h.ws.PublishHostRequestAcknowledged(ctx, "host/h1/request", []byte("request"), "corr", time.Time{}, 0)
 	}()
 	request, ok := readHostScopeDeliver(t, h.host, "host/h1/request", 2*time.Second)
 	if !ok {

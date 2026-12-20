@@ -29,11 +29,12 @@ func TestNilServerHelpersFailClosed(t *testing.T) {
 	server.SetBlocker(func(string, string) bool { return true })
 	server.Publish("channel", nil, "", false, time.Time{})
 	server.PublishWithCode("channel", nil, "", false, time.Time{}, 0)
-	if server.PublishAcknowledged(context.Background(), "channel", nil, "", time.Time{}, 0) {
+	if server.PublishHostRequestAcknowledged(context.Background(), "channel", nil, "", time.Time{}, 0) {
 		t.Fatal("nil server acknowledged a publish")
 	}
 	if server.Epoch() != "" || server.DrainUsage() != nil || server.LiveRefs(nil) != nil ||
 		server.KickRefs(nil, 0, "") != nil || server.KickRef(Ref{}) ||
+		server.KickQuotaSession("s") != 0 || server.KickQuotaDevice("d") != 0 ||
 		server.IsHostOnline(context.Background(), "h") || server.Ready() || server.Available() ||
 		server.SupportsPairing("h") || server.Blocked(Principal{}) {
 		t.Fatal("nil server reported a capability")
@@ -974,7 +975,7 @@ func TestHandshakeMapsEveryRefusalToAnHTTPStatus(t *testing.T) {
 
 	blocked := newTestServer(t, newAuthFixture())
 	blocked.SetBlocker(func(string, string) bool { return true })
-	if status := statusFor(blocked, http.Header{"Authorization": {"Bearer device-token"}}); status != http.StatusForbidden {
+	if status := statusFor(blocked, http.Header{"Authorization": {"Bearer device-token"}}); status != http.StatusTooManyRequests {
 		t.Fatalf("blocked principal status = %d", status)
 	}
 

@@ -44,6 +44,7 @@ extension AppStateBridge {
             await task.value
             return
         }
+        hostsLoadError = nil
         hostsLoadStatus = .loading
         let task = Task { [weak self] in
             guard let self else { return }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -480,6 +481,8 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		{"fence rate limited", relay.ErrFenceRateLimited, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "fence_rate_limited"},
 		{"pressure", relay.ErrPressure, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "storage_pressure"},
 		{"unavailable", relay.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, ""},
+		{"authority unavailable", errors.Join(relay.ErrUnavailable, &auth.AuthorityDenial{Reason: auth.ReasonAuthorityUnavailable, StatusCode: http.StatusServiceUnavailable}), http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, auth.ReasonAuthorityUnavailable},
+		{"grant revoked", errors.Join(relay.ErrForbidden, &auth.AuthorityDenial{Reason: auth.ReasonGrantRevoked, StatusCode: http.StatusForbidden}), http.StatusForbidden, whalereinv1.ErrorCode_forbidden, auth.ReasonGrantRevoked},
 		{"backend mismatch", relay.ErrBackendMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "backend_mismatch"},
 		{"contract mismatch", relay.ErrContractMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "contract_mismatch"},
 		{"provider unavailable", relay.ErrProviderUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "provider_unavailable"},

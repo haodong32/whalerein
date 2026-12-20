@@ -17,6 +17,24 @@ function pageLimit(params) {
   return optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }) ?? 100
 }
 
+function optionalService(ctx, name) {
+  // DSH 0.2.2 rejects uninjected property access for newer optional services
+  // (for example modelController) instead of returning undefined. Treat a
+  // missing or inaccessible optional service as absent so version-compatible
+  // fallbacks and capability discovery still run.
+  try {
+    const value = ctx.get?.(name)
+    if (value !== undefined) return value
+  } catch {
+    // Fall through to the direct property for plain test/embedded contexts.
+  }
+  try {
+    return ctx[name]
+  } catch {
+    return undefined
+  }
+}
+
 function contentParts(value, attachments = [], { textOnly = false } = {}) {
   const parts = typeof value === 'string' ? [{ type: 'text', text: value }] : value
   if (!Array.isArray(parts) || !Array.isArray(attachments)) {
@@ -88,7 +106,7 @@ export function createSessions(ctx, {
   pendingQueueEnabled = true, previewTrace, preferredProbeTimeoutMs = PROBE_TIMEOUT_MS,
 } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
-  const modelController = ctx.get?.('modelController') ?? ctx.modelController
+  const modelController = optionalService(ctx, 'modelController')
   const readModelCatalog = typeof modelController?.catalog === 'function'
     ? () => modelController.catalog()
     : typeof controller?.modelCatalog === 'function'

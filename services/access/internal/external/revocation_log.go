@@ -91,3 +91,25 @@ func (s *Service) RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, 
 	}
 	return err
 }
+
+// ClearDeviceRevocationFromLog enforces a device_cleared entry from Central's
+// monotonic revocation log. Client-key rotation emits it for each listed Host
+// so Access removes the Host-scoped Device tombstone and the rotated
+// installation can re-pair; ordinary revocation is unchanged. The store is
+// idempotent when no tombstone exists, and any store failure stays an error so
+// the cursor stalls instead of advancing past a fence that was not cleared.
+func (s *Service) ClearDeviceRevocationFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error {
+	if s == nil {
+		return errors.New("external: service is required")
+	}
+	if workspaceID == "" || hostID == "" || deviceID == "" {
+		return errors.New("external: device_cleared entry requires workspace, host and device ids")
+	}
+	if s.deviceGrants == nil {
+		return fmt.Errorf("%w: device grant store is unavailable", ErrEnforcementUnavailable)
+	}
+	if err := s.deviceGrants.ClearCloudDeviceRevocation(ctx, workspaceID, hostID, deviceID); err != nil {
+		return fmt.Errorf("external: enforce device_cleared entry: %w", mapStoreError(err))
+	}
+	return nil
+}

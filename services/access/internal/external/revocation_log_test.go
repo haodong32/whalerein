@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 func TestRevocationRemovalTargetParsesCentralSnakeCaseJSON(t *testing.T) {
@@ -49,5 +51,40 @@ func TestRemoveHostFromLogSurfacesATargetMismatch(t *testing.T) {
 	target := json.RawMessage(`{"workspace_id":"ws-foreign","enrollment_operation_id":"op-1","enrollment_revision":"1"}`)
 	if err := h.service.RemoveHostFromLog(ctx, "host-1", "rm-op", target); !errors.Is(err, ErrOperationConflict) {
 		t.Fatalf("target mismatch = %v, want %v", err, ErrOperationConflict)
+	}
+}
+
+func TestClearDeviceRevocationFromLogValidatesAndFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	if err := (&Service{}).ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); err == nil {
+		t.Fatal("nil service accepted a device_cleared entry")
+	}
+	h := newHarness(t)
+	for name, ids := range map[string][3]string{
+		"workspace": {"", "host-1", "dev-1"},
+		"host":      {"ws-1", "", "dev-1"},
+		"device":    {"ws-1", "host-1", ""},
+	} {
+		if err := h.service.ClearDeviceRevocationFromLog(ctx, ids[0], ids[1], ids[2]); err == nil {
+			t.Fatalf("%s missing id was accepted", name)
+		}
+	}
+	grants := h.service.deviceGrants.(*testDeviceGrants)
+	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); err != nil {
+		t.Fatalf("valid clear: %v", err)
+	}
+	if len(grants.events) != 1 || grants.events[0] != "clear" {
+		t.Fatalf("device grant store events = %v, want one clear", grants.events)
+	}
+	// An unavailable or misconfigured store must fail the page so the cursor
+	// does not advance past a fence that was not cleared.
+	h.service.deviceGrants = nil
+	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); !errors.Is(err, ErrEnforcementUnavailable) {
+		t.Fatalf("missing store error = %v, want %v", err, ErrEnforcementUnavailable)
+	}
+	h.service.deviceGrants = grants
+	grants.fail = store.ErrUnavailable
+	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); err == nil {
+		t.Fatal("unavailable store did not fail the device_cleared entry")
 	}
 }

@@ -105,13 +105,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         }
     }
 
-    func currentCloudSessionId() async throws -> String? {
-        try await dispatchMapped(.refreshShell)
-        await Task.yield()
-        refreshAll()
-        return shell?.cloud.currentSessionId
-    }
-
     // MARK: - CloudAccountService
 
     func cloudAuthStart() async throws -> CloudAuthAttempt {
@@ -165,32 +158,6 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         try await dispatchMapped(.cloudSignOut)
         refresh(.shell)
         return !(shell?.cloud.logoutPending ?? false)
-    }
-
-    func cloudAccountSessions() async throws -> [CloudAccountSession] {
-        try await dispatchMapped(.cloudAccountSessions)
-        refresh(.shell)
-        return (shell?.cloud.sessions ?? []).map { session in
-            CloudAccountSession(
-                sessionId: session.sessionId,
-                instanceId: session.instanceId,
-                expiresAt: session.expiresAt,
-                state: CloudAccountSessionState(rawValue: session.state) ?? .pending
-            )
-        }
-    }
-
-    func cloudRevokeSession(id: String) async throws -> CloudAccountSessionState {
-        try await dispatchMapped(.cloudRevokeSession(sessionId: id))
-        refresh(.shell)
-        let state = shell?.cloud.sessions.first(where: { $0.sessionId == id })?.state
-        return CloudAccountSessionState(rawValue: state ?? "") ?? .pending
-    }
-
-    func cloudRevokeAllSessions() async throws -> CloudAccountSessionState {
-        try await dispatchMapped(.cloudRevokeAllSessions)
-        refresh(.shell)
-        return (shell?.cloud.logoutPending ?? false) ? .pending : .revoked
     }
 
     func cloudHosts() async throws -> [CloudDirectoryHost] {

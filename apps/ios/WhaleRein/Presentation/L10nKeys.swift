@@ -100,7 +100,10 @@ extension L10nKey {
         switch code.lowercased() {
         case "revoked":
             return .errorRevoked
-        case "unauthorized":
+        case "unauthorized", "authority_closed", "forbidden":
+            // 4403 closes the authority after session/device revocation; the
+            // Host-connection code keeps the raw wire/session reason while the
+            // user-facing action is the same re-pair flow as unauthorized.
             return .errorUnauthorized
         case "not_paired":
             return .errorNotPaired

@@ -816,6 +816,7 @@ impl AccessClient {
             host_id: host_id.to_owned(),
             kind: whalerein_proto::RequestKind::SelfStatus as i32,
             protocol_version: whalerein_proto::PROTOCOL_VERSION,
+            relay_version: RELAY_EPOCH_V6,
             body: prost::Message::encode_to_vec(step),
             ..Default::default()
         };

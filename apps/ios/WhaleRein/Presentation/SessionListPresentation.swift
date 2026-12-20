@@ -80,9 +80,15 @@ extension SessionListView {
         loadError: AppErrorCode?
     ) -> SessionListHostsPresentation {
         guard hostsEmpty else { return .content }
-        if loadError != nil || loadStatus == .failed { return .failed }
-        if loadStatus == .ready { return .noHosts }
-        return .loading
+        switch loadStatus {
+        case .failed:
+            return .failed
+        case .ready:
+            return loadError == nil ? .noHosts : .failed
+        case .idle, .loading:
+            // A retry in flight outranks the previous attempt's retained error.
+            return .loading
+        }
     }
 
     /// Pure overlay decision for the root list, kept separate from SwiftUI so

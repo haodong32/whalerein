@@ -8,7 +8,11 @@
 //! block whose body is parsed recursively. Every other raw HTML tag is passed
 //! through as safe text.
 
+use std::ops::Range;
+
 use xxhash_rust::xxh3::xxh3_64;
+
+use super::math::{self, BlockState};
 
 /// Reserved fence language prefix for a details placeholder.
 pub(crate) const PLACEHOLDER_PREFIX: &str = "__smkd_details_";
@@ -92,7 +96,8 @@ pub(crate) fn find_open_tag(line: &str) -> Option<usize> {
 ///
 /// Returns the byte offset one past the closing tag and the summary/body
 /// sources. Nested details are counted so the outer region ends at the matching
-/// closing tag.
+/// closing tag. Tags inside inline code and fenced/indented code blocks are
+/// examples, not structure, so they neither open nor close a nested region.
 pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragment)> {
     let rest = source.get(start..)?;
     if !rest
@@ -103,29 +108,27 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
     }
     let opening_end = start + rest.find('>')? + 1;
     let body = &source[opening_end..];
+    let protected = protected_ranges(body);
     let mut depth = 1usize;
     let mut cursor = 0usize;
     let (close_start, close_end) = loop {
-        let next_open = find_ci(&body[cursor..], "<details").map(|offset| cursor + offset);
-        let next_close = find_ci(&body[cursor..], "</details").map(|offset| cursor + offset);
+        let next_open = next_structural_tag(body, cursor, "<details", &protected);
+        let next_close = next_structural_tag(body, cursor, "</details", &protected);
         match (next_open, next_close) {
-            (Some(open), Some(close)) if open < close => {
+            (Some((open, open_end)), Some((close, _))) if open < close => {
                 depth += 1;
-                cursor = open + "<details".len();
+                cursor = open_end;
             }
-            (_, Some(close)) => {
+            (_, Some((close, close_gt))) => {
                 depth -= 1;
                 if depth == 0 {
-                    break (
-                        opening_end + close,
-                        opening_end + close + "</details>".len(),
-                    );
+                    break (opening_end + close, opening_end + close_gt);
                 }
-                cursor = close + "</details>".len();
+                cursor = close_gt;
             }
-            (Some(open), None) => {
+            (Some((_, open_end)), None) => {
                 depth += 1;
-                cursor = open + "<details".len();
+                cursor = open_end;
             }
             (None, None) => return None,
         }
@@ -150,6 +153,111 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
             body: body_source,
         },
     ))
+}
+
+/// Byte ranges that cannot contain structural `<details>` tags: fenced,
+/// indented and raw-HTML-adjacent code lines reported by the shared block
+/// scanner, plus inline code spans in the remaining prose segments.
+fn protected_ranges(body: &str) -> Vec<Range<usize>> {
+    let mut blocks = BlockState::new();
+    let mut code_ranges: Vec<Range<usize>> = Vec::new();
+    let mut code_start: Option<usize> = None;
+    let mut cursor = 0usize;
+    while cursor < body.len() {
+        let end = body[cursor..]
+            .find('\n')
+            .map_or(body.len(), |offset| cursor + offset);
+        let line = &body[cursor..end];
+        if blocks.line_is_code(line, true) {
+            if code_start.is_none() {
+                code_start = Some(cursor);
+            }
+        } else if let Some(start) = code_start.take() {
+            code_ranges.push(start..cursor);
+        }
+        cursor = if end < body.len() {
+            end + 1
+        } else {
+            body.len()
+        };
+    }
+    if let Some(start) = code_start {
+        code_ranges.push(start..body.len());
+    }
+    let mut protected = code_ranges.clone();
+    let mut prose_start = 0usize;
+    for range in &code_ranges {
+        push_inline_code_spans(body, prose_start, range.start, &mut protected);
+        prose_start = range.end;
+    }
+    push_inline_code_spans(body, prose_start, body.len(), &mut protected);
+    merge_ranges(protected)
+}
+
+fn push_inline_code_spans(body: &str, start: usize, end: usize, protected: &mut Vec<Range<usize>>) {
+    if start >= end {
+        return;
+    }
+    protected.extend(
+        math::inline_code_spans(&body[start..end])
+            .into_iter()
+            .map(|span| start + span.start..start + span.end),
+    );
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                if range.end > last.end {
+                    last.end = range.end;
+                }
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+/// Next `<details` or `</details` tag at or after `from` that is not inside a
+/// protected code range. Returns the tag start and the offset past its `>`.
+fn next_structural_tag(
+    body: &str,
+    from: usize,
+    needle: &str,
+    protected: &[Range<usize>],
+) -> Option<(usize, usize)> {
+    let mut search = from;
+    let mut protected_index = protected.partition_point(|range| range.end <= from);
+    loop {
+        let offset = find_ci(&body[search..], needle)?;
+        let position = search + offset;
+        let after = body.as_bytes().get(position + needle.len()).copied();
+        let boundary =
+            after.is_none_or(|byte| byte == b'>' || byte == b'/' || byte.is_ascii_whitespace());
+        if !boundary {
+            search = position + 1;
+            continue;
+        }
+        let Some(gt) = body[position + needle.len()..].find('>') else {
+            search = position + needle.len();
+            continue;
+        };
+        let tag_end = position + needle.len() + gt + 1;
+        while protected_index < protected.len() && protected[protected_index].end <= position {
+            protected_index += 1;
+        }
+        if let Some(range) = protected.get(protected_index) {
+            if range.start <= position {
+                search = range.end.max(position + 1);
+                continue;
+            }
+        }
+        return Some((position, tag_end));
+    }
 }
 
 #[cfg(test)]

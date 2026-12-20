@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func publishAckServer(t *testing.T) (*Server, string) {
 
 // A reliable publish is only "published" once the peer acknowledged the
 // delivery; a dropped ACK must surface as a failed publish, not as success.
-func TestPublishAcknowledgedWaitsForThePeerAck(t *testing.T) {
+func TestPublishHostRequestAcknowledgedWaitsForThePeerAck(t *testing.T) {
 	server, url := publishAckServer(t)
 	host := dial(t, url, "host:h:host-credential")
 	waitConnections(t, server, 1)
@@ -36,7 +37,7 @@ func TestPublishAcknowledgedWaitsForThePeerAck(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		done <- server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
+		done <- server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
 	}()
 
 	deliver := readFrame(t, host, TypeDeliver)
@@ -49,7 +50,88 @@ func TestPublishAcknowledgedWaitsForThePeerAck(t *testing.T) {
 	}
 }
 
-func TestPublishAcknowledgedFailsWithoutAClientAck(t *testing.T) {
+// A Host may write ACK and close immediately. The ACK is buffered before the
+// connection's closed channel fires, so once both are ready the publisher must
+// prefer the observed ACK instead of selecting the close at random.
+func TestPublishHostRequestAcknowledgedPrefersObservedAckBeforeImmediateClose(t *testing.T) {
+	// Pin one scheduler so the ACK send and close both complete before the
+	// publisher's select runs, making the old either-ready race reproducible.
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	for iteration := 0; iteration < 50; iteration++ {
+		server := newTestServer(t, newAuthFixture())
+		conn := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 1, server.Epoch())
+		conn.server = server
+		conn.pending = map[uint64]*pendingMessage{}
+		conn.ackWaiters = map[uint64]chan bool{}
+		server.registry.add(conn)
+
+		done := make(chan bool, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			done <- server.PublishHostRequestAcknowledged(ctx, HostRequestChannel("h"), []byte("body"), "corr", time.Time{}, 0)
+		}()
+		var delivery Frame
+		select {
+		case delivery = <-conn.send:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iteration %d: no delivery was queued", iteration)
+		}
+		if delivery.MessageID == 0 {
+			t.Fatalf("iteration %d: reliable delivery carried no message id", iteration)
+		}
+		// Both outcomes are now ready: the buffered ACK and the closed socket.
+		conn.acknowledge(delivery.MessageID)
+		close(conn.closed)
+		select {
+		case ok := <-done:
+			if !ok {
+				t.Fatalf("iteration %d: an observed ACK before close reported failure", iteration)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iteration %d: publish did not complete after ACK", iteration)
+		}
+	}
+}
+
+// Deterministic form of the ACK-before-close race: both channels are already
+// ready, and the ACK must win regardless of select order.
+func TestWaitPublishAckPrefersBufferedAckOverClosedSocket(t *testing.T) {
+	for iteration := 0; iteration < 100; iteration++ {
+		ack := make(chan bool, 1)
+		ack <- true
+		closed := make(chan struct{})
+		close(closed)
+		acknowledged, retry := waitPublishAck(context.Background(), []publishAckWait{{ack: ack, closed: closed}})
+		if !acknowledged || retry {
+			t.Fatalf("iteration %d: acknowledged=%v retry=%v, want true, false", iteration, acknowledged, retry)
+		}
+	}
+}
+
+// A close with no observed ACK asks the publisher to re-evaluate subscribers;
+// a false ACK (expired waiter) or an ended context is final.
+func TestWaitPublishAckClassifiesCloseAckAndContext(t *testing.T) {
+	closed := make(chan struct{})
+	close(closed)
+	emptyAck := make(chan bool, 1)
+	if acknowledged, retry := waitPublishAck(context.Background(), []publishAckWait{{ack: emptyAck, closed: closed}}); acknowledged || !retry {
+		t.Fatalf("close without ACK = %v, %v, want false, true", acknowledged, retry)
+	}
+	expired := make(chan bool, 1)
+	expired <- false
+	if acknowledged, retry := waitPublishAck(context.Background(), []publishAckWait{{ack: expired, closed: make(chan struct{})}}); acknowledged || retry {
+		t.Fatalf("false ACK = %v, %v, want false, false", acknowledged, retry)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if acknowledged, retry := waitPublishAck(ctx, []publishAckWait{{ack: make(chan bool, 1), closed: make(chan struct{})}}); acknowledged || retry {
+		t.Fatalf("ended context = %v, %v, want false, false", acknowledged, retry)
+	}
+}
+
+func TestPublishHostRequestAcknowledgedFailsWithoutAClientAck(t *testing.T) {
 	server, url := publishAckServer(t)
 	host := dial(t, url, "host:h:host-credential")
 	waitConnections(t, server, 1)
@@ -58,16 +140,16 @@ func TestPublishAcknowledgedFailsWithoutAClientAck(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
+	if server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
 		t.Fatal("an unacknowledged publish reported success")
 	}
 }
 
-func TestPublishAcknowledgedFailsWithoutSubscribers(t *testing.T) {
+func TestPublishHostRequestAcknowledgedFailsWithoutSubscribers(t *testing.T) {
 	server, _ := publishAckServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
+	if server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
 		t.Fatal("a publish with no subscriber reported success")
 	}
 }
@@ -75,7 +157,7 @@ func TestPublishAcknowledgedFailsWithoutSubscribers(t *testing.T) {
 // Two Host connections for one Host (a reconnect overlap) both auto-subscribe
 // to host/<id>/request. The reliable publish must target the newest generation
 // and succeed on its first ACK instead of timing out on the duplicate.
-func TestPublishAcknowledgedTargetsTheNewestHostConnection(t *testing.T) {
+func TestPublishHostRequestAcknowledgedTargetsTheNewestHostConnection(t *testing.T) {
 	server, url := publishAckServer(t)
 	first := dial(t, url, "host:h:host-credential")
 	second := dial(t, url, "host:h:host-credential")
@@ -89,7 +171,7 @@ func TestPublishAcknowledgedTargetsTheNewestHostConnection(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		done <- server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
+		done <- server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
 	}()
 
 	delivery := readFrame(t, second, TypeDeliver)
@@ -318,7 +400,7 @@ func waitForHostRequestDeliver(t *testing.T, socket *websocket.Conn, timeout tim
 // A closed socket can linger in the channel map until its read loop finishes
 // teardown. It is not a receiver, so a reliable publish must wait for the
 // reconnecting Host instead of failing immediately.
-func TestPublishAcknowledgedWaitsPastAClosedTrackedSubscriber(t *testing.T) {
+func TestPublishHostRequestAcknowledgedWaitsPastAClosedTrackedSubscriber(t *testing.T) {
 	server, url := publishAckServer(t)
 
 	dead := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 1, server.Epoch())
@@ -334,7 +416,7 @@ func TestPublishAcknowledgedWaitsPastAClosedTrackedSubscriber(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		published <- server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
+		published <- server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
 	}()
 
 	// Give a broken implementation time to fail fast on the closed subscriber
@@ -342,7 +424,7 @@ func TestPublishAcknowledgedWaitsPastAClosedTrackedSubscriber(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	select {
 	case ok := <-published:
-		t.Fatalf("PublishAcknowledged returned %v before a live Host connected", ok)
+		t.Fatalf("PublishHostRequestAcknowledged returned %v before a live Host connected", ok)
 	default:
 	}
 
@@ -359,13 +441,55 @@ func TestPublishAcknowledgedWaitsPastAClosedTrackedSubscriber(t *testing.T) {
 			t.Fatal("an acknowledged publish to the replacement Host reported failure")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("PublishAcknowledged did not complete after the replacement Host acknowledged")
+		t.Fatal("PublishHostRequestAcknowledged did not complete after the replacement Host acknowledged")
+	}
+}
+
+// The only live subscriber at delivery time closes before ACKing, and a
+// replacement Host connects and ACKs within the publish context. The publisher
+// must retry against the replacement instead of failing as soon as the first
+// socket closes.
+func TestPublishHostRequestAcknowledgedRetriesAgainstReplacementHostAfterClose(t *testing.T) {
+	server, url := publishAckServer(t)
+	first := dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 1)
+
+	done := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		done <- server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
+	}()
+	if _, ok := waitForHostRequestDeliver(t, first, 2*time.Second); !ok {
+		t.Fatal("the first Host did not receive the Host request")
+	}
+	_ = first.Close(websocket.StatusNormalClosure, "")
+	waitConnections(t, server, 0)
+	select {
+	case ok := <-done:
+		t.Fatalf("publish returned %v after the only subscriber closed before a replacement connected", ok)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	replacement := dial(t, url, "host:h:host-credential")
+	delivery, ok := waitForHostRequestDeliver(t, replacement, 2*time.Second)
+	if !ok {
+		t.Fatal("the replacement Host did not receive the Host request")
+	}
+	writeFrame(t, replacement, Frame{Type: TypeAck, MessageID: delivery.MessageID})
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("an acknowledged publish to the replacement Host reported failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("publish did not complete after the replacement Host acknowledged")
 	}
 }
 
 // With only a closed subscriber and no replacement, the publish waits until the
 // context deadline instead of treating the closed socket as a receiver.
-func TestPublishAcknowledgedWaitsOutContextForAClosedSubscriber(t *testing.T) {
+func TestPublishHostRequestAcknowledgedWaitsOutContextForAClosedSubscriber(t *testing.T) {
 	server, _ := publishAckServer(t)
 
 	dead := registryTestConn(Principal{Kind: KindHost, HostID: "h"}, 1, server.Epoch())
@@ -380,7 +504,7 @@ func TestPublishAcknowledgedWaitsOutContextForAClosedSubscriber(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
+	if server.PublishHostRequestAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
 		t.Fatal("a publish with only a closed subscriber reported success")
 	}
 	if elapsed := time.Since(start); elapsed < 200*time.Millisecond {

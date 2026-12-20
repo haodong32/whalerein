@@ -45,6 +45,41 @@ async fn lost_submit_receipts_are_recoverable_after_reopening_without_another_na
 }
 
 #[tokio::test]
+async fn uncertain_recovery_preserves_authority_closed_and_reauth_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+
+    for (error, expected_code) in [
+        (
+            CoreError::AuthorityClosed("host_removed".into()),
+            "authority_closed",
+        ),
+        (CoreError::Revoked, "revoked"),
+        (CoreError::RevokedRetentionUnverified, "revoked"),
+        (CoreError::AuthenticationRequired, "authentication_required"),
+        (CoreError::AuthorizationExpired, "authorization_expired"),
+    ] {
+        let mapped = core.uncertain_recovery_error(error);
+        assert_eq!(
+            mapped.code(),
+            expected_code,
+            "{expected_code} must stay actionable during recovery"
+        );
+        assert_eq!(mapped.action(), "reauth", "{expected_code}");
+        assert!(
+            !mapped.device_authorization_lost(),
+            "{expected_code} must not trigger channel-recovery resubmission"
+        );
+    }
+
+    let mapped = core.uncertain_recovery_error(CoreError::HostRejected);
+    assert!(
+        matches!(mapped, CoreError::UnknownResult),
+        "a Host-scoped refusal during recovery stays a safe unknown"
+    );
+}
+
+#[tokio::test]
 async fn service_denial_preserves_pending_work_and_drafts_across_restart() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();

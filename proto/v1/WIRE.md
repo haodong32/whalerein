@@ -511,7 +511,6 @@ accepted on this epoch.
 
 ## Requests and results
 
-> Status: command submission and result persistence are still the durable HTTP
 The durable command lane runs on the device request channels of the WebSocket
 transport. A Device publishes a `HostRequest` with `kind=COMMAND` to
 `host/{host}/device/{device}/command`; Access authenticates the connection
@@ -524,6 +523,14 @@ forwards to the Host. A non-matching relay epoch is rejected with
 Successful admission returns a `RequestReceipt` on
 `host/{host}/device/{device}/receipt` with `correlation` equal to the request
 id. A denial returns `status=rejected`; there is no HTTP submission route.
+A receipt is bound to its request identity. Submitting an already-admitted
+`command_id` under a different `request_id` is a new submission: Access
+answers it with a `status=rejected` receipt for that new `request_id` (the
+receipt's `command_id` still names the durable command) and never reuses the
+earlier request's receipt. Retrying with the same `request_id` returns the
+durable receipt. The caller recovers the durable outcome by `command_id`
+through `GetCommandResult`; a rejected duplicate must not be treated as proof
+that the original execution did not happen.
 `HANDSHAKE`, `QUERY`, `PAIRING_CLAIM` and internal Access notices are not
 accepted on the command channel and fail before forwarding. When the Host has
 no WebSocket connection Access records `host_offline` with
@@ -559,9 +566,31 @@ unknown       -> succeeded, failed
 
 `host_offline`, `rejected`, `succeeded` and `failed` are final. The current
 Host publishes the confirmed result directly. Readers continue to recognize
-`host_accepted` as an optional intermediate state in previous results and
-persisted rows. `received` records Access admission, `host_accepted` records
-Host acceptance, and `unknown` records an unconfirmed outcome.
+`host_accepted` as an explicit nonterminal result: the Host uses it for an
+in-progress duplicate, and persisted rows may carry it from earlier results.
+`received` records Access admission, `host_accepted` records Host acceptance
+(in progress), and `unknown` records an unconfirmed outcome.
+
+For a duplicate command, the Host reports `host_accepted` with a content-free
+error code `conflict` and detail "operation is still in progress" while the
+original execution is `Admitted`. Access treats a nonterminal `host_accepted`
+command result as an in-progress duplicate: it keeps the command in its
+bounded retry lifecycle instead of persisting a terminal outcome, so a later
+duplicate can recover the confirmed journal result. When the journal is
+already `Unknown`, the Host reports outer `unknown` with error `unavailable`
+and detail "operation outcome is uncertain"; Access persists that as terminal
+`unknown`, which a later authenticated `succeeded`/`failed` result may still
+upgrade. Rolling compatibility: older Hosts report `unavailable` for both
+duplicate cases, so Access treats their in-progress duplicate as terminal
+`unknown` (pre-fix behavior); a newer Host paired with an older Access node
+records `host_accepted` as an intermediate state. Upgrade Access and Host
+together for the in-progress duplicate behavior.
+
+A retry that finds the Host offline does not finalize a row that was already
+published, or whose earlier attempt may have written the frame, as
+`host_offline`: an already-published row stays `received`, and an ambiguous
+attempt records `unknown` once the retry budget is exhausted. A later
+authenticated Host result can settle either outcome.
 
 `HostResult` carries exactly one of `result_body` and `result_reference` when a
 body exists. `HostReady`, pairing results and internal control results are
@@ -587,8 +616,23 @@ a code. A session ending never implies the Host is offline.
 Durable command results are read only by `request_id`. A query result instead
 returns on the correlated `host/{host_id}/device/{device_id}/reply` channel. The result body stays
 encrypted for the channel that produced it; after a reconnect the client reuses
-the same `command_id` (host dedupe) or queries `GetCommandResult` to obtain the
-terminal payload over the new channel.
+the same `command_id` (host dedupe; a new `request_id` is rejected and the
+client then queries `GetCommandResult`) to obtain the terminal payload over the
+new channel.
+
+Only control commands persist a terminal result for recovery or lifecycle
+receipts (`CreateSession`, `Fork`, `Send`, `Interrupt`, `SetModel`, `Approve`,
+`AnswerQuestion`, queue edits, and attachment open/close handles); those
+receipts are content-free control metadata. Query/read operations — history
+pages, message-reply evidence, runtime/model state, catalogs, pending queue
+snapshots and attachment pulls — never write a result to the Host journal. A
+safe read retried after channel loss (including with the same
+`request_id`/operation id) is re-executed and returns fresh content rather than
+replaying stored conversation, queue or attachment data. Rejections return
+their canonical receipt without creating a durable row. Recovery and
+command-result reads ignore legacy non-control journal rows; upgrading a Host
+scrubs legacy content-bearing journal results while preserving control recovery
+rows.
 
 ### Access receive advertisement
 
@@ -685,6 +729,13 @@ before disclosure or dispatch.
   the caller may read; naming an unknown, unchecked or unshared Agent returns
   `instance_unavailable`. `limit == 0` means 50 and non-zero values clamp to
   `1..=200`.
+- `SelectSessionModel.instance_id`, when present, fences the resolved session
+  owner: naming a different checked Agent is refused as a cross-Agent scope
+  denial (`forbidden`, wire `scope_denied`), while an unknown or unchecked
+  Agent returns `instance_unavailable`. Omitting the selector keeps the
+  existing session-target behavior. The selector is part of the operation
+  digest; a replay of a pre-selector operation matches the legacy digest with
+  the selector omitted.
 - `ListSessions.query` is a case-insensitive title/cwd filter, `cwd` is an
   exact workspace filter, and `include_archived` controls archived visibility.
   `SessionList.archived_count` and `SessionList.workspaces` always describe the
@@ -1660,18 +1711,22 @@ range. A peer that reconnects after a transient code presents a fresh permit;
 
 | Close code | Meaning | Client action |
 |---|---|---|
-| `4400` | Policy violation by the connection principal (for example a REAUTH from a blocked principal). | Correct the request before reconnecting. |
+| `4400` | Non-quota policy violation by the connection principal that the socket cannot continue after (for example a request its authority forbids outright). This build reserves the code; quota blocks and a blocked-principal REAUTH use `4410`. | Correct the request before reconnecting. |
 | `4401` | Permit expired without a valid in-band REAUTH, or the peer tried to REAUTH without a Device permit. | Reconnect with a fresh permit. |
 | `4402` | REAUTH failed: the permit was invalid, expired, or belonged to another device or session. | Reconnect with a fresh permit for the same session. |
 | `4403` | The device session or Host grant was revoked. | Stop; re-pair or obtain a new grant. Core treats this as terminal. |
 | `4404`–`4407` | Reserved; never emitted by this build. | Treat as a generic server disconnect. |
 | `4408` | Slow consumer: the outbound queue or unacknowledged budget is exhausted. | Reconnect with backoff and reduce in-flight work. |
 | `4409` | Idle timeout: the peer stopped answering keepalive pings. | Reconnect; this is not a permit or revocation failure. |
+| `4410` | Workspace quota block: the relay meter is exhausted until its reset. Covers enforcer kicks and a valid REAUTH from a blocked principal. The pairing and grants remain valid. | Reconnect with backoff and retry after the quota reset; do not re-pair. |
 
 Standard WebSocket codes also apply: `1002` for an unknown frame type, unknown
 flag bit or client-sent DELIVER, `1003` for a non-binary (text) message, `1009`
 for an oversize frame, and `1011` when the authority store is unavailable. A handshake without a valid permit is
-refused with HTTP `401` before the upgrade, so no close code is sent.
+refused with HTTP `401` before the upgrade, so no close code is sent. A handshake
+from a principal blocked by a workspace quota block is refused with HTTP `429`
+before the upgrade; the client keeps its pairing and grants and retries with
+backoff.
 
 ### Per-hop frame fit
 
@@ -2099,7 +2154,16 @@ temporary ciphertext.
   scope and expiry before staging it. Access tracks no authority delivery
   state. A renewal never replaces the proof key or extends beyond the
   committed maximum, and an authority older than the staged one for the same
-  session is rejected.
+  session is rejected. Cloud's authority relay distinguishes a Host/grant
+  refusal (`403 scope_revoked` with `"scope":"host"`), a session-scoped refusal
+  for a revoked/expired App session, disabled account or legacy session-scope
+  fence (`403 scope_revoked` with `"scope":"session"`), and global Device
+  installation or client revocation (`403 device_revoked`); clients must not
+  treat Host- or session-scoped refusals as a global sign-out. Precedence is
+  global device > session > host. Older Cloud servers may omit `scope` on
+  `scope_revoked`, which new clients treat as global revocation; older clients
+  treat `scope_revoked` as an authorization refusal. New clients map
+  `scope:"session"` to re-authentication rather than global Device revocation.
 - **Revocation.** Central records the revocation first and refuses issuance
   under the affected revision. The `RevocationStatus` state is
   `pending_enforcement` until the frozen maximum affected deadline and
@@ -2125,7 +2189,16 @@ digest/snapshot repair.
   `NodeInventory`). Non-committed/refused attach or close outcomes return `409
   Conflict` with the protobuf receipt.
 - **`GET /api/v1/nodes/revocations`**: monotonic cursor-paged revocation log
-  (`session_revoked`, `host_removed`, `device_revoked`) polled by Access nodes.
+  (`session_revoked`, `host_removed`, `device_revoked`, `device_cleared`)
+  polled by Access nodes. `device_revoked` fences one Device at a Host's
+  current enrollment generation. `device_cleared` is emitted by client-key
+  rotation for each listed Host and removes that Host-scoped Device tombstone
+  across all generations (including `generation = 0` foreign tombstones), so
+  the rotated installation can re-pair; a Host enrolled under another
+  workspace is left untouched. The clear is idempotent, and a store failure
+  fails the page so the cursor does not advance. Access nodes that predate
+  `device_cleared` skip unknown kinds and retain the tombstone, so upgrade
+  Access nodes before relying on rotation to re-pair previously paired Hosts.
   Each page carries `entries`, the next cursor as `next`, and the additive
   `compactedThrough` int64 watermark: the highest sequence a purge has
   permanently deleted. A node whose durable cursor is below

@@ -75,6 +75,24 @@ func TestRenewClientLeaseChecksServingDeviceSessionAuthority(t *testing.T) {
 	}
 }
 
+func TestClientLeaseLiveMatchesTheForwardingPredicate(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(time.Millisecond)
+	elapsed := now.Add(-time.Millisecond)
+	if !ClientLeaseLiveAt(nil, now) {
+		t.Fatal("a historical row without a lease must stay forwardable")
+	}
+	if !ClientLeaseLiveAt(&future, now) {
+		t.Fatal("a live lease must permit forwarding")
+	}
+	if ClientLeaseLiveAt(&now, now) {
+		t.Fatal("a lease at the boundary is elapsed (SQL uses strictly greater)")
+	}
+	if ClientLeaseLiveAt(&elapsed, now) {
+		t.Fatal("an elapsed lease must not permit forwarding")
+	}
+}
+
 func TestSessionObservationAC29RenewRejectsInvalidScopeBeforeDatabase(t *testing.T) {
 	calls := 0
 	db := &fakeDB{t: t, execFn: func(context.Context, string, ...any) (pgconn.CommandTag, error) {

@@ -255,6 +255,7 @@ final class AppConfigurationStore {
                 version: configuration.version,
                 activeInstanceID: id,
                 reasoningVisible: configuration.reasoningVisible,
+                defaultRunningDelivery: configuration.defaultRunningDelivery,
                 instances: configuration.instances
             )
             return configuration
@@ -270,6 +271,7 @@ final class AppConfigurationStore {
                 version: configuration.version,
                 activeInstanceID: configuration.activeInstanceID,
                 reasoningVisible: visible,
+                defaultRunningDelivery: configuration.defaultRunningDelivery,
                 instances: configuration.instances
             )
             return configuration
@@ -310,6 +312,7 @@ final class AppConfigurationStore {
                 version: configuration.version,
                 activeInstanceID: configuration.activeInstanceID,
                 reasoningVisible: configuration.reasoningVisible,
+                defaultRunningDelivery: configuration.defaultRunningDelivery,
                 instances: instances
             )
             return configuration
@@ -347,6 +350,7 @@ final class AppConfigurationStore {
                 version: configuration.version,
                 activeInstanceID: configuration.activeInstanceID,
                 reasoningVisible: configuration.reasoningVisible,
+                defaultRunningDelivery: configuration.defaultRunningDelivery,
                 instances: instances
             )
             return configuration
@@ -390,6 +394,7 @@ final class AppConfigurationStore {
             version: configuration.version,
             activeInstanceID: configuration.activeInstanceID,
             reasoningVisible: configuration.reasoningVisible,
+            defaultRunningDelivery: configuration.defaultRunningDelivery,
             instances: instances.sorted { $0.id < $1.id }
         )
         return configuration

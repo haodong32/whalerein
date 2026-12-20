@@ -141,6 +141,159 @@ func TestRevocationInvalidatesAConnectionThatOnlyWarmedTheCache(t *testing.T) {
 	}
 }
 
+func registryKeyPresencePublished(registry *Registry, key string) bool {
+	registry.seqMu.Lock()
+	seq := registry.seqs[key]
+	registry.seqMu.Unlock()
+	if seq == nil {
+		return false
+	}
+	seq.mu.Lock()
+	defer seq.mu.Unlock()
+	return seq.online
+}
+
+func registryPresencePublished(registry *Registry, principal Principal) bool {
+	return registryKeyPresencePublished(registry, presenceKey(principal))
+}
+
+// An already-expired permit may stay connected for the bounded in-band REAUTH
+// grace, but it must not publish online presence before that refresh: showing
+// the principal online and then closing 4401 is a visible false edge.
+func TestExpiredPermitDoesNotPublishPresenceBeforeReauth(t *testing.T) {
+	fixture := newAuthFixture()
+	fixture.devices["expired-token"] = DeviceIdentity{
+		DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(-time.Second),
+	}
+	server := newTestServer(t, fixture)
+	url := newTestURL(t, server)
+	socket := dial(t, url, "expired-token")
+	waitConnections(t, server, 1)
+	principal := Principal{Kind: KindDevice, DeviceID: "d"}
+	// The add happens before publishPresence; give an unfixed build time to
+	// publish the online edge that this test forbids.
+	time.Sleep(100 * time.Millisecond)
+	if registryPresencePublished(server.Registry(), principal) {
+		t.Fatal("an expired permit published online presence before REAUTH")
+	}
+
+	// The same session refreshes with a valid permit; presence is now real.
+	writeFrame(t, socket, Frame{Type: TypeReauth, Body: []byte("device-token")})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if registryPresencePublished(server.Registry(), principal) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("REAUTH did not publish online presence")
+}
+
+func TestPresenceDeferredExpiredConnectionDoesNotBlockValidConnection(t *testing.T) {
+	fixture := newAuthFixture()
+	fixture.devices["expired-token"] = DeviceIdentity{
+		DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(-time.Second),
+	}
+	server := newTestServer(t, fixture)
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
+	url := newTestURL(t, server)
+	principal := Principal{Kind: KindDevice, DeviceID: "d"}
+	hostKey := hostPresenceKey("h", "d")
+
+	// Expired A registers for the REAUTH grace but has no presence.
+	expired := dial(t, url+"?host_id=h", "expired-token")
+	waitConnections(t, server, 1)
+	time.Sleep(100 * time.Millisecond)
+	if registryPresencePublished(server.Registry(), principal) ||
+		registryKeyPresencePublished(server.Registry(), hostKey) {
+		t.Fatal("expired connection was counted online without a valid connection")
+	}
+
+	// Valid B must still observe a transition from offline to online.
+	valid := dial(t, url+"?host_id=h", "device-token")
+	waitConnections(t, server, 2)
+	deadline := time.Now().Add(2 * time.Second)
+	for !(registryPresencePublished(server.Registry(), principal) &&
+		registryKeyPresencePublished(server.Registry(), hostKey)) {
+		if time.Now().After(deadline) {
+			t.Fatal("valid connection did not publish global and host presence")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Removing the deferred A leaves B's published presence untouched.
+	_ = expired.CloseNow()
+	waitConnections(t, server, 1)
+	time.Sleep(100 * time.Millisecond)
+	if !registryPresencePublished(server.Registry(), principal) ||
+		!registryKeyPresencePublished(server.Registry(), hostKey) {
+		t.Fatal("closing the deferred connection published a false offline edge")
+	}
+
+	// Removing valid B goes offline even though deferred A is still registered.
+	_ = valid.CloseNow()
+	waitConnections(t, server, 1)
+	deadline = time.Now().Add(2 * time.Second)
+	for registryPresencePublished(server.Registry(), principal) ||
+		registryKeyPresencePublished(server.Registry(), hostKey) {
+		if time.Now().After(deadline) {
+			t.Fatal("presence stayed online after the last valid connection closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = expired.CloseNow()
+	waitConnections(t, server, 0)
+}
+
+// Same deferred/valid overlap for the global (unbound) presence feed: the
+// expired A must not make add() think the principal was already online and
+// suppress B's online edge.
+func TestPresenceDeferredExpiredConnectionDoesNotBlockValidGlobalPresence(t *testing.T) {
+	fixture := newAuthFixture()
+	fixture.devices["expired-token"] = DeviceIdentity{
+		DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(-time.Second),
+	}
+	server := newTestServer(t, fixture)
+	url := newTestURL(t, server)
+	principal := Principal{Kind: KindDevice, DeviceID: "d"}
+
+	expired := dial(t, url, "expired-token")
+	waitConnections(t, server, 1)
+	time.Sleep(100 * time.Millisecond)
+	if registryPresencePublished(server.Registry(), principal) {
+		t.Fatal("expired connection published global presence without a valid connection")
+	}
+
+	valid := dial(t, url, "device-token")
+	waitConnections(t, server, 2)
+	deadline := time.Now().Add(2 * time.Second)
+	for !registryPresencePublished(server.Registry(), principal) {
+		if time.Now().After(deadline) {
+			t.Fatal("valid connection did not publish global presence while the expired connection was registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = expired.CloseNow()
+	waitConnections(t, server, 1)
+	time.Sleep(100 * time.Millisecond)
+	if !registryPresencePublished(server.Registry(), principal) {
+		t.Fatal("closing the deferred connection published a false global offline edge")
+	}
+
+	_ = valid.CloseNow()
+	waitConnections(t, server, 1)
+	deadline = time.Now().Add(2 * time.Second)
+	for registryPresencePublished(server.Registry(), principal) {
+		if time.Now().After(deadline) {
+			t.Fatal("global presence stayed online after the last valid connection closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = expired.CloseNow()
+	waitConnections(t, server, 0)
+}
+
 // TestPermitExpiryIsEnforcedWithoutClientFrames proves the transport closes an
 // expired permit on its own timer and that an in-band REAUTH at the boundary
 // still refreshes it. The grace is deliberately much wider than the ticker so

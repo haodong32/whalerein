@@ -382,6 +382,30 @@ func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
 	}
 }
 
+func TestSQLiteClaimExcludesAnElapsedClientLeaseBeforeSweep(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if err := data.CreatePairedDevice(ctx, "host", "device", "fingerprint", []byte("fixture-auth"), now); err != nil {
+		t.Fatal(err)
+	}
+	for id, lease := range map[string]time.Time{"elapsed": now.Add(-time.Second), "live": now.Add(time.Minute)} {
+		if _, err := data.CreateRequest(ctx, store.Request{
+			RequestID: id, HostID: "host", DeviceID: "device", CommandID: id,
+			PayloadDigest: bytes.Repeat([]byte{3}, 32), Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+			ProtocolVersion: 1, RelayVersion: 6, Status: whalereinv1.OnlineStatus_received,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+			ClientLeaseUntil: &lease, ClientLeaseState: store.ClientLeaseLive,
+			Stamp: &store.GrantStamp{ResultLimitBytes: 1 << 20},
+		}); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+	}
+	due, err := data.ClaimDueRequests(ctx, now, 4, time.Second)
+	if err != nil || len(due) != 1 || due[0].RequestID != "live" {
+		t.Fatalf("claim admitted an elapsed lease before sweep: %v, requests %+v", err, due)
+	}
+}
+
 func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "access.db")

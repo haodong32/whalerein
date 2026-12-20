@@ -67,7 +67,7 @@ func (s *Server) PublishMessage(ctx context.Context, message ServerMessage) erro
 	if parsed.Kind == ChannelHost && parsed.Verb == VerbRequest {
 		waitCtx, cancel := context.WithTimeout(ctx, s.publishTimeout())
 		defer cancel()
-		if !s.PublishAcknowledged(waitCtx, message.Channel, message.Body, message.Correlation, message.Deadline, message.ErrorCode) {
+		if !s.PublishHostRequestAcknowledged(waitCtx, message.Channel, message.Body, message.Correlation, message.Deadline, message.ErrorCode) {
 			return fmt.Errorf("publish message: %w", ErrPublishNotAcknowledged)
 		}
 		return nil
@@ -99,7 +99,7 @@ func (s *Server) PublishRequest(ctx context.Context, hostID string, request *wha
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, s.publishTimeout())
 	defer cancel()
-	if !s.PublishAcknowledged(waitCtx, HostRequestChannel(hostID), payload, "", time.Time{}, 0) {
+	if !s.PublishHostRequestAcknowledged(waitCtx, HostRequestChannel(hostID), payload, "", time.Time{}, 0) {
 		return fmt.Errorf("publish host request: %w", ErrPublishNotAcknowledged)
 	}
 	return nil

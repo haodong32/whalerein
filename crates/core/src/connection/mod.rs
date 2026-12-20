@@ -26,8 +26,8 @@ use tokio::task::JoinHandle;
 use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
 
 use crate::access::{
-    AccessError, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, Recycle,
-    RequestLaneClient, RequestLaneSlot, WsConnectionEvent, WsSettings,
+    AccessError, AccessErrorKind, DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply,
+    Recycle, RequestLaneClient, RequestLaneSlot, WsConnectionEvent, WsSettings,
 };
 use crate::api::{Cancellation, CoreError, CoreResult};
 use crate::diagnostics::journal::Diagnostics;
@@ -504,7 +504,8 @@ impl HostConnection {
     ) -> Result<RequestLaneClient, AccessError> {
         let mut changes = self.subscribe_state();
         loop {
-            let state = changes.borrow_and_update().state;
+            let snapshot = changes.borrow_and_update().clone();
+            let state = snapshot.state;
             if state == ConnectionState::Connected {
                 if let Some(lane) = self.request_lane.get().filter(RequestLaneClient::is_ready) {
                     return Ok(lane);
@@ -513,7 +514,7 @@ impl HostConnection {
                 state,
                 ConnectionState::Offline | ConnectionState::Disconnected | ConnectionState::Revoked
             ) {
-                return Err(AccessError::transport("the host request lane is not ready"));
+                return Err(terminal_lane_error(snapshot.code.as_deref()));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -524,7 +525,7 @@ impl HostConnection {
             match tokio::time::timeout(remaining, changes.changed()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
-                    return Err(AccessError::transport("the host request lane is not ready"))
+                    return Err(terminal_lane_error(self.snapshot().code.as_deref()));
                 }
                 Err(_) => {
                     return Err(AccessError::wait_timeout(
@@ -1065,9 +1066,50 @@ fn terminal_error(code: Option<&str>) -> CoreError {
         Some("unauthorized" | "forbidden") => CoreError::Unauthorized,
         Some("revoked") => CoreError::Revoked,
         Some("not_paired") => CoreError::NotPaired,
+        // Access closes a revoked session/device with 4403, which Core
+        // classifies as `AuthorityClosed`; only its stable code string travels
+        // in the snapshot. Reconstruct a terminal authority closure instead of
+        // degrading it to a retryable `Unavailable`.
+        Some("authority_closed") => CoreError::AuthorityClosed("authority_closed".into()),
         Some("protocol_version_incompatible") => CoreError::ProtocolIncompatible,
         Some(code) => CoreError::Unavailable(code.to_owned()),
         None => CoreError::Unavailable("host connection is not running".into()),
+    }
+}
+
+/// Preserve an authoritative terminal connection reason on the request-lane
+/// path. `wait_ready` already reports these through `CoreError`; commands must
+/// not flatten them into a retryable "lane not ready" transport error, which
+/// would retry a rejected credential and report a generic outage.
+fn terminal_lane_error(code: Option<&str>) -> AccessError {
+    use whalerein_proto::ErrorCode;
+    let (status, wire, message) = match code {
+        Some("unauthorized") => (401, ErrorCode::Unauthorized, "host connection unauthorized"),
+        Some("forbidden") => (403, ErrorCode::Forbidden, "host connection forbidden"),
+        Some("revoked") => (403, ErrorCode::Forbidden, "host connection revoked"),
+        Some("not_paired") => (403, ErrorCode::Forbidden, "host connection is not paired"),
+        Some("authority_closed") => (
+            403,
+            ErrorCode::Forbidden,
+            "host connection authority closed",
+        ),
+        Some("protocol_version_incompatible") => (
+            400,
+            ErrorCode::ProtocolVersionIncompatible,
+            "host connection protocol version is incompatible",
+        ),
+        Some(other) => (503, ErrorCode::Unavailable, other),
+        None => return AccessError::transport("the host request lane is not ready"),
+    };
+    AccessError {
+        kind: AccessErrorKind::Http,
+        status: Some(status),
+        code: Some(wire),
+        message: message.to_owned(),
+        reason: String::new(),
+        meter: None,
+        reset_at: None,
+        retry_after_ms: None,
     }
 }
 

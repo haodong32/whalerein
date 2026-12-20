@@ -60,7 +60,7 @@ def test_native_interrupt_keeps_queued_delivery(rust_scenario, rust_paired_devic
 
 @pytest.mark.capture_delivery_replay
 def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_paired_device, rust_session_id):
-    """A consumed native request identity and its confirmed Host receipt remain stable after restart."""
+    """A duplicate command under a new request identity is rejected, never re-executed, and recovers by command id."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     with held_native_queue(scenario, device, session, "synthetic queue") as (native, [queued]):
         command = queued["rpcId"]
@@ -86,9 +86,9 @@ def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_pair
     assert committed_occurrences() == [occurrence]
     assert journal_receipt() == receipt
     status, replay = scenario.delivery_replay.replay(command)
-    assert status in (200, 202) and replay["commandId"] == command
+    assert status == 403, replay
+    assert replay["requestId"] and replay["commandId"] == command
     recovered = device.call("operation", "recover", command)["receipt"]
     assert recovered["command_id"] == recovered["delivery_id"] == command
     assert committed_occurrences() == [occurrence]
     assert scenario.model.calls == 2
-

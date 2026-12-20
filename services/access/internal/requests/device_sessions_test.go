@@ -28,9 +28,9 @@ func (m *managedRequestFixture) PublishDuringDeviceSession(_ context.Context, _ 
 	return publish()
 }
 
-// A revoked session cannot publish queued work. A reauthorized caller
-// receives a retained outcome or an unknown status and an exact cancel is sent.
-func TestManagedRequestFencePreservesOutcomeAndCancellation(t *testing.T) {
+// A revoked session cannot publish queued work; the outcome becomes unknown,
+// the caller still recovers it, and no cancellation notice is published.
+func TestManagedRequestFencePreservesUncertainOutcomeWithoutCancel(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	sessions := &managedRequestFixture{}
@@ -56,8 +56,8 @@ func TestManagedRequestFencePreservesOutcomeAndCancellation(t *testing.T) {
 		recovered.Status != whalereinv1.OnlineStatus_unknown || recovered.CommandID != "command" {
 		t.Fatalf("uncertain execution not preserved: %+v %v", recovered, err)
 	}
-	if len(f.relay.presence) != 0 {
-		t.Fatalf("expiry must not publish a cancel notice: %v", f.relay.presence)
+	if len(f.relay.notices) != 0 {
+		t.Fatalf("expiry must not publish a cancel notice: %v", f.relay.notices)
 	}
 	row.Status = whalereinv1.OnlineStatus_succeeded
 	f.store.rows[row.RequestID] = row

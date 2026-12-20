@@ -110,15 +110,15 @@ func TestOutboundFramesHonorTheConfiguredMaxFrame(t *testing.T) {
 // fast instead of waiting out the full publish timeout.
 func TestExpiredAckWaiterFailsFast(t *testing.T) {
 	server, url := newBoundedTestServer(t, MaxFrameSize)
-	socket := dial(t, url, "device-token")
+	socket := dial(t, url, "host:h:host-credential")
+	defer socket.CloseNow()
 	waitConnections(t, server, 1)
-	writeFrame(t, socket, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
-	_ = readFrame(t, socket, TypeAck)
-
+	// Hosts auto-subscribe to their fixed request lane; the expired frame is
+	// queued on that lane and its waiter pruned without waiting for the timeout.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	if server.PublishAcknowledged(ctx, "host/h/device/d/event", []byte("body"), "corr",
+	if server.PublishHostRequestAcknowledged(ctx, HostRequestChannel("h"), []byte("body"), "corr",
 		time.Now().Add(-time.Minute), 0) {
 		t.Fatal("an expired reliable publish reported success")
 	}

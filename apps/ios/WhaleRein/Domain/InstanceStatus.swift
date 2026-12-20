@@ -1,10 +1,8 @@
-// Typed selected-instance status and the read-only Cloud session identity used
-// by Settings account sections.
+// Typed selected-instance status used by Settings account sections.
 //
-// These values mirror Core's `status` contract and the locally retained Cloud
-// session identity. They never carry credentials, tokens or account secrets;
-// presentation depends only on this domain boundary so the fixture and live
-// adapters can supply the same typed states.
+// These values mirror Core's `status` contract. They never carry credentials,
+// tokens or account secrets; presentation depends only on this domain boundary
+// so the fixture and live adapters can supply the same typed states.
 
 import Foundation
 
@@ -42,15 +40,13 @@ struct InstanceStatus: Equatable, Sendable {
     let dataDir: String
 }
 
-/// Core-backed status, default Host and Cloud session identity for one
-/// instance. `RecoverableSessionService` forwards these once construction
-/// succeeds; an unavailable service keeps them typed failures.
+/// Core-backed status and default Host for one instance; an unavailable
+/// service keeps them typed failures.
 @MainActor
 protocol InstanceStatusService: AnyObject {
     func instanceStatus() async throws -> InstanceStatus
     func defaultHost() async throws -> String?
     func selectDefaultHost(hostId: String) async throws
-    func currentCloudSessionId() async throws -> String?
 }
 
 /// Localized labels for typed status values. Keeping the mapping in the domain

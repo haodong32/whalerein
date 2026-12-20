@@ -15,6 +15,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -365,6 +366,139 @@ func TestCloseQueuesAndReconcilesThroughInventory(t *testing.T) {
 	}
 }
 
+func pendingPayload(t *testing.T, message proto.Message) []byte {
+	t.Helper()
+	raw, err := protojson.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// A queued attach for generation G must not be retried after the Host closed
+// the same generation. Otherwise a failed Close can re-open the route while
+// the Host is already gone, and the pending state disagrees with the durable
+// close row (which upserts the same Host key). The attach starts in the durable
+// queue and is restored through the real restart path.
+func TestFailedCloseSupersedesQueuedAttachForSameGeneration(t *testing.T) {
+	_, private, noise, enrollment := fixture(t)
+	now := time.Now().UTC()
+	attachCalls := 0
+	client := &fakeControl{
+		onAttach: func(*whalereinv1.HostRouteAttach) error {
+			attachCalls++
+			return nil
+		},
+		onClose: func(*whalereinv1.HostRouteClose) error {
+			return errors.New("available")
+		},
+	}
+	pending := &pendingFake{routes: []store.PendingRoute{{
+		HostID: "host", Kind: store.PendingAttach, Generation: 3,
+		Payload: pendingPayload(t, &whalereinv1.HostRouteAttach{
+			HostId: "host", WorkspaceId: "workspace", NodeId: "node-a", Incarnation: "inc-1",
+			Generation: 3, SummaryReceivedAtUnixMs: now.UnixMilli(),
+		}),
+	}}}
+	service := &Service{
+		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
+		NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now },
+		Pending: pending,
+	}
+	if err := service.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ready := readyProof(private, noise, now)
+	markClosing(ready, private)
+	if err := service.Close(context.Background(), "host", ready); err == nil {
+		t.Fatal("close unexpectedly succeeded")
+	}
+	if count := service.PendingCount(); count != 1 {
+		t.Fatalf("pending work after failed close = %d, want only the queued close", count)
+	}
+	if len(pending.routes) != 1 || pending.routes[0].Kind != store.PendingClose || pending.routes[0].Generation != 3 {
+		t.Fatalf("durable pending after failed close = %#v, want close generation 3", pending.routes)
+	}
+	if err := service.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if attachCalls != 0 {
+		t.Fatalf("stale attach was retried after the Host closed: %d calls", attachCalls)
+	}
+	if len(client.inventories) != 1 || len(client.inventories[0].GetRoutes()) != 1 {
+		t.Fatalf("inventory after failed close = %#v", client.inventories)
+	}
+	route := client.inventories[0].GetRoutes()[0]
+	if route.GetGeneration() != 3 || route.GetState() != whalereinv1.RouteState_ROUTE_CLOSED {
+		t.Fatalf("inventoried route = %#v", route)
+	}
+}
+
+// A newer queued attach must supersede an older durable close both in memory
+// and in the one-row-per-Host pending store, so Reconcile never replays the
+// stale terminal route and a restart loads only the attach.
+func TestQueuedAttachSupersedesOlderDurableClose(t *testing.T) {
+	_, private, noise, enrollment := fixture(t)
+	now := time.Now().UTC()
+	failAttach := true
+	client := &fakeControl{
+		onAttach: func(*whalereinv1.HostRouteAttach) error {
+			if failAttach {
+				return errors.New("unavailable")
+			}
+			return nil
+		},
+	}
+	pending := &pendingFake{routes: []store.PendingRoute{{
+		HostID: "host", Kind: store.PendingClose, Generation: 2,
+		Payload: pendingPayload(t, &whalereinv1.HostRoute{
+			HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 2,
+			State: whalereinv1.RouteState_ROUTE_CLOSED, UpdatedAtUnixMs: now.UnixMilli(),
+		}),
+	}}}
+	service := &Service{
+		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
+		NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }, Pending: pending,
+	}
+	if err := service.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err == nil {
+		t.Fatal("attach unexpectedly succeeded")
+	}
+	if count := service.PendingCount(); count != 1 {
+		t.Fatalf("pending work after attach superseded close = %d, want only the attach", count)
+	}
+	if len(pending.routes) != 1 || pending.routes[0].Kind != store.PendingAttach || pending.routes[0].Generation != 3 {
+		t.Fatalf("durable pending after attach = %#v, want attach generation 3", pending.routes)
+	}
+
+	failAttach = false
+	restored := &Service{
+		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
+		NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }, Pending: pending,
+	}
+	if err := restored.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.inventories) != 0 {
+		t.Fatalf("stale close was replayed through inventory: %#v", client.inventories)
+	}
+	if len(client.attaches) == 0 {
+		t.Fatal("restored attach was not retried")
+	}
+	last := client.attaches[len(client.attaches)-1]
+	if last.GetGeneration() != 3 {
+		t.Fatalf("restored attach generation = %d, want 3", last.GetGeneration())
+	}
+	if len(pending.routes) != 0 || restored.PendingCount() != 0 {
+		t.Fatalf("pending remained after restored attach: count=%d durable=%#v", restored.PendingCount(), pending.routes)
+	}
+}
+
 func TestReconcileHandlesEmptyAndFailedInventory(t *testing.T) {
 	if err := (&Service{}).Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -443,7 +577,19 @@ type pendingFake struct {
 }
 
 func (p *pendingFake) SavePendingRoute(_ context.Context, route store.PendingRoute) error {
-	p.routes = append(p.routes, route)
+	// Mirror the durable store's one-row-per-Host upsert so a superseding
+	// attach/close is visible in the persisted state the restart path loads.
+	replaced := false
+	for index := range p.routes {
+		if p.routes[index].HostID == route.HostID {
+			p.routes[index] = route
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		p.routes = append(p.routes, route)
+	}
 	return nil
 }
 func (p *pendingFake) DeletePendingRoute(_ context.Context, hostID string, generation uint64) error {

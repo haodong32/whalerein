@@ -957,7 +957,10 @@ func TestOverlappingDeviceReconnectDoesNotEmitSpuriousOffline(t *testing.T) {
 	}
 }
 
-func TestPublishAcknowledgedFailsFastWhenPeerCloses(t *testing.T) {
+// A close before ACK is not proof that no replacement Host will arrive: the
+// same Host may reconnect and ACK inside the publish context. With no
+// replacement, the wait ends at the context deadline rather than failing fast.
+func TestPublishHostRequestAcknowledgedWaitsOutContextWhenPeerClosesWithoutReplacement(t *testing.T) {
 	fixture := newAuthFixture()
 	server := newTestServer(t, fixture)
 	httpServer := httptest.NewServer(server.Handler())
@@ -967,19 +970,19 @@ func TestPublishAcknowledgedFailsFastWhenPeerCloses(t *testing.T) {
 	host := dial(t, wsURL, "host:h:host-credential")
 	waitConnections(t, server, 1)
 
-	// Close the host shortly after publishAcknowledged starts waiting on ACK.
+	// Close the host shortly after publishHostRequestAcknowledged starts waiting on ACK.
 	go func() {
 		time.Sleep(30 * time.Millisecond)
 		_ = host.CloseNow()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if server.Registry().publishAcknowledged(ctx, HostRequestChannel("h"), []byte("payload"), "corr", time.Time{}, 0) {
-		t.Fatal("expected publishAcknowledged to fail when host closes before ACK")
+	if server.Registry().publishHostRequestAcknowledged(ctx, HostRequestChannel("h"), []byte("payload"), "corr", time.Time{}, 0) {
+		t.Fatal("expected publishHostRequestAcknowledged to fail when host closes before ACK")
 	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("publishAcknowledged took %v instead of failing fast on disconnect", elapsed)
+	if elapsed := time.Since(start); elapsed < 200*time.Millisecond {
+		t.Fatalf("publishHostRequestAcknowledged returned after %v; a closed socket was treated as a final failure", elapsed)
 	}
 }
