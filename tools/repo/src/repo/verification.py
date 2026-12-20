@@ -70,8 +70,10 @@ class RunContext:
     def remaining(self) -> float:
         return _remaining(self.deadline)
 
-    def run(self, runner, argv, cwd, *, quiet=True, **options):
-        result = runner.run(argv, cwd, timeout=self.remaining(), quiet=quiet, **options)
+    def run(self, runner, argv, cwd, *, quiet=True, timeout=None, **options):
+        budget = self.remaining()
+        limit = budget if timeout is None else min(timeout, budget)
+        result = runner.run(argv, cwd, timeout=limit, quiet=quiet, **options)
         if result.returncode == 130:
             raise KeyboardInterrupt
         if result.missing:

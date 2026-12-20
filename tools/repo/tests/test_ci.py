@@ -3,6 +3,7 @@
 import fnmatch
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -208,9 +209,12 @@ def test_ios_bindings_job_pins_the_primary_lane():
 
 def test_ios_binding_fingerprint_inputs_are_selected_by_the_planner():
     """Every tracked XCFramework input must invalidate or select the iOS build."""
+    from repo.runners import ios
+
     text = (ROOT / "apps/ios/scripts/prepare-bindings.py").read_text(encoding="utf-8")
     block = text.split("INPUTS = (", 1)[1].split(")", 1)[0]
     entries = re.findall(r'"([^"]+)"', block)
+    assert tuple(entries) == ios.BINDING_INPUTS
     assert "crates/cloud-account" in entries
     assert "contracts/client-environment/catalog.json" in entries
     for entry in entries:
@@ -221,6 +225,11 @@ def test_ios_binding_fingerprint_inputs_are_selected_by_the_planner():
         assert ci.ios_build_selected(ROOT, [sample]) or ci.ios_bindings_selected(ROOT, [sample]), (
             entry
         )
+    printed = subprocess.check_output(
+        [sys.executable, str(ROOT / "apps/ios/scripts/prepare-bindings.py"), "--print-inputs-hash"],
+        text=True,
+    ).strip()
+    assert printed == ios._binding_fingerprint(ROOT)
 
 
 def test_node_packages_measure_browser_coverage_when_src_runs_in_chromium():
@@ -305,10 +314,13 @@ def test_ios_pull_requests_split_the_app_plan_from_the_bindings_build():
         False,
     )
     assert ci.ios_changes(ROOT, "pull_request", "opened", "", "", ["apps/ios/README.md"]) == (
-        True,
+        False,
         False,
         False,
     )
+    assert ci.ios_release_scan_selected(["apps/ios/WhaleReinTests/AppRuntimeTests.swift"]) is False
+    assert ci.ios_release_scan_selected([app_path]) is True
+    assert ci.ios_release_scan_selected([]) is True
     assert ci.ios_changes(
         ROOT, "pull_request", "synchronize", "", "", ["crates/core/src/api.rs"]
     ) == (

@@ -25,9 +25,11 @@ PLIST = {"TestConfigurations": [{"TestTargets": [{"EnvironmentVariables": {"EXIS
 
 
 class Xcode:
-    def __init__(self, fault, *, names=("checkConnection()",)):
+    def __init__(self, fault, *, names=("checkConnection()",), device_state="Booted"):
         self.fault = fault
         self.names = names
+        self.device_state = device_state
+        self.boot_checks = 0
         self.executed = None
         self.commands = []
         self.seen_contract = None
@@ -48,12 +50,25 @@ class Xcode:
                                 "isAvailable": True,
                                 "name": "iPhone 17",
                                 "udid": DEVICE,
-                                "state": "Booted",
+                                "state": self.device_state,
                             }
                         ]
                     }
                 }
             )
+        if args[:3] == ("xcrun", "simctl", "bootstatus"):
+            if self.fault == "boot-fail":
+                return self.result(code=1)
+            return self.result()
+        if args[:3] == ("xcrun", "simctl", "spawn"):
+            self.boot_checks += 1
+            if self.fault == "boot-retry" and self.boot_checks == 1:
+                return self.result(code=1)
+            if self.fault == "boot-fail":
+                return self.result(code=1)
+            return self.result()
+        if args[:3] == ("xcrun", "simctl", "shutdown"):
+            return self.result()
         if args[0] == "rsync":
             shutil.copytree(args[-2], args[-1], dirs_exist_ok=True)
             Path(args[-1]).chmod(0o755)
@@ -80,8 +95,9 @@ class Xcode:
             app.mkdir(parents=True, exist_ok=True)
             (app / "WhaleRein").write_bytes(b"test binary")
             (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "WhaleRein"}))
+            scheme = args[args.index("-scheme") + 1]
             plan = args[args.index("-testPlan") + 1]
-            (products / f"WhaleRein_{plan}_device.xctestrun").write_bytes(plistlib.dumps(PLIST))
+            (products / f"{scheme}_{plan}_device.xctestrun").write_bytes(plistlib.dumps(PLIST))
             return self.result()
         if args[0] == "cp":
             shutil.copytree(args[-2], args[-1])
@@ -171,7 +187,10 @@ class Xcode:
                             "result": "Passed",
                             "nodeIdentifierURL": f"test://com.apple.xcode/WhaleRein/{case.removesuffix('()')}",
                         }
-                        for case in self.executed
+                        for case in (
+                            self.executed
+                            or [f"WhaleReinTests/TinyTests/{name}" for name in self.names]
+                        )
                     ],
                 }
             )
@@ -302,3 +321,51 @@ def test_ios_listing_collects_before_starting_fixture(checkout, tmp_path):
     assert result.exit_code == 0
     assert report["scopes"][0]["tests"] == [{"id": CASE, "status": "todo"}]
     assert not any("-resultBundlePath" in args or "up" in args for args in xcode.commands)
+
+
+def test_ios_unit_uses_unit_scheme_and_boots_shutdown_simulator_after_compile(checkout, tmp_path):
+    xcode = Xcode(None, device_state="Shutdown")
+    output = tmp_path / "unit"
+    result = ios.run_ios(
+        xcode,
+        checkout,
+        "ios-unit",
+        output=output,
+        simulator=DEVICE,
+    )
+    assert result.exit_code == 0
+    build_idx = next(
+        i for i, cmd in enumerate(xcode.commands) if cmd[:2] == ("xcodebuild", "build-for-testing")
+    )
+    boot_idx = next(
+        i for i, cmd in enumerate(xcode.commands) if cmd[:3] == ("xcrun", "simctl", "bootstatus")
+    )
+    assert boot_idx > build_idx
+    build_cmd = xcode.commands[build_idx]
+    assert build_cmd[build_cmd.index("-scheme") + 1] == "WhaleReinTests"
+    assert "-clonedSourcePackagesDirPath" in build_cmd
+
+
+def test_ios_simulator_boot_retries_and_reports_failure(checkout, tmp_path):
+    retry_xcode = Xcode("boot-retry", device_state="Shutdown")
+    ok = ios.run_ios(
+        retry_xcode,
+        checkout,
+        "ios-unit",
+        output=tmp_path / "retry",
+        simulator=DEVICE,
+    )
+    assert ok.exit_code == 0
+    assert any(cmd[:3] == ("xcrun", "simctl", "shutdown") for cmd in retry_xcode.commands)
+
+    fail_xcode = Xcode("boot-fail", device_state="Shutdown")
+    bad = ios.run_ios(
+        fail_xcode,
+        checkout,
+        "ios-unit",
+        output=tmp_path / "fail",
+        simulator=DEVICE,
+    )
+    assert bad.exit_code == 1
+    verification = json.loads((tmp_path / "fail" / "report.json").read_text())["verification"]
+    assert verification["error_code"] == "simulator-boot-failed"

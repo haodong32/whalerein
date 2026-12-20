@@ -41,12 +41,17 @@ fi
 
 BUILD_LOG="${DERIVED}/release-scan-build.log"
 mkdir -p "${DERIVED}"
+SPM_ARGS=()
+if [[ -n "${SPM_DIR:-}" ]]; then
+  SPM_ARGS=(-clonedSourcePackagesDirPath "${SPM_DIR}")
+fi
 if ! xcodebuild \
   -project "${IOS_DIR}/WhaleRein.xcodeproj" \
   -scheme WhaleRein \
   -configuration Release \
   -destination "${DESTINATION}" \
   -derivedDataPath "${DERIVED}" \
+  "${SPM_ARGS[@]}" \
   ARCHS=arm64 \
   build >"${BUILD_LOG}" 2>&1; then
   tail -n 120 "${BUILD_LOG}" >&2

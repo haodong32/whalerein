@@ -21,6 +21,27 @@ from ..verification import Invocation, VerificationError, run_suite
 PROJECT_GENERATOR = ("bash", "apps/ios/scripts/generate-project.sh")
 
 PLANS = {"ios-unit": "Unit", "ios-ui": "UI", "ios-ui-smoke": "UI", "ios-integration": "Integration"}
+SCHEMES = {
+    "ios-unit": "WhaleReinTests",
+    "ios-ui": "WhaleRein",
+    "ios-ui-smoke": "WhaleRein",
+    "ios-integration": "WhaleRein",
+}
+# Kept in sync with apps/ios/scripts/prepare-bindings.py:INPUTS by test_ci.py.
+BINDING_INPUTS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo",
+    "contracts/client-environment/catalog.json",
+    "crates/cloud-account",
+    "crates/core",
+    "crates/crypto",
+    "crates/endpoint",
+    "crates/stream-markdown-core",
+    "proto",
+    "apps/ios/scripts/build-catalyst-slice.sh",
+)
 FAST_TEST_COUNT = re.compile(r"(?:Executed|Test run with) (\d+) tests?")
 SMOKE_CASES = {
     "ScenarioSmokeUITests/testIdleReadyScenarioLaunchesIntoConversation",
@@ -251,7 +272,47 @@ def _build_workspace(ctx, runner, root):
                     mode = (original.stat().st_mode & 0o777) | 0o200
                     if copy.stat().st_mode & 0o777 != mode:
                         copy.chmod(mode)
-        yield mirror, workspace / "derived-data"
+        yield mirror, workspace / "derived-data", workspace / "source-packages"
+
+
+def _binding_fingerprint(source: Path) -> str:
+    digest = hashlib.sha256()
+    for relative in BINDING_INPUTS:
+        path = source / relative
+        files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        for file in files:
+            if file.is_file():
+                digest.update(os.fsencode(file.relative_to(source)) + b"\0")
+                digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _ensure_simulator_booted(ctx, runner, root, device) -> None:
+    if device.get("state") == "Booted":
+        return
+    udid = device["udid"]
+    with ctx.phase("simulator-boot"):
+        boot = ctx.run(runner, ["xcrun", "simctl", "bootstatus", udid, "-b"], root, timeout=240)
+        ready = (
+            boot.ok
+            and ctx.run(
+                runner, ["xcrun", "simctl", "spawn", udid, "launchctl", "list"], root, timeout=60
+            ).ok
+        )
+        if not ready:
+            ctx.run(runner, ["xcrun", "simctl", "shutdown", udid], root, timeout=60)
+            boot = ctx.run(runner, ["xcrun", "simctl", "bootstatus", udid, "-b"], root, timeout=240)
+            ready = (
+                boot.ok
+                and ctx.run(
+                    runner,
+                    ["xcrun", "simctl", "spawn", udid, "launchctl", "list"],
+                    root,
+                    timeout=60,
+                ).ok
+            )
+            if not ready:
+                raise VerificationError("simulator-boot-failed")
 
 
 def _digest(path):
@@ -274,9 +335,11 @@ def _product_digests(products):
     return identities
 
 
-def _build(ctx, runner, root, captured, plan, destination):
-    with _build_workspace(ctx, runner, root) as (source, derived):
+def _build(ctx, runner, root, captured, target, plan, destination):
+    scheme = SCHEMES[target]
+    with _build_workspace(ctx, runner, root) as (source, derived, spm_packages):
         ios = source / "apps" / "ios"
+        binding_source = _binding_fingerprint(source)
         with ctx.phase("compilation"):
             generation = ctx.run(runner, PROJECT_GENERATOR, source)
             if not generation.ok:
@@ -289,26 +352,28 @@ def _build(ctx, runner, root, captured, plan, destination):
                     "-project",
                     str(ios / "WhaleRein.xcodeproj"),
                     "-scheme",
-                    "WhaleRein",
+                    scheme,
                     "-destination",
                     destination,
                     "-testPlan",
                     plan,
                     "-derivedDataPath",
                     str(derived),
+                    "-clonedSourcePackagesDirPath",
+                    str(spm_packages),
                 ],
                 source,
-                env={"WHALEREIN_MOBILE_SOURCE": captured.fingerprint},
+                env={"WHALEREIN_MOBILE_SOURCE": binding_source},
             )
             if not result.ok:
                 raise VerificationError("xcode-build-failed")
             revision = (ios / "Vendor" / "revision.txt").read_text().strip()
             ctx.record_artifact("mobile-bindings", revision)
-            if not revision.startswith(f"source:{captured.fingerprint} "):
+            if not revision.startswith(f"source:{binding_source} "):
                 raise VerificationError("mobile-bindings-identity-mismatch")
         with ctx.phase("artifact-publication"):
             products = derived / "Build" / "Products"
-            runs = list(products.glob(f"WhaleRein_{plan}_*.xctestrun"))
+            runs = list(products.glob(f"{scheme}_{plan}_*.xctestrun"))
             if len(runs) != 1:
                 raise VerificationError("ambiguous-xctestrun")
             published = ctx.run_directory / "products"
@@ -351,7 +416,8 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
         with ctx.phase("lock-wait"):
             _lease(ctx, udid)
     destination = f"platform=iOS Simulator,id={udid}"
-    pristine, revision = _build(ctx, runner, root, captured, plan, destination)
+    pristine, revision = _build(ctx, runner, root, captured, target, plan, destination)
+    _ensure_simulator_booted(ctx, runner, root, device)
     source = captured.root
     command = [
         "xcodebuild",

@@ -146,8 +146,24 @@ jobs:
       - name: Install protoc for the bindings build
         run: brew install protobuf
 
+      - name: Compute binding inputs hash
+        id: binding-key
+        run: |
+          set -euo pipefail
+          xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+          echo "xcode-build=${xcode_build}" >> "$GITHUB_OUTPUT"
+          echo "hash=$(python3 apps/ios/scripts/prepare-bindings.py --print-inputs-hash)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore iOS XCFramework cache
+        id: xcframework-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .data/ios-build/source/apps/ios/Vendor
+          key: ios-xcframework-xcode${{ env.XCODE_VERSION }}-${{ steps.binding-key.outputs.xcode-build }}-${{ steps.binding-key.outputs.hash }}
+
       - name: Restore Rust simulator build cache
         id: rust-cache
+        if: steps.xcframework-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -157,28 +173,22 @@ jobs:
           # No revision in the key: the job restores the same target directory
           # and lets Cargo rebuild what changed, instead of uploading a fresh
           # multi-gigabyte cache on every revision.
-          key: rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: rust-ios-sim-v2-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            rust-ios-sim-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
+            rust-ios-sim-v2-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Restore SwiftPM package cache
+        id: spm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .data/ios-build/source-packages
+          key: ios-spm-${{ hashFiles('apps/ios/project.yml') }}
 
       - name: Select an available iPhone simulator
         id: simulator
         uses: ./.github/actions/select-ios-simulator
         with:
           ios-major: ${{ matrix.ios_major }}
-
-      - name: Boot the iPhone simulator
-        timeout-minutes: 8
-        env:
-          SIMULATOR: ${{ steps.simulator.outputs.udid }}
-        run: |
-          set -euo pipefail
-          if ! xcrun simctl bootstatus "$SIMULATOR" -b ||
-             ! xcrun simctl spawn "$SIMULATOR" launchctl list >/dev/null; then
-            xcrun simctl shutdown "$SIMULATOR" || true
-            xcrun simctl bootstatus "$SIMULATOR" -b
-            xcrun simctl spawn "$SIMULATOR" launchctl list >/dev/null
-          fi
 
       - name: Run native test selection
         shell: bash
@@ -193,8 +203,15 @@ jobs:
           fi
           ./repo test "${args[@]}"
 
+      - name: Save iOS XCFramework cache
+        if: steps.xcframework-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .data/ios-build/source/apps/ios/Vendor
+          key: ${{ steps.xcframework-cache.outputs.cache-primary-key }}
+
       - name: Save Rust simulator build cache
-        if: ${{ matrix.target == 'ios-unit' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        if: ${{ matrix.target == 'ios-unit' && steps.xcframework-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -203,11 +220,19 @@ jobs:
             .data/ios-build/source/target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
+      - name: Save SwiftPM package cache
+        if: steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .data/ios-build/source-packages
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
       - name: Scan the Release product for the debug surface
-        if: matrix.name == 'unit'
+        if: matrix.name == 'unit' && matrix.release_scan
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
           DERIVED_DATA: .data/ios-release-scan
+          SPM_DIR: .data/ios-build/source-packages
         run: |
           set -euo pipefail
           # `repo test` builds the bindings in its mirrored source tree; use
@@ -220,7 +245,7 @@ jobs:
             "$scan_root/scripts/release-surface-scan.sh"
 
       - name: Verify the build-channel contract
-        if: matrix.name == 'unit'
+        if: matrix.name == 'unit' && matrix.release_scan
         run: |
           set -euo pipefail
           # The channel contract is a build-settings check, so it runs against
@@ -291,10 +316,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/aarch64-apple-ios-sim
-            target/release
-          key: rust-ios-bindings-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+            target/debug
+          key: rust-ios-bindings-v2-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            rust-ios-bindings-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
+            rust-ios-bindings-v2-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build the simulator XCFramework
         env:
@@ -313,7 +338,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/aarch64-apple-ios-sim
-            target/release
+            target/debug
           key: ${{ steps.bindings-cache.outputs.cache-primary-key }}
 
   integration:
