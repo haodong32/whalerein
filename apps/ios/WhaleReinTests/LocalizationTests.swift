@@ -131,6 +131,40 @@ struct LocalizationTests {
         )
     }
 
+    @Test("Host connection failure codes map to actionable reauth errors")
+    func connectionErrorCodeMapping() {
+        let expected: [(String, L10nKey)] = [
+            ("revoked", .errorRevoked),
+            ("unauthorized", .errorUnauthorized),
+            ("authority_closed", .errorUnauthorized),
+            ("forbidden", .errorUnauthorized),
+            ("not_paired", .errorNotPaired),
+            ("quota_exhausted", .errorQuotaExhausted),
+            ("protocol_version_incompatible", .errorProtocolIncompatible),
+            ("unmapped_failure", .errorUnavailable),
+            ("", .errorUnavailable)
+        ]
+        for (code, key) in expected {
+            #expect(
+                L10nKey.hostConnectionErrorKey(for: code) == key,
+                "\(code) mapped to \(L10nKey.hostConnectionErrorKey(for: code))"
+            )
+            #expect(
+                L10nKey.hostConnectionErrorKey(for: code.uppercased()) == key,
+                "\(code) uppercase must map identically"
+            )
+        }
+        // Both connection surfaces flow through the same code mapping.
+        #expect(
+            L10nKey.connectionKey(for: .unavailable("authority_closed"))
+                == .errorUnauthorized
+        )
+        #expect(
+            HostConnectionStatus(state: "unavailable", code: "forbidden").presenceKey
+                == .errorUnauthorized
+        )
+    }
+
     @Test("every error code maps to a localized message")
     func errorLabels() {
         for code in AppErrorCode.allCases {

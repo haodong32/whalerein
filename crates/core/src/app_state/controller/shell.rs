@@ -386,12 +386,21 @@ impl AppController {
     /// A successful read may still settle into the retained signed-out review
     /// state, while its failure belongs only to the signed-in account that
     /// issued the read, so the two results carry different account scopes.
-    fn begin_cloud_read(&self, cloud_scope: &str) -> (ScopeToken, ScopeToken) {
+    fn begin_cloud_read(&self, cloud_scope: &str) -> AppResult<(ScopeToken, ScopeToken)> {
         self.shared.mutate_mut(|state| {
+            // A pure signed-out shell has no account to read or revoke for.
+            // A retained pending-sign-out review state keeps its review scope:
+            // revoking the remaining app sessions there is intentional, and an
+            // in-flight per-account read may still settle into that review.
+            if state.shell.cloud_account_key().is_none()
+                && state.shell.cloud_review_account_key().is_none()
+            {
+                return Err(AppError::new(ErrorCode::Unauthorized));
+            }
             let success = state.account_scope(AccountScope::ReadOrReview);
             let failure = state.account_scope(AccountScope::SignedIn);
             state.mutate_cloud(|cloud| cloud.begin(cloud_scope));
-            (success, failure)
+            Ok((success, failure))
         })
     }
 
@@ -641,7 +650,7 @@ impl AppController {
 
     pub(super) async fn cloud_account_sessions(&self) -> AppResult<()> {
         let (token, failure_token) =
-            self.begin_cloud_read(crate::app_state::stores::cloud::SCOPE_SESSIONS);
+            self.begin_cloud_read(crate::app_state::stores::cloud::SCOPE_SESSIONS)?;
         match self.shared.backend.cloud_account_sessions().await {
             Ok(sessions) => {
                 self.shared.commit(&token, |state| {
@@ -673,7 +682,7 @@ impl AppController {
             }
         }
         let (token, failure_token) =
-            self.begin_cloud_read(crate::app_state::stores::cloud::SCOPE_REVOKE);
+            self.begin_cloud_read(crate::app_state::stores::cloud::SCOPE_REVOKE)?;
         let result = match session_id {
             Some(session_id) => self.shared.backend.cloud_revoke_session(session_id).await,
             None => self.shared.backend.cloud_revoke_all_sessions().await,
@@ -703,12 +712,21 @@ impl AppController {
     }
 
     pub(super) async fn cloud_directory(&self) -> AppResult<()> {
-        let (token, failure_token, read_token) = self.shared.mutate_mut(|state| {
-            let success = state.account_scope(AccountScope::ReadOrReview);
-            let failure = state.account_scope(AccountScope::SignedIn);
-            let read = state.mutate_cloud(|cloud| cloud.begin_directory_read());
-            (success, failure, read)
-        });
+        let (token, failure_token, read_token) =
+            self.shared.mutate_mut(|state| -> AppResult<_> {
+                // A read started while signed in may settle into that
+                // account's retained review state, but a signed-out shell has
+                // no account to read a directory for. Reject before I/O so a
+                // signed-out refresh cannot silently succeed against stale
+                // retained rows.
+                if state.shell.cloud_account_key().is_none() {
+                    return Err(AppError::new(ErrorCode::Unauthorized));
+                }
+                let success = state.account_scope(AccountScope::ReadOrReview);
+                let failure = state.account_scope(AccountScope::SignedIn);
+                let read = state.mutate_cloud(|cloud| cloud.begin_directory_read());
+                Ok((success, failure, read))
+            })?;
         match self.shared.backend.cloud_directory().await {
             Ok(hosts) => {
                 self.shared.commit(&token, |state| {
@@ -753,6 +771,12 @@ impl AppController {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
+            // Connecting a Host is a signed-in Cloud operation. Reject a
+            // signed-out/review shell before I/O instead of letting the
+            // signed-in result fence swallow the backend denial.
+            if state.shell.cloud_account_key().is_none() {
+                return Err(AppError::new(ErrorCode::Unauthorized));
+            }
             let in_directory = state
                 .shell
                 .snapshot()

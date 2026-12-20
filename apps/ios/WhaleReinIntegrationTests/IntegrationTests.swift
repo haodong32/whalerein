@@ -53,21 +53,18 @@ struct StackControl {
     let token: String
 
     func freshInvitation() async throws -> String {
-        let data = try await post("/control/invitation")
+        let data = try await get("/v1/invitation?refresh=1")
         let decoded = try JSONDecoder().decode(InvitationResponse.self, from: data)
-        return decoded.uri
+        return decoded.data.invitationURI
     }
 
-    func resetFixture() async throws {
-        _ = try await post("/control/reset")
-    }
-
-    private func post(_ path: String) async throws -> Data {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))))
-        request.httpMethod = "POST"
+    private func get(_ path: String) async throws -> Data {
+        guard let url = URL(string: path, relativeTo: baseURL) else {
+            throw StackUnavailable(reason: "invalid control path")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data("{}".utf8)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw StackUnavailable(reason: "control \(path) failed")
@@ -76,7 +73,15 @@ struct StackControl {
     }
 
     private struct InvitationResponse: Decodable {
-        let uri: String
+        struct Payload: Decodable {
+            let invitationURI: String
+
+            enum CodingKeys: String, CodingKey {
+                case invitationURI = "invitation_uri"
+            }
+        }
+
+        let data: Payload
     }
 }
 
@@ -148,7 +153,6 @@ final class IntegrationTests: XCTestCase {
         let env = try environment()
         let live = try await LiveCase(environment: env)
         defer { live.cleanup() }
-        try await live.control.resetFixture()
         try await live.pairFreshInvitation()
 
         await live.bridge.loadSessions(hostId: env.hostId)
@@ -156,6 +160,12 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(live.bridge.sessionRows.contains(where: { $0.sessionId == env.sessionId }))
 
         await live.bridge.openConversation(hostId: env.hostId, sessionId: env.sessionId, title: "Integration")
+        // Opening dispatches the command; the live watch snapshot that marks the
+        // conversation ready arrives asynchronously after the open returns.
+        for _ in 0..<100 {
+            if live.bridge.conversation?.status == .ready { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
         XCTAssertEqual(live.bridge.conversation?.status, .ready)
     }
 

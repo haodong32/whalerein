@@ -94,17 +94,6 @@ final class FakeCloudAccountService: CloudAccountService {
     var hostsGateEnabled = false
     private(set) var hostsRequestCount = 0
     var hostsError: Error?
-    var sessions: [CloudAccountSession] = []
-    var sessionsError: Error?
-    var revokeState: CloudAccountSessionState = .revoked
-    var revokeAllState: CloudAccountSessionState?
-    var revokeError: Error?
-    var revokeGateEnabled = false
-    private(set) var revokeRequestCount = 0
-    private(set) var revokedSessionIds: [String] = []
-    private(set) var revokeAllCount = 0
-    var sessionsGateEnabled = false
-    private(set) var sessionsRequestCount = 0
     private(set) var connectHostIds: [String] = []
     var onConnectCloud: ((String) -> Void)?
 
@@ -118,13 +107,9 @@ final class FakeCloudAccountService: CloudAccountService {
     private var pendingAuthStart: Result<CloudAuthAttempt, Error>?
     private var hostsContinuations: [CheckedContinuation<[CloudDirectoryHost], Error>] = []
     private var hostsStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
-    private var sessionsContinuation: CheckedContinuation<[CloudAccountSession], Error>?
-    private var sessionsStartedContinuation: CheckedContinuation<Void, Never>?
     private var signOutContinuation: CheckedContinuation<Void, Error>?
     private var pendingSignOut: Result<Void, Error>?
     private var signOutStartWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
-    private var revokeContinuation: CheckedContinuation<CloudAccountSessionState, Error>?
-    private var pendingRevokeSessionId: String?
 
     func cloudAuthStart() async throws -> CloudAuthAttempt {
         authStartRequestCount += 1
@@ -271,67 +256,6 @@ final class FakeCloudAccountService: CloudAccountService {
         } else {
             pendingSignOut = result
         }
-    }
-
-    func cloudAccountSessions() async throws -> [CloudAccountSession] {
-        if let sessionsError { throw sessionsError }
-        sessionsRequestCount += 1
-        if sessionsGateEnabled {
-            if let waiter = sessionsStartedContinuation {
-                sessionsStartedContinuation = nil
-                waiter.resume()
-            }
-            return try await withCheckedThrowingContinuation { continuation in
-                sessionsContinuation = continuation
-            }
-        }
-        return sessions
-    }
-
-    func waitForSessionsStart() async {
-        if sessionsRequestCount > 0 { return }
-        await withCheckedContinuation { continuation in
-            if sessionsRequestCount > 0 {
-                continuation.resume()
-            } else {
-                sessionsStartedContinuation = continuation
-            }
-        }
-    }
-
-    func releaseSessions() {
-        let continuation = sessionsContinuation
-        sessionsContinuation = nil
-        continuation?.resume(returning: sessions)
-    }
-
-    func cloudRevokeSession(id: String) async throws -> CloudAccountSessionState {
-        revokeRequestCount += 1
-        if let revokeError { throw revokeError }
-        if revokeGateEnabled {
-            pendingRevokeSessionId = id
-            return try await withCheckedThrowingContinuation { continuation in
-                revokeContinuation = continuation
-            }
-        }
-        revokedSessionIds.append(id)
-        return revokeState
-    }
-
-    func releaseRevoke(state: CloudAccountSessionState? = nil) {
-        if let id = pendingRevokeSessionId {
-            pendingRevokeSessionId = nil
-            revokedSessionIds.append(id)
-        }
-        let continuation = revokeContinuation
-        revokeContinuation = nil
-        continuation?.resume(returning: state ?? revokeState)
-    }
-
-    func cloudRevokeAllSessions() async throws -> CloudAccountSessionState {
-        if let revokeError { throw revokeError }
-        revokeAllCount += 1
-        return revokeAllState ?? revokeState
     }
 
     func cloudHosts() async throws -> [CloudDirectoryHost] {

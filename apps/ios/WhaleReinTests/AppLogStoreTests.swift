@@ -167,6 +167,61 @@ final class AppLogStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
     }
 
+    func testExportSnapshotIsOwnerOnlyProtectedAndExcludedFromBackup() async throws {
+        let logs = directory.appendingPathComponent("protected-log", isDirectory: true)
+        let exportDirectory = directory.appendingPathComponent("protected-export", isDirectory: true)
+        let store = AppLogStore(directory: logs, exportDirectory: exportDirectory)
+        store.append(makeRecord("protected"))
+        store.flush()
+
+        let exported = try await store.exportSnapshot()
+        let fileAttributes = try FileManager.default.attributesOfItem(atPath: exported.path)
+        let directoryAttributes = try FileManager.default.attributesOfItem(
+            atPath: exportDirectory.path
+        )
+        XCTAssertEqual(
+            (fileAttributes[.posixPermissions] as? NSNumber)?.intValue,
+            0o600,
+            "exported snapshot must be owner-only"
+        )
+        XCTAssertEqual(
+            (directoryAttributes[.posixPermissions] as? NSNumber)?.intValue,
+            0o700,
+            "export staging directory must be owner-only"
+        )
+        #if os(iOS)
+        XCTAssertTrue(
+            AppLogStore.exportFileWritingOptions.contains(.completeFileProtection),
+            "export helper must request complete file protection"
+        )
+        #endif
+        // Simulator does not report file-protection attributes back; verify
+        // the applied protection on a real device.
+        #if os(iOS) && !targetEnvironment(simulator)
+        XCTAssertEqual(
+            fileAttributes[.protectionKey] as? FileProtectionType,
+            .complete,
+            "exported snapshot must have complete file protection"
+        )
+        XCTAssertEqual(
+            directoryAttributes[.protectionKey] as? FileProtectionType,
+            .complete,
+            "export staging directory must have complete file protection"
+        )
+        #endif
+        XCTAssertEqual(
+            try exported.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup,
+            true,
+            "exported snapshot must be excluded from backup"
+        )
+        XCTAssertEqual(
+            try exportDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+                .isExcludedFromBackup,
+            true,
+            "export staging directory must be excluded from backup"
+        )
+    }
+
     func testResetDeletesBothSegments() async throws {
         let bounds = AppLogStore.Bounds(segmentBytes: 512)
         let store = AppLogStore(directory: directory, bounds: bounds)

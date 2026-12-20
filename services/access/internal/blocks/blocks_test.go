@@ -106,12 +106,12 @@ func (f *fakeBlockGate) ReplaceBlocks(devices, sessions map[string]time.Time) {
 	f.snapshots = append(f.snapshots, fakeBlockSnapshot{devices: devCopy, sessions: sessCopy})
 }
 
-func (f *fakeBlockGate) KickDevice(deviceID string) int {
+func (f *fakeBlockGate) KickQuotaDevice(deviceID string) int {
 	f.kicks = append(f.kicks, "device:"+deviceID)
 	return 1
 }
 
-func (f *fakeBlockGate) KickSession(sessionID string) int {
+func (f *fakeBlockGate) KickQuotaSession(sessionID string) int {
 	f.kicks = append(f.kicks, "session:"+sessionID)
 	return 1
 }

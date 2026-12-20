@@ -484,6 +484,26 @@ test('models use modelController.catalog on DSH 0.3+ and omit catalog methods wh
   withoutCatalog.close()
 })
 
+test('model catalog falls back when older DSH refuses uninjected modelController access', async () => {
+  const selection = { provider: 'provider-v2', model: 'model-v2', reasoningEffort: 'medium' }
+  const sessionController = {
+    modelCatalog: async () => ({ default: selection, groups: [], failures: [] }),
+    projections: async () => ({ kind: 'sequenced', values: { modelSelection: { lastUsed: selection, next: selection } } }),
+  }
+  const api = createSessions({
+    get(key) {
+      if (key === 'modelController') {
+        throw new Error('cannot get property "modelController" without inject')
+      }
+      return key === 'sessionController' ? sessionController : undefined
+    },
+  })
+  const result = await api.methods['model.list']({}, client())
+  assert.equal(result.default_selection.provider, selection.provider)
+  assert.equal(result.default_selection.model, selection.model)
+  api.close()
+})
+
 test('queue operations serialize by session and enforce a version before native mutation', async () => {
   const { call, session, state, trace } = makeFixture()
   const { version } = await call('queue.read', session)

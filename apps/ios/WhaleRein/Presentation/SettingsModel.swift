@@ -104,6 +104,12 @@ final class SettingsModel {
     private let bridge: AppStateBridge?
     private let appLog: AppLog
     var onDeviceReset: () -> Void
+    /// Staged files from superseded exports that arrived while a newer
+    /// preparation was still in flight. They are removed once the newer
+    /// preparation settles and its own staging path is known, so a shared
+    /// path is never deleted from under the active export.
+    @ObservationIgnored
+    private var pendingLateExportURLs: Set<URL> = []
     #if DEBUG
     var logExportOverride: (() async throws -> URL)?
     #endif
@@ -180,8 +186,10 @@ final class SettingsModel {
         }
         if let url = exported {
             state.logExport = .ready(id: id, url: url)
+            discardSupersededLateExports(keeping: url)
         } else {
             state.logExport = .failed(id)
+            discardSupersededLateExports(keeping: nil)
         }
     }
 
@@ -219,18 +227,27 @@ final class SettingsModel {
     }
 
     private func discardLateLogExport(_ url: URL) {
-        // A newer export has active ownership of the staging area. Do not
-        // delete the offered file, and do not race a preparation whose result
-        // may share this path in a test/alternate exporter.
         switch state.logExport {
         case .ready(_, let currentURL) where currentURL == url:
             return
         case .preparing:
+            // The newer preparation's staging path is not known yet; defer
+            // removal until it settles so a shared path is preserved.
+            pendingLateExportURLs.insert(url)
             return
         case .idle, .failed, .ready:
             break
         }
         try? FileManager.default.removeItem(at: url)
+        discardSupersededLateExports(keeping: state.logExport.fileURL)
+    }
+
+    private func discardSupersededLateExports(keeping current: URL?) {
+        let pending = pendingLateExportURLs
+        pendingLateExportURLs.removeAll()
+        for url in pending where url != current {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func perform(_ action: SettingsAction) async {

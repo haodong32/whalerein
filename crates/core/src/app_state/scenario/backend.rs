@@ -20,6 +20,10 @@ pub struct ScenarioBackend {
     removed_hosts: Mutex<Vec<String>>,
     identity_reset: std::sync::atomic::AtomicBool,
     diagnostics_cleared: std::sync::atomic::AtomicBool,
+    /// Number of Host-level (not session) model-catalog reads the controller
+    /// issued. Used by tests to tell a real Host catalog projection from a
+    /// silently ignored action.
+    host_catalog_reads: std::sync::atomic::AtomicUsize,
     /// Child sessions minted by create/fork, so a follow-up details read
     /// resolves the identity the Host confirmed.
     created_sessions: Mutex<HashMap<String, SessionSummary>>,
@@ -164,6 +168,7 @@ impl ScenarioBackend {
             removed_hosts: Mutex::new(Vec::new()),
             identity_reset: std::sync::atomic::AtomicBool::new(false),
             diagnostics_cleared: std::sync::atomic::AtomicBool::new(false),
+            host_catalog_reads: std::sync::atomic::AtomicUsize::new(0),
             created_sessions: Mutex::new(HashMap::new()),
             recovered_operations: Mutex::new(HashMap::new()),
         }
@@ -200,6 +205,12 @@ impl ScenarioBackend {
 
     pub fn scenario(&self) -> &Scenario {
         &self.scenario
+    }
+
+    /// Number of Host-level model-catalog reads issued through this backend.
+    pub fn host_catalog_reads(&self) -> usize {
+        self.host_catalog_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn key_id(key: &SessionKey) -> String {
@@ -822,6 +833,8 @@ impl CoreBackend for ScenarioBackend {
         _host_id: &str,
         _instance_id: Option<&str>,
     ) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
+        self.host_catalog_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let catalog = self.scenario.catalog.clone();
         Box::pin(async move { Ok(catalog) })
     }

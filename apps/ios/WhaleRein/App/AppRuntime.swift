@@ -256,11 +256,6 @@ final class AppRuntime {
             guard let self, self.activationGeneration == generation else { return }
             self.cloudDidSignOut()
         }
-        accountSettings?.onSignedOut = { [weak self] pending in
-            guard let self, self.activationGeneration == generation else { return }
-            self.cloudSignIn?.markSignedOutLocally(pending: pending)
-            self.cloudDidSignOut()
-        }
         bridge?.onAccessStateChanged = { [weak self] access in
             guard let self, self.activationGeneration == generation else { return }
             self.applyCoreAccess(access)

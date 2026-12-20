@@ -76,6 +76,30 @@ struct MathRendererTests {
         #expect(renderer.cachedImageCount() == 2)
     }
 
+    @Test("the formula cache is bounded and evicts the least recently used entry", .enabled(if: SwiftMathRenderer.isAvailable))
+    func boundedCacheEvictsLeastRecentlyUsed() {
+        let renderer = SwiftMathRenderer(cacheLimit: 2)
+        #expect(renderer.inlineImage(for: "a^2", fontSize: 17) != nil)
+        #expect(renderer.inlineImage(for: "b^2", fontSize: 17) != nil)
+        #expect(renderer.cachedImageCount() == 2)
+        #expect(renderer.renderCount() == 2)
+
+        // Touch "a" so "b" becomes the least recently used entry.
+        _ = renderer.inlineImage(for: "a^2", fontSize: 17)
+        #expect(renderer.renderCount() == 2)
+
+        #expect(renderer.inlineImage(for: "c^2", fontSize: 17) != nil)
+        #expect(renderer.cachedImageCount() == 2)
+        #expect(renderer.renderCount() == 3)
+
+        // The touched entry survives; the evicted one must typeset again.
+        _ = renderer.inlineImage(for: "a^2", fontSize: 17)
+        #expect(renderer.renderCount() == 3)
+        _ = renderer.inlineImage(for: "b^2", fontSize: 17)
+        #expect(renderer.renderCount() == 4)
+        #expect(renderer.cachedImageCount() == 2)
+    }
+
     @Test("the block entry point renders and carries the LaTeX accessibility label", .enabled(if: SwiftMathRenderer.isAvailable))
     func blockImageRendering() {
         let renderer = SwiftMathRenderer()

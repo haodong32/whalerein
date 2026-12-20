@@ -491,9 +491,23 @@ func (s *Store) ExpireClientLeases(ctx context.Context, limit int) ([]Request, e
 	return out, nil
 }
 
-// ClaimDueRequests leases due pending rows with. The
-// transaction commits before the caller publishes; the lease is pushed out so
-// a crashed publisher is retried after expiry.
+// clientLeaseLivePredicate is the one SQL definition that keeps forwarding
+// behind a live exact-request lease. Claim, requeue and the publish-time
+// recheck (ClientLeaseLiveAt) use the same rule; RenewClientLease's admission
+// check mirrors the same NULL-or-future predicate at the database clock.
+const clientLeaseLivePredicate = "(client_lease_until IS NULL OR client_lease_until > ?1)"
+
+// ClientLeaseLiveAt reports whether a row's client lease still permits
+// forwarding at now. A NULL lease is a historical/internal row and stays
+// forwardable. This mirrors clientLeaseLivePredicate for the worker's final
+// publish-time recheck.
+func ClientLeaseLiveAt(until *time.Time, now time.Time) bool {
+	return until == nil || until.After(now)
+}
+
+// ClaimDueRequests leases due pending rows. The transaction commits before the
+// caller publishes; the lease is pushed out so a crashed publisher is retried
+// after expiry.
 func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]Request, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -502,6 +516,7 @@ func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, 
 		WITH due AS (
 			SELECT request_id FROM requests
 			WHERE status = 'received' AND forward_state = 'pending' AND forward_after <= ?1 AND expires_at > ?1
+			  AND ` + clientLeaseLivePredicate + `
 			ORDER BY forward_after
 			LIMIT ?2
 		)
@@ -541,7 +556,8 @@ func (s *Store) RequeueDuePublished(ctx context.Context, now time.Time, maxAttem
 		  AND forward_state = 'published'
 		  AND published_once
 		  AND forward_after <= ?2
-		  AND (forward_attempts < ?3 OR kind = 5) AND expires_at > ?1`, now, now, maxAttempts)
+		  AND (forward_attempts < ?3 OR kind = 5) AND expires_at > ?1
+		  AND `+clientLeaseLivePredicate, now, now, maxAttempts)
 	if err != nil {
 		return 0, fmt.Errorf("requeue published requests: %w", err)
 	}
@@ -661,16 +677,6 @@ func buildStatusPredicate(transitions map[whalereinv1.OnlineStatus][]whalereinv1
 		parts = append(parts, fmt.Sprintf("(status = '%s' AND ?4 IN (%s))", StatusName(from), strings.Join(quoted, ",")))
 	}
 	return strings.Join(parts, " OR ")
-}
-
-// statusTransitionAllowed reports the matrix decision for tests and diagnostics.
-func statusTransitionAllowed(from, to whalereinv1.OnlineStatus) bool {
-	for _, allowed := range statusTransitions[from] {
-		if allowed == to {
-			return true
-		}
-	}
-	return false
 }
 
 // ApplyHostResult conditionally updates the same request row. The WHERE clause

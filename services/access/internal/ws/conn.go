@@ -91,6 +91,11 @@ type Conn struct {
 	permitMu       sync.Mutex
 	permitExpiry   atomic.Int64
 	reauthInFlight atomic.Int64
+	// presenceDeferred is set when the connection registers with an already
+	// expired permit. The connection stays available for the in-band REAUTH
+	// grace, but online presence is published only after a refresh extends the
+	// permit instead of racing the 4401 close.
+	presenceDeferred atomic.Bool
 
 	// fence is the registry fence epoch this connection last proved. Registry
 	// subscription compares it under the registry lock.
@@ -194,8 +199,12 @@ func (c *Conn) publisher() Publisher {
 // run owns the connection until it closes. The caller has already completed
 // the handshake and registered the principal.
 func (c *Conn) run() {
+	expired := c.permitExpiry.Load() > 0 && c.permitExpiry.Load() <= time.Now().UnixMilli()
+	c.presenceDeferred.Store(expired)
 	if c.server.registry.add(c) {
-		c.server.registry.publishPresence(c.principal, true)
+		if !expired {
+			c.server.registry.publishPresence(c.principal, true)
+		}
 	}
 	c.socket.SetReadLimit(int64(c.server.config.MaxFrame))
 	go c.writeLoop()
@@ -352,7 +361,10 @@ func (c *Conn) handle(frame Frame) bool {
 			return false
 		}
 		if c.server.Blocked(c.principal) {
-			c.closeWith(ClosePolicyViolation, "principal is blocked")
+			// A quota block is retryable cost protection, not a policy
+			// violation. Closing with 4410 keeps the pairing and grants and
+			// tells Core to back off and reconnect after the reset.
+			c.closeWith(CloseQuotaExceeded, "quota_exhausted")
 			return false
 		}
 		// Keep the refresh and the expiry decision mutually exclusive. The
@@ -361,6 +373,9 @@ func (c *Conn) handle(frame Frame) bool {
 		c.permitExpiry.Store(refreshed.ExpiresAt.UnixMilli())
 		c.permitMu.Unlock()
 		c.invalidateAuth()
+		if c.presenceDeferred.CompareAndSwap(true, false) {
+			c.server.registry.publishPresence(c.principal, true)
+		}
 	case TypeDeliver:
 		c.closeWith(int(websocket.StatusProtocolError), "deliver is server-to-client only")
 		return false

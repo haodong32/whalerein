@@ -306,17 +306,18 @@ async fn cancelling_an_active_wait_reports_it() {
 }
 
 #[tokio::test]
-async fn host_catalog_load_preserves_the_active_conversation_scope() {
-    let (controller, _) = scenario_controller("conversation.idle-ready");
-    let session = SessionRef::new("host-local", "session-idle");
+async fn host_catalog_load_projects_the_host_catalog_without_an_active_conversation() {
+    let (controller, backend) = scenario_controller("management.model-picker");
     controller
-        .dispatch(AppAction::LoadSessionModel {
-            session: session.clone(),
-        })
+        .dispatch(AppAction::CloseConversation)
         .await
-        .expect("session model");
-    assert!(all(&controller).session_management.session.is_some());
-    assert!(all(&controller).session_management.session_model.is_some());
+        .expect("close");
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management.session, None,
+        "closing the open conversation must release the management session scope"
+    );
+    assert_eq!(management.host_id, "host-local");
 
     controller
         .dispatch(AppAction::LoadHostModelCatalog {
@@ -326,12 +327,99 @@ async fn host_catalog_load_preserves_the_active_conversation_scope() {
         .await
         .expect("host catalog");
     let management = all(&controller).session_management;
-    assert_eq!(management.host_id, "host-local");
     assert_eq!(
-        management.session,
-        Some(session),
-        "a Host catalog read must not displace the open conversation"
+        backend.host_catalog_reads(),
+        1,
+        "a Host catalog load with no open conversation must reach the backend"
     );
+    assert_eq!(management.host_id, "host-local");
+    assert_eq!(management.session, None);
+    assert_eq!(management.catalog_status, LoadStatus::Ready);
+    assert_eq!(
+        management
+            .catalog
+            .expect("host catalog projected")
+            .providers[0]
+            .id,
+        "openai"
+    );
+}
+
+#[tokio::test]
+async fn closing_a_conversation_releases_the_management_scope_for_host_catalog() {
+    let (controller, backend) = scenario_controller("management.model-picker");
+    let session = SessionRef::new("host-local", "session-models");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    assert_eq!(
+        all(&controller).session_management.session,
+        Some(session.clone())
+    );
+
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    let closed = all(&controller);
+    assert_eq!(closed.conversation.session, None);
+    assert_eq!(
+        closed.session_management.session, None,
+        "CloseConversation must release the session-management scope"
+    );
+    assert_eq!(closed.session_management.host_id, "host-local");
+
+    controller
+        .dispatch(AppAction::LoadHostModelCatalog {
+            host_id: "host-local".to_owned(),
+            instance_id: None,
+        })
+        .await
+        .expect("host catalog");
+    assert_eq!(backend.host_catalog_reads(), 1);
+    let management = all(&controller).session_management;
+    assert_eq!(management.session, None);
+    assert_eq!(management.host_id, "host-local");
+    assert_eq!(management.catalog_status, LoadStatus::Ready);
+    assert!(management.catalog.is_some());
+}
+
+#[tokio::test]
+async fn active_conversation_keeps_its_session_catalog_scope() {
+    let (controller, backend) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await
+        .expect("session model");
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: session.clone(),
+        })
+        .await
+        .expect("session catalog");
+    let active = all(&controller).session_management;
+    assert_eq!(active.session, Some(session.clone()));
+    assert_eq!(active.catalog_status, LoadStatus::Ready);
+    assert!(active.session_model.is_some());
+
+    // A Host catalog load while a conversation is open must not replace the
+    // active session projection with a Host-only one.
+    controller
+        .dispatch(AppAction::LoadHostModelCatalog {
+            host_id: "host-local".to_owned(),
+            instance_id: None,
+        })
+        .await
+        .expect("host catalog");
+    assert_eq!(backend.host_catalog_reads(), 0);
+    let management = all(&controller).session_management;
+    assert_eq!(management.session, Some(session));
     assert!(management.session_model.is_some());
 }
 
@@ -3083,6 +3171,196 @@ async fn connecting_a_host_absent_from_the_cloud_directory_rejects_without_backe
 }
 
 #[tokio::test]
+async fn a_signed_out_cloud_directory_refresh_requires_sign_in() {
+    let mut backend = BarrierBackend::new();
+    backend.cloud_sign_out_confirmed = false;
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-a".into(),
+        display_name: "Host A".into(),
+        ..Default::default()
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("pending sign out");
+    assert!(shell(&controller).cloud.account.is_none());
+
+    let before = backend
+        .cloud_dir_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let error = controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect_err("a signed-out directory refresh must require sign-in");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(
+        backend
+            .cloud_dir_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "a signed-out directory refresh must not reach the backend"
+    );
+}
+
+#[tokio::test]
+async fn connecting_a_host_in_a_pending_sign_out_review_rejects_without_backend_io() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_sign_out_confirmed = false;
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_dir_hold_first = true;
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-a".into(),
+        display_name: "Host A".into(),
+        enrolled: true,
+        ..Default::default()
+    }]);
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: Some("connect-a".into()),
+        host_id: "host-a".into(),
+        device_id: "device-a".into(),
+        fingerprint: "ab".repeat(32),
+    });
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("pending sign out");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    // A directory read started while signed in may settle into the retained
+    // review state of the same account after a pending sign-out.
+    let reviewing = shell(&controller).cloud;
+    assert!(reviewing.account.is_none());
+    assert!(reviewing.logout_pending);
+    assert_eq!(
+        reviewing
+            .directory
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["host-a"]
+    );
+
+    let error = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-a".into(),
+        })
+        .await
+        .expect_err("a signed-out review directory cannot connect a Host");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(
+        backend
+            .cloud_connect_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a signed-out connect must reject before backend I/O"
+    );
+}
+
+#[tokio::test]
+async fn a_signed_out_cloud_account_sessions_refresh_requires_sign_in() {
+    let mut backend = BarrierBackend::new();
+    backend.cloud_sign_out_confirmed = true;
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    assert!(shell(&controller).cloud.account.is_none());
+    assert!(!shell(&controller).cloud.logout_pending);
+
+    let error = controller
+        .dispatch(AppAction::CloudAccountSessions)
+        .await
+        .expect_err("a signed-out app-session listing must require sign-in");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(
+        backend
+            .cloud_sessions_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a signed-out listing must reject before backend I/O"
+    );
+}
+
+#[tokio::test]
+async fn a_signed_out_cloud_revoke_session_requires_sign_in() {
+    let mut backend = BarrierBackend::new();
+    backend.cloud_sign_out_confirmed = true;
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    assert!(shell(&controller).cloud.account.is_none());
+    assert!(!shell(&controller).cloud.logout_pending);
+
+    let error = controller
+        .dispatch(AppAction::CloudRevokeSession {
+            session_id: "session-other".into(),
+        })
+        .await
+        .expect_err("a signed-out app-session revocation must require sign-in");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(
+        backend
+            .cloud_revoke_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a signed-out revocation must reject before backend I/O"
+    );
+}
+
+#[tokio::test]
 async fn a_connect_refresh_cannot_be_overwritten_by_an_older_directory_failure() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -3791,6 +4069,186 @@ async fn revoked_action_projects_shell_access_and_returns_error() {
 }
 
 #[tokio::test]
+async fn a_device_revoked_authority_failure_projects_access_revoked() {
+    // Cloud `device_revoked` (and old-Cloud unscoped `scope_revoked`) maps to
+    // the global `CoreError::Revoked` on the command path. The controller must
+    // keep returning that error and project it as AccessState::Revoked.
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            send_revoked: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(shell(&controller).access, AccessState::None);
+
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("a revoked authority must keep returning its error");
+    assert_eq!(error.code, ErrorCode::Revoked);
+    assert_eq!(shell(&controller).access, AccessState::Revoked);
+}
+
+#[tokio::test]
+async fn a_host_scoped_revocation_keeps_sibling_hosts_usable() {
+    // Cloud `scope_revoked` with `scope: "host"` maps to the non-global
+    // `CoreError::HostRejected`. Only the addressed Host grant is denied:
+    // the shell must not enter the global revoked state, and a sibling Host
+    // must remain selectable.
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        hosts: vec![
+            crate::api::HostInfo {
+                host_id: "host-a".into(),
+                display_name: "Host A".into(),
+                online: true,
+                ..crate::api::HostInfo::default()
+            },
+            crate::api::HostInfo {
+                host_id: "host-b".into(),
+                display_name: "Host B".into(),
+                online: true,
+                ..crate::api::HostInfo::default()
+            },
+        ],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    backend.send_failure = SendFailure::HostRejected;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    assert_eq!(shell(&controller).hosts.len(), 2);
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-a", "session-a"),
+        })
+        .await
+        .expect("open host-a conversation");
+    let send = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: "hello".to_owned(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let error = send
+        .await
+        .expect("join send")
+        .expect_err("a host-scoped rejection must keep returning its error");
+    assert_eq!(error.code, ErrorCode::HostRejected);
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::None,
+        "a host-scoped rejection must not set global AccessState::Revoked"
+    );
+    assert_eq!(
+        shell(&controller).hosts.len(),
+        2,
+        "sibling Hosts must remain in the shell"
+    );
+
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-b".into()),
+        })
+        .await
+        .expect("sibling Host remains selectable");
+    assert_eq!(shell(&controller).active_host.as_deref(), Some("host-b"));
+}
+
+#[tokio::test]
+async fn a_session_scoped_rejection_requires_reauth_without_global_revocation() {
+    // Cloud `scope_revoked` with `scope: "session"` maps to
+    // `CoreError::AuthenticationRequired`. The shell must offer re-auth while
+    // keeping the Device identity and sibling Hosts intact, not enter the
+    // global `AccessState::Revoked` state.
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        hosts: vec![
+            crate::api::HostInfo {
+                host_id: "host-a".into(),
+                display_name: "Host A".into(),
+                online: true,
+                ..crate::api::HostInfo::default()
+            },
+            crate::api::HostInfo {
+                host_id: "host-b".into(),
+                display_name: "Host B".into(),
+                online: true,
+                ..crate::api::HostInfo::default()
+            },
+        ],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    backend.send_failure = SendFailure::AuthenticationRequired;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    assert_eq!(shell(&controller).hosts.len(), 2);
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-a", "session-a"),
+        })
+        .await
+        .expect("open host-a conversation");
+    let send = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: "hello".to_owned(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let error = send
+        .await
+        .expect("join send")
+        .expect_err("a session-scoped rejection must keep returning its error");
+    assert_eq!(error.code, ErrorCode::AuthenticationRequired);
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::None,
+        "session re-auth must not set global AccessState::Revoked"
+    );
+    assert_eq!(
+        shell(&controller).hosts.len(),
+        2,
+        "the Device identity and sibling Hosts must remain"
+    );
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-b".into()),
+        })
+        .await
+        .expect("sibling Host remains selectable");
+    assert_eq!(shell(&controller).active_host.as_deref(), Some("host-b"));
+}
+
+#[tokio::test]
 async fn protocol_incompatible_action_projects_upgrade_required() {
     let controller = scenario_controller_with_behavior(
         "conversation.idle-ready",
@@ -4241,6 +4699,8 @@ enum SendFailure {
     Error,
     Timeout,
     Quota,
+    HostRejected,
+    AuthenticationRequired,
 }
 
 struct BarrierBackend {
@@ -4283,6 +4743,8 @@ struct BarrierBackend {
     cloud_connect_release: Option<Arc<tokio::sync::Notify>>,
     cloud_connect: Option<crate::app_state::snapshot::CloudConnectOutcome>,
     cloud_connect_calls: std::sync::atomic::AtomicUsize,
+    cloud_sessions_calls: std::sync::atomic::AtomicUsize,
+    cloud_revoke_calls: std::sync::atomic::AtomicUsize,
     cloud_auth_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_auth_release: Option<Arc<tokio::sync::Notify>>,
     cloud_signout_entered: Option<Arc<tokio::sync::Notify>>,
@@ -4377,6 +4839,8 @@ impl BarrierBackend {
             cloud_connect_release: None,
             cloud_connect: None,
             cloud_connect_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_sessions_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_revoke_calls: std::sync::atomic::AtomicUsize::new(0),
             cloud_auth_entered: None,
             cloud_auth_release: None,
             cloud_signout_entered: None,
@@ -4601,6 +5065,31 @@ impl CoreBackend for BarrierBackend {
             }
             outcome.ok_or(crate::api::CoreError::Unsupported)
         })
+    }
+    fn cloud_account_sessions(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::app_state::snapshot::CloudAccountSessionInfo>>,
+    > {
+        self.cloud_sessions_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn cloud_revoke_session(
+        &self,
+        _session_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
+        self.cloud_revoke_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("revoked".to_owned()) })
+    }
+    fn cloud_revoke_all_sessions(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
+        self.cloud_revoke_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("revoked".to_owned()) })
     }
     fn cloud_directory(
         &self,
@@ -4947,6 +5436,10 @@ impl CoreBackend for BarrierBackend {
                         reset_at: None,
                         retry_after_ms: Some(1_000),
                     });
+                }
+                SendFailure::HostRejected => return Err(crate::api::CoreError::HostRejected),
+                SendFailure::AuthenticationRequired => {
+                    return Err(crate::api::CoreError::AuthenticationRequired);
                 }
             }
             Ok(crate::api::CommandHandle {
@@ -5692,6 +6185,61 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     assert_eq!(retained.kind, "fork");
     assert_eq!(retained.host_id, "host-a");
     assert_eq!(retained.session_id, "child-of-session-1");
+}
+
+#[tokio::test]
+async fn a_late_create_result_does_not_insert_a_row_after_identity_reset() {
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host-a"));
+    backend.sessions = Some(crate::api::SessionList {
+        sessions: Vec::new(),
+        source: "remote".into(),
+        complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: Vec::new(),
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+
+    let create = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::CreateSession {
+                    host_id: "host-a".into(),
+                    request: crate::app_state::snapshot::SessionCreateRequest::default(),
+                })
+                .await
+        })
+    };
+    backend.create_entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetLocalDevice)
+        .await
+        .expect("reset identity");
+    // The new scope has the same Host id loaded before the old create returns.
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-a".into(),
+        })
+        .await
+        .expect("load sessions for the new scope");
+    backend.create_release.notify_one();
+    create
+        .await
+        .expect("join create")
+        .expect("a fenced create result is still acknowledged");
+
+    let rows = all(&controller).session_list.rows;
+    assert!(
+        rows.iter().all(|row| row.session_id != "created-on-host-a"),
+        "a create started before identity reset must not insert a row into the new scope: {rows:?}"
+    );
+    let mgmt = all(&controller).session_management;
+    assert!(mgmt.create.session_id.is_none());
+    assert!(mgmt.retained_mutation.is_none());
 }
 
 #[tokio::test]

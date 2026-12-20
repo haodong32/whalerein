@@ -439,10 +439,10 @@ export function projectPairingInfo(raw: unknown): PairingInfo {
   const value = (raw ?? {}) as Record<string, unknown>;
   const expires = Number(value.expiresAtUnixMs);
   return {
-    invitation:
-      typeof value.invitation === 'string'
-        ? value.invitation.replace(/\s+/g, '').slice(0, 512)
-        : '',
+    // Core accepts pairing URIs up to 8192 bytes and Access percent-encodes the
+    // Host id, so a valid invitation can legitimately exceed 512 characters.
+    // Pass it through unchanged; a local cap corrupts the QR and copyable link.
+    invitation: typeof value.invitation === 'string' ? value.invitation.replace(/\s+/g, '') : '',
     fingerprint: safeText(value.fingerprint, 64),
     expiresAtUnixMs: Number.isFinite(expires) && expires > 0 ? Math.trunc(expires) : null
   };

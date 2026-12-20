@@ -111,8 +111,11 @@ func decodeRequest(t *testing.T, message ws.ServerMessage) *whalereinv1.HostRequ
 
 func successResult(t *testing.T, requestID, grantID string, value []byte) *whalereinv1.HostResult {
 	t.Helper()
+	// Core accepts a SelfStatus only when active != (revoked_at > 0); an active
+	// grant is the common valid state and keeps the fixture realistic.
 	body, err := proto.Marshal(&whalereinv1.SelfStatus{
 		GrantId: grantID, Challenge: value, HandshakeFrame: testReplyFrame,
+		Active: true, RevokedAtUnixMs: 0,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +150,7 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
-	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 0 || !bytes.Equal(status.GetHandshakeFrame(), testReplyFrame) {
+	if status.GetGrantId() != "g1" || !status.GetActive() || status.GetRevokedAtUnixMs() != 0 || !bytes.Equal(status.GetHandshakeFrame(), testReplyFrame) {
 		t.Fatalf("status = %+v", status)
 	}
 
@@ -182,6 +185,57 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 	if frame.GetGrantId() != "g1" || !bytes.Equal(frame.GetChallenge(), value) ||
 		frame.GetDeviceId() != "d1" || !bytes.Equal(frame.GetHandshakeFrame(), testHelloFrame) {
 		t.Fatalf("frame = %+v", &frame)
+	}
+}
+
+// The wire contract states that Access does not inspect or assert the grant
+// state: the SelfStatus grant/challenge/finish fields bind the service frame,
+// while the revocation state belongs to the sealed Host-to-Device payload.
+// A Host that mirrors that state into the outer envelope must still be relayed
+// unchanged for every Core-consistent grant state: active (active=true,
+// revoked_at=0) and revoked (active=false, revoked_at>0).
+func TestSubmitRelaysOuterGrantStateWithoutAssertingIt(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		active  bool
+		revoked int64
+	}{
+		{name: "active grant", active: true, revoked: 0},
+		{name: "revoked grant", active: false, revoked: 1_900_000_000_000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value := challenge(2)
+			publisher := &fakePublisher{}
+			service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
+			publisher.onPublish = func(message ws.ServerMessage) {
+				request := decodeRequest(t, message)
+				body, err := proto.Marshal(&whalereinv1.SelfStatus{
+					GrantId: "g1", Challenge: value, HandshakeFrame: testReplyFrame,
+					Active: test.active, RevokedAtUnixMs: test.revoked,
+				})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				reply := &whalereinv1.HostResult{
+					RequestId: request.GetRequestId(), HostId: "h1",
+					Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: ws.RelayEpoch,
+				}
+				if !service.Complete(context.Background(), "h1", reply) {
+					t.Error("Access asserted the outer grant state instead of relaying it")
+				}
+			}
+			status, err := service.Submit(context.Background(), Input{
+				DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value, Caller: "caller-1",
+			})
+			if err != nil {
+				t.Fatalf("self-status with outer grant state: %v", err)
+			}
+			if status.GetActive() != test.active || status.GetRevokedAtUnixMs() != test.revoked ||
+				!bytes.Equal(status.GetHandshakeFrame(), testReplyFrame) {
+				t.Fatalf("status = %+v, want active=%v revoked=%d", status, test.active, test.revoked)
+			}
+		})
 	}
 }
 

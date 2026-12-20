@@ -44,11 +44,17 @@ impl Hub {
             return Err(HubError::Unauthorized);
         };
         let digest = operation_digest(&operation)?;
-        if let Some(existing) =
-            self.store
-                .journal_entry(&authority, &grant.grant_id, &operation.operation_id)?
-        {
-            return duplicate_receipt(&operation, &existing, &digest);
+        // Only control operations keep a durable result. Query/read
+        // operations are safe reads: a retry (same request/operation id after
+        // channel loss) re-executes against the source instead of replaying a
+        // content-bearing or absent stored result.
+        if operation.kind.persists_result() {
+            if let Some(existing) =
+                self.store
+                    .journal_entry(&authority, &grant.grant_id, &operation.operation_id)?
+            {
+                return duplicate_receipt(&operation, &existing, &digest);
+            }
         }
         if grant.revoked {
             return self.record_terminal(
@@ -232,7 +238,11 @@ impl Hub {
                 .map(|session| session.public_id.as_str()),
             incarnation: Some(&instance.incarnation),
         };
-        let admission = self.store.admit_journal(&authority, &entry)?;
+        let admission = if operation.kind.persists_result() {
+            self.store.admit_journal(&authority, &entry)?
+        } else {
+            Admission::Inserted
+        };
         let row = match admission {
             Admission::Inserted => None,
             Admission::Existing(row) => Some(row),
@@ -558,6 +568,26 @@ impl Hub {
         if instance.availability == Availability::Conflict {
             return Err(HubError::AgentConflict);
         }
+        // `SelectSessionModel.instance_id` names the logical Agent the caller
+        // believes owns the session. Fence a present selector against the
+        // resolved owner: an unknown or unchecked Agent is unavailable, while a
+        // checked but different Agent is a cross-Agent scope mismatch (matching
+        // the preferred-session create policy). A matching or absent selector
+        // keeps the existing session-target behavior.
+        if let OperationPayload::SetModel {
+            instance_id: Some(expected),
+            ..
+        } = &operation.payload
+        {
+            if expected != &instance.public_id {
+                let named = self.store.instance_by_public(authority, expected)?;
+                return Err(if named.is_some_and(|row| row.checked) {
+                    HubError::ScopeDenied
+                } else {
+                    HubError::InstanceUnavailable
+                });
+            }
+        }
         if matches!(
             operation.kind,
             OperationKind::CreateSession | OperationKind::ListModels
@@ -658,6 +688,19 @@ impl Hub {
         session: Option<&str>,
         incarnation: Option<&str>,
     ) -> HubResult<OperationReceipt> {
+        // Query/read results are operational traffic, not journal state. A
+        // rejected or fenced query still returns its canonical receipt, but
+        // no row is written; safe reads are evaluated live on every retry.
+        if !operation.kind.persists_result() {
+            return Ok(OperationReceipt {
+                operation_id: operation.operation_id.clone(),
+                state: receipt_state(state),
+                instance: instance.map(str::to_string),
+                session: session.and_then(|value| PublicSessionId::from_hex(value).ok()),
+                detail: Some(detail.to_string()),
+                result: None,
+            });
+        }
         let entry = NewJournal {
             grant_id: &grant.grant_id,
             operation_id: &operation.operation_id,
@@ -695,6 +738,12 @@ impl Hub {
         detail: Option<&str>,
         result: Option<&serde_json::Value>,
     ) -> HubResult<()> {
+        // Defense in depth: only the explicit control allowlist may write a
+        // durable result, even if a future call site reaches this helper for a
+        // query/read kind.
+        if !operation.kind.persists_result() {
+            return Ok(());
+        }
         let result = match result {
             Some(value) => Some(
                 serde_json::to_string(value)
@@ -1290,10 +1339,13 @@ impl Hub {
             ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return NativeCallOutcome::rejected(
-                        RejectCode::StaleTarget,
-                        "the instance changed before creation completed",
-                    )
+                    // The adapter already confirmed the native session. A Host
+                    // race that prevents persisting its alias cannot prove the
+                    // source effect was undone, so report an uncertain outcome
+                    // and never replay the creation.
+                    return NativeCallOutcome::Unknown(
+                        "the instance changed after the session was created".into(),
+                    );
                 }
                 Err(error) => return NativeCallOutcome::from_hub_error(&error.into()),
             }
@@ -1304,9 +1356,8 @@ impl Hub {
             ) {
                 Ok(Some(row)) => row.public_id,
                 _ => {
-                    return NativeCallOutcome::Rejected(
-                        RejectCode::Internal,
-                        "created session was not registered".into(),
+                    return NativeCallOutcome::Unknown(
+                        "the created session could not be confirmed".into(),
                     )
                 }
             };
@@ -1379,10 +1430,11 @@ impl Hub {
             ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return NativeCallOutcome::rejected(
-                        RejectCode::StaleTarget,
-                        "the instance changed before the fork completed",
-                    )
+                    // The native child exists; losing the Host alias after that
+                    // confirmation is uncertain, not a definite rejection.
+                    return NativeCallOutcome::Unknown(
+                        "the instance changed after the session was forked".into(),
+                    );
                 }
                 Err(error) => return NativeCallOutcome::from_hub_error(&error.into()),
             }
@@ -1393,9 +1445,8 @@ impl Hub {
             ) {
                 Ok(Some(row)) => row.public_id,
                 _ => {
-                    return NativeCallOutcome::Rejected(
-                        RejectCode::Internal,
-                        "forked session was not registered".into(),
+                    return NativeCallOutcome::Unknown(
+                        "the forked session could not be confirmed".into(),
                     )
                 }
             };
@@ -1533,10 +1584,16 @@ impl Hub {
                             }
                         }
                         _ => {
+                            // Rejected, denied and pre-dispatch-failed sends are
+                            // definitive, but the wire reply vocabulary has no
+                            // "not sent" state and Core reports a terminal send
+                            // without a message id as Uncertain. Folding them
+                            // into UNCERTAIN preserves that contract; the
+                            // definitive rejection stays on the send result.
                             return NativeCallOutcome::Value(
                                 ReceiptState::Confirmed,
                                 serde_json::json!({"state": "uncertain"}),
-                            )
+                            );
                         }
                     }
                 }

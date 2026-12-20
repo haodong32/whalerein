@@ -520,6 +520,21 @@ fn lifecycle_projection_failure(
     }
 }
 
+/// An initial history-open failure is the most specific open failure; otherwise
+/// use the caller's context-specific message.
+fn open_message_with_history(
+    snapshot: &ConversationSnapshot,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    snapshot
+        .history
+        .error
+        .as_ref()
+        .map_or_else(fallback, |history_error| {
+            format!("Conversation history failed to open: {history_error}")
+        })
+}
+
 /// `app open` waits for the first projection. A failed, non-live or still
 /// loading projection is not a successful open even when the dispatch itself
 /// returned Ok.
@@ -529,11 +544,14 @@ fn open_projection_failure(snapshot: &ConversationSnapshot) -> Option<(AppError,
             let error = snapshot
                 .error
                 .clone()
+                .or_else(|| snapshot.history.error.clone())
                 .unwrap_or_else(|| AppError::new(ErrorCode::Unavailable));
-            let message = match &snapshot.error {
-                Some(error) => format!("Conversation failed to open: {error}"),
-                None => "Conversation failed to open".to_owned(),
-            };
+            let message = open_message_with_history(snapshot, || {
+                snapshot.error.as_ref().map_or_else(
+                    || "Conversation failed to open".to_owned(),
+                    |error| format!("Conversation failed to open: {error}"),
+                )
+            });
             Some((error, message))
         }
         LoadStatus::Loading => Some((
@@ -546,28 +564,21 @@ fn open_projection_failure(snapshot: &ConversationSnapshot) -> Option<(AppError,
         )),
         LoadStatus::Ready => {
             if let Some(error) = &snapshot.error {
-                return Some((
-                    error.clone(),
-                    format!("Conversation is unavailable: {error}"),
-                ));
+                let message = open_message_with_history(snapshot, || {
+                    format!("Conversation is unavailable: {error}")
+                });
+                return Some((error.clone(), message));
             }
             if snapshot.availability != ConversationAvailability::Live {
-                return Some((
-                    AppError::new(ErrorCode::Unavailable),
-                    format!("Conversation is not live ({:?})", snapshot.availability),
-                ));
+                let message = open_message_with_history(snapshot, || {
+                    format!("Conversation is not live ({:?})", snapshot.availability)
+                });
+                return Some((AppError::new(ErrorCode::Unavailable), message));
             }
             if !initial_history_settled(snapshot) {
                 return Some((
                     AppError::new(ErrorCode::Unavailable),
                     "Conversation history did not settle after opening".to_owned(),
-                ));
-            }
-            if snapshot.history.window_capped {
-                return Some((
-                    AppError::new(ErrorCode::Unavailable),
-                    "Conversation history window is capped; reopen the conversation to restore paging"
-                        .to_owned(),
                 ));
             }
             None
@@ -877,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn open_projection_failures_cover_failed_loading_offline_and_capped() {
+    fn open_projection_failures_cover_failed_loading_and_offline_and_allow_capped() {
         let controller =
             AppController::for_scenario("conversation.idle-ready").expect("controller");
         let StoreSnapshot::Conversation(mut snapshot) =
@@ -910,8 +921,21 @@ mod tests {
 
         snapshot.availability = ConversationAvailability::Live;
         snapshot.history.window_capped = true;
+        assert!(
+            initial_history_settled(&snapshot),
+            "a capped window is a settled first projection, not a pending load"
+        );
+        assert!(
+            open_projection_failure(&snapshot).is_none(),
+            "a ready live capped snapshot is a successful open like the mobile projection"
+        );
+
+        snapshot.error = Some(AppError::new(ErrorCode::Unavailable));
         assert_eq!(
-            open_projection_failure(&snapshot).expect("capped").0.code,
+            open_projection_failure(&snapshot)
+                .expect("ready error")
+                .0
+                .code,
             ErrorCode::Unavailable
         );
     }

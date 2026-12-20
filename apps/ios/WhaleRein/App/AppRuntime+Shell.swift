@@ -92,15 +92,36 @@ extension AppRuntime {
             guard generation == activationGeneration else { return }
         }
         if let bridge {
+            var shellRefreshFailed = false
             do {
                 try await bridge.dispatch(.refreshShell)
             } catch {
+                shellRefreshFailed = true
                 guard generation == activationGeneration else { return }
             }
             guard generation == activationGeneration else { return }
             bridge.refresh(.shell)
-            if let access = bridge.shell?.access {
+            let access = bridge.shell?.access
+            if let access {
                 applyCoreAccess(access)
+            }
+            switch access {
+            case .revoked?, .upgradeRequired?:
+                return
+            case .none?, nil:
+                break
+            }
+            // A successful authoritative refresh that reports no retained
+            // access block confirms the Host is usable again. Clear a blocking
+            // root left by an earlier pairing or launch attempt here so the
+            // unpaired path can fall through to the welcome/invitation root.
+            if !shellRefreshFailed {
+                switch rootState {
+                case .failed, .upgradeRequired:
+                    rootState = .restoring
+                default:
+                    break
+                }
             }
             if isAccessBlocked { return }
             refreshPairedState()

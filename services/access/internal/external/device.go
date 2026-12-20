@@ -24,6 +24,7 @@ type DevicePairing interface {
 type DeviceGrantStore interface {
 	BeginCloudDeviceRevocation(context.Context, string, string, string, time.Time) (store.CloudDeviceRevocation, error)
 	CompleteCloudDeviceRevocationAt(context.Context, string, string, int64, *store.ConnectionRef, time.Time) error
+	ClearCloudDeviceRevocation(context.Context, string, string, string) error
 }
 
 // DeviceGrantEnforcer applies one frozen grant revocation scope to live

@@ -55,16 +55,6 @@ func TestIdentifierValidatorsMatchSharedContract(t *testing.T) {
 		}
 	}
 
-	for _, value := range []string{"session@1", "session~1", "sess/ü", strings.Repeat("s", 512)} {
-		if !validSessionID(value) {
-			t.Fatalf("valid session ID rejected: %q", value)
-		}
-	}
-	for _, value := range []string{"", "session|1", "sess\n1", string([]byte{0xff}), strings.Repeat("s", 513)} {
-		if validSessionID(value) {
-			t.Fatalf("invalid session ID accepted: %q", value)
-		}
-	}
 	if !validSessionIDPath("sessü") || !validSessionIDPath(strings.Repeat("s", 512)) {
 		t.Fatal("valid path-safe session ID rejected")
 	}

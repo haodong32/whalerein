@@ -13,8 +13,12 @@ impl From<HubError> for CommandError {
 
         let (code, safe_message) = match &error {
             StateLocked | Busy => ("busy", None),
-            Closed | NoAuthority | Offline | InstanceUnavailable => ("unavailable", None),
-            Unauthorized | RightDenied | UnclassifiedOperation | ScopeDenied => ("forbidden", None),
+            Closed | NoAuthority | Offline | IdentityUnstable | InstanceUnavailable => {
+                ("unavailable", None)
+            }
+            Unauthorized | RightDenied | UnclassifiedOperation | ScopeDenied | NotChecked => {
+                ("forbidden", None)
+            }
             Revoked => ("revoked", None),
             RecoveryRequired | PairingRequired | InvitationInvalid => ("pairing_required", None),
             ProtocolMismatch { .. } | UnsupportedSchema => ("version_incompatible", None),
@@ -28,8 +32,6 @@ impl From<HubError> for CommandError {
             Unsupported => ("unsupported", None),
             Expired => ("expired", None),
             AuthorityModeMismatch
-            | NotChecked
-            | IdentityUnstable
             | SelectionRequired
             | InvalidRequest(_)
             | ValueError(_)

@@ -416,7 +416,9 @@ func (s *Service) Complete(_ context.Context, channelHost string, result *whaler
 }
 
 // matchStatus validates that a succeeded reply carries exactly this waiter's
-// grant claim and challenge.
+// grant claim and challenge. It deliberately does not inspect the grant state:
+// the wire contract leaves the sealed Host-to-Device payload opaque, and the
+// outer envelope's revocation fields are not Access authority.
 func matchStatus(w *waiter, body []byte) (*whalereinv1.SelfStatus, bool) {
 	if len(body) == 0 || len(body) > MaxFrameBytes {
 		return nil, false
@@ -426,7 +428,7 @@ func matchStatus(w *waiter, body []byte) (*whalereinv1.SelfStatus, bool) {
 		return nil, false
 	}
 	if status.GetGrantId() != w.grantID || status.GetFinish() != w.finish ||
-		len(status.GetHandshakeFrame()) == 0 || status.GetActive() || status.GetRevokedAtUnixMs() != 0 {
+		len(status.GetHandshakeFrame()) == 0 {
 		return nil, false
 	}
 	if len(status.GetChallenge()) != len(w.challenge) ||

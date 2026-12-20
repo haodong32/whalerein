@@ -361,6 +361,10 @@ async fn oversized_question_answer_is_rejected_before_journal_or_io() {
 }
 #[tokio::test]
 async fn accepted_command_result_query_rejection_remains_unknown() {
+    // A rejected GetCommandResult query cannot prove the accepted command
+    // failed. Even though a Host-scoped authority refusal also surfaces as
+    // `HostRejected`, it stays a safe UnknownResult here so the pending command
+    // identity is retained and no definitive send failure is reported.
     use crate::api::test_support::{MockResponse, MockServer};
 
     let server = MockServer::start(Arc::new(|request| {
@@ -404,11 +408,94 @@ async fn accepted_command_result_query_rejection_remains_unknown() {
             "original-command",
         )
         .await;
-    assert_eq!(result.unwrap_err().code(), "unknown");
+    let error = result.expect_err("a rejected result probe must remain unknown");
+    assert_eq!(error.code(), "unknown");
     let pending = cache.pending_commands().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request_id, "original-request");
     assert_eq!(pending[0].command_id, "original-command");
+}
+
+#[test]
+fn command_probe_preserves_revocation_outcomes() {
+    let cache = Arc::new(Cache::open_in_memory([8; 32]).unwrap());
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:9").unwrap(), None).unwrap());
+    let service = CommandService::new(access, cache);
+
+    for error in [CoreError::Revoked, CoreError::RevokedRetentionUnverified] {
+        let outcome = service
+            .command_probe_outcome("req", "cmd", Err(error))
+            .expect("revocation is a terminal probe outcome");
+        assert!(
+            matches!(
+                outcome,
+                Err(CoreError::Revoked | CoreError::RevokedRetentionUnverified)
+            ),
+            "revocation must not be downgraded to UnknownResult"
+        );
+    }
+
+    let outcome = service
+        .command_probe_outcome(
+            "req",
+            "cmd",
+            Err(CoreError::Conflict("probe refused".into())),
+        )
+        .expect("a non-revocation query failure keeps the original identity unknown");
+    assert!(matches!(outcome, Err(CoreError::UnknownResult)));
+}
+
+#[test]
+fn command_probe_preserves_reauth_outcomes_and_keeps_host_refusals_unknown() {
+    let cache = Arc::new(Cache::open_in_memory([9; 32]).unwrap());
+    let access =
+        Arc::new(AccessClient::new(url::Url::parse("http://127.0.0.1:9").unwrap(), None).unwrap());
+    let service = CommandService::new(access, cache);
+
+    for (error, expected_code, expected_action) in [
+        (
+            CoreError::AuthenticationRequired,
+            "authentication_required",
+            "reauth",
+        ),
+        (
+            CoreError::AuthorizationExpired,
+            "authorization_expired",
+            "reauth",
+        ),
+        (
+            CoreError::AuthorityClosed("host_removed".into()),
+            "authority_closed",
+            "reauth",
+        ),
+    ] {
+        let outcome = service.command_probe_outcome("req", "cmd", Err(error));
+        let Some(Err(returned)) = outcome else {
+            panic!("{expected_code} must be a terminal probe outcome, got {outcome:?}");
+        };
+        assert_eq!(
+            returned.code(),
+            expected_code,
+            "{expected_code} must not be downgraded to UnknownResult"
+        );
+        assert_eq!(returned.action(), expected_action, "{expected_code}");
+        assert!(
+            !returned.device_authorization_lost(),
+            "{expected_code} must not trigger channel-recovery resubmission"
+        );
+    }
+
+    // A Host-scoped authority refusal cannot be distinguished from a rejected
+    // result query at this boundary. Keep it as UnknownResult so an accepted
+    // command that may have executed is never turned into a definitive failure.
+    let outcome = service
+        .command_probe_outcome("req", "cmd", Err(CoreError::HostRejected))
+        .expect("a Host refusal during a result probe must stay unknown");
+    assert!(
+        matches!(outcome, Err(CoreError::UnknownResult)),
+        "host-scope refusal during a result probe must remain UnknownResult"
+    );
 }
 
 #[test]

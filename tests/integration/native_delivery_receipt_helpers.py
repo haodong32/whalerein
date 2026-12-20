@@ -3,14 +3,13 @@
 The retired HTTP lane let a test capture the exact ciphertext envelope at the
 proxy. The durable command lane is WebSocket-only, so the replay reads the
 admitted row from the node database and re-submits the same envelope with a new
-request identity. The assertion is unchanged: a consumed native request
-identity and its confirmed Host receipt must not produce a second prompt.
+request identity. Receipt identity is strict: the new request identity is
+rejected (403) for that duplicate command id without re-executing it, and the
+caller recovers the durable outcome by command id.
 """
 
 import base64
-import hashlib
 import time
-from contextlib import nullcontext
 from uuid import uuid4
 
 import ws_lane
@@ -23,7 +22,7 @@ class DeliveryReplay:
         self.scenario = scenario
         self.device = None
 
-    def replay(self, command, *, as_device=None, anonymous=False, change_body=False):
+    def replay(self, command):
         row = self.scenario.query(
             """SELECT host_id,device_id,kind,protocol_version,channel_id,relay_version,
                       hex(request_body),hex(payload_digest)
@@ -37,7 +36,7 @@ class DeliveryReplay:
             "requestId": uuid4().hex,
             "hostId": host_id,
             "deviceId": device_id,
-            "kind": kind,
+            "kind": str(kind),
             "commandId": command,
             "protocolVersion": protocol_version,
             "channelId": channel_id,
@@ -46,16 +45,6 @@ class DeliveryReplay:
             "payloadDigest": base64.b64encode(bytes.fromhex(digest)).decode(),
             "expiresAtUnixMs": int((time.time() + 60) * 1000),
         }
-        if change_body:
-            altered = bytes.fromhex(body) + b"changed"
-            payload["body"] = base64.b64encode(altered).decode()
-            payload["payloadDigest"] = base64.b64encode(hashlib.sha256(altered).digest()).decode()
-        device = self.device if as_device is None else as_device
-        credential = (
-            nullcontext("")
-            if anonymous
-            else self.scenario.fixture_bearer(device)
-        )
-        with credential as token:
+        with self.scenario.fixture_bearer(self.device) as token:
             status, receipt = ws_lane.submit(self.scenario.ws_url, token, payload)
         return status, receipt

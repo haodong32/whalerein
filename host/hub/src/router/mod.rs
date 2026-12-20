@@ -138,6 +138,10 @@ pub enum OperationPayload {
     SetModel {
         model: String,
         effort: Option<String>,
+        /// Optional logical-Agent selector from the wire request. It is kept in
+        /// the digest and fenced against the session's owning Agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_id: Option<String>,
     },
     Approval {
         public_id: PublicApprovalId,
@@ -644,7 +648,7 @@ fn native_command(operation: &RoutedOperation, session: &SessionRow) -> HubResul
             session: session_id,
             from_turn: from_turn.clone().map(NativeTurnId),
         },
-        OperationPayload::SetModel { model, effort } => NativeCommand::SetModel {
+        OperationPayload::SetModel { model, effort, .. } => NativeCommand::SetModel {
             session: session_id,
             model: model.clone(),
             effort: effort.clone(),
@@ -797,15 +801,23 @@ fn duplicate_receipt(
     if row.digest != digest {
         // Earlier wire sends were journaled without a delivery mode. An
         // exact legacy match may recover its old receipt without dispatch.
-        let legacy = match &operation.payload {
-            OperationPayload::Deliver { text, images, .. } => digest_with_payload(
-                operation,
-                &OperationPayload::SendText {
-                    text: text.clone(),
-                    images: images.clone(),
-                },
-            )?,
-            _ => return Err(HubError::OperationConflict(operation.operation_id.clone())),
+        let legacy_payload = match &operation.payload {
+            OperationPayload::Deliver { text, images, .. } => Some(OperationPayload::SendText {
+                text: text.clone(),
+                images: images.clone(),
+            }),
+            // The selector was previously ignored and absent from the digest.
+            // A matching old row remains recoverable without replaying it.
+            OperationPayload::SetModel { model, effort, .. } => Some(OperationPayload::SetModel {
+                model: model.clone(),
+                effort: effort.clone(),
+                instance_id: None,
+            }),
+            _ => None,
+        };
+        let legacy = match legacy_payload {
+            Some(payload) => digest_with_payload(operation, &payload)?,
+            None => return Err(HubError::OperationConflict(operation.operation_id.clone())),
         };
         if row.digest != legacy {
             return Err(HubError::OperationConflict(operation.operation_id.clone()));
@@ -1157,6 +1169,62 @@ mod tests {
         let steer = operation_digest(&operation).unwrap();
         assert!(matches!(
             duplicate_receipt(&operation, &recorded, &steer),
+            Err(HubError::OperationConflict(_))
+        ));
+    }
+
+    #[test]
+    fn model_selector_is_digest_bound_and_legacy_rows_stay_recoverable() {
+        let mut operation = RoutedOperation {
+            operation_id: "model".into(),
+            protocol_version: 1,
+            target: OperationTarget::Session(PublicSessionId::from_hex("01".repeat(16)).unwrap()),
+            kind: OperationKind::SetModel,
+            payload: OperationPayload::SetModel {
+                model: "p/m".into(),
+                effort: Some("high".into()),
+                instance_id: None,
+            },
+            deadline_ms: 1000,
+        };
+        let legacy_digest = operation_digest(&operation).unwrap();
+        let recorded = JournalRow {
+            grant_id: "grant".into(),
+            operation_id: operation.operation_id.clone(),
+            digest: legacy_digest,
+            kind: "set_model".into(),
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+            state: JournalState::Confirmed,
+            code: None,
+            detail: None,
+            result: None,
+        };
+        // The old Host ignored the selector and omitted it from the digest. A
+        // retry that now carries the matching selector must still recover the
+        // old receipt instead of reporting an operation conflict.
+        operation.payload = OperationPayload::SetModel {
+            model: "p/m".into(),
+            effort: Some("high".into()),
+            instance_id: Some("agent-a".into()),
+        };
+        let selected = operation_digest(&operation).unwrap();
+        assert_eq!(
+            duplicate_receipt(&operation, &recorded, &selected)
+                .unwrap()
+                .state,
+            ReceiptState::Confirmed,
+        );
+        // A different model still cannot reuse the operation id.
+        operation.payload = OperationPayload::SetModel {
+            model: "p/other".into(),
+            effort: Some("high".into()),
+            instance_id: Some("agent-a".into()),
+        };
+        let changed = operation_digest(&operation).unwrap();
+        assert!(matches!(
+            duplicate_receipt(&operation, &recorded, &changed),
             Err(HubError::OperationConflict(_))
         ));
     }

@@ -60,3 +60,6 @@ pub use scenario::{
 // module so adding a projection type cannot leave a shell without its
 // definition; the module itself owns what is public.
 pub use snapshot::*;
+
+#[cfg(test)]
+pub(crate) use stores::conversation::ConversationStore as TestConversationStore;

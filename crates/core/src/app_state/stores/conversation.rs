@@ -6,7 +6,10 @@ use crate::api::{
     PendingQueueAction, QuestionBatchInfo, QuestionFreshness as CoreFreshness, QuestionView,
     SessionCapabilities, SessionEvent, SessionEventPayload,
 };
-use crate::conversation::{Approval, AttemptOutcome, ConversationMessage, RunPhase, ViewUpdate};
+use crate::conversation::{
+    Approval, AttemptOutcome, ConversationMessage, HistoryAvailability, HistoryUnavailability,
+    RunPhase, ViewUpdate,
+};
 use crate::history::{HistoryPage, HistorySource};
 
 use crate::app_state::delta::LiveDelta;
@@ -147,6 +150,11 @@ pub(crate) struct ConversationStore {
     quota: Option<QuotaState>,
     history: HistoryView,
     history_continuation: Option<String>,
+    /// The initial history baseline never loaded (no cached window). Live
+    /// events may prove the watch is attached, but only a history snapshot or
+    /// an explicit cached-history reload may clear the failure and make the
+    /// conversation ready.
+    history_availability: HistoryAvailability,
     watch: WatchView,
     wait: WaitView,
     client_counter: u64,
@@ -183,6 +191,7 @@ impl Default for ConversationStore {
             quota: None,
             history: HistoryView::default(),
             history_continuation: None,
+            history_availability: HistoryAvailability::Available,
             watch: WatchView::default(),
             wait: WaitView::default(),
             client_counter: 0,
@@ -534,6 +543,7 @@ impl ConversationStore {
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
+        self.history_availability = HistoryAvailability::Available;
         self.watch = WatchView {
             live: true,
             ended: false,
@@ -601,6 +611,12 @@ impl ConversationStore {
     }
 
     pub(crate) fn mark_ready(&mut self) {
+        // A live message or another event cannot supply the missing history
+        // baseline. Only `apply_history_snapshot`/`apply_cached_history` clear
+        // the failure flag before a ready transition is allowed.
+        if self.history_availability == HistoryAvailability::Unavailable {
+            return;
+        }
         if self.status != LoadStatus::Ready {
             self.status = LoadStatus::Ready;
             self.error = None;
@@ -744,17 +760,26 @@ impl ConversationStore {
                 let error = AppError::from_code(code);
                 let availability = availability_for_history_code(code);
                 let has_cached = self.timeline.iter().any(|item| !is_optimistic(item));
+                let unavailability = HistoryUnavailability::from_code(code);
+                let initial_history_failure = !has_cached && self.status == LoadStatus::Loading;
+                let retained_history_failure =
+                    initial_history_failure && unavailability == HistoryUnavailability::Retained;
                 if has_cached {
                     self.status = LoadStatus::Ready;
                     self.history.cached = true;
                     self.history.loading = false;
-                } else if self.status == LoadStatus::Loading {
-                    self.status = LoadStatus::Failed;
+                } else {
+                    if self.status == LoadStatus::Loading {
+                        self.status = LoadStatus::Failed;
+                    }
                     self.history.loading = false;
                     self.history.error = Some(error.clone());
                 }
                 self.availability = availability;
                 self.error = Some(error);
+                if retained_history_failure {
+                    self.history_availability = HistoryAvailability::Unavailable;
+                }
                 self.stop_live_execution();
                 let had_preview = !self.preview.is_empty();
                 self.preview = LivePreview::default();
@@ -1016,6 +1041,17 @@ impl ConversationStore {
     }
 
     fn restore_live_on_event(&mut self) -> bool {
+        if self.history_availability == HistoryAvailability::Unavailable {
+            // The live lane is attached (an event arrived), but the initial
+            // history failure remains observable until a history baseline
+            // arrives. Keep availability and errors untouched and only report
+            // the watch transition to the caller.
+            let changed = !self.watch.live || self.watch.ended || self.watch.reconnecting;
+            self.watch.live = true;
+            self.watch.ended = false;
+            self.watch.reconnecting = false;
+            return changed;
+        }
         if self.availability != ConversationAvailability::Live
             || !self.watch.live
             || self.watch.ended
@@ -1083,6 +1119,7 @@ impl ConversationStore {
         self.history.complete = snapshot.page.complete;
         self.history.loading = false;
         self.history.error = None;
+        self.history_availability = HistoryAvailability::Available;
         match snapshot.page.source {
             HistorySource::Online => {
                 self.restore_live_on_event();
@@ -1208,6 +1245,7 @@ impl ConversationStore {
         self.history.complete = true;
         self.history.error = None;
         self.history_continuation = None;
+        self.history_availability = HistoryAvailability::Available;
         self.status = LoadStatus::Ready;
         self.error = None;
         // The window and the cache marker always change together, so publish
@@ -1754,21 +1792,10 @@ impl ConversationStore {
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
+        self.history_availability = HistoryAvailability::Available;
         self.watch = WatchView::default();
         self.wait = WaitView::default();
         self.bump();
-    }
-
-    /// Close the open conversation only when its Host was removed by a Cloud
-    /// account change. Locally paired Hosts stay open.
-    pub(crate) fn close_if_host_in(&mut self, removed_hosts: &[String]) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| removed_hosts.iter().any(|host| host == &session.host_id))
-        {
-            self.close();
-        }
     }
 
     /// Mark one native wait active; the wait id is informational.
@@ -1804,10 +1831,12 @@ pub(crate) fn availability_for_error(error: &AppError) -> ConversationAvailabili
 }
 
 fn availability_for_history_code(code: &str) -> ConversationAvailability {
+    // Transport-class codes are classified only by HistoryUnavailability so a
+    // new code cannot drift between the observation and conversation layers.
+    if HistoryUnavailability::from_code(code) == HistoryUnavailability::Transport {
+        return ConversationAvailability::HostOffline;
+    }
     match code {
-        "host_offline" | "not_paired" | "observation_interrupted" => {
-            ConversationAvailability::HostOffline
-        }
         "conflict" | "instance_unavailable" | "agent_offline" | "unavailable" => {
             ConversationAvailability::AgentOffline
         }
@@ -2967,6 +2996,194 @@ mod tests {
             snapshot.error.is_none(),
             "a current question collection proves the observation is attached"
         );
+    }
+
+    #[test]
+    fn an_initial_history_failure_survives_live_events_until_history_recovers() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "unavailable".into(),
+        }));
+        let failed = store.snapshot();
+        assert_eq!(failed.status, LoadStatus::Failed);
+        assert_eq!(failed.error.expect("error").code, ErrorCode::Unavailable);
+        assert_eq!(
+            failed.history.error.expect("history error").code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(failed.availability, ConversationAvailability::AgentOffline);
+        assert!(failed.timeline.is_empty());
+
+        // Live connectivity proves the watch is attached, but it does not
+        // supply the missing initial history baseline.
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::current(
+                QuestionStamp {
+                    observation_epoch: "e".into(),
+                    revision: 2,
+                },
+                Vec::new(),
+            ),
+        )));
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m-live", "live follow-up", MessageRole::Assistant, 20),
+            origin: None,
+            preview_prefix: None,
+        }));
+        let still_failed = store.snapshot();
+        assert_eq!(
+            still_failed.status,
+            LoadStatus::Failed,
+            "live traffic must not promote an unloaded history to ready"
+        );
+        assert_eq!(
+            still_failed.error.expect("retained error").code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(
+            still_failed
+                .history
+                .error
+                .expect("retained history error")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(
+            still_failed.availability,
+            ConversationAvailability::AgentOffline,
+            "history availability must stay distinct from live connectivity"
+        );
+
+        // A real history baseline recovers the conversation.
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: HistoryPage {
+                    source: HistorySource::Online,
+                    projection: "p1".into(),
+                    complete: true,
+                    messages: vec![message(
+                        "m-history",
+                        "recovered history",
+                        MessageRole::Assistant,
+                        10,
+                    )],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        let recovered = store.snapshot();
+        assert_eq!(recovered.status, LoadStatus::Ready);
+        assert!(recovered.error.is_none());
+        assert!(recovered.history.error.is_none());
+        assert_eq!(recovered.availability, ConversationAvailability::Live);
+        assert!(!recovered.history.cached);
+        assert!(recovered
+            .timeline
+            .iter()
+            .any(|item| item.item_id == "m-history"));
+    }
+
+    #[test]
+    fn an_explicit_cached_history_reload_recovers_an_initial_history_failure() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "timeout".into(),
+        }));
+        assert_eq!(store.snapshot().status, LoadStatus::Failed);
+
+        store.apply_cached_history(&[message(
+            "cached-1",
+            "local history",
+            MessageRole::Assistant,
+            1,
+        )]);
+        let recovered = store.snapshot();
+        assert_eq!(recovered.status, LoadStatus::Ready);
+        assert!(recovered.error.is_none());
+        assert!(recovered.history.error.is_none());
+        assert!(recovered.history.cached);
+        assert!(recovered
+            .timeline
+            .iter()
+            .any(|item| item.item_id == "cached-1"));
+    }
+
+    #[test]
+    fn history_failure_retention_and_authority_mapping_hold_for_each_reason() {
+        // HostOffline-group interruptions are recovered by a live event (the
+        // watch is attached again). Every other initial baseline failure,
+        // including authority closure, must survive live traffic so a revoked
+        // session never looks like a recoverable empty conversation.
+        for (code, availability, retains_failure) in [
+            ("unavailable", ConversationAvailability::AgentOffline, true),
+            ("timeout", ConversationAvailability::Unavailable, true),
+            ("conflict", ConversationAvailability::AgentOffline, true),
+            (
+                "authority_closed",
+                ConversationAvailability::SessionDeleted,
+                true,
+            ),
+            (
+                "session_deleted",
+                ConversationAvailability::SessionDeleted,
+                true,
+            ),
+            ("host_offline", ConversationAvailability::HostOffline, false),
+            ("not_paired", ConversationAvailability::HostOffline, false),
+            (
+                "observation_interrupted",
+                ConversationAvailability::HostOffline,
+                false,
+            ),
+        ] {
+            let mut store = opened();
+            store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+                code: code.into(),
+            }));
+            let failed = store.snapshot();
+            assert_eq!(failed.status, LoadStatus::Failed, "{code}");
+            assert_eq!(
+                failed.availability, availability,
+                "{code} mapped to the wrong availability"
+            );
+            assert!(failed.history.error.is_some(), "{code}");
+
+            store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+            let after_live = store.snapshot();
+            if retains_failure {
+                assert_eq!(
+                    after_live.status,
+                    LoadStatus::Failed,
+                    "{code}: live traffic must not hide an unloaded history baseline"
+                );
+                assert!(
+                    after_live.error.is_some() && after_live.history.error.is_some(),
+                    "{code}: live traffic must not clear the history failure"
+                );
+                assert_eq!(
+                    after_live.availability, availability,
+                    "{code}: live traffic must not overwrite the authority availability"
+                );
+            } else {
+                assert_ne!(
+                    after_live.status,
+                    LoadStatus::Failed,
+                    "{code}: a live event recovers a transport interruption"
+                );
+                assert!(
+                    after_live.error.is_none() && after_live.history.error.is_none(),
+                    "{code}: a live event clears the transport interruption"
+                );
+                assert_eq!(
+                    after_live.availability,
+                    ConversationAvailability::Live,
+                    "{code}"
+                );
+            }
+        }
     }
 
     #[test]

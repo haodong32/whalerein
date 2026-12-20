@@ -62,6 +62,66 @@ fn late_style_multiline_block_math() {
 }
 
 #[test]
+fn latex_delimiters_never_pair_with_closers_in_inline_code() {
+    let cases = [("a \\( b `\\)` c", "\\)"), ("a \\[ b `\\]` c", "\\]")];
+    for (source, expected_code) in cases {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "one paragraph for {source:?}");
+        assert!(
+            !document
+                .blocks
+                .iter()
+                .any(|block| matches!(&block.kind, MarkdownBlockKind::MathBlock { .. })),
+            "a closer in inline code must not create a math block: {source:?}"
+        );
+        let spans = inlines(root(&document, 0));
+        assert!(
+            !spans
+                .iter()
+                .any(|span| matches!(&span.kind, InlineKind::Math { .. })),
+            "a closer in inline code must not create inline math: {source:?}"
+        );
+        assert!(
+            spans.iter().any(
+                |span| matches!(&span.kind, InlineKind::Code { value } if value == expected_code)
+            ),
+            "the inline code span must stay intact for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn latex_delimiters_never_pair_across_a_fenced_code_block() {
+    for (source, expected_text, expected_code) in [
+        ("a \\( b\n```\n\\)\n```\n", "a ( b", "\\)\n"),
+        ("a \\[ b\n```\n\\]\n```\n", "a [ b", "\\]\n"),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(
+            document.root_ids.len(),
+            2,
+            "paragraph + code for {source:?}"
+        );
+        assert_eq!(text(inlines(root(&document, 0))), expected_text);
+        match &root(&document, 1).kind {
+            MarkdownBlockKind::Code { content, .. } => {
+                assert_eq!(content, expected_code, "fence content for {source:?}");
+            }
+            other => panic!("expected fenced code for {source:?}, got {other:?}"),
+        }
+        assert!(
+            !document
+                .blocks
+                .iter()
+                .any(|block| matches!(&block.kind, MarkdownBlockKind::MathBlock { .. })),
+            "a closer in a fence must not create a math block: {source:?}"
+        );
+    }
+}
+
+#[test]
 fn currency_symbols_never_become_math() {
     let cases = [
         "price $5",

@@ -155,6 +155,35 @@ preserved and how to start a fresh transfer. The CLI never reads bytes for an
 unsupported, oversized or unauthorized read, and never displays success before
 the save commits.
 
+## Signals and cancellation
+
+SIGINT and SIGTERM are equivalent. Once the signal handlers are registered,
+the process does not die from the default disposition: a signal before a
+journaled command submission is a local cancellation (exit 2, `cancelled`),
+while a signal after submission is an unresolved outcome (exit 7, `unknown`,
+retained command identities and recovery guidance). Commands whose remote or
+local effect has no pending-command snapshot (`device revoke`, `device rotate`,
+`device forget`, `account revoke-session`, `account revoke-all-sessions`,
+`logout`) report `unknown` (exit 7) instead of claiming nothing was sent.
+Mutating headless `app` actions report possible pending work (exit 7); read-only
+`app` actions and scenarios cancel with exit 2.
+
+Cloud `device revoke --host` exits 8 with `revocations_pending` (action
+`retry`) while Cloud reports the revocation pending; only a confirmed
+`revoked` response exits 0. Pending `account revoke-*` and `logout` remain
+exit 0 with explicit pending notices in human and JSON output.
+
+Interactive confirmation prompts and `--stdin`/`--invite-stdin` reads poll raw
+stdin in 100 ms slices under a temporary synchronous handler, so partial lines
+and pipe EOF remain interruptible and a signal returns cancelled exit 2 without
+submitting. Prompt lines are bounded at 1 MiB, `send --stdin` message input at
+16 MiB and pairing invitations at 16 KiB. The outer async signal select cannot
+observe a signal delivered to the tokio handler while dispatch is executing
+synchronously before a prompt installs the temporary handler; that prompt-entry
+window requires input or a second signal. Signals before handler registration
+during early startup retain the default disposition. Non-Unix builds keep
+blocking prompt reads, and terminal line editing remains canonical mode.
+
 See the [CLI usage guide](../../apps/cli/README.md) and the [Core architecture](core.md).
 
 ## Headless mobile client

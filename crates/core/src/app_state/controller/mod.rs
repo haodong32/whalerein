@@ -917,7 +917,7 @@ impl AppController {
                 self.shared.stop_observation();
                 let (session, snapshots) = self.shared.mutate(|state| {
                     let session = state.conversation.session().cloned();
-                    state.conversation.close();
+                    state.close_conversation();
                     session
                 });
                 let deltas = session

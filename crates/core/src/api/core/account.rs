@@ -397,7 +397,9 @@ impl Core {
     }
 
     /// Rotate the client installation key while preserving its client id.
-    /// Every Host grant is revoked first, then the Cloud registry is updated.
+    /// One atomic Cloud rotation ends every linked App session except this
+    /// caller's, revokes every Host grant, replaces the key and clears the
+    /// Device revocation fences; re-pair every Host afterwards.
     pub async fn rotate_device(&self) -> CoreResult<()> {
         if self.instance.is_some() && !self.options.data_dir.is_dir() {
             return Ok(());
@@ -406,15 +408,6 @@ impl Core {
         self.refresh_regional_state()?;
         let identity = self.device_identity_locked(&_guard)?;
         let account = self.account_client(false).await?;
-        let revoke_id = crate::util::random_id(16);
-        let state = account
-            .revoke_client_installation(&identity.device_id, &revoke_id)
-            .await?;
-        if state != "revoked" {
-            return Err(CoreError::Conflict(
-                "client revocation is still pending; retry rotation later".into(),
-            ));
-        }
         let key = crate::security::identity::StaticIdentity::generate();
         let rotate_id = crate::util::random_id(16);
         let state = account

@@ -128,6 +128,35 @@ func (s *Service) enforceFrozenGrant(ctx context.Context, scope store.Revocation
 			return store.EnforcementReceipt{Scope: frozen, Absent: true}, nil
 		}
 	}
+	if !revoke && !replaced {
+		// The exact-proof path revokes generation G durably and then fences the
+		// frozen scope. A fresh pairing can commit and become locally admitted
+		// generation G+1 between those steps; that newer authorization must
+		// never be denied or have its Host scope dropped by the stale proof.
+		currentGrants := make([]store.ScopeGrant, 0, len(frozen.Grants))
+		for _, grant := range frozen.Grants {
+			current, err := s.store.AdmissionGrantFor(ctx, grant.HostID, grant.DeviceID)
+			switch {
+			case errors.Is(err, store.ErrNotFound):
+				// No newer grant exists to preserve; keep the fence for any
+				// stale cached authorization of the frozen generation.
+				currentGrants = append(currentGrants, grant)
+			case err != nil:
+				return store.EnforcementReceipt{Scope: frozen}, err
+			case current.GrantGeneration != grant.GrantGeneration:
+				s.logger.Info("grant revocation skipped a replaced grant generation",
+					"host", s.masker.Host(grant.HostID), "device", s.masker.Device(grant.DeviceID),
+					"frozen_generation", grant.GrantGeneration,
+					"current_generation", current.GrantGeneration)
+			default:
+				currentGrants = append(currentGrants, grant)
+			}
+		}
+		frozen.Grants = currentGrants
+		if len(currentGrants) == 0 {
+			return store.EnforcementReceipt{Scope: frozen, Absent: true}, nil
+		}
+	}
 	frozen.EnrollmentSuperseded = replaced
 	receipt, err := s.enforcer.RevokeGrant(ctx, frozen)
 	if err != nil {

@@ -308,6 +308,38 @@ struct AppConfigurationTests {
         #expect(store.defaultRunningDelivery == .queue)
     }
 
+    @Test("fixture configuration mutations preserve the selected running delivery")
+    func fixtureMutationsPreserveRunningDelivery() throws {
+        let document = URL(fileURLWithPath: "/tmp/WhaleRein/client/app.toml")
+        let store = AppConfigurationStore(fixture: .fixture(documentURL: document))
+        try store.setDefaultRunningDelivery(.steer)
+        #expect(store.defaultRunningDelivery == .steer)
+
+        try store.activate(id: "standalone")
+        #expect(store.defaultRunningDelivery == .steer, "activate must preserve running delivery")
+
+        try store.setReasoningVisible(true)
+        #expect(
+            store.defaultRunningDelivery == .steer,
+            "setReasoningVisible must preserve running delivery"
+        )
+
+        _ = try store.importCA(instanceID: "standalone", pem: "pem-bundle")
+        #expect(store.defaultRunningDelivery == .steer, "importCA must preserve running delivery")
+
+        _ = try store.removeCA(instanceID: "standalone")
+        #expect(store.defaultRunningDelivery == .steer, "removeCA must preserve running delivery")
+
+        _ = try store.enableLocal(pem: "pem-bundle")
+        #expect(store.defaultRunningDelivery == .steer, "enableLocal must preserve running delivery")
+
+        _ = try store.removeCloudCA(instanceID: "cloud-local")
+        #expect(
+            store.defaultRunningDelivery == .steer,
+            "removeCloudCA must preserve running delivery"
+        )
+    }
+
     @Test("the fixture document contains Cloud production and Standalone")
     func fixtureDocumentInstances() {
         let configuration = fixtureConfiguration()

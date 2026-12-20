@@ -1029,6 +1029,13 @@ impl HostRouter {
                     }
                     .encode_to_vec()
                 })
+        } else if status == whalerein_proto::OnlineStatus::Unknown {
+            // A Fork that reached the native call and was recovered as
+            // uncertain needs the same parent reconcile key as the original
+            // reply; otherwise the client cannot offer reconciliation and
+            // falls back to a generic unknown outcome. Admitted (still
+            // in-flight) and Create rows stay generic.
+            fork_unknown_recovery_payload(&row).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1876,21 +1883,12 @@ impl HostRouter {
             {
                 // A persisted uncertain result is actionable via its parent.
                 // An admitted operation still needs command-result recovery.
-                return Ok(ResponsePayload {
-                    payload: Some(response_payload::Payload::LifecycleReceipt(
-                        whalerein_proto::LifecycleReceipt {
-                            operation: "fork".into(),
-                            disposition: disposition as i32,
-                            operation_id: receipt.operation_id.clone(),
-                            phase: "NATIVE".into(),
-                            reason_code: reason.into(),
-                            reconcile_mode: "PARENT_SESSION_ID".into(),
-                            reconcile_key: parent.as_str().into(),
-                            ..Default::default()
-                        },
-                    )),
-                    ..Default::default()
-                });
+                return Ok(fork_lifecycle_response(
+                    &receipt.operation_id,
+                    disposition,
+                    reason,
+                    parent.as_str(),
+                ));
             }
         }
         match receipt.state {
@@ -1965,7 +1963,12 @@ impl HostRouter {
                         .unwrap_or_else(|| "operation rejected".into()),
                 ))
             }
-            ReceiptState::Admitted | ReceiptState::Unknown => Ok(ResponsePayload {
+            ReceiptState::Admitted => Ok(ResponsePayload {
+                error_code: ErrorCode::Conflict as i32,
+                error_detail: "operation is still in progress".into(),
+                ..Default::default()
+            }),
+            ReceiptState::Unknown => Ok(ResponsePayload {
                 error_code: ErrorCode::Unavailable as i32,
                 error_detail: "operation outcome is uncertain".into(),
                 ..Default::default()

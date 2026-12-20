@@ -11,6 +11,37 @@ use whalerein_proto::{live_frame, LiveFrame, MessageUpsert};
 
 pub use crate::session::SessionKey;
 
+/// Classification of a history-unavailable code at the Core boundary.
+///
+/// Transport/watch interruptions can clear on a live event; a retained failure
+/// means the initial history baseline never loaded and only a real snapshot or
+/// cached baseline may clear it. Both the observation publisher and the
+/// conversation store use this single classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryUnavailability {
+    Transport,
+    Retained,
+}
+
+impl HistoryUnavailability {
+    pub(crate) fn from_code(code: &str) -> Self {
+        match code {
+            "host_offline" | "not_paired" | "observation_interrupted" => Self::Transport,
+            _ => Self::Retained,
+        }
+    }
+}
+
+/// Whether a conversation has a usable history baseline. `Unavailable` marks a
+/// retained initial history failure that only a snapshot or cached baseline may
+/// clear; every other state, including a transport-degraded load, is usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HistoryAvailability {
+    #[default]
+    Available,
+    Unavailable,
+}
+
 /// Generates one Core-owned enum with the wire label and numeric mapping.
 /// Unknown values are interpreted by the caller-supplied closure so an outcome
 /// can fall back to `Unspecified` while other enums report `Err`.

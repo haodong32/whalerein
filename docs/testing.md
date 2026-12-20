@@ -230,7 +230,8 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 - Acceptance, S3/COS and benchmark suites are not run on developer machines
   without their credentials or services; they are compile/hygiene checked
   locally and run in the container CI tier.
-- The iOS simulator build, `./repo test ios-unit` (158/158) and
-  `./repo test ios-ui` (4/4) now pass locally with Xcode 27.2 and an iPhone 17
-  Pro simulator; the Android symbol audit is explicitly out of scope for this
-  pass.
+- The iOS simulator build, `./repo test ios-unit --simulator "$UDID"` (529
+  cases: 523 passed, 6 gated StreamMarkdown benchmarks skipped) and
+  `./repo test ios-ui --simulator "$UDID"` (4/4) now pass locally with Xcode
+  27.2 and an iPhone 17 Pro simulator; the Android symbol audit is explicitly
+  out of scope for this pass.

@@ -58,8 +58,11 @@ pub(crate) async fn begin_pairing<R: tauri::Runtime>(
         code: "unavailable",
         message: "Standalone pairing requires a configured relay. Set the relay address in Advanced, then try again.".into(),
     })?;
-    let host_id = crate::runtime::resolve_host_id(host_id, &runtime.installation_id())
-        .ok_or_else(|| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
+    let host_id =
+        crate::runtime::resolve_host_id(host_id, &runtime.installation_id()).ok_or_else(|| {
+            "WHALEREIN_HUB_HOST_ID is missing or not a valid routable Host id for Access pairing"
+                .to_string()
+        })?;
     let identity = state
         .identity()
         .ok_or_else(|| "the Host identity is unavailable".to_string())?;

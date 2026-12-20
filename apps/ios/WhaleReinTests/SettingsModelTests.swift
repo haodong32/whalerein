@@ -300,15 +300,24 @@ struct SettingsModelTests {
         await older.value
         #expect(model.isPreparingLogExport)
         #expect(model.logShareID == nil)
-        // Each export stages a unique file, so the stale result cannot delete or
-        // replace the newer preparation; its own file is swept on a later export.
+        // The stale result arrives while the newer preparation is still in
+        // flight, so its unique file cannot be removed until that preparation
+        // settles and its path is known.
         #expect(model.logShareURL != first)
+        #expect(
+            FileManager.default.fileExists(atPath: first.path),
+            "the stale file stays until the newer preparation settles"
+        )
 
         releaseSecond?.resume()
         await newer.value
         let id = try #require(model.logShareID)
         #expect(model.logShareURL == second)
         #expect(FileManager.default.fileExists(atPath: second.path))
+        #expect(
+            !FileManager.default.fileExists(atPath: first.path),
+            "a superseded export must not leave its staged snapshot behind"
+        )
         model.completeLogShare(completed: true, id: id)
     }
 

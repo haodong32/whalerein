@@ -29,8 +29,9 @@ type Result struct {
 }
 
 // Steps are the bounded, already-scoped store operations and the backend hook
-// one pass uses. Every function is optional except Expire and Claim: a nil hook
-// is skipped instead of failing the pass.
+// one pass uses. Expire and Claim are required; once rows are claimed, Delete is
+// required too (a missing hook is a failure, never a charge release). Other nil
+// hooks are skipped instead of failing the pass.
 type Steps struct {
 	// Batch bounds every statement in the pass.
 	Batch int
@@ -91,15 +92,21 @@ func Sweep(ctx context.Context, steps Steps) (Result, error) {
 		if steps.Keep != nil && !steps.Keep(object) {
 			continue
 		}
-		if steps.Delete != nil {
-			if deleteErr := steps.Delete(ctx, object); deleteErr != nil {
-				result.Failed++
-				if markErr := markFailure(ctx, steps, object, now); markErr != nil {
-					failures = append(failures, markErr)
-				}
-				failures = append(failures, deleteErr)
-				continue
+		if steps.Delete == nil {
+			result.Failed++
+			if markErr := markFailure(ctx, steps, object, now); markErr != nil {
+				failures = append(failures, markErr)
 			}
+			failures = append(failures, errors.New("object cleanup: delete hook is required"))
+			continue
+		}
+		if deleteErr := steps.Delete(ctx, object); deleteErr != nil {
+			result.Failed++
+			if markErr := markFailure(ctx, steps, object, now); markErr != nil {
+				failures = append(failures, markErr)
+			}
+			failures = append(failures, deleteErr)
+			continue
 		}
 		deleted, err := markDeleted(ctx, steps, object, now)
 		if err != nil {

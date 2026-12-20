@@ -203,6 +203,42 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
+    /// Whether a confirmed result for this operation is durable control state
+    /// that recovery, lifecycle receipts or command receipts require.
+    ///
+    /// Query and read kinds can carry conversation pages, queue text,
+    /// attachment bytes or other source content. Their results are operational
+    /// traffic only: they are returned to the immediate caller and re-read on a
+    /// safe retry instead of being written to the journal.
+    pub fn persists_result(&self) -> bool {
+        match self {
+            Self::CreateSession
+            | Self::Fork
+            | Self::Send
+            | Self::Interrupt
+            | Self::SetModel
+            | Self::Approve
+            | Self::AnswerQuestion
+            | Self::QueueEdit
+            | Self::QueueRemove
+            | Self::QueuePromote
+            | Self::AttachmentOpen
+            | Self::AttachmentClose => true,
+            Self::ListInstances
+            | Self::ListSessions
+            | Self::ReadHistory
+            | Self::ReadMessageReply
+            | Self::ReadState
+            | Self::Wait
+            | Self::ReadModel
+            | Self::Watch
+            | Self::ListModels
+            | Self::QueueList
+            | Self::AttachmentPull
+            | Self::Unknown(_) => false,
+        }
+    }
+
     pub fn required_right(&self) -> Option<Right> {
         match self {
             Self::ListInstances
@@ -258,6 +294,30 @@ impl OperationKind {
             Self::Unknown(value) => value.as_str(),
         }
     }
+}
+
+/// Wire codes of operation kinds allowed to persist a confirmed result.
+///
+/// Mirror of [`OperationKind::persists_result`] for raw journal rows and
+/// migrations. Keep the two in sync; the unit test below pins the pairing.
+pub const DURABLE_RESULT_KINDS: &[&str] = &[
+    "create_session",
+    "fork",
+    "send",
+    "interrupt",
+    "set_model",
+    "approve",
+    "answer_question",
+    "queue_edit",
+    "queue_remove",
+    "queue_promote",
+    "attachment_open",
+    "attachment_close",
+];
+
+/// Whether a persisted journal row's kind may carry a durable result.
+pub fn durable_result_kind(kind: &str) -> bool {
+    DURABLE_RESULT_KINDS.contains(&kind)
 }
 
 pub type CapabilitySet = BTreeSet<OperationKind>;
@@ -1230,6 +1290,58 @@ mod tests {
             OperationKind::Unknown("custom".into()).wire_code(),
             "custom"
         );
+    }
+
+    #[test]
+    fn durable_result_allowlist_matches_operation_kinds() {
+        let durable = [
+            OperationKind::CreateSession,
+            OperationKind::Fork,
+            OperationKind::Send,
+            OperationKind::Interrupt,
+            OperationKind::SetModel,
+            OperationKind::Approve,
+            OperationKind::AnswerQuestion,
+            OperationKind::QueueEdit,
+            OperationKind::QueueRemove,
+            OperationKind::QueuePromote,
+            OperationKind::AttachmentOpen,
+            OperationKind::AttachmentClose,
+        ];
+        let queries = [
+            OperationKind::ListInstances,
+            OperationKind::ListSessions,
+            OperationKind::ReadHistory,
+            OperationKind::ReadMessageReply,
+            OperationKind::ReadState,
+            OperationKind::Wait,
+            OperationKind::ReadModel,
+            OperationKind::Watch,
+            OperationKind::ListModels,
+            OperationKind::QueueList,
+            OperationKind::AttachmentPull,
+            OperationKind::Unknown("future_operation".into()),
+        ];
+        for kind in durable {
+            assert!(kind.persists_result(), "{kind:?} must persist its result");
+            assert!(
+                durable_result_kind(kind.wire_code()),
+                "{} missing from the raw journal allowlist",
+                kind.wire_code()
+            );
+        }
+        for kind in queries {
+            assert!(
+                !kind.persists_result(),
+                "{kind:?} must not persist content-bearing query results"
+            );
+            assert!(
+                !durable_result_kind(kind.wire_code()),
+                "{} must not persist a raw journal result",
+                kind.wire_code()
+            );
+        }
+        assert_eq!(DURABLE_RESULT_KINDS.len(), 12);
     }
 
     #[test]

@@ -41,7 +41,7 @@ func (s *Service) Get(ctx context.Context, deviceID, requestID string) (store.Re
 		// A request that never reached a terminal state is expired, not still
 		// host_accepted. Returning the row would make the CLI poll a status
 		// that can never change.
-		s.observeCommand(commandScope(req.HostID, req.DeviceID), req.RequestID, uint64(req.ForwardAttempts)+1, observation.CommandTerminal, observation.OutcomeExpired, 0)
+		s.observeCommand(commandScope(req.HostID, req.DeviceID), req.RequestID, forwardAttemptNumber(req.ForwardAttempts), observation.CommandTerminal, observation.OutcomeExpired, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStageDisposition("command_terminal", string(observation.OutcomeExpired))
 		}
@@ -52,7 +52,7 @@ func (s *Service) Get(ctx context.Context, deviceID, requestID string) (store.Re
 	}
 	if terminalStatus(req.Status) {
 		outcome := commandTerminalOutcome(req.Status)
-		s.observeCommand(commandScope(req.HostID, req.DeviceID), req.RequestID, uint64(req.ForwardAttempts)+1, observation.CommandTerminal, outcome, len(req.ResultBody))
+		s.observeCommand(commandScope(req.HostID, req.DeviceID), req.RequestID, forwardAttemptNumber(req.ForwardAttempts), observation.CommandTerminal, outcome, len(req.ResultBody))
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStageDisposition("command_terminal", string(outcome))
 		}
@@ -233,6 +233,28 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 				"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID)
 		}
 	}
+	// A Host reports a duplicate command whose journal row is still Admitted
+	// as an explicit host_accepted (in-progress) result. The first execution
+	// may still be in flight, and an immediate publish retry can deliver the
+	// same request to the reconnected Host after the original ACK was lost.
+	// Recording a transport outcome here would make Core stop waiting; keep
+	// the row in its bounded retry lifecycle instead so a later duplicate can
+	// recover the confirmed journal result. A journal Unknown answer is outer
+	// unknown and is persisted as a terminal uncertain outcome by the normal
+	// path below. If the retry budget is exhausted without a confirmation,
+	// MarkPublishFailure still records unknown for an unpublished row;
+	// already-published rows stay received.
+	if !terminalStatus(row.Status) &&
+		row.Kind == whalereinv1.RequestKind_REQUEST_KIND_COMMAND &&
+		result.GetStatus() == whalereinv1.OnlineStatus_host_accepted {
+		if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, s.now(), s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+			return fmt.Errorf("defer uncertain duplicate result: %w", markErr)
+		}
+		s.logger.Info("host command in-progress duplicate result deferred",
+			"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
+			"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID)
+		return nil
+	}
 	resultBody := append([]byte(nil), result.GetResultBody()...)
 	if limit := s.resultIngestLimit(row); int64(len(resultBody)) > limit {
 		// Refusal of the bulk body never changes the authoritative outcome,
@@ -260,7 +282,7 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 	if err != nil {
 		return fmt.Errorf("apply host result: %w", err)
 	}
-	attempt := uint64(row.ForwardAttempts) + 1
+	attempt := forwardAttemptNumber(row.ForwardAttempts)
 	if applied {
 		s.observeCommand(commandScope(row.HostID, row.DeviceID), row.RequestID, attempt, observation.CommandReceipt, observation.OutcomeOK, len(resultBody)+len(referenceBytes))
 		if s.metrics != nil {

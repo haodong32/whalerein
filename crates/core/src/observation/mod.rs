@@ -27,7 +27,7 @@ use whalerein_proto::{
 use crate::access::DeliveryClass;
 use crate::api::core::watch::{SinkFuture, UpdateSink};
 use crate::api::{Cancellation, ObservationInterests, SessionEvent, SessionEventPayload};
-use crate::api::{Core, CoreError, CoreResult, QuestionView};
+use crate::api::{Core, CoreError, CoreResult, QuestionFreshness, QuestionView};
 use crate::connection::{QueuedEvent, SubscriptionGuard};
 use crate::conversation::{Conversation, LiveDisposition, ViewUpdate};
 use crate::observation::bench::{
@@ -42,7 +42,7 @@ use crate::util::random_id;
 #[cfg(test)]
 use envelope::emit_receipt_fact;
 use envelope::{emit_join, emit_join_at, frame_fact, handle_envelope, Flow};
-use history::{HistoryReadFuture, PagedHistory};
+use history::{HistoryReadFuture, LiveRecovery, PagedHistory};
 use questions::{PageFuture, QuestionPageSource, QuestionReconciler, Step};
 
 /// Monotonic observer generation. One profile has one active observation, so a
@@ -373,6 +373,10 @@ impl Core {
             admission: Mutex::new(Some((lease, guard))),
             ..ObservationShared::default()
         });
+        // Live updates that can clear the store's transport-class history
+        // failure re-arm the paged history's unavailability report. Shared
+        // with the Questions task, which can emit a Current view.
+        let live_recovery = LiveRecovery::new();
         let mut tasks = Vec::new();
         if let (Some(signal_tx), Some(signal_rx)) = (questions_tx.clone(), questions_rx) {
             tasks.push(tokio::spawn(run_questions(
@@ -383,6 +387,7 @@ impl Core {
                 events_tx.clone(),
                 signal_rx,
                 cancellation.clone(),
+                live_recovery.clone(),
             )));
             drop(signal_tx);
         }
@@ -397,6 +402,7 @@ impl Core {
             cancellation.clone(),
             questions_tx,
             cloud_session.clone(),
+            live_recovery,
         )));
         Ok(SessionObservation {
             session: key.clone(),
@@ -437,6 +443,7 @@ async fn run_owner(
     cancellation: Cancellation,
     questions: Option<watch::Sender<Option<QuestionSignal>>>,
     cloud_session: Option<String>,
+    live_recovery: LiveRecovery,
 ) {
     let mut fresh = false;
     let mut last_watch = None;
@@ -444,7 +451,7 @@ async fn run_owner(
     let mut approvals = ApprovalCache::default();
     let mut paged = interests
         .recent_page
-        .map(|limits| PagedHistory::new(&key, limits));
+        .map(|limits| PagedHistory::new(&key, limits, live_recovery));
     if let Some(paged) = paged.as_mut() {
         let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
         if let Err(error) = paged
@@ -734,15 +741,24 @@ async fn emit_question(
     observation_id: &str,
     generation: u64,
     view: QuestionView,
+    live_recovery: &LiveRecovery,
 ) -> bool {
-    send_event(
+    let current = view.freshness == QuestionFreshness::Current;
+    let sent = send_event(
         events,
         key,
         observation_id,
         generation,
         SessionEventPayload::Questions(view),
     )
-    .await
+    .await;
+    if sent && current {
+        // A Current question collection proves the watch is attached and can
+        // clear the store's transport-class history failure; re-arm the next
+        // history failure report.
+        live_recovery.mark();
+    }
+    sent
 }
 
 struct EventSink<'a> {
@@ -820,7 +836,7 @@ async fn run_connection(
     fresh: bool,
     last_watch: &mut Option<String>,
     conversation: &mut Conversation,
-    paged: Option<&mut PagedHistory>,
+    mut paged: Option<&mut PagedHistory>,
     approvals: &mut ApprovalCache,
     events: &mpsc::Sender<SessionEvent>,
     cancellation: &Cancellation,
@@ -1050,6 +1066,11 @@ async fn run_connection(
             pump.finish().await;
             return Ok(End::Done);
         }
+        // The attach baseline State can clear the store's transport-class
+        // history error; re-arm reporting for a later identical failure.
+        if let Some(paged) = paged.as_deref_mut() {
+            paged.mark_live_recovery();
+        }
     }
     let sync = if interests.conversation && paged.is_none() {
         Some(core.sync_service()?)
@@ -1249,6 +1270,9 @@ async fn conversation_loop(
                         if !sink.emit(&ViewUpdate::State(baseline)).await {
                             pump.finish().await;
                             return Ok(End::Done);
+                        }
+                        if let Some(paged) = paged.as_deref_mut() {
+                            paged.mark_live_recovery();
                         }
                 }
             }
@@ -1477,6 +1501,9 @@ async fn conversation_loop(
                             pump.finish().await;
                             return Ok(End::Done);
                         }
+                        if let Some(paged) = paged.as_deref_mut() {
+                            paged.mark_live_recovery();
+                        }
                     }
                 }
                 if let Some(paged) = paged.as_deref_mut().filter(|_| history_read.is_none()) {
@@ -1671,6 +1698,7 @@ async fn next_question_signal(
     signals.borrow_and_update().clone()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_questions(
     core: Core,
     key: SessionKey,
@@ -1679,6 +1707,7 @@ async fn run_questions(
     events: mpsc::Sender<SessionEvent>,
     mut signals: watch::Receiver<Option<QuestionSignal>>,
     cancellation: Cancellation,
+    live_recovery: LiveRecovery,
 ) {
     let source = CoreQuestionSource {
         core,
@@ -1691,6 +1720,7 @@ async fn run_questions(
         &observation_id,
         generation,
         QuestionView::loading(),
+        &live_recovery,
     )
     .await
     {
@@ -1706,7 +1736,16 @@ async fn run_questions(
             Applied::Stop => return,
             Applied::Ignore => continue,
             Applied::Emit(view) => {
-                if !emit_question(&events, &key, &observation_id, generation, view).await {
+                if !emit_question(
+                    &events,
+                    &key,
+                    &observation_id,
+                    generation,
+                    view,
+                    &live_recovery,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -1720,6 +1759,7 @@ async fn run_questions(
                     &key,
                     &observation_id,
                     generation,
+                    &live_recovery,
                 )
                 .await
                 {
@@ -1740,6 +1780,7 @@ async fn reconcile_questions(
     key: &SessionKey,
     observation_id: &str,
     generation: u64,
+    live_recovery: &LiveRecovery,
 ) -> bool {
     const MAX_RESTARTS: usize = 4;
     let mut restarts = 0usize;
@@ -1750,9 +1791,13 @@ async fn reconcile_questions(
                 let view = reconciler
                     .accepted_view()
                     .unwrap_or_else(QuestionView::loading);
-                return emit_question(events, key, observation_id, generation, view).await;
+                return emit_question(events, key, observation_id, generation, view, live_recovery)
+                    .await;
             }
-            Err(view) => return emit_question(events, key, observation_id, generation, view).await,
+            Err(view) => {
+                return emit_question(events, key, observation_id, generation, view, live_recovery)
+                    .await
+            }
         }
         loop {
             let Some(cursor) = reconciler.read_cursor() else {
@@ -1769,14 +1814,30 @@ async fn reconcile_questions(
                             Applied::Ignore => continue,
                             Applied::Emit(view) => {
                                 reconciler.abort_stage();
-                                return emit_question(events, key, observation_id, generation, view).await;
+                                return emit_question(
+                                    events,
+                                    key,
+                                    observation_id,
+                                    generation,
+                                    view,
+                                    live_recovery,
+                                )
+                                .await;
                             }
                             Applied::Retry => {
                                 reconciler.abort_stage();
                                 restarts += 1;
                                 if restarts > MAX_RESTARTS {
                                     let view = stale_view(reconciler, "question_reconciliation_churn");
-                                    return emit_question(events, key, observation_id, generation, view).await;
+                                    return emit_question(
+                                        events,
+                                        key,
+                                        observation_id,
+                                        generation,
+                                        view,
+                                        live_recovery,
+                                    )
+                                    .await;
                                 }
                                 continue 'reconcile;
                             }
@@ -1789,28 +1850,59 @@ async fn reconcile_questions(
                 Ok(page) => match reconciler.accept_page(page) {
                     questions::PageStep::Read => continue,
                     questions::PageStep::Installed(view) => {
-                        return emit_question(events, key, observation_id, generation, view).await
+                        return emit_question(
+                            events,
+                            key,
+                            observation_id,
+                            generation,
+                            view,
+                            live_recovery,
+                        )
+                        .await
                     }
                     questions::PageStep::Restart(_) => {
                         reconciler.abort_stage();
                         restarts += 1;
                         if restarts > MAX_RESTARTS {
                             let view = stale_view(reconciler, "question_reconciliation_churn");
-                            return emit_question(events, key, observation_id, generation, view)
-                                .await;
+                            return emit_question(
+                                events,
+                                key,
+                                observation_id,
+                                generation,
+                                view,
+                                live_recovery,
+                            )
+                            .await;
                         }
                         continue 'reconcile;
                     }
                     questions::PageStep::Failed(code) => {
                         reconciler.abort_stage();
                         let view = stale_view(reconciler, &code);
-                        return emit_question(events, key, observation_id, generation, view).await;
+                        return emit_question(
+                            events,
+                            key,
+                            observation_id,
+                            generation,
+                            view,
+                            live_recovery,
+                        )
+                        .await;
                     }
                 },
                 Err(error) => {
                     reconciler.abort_stage();
                     let view = stale_view(reconciler, error.code());
-                    return emit_question(events, key, observation_id, generation, view).await;
+                    return emit_question(
+                        events,
+                        key,
+                        observation_id,
+                        generation,
+                        view,
+                        live_recovery,
+                    )
+                    .await;
                 }
             }
         }

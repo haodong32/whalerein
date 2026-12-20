@@ -859,7 +859,21 @@ async fn run_idle_route_monitor_with<I>(
                     .await
                     .is_err()
                 {
-                    return;
+                    // A failed switch normally leaves the old router serving.
+                    // Retry on the next check instead of abandoning route
+                    // migration for the rest of the process lifetime. Stop
+                    // when shutdown won or another transition replaced the
+                    // router (for example a mode switch or newer route).
+                    let router_still_live = runtime
+                        .router()
+                        .is_ok_and(|live| Arc::ptr_eq(&live, &router));
+                    if *shutdown.borrow()
+                        || runtime.stopped.load(Ordering::Acquire)
+                        || !router_still_live
+                    {
+                        return;
+                    }
+                    continue;
                 }
                 // Persist the migrated credential so a Desktop restart does not
                 // reconnect to the old (possibly drained or evicted) node.
@@ -2225,7 +2239,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_route_monitor_keeps_the_live_route_when_the_migrated_credential_cannot_compose() {
+    async fn idle_route_monitor_keeps_the_live_route_and_retries_a_transient_compose_failure() {
         let state = TempState::new();
         let (relay, relay_task) = stalled_ws().await;
         let (target_relay, target_task) = stalled_ws().await;
@@ -2242,31 +2256,6 @@ mod tests {
         let candidates = cloud_candidates(&origin);
         let target_origin = origin.clone();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let server = tokio::spawn(serve_cloud_http(
-            listener,
-            Arc::clone(&seen),
-            move |index, path, _body| match (index, path) {
-                (0, "/api/v1/hub/candidates") => (200, candidates.clone()),
-                (1 | 2, "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
-                (3, "/api/v1/hub/route-check") => (
-                    200,
-                    serde_json::json!({
-                        "action": "switch",
-                        "reason": "better_node",
-                        "authorization": authorization["authorization"],
-                        "target": {
-                            "accessOrigin": target_origin.clone(),
-                            "region": "other",
-                        },
-                        "candidates": [],
-                    })
-                    .to_string(),
-                ),
-                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
-                _ => (404, "{}".to_string()),
-            },
-        ));
-
         let credential = idle_route_credential(&origin, format!("ws://{relay}"));
         let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
         let old_router = runtime.router().expect("old cloud router");
@@ -2276,6 +2265,60 @@ mod tests {
         let route_generation = state.path().join("host").join("cloud-route-generation");
         std::fs::remove_file(&route_generation).expect("initial route generation");
         std::fs::create_dir(&route_generation).unwrap();
+        let route_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_checks_reply = Arc::clone(&route_checks);
+        let retry_observed = Arc::new(Mutex::new(None));
+        let retry_observed_reply = Arc::clone(&retry_observed);
+        let runtime_for_server = Arc::clone(&runtime);
+        let old_router_for_server = Arc::clone(&old_router);
+        let old_authority_for_server = old_authority.clone();
+        let state_for_server = state.path().to_path_buf();
+        let counter_for_server = route_generation.clone();
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |_index, path, _body| match path {
+                "/api/v1/hub/candidates" => (200, candidates.clone()),
+                "/healthz" => (200, "{\"status\":\"ok\"}".to_string()),
+                "/api/v1/hub/route-check" => {
+                    let attempt =
+                        route_checks_reply.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if attempt == 2 {
+                        // The first switch failed to compose; unblock the retry
+                        // after proving the failed attempt left the live route,
+                        // authority and persisted credentials untouched.
+                        let _ = std::fs::remove_dir(&counter_for_server);
+                        let live_is_old = runtime_for_server
+                            .router()
+                            .ok()
+                            .is_some_and(|live| Arc::ptr_eq(&live, &old_router_for_server));
+                        let authority_is_old = runtime_for_server.hub().authority().as_ref()
+                            == Some(&old_authority_for_server);
+                        let credential_saved = state_for_server
+                            .join("relay-credential-local.json")
+                            .exists();
+                        *retry_observed_reply.lock().unwrap() =
+                            Some((live_is_old, authority_is_old, credential_saved));
+                    }
+                    (
+                        200,
+                        serde_json::json!({
+                            "action": "switch",
+                            "reason": "better_node",
+                            "authorization": authorization["authorization"],
+                            "target": {
+                                "accessOrigin": target_origin.clone(),
+                                "region": "other",
+                            },
+                            "candidates": [],
+                        })
+                        .to_string(),
+                    )
+                }
+                "/v1/enrollments/hosts" => (200, enrolled.clone()),
+                _ => (404, "{}".to_string()),
+            },
+        ));
 
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let monitor = tokio::spawn(run_idle_route_monitor_with(
@@ -2292,31 +2335,51 @@ mod tests {
         ));
         tokio::time::timeout(Duration::from_secs(10), monitor)
             .await
-            .expect("the idle monitor must finish after a failed switch")
+            .expect("the idle monitor must finish after the migrated switch")
             .expect("monitor task");
 
-        assert!(
-            !state.path().join("relay-credential-local.json").exists(),
-            "a credential that cannot compose must not be persisted"
-        );
-        let live = runtime
-            .router()
-            .expect("the live route must survive a failed switch");
-        assert!(
-            Arc::ptr_eq(&live, &old_router),
-            "the old router must stay installed"
-        );
-        assert_eq!(
-            runtime.hub().authority().expect("authority"),
-            old_authority,
-            "a failed switch must not change the active authority"
-        );
-        assert_eq!(runtime.snapshot().cloud.state, CloudState::Connecting);
-        assert!(seen
+        let (live_is_old, authority_is_old, credential_saved) = retry_observed
             .lock()
             .unwrap()
-            .iter()
-            .any(|(path, _)| path == "/v1/enrollments/hosts"));
+            .expect("the monitor must retry after a transient compose failure");
+        assert!(
+            live_is_old,
+            "the live route must survive a failed compose until the retry"
+        );
+        assert!(
+            authority_is_old,
+            "a failed switch must not change the active authority"
+        );
+        assert!(
+            !credential_saved,
+            "a credential that cannot compose must not be persisted on the failed attempt"
+        );
+        let saved_path = state.path().join("relay-credential-local.json");
+        let saved: RelayCredential = serde_json::from_slice(
+            &std::fs::read(&saved_path).expect("the retried credential must be persisted"),
+        )
+        .expect("persisted credential");
+        assert_eq!(saved.node_id, "node-2");
+        assert_eq!(saved.ws_url, target_ws);
+        let migrated = runtime
+            .router()
+            .expect("the migrated router must be installed");
+        assert!(
+            !Arc::ptr_eq(&migrated, &old_router),
+            "the successful retry must install the migrated route"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            route_checks.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the monitor must retry the route decision once"
+        );
+        assert!(
+            seen.iter()
+                .filter(|(path, _)| path == "/v1/enrollments/hosts")
+                .count()
+                >= 2
+        );
 
         runtime.shutdown();
         server.abort();

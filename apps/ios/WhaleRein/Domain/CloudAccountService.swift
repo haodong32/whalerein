@@ -81,21 +81,6 @@ enum CloudHostAccess: Equatable, Sendable {
     case unavailable
 }
 
-struct CloudAccountSession: Identifiable, Equatable, Sendable {
-    let sessionId: String
-    let instanceId: String
-    let expiresAt: UInt64
-    let state: CloudAccountSessionState
-
-    var id: String { sessionId }
-}
-
-enum CloudAccountSessionState: String, Equatable, Sendable {
-    case active
-    case pending
-    case revoked
-}
-
 /// Result of a successfully confirmed Cloud computer connection. Core persists
 /// recovery state first; the access URL and device token stay inside Core.
 struct CloudConnectResult: Equatable, Sendable {
@@ -115,10 +100,6 @@ protocol CloudAccountService: AnyObject {
     func cloudStatus() async throws -> CloudAccountStatus
     func cloudRefreshStatus() async throws -> CloudAccount
     func cloudSignOut() async throws -> Bool
-
-    func cloudAccountSessions() async throws -> [CloudAccountSession]
-    func cloudRevokeSession(id: String) async throws -> CloudAccountSessionState
-    func cloudRevokeAllSessions() async throws -> CloudAccountSessionState
 
     func cloudHosts() async throws -> [CloudDirectoryHost]
     func connectCloud(hostId: String) async throws -> CloudConnectResult

@@ -53,8 +53,8 @@ type BlockStore interface {
 // BlockGate is the in-process WebSocket transport gate for quota enforcement.
 type BlockGate interface {
 	ReplaceBlocks(devices, sessions map[string]time.Time)
-	KickDevice(deviceID string) int
-	KickSession(sessionID string) int
+	KickQuotaDevice(deviceID string) int
+	KickQuotaSession(sessionID string) int
 }
 
 // BlockUpdate is one workspace quota block entry delivered by Central's
@@ -318,14 +318,14 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 			if _, done := state.devices[deviceID]; done {
 				continue
 			}
-			e.gate.KickDevice(deviceID)
+			e.gate.KickQuotaDevice(deviceID)
 			state.devices[deviceID] = struct{}{}
 		}
 		for _, sessionID := range workspaceSessions[workspace] {
 			if _, done := state.sessions[sessionID]; done {
 				continue
 			}
-			e.gate.KickSession(sessionID)
+			e.gate.KickQuotaSession(sessionID)
 			state.sessions[sessionID] = struct{}{}
 		}
 		e.kicked[workspace] = state

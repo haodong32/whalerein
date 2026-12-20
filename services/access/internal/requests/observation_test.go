@@ -3,6 +3,7 @@ package requests
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -67,6 +68,149 @@ func commandEvents(t *testing.T, path string) []map[string]any {
 	return events
 }
 
+type observedStage struct {
+	stage   string
+	attempt string
+	outcome string
+}
+
+func observedStages(t *testing.T, path string) []observedStage {
+	t.Helper()
+	events := commandEvents(t, path)
+	out := make([]observedStage, 0, len(events))
+	for _, event := range events {
+		data := event["data"].(map[string]any)
+		out = append(out, observedStage{
+			stage:   data["stage"].(string),
+			attempt: data["attempt"].(json.Number).String(),
+			outcome: data["outcome"].(string),
+		})
+	}
+	return out
+}
+
+// The first online forwarding claim is attempt 1 and is not a recovery. The
+// store's ClaimDueRequests returns the post-increment current attempt, so the
+// old +1 mapping reported every first forward as recover(2).
+func TestFirstOnlineForwardReportsAttemptOneWithoutRecover(t *testing.T) {
+	sink, path := openRequestsSink(t)
+	f := newObservedFixture(t, sink)
+	request := validRequest(f.now, "cmd-1")
+	if _, created, err := f.service.Submit(context.Background(), input(request)); err != nil || !created {
+		t.Fatalf("submit: %v (created %v)", err, created)
+	}
+	row := f.store.rows["req-1"]
+	row.ForwardAttempts = 1
+	f.store.claimRows = []store.Request{row}
+	if err := f.service.ForwardDue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	row.ForwardAttempts = 1
+	f.store.rows["req-1"] = row
+	result := &whalereinv1.HostResult{ProtocolVersion: 1,
+		RequestId: "req-1", HostId: "h1", DeviceId: "d1", CommandId: "cmd-1",
+		PayloadDigest: []byte("digest"), Status: whalereinv1.OnlineStatus_succeeded,
+		ResultBody: []byte("answer"), RelayVersion: RelayEpoch,
+	}
+	if err := f.service.HandleHostResult(context.Background(), "h1", result); err != nil {
+		t.Fatal(err)
+	}
+	stored := f.store.rows["req-1"]
+	stored.Status = whalereinv1.OnlineStatus_succeeded
+	stored.ResultBody = []byte("answer")
+	stored.ForwardAttempts = 1
+	f.store.rows["req-1"] = stored
+	if _, err := f.service.Get(context.Background(), "d1", "req-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []observedStage{
+		{"admit", "1", "ok"},
+		{"receipt", "1", "ok"},
+		{"terminal", "1", "ok"},
+	}
+	got := observedStages(t, path)
+	if len(got) != len(want) {
+		t.Fatalf("command events = %v want %v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("command event %d = %v want %v", index, got[index], want[index])
+		}
+	}
+}
+
+// A forced failed retry claim (the store returned attempt 2) emits exactly one
+// recover(2) and no receipt/terminal event.
+func TestFailedRetryForwardEmitsSingleRecoverTwo(t *testing.T) {
+	sink, path := openRequestsSink(t)
+	f := newObservedFixture(t, sink)
+	request := validRequest(f.now, "cmd-1")
+	if _, created, err := f.service.Submit(context.Background(), input(request)); err != nil || !created {
+		t.Fatalf("submit: %v (created %v)", err, created)
+	}
+	row := f.store.rows["req-1"]
+	row.ForwardAttempts = 2
+	f.store.claimRows = []store.Request{row}
+	f.relay.err = errors.New("ws down")
+	if err := f.service.ForwardDue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []observedStage{
+		{"admit", "1", "ok"},
+		{"recover", "2", "error"},
+	}
+	got := observedStages(t, path)
+	if len(got) != len(want) {
+		t.Fatalf("command events = %v want %v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("command event %d = %v want %v", index, got[index], want[index])
+		}
+	}
+}
+
+// A retry that finds the Host offline does not publish, but it is still one
+// transport attempt. It must emit recover(2, timeout) instead of silently
+// consuming an attempt.
+func TestOfflineRetryForwardEmitsRecoverTwoWithTimeout(t *testing.T) {
+	sink, path := openRequestsSink(t)
+	f := newObservedFixture(t, sink)
+	request := validRequest(f.now, "cmd-1")
+	if _, created, err := f.service.Submit(context.Background(), input(request)); err != nil || !created {
+		t.Fatalf("submit: %v (created %v)", err, created)
+	}
+	row := f.store.rows["req-1"]
+	row.ForwardAttempts = 2
+	f.store.claimRows = []store.Request{row}
+	f.presence.online["h1"] = false
+	if err := f.service.ForwardDue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []observedStage{
+		{"admit", "1", "ok"},
+		{"recover", "2", "timeout"},
+	}
+	got := observedStages(t, path)
+	if len(got) != len(want) {
+		t.Fatalf("command events = %v want %v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("command event %d = %v want %v", index, got[index], want[index])
+		}
+	}
+}
+
 // latency/AC-02.durable-reconnect: a durable command keeps one opaque request
 // identity while a reconnect creates a new transport attempt; receipt and the
 // client terminal read carry the stable identity.
@@ -78,10 +222,10 @@ func TestDurableCommandReconnectKeepsIdentityAndAttempt(t *testing.T) {
 		t.Fatalf("submit: %v (created %v)", err, created)
 	}
 
-	// One earlier publication was not confirmed. The forward loop retries the
-	// same row on a new transport attempt.
+	// One earlier publication was not confirmed. ClaimDueRequests returns the
+	// post-increment current attempt, so the retry claim is attempt 2.
 	row := f.store.rows["req-1"]
-	row.ForwardAttempts = 1
+	row.ForwardAttempts = 2
 	f.store.claimRows = []store.Request{row}
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
@@ -89,7 +233,7 @@ func TestDurableCommandReconnectKeepsIdentityAndAttempt(t *testing.T) {
 	if len(f.relay.published) != 1 {
 		t.Fatalf("reconnect publication = %d", len(f.relay.published))
 	}
-	row.ForwardAttempts = 1
+	row.ForwardAttempts = 2
 	f.store.rows["req-1"] = row
 
 	result := &whalereinv1.HostResult{ProtocolVersion: 1,
@@ -103,7 +247,7 @@ func TestDurableCommandReconnectKeepsIdentityAndAttempt(t *testing.T) {
 	stored := f.store.rows["req-1"]
 	stored.Status = whalereinv1.OnlineStatus_succeeded
 	stored.ResultBody = []byte("answer")
-	stored.ForwardAttempts = 1
+	stored.ForwardAttempts = 2
 	f.store.rows["req-1"] = stored
 	if _, err := f.service.Get(context.Background(), "d1", "req-1"); err != nil {
 		t.Fatal(err)

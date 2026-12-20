@@ -1,11 +1,12 @@
 """G12: a published command stays recoverable when Access loses Host confirmation.
 
-The Access forwarding copy is an opaque status projection. Losing the Host's
-acceptance or terminal result (and later seeing the Host go offline) may close
-that copy as ``host_offline`` or exhaust uncertain publish retries as
-``unknown``. Neither proves the command had no effect. The authenticated Host
-journal remains the authority for the original terminal outcome, and Core
-queries it without submitting the command again.
+The Access forwarding copy is an opaque status projection. Once it has been
+published, losing the Host's acceptance or terminal result keeps it
+``received`` through offline retries rather than finalizing it as
+``host_offline``; a row without confirmation can still exhaust its retry budget
+as ``unknown``. Neither state proves the command had no effect. The
+authenticated Host journal remains the authority for the original terminal
+outcome, and Core queries it without submitting the command again.
 """
 
 import threading
@@ -41,15 +42,21 @@ def _command_row(scenario, command):
     }
 
 
-def _retry_due_while_offline(scenario, command, request_id):
-    """Advance the published row's retry time, exercising the real forward loop.
+def _offline_retry_processed(scenario, command, request_id):
+    """Advance the published row's retry time and wait for a real offline retry.
 
     Access has already confirmed the Host is offline, so this only models the
     elapsed retry interval; it does not rewrite the request status or publish
-    on the request's behalf.
+    on the request's behalf. A row that was published once must stay received
+    while the Host is offline: reporting host_offline (never forwarded) would
+    discard a later authenticated Host result.
     """
     row = _command_row(scenario, command)
-    if row["status"] == "host_offline":
+    if row["attempts"] >= 2:
+        assert row["status"] == "received", (
+            "a published command was finalized as never forwarded after an offline retry"
+        )
+        assert row["published_once"] in (True, 1)
         return True
     scenario.sql(
         "UPDATE requests SET forward_after=(unixepoch()*1000) "
@@ -103,10 +110,10 @@ def test_published_command_survives_offline_retry(rust_scenario, rust_paired_dev
         # the published-but-still-received row until its retry becomes due.
         scenario.plugin.close()
         wait(lambda: host_online(paired_device, scenario.host) is False, timeout=40)
-        wait(lambda: _retry_due_while_offline(scenario, command, request_id), timeout=30)
+        wait(lambda: _offline_retry_processed(scenario, command, request_id), timeout=30)
         closed = _command_row(scenario, command)
-        assert closed["status"] == "host_offline"
-        assert closed["forward_state"] == "none"
+        assert closed["status"] == "received"
+        assert closed["forward_state"] in {"pending", "published"}
         assert closed["attempts"] >= 2
         assert closed["published_once"] in (True, 1)
         assert len(native_user_messages(scenario, native)) == before + 1
@@ -132,9 +139,10 @@ def test_published_command_survives_offline_retry(rust_scenario, rust_paired_dev
     assert recovered.get("message_id")
     assert len(native_user_messages(scenario, native)) == before + 1
     assert pending_commands(paired_device) == []
-    # The misleading final Access copy is preserved, not rewritten: recovery
-    # established the business result through the authenticated Host journal.
-    assert _command_row(scenario, command)["status"] == "host_offline"
+    # Recovery established the business result through the authenticated Host
+    # journal; the Access copy stayed received rather than being rewritten to
+    # a misleading "never forwarded" outcome.
+    assert _command_row(scenario, command)["status"] == "received"
 
 
 @pytest.mark.description(
@@ -198,4 +206,3 @@ def test_ambiguous_publish_recovers_authenticated_outcome(rust_scenario, rust_pa
         assert _command_row(scenario, command)["status"] == "unknown"
     finally:
         proxy.close()
-

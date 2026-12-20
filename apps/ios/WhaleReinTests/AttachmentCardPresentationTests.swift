@@ -8,20 +8,107 @@ import WhaleReinMobile
 
 @Suite("Attachment card presentation")
 struct AttachmentCardPresentationTests {
-    @Test("unavailable covers missing availability and a missing verified file")
+    @Test("only neither a usable local copy nor an available source is unavailable")
     func unavailableMessage() {
         let unavailable = L10n.conversationAttachmentUnavailable.string
+        // A verified local copy keeps the card usable even when the source
+        // block is unavailable.
         #expect(AttachmentCardPresentation.unavailableMessage(
             available: false,
-            fileExists: true
+            localVerified: true,
+            localFileExists: true
+        ) == nil)
+        // An available source can supply a missing local copy.
+        #expect(AttachmentCardPresentation.unavailableMessage(
+            available: true,
+            localVerified: false,
+            localFileExists: false
+        ) == nil)
+        #expect(AttachmentCardPresentation.unavailableMessage(
+            available: true,
+            localVerified: true,
+            localFileExists: true
+        ) == nil)
+        #expect(AttachmentCardPresentation.unavailableMessage(
+            available: false,
+            localVerified: false,
+            localFileExists: false
         ) == unavailable)
         #expect(AttachmentCardPresentation.unavailableMessage(
             available: true,
-            fileExists: false
+            localVerified: true,
+            localFileExists: false
+        ) == nil)
+        #expect(AttachmentCardPresentation.unavailableMessage(
+            available: false,
+            localVerified: true,
+            localFileExists: false
+        ) == unavailable)
+        // A file on disk without a verified transfer is not proof of a usable
+        // local copy; it cannot stand in for an unavailable source.
+        #expect(AttachmentCardPresentation.unavailableMessage(
+            available: false,
+            localVerified: false,
+            localFileExists: true
         ) == unavailable)
         #expect(AttachmentCardPresentation.unavailableMessage(
             available: true,
-            fileExists: true
+            localVerified: false,
+            localFileExists: true
+        ) == nil)
+    }
+
+    @Test("a verified local copy opens even when source unavailability; a missing file re-downloads")
+    func cardActions() {
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: true,
+            localVerified: true,
+            localFileExists: true,
+            sourceAvailable: false
+        ) == .cancelDownload)
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: true,
+            localFileExists: true,
+            sourceAvailable: false
+        ) == .openLocalCopy)
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: true,
+            localFileExists: false,
+            sourceAvailable: true
+        ) == .redownloadMissingLocalCopy)
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: false,
+            localFileExists: false,
+            sourceAvailable: true
+        ) == .download)
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: true,
+            localFileExists: false,
+            sourceAvailable: false
+        ) == nil)
+        // An unverified file must not open as a local copy; an available
+        // source downloads it, and a missing source leaves the card disabled.
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: false,
+            localFileExists: true,
+            sourceAvailable: true
+        ) == .download)
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: false,
+            localFileExists: true,
+            sourceAvailable: false
+        ) == nil)
+        #expect(AttachmentCardPresentation.action(
+            isDownloading: false,
+            localVerified: false,
+            localFileExists: false,
+            sourceAvailable: false
         ) == nil)
     }
 

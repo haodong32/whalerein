@@ -33,6 +33,8 @@ struct AttachmentBlockView: View {
     private var displayName: String {
         AttachmentCardPresentation.displayName(name)
     }
+    /// The verified local path reported by Core, whether or not the file still
+    /// exists on disk.
     private var verifiedURL: URL? {
         guard let transfer, transfer.state == .completed, transfer.verified,
               let path = transfer.localPath, !path.isEmpty
@@ -46,16 +48,19 @@ struct AttachmentBlockView: View {
             localError: localError
         )
     }
-    private var localFileMissing: Bool {
-        guard let transfer, transfer.state == .completed, transfer.verified,
-              let path = transfer.localPath, !path.isEmpty
-        else { return false }
-        return !FileManager.default.fileExists(atPath: path)
+    private var localFileExists: Bool {
+        guard let url = verifiedURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+    private var openableLocalURL: URL? {
+        guard let url = verifiedURL, localFileExists else { return nil }
+        return url
     }
     private var unavailableMessage: String? {
         AttachmentCardPresentation.unavailableMessage(
             available: available,
-            fileExists: !localFileMissing
+            localVerified: verifiedURL != nil,
+            localFileExists: localFileExists
         )
     }
     private var isUnavailable: Bool {
@@ -158,8 +163,8 @@ struct AttachmentBlockView: View {
 
     @ViewBuilder
     private var leading: some View {
-        if isImage, let verifiedURL, !localFileMissing {
-            AttachmentThumbnail(url: verifiedURL)
+        if isImage, let openableLocalURL {
+            AttachmentThumbnail(url: openableLocalURL)
         } else {
             Image(systemName: symbol)
                 .font(.title3)
@@ -193,7 +198,7 @@ struct AttachmentBlockView: View {
         } else if localError || transfer?.state == .failed {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
-        } else if verifiedURL != nil {
+        } else if openableLocalURL != nil {
             Image(systemName: isImage ? "photo" : isText ? "doc.text" : "arrow.up.forward.app")
                 .foregroundStyle(.secondary)
         } else {
@@ -217,21 +222,29 @@ struct AttachmentBlockView: View {
     }
 
     private func activate() {
-        if isDownloading {
+        let action = AttachmentCardPresentation.action(
+            isDownloading: isDownloading,
+            localVerified: verifiedURL != nil,
+            localFileExists: localFileExists,
+            sourceAvailable: available
+        )
+        switch action {
+        case .cancelDownload:
             bridge?.dispatchIgnoringFailure(
                 .cancelAttachment(session: sessionRef, attachmentRef: attachmentRef)
             )
-            return
-        }
-        guard let url = verifiedURL else {
+        case .openLocalCopy:
+            guard let url = openableLocalURL else { return }
+            if isText {
+                sheetURL = url
+                showsTextSheet = true
+            } else {
+                previewURL = url
+            }
+        case .download, .redownloadMissingLocalCopy:
             Task { await download(overwrite: true) }
-            return
-        }
-        if isText {
-            sheetURL = url
-            showsTextSheet = true
-        } else {
-            previewURL = url
+        case nil:
+            break
         }
     }
 

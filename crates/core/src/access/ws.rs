@@ -2242,6 +2242,17 @@ fn close_outcome(frame: Option<CloseFrame>, stable: bool) -> Outcome {
             limit: 0,
             stable,
         },
+        // Access closes a connection affected by an active workspace quota
+        // block with 4410. The pairing and grants stay valid, so the client
+        // backs off and reconnects after the quota reset instead of treating
+        // the disconnect as a revocation.
+        Some(CloseCode::Library(4410)) => Outcome::Disconnected {
+            reason: "quota_exhausted",
+            reason_code: 0,
+            bytes: 0,
+            limit: 0,
+            stable,
+        },
         Some(_) => Outcome::Disconnected {
             reason: "server_disconnect",
             reason_code: 0,
@@ -2477,7 +2488,7 @@ mod tests {
             close_outcome(close(4403), true),
             Outcome::Terminal(_)
         ));
-        for code in [4401u16, 4402, 4408, 1006] {
+        for code in [4401u16, 4402, 4408, 4410, 1006] {
             match close_outcome(close(code), true) {
                 Outcome::Disconnected { stable: true, .. } => {}
                 _ => panic!("close {code} was terminal or unstable"),
@@ -2495,6 +2506,11 @@ mod tests {
         match slow {
             Outcome::Disconnected { reason, .. } => assert_eq!(reason, "slow_consumer"),
             _ => panic!("slow consumer must be retryable"),
+        }
+        let quota = close_outcome(close(4410), true);
+        match quota {
+            Outcome::Disconnected { reason, .. } => assert_eq!(reason, "quota_exhausted"),
+            _ => panic!("quota block must stay retryable and distinct from revocation"),
         }
     }
 
@@ -3510,6 +3526,18 @@ mod tests {
             "a temporary Access outage stays retryable"
         );
         assert!(!is_endpoint_refusal(&transient));
+        let quota = handshake_error(&http_error(429));
+        assert_eq!(quota.status, Some(429));
+        assert!(
+            !is_terminal_handshake(&quota),
+            "a quota-blocked handshake must stay retryable until the reset"
+        );
+        assert!(!is_endpoint_refusal(&quota));
+        let credential = handshake_error(&http_error(403));
+        assert!(
+            is_terminal_handshake(&credential),
+            "a 403 handshake stays a terminal credential rejection"
+        );
     }
 
     #[tokio::test]

@@ -9,6 +9,13 @@ pub(super) enum AuthorityDelivery {
     GenerationChanged,
 }
 
+/// Signed validity window of a relayed Host authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AuthorityWindow {
+    pub issued_at_unix_ms: i64,
+    pub expires_at_unix_ms: i64,
+}
+
 impl Core {
     pub(super) fn outbound_envelope_bytes(&self, host_id: &str) -> u64 {
         let local = self.transport_budget().envelope_bytes;
@@ -208,8 +215,35 @@ impl Core {
         issued_at_unix_ms: i64,
         expires_at_unix_ms: i64,
     ) -> i64 {
-        let lifetime = expires_at_unix_ms.saturating_sub(issued_at_unix_ms);
+        if expires_at_unix_ms <= issued_at_unix_ms {
+            // Defensive: an empty or inverted window is already stale. It must
+            // never schedule a renewal part-way between an impossible window;
+            // validation rejects it before production reaches this helper.
+            return expires_at_unix_ms;
+        }
+        let lifetime = expires_at_unix_ms - issued_at_unix_ms;
         issued_at_unix_ms.saturating_add(lifetime / 2)
+    }
+
+    /// Validate one signed authority window and return its renewal instant.
+    ///
+    /// An authority must carry a strictly positive signed lifetime
+    /// (`issued_at < expires_at`) and must not already be expired. An empty
+    /// (`issued_at == expires_at`) or inverted window is malformed and is
+    /// rejected as protocol-incompatible, not as an ordinary expiry. A future
+    /// `issued_at` is tolerated for clock skew while the window itself remains
+    /// well-formed and unexpired.
+    pub(super) fn validate_authority_window(window: AuthorityWindow, now: i64) -> CoreResult<i64> {
+        if window.issued_at_unix_ms >= window.expires_at_unix_ms {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        if window.expires_at_unix_ms <= now {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        Ok(Self::authority_renewal_instant(
+            window.issued_at_unix_ms,
+            window.expires_at_unix_ms,
+        ))
     }
 
     fn authority_delivery_lock(&self, key: &str, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -253,7 +287,7 @@ impl Core {
     ) -> CoreResult<()>
     where
         F: FnOnce(i64) -> Fut,
-        Fut: std::future::Future<Output = CoreResult<i64>>,
+        Fut: std::future::Future<Output = CoreResult<AuthorityWindow>>,
     {
         let key = format!("{session_id}|{host_id}");
         let generation = self
@@ -273,7 +307,8 @@ impl Core {
         if self.authority_delivery_is_fresh(&key, generation, now) {
             return Ok(());
         }
-        let renew_after = fetch_and_relay(now).await?;
+        let window = fetch_and_relay(now).await?;
+        let renew_after = Self::validate_authority_window(window, now)?;
         let mut deliveries = self
             .authority_deliveries
             .lock()
@@ -304,21 +339,22 @@ impl Core {
             let authority =
                 <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
                     .map_err(|_| CoreError::ProtocolIncompatible)?;
-            if authority.expires_at_unix_ms <= now
-                || authority.session_id != session
+            if authority.session_id != session
                 || authority.host_id != host_id
                 || authority.device_id != config.device_id
             {
                 return Err(CoreError::AuthenticationRequired);
             }
+            let window = AuthorityWindow {
+                issued_at_unix_ms: authority.issued_at_unix_ms,
+                expires_at_unix_ms: authority.expires_at_unix_ms,
+            };
+            Self::validate_authority_window(window, now)?;
             let access = self.access_client().await?;
             access.relay_authority(host_id, &raw).await?;
             self.diagnostics
                 .record_stage("core", "authority", "staged", "none");
-            Ok(Self::authority_renewal_instant(
-                authority.issued_at_unix_ms,
-                authority.expires_at_unix_ms,
-            ))
+            Ok(window)
         })
         .await
     }
@@ -831,7 +867,7 @@ impl Core {
         self.settle(result).await
     }
 
-    fn uncertain_recovery_error(&self, error: CoreError) -> CoreError {
+    pub(super) fn uncertain_recovery_error(&self, error: CoreError) -> CoreError {
         self.diagnostics.record_stage(
             error.source_layer(),
             "command_result_recovery",
@@ -839,11 +875,17 @@ impl Core {
             error.code(),
         );
         match error {
-            // Preserve integrity warnings; they do not assert the command failed.
+            // Preserve integrity warnings and actionable terminal outcomes;
+            // they do not assert the command failed. Authority closure and
+            // re-auth outcomes stay terminal like Revoked so the caller can
+            // re-authenticate instead of seeing an unknown command result.
             CoreError::FingerprintMismatch { .. }
             | CoreError::Security(_)
             | CoreError::Revoked
-            | CoreError::RevokedRetentionUnverified => error,
+            | CoreError::RevokedRetentionUnverified
+            | CoreError::AuthenticationRequired
+            | CoreError::AuthorizationExpired
+            | CoreError::AuthorityClosed(_) => error,
             _ => CoreError::UnknownResult,
         }
     }

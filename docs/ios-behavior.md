@@ -4,21 +4,26 @@ Product behavior and contracts moved out of [ios.md](ios.md): launch and navigat
 
 ## Launch and navigation
 
-A paired launch is conversation-first: the runtime triggers launch restore,
-which loads the authorized Hosts, picks the remembered `lastHostId` when it is still
-authorized (otherwise the first authorized Host, preferring an online one),
-loads that Host's sessions from the service or its cached sessions while
-offline, and opens `lastSessionId` when it is still present. A missing session
-falls back to the most recent session and is persisted as the new last session.
-The root shows an explicit restoring, no-Host, no-session or error state instead
-of a Host list; no-session and error states offer "Choose session" or retry.
+A paired launch is conversation-first through launch restore: the runtime
+restores Cloud sign-in (a Cloud auto-opened Host wins), refreshes the shell,
+loads the authorized Hosts, and selects the remembered last-session Host when it
+is still authorized, otherwise the default Host, first online Host or first
+Host. It loads that Host's sessions from the service or its cached sessions
+while offline. For live profiles, cold start **Policy A** resumes the remembered
+`lastSessionId` only when the remembered Host and session are still present and
+the session is running or waiting for user confirmation; otherwise the Main
+Workbench is shown instead of opening a session. Fixture scenarios open the
+remembered session or the first session. A missing remembered session does not
+fall back to the most recent session. Deep links and sessions opened while
+bootstrap is in flight win over the default landing. The root shows an explicit
+restoring, no-Host, no-session or error state instead of a Host list; no-session
+and error states offer "Choose session" or retry.
 
 Host and session switching is adaptive. Below 720 pt of available width the app
 keeps the bottom-sheet switcher opened from the conversation toolbar
-(`conversation.switcher`, medium/large presentation detents). At 720 pt and
-wider it shows a persistent 300 pt left sidebar (`session.sidebar`) beside the
-conversation in an `HStack`, separated by a `Divider`, and hides the toolbar
-button. The breakpoint helper lives in `AdaptiveLayout`; iPhone portrait widths
+(`sessions.hostSwitcher`, medium/large presentation detents). At 720 pt and
+wider it shows a persistent 300 pt left sidebar beside the conversation in an
+`HStack`, separated by a `Divider`, and hides the toolbar button. The breakpoint helper lives in `AdaptiveLayout`; iPhone portrait widths
 stay compact, iPhone landscape, iPad, and wide Mac Catalyst windows show the
 sidebar, and narrower Catalyst windows fall back to the sheet.
 
@@ -37,7 +42,7 @@ toolbar and sidebar header offer a new-session button when the selected Host
 supports creation. Adding a Host remains available in Settings. The compact
 switcher uses a plain list with a Close control; the wide sidebar uses a native
 sidebar list over `.regularMaterial` without Close. Settings
-(`conversation.settings`) is available from the toolbar, and diagnostics is
+(`sessions.settings`) is available from the toolbar, and diagnostics is
 available in Settings.
 Forget and revoke return to the invitation flow and clear the conversation and
 switcher state.
@@ -76,7 +81,8 @@ writes and validates the materialized instance before committing
 Cloud instances without an imported CA use the iOS platform verifier for both
 HTTPS and WebSocket; an imported CA replaces that trust for the instance.
 
-The welcome screen and Settings offer Cloud production and Standalone service
+The Cloud welcome screen offers hosted sign-in and a self-hosted action that
+switches to Standalone; Settings offers Cloud production and Standalone service
 selection. Debug Developer Tools also offers Staging and Local. Local requires
 the desktop mkcert root and iOS trust for that root.
 Switching requires explicit confirmation, prepares the destination, rebuilds

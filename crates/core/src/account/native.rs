@@ -815,50 +815,68 @@ impl AccountClient {
             nonce: String,
             expires_at: u64,
         }
-        let response = self
-            .http
-            .post(self.endpoint("session/permission/challenge")?)
-            .bearer_auth(credential)
-            .json(&Device {
-                device_id: &identity.device_id,
-                device_identity_key: URL_SAFE_NO_PAD.encode(identity.key.public_key()),
-                credential_digest: token_digest(credential),
-            })
-            .send()
-            .await
-            .map_err(request_error)?;
-        let challenge: Challenge =
-            decode_scoped(self.check_active(response, credential).await?).await?;
-        let nonce: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(challenge.nonce)
-            .map_err(|_| CoreError::ProtocolIncompatible)?
-            .try_into()
-            .map_err(|_| CoreError::ProtocolIncompatible)?;
-        if challenge.expires_at <= unix_now() || challenge.challenge_id.is_empty() {
-            return Err(CoreError::ProtocolIncompatible);
+        // One expired challenge is expected on a slow or delayed exchange; the
+        // client re-signs a fresh challenge once instead of reporting the
+        // permission service as unavailable. A second expiry stays retryable.
+        let mut retried_challenge = false;
+        loop {
+            let response = self
+                .http
+                .post(self.endpoint("session/permission/challenge")?)
+                .bearer_auth(credential)
+                .json(&Device {
+                    device_id: &identity.device_id,
+                    device_identity_key: URL_SAFE_NO_PAD.encode(identity.key.public_key()),
+                    credential_digest: token_digest(credential),
+                })
+                .send()
+                .await
+                .map_err(request_error)?;
+            let challenge: Challenge =
+                decode_scoped(self.check_active(response, credential).await?).await?;
+            let nonce: [u8; 32] = URL_SAFE_NO_PAD
+                .decode(challenge.nonce)
+                .map_err(|_| CoreError::ProtocolIncompatible)?
+                .try_into()
+                .map_err(|_| CoreError::ProtocolIncompatible)?;
+            if challenge.expires_at <= unix_now() || challenge.challenge_id.is_empty() {
+                return Err(CoreError::ProtocolIncompatible);
+            }
+            let signed = format!(
+                "whalerein/v1/device-session|{}|{}|{}|{}",
+                challenge.challenge_id,
+                identity.device_id,
+                hex::encode(nonce),
+                hex::encode(Sha256::digest(credential.as_bytes())),
+            );
+            let proof =
+                URL_SAFE_NO_PAD.encode(identity.key.signing().sign(signed.as_bytes()).as_bytes());
+            let mut body =
+                serde_json::json!({ "challengeId": challenge.challenge_id, "proof": proof });
+            if let Some(origin) = target_origin.filter(|s| !s.is_empty()) {
+                body["accessOrigin"] = serde_json::json!(origin);
+            }
+            let response = self
+                .http
+                .post(self.endpoint("session/permission")?)
+                .bearer_auth(credential)
+                .json(&body)
+                .send()
+                .await
+                .map_err(request_error)?;
+            match decode_scoped(self.check_active(response, credential).await?).await {
+                Ok(permission) => return Ok(permission),
+                Err(error) if permission_challenge_expired(&error) && !retried_challenge => {
+                    retried_challenge = true;
+                }
+                Err(error) if permission_challenge_expired(&error) => {
+                    return Err(CoreError::Unavailable(
+                        "permission challenge expired repeatedly".into(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let signed = format!(
-            "whalerein/v1/device-session|{}|{}|{}|{}",
-            challenge.challenge_id,
-            identity.device_id,
-            hex::encode(nonce),
-            hex::encode(Sha256::digest(credential.as_bytes())),
-        );
-        let proof =
-            URL_SAFE_NO_PAD.encode(identity.key.signing().sign(signed.as_bytes()).as_bytes());
-        let mut body = serde_json::json!({ "challengeId": challenge.challenge_id, "proof": proof });
-        if let Some(origin) = target_origin.filter(|s| !s.is_empty()) {
-            body["accessOrigin"] = serde_json::json!(origin);
-        }
-        let response = self
-            .http
-            .post(self.endpoint("session/permission")?)
-            .bearer_auth(credential)
-            .json(&body)
-            .send()
-            .await
-            .map_err(request_error)?;
-        decode_scoped(self.check_active(response, credential).await?).await
     }
 
     pub(crate) async fn hosts_for_device(
@@ -1341,29 +1359,10 @@ impl AccountClient {
         }
     }
 
-    /// Revoke one client installation and every Host grant it owns.
-    pub(crate) async fn revoke_client_installation(
-        &self,
-        client_id: &str,
-        operation_id: &str,
-    ) -> CoreResult<String> {
-        #[derive(Deserialize)]
-        struct Status {
-            state: String,
-        }
-        let response = self
-            .http
-            .post(self.endpoint(&format!("clients/{client_id}/revoke"))?)
-            .bearer_auth(self.access().await?)
-            .json(&serde_json::json!({ "operationId": operation_id }))
-            .send()
-            .await
-            .map_err(request_error)?;
-        let status: Status = decode_scoped(response).await?;
-        Ok(status.state)
-    }
-
-    /// Replace the Noise key of an explicitly revoked client installation.
+    /// Rotate the Noise key of this client installation while preserving its
+    /// client id. The Cloud rotation is one atomic, idempotent operation: it
+    /// ends every linked App session except the caller's, revokes every Host
+    /// grant, replaces the key and clears the Device revocation fences.
     pub(crate) async fn rotate_client_installation(
         &self,
         client_id: &str,
@@ -1653,7 +1652,7 @@ async fn decode_created<T: DeserializeOwned>(response: Response) -> CoreResult<T
     if response.status() == StatusCode::CREATED {
         return decode(response).await;
     }
-    let (status, code) = rejection(response).await;
+    let (status, code, _) = rejection(response).await;
     if let Some(error) = shared_rejection(status, code.as_deref()) {
         return Err(error);
     }
@@ -1754,16 +1753,63 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+const PERMISSION_CHALLENGE_EXPIRED: &str = "permission challenge expired";
+
+fn permission_challenge_expired(error: &CoreError) -> bool {
+    matches!(error, CoreError::Conflict(message) if message == PERMISSION_CHALLENGE_EXPIRED)
+}
+
 async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T> {
     if matches!(response.status(), StatusCode::OK | StatusCode::ACCEPTED) {
         return decode(response).await;
     }
-    let (status, code) = rejection(response).await;
+    let (status, code, scope) = rejection(response).await;
     if let Some(error) = shared_rejection(status, code.as_deref()) {
         return Err(error);
     }
     let error = match code.as_deref() {
         Some("device_revoked") => CoreError::Revoked,
+        // Cloud `POST /api/v1/client/hosts/{id}/authority` rejections.
+        //
+        // `device_revoked` is a global device-installation revocation and maps
+        // to `Revoked` above.
+        //
+        // A `scope_revoked` problem carrying `scope: "session"` means the App
+        // session expired or was revoked (or its account was disabled while
+        // this request raced): it requires re-authentication, not global
+        // Device `Revoked`. `AuthenticationRequired` is the existing
+        // re-auth/Unauthorized-class outcome and does not set the shell's
+        // global `AccessState::Revoked`.
+        //
+        // `scope: "host"` revokes only one Host grant: it must not set global
+        // `AccessState::Revoked` or discard sibling Hosts. `HostRejected` is
+        // the existing non-global Host-scoped outcome (action `refresh`, exit
+        // 6, AppError `HostRejected`), and it does not trigger
+        // `record_access_failure`.
+        //
+        // Older Cloud responses omit `scope` on a global revocation; any other
+        // scope keeps the global `Revoked` outcome for compatibility.
+        Some("scope_revoked") if scope.as_deref() == Some("session") => {
+            CoreError::AuthenticationRequired
+        }
+        Some("scope_revoked") if scope.as_deref() == Some("host") => CoreError::HostRejected,
+        Some("scope_revoked") => CoreError::Revoked,
+        // Identity/binding mismatches need a fresh sign-in, a wrong Host or
+        // missing grant is not-found, and readiness codes stay retryable so
+        // the caller does not re-auth a healthy session for a transient
+        // issuance delay.
+        Some("device_unbound" | "device_mismatch" | "proof_key_changed") => {
+            CoreError::AuthenticationRequired
+        }
+        Some("device_not_ready") => {
+            CoreError::Unavailable("Device is not ready for Host authority".into())
+        }
+        Some("wrong_host") => CoreError::NotFound("Host is not in this session's scope".into()),
+        Some("authority_not_ready") => CoreError::Unavailable("Host authority is not ready".into()),
+        Some("authority_too_long") => {
+            CoreError::InvalidInput("authority lifetime exceeds policy".into())
+        }
+        Some("challenge_expired") => CoreError::Conflict(PERMISSION_CHALLENGE_EXPIRED.into()),
         Some("authorization_expired") => CoreError::AuthorizationExpired,
         Some("step_up_required") => CoreError::AuthenticationRequired,
         Some("device_conflict") => {
@@ -1794,7 +1840,7 @@ async fn decode_success<T: DeserializeOwned>(response: Response) -> CoreResult<T
     if response.status() == StatusCode::OK {
         return decode(response).await;
     }
-    let (status, code) = rejection(response).await;
+    let (status, code, _) = rejection(response).await;
     if let Some(error) = shared_rejection(status, code.as_deref()) {
         return Err(error);
     }
@@ -1824,18 +1870,19 @@ fn shared_rejection(status: StatusCode, code: Option<&str>) -> Option<CoreError>
     }
 }
 
-/// Read the error status and optional problem code without losing either.
-async fn rejection(response: Response) -> (StatusCode, Option<String>) {
+/// Read the error status and optional problem code/scope without losing any.
+async fn rejection(response: Response) -> (StatusCode, Option<String>, Option<String>) {
     #[derive(Deserialize)]
     struct Problem {
         code: String,
+        #[serde(default)]
+        scope: Option<String>,
     }
     let status = response.status();
-    let code = decode::<Problem>(response)
-        .await
-        .ok()
-        .map(|problem| problem.code);
-    (status, code)
+    let problem = decode::<Problem>(response).await.ok();
+    let code = problem.as_ref().map(|problem| problem.code.clone());
+    let scope = problem.and_then(|problem| problem.scope);
+    (status, code, scope)
 }
 
 async fn decode<T: DeserializeOwned>(mut response: Response) -> CoreResult<T> {

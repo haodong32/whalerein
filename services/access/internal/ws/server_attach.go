@@ -71,14 +71,15 @@ func (s *Server) publishWithHint(channel string, body []byte, correlation string
 	s.registry.publishFromWithHint(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode, hint)
 }
 
-// PublishAcknowledged publishes one reliable message and reports whether the
-// target subscriber acknowledged it before ctx ended. Callers use it where the
-// relay contract treats "published" as "acknowledged by the peer".
-func (s *Server) PublishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
+// PublishHostRequestAcknowledged publishes one reliable message on a Host
+// request channel and reports whether the newest Host connection acknowledged
+// it before ctx ended. It is only for the Host request lane; use the ordinary
+// publish helpers for non-Host fan-out.
+func (s *Server) PublishHostRequestAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
 	if s == nil {
 		return false
 	}
-	return s.registry.publishAcknowledged(ctx, channel, body, correlation, deadline, errorCode)
+	return s.registry.publishHostRequestAcknowledged(ctx, channel, body, correlation, deadline, errorCode)
 }
 
 // SetInboundHandler installs the in-process handler for client-origin messages.
@@ -123,6 +124,23 @@ func (s *Server) SetPresenceObserver(observer func(Principal, Ref, bool)) {
 func (s *Server) KickSession(sessionID string) int { return s.registry.KickSession(sessionID) }
 func (s *Server) KickDevice(deviceID string) int   { return s.registry.KickDevice(deviceID) }
 func (s *Server) KickHost(hostID string) int       { return s.registry.KickHost(hostID) }
+
+// KickQuotaSession and KickQuotaDevice close connections affected by a
+// workspace quota block with the retryable quota close code. They keep the
+// pairing and grants intact, unlike the revocation kicks above.
+func (s *Server) KickQuotaSession(sessionID string) int {
+	if s == nil {
+		return 0
+	}
+	return s.registry.KickQuotaSession(sessionID)
+}
+
+func (s *Server) KickQuotaDevice(deviceID string) int {
+	if s == nil {
+		return 0
+	}
+	return s.registry.KickQuotaDevice(deviceID)
+}
 
 // Counts returns the live host and device connection counts.
 func (s *Server) Counts() (hosts, devices int) { return s.registry.Counts() }

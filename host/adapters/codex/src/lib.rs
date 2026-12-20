@@ -742,21 +742,20 @@ impl CodexAdapter {
         init: &InitializeResult,
         probed: Option<&str>,
     ) -> Result<(), AdapterError> {
+        let reported = user_agent_version(&init.user_agent);
+        let version = reported.as_deref().or(probed);
         if self.config.allow_unverified_version {
             return Ok(());
         }
-        if let Some(version) = user_agent_version(&init.user_agent) {
-            if version != PINNED_VERSION {
-                return Err(AdapterError::AttachmentRejected(format!(
-                    "App Server release {version} is not the pinned {PINNED_VERSION}"
-                )));
-            }
-        } else if let Some(version) = probed {
-            if version != PINNED_VERSION {
-                return Err(AdapterError::AttachmentRejected(format!(
-                    "Codex release {version} is not the pinned {PINNED_VERSION}"
-                )));
-            }
+        let Some(version) = version else {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "App Server did not report a verifiable release; it is not verifiable against the pinned {PINNED_VERSION}"
+            )));
+        };
+        if version != PINNED_VERSION {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "App Server release {version} is not the pinned {PINNED_VERSION}"
+            )));
         }
         Ok(())
     }
@@ -970,9 +969,10 @@ mod tests {
             .verify_server_version(&init("garbage"), Some("0.129.0"))
             .unwrap_err();
         assert!(format!("{error}").contains("0.129.0"));
-        assert!(adapter
+        let error = adapter
             .verify_server_version(&init("garbage"), None)
-            .is_ok());
+            .expect_err("an unverifiable release must be rejected without an explicit opt-in");
+        assert!(format!("{error}").contains("pinned"), "{error}");
 
         let relaxed = CodexAdapter::new(CodexAdapterConfig {
             allow_unverified_version: true,
@@ -980,6 +980,9 @@ mod tests {
         });
         assert!(relaxed
             .verify_server_version(&init("codex/0.129.0 (test)"), None)
+            .is_ok());
+        assert!(relaxed
+            .verify_server_version(&init("garbage"), None)
             .is_ok());
     }
 

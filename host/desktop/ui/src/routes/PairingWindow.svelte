@@ -85,6 +85,16 @@
     stopPolling();
   }
 
+  // The backend no longer tracks the pending invitation. Drop the local copy
+  // and its polling so the window cannot present a dead QR or copyable link.
+  function clearInvitation(detail: string | null) {
+    pairing = null;
+    requests = [];
+    phase = 'idle';
+    statusDetail = detail;
+    stopPolling();
+  }
+
   function applyStatus(next: PairingStatus): boolean {
     now = Date.now();
     statusDetail = next.detail;
@@ -103,10 +113,7 @@
       // relay selection changes. Never keep showing (and polling for) an
       // invitation the backend no longer tracks.
       const clearedLocalInvitation = pairing !== null;
-      pairing = null;
-      requests = [];
-      phase = 'idle';
-      stopPolling();
+      clearInvitation(next.detail);
       if (clearedLocalInvitation && !statusDetail) {
         statusDetail =
           'This invitation was cleared after the Hub account or relay settings changed. Create a new invitation to pair a device.';
@@ -256,6 +263,9 @@
         return;
       await bridge.cancelStandalonePairing();
       invalidateInvitation();
+      // The cancel committed on the Hub. Reflect the cleared invitation before
+      // closing so a failed native close cannot leave a dead invitation live.
+      clearInvitation('This invitation was cancelled. Create a new one to pair a device.');
       closing = true;
       await bridge.closeWindow('pairing');
     } catch (error) {

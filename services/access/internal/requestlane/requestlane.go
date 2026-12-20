@@ -154,6 +154,23 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		}
 		return
 	}
+	if receipt.GetRequestId() != requestID {
+		// The command id was deduplicated against an earlier request identity.
+		// A receipt is bound to its request identity, so the earlier receipt
+		// cannot answer this submission. Reject this identity explicitly; the
+		// caller recovers the durable outcome by command id (same-channel
+		// retries with the same request id still return the original receipt).
+		rejection := &whalereinv1.RequestReceipt{
+			RequestId:       requestID,
+			CommandId:       receipt.GetCommandId(),
+			Status:          whalereinv1.OnlineStatus_rejected,
+			ExpiresAtUnixMs: receipt.GetExpiresAtUnixMs(),
+		}
+		if err := s.deps.Publisher.PublishRequestReceipt(ctx, parsed.HostID, publisher.DeviceID, rejection); err != nil {
+			s.logf("request lane duplicate rejection publish failed", err)
+		}
+		return
+	}
 	if err := s.deps.Publisher.PublishRequestReceipt(ctx, parsed.HostID, publisher.DeviceID, receipt); err != nil {
 		s.logf("request lane receipt publish failed", err)
 	}

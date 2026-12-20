@@ -65,7 +65,13 @@ pub(super) fn start(
         .is_none()
         .then(|| std::env::var("WHALEREIN_HUB_HOST_ID").ok())
         .flatten();
+    let invalid_override = host_override
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
     let Some(host_id) = resolve_host_id(host_override, installation_id) else {
+        if invalid_override {
+            return TransportStart::failed("WHALEREIN_HUB_HOST_ID is not a valid routable Host id");
+        }
         return TransportStart::idle();
     };
     let (host, port, path, username, password, access, secure) = match cloud {
@@ -523,6 +529,28 @@ mod tests {
     }
 
     #[test]
+    fn standalone_transport_rejects_an_invalid_host_id_override() {
+        let _env_guard = crate::test_support::env_lock();
+        let _guard = super::transport_env_lock();
+        std::env::set_var("WHALEREIN_HUB_HOST_ID", "invalid:host");
+        let fixture = Fixture::new();
+        let start = fixture.start(None, Some("127.0.0.1:8443"), "transport-test");
+        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        assert!(
+            start.config.is_none(),
+            "an invalid override must not compose a transport"
+        );
+        assert!(
+            start
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("WHALEREIN_HUB_HOST_ID")),
+            "an invalid override must fail visibly instead of idling: {:?}",
+            start.error
+        );
+    }
+
+    #[test]
     fn standalone_transport_accepts_a_full_websocket_url() {
         let _guard = super::transport_env_lock();
         let fixture = Fixture::new();
@@ -588,6 +616,34 @@ mod tests {
         assert_eq!(config.port, 443);
         assert_eq!(config.path, "/v1/ws");
         assert_eq!(config.endpoint_url(), "wss://access.example.test:443/v1/ws");
+    }
+
+    #[test]
+    fn cloud_transport_reports_a_corrupt_route_generation_counter() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let counter = fixture
+            ._dir
+            .path()
+            .join("host")
+            .join("cloud-route-generation");
+        std::fs::write(&counter, b"not-a-number").unwrap();
+        let start = fixture.start(Some(&credential()), None, "transport-test");
+        assert!(start.router.is_none());
+        assert!(start.config.is_none());
+        assert!(
+            start
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("route generation")),
+            "a corrupt counter must surface a configuration error: {:?}",
+            start.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap(),
+            "not-a-number",
+            "a failed transport start must not rewrite the corrupt counter"
+        );
     }
 
     #[test]

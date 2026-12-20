@@ -2563,6 +2563,40 @@ async fn external_version_mismatch_is_rejected_unless_relaxed() {
 }
 
 #[tokio::test]
+async fn external_unverifiable_release_is_rejected_without_an_opt_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    store
+        .override_method(
+            "initialize",
+            Override::Result(serde_json::json!({
+                "userAgent": "garbage",
+                "codexHome": store.home.to_string_lossy(),
+                "platformFamily": "unix",
+                "platformOs": "macos",
+            })),
+        )
+        .await;
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let candidate = adapter
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|candidate| {
+            candidate.endpoint.descriptor == format!("unix:{}", server.socket.display())
+        })
+        .unwrap();
+    let error = attach_error(&adapter, &candidate).await;
+    assert!(
+        format!("{error}").contains("pinned"),
+        "an unverifiable external release must not attach without an opt-in: {error}"
+    );
+}
+
+#[tokio::test]
 async fn warning_notifications_become_display_safe_notices() {
     let directory = tempfile::tempdir().unwrap();
     let (store, server, _adapter, connection) = external_harness(directory.path()).await;

@@ -80,6 +80,10 @@ func (permitDeps) CompleteCloudDeviceRevocationAt(context.Context, string, strin
 	return nil
 }
 
+func (permitDeps) ClearCloudDeviceRevocation(context.Context, string, string, string) error {
+	return nil
+}
+
 func (permitDeps) EnforceRevocationScope(context.Context, store.RevocationScope) (store.EnforcementReceipt, error) {
 	return store.EnforcementReceipt{}, nil
 }

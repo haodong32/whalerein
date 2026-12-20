@@ -26,8 +26,9 @@ use crate::adapter::{
 use crate::types::{
     ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryBlock,
     HistoryCursor, HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence,
-    NativeCommand, NativeSessionId, OperationKind, QuestionAnswer, QuestionRequest, Receipt,
-    RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceEvent, StoreKind, TurnInput,
+    NativeCommand, NativeSessionId, OperationKind, QuestionAnswer, QuestionRequest, QueueEntry,
+    Receipt, RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceEvent, StoreKind,
+    TurnInput,
 };
 
 /// One-shot barrier used to make delayed or stalled adapter behavior
@@ -124,6 +125,8 @@ pub struct SyntheticInstanceSpec {
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
+    /// One-shot barrier that blocks a native create inside the adapter.
+    pub create_gate: Option<Gate>,
     pub execute_gate: Option<Gate>,
     pub read_gate: Option<Gate>,
     /// Phase reported by `read_state`; Codex reports `"active"` while running.
@@ -133,6 +136,7 @@ pub struct SyntheticInstanceSpec {
     pub disconnect_after_admit: bool,
     pub read_delay: Option<Duration>,
     pub attachments: Vec<SyntheticAttachment>,
+    pub queue: Vec<QueueEntry>,
 }
 
 impl SyntheticInstanceSpec {
@@ -159,6 +163,7 @@ impl SyntheticInstanceSpec {
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
+            create_gate: None,
             execute_gate: None,
             read_gate: None,
             runtime_phase: "idle".into(),
@@ -166,6 +171,7 @@ impl SyntheticInstanceSpec {
             disconnect_after_admit: false,
             read_delay: None,
             attachments: Vec::new(),
+            queue: Vec::new(),
         }
     }
 
@@ -283,6 +289,12 @@ impl SyntheticInstanceSpec {
         self
     }
 
+    pub fn with_queue(mut self, entries: Vec<QueueEntry>) -> Self {
+        self.capabilities.insert(OperationKind::QueueList);
+        self.queue = entries;
+        self
+    }
+
     pub fn with_approval(mut self, request: ApprovalRequest) -> Self {
         self.approvals.push(request);
         self
@@ -295,6 +307,12 @@ impl SyntheticInstanceSpec {
 
     pub fn with_execute_gate(mut self, gate: Gate) -> Self {
         self.execute_gate = Some(gate);
+        self
+    }
+
+    /// Stall one `create_session` call while the test changes Host state.
+    pub fn with_create_gate(mut self, gate: Gate) -> Self {
+        self.create_gate = Some(gate);
         self
     }
 
@@ -347,6 +365,7 @@ struct Runtime {
     spec: SyntheticInstanceSpec,
     incarnation: RwLock<String>,
     execute_count: AtomicUsize,
+    create_count: AtomicUsize,
     resolve_count: AtomicUsize,
     answer_count: AtomicUsize,
     list_calls: AtomicUsize,
@@ -388,6 +407,7 @@ impl Runtime {
             spec,
             incarnation: RwLock::new(incarnation.to_string()),
             execute_count: AtomicUsize::new(0),
+            create_count: AtomicUsize::new(0),
             resolve_count: AtomicUsize::new(0),
             answer_count: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
@@ -490,6 +510,12 @@ impl SyntheticAdapter {
     pub fn execute_count(&self, registration: &str) -> usize {
         self.runtime(registration)
             .map(|runtime| runtime.execute_count.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    pub fn create_count(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.create_count.load(Ordering::SeqCst))
             .unwrap_or(0)
     }
 
@@ -672,6 +698,11 @@ impl AgentConnection for SyntheticConnection {
         if !self.capabilities.contains(&OperationKind::CreateSession) {
             return Err(AdapterError::Unsupported);
         }
+        if let Some(gate) = &self.runtime.spec.create_gate {
+            gate.signal_entered();
+            gate.wait_release().await;
+        }
+        self.runtime.create_count.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.runtime.create_failure.lock().unwrap().take() {
             return Err(error);
         }
@@ -896,7 +927,7 @@ impl AgentConnection for SyntheticConnection {
         Ok(crate::QueueSnapshot {
             available: true,
             running: false,
-            entries: Vec::new(),
+            entries: self.runtime.spec.queue.clone(),
         })
     }
 
