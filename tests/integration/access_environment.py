@@ -155,6 +155,9 @@ log:
                 lines.insert(index + 1, f'  public_url: "{url}"')
                 break
         self.config.write_text("\n".join(lines) + "\n")
+        # The Relay Host fixture connects to the same endpoint the directory
+        # advertises, so fault relays must own the Host transport too.
+        self.ws_url = url
 
     def configure_tls(self, cert_file, key_file, ca_file=None):
         """Serve the WebSocket listener over TLS for this case.

@@ -987,12 +987,22 @@ impl CommandService {
             }
             Ok(result) => Some(self.handle_from_command_result(request_id, command_id, &result)),
             Err(CoreError::UnknownResult) => None,
+            // Revocation, authority closure and actionable re-auth outcomes
+            // are proven terminal outcomes for this command identity. Preserve
+            // them instead of reporting UnknownResult; only
+            // authorization-lost outcomes trigger channel-recovery
+            // resubmission.
             Err(error)
                 if matches!(
                     error,
                     CoreError::ChannelMismatch
                         | CoreError::FingerprintMismatch { .. }
                         | CoreError::Security(_)
+                        | CoreError::Revoked
+                        | CoreError::RevokedRetentionUnverified
+                        | CoreError::AuthenticationRequired
+                        | CoreError::AuthorizationExpired
+                        | CoreError::AuthorityClosed(_)
                 ) || error.device_authorization_lost() =>
             {
                 Some(Err(error))
@@ -1003,6 +1013,11 @@ impl CommandService {
             Err(CoreError::Unavailable(_) | CoreError::Timeout) => None,
             // Any other authoritative query failure cannot produce a proven
             // outcome for this probe; report the original identity as unknown.
+            // That includes a Host-scoped authority refusal during the result
+            // probe, which is indistinguishable here from a rejected
+            // GetCommandResult query, and a definitive Host rejection: the
+            // accepted command may have executed either way. Session re-auth
+            // outcomes above are terminal like Revoked and remain actionable.
             Err(_) => Some(Err(CoreError::UnknownResult)),
         }
     }

@@ -112,6 +112,12 @@ eligible connection while the Cloud login stays valid. Cached permission works
 through its current deadline. Route changes require the selected authority to
 confirm a matching Host grant and fingerprint.
 
+Cloud scoped-authority rejections distinguish their scope: `scope_revoked` with
+`scope: "session"` requires re-authentication without revoking the Device,
+`scope: "host"` rejects only that Host grant, and `device_revoked` or an
+unscoped `scope_revoked` remains a global Device revocation for compatibility
+with older Cloud. Older Cloud may omit `scope` on a global revocation.
+
 Core persists sign-out and its session-scoped retry credential in shared
 instance state before contacting Cloud. Running processes check the current
 session before sending requests or delivering live observation events.
@@ -395,12 +401,19 @@ A client installation identity is the per-instance id plus its Noise static
 keypair. It is created lazily on first pairing and persisted before any network
 request; grants, transport tokens and reconnects do not change it. Revocation
 clears authorization while preserving the identity; explicit forget removes it.
-There is no silent key rotation. An explicit client rotation first revokes
-every Host grant, then asks the account service to replace the key while
-preserving the client id, and finally stores the new key locally. The client
-must re-pair every Host. Resetting without rotation creates a new client id and
-keypair. The account service registers the installation on first pairing and
-can revoke every Host grant it owns without changing any Host identity.
+There is no silent key rotation. An explicit client rotation revokes every
+Host grant and ends every linked App session except the initiating one
+through one atomic, idempotent account-service rotation. That operation
+replaces the key while preserving the client id; Core stores the new key
+locally afterwards. Ordinary client revocation ends every linked App session
+and never uses a retention mode. The client must re-pair every Host. Cloud
+emits `device_cleared` revocation-log entries for the Hosts whose old Device
+revocations the rotation cleared so upgraded Access nodes admit re-pairing;
+older nodes skip the unknown kind and retain the Host fence until upgraded.
+Resetting without rotation creates a new client id and keypair. The account
+service registers the installation on first pairing and can revoke every Host
+grant it owns without changing any Host
+identity.
 
 Queries may retry after channel loss. Controls keep their original command IDs
 and use result recovery instead of blind execution retries. Confirmed revocation

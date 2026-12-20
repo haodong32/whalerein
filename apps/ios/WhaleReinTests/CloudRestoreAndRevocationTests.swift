@@ -1,6 +1,5 @@
 // Regressions for cold-start Cloud auto-open precedence, post-await route
-// fencing, and clearing Cloud sign-in presentation after current-session
-// revocation.
+// fencing and Cloud sign-in state transitions.
 
 import Foundation
 import Testing
@@ -115,51 +114,6 @@ struct CloudRestoreAndRevocationTests {
         let shellHost = try #require(runtime.bridge?.shell?.hosts.first?.hostId)
         #expect(runtime.selectedHostId == shellHost)
         #expect(runtime.bridge?.selectedHostId == shellHost)
-    }
-
-    @Test("current-session revocation clears Cloud sign-in presentation")
-    func currentSessionRevocationClearsCloudSignIn() async throws {
-        let (runtime, directory) = try makePatrolRuntime()
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = []
-        let cloud = CloudTestFixtures.model(fake)
-        runtime.cloudSignIn = cloud
-        runtime.installCallbacks()
-        await cloud.restore()
-        #expect(cloud.account != nil)
-
-        let settings = try #require(runtime.accountSettings)
-        settings.onSignedOut?(true)
-
-        #expect(cloud.account == nil)
-        #expect(cloud.phase == .signedOut)
-        #expect(cloud.logoutPending)
-        #expect(runtime.isPaired == false)
-        #expect(runtime.conversation == nil)
-    }
-
-    @Test("current-session revocation passes through a confirmed sign-out state")
-    func currentSessionRevocationConfirmedSignOut() async throws {
-        let (runtime, directory) = try makePatrolRuntime()
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let fake = FakeCloudAccountService()
-        fake.account = CloudTestFixtures.account
-        fake.hosts = []
-        let cloud = CloudTestFixtures.model(fake)
-        runtime.cloudSignIn = cloud
-        runtime.installCallbacks()
-        await cloud.restore()
-
-        let settings = try #require(runtime.accountSettings)
-        settings.onSignedOut?(false)
-
-        #expect(cloud.account == nil)
-        #expect(cloud.logoutPending == false)
-        #expect(runtime.isPaired == false)
     }
 
     @Test("an older directory refresh failure cannot overwrite a newer success")
@@ -996,18 +950,6 @@ private final class ConfirmedHostOverrideService: CloudAccountService {
 
     func cloudSignOut() async throws -> Bool {
         try await base.cloudSignOut()
-    }
-
-    func cloudAccountSessions() async throws -> [CloudAccountSession] {
-        try await base.cloudAccountSessions()
-    }
-
-    func cloudRevokeSession(id: String) async throws -> CloudAccountSessionState {
-        try await base.cloudRevokeSession(id: id)
-    }
-
-    func cloudRevokeAllSessions() async throws -> CloudAccountSessionState {
-        try await base.cloudRevokeAllSessions()
     }
 
     func cloudHosts() async throws -> [CloudDirectoryHost] {

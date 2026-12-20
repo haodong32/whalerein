@@ -76,17 +76,26 @@ impl AppState {
         )
     }
 
+    /// Close the open conversation and release the management scope bound to
+    /// it. A Host-only management scope is preserved so a subsequent Host
+    /// catalog read can still bind its Host.
+    pub(crate) fn close_conversation(&mut self) {
+        self.conversation.close();
+        self.session_management.release_session_scope();
+    }
+
     /// Advance the identity epoch and drop every identity-scoped projection in
     /// one transition.
     ///
     /// The exhaustive destructuring makes classifying a newly added store a
     /// compile error instead of a silently missed reset hook.
     pub(crate) fn reset_identity(&mut self) {
+        self.close_conversation();
         self.identity_epoch = self.identity_epoch.advance();
         let AppState {
             shell,
             session_list,
-            conversation,
+            conversation: _,
             session_management,
             attachments,
             diagnostics,
@@ -94,7 +103,6 @@ impl AppState {
         } = self;
         shell.reset_identity();
         session_list.reset_identity();
-        conversation.close();
         session_management.reset_identity();
         attachments.reset_identity();
         // Diagnostics holds one redacted capture chosen by the user, not a
@@ -148,17 +156,23 @@ impl AppState {
         if removed_hosts.is_empty() {
             return;
         }
+        if self
+            .conversation
+            .session()
+            .is_some_and(|session| removed_hosts.contains(&session.host_id))
+        {
+            self.close_conversation();
+        }
         let AppState {
             shell: _,
             session_list,
-            conversation,
+            conversation: _,
             session_management,
             attachments,
             diagnostics,
             identity_epoch: _,
         } = self;
         session_list.clear_hosts(removed_hosts);
-        conversation.close_if_host_in(removed_hosts);
         session_management.clear_hosts(removed_hosts);
         attachments.clear_hosts(removed_hosts);
         // Diagnostics holds one redacted capture chosen by the user, not a

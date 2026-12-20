@@ -24,7 +24,7 @@ type Registry struct {
 	hosts        map[string]int
 	devices      map[string]int
 	// subChanged is closed and replaced whenever a channel gains a subscriber,
-	// waking any publishAcknowledged caller without busy-polling.
+	// waking any publishHostRequestAcknowledged caller without busy-polling.
 	subChanged chan struct{}
 	// inbound receives client-origin messages directly in-process without any
 	// wildcard subscription table.
@@ -164,15 +164,12 @@ func deviceFixedChannels(hostID, deviceID string) []string {
 	}
 }
 
-// onlineLocked reports whether the principal already had a live connection.
+// onlineLocked reports whether the principal already had a presence-effective
+// live connection. A socket registered with an already-expired permit is kept
+// only for the REAUTH grace window and does not count as online until a refresh
+// extends its deadline.
 func (r *Registry) onlineLocked(principal Principal) bool {
-	switch principal.Kind {
-	case KindHost:
-		return r.hosts[principal.HostID] > 0
-	case KindDevice:
-		return r.devices[principal.DeviceID] > 0
-	}
-	return false
+	return r.liveLocked(principal)
 }
 
 // liveConnsLocked returns the tracked connections whose socket is still open.
@@ -332,18 +329,18 @@ func (r *Registry) publishWithCode(channel string, body []byte, correlation stri
 	r.publishFromWithCode(Publisher{}, 0, channel, body, correlation, reliable, deadline, errorCode)
 }
 
-// publishAcknowledged publishes one reliable message and reports whether the
-// target peer acknowledged it before ctx ended. A reliable publish with no
-// live receiver is lost; when no live subscriber exists, the caller waits for
-// one to connect/subscribe until ctx ends. A closed socket that has not yet
-// been removed from the routing table is not a receiver: treating it as one
-// made a reconnecting Host fail fast instead of waiting for its replacement.
-//
-// A Host may briefly hold two sockets during a reconnect, and both
-// auto-subscribe to host/<id>/request. Waiting for every duplicate would turn a
-// healthy ACK into a timeout, so host delivery targets the single
-// newest-generation live connection and returns on its first ACK.
-func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
+// publishHostRequestAcknowledged publishes one reliable message on a Host
+// request channel and reports whether the newest live Host connection
+// acknowledged it before ctx ended. A reliable publish with no live receiver is
+// lost; when no live subscriber exists, the caller waits for one to
+// connect/subscribe until ctx ends. A closed socket that has not yet been
+// removed from the routing table is not a receiver: treating it as one made a
+// reconnecting Host fail fast instead of waiting for its replacement. A Host
+// may briefly hold two sockets during a reconnect, both auto-subscribed to
+// host/<id>/request; delivery targets the single newest-generation live
+// connection and returns on its first ACK. Non-Host fan-out must use the
+// ordinary publish helpers.
+func (r *Registry) publishHostRequestAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
 	for {
 		var subscribers []*Conn
 		var waitCh chan struct{}
@@ -370,22 +367,26 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 			}
 		}
 		subscribers = newestHostSubset(subscribers)
-		type ackWait struct {
-			ack    <-chan bool
-			closed <-chan struct{}
-		}
-		acks := make([]ackWait, 0, len(subscribers))
-		for _, conn := range subscribers {
-			if conn.isClosed() {
-				continue
+		if len(subscribers) == 0 {
+			// Only non-Host subscribers are present; this lane targets Hosts
+			// only, so wait for a live Host connection instead of delivering
+			// to the wrong principal.
+			select {
+			case <-ctx.Done():
+				return false
+			case <-waitCh:
 			}
+			continue
+		}
+		waits := make([]publishAckWait, 0, len(subscribers))
+		for _, conn := range subscribers {
 			ack, ok := conn.deliverWithAck(channel, body, correlation, true, deadline, errorCode, true)
 			if !ok || ack == nil {
 				continue
 			}
-			acks = append(acks, ackWait{ack: ack, closed: conn.closed})
+			waits = append(waits, publishAckWait{ack: ack, closed: conn.closed})
 		}
-		if len(acks) == 0 {
+		if len(waits) == 0 {
 			// Every candidate closed before a frame could be enqueued. Nothing
 			// was sent, so wait for a live replacement (or the context
 			// deadline) and evaluate the routing table again.
@@ -396,38 +397,60 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 			}
 			continue
 		}
-		// Return on the first valid ACK; the target set is one connection for a
-		// Host lane and the documented fan-out otherwise.
-		for _, wait := range acks {
-			select {
-			case acknowledged := <-wait.ack:
-				return acknowledged
-			case <-wait.closed:
-				return false
-			case <-ctx.Done():
-				return false
-			}
+		acknowledged, retry := waitPublishAck(ctx, waits)
+		if retry {
+			continue
 		}
-		return false
+		return acknowledged
 	}
 }
 
-// newestHostSubset keeps only the highest-generation Host connection when the
-// subscriber set contains Hosts. Other principals keep the documented fan-out.
+// publishAckWait is one delivered reliable frame's outcome channels.
+type publishAckWait struct {
+	ack    <-chan bool
+	closed <-chan struct{}
+}
+
+// waitPublishAck waits for the first target outcome. An ACK already buffered
+// before the socket closed wins: the peer may write ACK and close immediately,
+// leaving both channels ready and making a plain select nondeterministic. A
+// close with no observed ACK asks the caller to retry against the routing
+// table (a replacement Host may connect), while a false ACK or context end is
+// final.
+func waitPublishAck(ctx context.Context, waits []publishAckWait) (acknowledged, retry bool) {
+	for _, wait := range waits {
+		select {
+		case ack := <-wait.ack:
+			return ack, false
+		case <-wait.closed:
+			select {
+			case ack := <-wait.ack:
+				return ack, false
+			default:
+			}
+			return false, true
+		case <-ctx.Done():
+			return false, false
+		}
+	}
+	return false, false
+}
+
+// newestHostSubset keeps only the highest-generation live Host connection.
+// Non-Host principals are never targets for the Host request lane; the caller
+// waits for a live Host instead of fanning out to them.
 func newestHostSubset(subscribers []*Conn) []*Conn {
 	var newest *Conn
-	hasHost := false
 	for _, conn := range subscribers {
 		if conn.principal.Kind != KindHost || conn.isClosed() {
 			continue
 		}
-		hasHost = true
 		if newest == nil || conn.id > newest.id {
 			newest = conn
 		}
 	}
-	if !hasHost || newest == nil {
-		return subscribers
+	if newest == nil {
+		return nil
 	}
 	return []*Conn{newest}
 }
@@ -481,10 +504,15 @@ func presenceKey(principal Principal) string {
 	return string(principal.Kind)
 }
 
-// liveLocked reports whether the principal has a connection whose socket is
-// still open. The caller must hold r.mu.
+// liveLocked reports whether the principal has a presence-effective connection
+// whose socket is still open. A presence-deferred socket is registered for
+// REAUTH grace but intentionally excluded until a refresh makes it effective.
+// The caller must hold r.mu.
 func (r *Registry) liveLocked(principal Principal) bool {
 	for _, conn := range r.liveConnsOfKindLocked(principal.Kind) {
+		if conn.presenceDeferred.Load() {
+			continue
+		}
 		switch principal.Kind {
 		case KindHost:
 			if conn.principal.HostID == principal.HostID {
@@ -499,13 +527,17 @@ func (r *Registry) liveLocked(principal Principal) bool {
 	return false
 }
 
-// liveHostLocked reports whether one Device currently has a live connection
-// bound to one Host. The caller must hold r.mu.
+// liveHostLocked reports whether one Device currently has a presence-effective
+// live connection bound to one Host. Presence-deferred sockets are excluded.
+// The caller must hold r.mu.
 func (r *Registry) liveHostLocked(hostID, deviceID string) bool {
 	if hostID == "" || deviceID == "" {
 		return false
 	}
 	for _, conn := range r.liveConnsOfKindLocked(KindDevice) {
+		if conn.presenceDeferred.Load() {
+			continue
+		}
 		if conn.principal.HostID == hostID && conn.principal.DeviceID == deviceID {
 			return true
 		}
@@ -759,6 +791,9 @@ func (r *Registry) ConnectedDeviceIDs() map[string]bool {
 	live := r.liveConnsOfKindLocked(KindDevice)
 	out := make(map[string]bool, len(live))
 	for _, conn := range live {
+		if conn.presenceDeferred.Load() {
+			continue
+		}
 		if conn.principal.DeviceID != "" {
 			out[conn.principal.DeviceID] = true
 		}
@@ -902,6 +937,24 @@ func (r *Registry) KickSession(sessionID string) int {
 // KickDevice closes every connection of one Device.
 func (r *Registry) KickDevice(deviceID string) int {
 	return r.Kick(CloseRevoked, "device revoked", func(p Principal) bool {
+		return p.DeviceID != "" && p.DeviceID == deviceID
+	})
+}
+
+// KickQuotaSession closes every connection bound to one App session because a
+// workspace quota block ended its execution. The retryable quota close keeps
+// the pairing and grants; it is deliberately distinct from revocation.
+func (r *Registry) KickQuotaSession(sessionID string) int {
+	return r.Kick(CloseQuotaExceeded, "quota_exhausted", func(p Principal) bool {
+		return p.SessionID != "" && p.SessionID == sessionID
+	})
+}
+
+// KickQuotaDevice closes every connection of one Device because a workspace
+// quota block ended its execution. The retryable quota close keeps the pairing
+// and grants; it is deliberately distinct from revocation.
+func (r *Registry) KickQuotaDevice(deviceID string) int {
+	return r.Kick(CloseQuotaExceeded, "quota_exhausted", func(p Principal) bool {
 		return p.DeviceID != "" && p.DeviceID == deviceID
 	})
 }

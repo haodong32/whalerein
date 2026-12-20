@@ -2,10 +2,12 @@
 //!
 //! Membership is replaced only by the completed final page for the same scope
 //! and visibility generation, including an explicitly complete empty page.
-//! Partial pages, timeouts and disconnects retain previously authorized rows
-//! marked stale. Unsharing removes the scope immediately. A page captured for
-//! an older generation can never restore rows, because the store re-checks the
-//! checked flag and generation inside the replacement transaction.
+//! Partial pages insert or refresh the rows they observed and retain prior
+//! unobserved rows marked stale; timeouts and disconnects retain prior rows
+//! stale without adding anything. Unsharing removes the scope immediately. A
+//! page captured for an older generation can never restore rows, because the
+//! store re-checks the checked flag and generation inside the replacement
+//! transaction.
 //!
 //! Visibility is computed per device request from one instance at a time. There
 //! is no whole-Host cache fallback: an offline or partial instance contributes
@@ -55,9 +57,10 @@ impl Inventory {
 
     /// Apply a fetched page captured at `generation`.
     ///
-    /// Complete pages replace membership. Partial pages keep membership and
-    /// mark it stale. Both are ignored when the instance was unchecked or the
-    /// generation moved while the page was being fetched.
+    /// Complete pages replace membership. Partial pages keep membership, add or
+    /// refresh observed rows and leave unobserved prior rows stale. Both are
+    /// ignored when the instance was unchecked or the generation moved while
+    /// the page was being fetched.
     pub fn apply_page(
         &self,
         authority: &str,
@@ -299,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_page_keeps_rows_and_marks_them_stale() {
+    fn partial_page_inserts_observed_rows_and_keeps_unobserved_rows_stale() {
         let (_dir, inventory, _store, instance) = fixture(StoreKind::Isolated);
         let generation = instance.visibility_generation;
         let complete = SessionPage {
@@ -323,8 +326,26 @@ mod tests {
         let rows = inventory
             .visible_sessions(AUTHORITY, &instance)
             .expect("rows");
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].stale);
+        assert_eq!(
+            rows.len(),
+            2,
+            "a partial page must expose newly observed rows without dropping prior rows"
+        );
+        let a = rows
+            .iter()
+            .find(|row| row.native_id == "a")
+            .expect("unobserved prior row remains visible");
+        assert!(a.active, "a partial page must not deactivate prior rows");
+        assert!(a.stale, "an unobserved prior row stays stale");
+        let b = rows
+            .iter()
+            .find(|row| row.native_id == "b")
+            .expect("newly observed row is visible");
+        assert!(b.active);
+        assert!(
+            !b.stale,
+            "a row observed on the live partial page must be fresh"
+        );
     }
 
     #[test]

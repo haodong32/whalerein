@@ -160,6 +160,29 @@ impl ErrorCode {
             "route_stale" => Self::Unavailable,
             "policy_denied" => Self::Unauthorized,
             "node_unavailable" => Self::Unavailable,
+            // Core-local classifications. These are stable tokens returned by
+            // `CoreError::code()` in addition to the protocol vocabulary.
+            // Authority loss groups with reauth/exit-4 failures.
+            "authority_closed" => Self::Unauthorized,
+            // A changed Host fingerprint is a refresh-class conflict, never a
+            // grant revocation or an authentication shortcut.
+            "host_fingerprint_mismatch" => Self::Conflict,
+            // Core maps cache failures to action `retry`; a busy cache is the
+            // transient case the cache contract keeps rebuildable.
+            "cache_error" => Self::Unavailable,
+            // Integrity/decoding failures are not authorization loss and do
+            // not become automatic retries.
+            "security_error" => Self::Internal,
+            // Configuration failures are input errors: Core's action is
+            // `fix_input` and its exit code is 2.
+            "invalid_configuration"
+            | "unreadable_config"
+            | "invalid_syntax"
+            | "invalid_url"
+            | "invalid_tls"
+            | "invalid_mode"
+            | "invalid_mode_fields"
+            | "authority_override" => Self::InvalidInput,
             "pairing_fenced" => Self::Cancelled,
             "pairing_committed_unavailable" | "pairing_committed_unconfirmed" => Self::Unavailable,
             "approval_rejected" => Self::Cancelled,
@@ -302,7 +325,126 @@ mod tests {
                 "wire code {name} mapped to {mapped:?} which Swift surfaces as {} instead of {expected}",
                 surface_case(mapped)
             );
+            let proto = whalerein_proto::ErrorCode::from_str_name(name)
+                .unwrap_or_else(|| panic!("{name} is not a protocol error code"));
+            let expected_action = entry["wireAction"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} has no recorded wireAction"));
+            assert_eq!(
+                crate::api::error_code_action(proto),
+                expected_action,
+                "wire code {name} has a recorded wireAction that drifted from the shared action table"
+            );
         }
+    }
+
+    /// Every stable code `CoreError::code()` can return, classified at the
+    /// app-state boundary. Any new Core error code must be either added here
+    /// with a deliberate classification or the sample/table test fails.
+    const CORE_ERROR_CLASSIFICATIONS: &[(&str, ErrorCode)] = &[
+        ("invalid_argument", ErrorCode::InvalidInput),
+        ("not_found", ErrorCode::NotFound),
+        ("unauthorized", ErrorCode::Unauthorized),
+        ("authentication_required", ErrorCode::AuthenticationRequired),
+        ("authorization_expired", ErrorCode::AuthorizationExpired),
+        ("revoked", ErrorCode::Revoked),
+        // Authority loss (deleted session, revoked grant or removed Host) is
+        // an authorization outcome: Core's own exit code is 4 and its action
+        // is `reauth`, matching Unauthorized.
+        ("authority_closed", ErrorCode::Unauthorized),
+        ("quota_exhausted", ErrorCode::QuotaExhausted),
+        ("host_offline", ErrorCode::HostOffline),
+        ("rejected", ErrorCode::HostRejected),
+        ("timeout", ErrorCode::Timeout),
+        ("unknown", ErrorCode::UnknownResult),
+        ("conflict", ErrorCode::Conflict),
+        ("unsupported_capability", ErrorCode::Unsupported),
+        (
+            "protocol_version_incompatible",
+            ErrorCode::ProtocolIncompatible,
+        ),
+        ("selection_required", ErrorCode::SelectionRequired),
+        ("instance_unavailable", ErrorCode::InstanceUnavailable),
+        ("payload_digest_mismatch", ErrorCode::ApprovalDigestMismatch),
+        ("cancelled", ErrorCode::Cancelled),
+        ("pairing_fenced", ErrorCode::Cancelled),
+        ("pairing_committed_unavailable", ErrorCode::Unavailable),
+        ("pairing_committed_unconfirmed", ErrorCode::Unavailable),
+        // Fingerprint mismatch is a refresh-class conflict, never a grant
+        // revocation or an authentication shortcut.
+        ("host_fingerprint_mismatch", ErrorCode::Conflict),
+        ("not_paired", ErrorCode::NotPaired),
+        ("channel_mismatch", ErrorCode::ChannelMismatch),
+        // Core maps cache failures to action `retry`; a busy cache is the
+        // transient case the docs say stays rebuildable rather than terminal.
+        ("cache_error", ErrorCode::Unavailable),
+        // Integrity/decoding failures are not authorization loss and are not
+        // treated as retryable; AppError has no dedicated security variant.
+        ("security_error", ErrorCode::Internal),
+        ("internal", ErrorCode::Internal),
+        ("unavailable", ErrorCode::Unavailable),
+        ("invalid_configuration", ErrorCode::InvalidInput),
+        ("unreadable_config", ErrorCode::InvalidInput),
+        ("invalid_syntax", ErrorCode::InvalidInput),
+        ("invalid_url", ErrorCode::InvalidInput),
+        ("invalid_tls", ErrorCode::InvalidInput),
+        ("invalid_mode", ErrorCode::InvalidInput),
+        ("invalid_mode_fields", ErrorCode::InvalidInput),
+        ("authority_override", ErrorCode::InvalidInput),
+        // Protocol ErrorCode variants that can cross Host, Source or Access.
+        ("error_code_unspecified", ErrorCode::Internal),
+        ("forbidden", ErrorCode::Unauthorized),
+        ("expired", ErrorCode::Unavailable),
+        ("approval_expired", ErrorCode::Conflict),
+        ("approval_version_mismatch", ErrorCode::Conflict),
+        ("approval_already_resolved", ErrorCode::Conflict),
+        ("approval_unavailable", ErrorCode::Conflict),
+        ("snapshot_required", ErrorCode::Unavailable),
+        ("revocations_pending", ErrorCode::Unavailable),
+        ("rate_limited", ErrorCode::RateLimited),
+        ("payload_too_large", ErrorCode::PayloadTooLarge),
+        ("route_stale", ErrorCode::Unavailable),
+        ("policy_denied", ErrorCode::Unauthorized),
+        ("node_unavailable", ErrorCode::Unavailable),
+        ("channel_replaced", ErrorCode::Unavailable),
+        ("approval_rejected", ErrorCode::Cancelled),
+    ];
+
+    #[test]
+    fn every_core_error_code_has_an_explicit_app_classification() {
+        let expected: std::collections::BTreeMap<&str, ErrorCode> =
+            CORE_ERROR_CLASSIFICATIONS.iter().copied().collect();
+        let mut sampled = std::collections::BTreeSet::new();
+        for error in CoreError::all_code_samples() {
+            let wire = error.code();
+            sampled.insert(wire);
+            let mapped = ErrorCode::from_wire(wire);
+            assert_ne!(
+                mapped,
+                ErrorCode::Other,
+                "Core wire code {wire} has no explicit app-state classification"
+            );
+            let expected = expected.get(wire).unwrap_or_else(|| {
+                panic!("Core wire code {wire} is missing from CORE_ERROR_CLASSIFICATIONS")
+            });
+            assert_eq!(
+                mapped, *expected,
+                "unexpected classification for Core wire code {wire}"
+            );
+        }
+        let table: std::collections::BTreeSet<&str> = expected.keys().copied().collect();
+        assert_eq!(
+            sampled, table,
+            "Core code samples and the classification table must cover the same codes"
+        );
+        assert!(
+            AppError::from_code("cache_error").retryable,
+            "a busy cache is retryable through Core's `retry` action"
+        );
+        assert!(
+            !AppError::from_code("security_error").retryable,
+            "integrity/decoding failures must not become automatic retries"
+        );
     }
 
     const ALL: [ErrorCode; 27] = [

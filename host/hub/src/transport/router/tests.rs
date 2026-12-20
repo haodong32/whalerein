@@ -447,12 +447,16 @@ async fn establish(router: &HostRouter, device: &mut Device) {
 }
 
 fn aad(device: &Device, id: &str, expires: i64) -> Vec<u8> {
+    aad_with_command(device, id, "", expires)
+}
+
+fn aad_with_command(device: &Device, id: &str, command_id: &str, expires: i64) -> Vec<u8> {
     request_aad(&RequestAad {
         request_id: id,
         host_id: "host-1",
         device_id: &device.id,
         kind: RequestKind::Query,
-        command_id: "",
+        command_id,
         expires_at_unix_ms: expires,
     })
 }
@@ -613,6 +617,82 @@ async fn query_host(
     let mut request = request(id, RequestKind::Query, device, frame.encode_to_vec());
     request.expires_at_unix_ms = expires;
     router.handle(request).await.unwrap()
+}
+
+/// Send one command that names an explicit operation id (`command_id`), so a
+/// retry can reuse the operation identity under a fresh request id.
+async fn query_host_with_command(
+    router: &HostRouter,
+    device: &mut Device,
+    request_id: &str,
+    command_id: &str,
+    payload: RequestPayload,
+) -> HostResult {
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad_with_command(device, request_id, command_id, expires);
+    let frame = device.seal(&aad, &payload);
+    let mut request = request(
+        request_id,
+        RequestKind::Query,
+        device,
+        frame.encode_to_vec(),
+    );
+    request.command_id = command_id.to_string();
+    request.expires_at_unix_ms = expires;
+    router.handle(request).await.unwrap()
+}
+
+async fn query_with_command(
+    router: &HostRouter,
+    device: &mut Device,
+    request_id: &str,
+    command_id: &str,
+    payload: RequestPayload,
+) -> ResponsePayload {
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad_with_command(device, request_id, command_id, expires);
+    let frame = device.seal(&aad, &payload);
+    let mut request = request(
+        request_id,
+        RequestKind::Query,
+        device,
+        frame.encode_to_vec(),
+    );
+    request.command_id = command_id.to_string();
+    request.expires_at_unix_ms = expires;
+    let result = router.handle(request).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let frame = EncryptedFrame::decode(result.result_body.as_slice()).unwrap();
+    device.open(&frame, &aad)
+}
+
+async fn command_result_view(
+    router: &HostRouter,
+    device: &mut Device,
+    request_id: &str,
+    command_id: &str,
+) -> whalerein_proto::CommandResult {
+    let response = query(
+        router,
+        device,
+        request_id,
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: command_id.to_string(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = response.payload else {
+        panic!("expected CommandResult, got {response:?}");
+    };
+    result
 }
 
 async fn query(
@@ -1953,6 +2033,90 @@ async fn an_uncertain_command_outcome_is_published_as_unknown() {
         whalerein_proto::ErrorCode::Unavailable as i32,
         "{result:?}"
     );
+    assert_eq!(
+        result.error_message, "operation outcome is uncertain",
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_command_while_admitted_reports_explicit_in_progress() {
+    let (hub, router, mut device) = fixture().await;
+    let held = crate::Gate::new();
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send()
+    .with_execute_gate(held.clone());
+    let _ = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let operation = crate::RoutedOperation {
+        operation_id: "dup-admitted".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(
+            crate::PublicSessionId::from_hex(session.clone()).unwrap(),
+        ),
+        kind: crate::OperationKind::Send,
+        payload: crate::OperationPayload::Deliver {
+            text: "hello".into(),
+            images: Vec::new(),
+            mode: crate::DeliveryMode::StartIfIdle,
+        },
+        deadline_ms: 30_000,
+    };
+    let owner = DeviceId::parse(PHONE).unwrap();
+    let dispatch = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.dispatch(&owner, operation).await }
+    });
+    held.wait_entered().await;
+
+    // The original execution is Admitted and blocked in the adapter. A second
+    // request with the same command id must surface the in-progress duplicate
+    // as an explicit host_accepted status (with its detail preserved), not as a
+    // terminal uncertain outcome.
+    let duplicate = query_host_with_command(
+        &router,
+        &mut device,
+        "dup-request",
+        "dup-admitted",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session,
+                    text: "hello".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        whalerein_proto::OnlineStatus::HostAccepted as i32,
+        "{duplicate:?}"
+    );
+    assert_eq!(
+        duplicate.error_code,
+        ErrorCode::Conflict as i32,
+        "{duplicate:?}"
+    );
+    assert_eq!(
+        duplicate.error_message, "operation is still in progress",
+        "{duplicate:?}"
+    );
+
+    held.release();
+    let first = dispatch.await.unwrap().unwrap();
+    assert_eq!(first.state, crate::ReceiptState::Confirmed);
 }
 
 #[test]
@@ -2492,6 +2656,464 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
         created.status,
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{created:?}"
+    );
+}
+
+#[tokio::test]
+async fn model_selection_fences_instance_id_to_the_sessions_owner() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+    use std::collections::HashMap;
+
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(
+        ["reg-a", "reg-b", "reg-c"]
+            .into_iter()
+            .map(|registration| {
+                SyntheticInstanceSpec::new(
+                    registration,
+                    registration,
+                    registration,
+                    crate::StoreKind::Isolated,
+                )
+                .with_send()
+                .with_models()
+                .with_session(session(
+                    &format!("native-{registration}"),
+                    "Session",
+                    true,
+                    true,
+                    None,
+                ))
+            })
+            .collect(),
+    ));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let mut agents = HashMap::new();
+    for registration in ["reg-a", "reg-b", "reg-c"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let agent = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&agent.public_id, true).unwrap();
+        hub.refresh_inventory(&agent.public_id).await.unwrap();
+        agents.insert(registration, agent.public_id);
+    }
+    // C is known to the Host but no longer offered in the checked catalog.
+    hub.set_checked(&agents["reg-c"], false).unwrap();
+    establish(&router, &mut device).await;
+
+    let agent_a = agents["reg-a"].clone();
+    let agent_b = agents["reg-b"].clone();
+    let agent_c = agents["reg-c"].clone();
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-model-sessions",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(agent_a.clone()),
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+
+    let select = |instance_id: Option<&str>| RequestPayload {
+        payload: Some(request_payload::Payload::SelectSessionModel(
+            whalerein_proto::SelectSessionModel {
+                session_id: session.clone(),
+                provider: "p".into(),
+                model: "m".into(),
+                effort: None,
+                instance_id: instance_id.map(str::to_owned),
+            },
+        )),
+    };
+
+    // Absent and matching selectors keep their existing success behavior.
+    for (name, instance_id) in [("absent", None), ("matching", Some(agent_a.as_str()))] {
+        let selected = query(
+            &router,
+            &mut device,
+            &format!("q-model-{name}"),
+            select(instance_id),
+        )
+        .await;
+        assert!(
+            matches!(
+                selected.payload,
+                Some(response_payload::Payload::ModelSelectionReceipt(_))
+            ),
+            "{name} selector must still select the model"
+        );
+    }
+
+    let before = adapter.execute_count("reg-a");
+    // Naming another checked Agent must not silently change A's session.
+    let mismatched = query_host(
+        &router,
+        &mut device,
+        "q-model-mismatch",
+        select(Some(&agent_b)),
+    )
+    .await;
+    assert_eq!(
+        mismatched.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32,
+        "a checked but wrong Agent must be fenced: {mismatched:?}"
+    );
+    // Unknown and unchecked/unshared Agents are not in the checked catalog.
+    for (name, instance_id) in [
+        ("unknown", "agent-that-does-not-exist"),
+        ("unchecked", agent_c.as_str()),
+    ] {
+        let refused = query_host(
+            &router,
+            &mut device,
+            &format!("q-model-{name}"),
+            select(Some(instance_id)),
+        )
+        .await;
+        assert_eq!(
+            refused.error_code,
+            whalerein_proto::ErrorCode::InstanceUnavailable as i32,
+            "{name} selector must be unavailable: {refused:?}"
+        );
+    }
+    assert_eq!(
+        adapter.execute_count("reg-a"),
+        before,
+        "rejected selectors must never reach the native SetModel command"
+    );
+
+    let selected = query(
+        &router,
+        &mut device,
+        "q-model-matching-after-refusals",
+        select(Some(&agent_a)),
+    )
+    .await;
+    assert!(matches!(
+        selected.payload,
+        Some(response_payload::Payload::ModelSelectionReceipt(_))
+    ));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PersistenceRace {
+    Uncheck,
+    Reincarnate,
+    AdvanceGeneration,
+}
+
+impl PersistenceRace {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Uncheck => "uncheck",
+            Self::Reincarnate => "reincarnate",
+            Self::AdvanceGeneration => "advance-generation",
+        }
+    }
+}
+
+/// Move the target out from under an in-flight native call after the adapter
+/// has admitted it but before the Host can persist the new session alias.
+async fn apply_persistence_race(
+    hub: &Hub,
+    adapter: &Arc<SyntheticAdapter>,
+    agent_id: &str,
+    race: PersistenceRace,
+) {
+    match race {
+        PersistenceRace::Uncheck => {
+            hub.set_checked(agent_id, false).unwrap();
+        }
+        PersistenceRace::Reincarnate => {
+            adapter.set_incarnation("reg-a", "inc-2");
+            let candidate = adapter.candidate("reg-a").unwrap();
+            hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        }
+        PersistenceRace::AdvanceGeneration => {
+            let authority = AuthorityId::cloud("acct", "ws").unwrap();
+            hub.store()
+                .bump_instance_generation(authority.as_str(), agent_id)
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_session_persistence_races_are_unknown_and_not_replayed() {
+    use crate::synthetic::{Gate, SyntheticInstanceSpec};
+    use crate::ReceiptState;
+
+    for race in [
+        PersistenceRace::Uncheck,
+        PersistenceRace::Reincarnate,
+        PersistenceRace::AdvanceGeneration,
+    ] {
+        let (hub, router, mut device) = fixture().await;
+        let gate = Gate::new();
+        let spec =
+            SyntheticInstanceSpec::new("reg-a", "reg-a", "reg-a", crate::StoreKind::Isolated)
+                .with_create()
+                .with_create_gate(gate.clone());
+        let adapter = attach_spec(&hub, spec).await;
+        establish(&router, &mut device).await;
+        let device_id = DeviceId::parse(PHONE).unwrap();
+        let agent_id = hub.catalog(&device_id).expect("catalog").instances[0]
+            .public_id
+            .clone();
+        let operation_id = format!("op-create-{}", race.label());
+        let payload = RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    agent_id: agent_id.clone(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let operation = query_host(&router, &mut device, &operation_id, payload.clone());
+        let mutation = async {
+            gate.wait_entered().await;
+            apply_persistence_race(&hub, &adapter, &agent_id, race).await;
+            gate.release();
+        };
+        let (result, ()) = tokio::join!(operation, mutation);
+        assert_eq!(
+            result.status,
+            whalerein_proto::OnlineStatus::Unknown as i32,
+            "{race:?}: a session created before the alias race is uncertain: {result:?}"
+        );
+        assert_eq!(
+            result.error_code,
+            whalerein_proto::ErrorCode::Unavailable as i32,
+            "{race:?}: {result:?}"
+        );
+        let recovered = hub
+            .recover(&device_id, &operation_id)
+            .expect("recover")
+            .expect("journal row");
+        assert_eq!(
+            recovered.state,
+            ReceiptState::Unknown,
+            "{race:?}: recovery must not report a definite rejection: {recovered:?}"
+        );
+        let create_result = command_result_view(
+            &router,
+            &mut device,
+            &format!("{operation_id}-result"),
+            &operation_id,
+        )
+        .await;
+        assert!(create_result.found);
+        assert_eq!(
+            create_result.status,
+            whalerein_proto::OnlineStatus::Unknown as i32
+        );
+        assert!(
+            create_result.result_payload.is_empty(),
+            "{race:?}: Create-Unknown has no parent reconcile identity and must stay generic"
+        );
+        if matches!(race, PersistenceRace::Uncheck) {
+            hub.set_checked(&agent_id, true).unwrap();
+        }
+        // If a retry wrongly re-dispatches, this permit lets the native create
+        // finish so the duplicate is counted instead of hanging the test.
+        gate.release();
+        let retry = query_host_with_command(
+            &router,
+            &mut device,
+            &format!("{operation_id}-retry"),
+            &operation_id,
+            payload,
+        )
+        .await;
+        assert_eq!(
+            retry.status,
+            whalerein_proto::OnlineStatus::Unknown as i32,
+            "{race:?}: retry of the same operation must stay uncertain: {retry:?}"
+        );
+        assert_eq!(
+            adapter.create_count("reg-a"),
+            1,
+            "{race:?}: retry must not create a duplicate native session"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fork_persistence_races_are_unknown_and_not_replayed() {
+    use crate::synthetic::{session, Gate, SyntheticInstanceSpec};
+    use crate::ReceiptState;
+
+    for race in [
+        PersistenceRace::Uncheck,
+        PersistenceRace::Reincarnate,
+        PersistenceRace::AdvanceGeneration,
+    ] {
+        let (hub, router, mut device) = fixture().await;
+        let gate = Gate::new();
+        let spec =
+            SyntheticInstanceSpec::new("reg-a", "reg-a", "reg-a", crate::StoreKind::Isolated)
+                .with_send()
+                .with_execute_gate(gate.clone())
+                .with_session(session("native-1", "Session", true, true, None));
+        let adapter = attach_spec(&hub, spec).await;
+        establish(&router, &mut device).await;
+        let session = only_session(&router, &mut device).await;
+        let device_id = DeviceId::parse(PHONE).unwrap();
+        let agent_id = hub.catalog(&device_id).expect("catalog").instances[0]
+            .public_id
+            .clone();
+        let operation_id = format!("op-fork-{}", race.label());
+        let payload = RequestPayload {
+            payload: Some(request_payload::Payload::ForkSession(
+                whalerein_proto::ForkSession {
+                    session_id: session.clone(),
+                },
+            )),
+        };
+        let operation = query(&router, &mut device, &operation_id, payload.clone());
+        let mutation = async {
+            gate.wait_entered().await;
+            apply_persistence_race(&hub, &adapter, &agent_id, race).await;
+            gate.release();
+        };
+        let (reply, ()) = tokio::join!(operation, mutation);
+        let Some(response_payload::Payload::LifecycleReceipt(receipt)) = reply.payload else {
+            panic!("{race:?}: expected an uncertain fork lifecycle receipt: {reply:?}");
+        };
+        assert_eq!(receipt.operation, "fork");
+        assert_eq!(
+            receipt.disposition,
+            whalerein_proto::LifecycleDisposition::Unknown as i32,
+            "{race:?}: a forked session created before the alias race is uncertain: {receipt:?}"
+        );
+        assert_eq!(receipt.reason_code, "NATIVE_OUTCOME_UNCERTAIN");
+        assert_eq!(receipt.reconcile_mode, "PARENT_SESSION_ID");
+        assert_eq!(receipt.reconcile_key, session);
+        assert_eq!(receipt.operation_id, operation_id);
+        let recovered = hub
+            .recover(&device_id, &operation_id)
+            .expect("recover")
+            .expect("journal row");
+        assert_eq!(
+            recovered.state,
+            ReceiptState::Unknown,
+            "{race:?}: recovery must not report a definite rejection: {recovered:?}"
+        );
+        if matches!(race, PersistenceRace::Uncheck) {
+            hub.set_checked(&agent_id, true).unwrap();
+        }
+        gate.release();
+        let retry = query_with_command(
+            &router,
+            &mut device,
+            &format!("{operation_id}-retry"),
+            &operation_id,
+            payload,
+        )
+        .await;
+        let Some(response_payload::Payload::LifecycleReceipt(receipt)) = retry.payload else {
+            panic!("{race:?}: expected an uncertain retried fork receipt: {retry:?}");
+        };
+        assert_eq!(
+            receipt.disposition,
+            whalerein_proto::LifecycleDisposition::Unknown as i32,
+            "{race:?}: retry of the same fork must stay uncertain: {receipt:?}"
+        );
+        assert_eq!(receipt.reason_code, "NATIVE_OUTCOME_UNCERTAIN");
+        assert_eq!(receipt.reconcile_mode, "PARENT_SESSION_ID");
+        assert_eq!(receipt.reconcile_key, session);
+        assert_eq!(
+            adapter.execute_count("reg-a"),
+            1,
+            "{race:?}: retry must not fork a second native session"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fork_unknown_command_result_retains_parent_reconciliation() {
+    use crate::synthetic::{session, Gate, SyntheticInstanceSpec};
+
+    let (hub, router, mut device) = fixture().await;
+    let gate = Gate::new();
+    let spec = SyntheticInstanceSpec::new("reg-a", "reg-a", "reg-a", crate::StoreKind::Isolated)
+        .with_send()
+        .with_execute_gate(gate.clone())
+        .with_session(session("native-1", "Session", true, true, None));
+    let adapter = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    let agent_id = hub.catalog(&device_id).expect("catalog").instances[0]
+        .public_id
+        .clone();
+    let operation_id = "op-fork-reconcile-recovery".to_string();
+    let payload = RequestPayload {
+        payload: Some(request_payload::Payload::ForkSession(
+            whalerein_proto::ForkSession {
+                session_id: session.clone(),
+            },
+        )),
+    };
+    let operation = query(&router, &mut device, &operation_id, payload);
+    let mutation = async {
+        gate.wait_entered().await;
+        apply_persistence_race(&hub, &adapter, &agent_id, PersistenceRace::Uncheck).await;
+        gate.release();
+    };
+    let (reply, ()) = tokio::join!(operation, mutation);
+    let Some(response_payload::Payload::LifecycleReceipt(direct)) = reply.payload else {
+        panic!("direct fork receipt: {reply:?}");
+    };
+    assert_eq!(
+        direct.disposition,
+        whalerein_proto::LifecycleDisposition::Unknown as i32
+    );
+    assert_eq!(direct.reconcile_mode, "PARENT_SESSION_ID");
+    assert_eq!(direct.reconcile_key, session);
+
+    // The original reply was lost (Access kept the outcome unknown). The
+    // authoritative recovery probe must carry the same parent reconcile key
+    // instead of an empty generic-unknown result.
+    let result = command_result_view(
+        &router,
+        &mut device,
+        "q-fork-reconcile-result",
+        &operation_id,
+    )
+    .await;
+    assert!(result.found);
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "{result:?}"
+    );
+    let payload = ResponsePayload::decode(result.result_payload.as_slice())
+        .expect("decode recovered lifecycle payload");
+    let Some(response_payload::Payload::LifecycleReceipt(receipt)) = payload.payload else {
+        panic!("recovered lifecycle receipt: {payload:?}");
+    };
+    assert_eq!(receipt.operation, "fork");
+    assert_eq!(
+        receipt.disposition,
+        whalerein_proto::LifecycleDisposition::Unknown as i32
+    );
+    assert_eq!(receipt.reason_code, "NATIVE_OUTCOME_UNCERTAIN");
+    assert_eq!(receipt.reconcile_mode, "PARENT_SESSION_ID");
+    assert_eq!(receipt.reconcile_key, session);
+    assert_eq!(receipt.operation_id, operation_id);
+    assert!(receipt.session_id.is_empty());
+    assert!(receipt.parent_session_id.is_empty());
+    assert_eq!(
+        adapter.execute_count("reg-a"),
+        1,
+        "recovery must not replay the fork"
     );
 }
 
@@ -5776,6 +6398,33 @@ async fn a_watched_question_is_listed_and_answered() {
     .await;
     adapter.emit("reg-a", crate::SourceEvent::QuestionRequested(request));
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Legacy fallback reads must hide a question whose native expiry passed;
+    // it is no longer answerable and must not keep presenting as open.
+    let authority = hub.authority().unwrap().authority.as_str().to_string();
+    let expired = hub
+        .store()
+        .alias_question(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            &session,
+            &crate::QuestionRequest {
+                native_id: "question-expired".into(),
+                session: crate::NativeSessionId("native-1".into()),
+                turn: None,
+                prompt: "Expired question".into(),
+                options: vec![crate::QuestionOption {
+                    id: "a".into(),
+                    label: "Alpha".into(),
+                }],
+                allows_free_text: false,
+                answers: Some(1),
+                version: 1,
+                expires_at_unix_ms: crate::util::now_unix_ms() - 1_000,
+                native_guard: "guard".into(),
+            },
+        )
+        .unwrap();
     let page = query(
         &router,
         &mut device,
@@ -5797,6 +6446,25 @@ async fn a_watched_question_is_listed_and_answered() {
     let batch = &page.batches[0];
     assert_eq!(batch.questions[0].question, "Pick one");
     assert!(batch.answerable);
+    let expired_reply = query_host(
+        &router,
+        &mut device,
+        "q-wq-get-expired",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetQuestion(
+                whalerein_proto::GetQuestion {
+                    session_id: session.clone(),
+                    batch_id: expired.public_id.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        expired_reply.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32,
+        "an expired legacy question must not be readable by public id: {expired_reply:?}"
+    );
     let one = query(
         &router,
         &mut device,
@@ -7566,6 +8234,140 @@ async fn retired_approval_and_question_aliases_are_not_readable_by_public_id() {
         ),
         "an unchecked instance retires its question alias"
     );
+}
+
+#[tokio::test]
+async fn recycled_native_id_with_a_new_turn_retires_the_old_public_alias() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+    use crate::{ApprovalRequest, NativeSessionId, NativeTurnId, QuestionOption, QuestionRequest};
+
+    let (hub, _router, _device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-turn",
+        "reg-turn",
+        "reg-turn",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(session("native-1", "One", true, true, None))]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let candidate = adapter.candidate("reg-turn").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+
+    let device = DeviceId::parse(PHONE).unwrap();
+    let public_session = hub.sessions(&device, &instance.public_id).unwrap().sessions[0]
+        .session_id
+        .clone();
+    let authority = hub.authority().unwrap().authority.as_str().to_string();
+    let expires_at_unix_ms = crate::util::now_unix_ms() + 60_000;
+    let approval = |turn: &str| ApprovalRequest {
+        native_id: "approval-1".into(),
+        session: NativeSessionId("native-1".into()),
+        turn: Some(NativeTurnId(turn.into())),
+        tool_name: "shell".into(),
+        call_id: "call-1".into(),
+        reason: "run".into(),
+        version: 1,
+        expires_at_unix_ms,
+        native_guard: "guard".into(),
+    };
+    let old_approval = hub
+        .store()
+        .alias_approval(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            public_session.as_str(),
+            &approval("turn-1"),
+        )
+        .unwrap();
+    let old_approval_id = crate::PublicApprovalId::from_hex(&old_approval.public_id).unwrap();
+    assert!(hub.approval(&device, &old_approval_id).is_ok());
+    let same_approval = hub
+        .store()
+        .alias_approval(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            public_session.as_str(),
+            &approval("turn-1"),
+        )
+        .unwrap();
+    assert_eq!(old_approval.public_id, same_approval.public_id);
+    let new_approval = hub
+        .store()
+        .alias_approval(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            public_session.as_str(),
+            &approval("turn-2"),
+        )
+        .unwrap();
+    assert_ne!(old_approval.public_id, new_approval.public_id);
+    let new_approval_id = crate::PublicApprovalId::from_hex(&new_approval.public_id).unwrap();
+    assert!(matches!(
+        hub.approval(&device, &old_approval_id),
+        Err(crate::HubError::ApprovalNotFound)
+    ));
+    assert!(hub.approval(&device, &new_approval_id).is_ok());
+
+    let question = |turn: &str| QuestionRequest {
+        native_id: "question-1".into(),
+        session: NativeSessionId("native-1".into()),
+        turn: Some(NativeTurnId(turn.into())),
+        prompt: "Pick one".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "Alpha".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms,
+        native_guard: "guard".into(),
+    };
+    let old_question = hub
+        .store()
+        .alias_question(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            public_session.as_str(),
+            &question("turn-1"),
+        )
+        .unwrap();
+    let old_question_id = crate::PublicQuestionId::from_hex(&old_question.public_id).unwrap();
+    assert!(hub.question(&device, &old_question_id).is_ok());
+    let same_question = hub
+        .store()
+        .alias_question(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            public_session.as_str(),
+            &question("turn-1"),
+        )
+        .unwrap();
+    assert_eq!(old_question.public_id, same_question.public_id);
+    let new_question = hub
+        .store()
+        .alias_question(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            public_session.as_str(),
+            &question("turn-2"),
+        )
+        .unwrap();
+    assert_ne!(old_question.public_id, new_question.public_id);
+    let new_question_id = crate::PublicQuestionId::from_hex(&new_question.public_id).unwrap();
+    assert!(matches!(
+        hub.question(&device, &old_question_id),
+        Err(crate::HubError::QuestionNotFound)
+    ));
+    assert!(hub.question(&device, &new_question_id).is_ok());
 }
 
 #[tokio::test]

@@ -132,6 +132,8 @@ struct AttachmentPreviewSheet: View {
                         ShareLink(item: url) {
                             Image(systemName: "square.and.arrow.up")
                         }
+                        .accessibilityLabel(Text(L10nKey.conversationAttachmentShare.key))
+                        .accessibilityIdentifier("attachment.preview.share")
                     }
                     if case .text(let text)? = model.content {
                         Button {
@@ -140,6 +142,9 @@ struct AttachmentPreviewSheet: View {
                         } label: {
                             Image(systemName: copyFeedback.isCopied ? "checkmark" : "doc.on.doc")
                         }
+                        .accessibilityLabel(Text(L10nKey.conversationAttachmentCopy.key))
+                        .accessibilityValue(Text(copyFeedback.isCopied ? L10nKey.commonCopied.key : ""))
+                        .accessibilityIdentifier("attachment.preview.copy")
                     }
                     Button(L10n.commonDone.key) { dismiss() }
                 }

@@ -244,7 +244,6 @@ func (f *fakeStore) ExpireClientLeases(_ context.Context, limit int) ([]store.Re
 type fakeRelay struct {
 	published []*whalereinv1.HostRequest
 	hosts     []string
-	presence  []string
 	notices   []*whalereinv1.RequestStateNotice
 	noticeErr error
 	err       error
@@ -981,8 +980,8 @@ func TestLeaseExpiryPublishesNoCancellation(t *testing.T) {
 		},
 	}
 	f.service.SweepClientLeases(context.Background())
-	if len(f.relay.presence) != 0 {
-		t.Fatalf("expiry published a cancel notice: %v", f.relay.presence)
+	if len(f.relay.notices) != 0 {
+		t.Fatalf("expiry published a cancel notice: %v", f.relay.notices)
 	}
 }
 

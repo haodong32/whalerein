@@ -3,9 +3,21 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { expect } from '@playwright/test';
+import { encode as encodeQr } from 'uqr';
 import { openPage, startHarness } from './harness.mjs';
 
 let harness;
+
+// A structurally valid Access invitation longer than 512 characters: a 200-byte
+// routing Host id whose punctuation is percent-encoded, a 43-byte token and an
+// explicit expiry. Core accepts URIs up to 8192 bytes, so nothing here may be
+// truncated before it reaches the QR encoder or the copyable invitation.
+const LONG_PAIRING_INVITATION =
+  'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=' +
+  'a%3F'.repeat(100) +
+  '&token=' +
+  'A'.repeat(43) +
+  '&exp=4102444800';
 
 before(async () => {
   harness = await startHarness();
@@ -1007,7 +1019,7 @@ test('Pairing window does not start polling when closing an expired invitation f
   await expect(page.getByText('This window is closed')).toBeVisible();
 });
 
-test('Pairing window resets closing when confirmCancel() fails to close the window', async (t) => {
+test('Pairing window clears the cancelled invitation when confirmCancel() fails to close the window', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   await page.evaluate(() => {
@@ -1019,9 +1031,48 @@ test('Pairing window resets closing when confirmCancel() fails to close the wind
   await waitForCall(page, 'close_window', { label: 'pairing' });
   await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
   await expect(page.getByText('The window could not close.')).toBeVisible();
+  // The cancel committed on the Hub, so the window must not keep presenting the
+  // cancelled invitation (or its QR) as live while the native close failed.
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'idle');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
+  await expect(
+    page.getByText('This invitation was cancelled. Create a new one to pair a device.')
+  ).toBeVisible();
+  await expect(
+    page.getByText('Waiting for a device to approve this invitation. Keep this window open.')
+  ).toHaveCount(0);
+  await expect(button(page, 'Cancel pairing')).toHaveCount(0);
   // Because `closing` was reset on failure, closing the window manually still works.
   await button(page, 'Close window').click();
   await expect(page.getByText('This window is closed')).toBeVisible();
+});
+
+test('Pairing window keeps the live invitation polling when cancelling the invitation fails', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await page.evaluate(() => {
+    window.__whaleReinHubMock.setNativeConfirmation(true);
+    window.__whaleReinHubMock.failNextPairingCancel();
+  });
+  const statusBefore = (await calls(page, 'pairing_status')).length;
+  const ownerBefore = (await calls(page, 'owner_snapshot')).length;
+  await button(page, 'Cancel pairing').click();
+  await waitForCall(page, 'cancel_standalone_pairing', null);
+  await expect(page.getByText('The invitation could not be cancelled. Try again.')).toBeVisible();
+  // A failed cancel must not stop polling or discard the still-live invitation.
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await expect(page.locator('code.invitation')).toHaveText(
+    'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800'
+  );
+  await expect
+    .poll(async () => (await calls(page, 'pairing_status')).length, { timeout: 3000 })
+    .toBeGreaterThan(statusBefore);
+  await expect
+    .poll(async () => (await calls(page, 'owner_snapshot')).length, { timeout: 3000 })
+    .toBeGreaterThan(ownerBefore);
+  assert.equal((await calls(page, 'close_window')).length, 0);
 });
 
 test('Pairing window applies no queued state after close and leaves no polling timer', async (t) => {
@@ -1080,6 +1131,47 @@ test('Pairing window polls correctly after it is closed and reopened', async (t)
   await expect
     .poll(async () => (await calls(page, 'pairing_status')).length, { timeout: 3000 })
     .toBeGreaterThan(reopened);
+});
+
+test('Pairing window preserves a long valid invitation through bridge projection and QR encoding', async (t) => {
+  const page = await fixturePage(t, { viewport: { width: 520, height: 544 } });
+  // Boot the real app so the invitation crosses the production Tauri bridge
+  // projection (`projectPairingInfo`) before PairingWindow renders it.
+  await page.addInitScript((invitation) => {
+    const listeners = [];
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback) {
+        listeners.push(callback);
+        return listeners.length;
+      },
+      async invoke(command) {
+        if (command === 'plugin:event|listen') return listeners.length;
+        if (command === 'plugin:event|unlisten') return null;
+        if (command === 'begin_standalone_pairing') {
+          return {
+            invitation,
+            fingerprint: '4F2A9C1D77B03E58',
+            expiresAtUnixMs: Date.now() + 10 * 60 * 1000
+          };
+        }
+        if (command === 'pairing_status') return { state: 'waiting', detail: null };
+        if (command === 'owner_snapshot') {
+          return { clients: [], paired_devices: [], pairing_requests: [] };
+        }
+        return null;
+      }
+    };
+  }, LONG_PAIRING_INVITATION);
+  await page.goto(`${harness.baseURL}/#/pairing`);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  assert.ok(LONG_PAIRING_INVITATION.length > 512);
+  await expect(page.locator('code.invitation')).toHaveText(LONG_PAIRING_INVITATION);
+  // The QR must encode the full invitation, not the first 512 characters: the
+  // two payloads produce different module counts.
+  const expected = encodeQr(LONG_PAIRING_INVITATION, { ecc: 'M', border: 2 });
+  await expect(page.locator('.qr span.filled')).toHaveCount(
+    expected.data.flat().filter(Boolean).length
+  );
 });
 
 test('Native Hub bridge projects wire snapshots and keeps RPC identities intact', async (t) => {

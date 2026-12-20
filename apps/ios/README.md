@@ -118,13 +118,12 @@ xcodebuild -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
   -destination 'platform=macOS,variant=Mac Catalyst' \
   -derivedDataPath .data/ios-derived/catalyst CODE_SIGNING_ALLOWED=NO build
 
-# Run a specific local plan
-./repo test ios-unit
-./repo test ios-integration
-./repo test ios-ui
-
-# Wide-layout UI evidence on a selected iPad Simulator
-./repo test ios-ui --simulator "$IPAD_UDID" --only WideLayoutUITests
+# Run a specific local plan. Native iOS plans select a simulator explicitly;
+# identify one with `xcrun simctl list devices available`.
+UDID=<simulator-udid>
+./repo test ios-unit --simulator "$UDID"
+./repo test ios-integration --simulator "$UDID"
+./repo test ios-ui --simulator "$UDID"   # four fixture smoke tests
 ```
 
 Run the commands from the repository root. Results and native result bundles
@@ -136,7 +135,7 @@ are scoped to each run under `.data/runs/`. Identify devices with
 | Scheme | Test plan | Target | Purpose |
 | --- | --- | --- | --- |
 | `WhaleRein` | `Unit` (default), `Integration`, `UI` | app + all test targets | Build and `-testPlan` selection |
-| `WhaleReinTests` | `Unit` | `WhaleReinTests` | Focused Swift Testing runs |
+| `WhaleReinTests` | `Unit` | `WhaleReinTests` | Focused unit runs (XCTest + Swift Testing) |
 | `WhaleReinUITests` | `UI` | `WhaleReinUITests` | Focused XCTest/XCUIAutomation runs |
 
 The `WhaleRein` scheme includes the `WhaleReinIntegrationTests` target in the
@@ -170,7 +169,7 @@ brand gold (`#F2CC7B`) on near-black, and `preview` is lime
 `AppIconPreview.appiconset` and are selected by
 `ASSETCATALOG_COMPILER_APPICON_NAME`; only the selected icon is compiled into
 that configuration's product. Masters and generation live in
-[`assets/brand`](../assets/brand/README.md); `verify-build-channels.sh` asserts
+[`assets/brand`](../../assets/brand/README.md); `verify-build-channels.sh` asserts
 the selection per configuration.
 
 Developer tools and developer-only behavior are compiled with
@@ -353,20 +352,28 @@ temporary directory.
 
 ### Screens
 
-1. Invitation: service selector for Cloud production, Standalone and (Debug and
-   Preview only) Staging with explicit switch confirmation, `onOpenURL` for
-   `whalerein://pair?...`, paste field, localized validation, explicit Host
-   fingerprint prompt with confirm/decline, expiry and lost-result copy. The
-   unpaired launch state; pairing success goes straight to the conversation.
-2. Conversation root: after pairing, launch restores the last-opened session
-   (`lastHostId` / `lastSessionId` / title) instead of showing a Host list. If
-   the remembered session is gone it opens the most recent session of the
-   remembered Host, or of the first authorized Host (preferring an online Host)
-   when the remembered Host is no longer authorized. Restoring, no-Host,
-   no-session and error states are explicit and offer a retry or a "Choose
-   session" action.
+1. Welcome and invitation: the Cloud welcome screen offers hosted sign-in and
+   a self-hosted action that switches to Standalone; a Standalone invitation
+   accepts `whalerein://pair?...` via `onOpenURL` or a paste field, validates
+   locally, and shows the explicit Host fingerprint prompt with confirm/decline,
+   expiry and lost-result copy. Pairing success goes straight to the
+   conversation. Service selection lives in Settings (Cloud production or
+   Standalone) and, in Debug and Preview builds, Developer Tools (Staging and
+   Local) with explicit switch confirmation.
+2. Conversation root: launch restore sets the initial root. For live profiles it
+   restores Cloud sign-in (a Cloud auto-opened Host wins), refreshes the shell,
+   loads authorized Hosts, and selects the remembered last-session Host when it
+   is still authorized, otherwise the default Host, first online Host or first
+   Host. Cold-start **Policy A** resumes the remembered `lastSessionId` only
+   when that Host and session are still present and the session is running or
+   waiting for confirmation; otherwise it lands on the Main Workbench instead
+   of opening a session. Fixture scenarios open the remembered session or the
+   first session. A missing remembered session does not fall back to the most
+   recent session; deep links and sessions opened during bootstrap win over the
+   default landing. Restoring, no-Host, no-session and error states are explicit
+   and offer a retry or a "Choose session" action.
 3. Adaptive Host/session switcher: compact widths keep the bottom sheet opened
-   from the conversation toolbar (`conversation.switcher`) with medium/large
+   from the conversation toolbar (`sessions.hostSwitcher`) with medium/large
    detents. At 720 pt and wider (iPhone landscape, iPad, wide Mac Catalyst
    windows) the switcher becomes a persistent 300 pt left sidebar beside the
    conversation, separated by a `Divider`, and the toolbar button is hidden to
@@ -385,18 +392,23 @@ temporary directory.
    capability-aware Send/Steer/Queue, Stop and uncertain/pending status,
    jump-to-latest while scrolled up, and a cached/offline banner when the open
    session came from cached sessions.
-5. Diagnostics: HTTPS/WebSocket stages per Host, versions, correlation IDs, redacted
-   preview, explicit Cancel/Share confirmation, system share sheet with the
-   exported file only after confirmation. Reachable from Settings.
-6. Settings: app version, language note, production/standalone service selector
-   with explicit switch confirmation, Standalone private-CA import/removal,
-   forget/revoke with confirmation. Reachable in one tap from the conversation
-   toolbar (`conversation.settings`). Debug and Preview builds add a Developer
-   entry labelled with the build channel that opens build metadata, the
-   Staging/Local service options, the developer-status toggle, Diagnostics, Core
-   revision and data location; Debug also exposes State Gallery, the Markdown
-   showcase and fixture reset. Forget and revoke return to the invitation flow
-   and clear switcher state.
+5. Diagnostics: HTTPS/WebSocket stages per Host, versions, correlation IDs,
+   redacted preview, explicit New capture and Share actions. Share stages one
+   app-private protected copy and opens the system share sheet once with no
+   intervening in-app confirmation; the copy is removed on completion or
+   dismissal. Reachable from Settings.
+6. Settings: account email/status, a service-mode row opening the Cloud
+   production/Standalone selector with explicit switch confirmation, computer
+   and default-Host selection, preferences (reasoning visibility and Running
+   delivery), Diagnostics and app version support entries, Standalone-only
+   forget/revoke with confirmation, and Cloud sign-out with confirmation and
+   pending notice. Reachable in one tap from the conversation toolbar
+   (`sessions.settings`). Debug and Preview builds add a Developer entry
+   labelled with the build channel that opens build metadata, the Staging/Local
+   service options, the developer-status toggle, Diagnostics, Core revision and
+   data location; Debug also exposes State Gallery, the Markdown showcase and
+   fixture reset. Forget and revoke return to the invitation flow and clear
+   switcher state.
 
 ### Fixtures and determinism
 
@@ -411,20 +423,69 @@ service for tests.
 ### Localization and accessibility
 
 - `WhaleRein/Resources/Localizable.xcstrings` is a String Catalog with `en` and
-  `zh-Hans` entries for all 171 keys in `L10nKey`. Views use `L10nKey` /
+  `zh-Hans` entries for all 461 `L10nKey` cases (476 catalog entries; the other
+  15 are format strings or legacy entries outside `L10nKey`). Views use `L10nKey` /
   `Text(LocalizedStringKey)`; no user-facing English is hardcoded in views.
-  `LocalizationTests` fails if either language misses a key or loses a format
-  specifier.
-- Stable accessibility identifiers include `invitation.*`, `pairing.*`,
-  `conversation.switcher`, `conversation.settings`,
-  `conversation.restoring`, `conversation.chooseSession`, `conversation.cached`,
-  `switcher.close`, `session.sidebar`, `host.row.<hostId>`, `session.row.<sessionId>`,
-  `sessions.cached`, `sessions.loading`, `sessions.error`, `sessions.empty`,
-  `sessions.retry`, `message.<id>`, `tool.expand.<blockId>`,
-  `code.copy.<block>-<index>`, `approval.card.<id>`, `approval.allowOnce`,
-  `approval.reject`, `conversation.jumpToLatest`,
-  `conversation.connectionStatus`, `composer.field`, `composer.send`,
-  `composer.stop`, `diagnostics.preview`, `settings.coreRevision`.
+  `LocalizationTests` and `LocalizationSourceScanTests` fail when a catalog
+  entry misses either language; format-placeholder checks cover the plural,
+  `%lld` and `%@` keys.
+- Stable accessibility identifiers are grouped by surface below. Every listed
+  name exists in Swift source (`Views`, `Debug` and `StreamMarkdown`):
+  - Welcome, pairing and service selection: `cloud.signIn`,
+    `cloud.selfHosted`, `cloud.signOut`, `cloud.directory.*`,
+    `cloud.host.<hostId>`, `cloud.host.connect.<hostId>`,
+    `cloud.host.open.<hostId>`, `invitation.field`, `invitation.paste`,
+    `invitation.continue`, `invitation.resume`, `pairing.confirm`,
+    `pairing.decline`, `pairing.fingerprint`, `service.option.<id>`,
+    `service.confirm`, `keychain.locked.*`, `revoked.pair`, `revoked.forget`.
+  - Sessions and switcher: `sessions.hostSwitcher`, `sessions.settings`,
+    `sessions.create`, `sessions.addHost`, `sessions.hostStatus`,
+    `sessions.modePicker`, `sessions.agentChips`, `sessions.hostMenu.<hostId>`,
+    `sessions.agent.<agentId>`, `sessions.agentChip.<chipId>`,
+    `sessions.archivedToggle`, `sessions.loadMore`, `sessions.clearFilters`,
+    `session.row.<sessionId>`, `session.status.running`,
+    `session.status.queued`, `session.status.unread`,
+    `session.status.needsConfirmation`, `project.create`, `project.loadMore`,
+    `project.clearFilters`, `sessions.project.<cwd>`,
+    `sessions.project.link.<cwd>`. The toolbar controls are
+    `sessions.hostSwitcher` and `sessions.settings`; there are no
+    `switcher.close`, `session.sidebar` or `host.row.<hostId>` identifiers.
+  - Conversation, composer and pending input: `conversation.jumpToBottom`,
+    `conversation.restoring`, `conversation.placeholder`, `conversation.empty`,
+    `conversation.error`, `conversation.retry`,
+    `conversation.history.loadOlder`, `conversation.history.retry`,
+    `conversation.history.windowCapped`, `conversation.upgradeRequired`,
+    `conversation.upgradeRetry`, `message.<messageId>`,
+    `message.turnFooter`, `message.workDisclosure`, `tool.<callId>`,
+    `queue.header`, `queue.edit.<itemId>`, `approval.<approvalId>`,
+    `approval.allow.<approvalId>`, `approval.deny.<approvalId>`,
+    `question.submit.<batchId>`, `composer.input`, `composer.send`,
+    `composer.stop`, `composer.model`, `composer.error`, `connection.status`,
+    `create.directory.<title>`, `create.customPath`, `create.submit`,
+    `details.technical`, `receipt.status`.
+  - Rich content and attachments: `code.header.<messageId>-<ordinal>`,
+    `code.copy.<messageId>-<ordinal>`, `code.copied`,
+    `markdown.table.<messageId>-<ordinal>`, `attachment.<attachmentRef>`,
+    `attachment.error.<attachmentRef>`,
+    `attachment.unavailable.<attachmentRef>`, `attachment.preview.share`,
+    `attachment.preview.copy`, `attachment.preview.loading`,
+    `attachment.preview.unavailable`, `attachment.preview.tooLarge`.
+  - Diagnostics, Settings and Developer Tools: `diagnostics.preview`,
+    `diagnostics.fullReport`, `diagnostics.share`, `diagnostics.refresh`,
+    `diagnostics.error`, `diagnostics.retry`, `diagnostics.host.<label>`,
+    `diagnostics.local.<label>`, `settings.coreRevision`,
+    `settings.serviceMode`, `settings.service.option.<id>`,
+    `settings.service.confirm`, `settings.support`,
+    `settings.support.diagnostics`, `settings.support.exportLogs`,
+    `settings.deviceManagement`, `settings.forget`, `settings.revoke`,
+    `settings.cloudSignOut`, `settings.cloudAccount`, `settings.appVersion`,
+    `developer.tools.exitFixture`, `developer.resetFixture`,
+    `gallery.scenario.<scenarioId>`, `showcase.done`, `privacy.shield`.
+  - Retired names that are **not** identifiers: `conversation.switcher`,
+    `conversation.settings`, `composer.field`, `conversation.jumpToLatest`,
+    `conversation.connectionStatus`, `sessions.retry`,
+    `tool.expand.<blockId>`, `approval.card.<id>`, `approval.allowOnce` and
+    `approval.reject` (the latter two are localization strings, not IDs).
 - State is conveyed by text and shape as well as color; semantic system colors
   support light and dark appearance; Dynamic Type is allowed through
   `.accessibility5`. The persistent sidebar uses a native sidebar list over
@@ -454,8 +515,9 @@ view.
 
 ## Tests
 
-- Unit (`WhaleReinTests`, Swift Testing): 314 cases (6 gated StreamMarkdown
-  benchmarks skip unless `WHALEREIN_STREAM_MARKDOWN_BENCHMARKS=1`) covering
+- Unit (`WhaleReinTests`, XCTest + Swift Testing): **529 cases in the full
+  `ios-unit` plan** (523 passed; 6 gated StreamMarkdown benchmarks skip unless
+  `WHALEREIN_STREAM_MARKDOWN_BENCHMARKS=1`) covering
   invitation parsing, pairing state machine and queued deep links,
   conversation-first launch
   restoration, bounded background assertion ordering/expiration,
@@ -474,32 +536,20 @@ view.
   representative device widths including Split View widths), Markdown tables and
   the documented link/image policy, the parsed-block cache, and fixture
   determinism.
-- UI (`WhaleReinUITests`, XCTest/XCUIAutomation): 43 tests covering the pairing
-  walkthrough into the restored conversation, background resume with draft
-  retention, remote revocation pair-again/forget, watch-ended reconnect, uncertain
-  send, echoed-send dedupe, offline/fast-clock/short-lived/unavailable approvals,
-  decided-card survival across a pending-only refresh, legacy protocol upgrade
-  guidance, add-Host from settings, revoke confirm/cancel, diagnostics failure
-  retry, locked-Keychain recovery guidance, reading older rows while streaming
-  with anchor retention, send while
-  idle and running, tool expansion, code copy confirmation, jump-to-latest,
-  approval allow/reject/changed/expired, Host and session switching through the
-  switcher sheet with a late event, iPhone landscape with the persistent sidebar,
-  iPad wide sidebar, diagnostics cancel, forget device, English and Simplified
-  Chinese, large text with dark appearance, and accessibility
-  labels/values including unread-count meaning and Host-qualified session rows.
-  `setUp` forces portrait; landscape and iPad scenarios rotate explicitly. The
-  iPad scenario skips with an explicit reason on an iPhone destination; run it
-  with an iPad destination (see below).
-- Integration (`WhaleReinIntegrationTests`): 21 XCTest cases named for
-  AC-01..AC-11 that exercise real pairing, Host/session listing, cached history
-  replay, preview then final, send/steer/queue, approvals, drafts,
-  restart/revocation, diagnostics redaction and WebSocket loss with HTTPS available.
-  Each case skips with an explicit reason when the stack environment is absent.
-  The recorded run passed 21/21 with 0 skipped; the bundle is
-  `.local-docs/acceptance/add-ios-client/xcode/Integration.result`.
-  CI owns this plan through the nightly schedule and the `integration` manual
-  dispatch suite. Hosted macOS runners have no Docker daemon, so the job reads
+- UI (`WhaleReinUITests`, XCTest/XCUIAutomation): **4 fixture smoke tests** —
+  idle-ready launch into a conversation, running-tools launch, multi-workspace
+  session switcher, and model-picker launch. The broader pairing/revocation/
+  approval/accessibility UI scenarios listed in earlier revisions are **not
+  present in this tree**; those flows are uncovered by the UI plan (unit tests
+  cover the underlying state machines). `ios-ui` passes 4/4 on the simulator.
+- Integration (`WhaleReinIntegrationTests`): **3 stack-backed XCTest cases**
+  present in this tree — pair/list/open conversation, diagnostics capture on a
+  live bridge, and same-device draft persistence across restart. The earlier
+  21-case AC-01..AC-11 matrix is **not present in this tree**; the stack-backed
+  plan was not run in this patrol because it needs the local stack/Docker. Each
+  case skips with an explicit reason when the stack environment is absent. CI
+  owns the plan through the nightly schedule and the `integration` manual
+  dispatch suite; hosted macOS runners have no Docker daemon, so the job reads
   `vars.WHALEREIN_IOS_STACK_RUNNER` for a self-hosted macOS runner with Docker
   and Xcode. The Unit plan's `ContractParityTests/testLocalStackParity` remains
   an explicit skip; the live contract comparison is this stack-backed plan, not
@@ -512,9 +562,8 @@ view.
   evidence exists.
 - The required destination string `OS=26.4` does not match the installed
   `26.4.1` runtime; verification commands use `OS=26.4.1`.
-- The system share sheet is presented but the UI plan cancels the confirmation
-  instead of completing a share; export content is verified by unit and
-  integration tests.
+- The system share sheet is not completed by UI automation; export content and
+  staging/cleanup are verified by unit and integration tests.
 - The local stack uses plaintext loopback HTTP/WebSocket and one seeded session
   served by the Rust Host and DSH App Server. Deployment TLS and multi-Host
   behavior have separate validation.
@@ -540,10 +589,11 @@ view.
   iOS (roughly 30 seconds). Work that outlives the assertion window, such as a
   Core dispatch wedged for its 60-second bound, may be cut off by suspension;
   the expiration is logged and the foreground resume reconciles from Core.
-- iPad wide-layout evidence requires an iPad destination; the iPhone UI plan
-  skips `WideLayoutUITests` with an explicit device reason. The sidebar uses the
-  same 720 pt breakpoint as iPad Split View and Stage Manager windows; a 500 pt
-  Split View column falls back to the compact switcher by design.
+- iPad wide-layout UI evidence is not present in this tree (there is no
+  `WideLayoutUITests` target); the 720 pt adaptive breakpoint is covered by
+  unit tests. The sidebar uses the same 720 pt breakpoint as iPad Split View
+  and Stage Manager windows; a 500 pt Split View column falls back to the
+  compact switcher by design.
 - Link policy: only `http`, `https` and `mailto` links are tappable. Other
   schemes (`javascript:`, `file:`, custom schemes) are rendered as plain text.
   Remote images are replaced with their alt text and never fetched. Raw HTML is

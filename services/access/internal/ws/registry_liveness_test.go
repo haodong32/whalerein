@@ -84,11 +84,11 @@ func TestRegistryLivenessQueriesExcludeClosedSocketsWhileCountsKeepAccounting(t 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if registry.publishAcknowledged(ctx, DeviceEventChannel("h", "d-closed"), []byte("probe"), "", time.Time{}, 0) {
-		t.Fatal("publishAcknowledged targeted a closed socket")
+	if registry.publishHostRequestAcknowledged(ctx, HostRequestChannel("h-closed"), []byte("probe"), "", time.Time{}, 0) {
+		t.Fatal("publishHostRequestAcknowledged targeted a closed Host socket")
 	}
-	if queued := len(closedDevice.send); queued != 0 {
-		t.Fatalf("closed Device queued %d acknowledged-publish frames, want 0", queued)
+	if queued := len(closedOnlyHost.send); queued != 0 {
+		t.Fatalf("closed Host queued %d acknowledged-publish frames, want 0", queued)
 	}
 
 	// The counters are accounting and intentionally keep the closed sockets

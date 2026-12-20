@@ -254,6 +254,53 @@ async fn send_without_a_turn_id_cannot_interrupt_and_does_not_dispatch() {
 }
 
 #[tokio::test]
+async fn interrupt_resolves_an_active_turn_started_before_the_adapter_attached() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    store
+        .auto_complete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    // A turn started by another client (for example a Codex terminal) before
+    // this Hub attached. No `turn/started` notification was delivered to the
+    // new connection, so the adapter must discover the active turn natively.
+    let active_turn = server.terminal_turn(&thread, "already running").await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let outcome = connection
+        .execute(NativeCommand::Interrupt {
+            session: session(&thread),
+            turn: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, ExecutionOutcome::Confirmed(_)),
+        "an observed native active turn must interrupt without an explicit id: {outcome:?}"
+    );
+    assert!(
+        store
+            .log_entries()
+            .await
+            .iter()
+            .any(|entry| entry == "turn/interrupt"),
+        "the adapter must dispatch turn/interrupt for the resolved active turn"
+    );
+    let state = connection.read_state(&session(&thread)).await.unwrap();
+    assert_eq!(
+        state.phase, "idle",
+        "active turn {active_turn} must be settled"
+    );
+    assert!(
+        state.turn.is_none(),
+        "the interrupted turn must not remain reported as active"
+    );
+}
+
+#[tokio::test]
 async fn unknown_thread_is_rejected_without_creating_state() {
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));

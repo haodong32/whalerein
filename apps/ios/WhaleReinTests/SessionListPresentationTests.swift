@@ -80,6 +80,15 @@ struct SessionListPresentationTests {
                 loadError: nil
             ) == .loading
         )
+        // Starting a retry leaves the previous attempt's error in place until
+        // the new load settles; the in-flight load must still present loading.
+        #expect(
+            SessionListView.hostsOverlayState(
+                hostsEmpty: true,
+                loadStatus: .loading,
+                loadError: .hostOffline
+            ) == .loading
+        )
         #expect(
             SessionListView.hostsOverlayState(hostsEmpty: true, loadStatus: .ready, loadError: nil)
                 == .noHosts

@@ -1,8 +1,8 @@
 //! Public-API regression tests for the LaTeX math renderer.
 //!
 //! These cases cover malformed input (the public contract is to return `None`
-//! without crashing), standard LaTeX constructs that MiTeX lowers to Typst
-//! handlers, and Typst symbol names that changed after the MiTeX 0.2.4 spec.
+//! without crashing), standard LaTeX constructs supported by the RaTeX
+//! pipeline, and the symbol/command surface the kernel promises to render.
 
 use stream_markdown_math::{render_math, MathRenderOptions, RenderedMath};
 
@@ -44,7 +44,8 @@ fn assert_has_ink(rendered: &RenderedMath, latex: &str) {
 
 #[test]
 fn malformed_commands_degrade_to_none_without_panicking() {
-    // Each of these reaches a panicking `expect`/slice in MiTeX 0.2.4.
+    // Each of these must degrade to `None` instead of panicking or hanging
+    // inside the parser, layout or rasterizer.
     let malformed = [
         r"\label",
         r"\label*",
@@ -99,9 +100,9 @@ fn text_and_font_commands_render_visible_output() {
 }
 
 #[test]
-fn renamed_typst_symbols_render() {
-    // MiTeX 0.2.4's spec emits pre-Typst-0.15 symbol paths; they must still
-    // resolve to their current Typst equivalents.
+fn symbols_and_operators_render() {
+    // Symbols and operators the LaTeX math surface promises must resolve and
+    // produce visible output.
     for latex in [
         r"\partial f / \partial x",
         r"\nabla \cdot \mathbf{E}",
@@ -272,10 +273,10 @@ fn operators_scripts_and_accents_render() {
 }
 
 #[test]
-fn iftypst_raw_typst_program_is_rejected() {
-    // `\iftypst` emits raw Typst code from the LaTeX input. Left enabled, a
-    // short formula can execute loops that stall the renderer or allocate huge
-    // images. It is not part of the LaTeX math surface.
+fn raw_code_escape_commands_are_rejected() {
+    // `\iftypst` is a raw-code escape from another engine, not part of the
+    // supported LaTeX math surface; it and commands that wrap it must be
+    // rejected rather than passed to the renderer.
     for latex in [
         r"\iftypst #for i in range(1000) [#i] \fi",
         r"\iftypst #set page(width: 1cm) \fi x",
@@ -283,16 +284,15 @@ fn iftypst_raw_typst_program_is_rejected() {
     ] {
         assert!(
             render_math(latex, MathRenderOptions::default()).is_none(),
-            "expected raw Typst escape hatch to be rejected: {latex:?}"
+            "expected unsupported raw-code escape to be rejected: {latex:?}"
         );
     }
 }
 
 #[test]
-fn text_content_escapes_typst_label_syntax() {
-    // Typst parses `<name>` in content blocks as a label: unescaped, it is
-    // silently dropped (or fails with "unclosed label"). Text from `\text`
-    // must render literally.
+fn text_content_renders_angle_brackets_literally() {
+    // Angle-bracket text inside `\text{...}` is content, not label markup, and
+    // must render as visible text.
     let plain = inline(r"\text{x}");
     for latex in [
         r"\text{<x>}",
@@ -313,9 +313,8 @@ fn text_content_escapes_typst_label_syntax() {
 
 #[test]
 fn includegraphics_is_rejected_without_panicking() {
-    // The in-memory world has no files, so images can never render; rejecting
-    // the command also closes the unescaped string interpolation path in
-    // MiTeX's `#image("...")` lowering.
+    // The renderer has no file access, so image commands can never render and
+    // must be refused instead of attempting to load files.
     for latex in [
         r"\includegraphics{a}",
         r#"\includegraphics{a"b}"#,
@@ -329,10 +328,9 @@ fn includegraphics_is_rejected_without_panicking() {
 }
 
 #[test]
-fn label_content_cannot_inject_raw_typst() {
-    // MiTeX 0.2.4 lowers `\label{...}` in text mode to a raw `<label>` markup
-    // sequence, so its body becomes executable Typst. Any label whose body is
-    // not a plain identifier must be refused before conversion.
+fn unsafe_label_arguments_are_rejected() {
+    // Only plain-identifier labels are dropped; any label body outside that
+    // alphabet is refused before the formula reaches the renderer.
     for latex in [
         r"\text{\label{x> #for i in range(10) [#i] <y}}",
         r"\text{\label{#set page(width: 100cm)}}",
@@ -348,9 +346,8 @@ fn label_content_cannot_inject_raw_typst() {
 
 #[test]
 fn label_million_iteration_payload_is_rejected_without_hanging() {
-    // Exact DoS payload from the review: if the label body is lowered to
-    // Typst, the loop executes during layout. The command scanner must reject
-    // it before MiTeX or Typst ever see it.
+    // A label body containing a large loop-like payload must be refused by the
+    // pre-pass instead of being interpreted as a formula or command sequence.
     const PAYLOAD: &str = r"\text{\label{x> #for i in range(1000000) [#i] <y}}";
     let started = std::time::Instant::now();
     assert!(
@@ -368,7 +365,7 @@ fn label_million_iteration_payload_is_rejected_without_hanging() {
 fn benign_labels_are_dropped_without_changing_rendering() {
     // Labels only exist for numbering/anchors in full LaTeX documents; the
     // renderer has no cross-reference machinery, so they must be dropped
-    // instead of executed or emitted as Typst labels.
+    // instead of being executed or emitted as visible markup.
     let plain = inline(r"x+y");
     let labelled = inline(r"x\label{eq:sum}+y");
     assert_has_ink(&labelled, r"x\label{eq:sum}+y");
@@ -442,9 +439,8 @@ fn oversized_bitmap_is_rejected_before_allocation() {
 
 #[test]
 fn bracketed_formulas_stay_in_math_mode() {
-    // MiTeX escapes math-mode brackets to `\[`/`\]`; normalize_typst_compat
-    // must not mistake them for Typst content blocks, which would suspend
-    // symbol rewriting and escape math shorthands.
+    // Brackets in math mode are ordinary delimiters and must not suspend
+    // symbol rendering or change the formula width unexpectedly.
     let plain = inline(r"a \oplus b");
     for latex in [r"[a \oplus b]", r"[0, 1) \oplus x", r"[a \le b]"] {
         let rendered = inline(latex);

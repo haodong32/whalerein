@@ -1,8 +1,9 @@
 use super::migrations::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6};
 use super::*;
 use crate::types::{
-    ApprovalRequest, HistoryCursor, InstanceIdentity, NativeSessionId, PublicSessionId,
-    QuestionOption, QuestionRequest, Rights, ScopeProof, SessionSummary, StoreKind,
+    ApprovalRequest, HistoryCursor, InstanceIdentity, NativeSessionId, NativeTurnId,
+    PublicSessionId, QuestionOption, QuestionRequest, Rights, ScopeProof, SessionSummary,
+    StoreKind,
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -678,6 +679,100 @@ fn approval_alias_is_minted_once_per_native_id_and_incarnation() {
 }
 
 #[test]
+fn approval_alias_replaces_when_native_turn_changes() {
+    let (_dir, store) = store();
+    instance(&store);
+    let request = ApprovalRequest {
+        native_id: "native-approval".to_string(),
+        session: NativeSessionId("native-session".to_string()),
+        turn: Some(NativeTurnId("turn-1".to_string())),
+        tool_name: "bash".to_string(),
+        call_id: "call".to_string(),
+        reason: "test".to_string(),
+        version: 1,
+        expires_at_unix_ms: 100,
+        native_guard: "guard".to_string(),
+    };
+    let first = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("alias");
+    let same = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("same turn alias");
+    assert_eq!(first.public_id, same.public_id);
+
+    let mut next_turn = request.clone();
+    next_turn.turn = Some(NativeTurnId("turn-2".to_string()));
+    let replaced = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &next_turn)
+        .expect("next turn alias");
+    assert_ne!(
+        first.public_id, replaced.public_id,
+        "a recycled native approval id in a new turn must mint a new alias"
+    );
+    let old = store
+        .approval_by_public(authority(), &first.public_id)
+        .expect("old approval")
+        .expect("old row");
+    assert!(old.retired && !old.active);
+    let current = store
+        .approval_by_native(authority(), "reg-1", "inc-1", "native-approval")
+        .expect("native approval")
+        .expect("current row");
+    assert_eq!(current.public_id, replaced.public_id);
+    assert_eq!(current.native_turn.as_deref(), Some("turn-2"));
+}
+
+#[test]
+fn question_alias_replaces_when_native_turn_changes() {
+    let (_dir, store) = store();
+    instance(&store);
+    let request = QuestionRequest {
+        native_id: "native-question".to_string(),
+        session: NativeSessionId("native-session".to_string()),
+        turn: Some(NativeTurnId("turn-1".to_string())),
+        prompt: "prompt".to_string(),
+        options: vec![QuestionOption {
+            id: "a".to_string(),
+            label: "A".to_string(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: 100,
+        native_guard: "guard".to_string(),
+    };
+    let first = store
+        .alias_question(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("alias");
+    let same = store
+        .alias_question(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("same turn alias");
+    assert_eq!(first.public_id, same.public_id);
+
+    let mut next_turn = request.clone();
+    next_turn.turn = Some(NativeTurnId("turn-2".to_string()));
+    let replaced = store
+        .alias_question(authority(), "reg-1", "inc-1", "public-session", &next_turn)
+        .expect("next turn alias");
+    assert_ne!(
+        first.public_id, replaced.public_id,
+        "a recycled native question id in a new turn must mint a new alias"
+    );
+    let old = store
+        .question_by_public(authority(), &first.public_id)
+        .expect("old question")
+        .expect("old row");
+    assert!(old.retired && !old.active);
+    let current = store
+        .question_by_native(authority(), "reg-1", "inc-1", "native-question")
+        .expect("native question")
+        .expect("current row");
+    assert_eq!(current.public_id, replaced.public_id);
+    assert_eq!(current.native_turn.as_deref(), Some("turn-2"));
+}
+
+#[test]
 fn debug_output_redacts_internal_facts() {
     let (_dir, store) = store();
     instance(&store);
@@ -708,11 +803,127 @@ fn store_consent_is_scoped_by_authority() {
         .expect("consent"));
 }
 
-#[test]
-fn history_cursor_is_not_persisted_as_content() {
-    // Guard the store surface: only opaque cursor values cross it.
-    let cursor = HistoryCursor("c1".to_string());
-    assert_eq!(cursor.0, "c1");
+// A history read returns the recent stream content plus its opaque pagination
+// cursor. That result is operational traffic, not persisted state: the store
+// holds only aliases, journal metadata and attachment bindings, never
+// conversation contents or cursors. Round-trip an inventory and a routed
+// history read carrying a distinctive cursor/content token, then prove the
+// token appears in the returned result but in no table, column or row.
+#[tokio::test]
+async fn read_history_result_is_not_persisted_as_content() {
+    use crate::synthetic::session;
+    use crate::{
+        AuthorityId, DeviceId, HistoryMessage, Hub, HubConfig, IsolationConfig, OperationKind,
+        OperationPayload, OperationTarget, PublicKeyRef, Rights, RoutedOperation, ServiceMode,
+        StoreKind, SyntheticAdapter, SyntheticInstanceSpec, CURRENT_PROTOCOL_VERSION,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let hub =
+        Hub::open_with_limits(HubConfig::new(dir.path()), IsolationConfig::default()).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let token = "cursor-7f3a9c2d5e1b";
+    let adapter = std::sync::Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-1",
+        "Web",
+        "endpoint-a",
+        StoreKind::Isolated,
+    )
+    .with_session(session("native-1", "Test", true, true, None))
+    .with_history(vec![HistoryMessage {
+        message_id: format!("message-{token}"),
+        origin_attempt: None,
+        authored_at_unix_ms: 0,
+        role: "assistant".into(),
+        text: format!("stream content {token}"),
+        blocks: Vec::new(),
+    }])]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let phone = DeviceId::parse("phone").unwrap();
+    hub.admit_cloud_device(
+        &phone,
+        PublicKeyRef::from_public_key(b"phone"),
+        Rights::FULL,
+    )
+    .unwrap();
+    let candidate = adapter.candidate("reg-1").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    let sessions = hub
+        .sessions(&phone, &instance.public_id)
+        .expect("inventory round-trip");
+    assert_eq!(sessions.sessions.len(), 1);
+    let session_id = sessions.sessions[0].session_id.clone();
+    let cursor = HistoryCursor(token.to_string());
+    let operation = RoutedOperation {
+        operation_id: "history-op-1".into(),
+        protocol_version: CURRENT_PROTOCOL_VERSION,
+        target: OperationTarget::Session(session_id),
+        kind: OperationKind::ReadHistory,
+        payload: OperationPayload::ReadHistory {
+            cut: Some(cursor.clone()),
+            cursor: Some(cursor),
+            limit: 50,
+            exact: None,
+        },
+        deadline_ms: 5_000,
+    };
+    let receipt = hub.dispatch(&phone, operation).await.unwrap();
+    assert_eq!(receipt.state, crate::ReceiptState::Confirmed);
+    let result = receipt.result.expect("history result");
+    assert!(
+        result.to_string().contains(token),
+        "fixture did not return the distinctive history token: {result}"
+    );
+
+    let store = hub.store();
+    let conn = store.lock();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(tables.iter().any(|table| table == "journal"), "{tables:?}");
+    for table in &tables {
+        let select = format!("SELECT * FROM \"{table}\"");
+        let mut statement = conn.prepare(&select).unwrap();
+        let columns: Vec<String> = statement
+            .column_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for column in &columns {
+            let lowered = column.to_ascii_lowercase();
+            assert!(
+                !lowered.contains("cursor") && !lowered.contains("history"),
+                "store schema persisted a history/cursor column {table}.{column}"
+            );
+        }
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for (index, column) in columns.iter().enumerate() {
+                let value: rusqlite::types::Value = row.get(index).unwrap();
+                let text = match value {
+                    rusqlite::types::Value::Text(text) => text,
+                    rusqlite::types::Value::Blob(bytes) => {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                    _ => continue,
+                };
+                assert!(
+                    !text.contains(token),
+                    "history token {token} persisted in {table}.{}: {text}",
+                    column
+                );
+            }
+        }
+    }
 }
 
 #[test]

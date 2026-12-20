@@ -124,6 +124,35 @@ func TestCloudDeviceRevocationRetryAfterLostAcknowledgementIsIdempotent(t *testi
 	}
 }
 
+// The device_cleared projection removes a real SQLite tombstone through the
+// service seam; with the generation fence gone and no grant, the pair no
+// longer reports a revoked fence.
+func TestClearDeviceRevocationFromLogClearsRealTombstone(t *testing.T) {
+	ctx := context.Background()
+	data, _ := storetest.NewSQLite(t)
+	now := time.Now().UTC()
+	const workspace, host, device = "workspace", "host-a", "device"
+	enrollIntegrationHost(t, data, workspace, host, "1", "enroll-clear", now)
+	if _, err := data.BeginCloudDeviceRevocation(ctx, workspace, host, device, now); err != nil {
+		t.Fatalf("record tombstone: %v", err)
+	}
+	if state, err := data.CloudDeviceGrantStatus(ctx, workspace, host, device); err != nil || state != "pending" {
+		t.Fatalf("status before clear = %q, err=%v, want pending tombstone", state, err)
+	}
+	deps := externalDependencies(external.Trust{}, data, "")
+	deps.DeviceGrants = data
+	service, err := external.New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ClearDeviceRevocationFromLog(ctx, workspace, host, device); err != nil {
+		t.Fatalf("clear through service: %v", err)
+	}
+	if _, err := data.CloudDeviceGrantStatus(ctx, workspace, host, device); !errors.Is(err, store.ErrCloudGrantMissing) {
+		t.Fatalf("status after clear = %v, want ErrCloudGrantMissing", err)
+	}
+}
+
 func grantRevoked(ctx context.Context, sqlitePath, hostID, deviceID string) (bool, error) {
 	conn, err := sql.Open("sqlite", "file:"+sqlitePath+"?mode=ro")
 	if err != nil {

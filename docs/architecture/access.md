@@ -107,7 +107,7 @@ There is no silent fallback from system verification to custom roots.
 | `hosts` | Host identity, protocol metadata, pinned authorization public key. |
 | `external_enrollments` | Current generation, keys, transport credential hash, operation and disabled state. |
 | `external_removals` | Generation-scoped removal target, frozen revocations and enforcement receipt. |
-| `external_device_revocations` | Generation-scoped client revocation fences (and `generation = 0` foreign tombstones for unenrolled Hosts); never cleared by a re-add. |
+| `external_device_revocations` | Generation-scoped client revocation fences (and `generation = 0` foreign tombstones for unenrolled Hosts); never cleared by a re-add, only by an explicit `device_cleared` rotation entry for the listed Host. |
 | `device_sessions` | Verified Cloud App-session permits bound to `(workspace, device, session)`; in external mode, workspace authorization checks `device_sessions` and revocation fences directly without per-Host `grants` rows. |
 | `devices` | Pinned device identity; credentials have a single authority in `device_credentials`. |
 | `device_credentials` | Independently issued transport-token hashes for a device. |
@@ -189,7 +189,10 @@ For an active `relay` block the enforcement worker:
 - applies the block to the in-process admission set for the affected Devices
   and managed sessions, and withdraws it when the block lifts or expires;
 - closes the workspace's live Device and managed-session WebSocket connections
-  with the retryable quota reason; Hosts are never kicked;
+  with close code `4410` (`quota_exhausted`), a retryable quota close that is
+  distinct from revocation (`4403`); a valid REAUTH from a blocked principal
+  also closes with `4410` rather than a policy violation, and Hosts are never
+  kicked;
 - reloads the active set after an Access restart, and picks up a new Device
   enrollment or managed session on the next tick (default every two seconds).
 
@@ -208,7 +211,7 @@ enrollment, credential replacement, pairing and Host listing are exempt. A
 quota check error fails open: the block list is cost protection, never an
 authorization input. A blocked WebSocket handshake is refused with `429` before
 the upgrade; an established connection is closed with the retryable quota
-reason rather than reported as revoked.
+close rather than reported as revoked.
 
 An active `object` block refuses new relay object reservations (`POST
 /v1/relay/objects`) and S3 download plans (`GET /v1/relay/objects/{id}` in `s3`
@@ -243,6 +246,21 @@ Leases use `FOR UPDATE SKIP LOCKED`. Publication happens outside the transaction
 A crash between send and recording success can repeat delivery; the receiver's
 message-id dedupe prevents repeated execution. `published_once` prevents an uncertain delivery from
 being reported as never forwarded after retry exhaustion.
+Forwarding requires a live client lease at claim, requeue and immediately
+before publish; an elapsed lease is left to the expiry sweep instead of being
+forwarded and finalized by a Host rejection.
+
+A receipt is bound to its request identity: frame correlation equals
+`request_id`. A duplicate `command_id` submitted under a different
+`request_id` is rejected for that new identity rather than replaying the
+earlier receipt under a new correlation; a retry with the same `request_id`
+returns the durable receipt. Callers recover a rejected duplicate by
+`command_id`.
+A request that was already published, or that is retrying after an earlier
+attempt that may have written the frame, is not finalized `host_offline` when
+the Host is offline: it keeps its bounded retry schedule. An ambiguous attempt
+records `unknown` when the budget is exhausted, while an already-published row
+stays `received`; a later authenticated Host result can still settle either.
 An ambiguous send error can occur after Access wrote the frame; exhausting
 retries without a confirmed publication therefore leaves the result `unknown`.
 Under the existing wire contract, a later authenticated `succeeded` or `failed`
@@ -254,6 +272,30 @@ known forwarding history, no recorded publication, and exactly one lease;
 legacy history and overlapping or retried leases remain `unknown`.
 Internal pairing COMMIT outbox entries continue retrying through transport
 preflight failures until their deadline, independently of the normal retry budget.
+A legacy `PAIRING_AUTHORIZE` row in the generic requests table follows the same
+offline rule: a first claim that finds the Host offline is retried rather than
+finalized `host_offline`.
+
+A Host answers a duplicate command whose first execution is `Admitted` with
+explicit `host_accepted` (in progress) and content-free detail "operation is
+still in progress". Access defers that nonterminal result: the first execution
+may still be in flight, and an immediate publish retry can reach the
+reconnected Host after the original ACK was lost, so the command row stays in
+its bounded retry lifecycle and a later duplicate can recover the confirmed
+journal result. If the retry budget exhausts without confirmation, an
+unpublished row still records `unknown`, while an already-published row stays
+`received` for a later authenticated result.
+
+A duplicate whose journal is already `Unknown` answers outer `unknown` with
+error `unavailable` and detail "operation outcome is uncertain". Access
+persists that as terminal `unknown`; a later authenticated `succeeded` or
+`failed` result can still upgrade it where supported.
+
+Rolling compatibility: older Hosts answer `unavailable` for both duplicate
+cases, so Access treats their in-progress duplicate as a terminal uncertain
+outcome (the pre-fix behavior). A newer Host paired with an older Access node
+records `host_accepted` as an intermediate state; upgrade Access and Host
+together to get in-progress deferral and terminal-unknown persistence.
 
 Expired handshake/query records are deleted in batches of 2,000 after a 24-hour
 grace. Command and pairing-activation identities are excluded from that sweep;
@@ -360,13 +402,12 @@ error in the `heartbeat-ack` frame error code, never a silent success. A lease
 that is absent on a historical row is unknown, not expired.
 
 A bounded sweep atomically moves one elapsed live lease to an irreversible
-`expired` state, stops forwarding, and records a retryable pending cancellation
-on the same row. The published notice is bounded and scoped to the exact
-Host/device/request/command/digest/deadline; it contains no question or answer
-content. Publish success is not native release, and a notice that cannot be
-published replays after restart or transport recovery. A late read may return the
-recorded outcome but cannot reopen execution. Authorization revocation remains
-independent and stronger than transport or lease liveness.
+`expired` state and stops forwarding. Lease expiry stops local forwarding and
+polling; the Host's hard request deadline (`expires_at_unix_ms`) is the only
+cancel path. Access neither publishes a cancel notice nor tracks delivery
+state. A late read may return the recorded outcome but cannot reopen execution.
+Authorization revocation remains independent and stronger than transport or
+lease liveness.
 
 ## Object transport
 
@@ -407,9 +448,10 @@ retries and fetches never extend it.
 Startup reconciliation repairs stale reservations, publishes a verified file
 that was renamed before a metadata commit, fences ready rows whose file is
 missing, and removes orphan files without live metadata in bounded batches.
-Cleanup failures remain charged and retry with a bounded backoff. The package
-emits bounded aggregate metrics only; object ids, paths, content and
-credentials never appear in logs or metrics.
+Cleanup failures remain charged and retry with a bounded backoff; a pass
+without a backend byte-deletion hook also fails the claimed object instead of
+releasing its charge. The package emits bounded aggregate metrics only; object
+ids, paths, content and credentials never appear in logs or metrics.
 
 Every reservation records the admission grant's enrollment generation; a later
 Host re-enrollment fences the old object. A legacy row with no recorded
@@ -489,6 +531,14 @@ revocation arrives for a Host that is not currently enrolled on this Access node
 (for example, before an idle migration arrives), Access persists a
 `generation = 0` foreign revocation tombstone in `external_device_revocations`
 so any subsequent enrollment of that Host still refuses the revoked Device.
+Client-key rotation emits `device_cleared` for each Host the installation was
+paired to; Access removes that Host's Device tombstone rows for all
+generations, including `generation = 0` foreign tombstones, under the Host
+lock so the rotated installation can re-pair. A Host enrolled under another
+workspace is left untouched and a repeat clear is an idempotent no-op. A store
+failure stalls the cursor rather than reporting a fence cleared; older Access
+nodes skip the unknown kind and retain the tombstone, so upgrade Access nodes
+before relying on rotation re-pair.
 
 Global device revocation removes all device credential hashes and commits all
 affected grants, disconnects the device,

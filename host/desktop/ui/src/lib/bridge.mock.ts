@@ -45,6 +45,8 @@ interface HubMockControl {
   finishPairingClaim(): void;
   /** Approve or reject the pending claim from another owner surface (tray/Settings). */
   decidePairingElsewhere(approve: boolean): void;
+  /** Make the next cancel_standalone_pairing call reject without clearing the live invitation. */
+  failNextPairingCancel(): void;
   setSignInState(state: SignInView['state'], error?: string | null): void;
   setNativeConfirmation(accepted: boolean): void;
   setRemoteDisableUnavailable(): void;
@@ -135,6 +137,7 @@ export function createMockBridge(): HubBridge {
   let signIn = projectSignInView({ state: scenario === 'session-expired' ? 'expired' : 'idle' });
   let nativeConfirmation = true;
   let remoteDisableUnavailable = false;
+  let failNextPairingCancel = false;
 
   function notify() {
     window.dispatchEvent(new Event(HUB_STATE_CHANGED));
@@ -615,6 +618,10 @@ export function createMockBridge(): HubBridge {
     },
     async cancelStandalonePairing() {
       record('cancel_standalone_pairing');
+      if (failNextPairingCancel) {
+        failNextPairingCancel = false;
+        throw new HubBridgeError('The invitation could not be cancelled. Try again.');
+      }
       ensureNetwork();
       activePairing = false;
       pairingState = 'idle';
@@ -661,6 +668,9 @@ export function createMockBridge(): HubBridge {
         pairingDetail = `The Host activated access for ${claimFixture.display_name}.`;
       }
       notify();
+    },
+    failNextPairingCancel() {
+      failNextPairingCancel = true;
     },
     setPairingState(state, detail = null) {
       activePairing = true;

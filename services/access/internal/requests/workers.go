@@ -37,8 +37,20 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			return nil
 		}
 		rowStarted := time.Now()
-		attempt := uint64(row.ForwardAttempts) + 1
-		retry := row.ForwardAttempts > 0
+		// ClaimDueRequests returns the post-increment current attempt (1 on the
+		// first claim), so the row's number is already the attempt being made.
+		attempt := forwardAttemptNumber(row.ForwardAttempts)
+		retry := row.ForwardAttempts > 1
+		if !store.ClientLeaseLiveAt(row.ClientLeaseUntil, s.now()) {
+			// The client lease elapsed between claim and forwarding. Do not
+			// publish or finalize a transport outcome; the expiry sweep owns
+			// the terminal disposition and clears the pending claim.
+			s.logger.Info("host request lease elapsed before forwarding",
+				"host", s.masker.Host(row.HostID),
+				"request", s.masker.Request(row.RequestID),
+				"trace_id", row.TraceID)
+			continue
+		}
 		if len(row.BodyReference) > 0 {
 			// A referenced request is forwarded only while its exact object is
 			// readable. The Host cannot resolve an expired or fenced reference;
@@ -55,9 +67,13 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				})
 			}
 			if checkErr != nil {
+				code := whalereinv1.ErrorCode_unavailable
+				if errors.Is(checkErr, ErrForbidden) {
+					code = whalereinv1.ErrorCode_forbidden
+				}
 				if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
 					RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID,
-					Status: whalereinv1.OnlineStatus_rejected, ErrorCode: whalereinv1.ErrorCode_unavailable,
+					Status: whalereinv1.OnlineStatus_rejected, ErrorCode: code,
 					At: now,
 				}); applyErr != nil {
 					return applyErr
@@ -69,6 +85,30 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			}
 		}
 		if !s.presence.IsHostOnline(ctx, row.HostID) {
+			// A row that was already published (published_once), that is on a
+			// retry after an earlier attempt (forward_attempts includes this
+			// claim, so >1 means an earlier claim existed), or that is a
+			// PAIRING_AUTHORIZE COMMIT notice may have delivered the frame. An
+			// offline Host now makes the outcome uncertain, not never-forwarded.
+			// Reuse the bounded publish-retry scheduling: an ambiguous row
+			// retries until the budget and then records unknown, while an
+			// already-published row stays received, so a later authenticated
+			// Host result can still settle it. Kind-5 pairing rows keep retrying
+			// until their deadline, matching the pairing evidence outbox;
+			// reporting host_offline would be final and discard that lifecycle.
+			if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE || row.PublishedOnce || row.ForwardAttempts > 1 {
+				if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+					return markErr
+				}
+				if retry {
+					s.observeCommandRetry(row, attempt, observation.OutcomeTimeout, rowStarted)
+				}
+				s.logger.Info("host request with prior attempt delayed while host offline",
+					"host", s.masker.Host(row.HostID),
+					"request", s.masker.Request(row.RequestID),
+					"kind", row.Kind, "trace_id", row.TraceID)
+				continue
+			}
 			if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
 				RequestID: row.RequestID,
 				HostID:    row.HostID,
@@ -94,6 +134,15 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 					envelope.ProofExpected = expected
 				}
 			}
+		}
+		if !store.ClientLeaseLiveAt(row.ClientLeaseUntil, s.now()) {
+			// The proof/session lookup above can take time; recheck immediately
+			// before the publish so an elapsed lease cannot race the frame out.
+			s.logger.Info("host request lease elapsed before publish",
+				"host", s.masker.Host(row.HostID),
+				"request", s.masker.Request(row.RequestID),
+				"trace_id", row.TraceID)
+			continue
 		}
 		publish := func() error { return s.transport.PublishRequest(ctx, row.HostID, envelope) }
 		var err error
@@ -127,7 +176,7 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			s.logger.Warn("host request publish failed",
 				"host", s.masker.Host(row.HostID),
 				"request", s.masker.Request(row.RequestID),
-				"attempt", row.ForwardAttempts,
+				"attempt", attempt,
 				"trace_id", row.TraceID, "bytes", len(row.RequestBody),
 				"error", err.Error())
 			if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
@@ -157,6 +206,16 @@ func (s *Service) observeCommandRetry(row store.Request, attempt uint64, outcome
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("command_recover", time.Since(started), string(outcome))
 	}
+}
+
+// forwardAttemptNumber maps the store's 1-based current attempt to the
+// observation attempt. A row with no claimed attempt yet (0) reports attempt 1;
+// claimed rows report exactly the number ClaimDueRequests returned.
+func forwardAttemptNumber(attempts int) uint64 {
+	if attempts <= 0 {
+		return 1
+	}
+	return uint64(attempts)
 }
 
 func terminalStatus(status whalereinv1.OnlineStatus) bool {
@@ -252,7 +311,7 @@ func (s *Service) SweepClientLeases(ctx context.Context) {
 		// Only a lease that this sweep moved to expired is a new terminal
 		// disposition; pending cancellations are no longer replayed because
 		// the Host enforces the hard deadline itself.
-		s.observeCommand(commandScope(row.HostID, row.DeviceID), row.RequestID, uint64(row.ForwardAttempts)+1, observation.CommandTerminal, observation.OutcomeExpired, 0)
+		s.observeCommand(commandScope(row.HostID, row.DeviceID), row.RequestID, forwardAttemptNumber(row.ForwardAttempts), observation.CommandTerminal, observation.OutcomeExpired, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStageDisposition("command_terminal", string(observation.OutcomeExpired))
 		}

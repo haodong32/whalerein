@@ -73,7 +73,7 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 	if req.ClientLeaseState != ClientLeaseLive {
 		return HeartbeatOutcome{Request: req, Failure: HeartbeatLeaseElapsed}, nil
 	}
-	if req.ClientLeaseUntil != nil && !databaseNow.Before(*req.ClientLeaseUntil) {
+	if !ClientLeaseLiveAt(req.ClientLeaseUntil, databaseNow) {
 		return HeartbeatOutcome{Request: req, Failure: HeartbeatLeaseElapsed}, nil
 	}
 	// The row's admitting session is authoritative. A durable device

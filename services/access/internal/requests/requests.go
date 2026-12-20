@@ -23,6 +23,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
+	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -264,10 +265,7 @@ func (s *Service) Submit(ctx context.Context, input SubmitInput) (result store.R
 			return
 		}
 		outcome := commandAdmissionOutcome(err)
-		attempt := uint64(1)
-		if result.ForwardAttempts > 0 {
-			attempt = uint64(result.ForwardAttempts) + 1
-		}
+		attempt := forwardAttemptNumber(result.ForwardAttempts)
 		s.observeCommand(commandScope(input.HostID, input.DeviceID), requestID, attempt, observation.CommandAdmit, outcome, bodyBytes)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("command_admit", time.Since(started), string(outcome))
@@ -598,6 +596,9 @@ func (s *Service) checkReference(ctx context.Context, reference *whalereinv1.Pay
 		return ErrUnavailable
 	}
 	if err := s.payloads.CheckPayload(ctx, reference, scope); err != nil {
+		if errors.Is(err, payload.ErrForbidden) {
+			return fmt.Errorf("%w: referenced ciphertext scope is not authorized", ErrForbidden)
+		}
 		return fmt.Errorf("%w: referenced ciphertext is not readable", ErrUnavailable)
 	}
 	return nil

@@ -1,4 +1,4 @@
-// Account transitions: remote reads and scoped revocation.
+// Account transitions: status reads and default-Host selection.
 
 import XCTest
 @testable import WhaleRein
@@ -36,49 +36,14 @@ final class AccountReduceTests: XCTestCase {
         XCTAssertTrue(state.status.isLoaded)
     }
 
-    func testSessionsAndDefaultHost() {
+    func testDefaultHost() {
         var state = AccountState()
-        state = AccountReduce.reduce(state, .sessionsLoadStarted)
-        XCTAssertTrue(state.sessions.isLoading)
-        state = AccountReduce.reduce(state, .sessionsLoaded([]))
-        XCTAssertTrue(state.sessions.isLoaded)
         state = AccountReduce.reduce(state, .defaultHostSelected("host-1"))
         XCTAssertEqual(state.defaultHostId, "host-1")
         state = AccountReduce.reduce(state, .defaultHostFailed(.hostOffline))
         XCTAssertEqual(state.defaultHostError, .hostOffline)
         state = AccountReduce.reduce(state, .defaultHostSucceeded)
         XCTAssertNil(state.defaultHostError)
-    }
-
-    func testRevocationSettlesAndUpdatesListedSessions() {
-        let sessions = [
-            AccountAppSession(
-                sessionId: "a", instanceId: "i", expiresAt: 1, state: .active, isCurrent: true
-            ),
-            AccountAppSession(
-                sessionId: "b", instanceId: "i", expiresAt: 2, state: .active, isCurrent: false
-            )
-        ]
-        var state = AccountState()
-        state = AccountReduce.reduce(state, .sessionsLoaded(sessions))
-        state = AccountReduce.reduce(state, .revokeStarted(.one("a")))
-        XCTAssertTrue(state.isRevoking)
-        let result = AccountSessionRevocation(
-            scope: .one("a"), state: .revoked, affectedSessionIds: ["a"]
-        )
-        state = AccountReduce.reduce(state, .revokeSettled(result))
-        XCTAssertEqual(state.revocation, .settled(result))
-        XCTAssertEqual(state.sessions.value?.first?.state, .revoked)
-        XCTAssertEqual(state.sessions.value?.last?.state, .active)
-        XCTAssertFalse(state.isRevoking)
-    }
-
-    func testRevocationFailureKeepsOneError() {
-        var state = AccountState()
-        state = AccountReduce.reduce(state, .revokeStarted(.all))
-        state = AccountReduce.reduce(state, .revokeFailed(.all, .timeout))
-        XCTAssertEqual(state.revocation, .failed(.timeout))
-        XCTAssertNil(state.revocation.scope)
     }
 
     func testMessageIsClearedByAnEvent() {

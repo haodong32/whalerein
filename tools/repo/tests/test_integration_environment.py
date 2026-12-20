@@ -35,6 +35,19 @@ def test_unobserved_condition_times_out(environment):
         environment.wait(lambda: False, timeout=0)
 
 
+def test_timeout_tolerates_a_process_without_a_captured_output(environment):
+    class NoOutputProcess:
+        class Child:
+            @staticmethod
+            def poll():
+                return None
+
+        child = Child()
+
+    with pytest.raises(TimeoutError, match="Expected fixture condition was not observed"):
+        environment.wait(lambda: False, timeout=0, process=NoOutputProcess())
+
+
 def test_readiness_retries_a_slow_probe_before_the_overall_deadline(environment):
     import subprocess
 

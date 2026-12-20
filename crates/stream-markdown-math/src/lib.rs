@@ -5,10 +5,10 @@
 //! premultiplied RGBA8888 with the bundled KaTeX fonts. Results are cached in a
 //! bounded LRU so repeated streaming and scroll frames avoid re-rasterizing.
 //!
-//! The engine keeps the same public contract the previous MiTeX + Typst
-//! implementation exposed: [`render_math`] returns premultiplied RGBA8888 plus
-//! the formula baseline, and every failure degrades to `None` so callers can
-//! fall back to monospaced LaTeX source.
+//! The public contract is stable across engine upgrades: [`render_math`]
+//! returns premultiplied RGBA8888 plus the formula baseline, and every failure
+//! — including a panic raised inside the third-party RaTeX pipeline — degrades
+//! to `None` so callers can fall back to monospaced LaTeX source.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -183,7 +183,8 @@ pub fn warm_up() {
 /// Typesets and rasterizes a LaTeX math expression into premultiplied RGBA8888.
 ///
 /// Returns `None` on empty, oversized, or invalid LaTeX so callers cleanly
-/// degrade to monospace source text without crashing.
+/// degrade to monospace source text without crashing. A panic inside RaTeX is
+/// caught at this boundary and also becomes `None`.
 pub fn render_math(latex: &str, options: MathRenderOptions) -> Option<RenderedMath> {
     let trimmed = latex.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_LATEX_BYTES {
@@ -217,18 +218,26 @@ pub fn render_math(latex: &str, options: MathRenderOptions) -> Option<RenderedMa
         }
     }
 
-    let rendered = render_uncached(
-        latex,
-        font_size_pt,
-        scale,
-        options.color_rgba,
-        options.display_mode,
-    );
+    let rendered = degrade_on_panic(|| {
+        render_uncached(
+            latex,
+            font_size_pt,
+            scale,
+            options.color_rgba,
+            options.display_mode,
+        )
+    });
 
     if let Ok(mut guard) = cache().lock() {
         guard.insert(key, rendered.clone());
     }
     rendered
+}
+
+/// Run one RaTeX render, turning an unwind into the documented `None`
+/// degradation path instead of letting a third-party panic cross the API.
+fn degrade_on_panic(render: impl FnOnce() -> Option<RenderedMath>) -> Option<RenderedMath> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)).unwrap_or(None)
 }
 
 fn render_uncached(
@@ -553,6 +562,13 @@ mod tests {
         )
         .is_none());
         assert!(render_math(r"\frac{", MathRenderOptions::default()).is_none());
+    }
+
+    #[test]
+    fn ratex_panics_degrade_to_none() {
+        assert!(degrade_on_panic(|| panic!("ratex panic fixture")).is_none());
+        assert!(degrade_on_panic(|| None).is_none());
+        assert!(super::render_uncached("x", 6.0, 1.0, 0x000000FF, true,).is_some());
     }
 
     #[test]

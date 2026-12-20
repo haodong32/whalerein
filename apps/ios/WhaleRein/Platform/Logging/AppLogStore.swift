@@ -29,6 +29,16 @@ final class AppLogStore: @unchecked Sendable {
 
     static let currentFileName = "app-log.jsonl"
     static let rotatedFileName = "app-log.1.jsonl"
+    /// Writing options for the exported redacted snapshot. Kept as a helper so
+    /// the complete-protection contract is testable even on Simulator, where
+    /// the filesystem does not report file-protection attributes back.
+    static var exportFileWritingOptions: Data.WritingOptions {
+        var options: Data.WritingOptions = [.atomic]
+        #if os(iOS)
+        options.insert(.completeFileProtection)
+        #endif
+        return options
+    }
 
     private let directory: URL
     private let bounds: Bounds
@@ -156,7 +166,7 @@ final class AppLogStore: @unchecked Sendable {
                     guard !self.lock.locked({ self.isClosed }) else { throw StoreError.ioFailure }
                     self.drain()
                     let staging = self.exportDirectory
-                    try self.fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+                    try self.prepareExportDirectory()
                     let target = staging.appendingPathComponent(
                         "whalerein-log-\(UUID().uuidString).jsonl"
                     )
@@ -166,7 +176,12 @@ final class AppLogStore: @unchecked Sendable {
                     // up to a failure) are silently lost.
                     var snapshot = try self.segmentData(at: self.rotatedURL)
                     snapshot.append(try self.segmentData(at: self.currentURL))
-                    try snapshot.write(to: target, options: .atomic)
+                    try snapshot.write(to: target, options: Self.exportFileWritingOptions)
+                    try? self.fileManager.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: target.path
+                    )
+                    self.protect(target)
                     self.removeExportSnapshots(except: target)
                     return target
                 })
@@ -280,6 +295,20 @@ final class AppLogStore: @unchecked Sendable {
         values.isExcludedFromBackup = true
         var mutable = directory
         try? mutable.setResourceValues(values)
+    }
+
+    /// Export staging mirrors diagnostics: owner-only directory and snapshot,
+    /// complete file protection where available, and no backup inclusion.
+    private func prepareExportDirectory() throws {
+        try fileManager.createDirectory(
+            at: exportDirectory,
+            withIntermediateDirectories: true
+        )
+        try? fileManager.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: exportDirectory.path
+        )
+        protect(exportDirectory)
     }
 
     private func protect(_ url: URL) {

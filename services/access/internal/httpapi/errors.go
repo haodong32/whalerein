@@ -63,6 +63,15 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "invalid identifier", ""}
 	case errors.Is(err, errInvalidBody):
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "request body is not valid JSON for this endpoint", ""}
+	case denial != nil:
+		// A typed authority end takes precedence over the generic relay
+		// sentinels it may be joined with, so the stable reason survives on
+		// relay routes as well as the long-lived authority check.
+		if denial.StatusCode == http.StatusServiceUnavailable {
+			return errorInfo{denial.StatusCode, whalereinv1.ErrorCode_unavailable,
+				"service unavailable", denial.Reason}
+		}
+		return errorInfo{denial.StatusCode, whalereinv1.ErrorCode_forbidden, "forbidden", denial.Reason}
 	case errors.Is(err, relay.ErrDisabled):
 		return errorInfo{http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability,
 			"temporary ciphertext storage is not configured on this Access deployment", ""}
@@ -117,12 +126,6 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "service unavailable", ""}
 	case errors.Is(err, errMissingAuth), errors.Is(err, auth.ErrUnauthorized), errors.Is(err, pairing.ErrUnauthorized):
 		return errorInfo{http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized, "unauthorized", ""}
-	case denial != nil:
-		if denial.StatusCode == http.StatusServiceUnavailable {
-			return errorInfo{denial.StatusCode, whalereinv1.ErrorCode_unavailable,
-				"service unavailable", denial.Reason}
-		}
-		return errorInfo{denial.StatusCode, whalereinv1.ErrorCode_forbidden, "forbidden", denial.Reason}
 	case errors.Is(err, auth.ErrSignatureExpired), errors.Is(err, requests.ErrExpired):
 		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "request expired", ""}
 	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected), errors.Is(err, requests.ErrForbidden):

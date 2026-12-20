@@ -21,7 +21,7 @@ use whalerein_core::conversation::ViewUpdate;
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
 use whalerein_core::{Core, CoreError};
 
-use crate::cli::{Cli, Command, ModelAction, QueueCommand};
+use crate::cli::{AppCommand, Cli, Command, ModelAction, QueueCommand};
 use crate::diagnostics::CliDiagnosticSink;
 use crate::output::{
     approval_data, command_data, core_error_outcome, download_data, history_message_data,
@@ -33,6 +33,7 @@ use crate::output::{
     render_sessions, render_snapshot, retain_visible_sessions, sanitize_field, sessions_data,
     snapshot_data, tail_event_json, CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
 };
+use crate::signal::{read_stdin_bounded, StdinReadError};
 
 mod send;
 use send::{render_send, uncertain_send};
@@ -313,6 +314,9 @@ where
     if let Command::Send { operation_id, .. } = &mut command {
         operation_id.get_or_insert_with(Core::new_command_id);
     }
+    // Pin once so app paths can race the interrupt before profile/Core work,
+    // and the normal dispatch path can reuse the same signal future.
+    let mut signal = std::pin::pin!(signal);
     // A scenario journey is deterministic and must not require a profile,
     // network or secret store.
     if let Command::App {
@@ -320,7 +324,23 @@ where
         action,
     } = &command
     {
-        return crate::app::run_scenario(scenario, action, &command, json, output).await;
+        let mut work = Box::pin(crate::app::run_scenario(
+            scenario, action, &command, json, output,
+        ));
+        let outcome = tokio::select! {
+            biased;
+            _ = signal.as_mut() => {
+                drop(work);
+                CliOutcome::local_failure(
+                    &command,
+                    "cancelled",
+                    "Interrupted; the app scenario was cancelled. Nothing was sent to the Host.".to_owned(),
+                    2,
+                )
+            },
+            result = &mut work => result,
+        };
+        return outcome;
     }
     let cli = Execution {
         host,
@@ -383,7 +403,16 @@ where
         action,
     } = &command
     {
-        return crate::app::run_live(&core, action, &command, json, output).await;
+        let mut work = Box::pin(crate::app::run_live(&core, action, &command, json, output));
+        let outcome = tokio::select! {
+            biased;
+            _ = signal.as_mut() => {
+                drop(work);
+                app_interruption_outcome(&command, action, core.diagnostic_id())
+            },
+            result = &mut work => result,
+        };
+        return outcome;
     }
     if let Command::UseProfile { name } = &command {
         return match config.activate() {
@@ -444,13 +473,12 @@ where
     // `answer` owns a richer interrupt path: it asks the Host to cancel the
     // open answer and only then reports unknown. Racing that against the
     // generic handler would exit before the cancellation request is sent.
-    let may_submit = may_submit(&command);
+    let may_submit = command.semantics().may_submit;
     let before = if may_submit {
         pending_commands(&core)
     } else {
         Vec::new()
     };
-    let mut signal = std::pin::pin!(signal);
     let cancellation = Cancellation::new();
     let resolved_connect_host = std::sync::Mutex::new(None::<String>);
     let result = if matches!(command, Command::Answer { .. }) {
@@ -508,7 +536,7 @@ where
             &cli_bench,
         ));
         tokio::select! {
-            result = &mut work => result,
+            biased;
             _ = &mut signal => {
                 if let Command::Send { operation_id: Some(id), .. } = &command {
                     drop(work);
@@ -552,7 +580,8 @@ where
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
                 return outcome;
-            }
+            },
+            result = &mut work => result,
         }
     };
     #[cfg(any(test, feature = "bench"))]
@@ -585,28 +614,6 @@ where
 /// pre-dispatch pending snapshot; read-only commands must not open the cache
 /// just to answer an interrupt (opening it changes revocation retention
 /// reporting).
-fn may_submit(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Approve { .. }
-            | Command::Reject { .. }
-            | Command::Interrupt { .. }
-            | Command::SessionCreate { .. }
-            | Command::SessionFork { .. }
-            | Command::QuestionCancel { .. }
-            | Command::Answer { .. }
-            | Command::Recover { .. }
-            | Command::Model {
-                action: ModelAction::Set { .. },
-            }
-            | Command::Queue {
-                action: QueueCommand::Edit { .. }
-                    | QueueCommand::Remove { .. }
-                    | QueueCommand::Steer { .. },
-            }
-    )
-}
-
 /// Human outcome of a successful revocation.
 ///
 /// The unverified branch is a warning with a concrete next step: review the
@@ -739,6 +746,75 @@ fn default_host_label(host: &str) -> String {
 /// Human label for a completed Cloud Host revocation.
 fn revoke_cloud_label(host: &str) -> String {
     format!("Device revocation for Host {}.", sanitize_field(host))
+}
+
+fn app_interruption_outcome(
+    command: &Command,
+    action: &AppCommand,
+    diagnostic_id: &str,
+) -> CliOutcome {
+    // Read-only app actions can be cancelled without claiming work was
+    // submitted; mutating actions share the unjournaled-effect uncertainty
+    // contract.
+    if !action.mutates() {
+        return CliOutcome::local_failure(
+            command,
+            "cancelled",
+            "Interrupted; the app command was cancelled. Nothing was sent to the Host.".to_owned(),
+            2,
+        );
+    }
+    let mut outcome = CliOutcome::local_failure_with_diagnostic(
+        command,
+        "unknown",
+        "Interrupted after the app command started; it may already have submitted work. Inspect `whalerein operation list` and the session state before retrying. Do not resend.".to_owned(),
+        7,
+        diagnostic_id,
+    );
+    outcome.data = Some(json!({
+        "interrupted": true,
+        "effect": "unobservable",
+        "retained_commands": [],
+    }));
+    outcome
+}
+
+/// A Cloud Host revocation is only complete when the server reports the
+/// grant removed. A pending revocation still leaves the grant active until
+/// the Host relay replays it, so it must not render as a successful revoke.
+fn cloud_revocation_outcome(
+    command: &Command,
+    host: &str,
+    result: whalerein_core::api::CloudRevocationOutcome,
+    diagnostic_id: &str,
+) -> CliOutcome {
+    use whalerein_core::api::CloudRevocationState;
+    match result.state {
+        CloudRevocationState::Revoked => CliOutcome::success(
+            command,
+            json!({"host_id": host, "revocation": result}),
+            revoke_cloud_label(host),
+        ),
+        CloudRevocationState::RevocationPending => {
+            let mut outcome = CliOutcome::local_failure_with_diagnostic(
+                command,
+                "revocations_pending",
+                format!(
+                    "Device revocation for Host {} is pending; the Host grant may still be active. Retry `whalerein device revoke --host {} --yes` after the Host relay recovers.",
+                    sanitize_field(host),
+                    crate::output::shell_quote(host),
+                ),
+                8,
+                diagnostic_id,
+            );
+            outcome.data = Some(json!({
+                "host_id": host,
+                "revocation": result,
+                "revoked": false,
+            }));
+            outcome
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1387,7 +1463,16 @@ async fn dispatch(
                 .as_deref()
                 .ok_or_else(|| CoreError::Internal("operation ID not prepared".into()))?;
             let images = whalerein_core::api::load_message_images(image)?;
-            let input = read_message_input(text, *stdin, file.as_deref())?;
+            let input =
+                match read_message_input(text, *stdin, file.as_deref())? {
+                    Some(input) => input,
+                    None => return Ok(CliOutcome::local_failure(
+                        command,
+                        "cancelled",
+                        "Interrupted while reading standard input; nothing was sent to the Host.",
+                        2,
+                    )),
+                };
             if input.trim().is_empty() && images.is_empty() {
                 return Err(CoreError::InvalidInput(
                     "Provide a message or an image.".into(),
@@ -1570,11 +1655,19 @@ async fn dispatch(
                 file,
                 ..
             } => {
-                let text = read_message_input(
+                let text = match read_message_input(
                     text.as_deref().unwrap_or_default(),
                     *stdin,
                     file.as_deref(),
-                )?;
+                )? {
+                    Some(text) => text,
+                    None => return Ok(CliOutcome::local_failure(
+                        command,
+                        "cancelled",
+                        "Interrupted while reading standard input; nothing was sent to the Host.",
+                        2,
+                    )),
+                };
                 queue_change(
                     core,
                     command,
@@ -1626,11 +1719,11 @@ async fn dispatch(
             }
             let host = core.resolve_operation_host(cli.host.as_deref()).await?;
             let result = core.revoke_cloud(&host).await?;
-            let text = revoke_cloud_label(&host);
-            Ok(CliOutcome::success(
+            Ok(cloud_revocation_outcome(
                 command,
-                json!({"host_id": host, "revocation": result}),
-                text,
+                &host,
+                result,
+                core.diagnostic_id(),
             ))
         }
         Command::Revoke => {
@@ -1752,27 +1845,42 @@ fn read_message_input(
     text: &str,
     stdin: bool,
     file: Option<&std::path::Path>,
-) -> Result<String, CoreError> {
-    let input: Box<dyn Read> = match (stdin, file) {
-        (true, _) => Box::new(std::io::stdin().lock()),
-        (_, Some(path)) => Box::new(
-            std::fs::File::open(path)
-                .map_err(|_| CoreError::InvalidInput("Could not open the message file.".into()))?,
-        ),
-        _ => return Ok(text.to_owned()),
-    };
+) -> Result<Option<String>, CoreError> {
     const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
-    let mut message = String::new();
-    input
-        .take(MAX_MESSAGE_BYTES + 1)
-        .read_to_string(&mut message)
+    let bytes = if stdin {
+        match read_stdin_bounded(MAX_MESSAGE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(StdinReadError::Interrupted) => return Ok(None),
+            Err(StdinReadError::TooLarge) => {
+                return Err(CoreError::InvalidInput(
+                    "Message input exceeds 16 MiB.".into(),
+                ))
+            }
+            Err(StdinReadError::Io) => {
+                return Err(CoreError::InvalidInput(
+                    "Could not read a UTF-8 message.".into(),
+                ))
+            }
+        }
+    } else if let Some(path) = file {
+        let file = std::fs::File::open(path)
+            .map_err(|_| CoreError::InvalidInput("Could not open the message file.".into()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_MESSAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CoreError::InvalidInput("Could not read a UTF-8 message.".into()))?;
+        if bytes.len() as u64 > MAX_MESSAGE_BYTES {
+            return Err(CoreError::InvalidInput(
+                "Message input exceeds 16 MiB.".into(),
+            ));
+        }
+        bytes
+    } else {
+        return Ok(Some(text.to_owned()));
+    };
+    let message = String::from_utf8(bytes)
         .map_err(|_| CoreError::InvalidInput("Could not read a UTF-8 message.".into()))?;
-    if message.len() as u64 > MAX_MESSAGE_BYTES {
-        return Err(CoreError::InvalidInput(
-            "Message input exceeds 16 MiB.".into(),
-        ));
-    }
-    Ok(message)
+    Ok(Some(message))
 }
 
 fn display_name(explicit: Option<&str>) -> String {
@@ -2059,18 +2167,28 @@ async fn pair(
     // removed; the Core parser validates and bounds the value.
     let uri_owned;
     let uri = if uri == "-" {
-        let mut text = String::new();
-        std::io::stdin()
-            .take(16_385)
-            .read_to_string(&mut text)
-            .map_err(|_| {
-                CoreError::InvalidInput("pairing URI could not be read from standard input".into())
-            })?;
-        if text.len() > 16_384 {
-            return Err(CoreError::InvalidInput(
-                "invitation exceeds the input limit".into(),
-            ));
-        }
+        let bytes = match read_stdin_bounded(16_384) {
+            Ok(bytes) => bytes,
+            Err(StdinReadError::Interrupted) => return Ok(CliOutcome::local_failure(
+                command,
+                "cancelled",
+                "Interrupted while reading the pairing invitation; nothing was sent to the Host.",
+                2,
+            )),
+            Err(StdinReadError::TooLarge) => {
+                return Err(CoreError::InvalidInput(
+                    "invitation exceeds the input limit".into(),
+                ))
+            }
+            Err(StdinReadError::Io) => {
+                return Err(CoreError::InvalidInput(
+                    "pairing URI could not be read from standard input".into(),
+                ))
+            }
+        };
+        let text = String::from_utf8(bytes).map_err(|_| {
+            CoreError::InvalidInput("pairing URI could not be read from standard input".into())
+        })?;
         uri_owned = text.trim().to_owned();
         if uri_owned.is_empty() {
             return Ok(CliOutcome::local_failure(
@@ -2676,65 +2794,25 @@ fn prompt_yes_no(prompt: &str) -> bool {
 #[cfg(unix)]
 fn prompt_line(prompt: &str) -> Option<String> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // A blocking stdin read cannot observe the async signal handler, so a
-    // Ctrl-C at the prompt would otherwise hang forever. Install a temporary
-    // synchronous handler, poll stdin with a bounded timeout and treat SIGINT
-    // as a refusal (the safe default). The previous disposition is restored so
-    // the rest of the command keeps the normal cancellation contract.
-    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-    extern "C" fn mark_interrupted(_: libc::c_int) {
-        INTERRUPTED.store(true, Ordering::SeqCst);
-    }
 
     eprint!("{prompt} ");
     let _ = std::io::stderr().flush();
 
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = mark_interrupted as *const () as usize;
-    action.sa_flags = 0;
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
+    // A blocking line read cannot observe the async signal handler, and a
+    // partial line must stay interruptible. Poll and read one byte at a time
+    // through the shared sync handler; Ctrl-C is a refusal (the safe default),
+    // and bytes after the newline remain queued for the next prompt.
+    let mut guard = crate::signal::sync_interrupt::Guard::install();
+    let answer = crate::signal::read_fd_line_interruptible(
+        libc::STDIN_FILENO,
+        crate::signal::MAX_PROMPT_LINE_BYTES,
+        || guard.take_interrupted(),
+    );
+    if guard.restore_and_take_interrupt() {
+        None
+    } else {
+        answer
     }
-    let mut previous_int: libc::sigaction = unsafe { std::mem::zeroed() };
-    let mut previous_term: libc::sigaction = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::sigaction(libc::SIGINT, &action, &mut previous_int);
-        libc::sigaction(libc::SIGTERM, &action, &mut previous_term);
-    }
-
-    let answer = loop {
-        if INTERRUPTED.swap(false, Ordering::SeqCst) {
-            break None;
-        }
-        let mut descriptor = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut descriptor, 1, 200) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break None;
-        }
-        if ready == 0 {
-            continue;
-        }
-        let mut line = String::new();
-        break match std::io::stdin().read_line(&mut line) {
-            Ok(count) if count > 0 => Some(line),
-            _ => None,
-        };
-    };
-
-    unsafe {
-        libc::sigaction(libc::SIGINT, &previous_int, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &previous_term, std::ptr::null_mut());
-    }
-    answer
 }
 
 #[cfg(not(unix))]

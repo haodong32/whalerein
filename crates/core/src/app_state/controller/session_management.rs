@@ -474,10 +474,20 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.shared.commit(&token, |state| {
-                    state.session_management.apply_create(generation, &handle)
-                });
-                self.insert_created_row(host_id, &handle, preferred_agent.as_deref(), created_cwd);
+                let applied = self
+                    .shared
+                    .commit(&token, |state| {
+                        state.session_management.apply_create(generation, &handle)
+                    })
+                    .is_some();
+                if applied {
+                    self.insert_created_row(
+                        host_id,
+                        &handle,
+                        preferred_agent.as_deref(),
+                        created_cwd,
+                    );
+                }
                 Ok(())
             }
             Err(error) => {

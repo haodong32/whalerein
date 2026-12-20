@@ -411,7 +411,10 @@ dedupe cache); channels ending in `/live` are best effort. A slow consumer is
 disconnected instead of growing an unbounded queue. Access closes a revoked
 connection with code 4403 only after the durable fence commits, an expired
 permit with 4401, a failed reauth with 4402, a slow consumer with 4408, and an
-unanswered keepalive with 4409.
+unanswered keepalive with 4409. A workspace quota block closes an affected
+connection, including a valid REAUTH from a blocked principal, with the
+retryable quota code 4410 and refuses a new handshake with HTTP 429; pairing and
+grants stay valid so the client reconnects after the reset.
 
 In-process routing replaces the WebSocket plugin: the authenticated handshake
 replaces deferred CONNECT validation, channel authorization replaces the plugin
@@ -480,17 +483,19 @@ handler:
 
 1. authenticates the connection principal and live grant;
 2. validates `expires_at`, protocol version, kind and command fields;
-3. deduplicates `(host_id, device_id, command_id)`: same digest returns the
-   existing row, a different digest returns `payload_digest_mismatch` without
-   forwarding;
+3. deduplicates `(host_id, device_id, command_id)`: retrying with the same
+   `request_id` returns the durable receipt; a different `request_id` for an
+   already-admitted `command_id` is rejected for that new identity (the receipt
+   still names the durable command); a different digest for the same request
+   returns `payload_digest_mismatch` without forwarding;
 4. if registry presence says the host is offline, writes `host_offline` with
    `forward_state=none` and publishes nothing;
 5. otherwise inserts `received`/`pending`, commits, then leases due rows with
    `SELECT ... FOR UPDATE SKIP LOCKED` and publishes binary protobuf outside
    the lease transaction;
 6. records `published_once`; retries use the lease and attempt budget. Rows
-   that were never published become `host_offline` after exhaustion; rows that
-   were published stay `received` until expiry.
+   that were never published become `unknown` after exhaustion; rows that were
+   published stay `received` until expiry or a later authoritative result.
 
 `HostResult` updates only its `request_id` row, is validated against the
 result channel host, and follows exactly:
@@ -683,7 +688,12 @@ persists a monotonic cursor, commits the local terminal fence and only then
 closes the matching live WebSocket connections. The fence is written before the
 close, so a racing admission is already refused. A node that cannot prove its
 cursor is fresh within `external.sync.fresh_window` (default 60s) refuses new
-managed sessions instead of admitting a possibly revoked one.
+managed sessions instead of admitting a possibly revoked one. The log carries
+`session_revoked`, `host_removed`, `device_revoked`, and `device_cleared`; the
+last is emitted by client-key rotation and removes the listed Host-scoped
+Device tombstone so the rotated installation can re-pair. Older Access nodes
+skip unknown kinds and retain the tombstone, so upgrade Access nodes before
+relying on rotation re-pair.
 
 Advancing the configured serving authority gates old credentials on HTTP and
 the WebSocket data plane and prevents prior-authority queued work from forwarding. The operator

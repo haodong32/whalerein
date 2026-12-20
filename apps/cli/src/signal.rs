@@ -11,8 +11,519 @@ use std::collections::BTreeSet;
 
 use whalerein_core::api::PendingCommand;
 
-use crate::cli::Command;
+use crate::cli::{AppCommand, Command, ModelAction, QueueCommand};
 use crate::output::CliOutcome;
+
+/// Why a bounded stdin read stopped before EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StdinReadError {
+    Interrupted,
+    Io,
+    TooLarge,
+}
+
+/// Prompt input is bounded like other stdin reads. A pasted line above this
+/// limit is refused rather than accumulated without bound.
+pub(crate) const MAX_PROMPT_LINE_BYTES: u64 = 1024 * 1024;
+
+#[cfg(unix)]
+pub(crate) mod sync_interrupt {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Entry-window limit: a signal delivered to the tokio handler before
+    // `Guard::install` swaps handlers (for example during synchronous Core
+    // work just before a prompt) remains queued only in tokio's async signal
+    // stream. This module cannot observe that pending readiness while the
+    // synchronous prompt poll is blocking; a second signal or input is needed
+    // to wake it. Signals delivered after install use the temporary handler.
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn mark_interrupted(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+
+    /// Temporary synchronous SIGINT/SIGTERM handler for blocking stdin reads.
+    /// Dropping the guard restores the async handler registered by
+    /// `registered_interrupt`.
+    pub(crate) struct Guard {
+        previous_int: libc::sigaction,
+        previous_term: libc::sigaction,
+        restored: bool,
+    }
+
+    impl Guard {
+        pub(crate) fn install() -> Self {
+            // Do not clear INTERRUPTED here: a late temporary-handler store
+            // from a previous guard must survive into this guard's first read
+            // rather than being silently lost.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = mark_interrupted as *const () as usize;
+            action.sa_flags = 0;
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+            }
+            let mut previous_int: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut previous_term: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigaction(libc::SIGINT, &action, &mut previous_int);
+                libc::sigaction(libc::SIGTERM, &action, &mut previous_term);
+            }
+            Self {
+                previous_int,
+                previous_term,
+                restored: false,
+            }
+        }
+
+        pub(crate) fn take_interrupted(&self) -> bool {
+            INTERRUPTED.swap(false, Ordering::SeqCst)
+        }
+
+        /// Restore the previous handlers with SIGINT/SIGTERM blocked on this
+        /// thread, taking the temporary flag both before and after restore.
+        /// Another thread may still run the temporary handler between the
+        /// first read and the restore; the second read catches that boundary
+        /// store. A signal delivered while blocked on this thread stays pending
+        /// for the restored async handler instead of being consumed by the
+        /// temporary handler after the final check.
+        pub(crate) fn restore_and_take_interrupt(&mut self) -> bool {
+            self.restore_and_take_interrupt_with(|| {})
+        }
+
+        fn restore_and_take_interrupt_with(&mut self, before_restore: impl FnOnce()) -> bool {
+            if self.restored {
+                return false;
+            }
+            let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+            let mut previous_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&mut blocked);
+                libc::sigaddset(&mut blocked, libc::SIGINT);
+                libc::sigaddset(&mut blocked, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous_mask);
+            }
+            let first = INTERRUPTED.swap(false, Ordering::SeqCst);
+            // Another thread may run the temporary handler between this read
+            // and the handler restore; a second read after restore closes that
+            // window.
+            before_restore();
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.previous_int, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.previous_term, std::ptr::null_mut());
+            }
+            let second = INTERRUPTED.swap(false, Ordering::SeqCst);
+            self.restored = true;
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &previous_mask, std::ptr::null_mut());
+            }
+            first || second
+        }
+
+        #[cfg(test)]
+        pub(crate) fn restore_with_late_flag_for_test(&mut self, late: bool) -> bool {
+            self.restore_and_take_interrupt_with(|| {
+                if late {
+                    INTERRUPTED.store(true, Ordering::SeqCst);
+                }
+            })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn mark_interrupted_for_test() {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.restored {
+                let _ = self.restore_and_take_interrupt();
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stdin_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// The temporary handlers are process-wide; keep Guard-based tests serial.
+    static GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn pipe() -> (libc::c_int, libc::c_int) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    fn write_all(fd: libc::c_int, bytes: &[u8]) {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let count = unsafe {
+                libc::write(
+                    fd,
+                    bytes[offset..].as_ptr().cast::<libc::c_void>(),
+                    bytes.len() - offset,
+                )
+            };
+            assert!(count > 0);
+            offset += count as usize;
+        }
+    }
+
+    #[test]
+    fn bounded_stdin_read_stops_promptly_on_interrupt_without_eof() {
+        let (read_fd, write_fd) = pipe();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let setter = interrupted.clone();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let result =
+            read_fd_bounded_interruptible(read_fd, 1024, || interrupted.load(Ordering::SeqCst));
+        let elapsed = started.elapsed();
+        signal.join().unwrap();
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        assert_eq!(result, Err(StdinReadError::Interrupted));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "slow interrupt: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_stdin_read_collects_until_eof_and_enforces_bound() {
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"hello");
+        unsafe { libc::close(write_fd) };
+        let result = read_fd_bounded_interruptible(read_fd, 1024, || false);
+        unsafe { libc::close(read_fd) };
+        assert_eq!(result, Ok(b"hello".to_vec()));
+
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"hello");
+        unsafe { libc::close(write_fd) };
+        let result = read_fd_bounded_interruptible(read_fd, 3, || false);
+        unsafe { libc::close(read_fd) };
+        assert_eq!(result, Err(StdinReadError::TooLarge));
+    }
+
+    #[test]
+    fn bounded_stdin_read_prefers_boundary_interrupt_at_eof_and_too_large() {
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"hello");
+        unsafe { libc::close(write_fd) };
+        let calls = Cell::new(0_u32);
+        let result = read_fd_bounded_interruptible(read_fd, 1024, || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        });
+        unsafe { libc::close(read_fd) };
+        assert_eq!(result, Err(StdinReadError::Interrupted));
+
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"hello");
+        unsafe { libc::close(write_fd) };
+        let calls = Cell::new(0_u32);
+        let result = read_fd_bounded_interruptible(read_fd, 3, || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 2
+        });
+        unsafe { libc::close(read_fd) };
+        assert_eq!(result, Err(StdinReadError::Interrupted));
+    }
+
+    #[test]
+    fn prompt_read_stops_promptly_on_partial_line_interrupt() {
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"y"); // partial line: no newline, writer stays open
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let setter = interrupted.clone();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let result =
+            read_fd_line_interruptible(read_fd, 1024, || interrupted.load(Ordering::SeqCst));
+        let elapsed = started.elapsed();
+        signal.join().unwrap();
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        assert_eq!(result, None);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "slow partial-line interrupt: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_read_preserves_newline_remainder_and_partial_eof() {
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"first\nsecond\n");
+        unsafe { libc::close(write_fd) };
+        assert_eq!(
+            read_fd_line_interruptible(read_fd, 1024, || false),
+            Some("first\n".to_owned())
+        );
+        assert_eq!(
+            read_fd_line_interruptible(read_fd, 1024, || false),
+            Some("second\n".to_owned())
+        );
+        unsafe { libc::close(read_fd) };
+
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"partial");
+        unsafe { libc::close(write_fd) };
+        assert_eq!(
+            read_fd_line_interruptible(read_fd, 1024, || false),
+            Some("partial".to_owned())
+        );
+        unsafe { libc::close(read_fd) };
+    }
+
+    #[test]
+    fn prompt_read_prefers_boundary_interrupt_after_eof() {
+        let (read_fd, write_fd) = pipe();
+        write_all(write_fd, b"y");
+        unsafe { libc::close(write_fd) };
+        let calls = Cell::new(0_u32);
+        let result = read_fd_line_interruptible(read_fd, 1024, || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        });
+        unsafe { libc::close(read_fd) };
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn sync_guard_restores_handlers_and_takes_real_boundary_signal() {
+        let _lock = GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut before_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut before_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before_int);
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut before_term);
+        }
+
+        let mut guard = sync_interrupt::Guard::install();
+        let mut installed: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut installed) };
+        assert_ne!(
+            installed.sa_sigaction, before_int.sa_sigaction,
+            "temporary handler must be installed"
+        );
+
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(
+            guard.restore_and_take_interrupt(),
+            "signal delivered to the temporary handler must be observed at the boundary"
+        );
+
+        let mut after_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut after_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after_int);
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut after_term);
+        }
+        assert_eq!(after_int.sa_sigaction, before_int.sa_sigaction);
+        assert_eq!(after_term.sa_sigaction, before_term.sa_sigaction);
+    }
+
+    #[test]
+    fn sync_guard_captures_late_flag_and_does_not_clear_pending_flag_on_install() {
+        let _lock = GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        // Simulate another thread running the temporary handler after the
+        // first flag read and before the handler restore.
+        let mut guard = sync_interrupt::Guard::install();
+        assert!(guard.restore_with_late_flag_for_test(true));
+        assert!(!guard.take_interrupted(), "late flag must be consumed once");
+
+        // Simulate a temporary-handler store that lands after the boundary
+        // read. The next install must not clear it, or the interrupt is lost.
+        sync_interrupt::Guard::mark_interrupted_for_test();
+        let mut next = sync_interrupt::Guard::install();
+        assert!(
+            next.restore_and_take_interrupt(),
+            "a late boundary flag must survive into the next guard"
+        );
+        assert!(!next.take_interrupted());
+
+        let mut clean = sync_interrupt::Guard::install();
+        assert!(!clean.restore_and_take_interrupt());
+    }
+}
+
+/// Read stdin until EOF, a byte bound, or SIGINT/SIGTERM.
+///
+/// The async signal future cannot be polled while dispatch blocks on stdin, so
+/// this mirrors `prompt_line`: install a temporary synchronous handler, poll
+/// stdin in short slices, and treat an interrupt as a cancellation.
+#[cfg(unix)]
+pub(crate) fn read_stdin_bounded(max_bytes: u64) -> Result<Vec<u8>, StdinReadError> {
+    let mut guard = sync_interrupt::Guard::install();
+    let result =
+        read_fd_bounded_interruptible(libc::STDIN_FILENO, max_bytes, || guard.take_interrupted());
+    if guard.restore_and_take_interrupt() {
+        Err(StdinReadError::Interrupted)
+    } else {
+        result
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn read_fd_bounded_interruptible(
+    fd: libc::c_int,
+    max_bytes: u64,
+    interrupted: impl Fn() -> bool,
+) -> Result<Vec<u8>, StdinReadError> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if interrupted() {
+            return Err(StdinReadError::Interrupted);
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(StdinReadError::Io);
+        }
+        if ready == 0 {
+            continue;
+        }
+        let count =
+            unsafe { libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len()) };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(StdinReadError::Io);
+        }
+        if count == 0 {
+            // EOF can race a just-delivered interrupt (for example a closed
+            // pipe); prefer the cancellation so nothing is treated as empty
+            // input and submitted.
+            if interrupted() {
+                return Err(StdinReadError::Interrupted);
+            }
+            return Ok(bytes);
+        }
+        let count = count as usize;
+        if bytes.len() as u64 + count as u64 > max_bytes {
+            return if interrupted() {
+                Err(StdinReadError::Interrupted)
+            } else {
+                Err(StdinReadError::TooLarge)
+            };
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+}
+
+/// Read one prompt line without blocking past a signal.
+///
+/// Reads exactly one byte at a time so bytes after the newline stay queued for
+/// the next prompt (matching `read_line` over piped multi-line input), and
+/// polls in short slices so a partial line remains interruptible. Returns the
+/// line including its trailing newline, the partial line at EOF, or `None` for
+/// an interrupt, read error, over-limit line or empty EOF. Callers trim as
+/// before.
+#[cfg(unix)]
+pub(crate) fn read_fd_line_interruptible(
+    fd: libc::c_int,
+    max_bytes: u64,
+    interrupted: impl Fn() -> bool,
+) -> Option<String> {
+    let mut bytes = Vec::new();
+    loop {
+        if interrupted() {
+            return None;
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if ready == 0 {
+            continue;
+        }
+        let mut byte = 0_u8;
+        let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if count == 0 {
+            if interrupted() || bytes.is_empty() {
+                return None;
+            }
+            return String::from_utf8(bytes).ok();
+        }
+        if bytes.len() as u64 >= max_bytes {
+            return None;
+        }
+        bytes.push(byte);
+        if byte == b'\n' {
+            if interrupted() {
+                return None;
+            }
+            return String::from_utf8(bytes).ok();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_stdin_bounded(max_bytes: u64) -> Result<Vec<u8>, StdinReadError> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| StdinReadError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        Err(StdinReadError::TooLarge)
+    } else {
+        Ok(bytes)
+    }
+}
 
 /// Register the OS signal handlers immediately and return a future that
 /// resolves when either signal arrives.
@@ -64,6 +575,148 @@ pub fn pending_requests(commands: &[PendingCommand]) -> BTreeSet<String> {
         .collect()
 }
 
+/// How an interrupt can observe whether a command already reached its effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptEffect {
+    /// A submitted command leaves a pending journal identity that the
+    /// before/after snapshot can compare.
+    Journaled,
+    /// The command may mutate remote or local state through a path with no
+    /// pending-command snapshot (Cloud/account requests, local identity
+    /// cleanup), so an interrupt cannot prove that nothing happened.
+    Unobservable,
+}
+
+/// The one classification for a top-level CLI command: whether the dispatch
+/// snapshots pending request identities before/after, and how an interrupt is
+/// reported. The match is exhaustive so a new mutating command cannot silently
+/// fall into a default classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandSemantics {
+    pub(crate) may_submit: bool,
+    pub(crate) interrupt: InterruptEffect,
+}
+
+impl CommandSemantics {
+    const SUBMITTED: Self = Self {
+        may_submit: true,
+        interrupt: InterruptEffect::Journaled,
+    };
+    const UNOBSERVABLE: Self = Self {
+        may_submit: false,
+        interrupt: InterruptEffect::Unobservable,
+    };
+    const READ_ONLY: Self = Self {
+        may_submit: false,
+        interrupt: InterruptEffect::Journaled,
+    };
+}
+
+impl Command {
+    pub(crate) fn semantics(&self) -> CommandSemantics {
+        match self {
+            Self::Approve { .. }
+            | Self::Reject { .. }
+            | Self::Interrupt { .. }
+            | Self::SessionCreate { .. }
+            | Self::SessionFork { .. }
+            | Self::QuestionCancel { .. }
+            | Self::Answer { .. }
+            | Self::Recover { .. }
+            | Self::Model {
+                action: ModelAction::Set { .. },
+            }
+            | Self::Queue {
+                action:
+                    QueueCommand::Edit { .. } | QueueCommand::Remove { .. } | QueueCommand::Steer { .. },
+            } => CommandSemantics::SUBMITTED,
+            Self::Revoke
+            | Self::Forget { .. }
+            | Self::RotateDevice
+            | Self::AccountRevokeAllSessions
+            | Self::AccountRevokeSession { .. }
+            | Self::Logout => CommandSemantics::UNOBSERVABLE,
+            Self::Login { .. }
+            | Self::AccountStatus
+            | Self::AccountSessions
+            | Self::UseProfile { .. }
+            | Self::Hosts
+            | Self::HostStatus { .. }
+            | Self::HostShow
+            | Self::AgentList
+            | Self::AgentShow { .. }
+            | Self::Sessions { .. }
+            | Self::Models { .. }
+            | Self::Model {
+                action: ModelAction::Get { .. },
+            }
+            | Self::CommandsPending
+            | Self::Tail { .. }
+            | Self::Wait { .. }
+            | Self::Sync { .. }
+            | Self::History { .. }
+            | Self::SessionDownload { .. }
+            | Self::Send { .. }
+            | Self::Approvals { .. }
+            | Self::Questions { .. }
+            | Self::Queue {
+                action: QueueCommand::List { .. },
+            }
+            | Self::Doctor { .. }
+            | Self::App { .. }
+            | Self::Connect { .. }
+            | Self::DefaultHost { .. } => CommandSemantics::READ_ONLY,
+        }
+    }
+}
+
+impl AppCommand {
+    /// Whether an app command may mutate Host or local state. Exhaustive so a
+    /// new app mutation cannot inherit the read-only cancel contract.
+    pub(crate) fn mutates(&self) -> bool {
+        match self {
+            Self::Send { .. }
+            | Self::Create { .. }
+            | Self::Fork
+            | Self::Interrupt
+            | Self::SelectModel { .. }
+            | Self::Approve { .. }
+            | Self::Reject { .. }
+            | Self::Answer { .. } => true,
+            Self::Scenarios
+            | Self::Snapshot { .. }
+            | Self::Sessions
+            | Self::Open { .. }
+            | Self::Models
+            | Self::OlderHistory
+            | Self::Queue
+            | Self::Watch { .. }
+            | Self::Refresh => false,
+        }
+    }
+}
+
+fn unobservable_interrupt_hint(command: &Command) -> &'static str {
+    match command {
+        Command::AccountRevokeSession { .. } | Command::AccountRevokeAllSessions => {
+            "Inspect App sign-ins with `whalerein account sessions` and retry the revoke if the session is still listed."
+        }
+        Command::Logout => {
+            "Inspect the signed-in state with `whalerein status`; retry `whalerein logout` if remote sign-out is still pending."
+        }
+        Command::Revoke => {
+            "Inspect the pairing with `whalerein status` (and `whalerein host list` for Cloud) and retry the revoke if the grant is still present."
+        }
+        Command::RotateDevice => {
+            "Inspect the device state with `whalerein status`; if rotation did not complete, retry `whalerein device rotate` or re-pair every Host."
+        }
+        Command::Forget { .. } => {
+            "Inspect the local device state with `whalerein status`; local keys may be partially removed. Pair again or forget --local-only as appropriate."
+        }
+        _ => "Inspect the command state before retrying.",
+    }
+}
+
 /// Build the terminal envelope for an interrupt.
 ///
 /// `before` and `after` are the unfinished request identities observed before
@@ -82,6 +735,25 @@ pub fn interruption_outcome(
         .filter(|pending| !known.contains(&pending.request_id))
         .collect();
     if submitted.is_empty() {
+        if command.semantics().interrupt == InterruptEffect::Unobservable {
+            let message = format!(
+                "Interrupted after the command started; it may already have changed remote or local state. Do not resend blindly. {}",
+                unobservable_interrupt_hint(command)
+            );
+            let mut outcome = CliOutcome::local_failure_with_diagnostic(
+                command,
+                "unknown",
+                message,
+                7,
+                diagnostic_id,
+            );
+            outcome.data = Some(serde_json::json!({
+                "interrupted": true,
+                "effect": "unobservable",
+                "retained_commands": [],
+            }));
+            return outcome;
+        }
         return CliOutcome::local_failure(
             command,
             "cancelled",
@@ -192,5 +864,32 @@ mod tests {
         let snapshot = pending_requests(&[pending("r-1"), pending("r-2")]);
         assert_eq!(snapshot.len(), 2);
         assert!(snapshot.contains("r-1"));
+    }
+
+    #[test]
+    fn an_interrupt_during_unobservable_commands_never_claims_nothing_was_sent() {
+        for command in [
+            Command::Revoke,
+            Command::RotateDevice,
+            Command::Forget { local_only: false },
+            Command::AccountRevokeAllSessions,
+            Command::AccountRevokeSession {
+                id: "session-1".to_owned(),
+            },
+            Command::Logout,
+        ] {
+            let outcome = interruption_outcome(&command, &[], &[], "trace");
+            assert_eq!(outcome.exit, 7, "{command:?}: {outcome:?}");
+            let value = outcome.to_json();
+            assert_eq!(value["error"]["code"], "unknown", "{command:?}");
+            assert_eq!(value["error"]["action"], "refresh", "{command:?}");
+            assert_eq!(value["error"]["diagnostic_id"], "trace", "{command:?}");
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(
+                !message.contains("Nothing was sent"),
+                "{command:?}: {message}"
+            );
+            assert!(message.contains("Do not resend"), "{command:?}: {message}");
+        }
     }
 }

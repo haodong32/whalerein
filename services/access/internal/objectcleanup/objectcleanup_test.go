@@ -180,6 +180,30 @@ func TestSweepRequiresBounds(t *testing.T) {
 	}
 }
 
+// A claimed expired object must never have its charge released when no byte
+// deletion hook is installed: MarkDeleted would tombstone the row while the
+// file/object still exists. The missing hook is a recoverable failure.
+func TestSweepFailsClosedWhenDeleteHookIsMissing(t *testing.T) {
+	now := time.Now().UTC()
+	f := &sweepFixture{
+		claimed: []store.PayloadObject{object("a", store.ObjectBackendHTTP)},
+		deleted: map[string]bool{"a": true},
+		failed:  map[string]int{},
+	}
+	steps := f.steps(now)
+	steps.Delete = nil
+	result, err := Sweep(context.Background(), steps)
+	if err == nil {
+		t.Fatal("a claimed object was reclaimed without a delete hook")
+	}
+	if result.Failed != 1 || result.Deleted != 0 || result.ReclaimedBytes != 0 {
+		t.Fatalf("result = %+v, want one failure and no reclaimed bytes", result)
+	}
+	if len(f.removed) != 0 || len(f.marked) != 0 {
+		t.Fatalf("missing delete hook removed=%v marked=%v", f.removed, f.marked)
+	}
+}
+
 // TestSweepReportsEveryRecoverableFailure proves each optional lifecycle hook
 // can fail without skipping the remaining bounded steps, and that a missing
 // MarkDeleted is an explicit partial failure rather than silent success.

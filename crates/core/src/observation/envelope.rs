@@ -482,7 +482,7 @@ async fn handle_update(
     events: &mpsc::Sender<SessionEvent>,
     questions: Option<&watch::Sender<Option<QuestionSignal>>>,
     sync: Option<&crate::sync::SyncService>,
-    paged: Option<&mut PagedHistory>,
+    mut paged: Option<&mut PagedHistory>,
     byte_budget: usize,
     payload: session_update::Payload,
     frame: &str,
@@ -535,6 +535,13 @@ async fn handle_update(
                 range.as_ref(),
             )
             .await;
+            if sent {
+                // A live preview can clear the store's transport-class history
+                // error; re-arm reporting for the next failed history read.
+                if let Some(paged) = paged.as_deref_mut() {
+                    paged.mark_live_recovery();
+                }
+            }
             Ok(Handling {
                 flow: if sent { Flow::Continue } else { Flow::Done },
                 disposition,
@@ -759,6 +766,11 @@ async fn handle_update(
                         reason: None,
                         delivered: false,
                     });
+                }
+                // An authoritative live State can clear the store's
+                // transport-class history error; re-arm its report.
+                if let Some(paged) = paged.as_deref_mut() {
+                    paged.mark_live_recovery();
                 }
                 return Ok(Handling {
                     flow: Flow::Continue,

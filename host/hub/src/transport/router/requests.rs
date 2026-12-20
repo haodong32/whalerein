@@ -449,22 +449,25 @@ impl HostRouter {
                 )
             }
         };
-        // An admitted or uncertain execution is not a confirmed success. The
-        // sealed payload already carries `unavailable`; the outer status must
-        // also say `unknown` so Access records the unconfirmed outcome instead
-        // of persisting it as succeeded.
+        // A duplicate while the journal is still Admitted is explicitly
+        // in-progress (host_accepted); a journal Unknown is an unconfirmed
+        // terminal outcome (unknown). Access defers the former and persists
+        // the latter without inferring semantics from status+error pairs.
+        let in_progress =
+            response.payload.is_none() && response.error_code == ErrorCode::Conflict as i32;
         let uncertain =
-            response.error_code == ErrorCode::Unavailable as i32 && response.payload.is_none();
-        let mut result = self.reply_empty(
-            &request,
-            if uncertain {
-                OnlineStatus::Unknown
-            } else {
-                OnlineStatus::Succeeded
-            },
-        );
-        if uncertain {
+            response.payload.is_none() && response.error_code == ErrorCode::Unavailable as i32;
+        let status = if in_progress {
+            OnlineStatus::HostAccepted
+        } else if uncertain {
+            OnlineStatus::Unknown
+        } else {
+            OnlineStatus::Succeeded
+        };
+        let mut result = self.reply_empty(&request, status);
+        if in_progress || uncertain {
             result.error_code = response.error_code;
+            result.error_message = response.error_detail;
         }
         let sealed_bytes = sealed.encode_to_vec();
         if sealed_bytes.len() > result_inline_limit() {

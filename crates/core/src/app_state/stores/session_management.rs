@@ -470,6 +470,19 @@ impl SessionManagementStore {
         }
     }
 
+    /// Release a session-bound management scope while keeping its Host.
+    ///
+    /// Closing the open conversation ends the active management scope. The
+    /// existing inspection projections are preserved by `set_scope`'s handoff
+    /// rule; a Host-only scope is left untouched.
+    pub(crate) fn release_session_scope(&mut self) {
+        if self.scope.session_id.is_empty() {
+            return;
+        }
+        let host_id = self.scope.host_id.clone();
+        self.set_scope(&host_id, None);
+    }
+
     pub(crate) fn begin_catalog(&mut self) -> OpToken {
         let token = self.catalog_fence.begin();
         self.catalog_status = LoadStatus::Loading;

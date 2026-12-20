@@ -114,7 +114,7 @@ func TestHostDisableClosesEveryOverlappingHostConnection(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	if server.PublishAcknowledged(ctx, "host/h1/request", []byte("body"), "corr", time.Time{}, 0) {
+	if server.PublishHostRequestAcknowledged(ctx, "host/h1/request", []byte("body"), "corr", time.Time{}, 0) {
 		t.Fatal("a Host request was routed to a removed Host")
 	}
 }
@@ -160,7 +160,7 @@ func TestHostDisableLeavesAReAddedGenerationConnectionUntouched(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		published <- server.PublishAcknowledged(ctx, "host/h1/request", []byte("body"), "corr", time.Time{}, 0)
+		published <- server.PublishHostRequestAcknowledged(ctx, "host/h1/request", []byte("body"), "corr", time.Time{}, 0)
 	}()
 
 	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)

@@ -247,4 +247,46 @@ struct SettingsLayoutWiringTests {
             "New Settings catalog entries missing translations:\n\(missing.joined(separator: "\n"))"
         )
     }
+
+    @Test("removed app-session Settings model code and strings stay removed")
+    func appSessionSettingsSurfaceStaysRemoved() throws {
+        let account = try source("Presentation/AccountSettingsModel.swift")
+        for marker in [
+            "AccountAppSession",
+            "AccountSessionScope",
+            "AccountSessionRevocation",
+            "AccountSessionsPresentation",
+            "sessionsPresentation",
+            "showsAppSessions",
+            "loadSessions",
+            "revokeAllSessions",
+            "revoke(session",
+            "onSignedOut",
+            "settingsAppSessions"
+        ] {
+            #expect(
+                !account.contains(marker),
+                "AccountSettingsModel must not contain removed app-session surface \(marker)"
+            )
+        }
+        #expect(account.contains("func loadOverview()"))
+        #expect(account.contains("var statusError"))
+
+        let runtime = try source("App/AppRuntime.swift")
+        #expect(
+            !runtime.contains("accountSettings?.onSignedOut"),
+            "Runtime must not wire removed AccountSettingsModel revocation callbacks"
+        )
+
+        let localization = try source("Presentation/L10n.swift")
+        #expect(
+            !localization.contains("settingsAppSessions"),
+            "Removed app-session localization keys must not remain in L10n"
+        )
+        let catalog = try source("Resources/Localizable.xcstrings")
+        #expect(
+            !catalog.contains("settings.appSessions."),
+            "Removed app-session catalog entries must not remain"
+        )
+    }
 }

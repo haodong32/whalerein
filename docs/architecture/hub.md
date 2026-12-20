@@ -89,6 +89,8 @@ observation start time. The application supervisor refreshes session inventory
 for checked, connected Agents after attachment and every 15 seconds. Each
 refresh is scoped to an Agent and its visibility generation, with bounded
 concurrency and retention of the last complete inventory on read failure.
+Partial pages add or refresh the rows they observed and keep prior unobserved
+rows marked stale; only a completed page replaces membership.
 
 Clients send `agent_id` on `CreateSession`, `ListModels`, and
 `GetHostCapabilities`. An empty Agent ID returns `invalid_argument`, an
@@ -100,6 +102,10 @@ passing its native ID to the adapter. DSH decides whether the existing
 session is eligible for reuse and can return a new session instead. An
 adapter without preferred-ID support rejects that request before creating
 anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md).
+`SelectSessionModel.instance_id`, when present, must name the Agent that owns
+the session: a checked but different Agent is a scope denial, while an unknown
+or unchecked Agent is unavailable. A matching or absent selector keeps the
+session-target behavior.
 
 DSH committed events use the Source cut from the opening snapshot and the
 previous delivered batch as their cursor boundaries. The watch publishes
@@ -118,10 +124,38 @@ For a routed operation, the Host checks:
 4. the adapter's advertised capability;
 5. the session alias, scope proof and incarnation.
 
-Only then does it durably admit the operation, re-check the incarnation fence
-and invoke the adapter once. A transport loss after invocation is recorded as
-unknown and is never retried. Reconciling an admitted row after a restart
-returns unknown.
+For a control operation whose result is needed for recovery, lifecycle or a
+receipt, the Host then durably admits the operation, re-checks the incarnation
+fence and invokes the adapter once. A transport loss after invocation is
+recorded as unknown and is never retried; reconciling an admitted row after a
+restart returns unknown. A Fork recovered as unknown through
+`GetCommandResult` carries the same `NATIVE_OUTCOME_UNCERTAIN` lifecycle receipt
+and stored parent reconcile key as the original reply; an uncertain Create stays
+generic because it has no parent identity. The durable result allowlist is
+limited to content-free
+control metadata: `CreateSession`, `Fork`, `Send`, `Interrupt`, `SetModel`,
+`Approve`, `AnswerQuestion`, queue edits and attachment open/close handles.
+
+Safe query/read operations — history pages, message-reply evidence, runtime and
+model state, catalogs, pending queue snapshots and attachment pulls — are not
+journaled. They run against the source and return their result on the correlated
+reply channel; a retry after channel loss re-executes the read, including with
+the same `request_id`/operation id, instead of replaying stored conversation,
+queue or attachment content. Rejections return their canonical receipt without
+creating a durable row. Recovery and command-result reads ignore legacy
+non-control journal rows, and schema migration 14 scrubs any legacy
+content-bearing results while preserving control recovery rows.
+
+A duplicate command reports the durable journal state through an explicit
+nonterminal result: an `Admitted` row answers outer `host_accepted` with error
+`conflict` and detail "operation is still in progress", while an `Unknown` row
+answers outer `unknown` with error `unavailable` and detail "operation outcome
+is uncertain". The distinction lets Access defer the still-executing duplicate
+(and keep its bounded retry lifecycle) while persisting a genuine terminal
+unknown. Older Hosts use `unavailable` for both, so Access treats their
+in-progress duplicate as terminal unknown; a newer Host paired with an older
+Access node records `host_accepted` as an intermediate state. Upgrade Access
+and Host together for the in-progress duplicate behavior.
 
 Approvals are bound to one instance, incarnation, public session and native
 request. Devices verify the `whalerein/v2/approval` digest over public ids and
@@ -217,6 +251,9 @@ with the native clients.
 The tray starts the transport when `WHALEREIN_HUB_HOST_ID` and
 `WHALEREIN_HUB_WS_URL=wss://access.example.com/v1/ws` are set (optional
 `WHALEREIN_HUB_WS_USER`, `WHALEREIN_HUB_WS_PASSWORD`, `WHALEREIN_HUB_WS_CA` for TLS).
+An absent or blank `WHALEREIN_HUB_HOST_ID` falls back to the installation id;
+a non-empty value that is not a routable Host id is reported as a transport
+configuration error instead of silently leaving the relay idle.
 Standalone pairing additionally requires `WHALEREIN_HUB_ACCESS` (the Access base
 URL) and a configured relay; without them the Hub refuses to begin pairing
 instead of minting an unusable local link.

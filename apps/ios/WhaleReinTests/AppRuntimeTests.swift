@@ -1294,6 +1294,24 @@ struct AppRuntimeTests {
         #expect(runtime.rootState == .upgradeRequired(.protocolVersionIncompatible))
     }
 
+    @Test("an unpaired upgrade-required retry returns to the invitation root once compatible")
+    func unpairedUpgradeRetryClearsBlockingRoot() async throws {
+        let (runtime, dir) = try await makeUnpairedStandaloneRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // A pairing-time incompatibility leaves the runtime unpaired with an
+        // upgrade root but no Core access block; the retry must clear it once
+        // the authoritative shell refresh proves the Host is usable again.
+        runtime.didFinishLaunchRestore = true
+        runtime.applyUnobservedAccessFailure(.protocolVersionIncompatible)
+        #expect(runtime.rootContent == .upgradeRequired)
+
+        await runtime.retryBlockedRoot()
+
+        #expect(!runtime.isPaired)
+        #expect(runtime.rootState != .upgradeRequired(.protocolVersionIncompatible))
+        #expect(runtime.rootContent == .invitation)
+    }
+
     @Test("bootstrap owns the first session load while the list auto-refresh joins it")
     func bootstrapOwnsInitialSessionLoad() async throws {
         let (runtime, dir) = try makeRuntime()

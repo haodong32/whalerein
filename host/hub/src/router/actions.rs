@@ -1259,7 +1259,8 @@ impl Hub {
         }
         Ok(self
             .store
-            .journal_entry(binding.authority.as_str(), &grant.grant_id, command_id)?)
+            .journal_entry(binding.authority.as_str(), &grant.grant_id, command_id)?
+            .filter(|row| crate::types::durable_result_kind(&row.kind)))
     }
 
     /// Pending question facts for one device, optionally scoped to a session.
@@ -1281,7 +1282,9 @@ impl Hub {
             binding.authority.as_str(),
             session.map(PublicSessionId::as_str),
         )?;
+        let now = crate::util::now_unix_ms();
         rows.into_iter()
+            .filter(|row| row.expires_at_unix_ms > now)
             .map(|row| {
                 let instance = instances
                     .iter()
@@ -1310,7 +1313,9 @@ impl Hub {
         let row = self
             .store
             .question_by_public(binding.authority.as_str(), question_id.as_str())?
-            .filter(|row| row.active && !row.retired)
+            .filter(|row| {
+                row.active && !row.retired && row.expires_at_unix_ms > crate::util::now_unix_ms()
+            })
             .ok_or(HubError::QuestionNotFound)?;
         let instance = self
             .store
@@ -1420,6 +1425,9 @@ impl Hub {
             device.as_str(),
             operation_id,
         )?;
-        Ok(row.as_ref().map(receipt_from_journal))
+        Ok(row
+            .as_ref()
+            .filter(|row| crate::types::durable_result_kind(&row.kind))
+            .map(receipt_from_journal))
     }
 }

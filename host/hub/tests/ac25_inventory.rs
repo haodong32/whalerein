@@ -89,9 +89,26 @@ async fn ac25_partial_pages_keep_previous_rows_marked_stale() {
         .hub
         .sessions(&device(PHONE), &instance.public_id)
         .expect("sessions");
-    assert_eq!(sessions.sessions.len(), 1);
-    assert!(sessions.sessions[0].stale);
-    assert_eq!(sessions.sessions[0].title, "Session");
+    assert_eq!(
+        sessions.sessions.len(),
+        2,
+        "the observed page adds its new row and keeps the unobserved prior row"
+    );
+    let prior = sessions
+        .sessions
+        .iter()
+        .find(|session| session.title == "Session")
+        .expect("the unobserved prior row remains visible");
+    assert!(prior.stale, "the unobserved prior row stays stale");
+    let observed = sessions
+        .sessions
+        .iter()
+        .find(|session| session.title == "Other")
+        .expect("the newly observed row is visible");
+    assert!(
+        !observed.stale,
+        "the row observed on the live partial page is fresh"
+    );
 }
 
 #[tokio::test]

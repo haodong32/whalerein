@@ -1041,10 +1041,17 @@ fn dsh_bundle_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::p
 
 pub(crate) fn next_route_generation(dir: &std::path::Path) -> Result<u64, String> {
     let path = dir.join("cloud-route-generation");
-    let current = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse::<u64>().map_err(|_| {
+            "The Cloud route generation counter is corrupt. Restore its previous numeric value before connecting to Cloud.".to_string()
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(format!(
+                "The Cloud route generation counter could not be read: {error}"
+            ))
+        }
+    };
     let next = current.saturating_add(1);
     create_private_directory(dir)?;
     // Replace the durable counter atomically: an in-place truncate could leave
@@ -1385,9 +1392,25 @@ mod harness_tests {
             std::fs::read_to_string(dir.path().join("cloud-route-generation")).unwrap(),
             "2\n"
         );
-        // A corrupt counter restarts at one instead of failing closed.
+        // A corrupt counter fails closed instead of silently lowering the
+        // durable generation and leaving an older Access route installed.
         std::fs::write(dir.path().join("cloud-route-generation"), b"not-a-number").unwrap();
-        assert_eq!(next_route_generation(dir.path()).unwrap(), 1);
+        assert!(
+            next_route_generation(dir.path()).is_err(),
+            "a corrupt route-generation counter must fail closed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cloud-route-generation")).unwrap(),
+            "not-a-number",
+            "the corrupt counter must not be overwritten"
+        );
+        // Restoring the last numeric value resumes the monotonic sequence.
+        std::fs::write(dir.path().join("cloud-route-generation"), b"2\n").unwrap();
+        assert_eq!(next_route_generation(dir.path()).unwrap(), 3);
+        // A counter path that cannot be read as a numeric file also fails closed.
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join("cloud-route-generation")).unwrap();
+        assert!(next_route_generation(unreadable.path()).is_err());
         // A file where the directory must be is reported.
         let blocked = tempfile::tempdir().unwrap();
         std::fs::write(blocked.path().join("state"), b"file").unwrap();

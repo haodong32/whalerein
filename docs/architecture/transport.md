@@ -30,13 +30,21 @@ A connection may outlive one five-minute permit only by sending a `REAUTH`
 frame with a fresh permit for the same session. Access enforces the deadline on
 a timer and refuses every non-`REAUTH` frame once the permit expires; a
 `REAUTH` that arrives inside the short reauthentication grace can still extend
-the deadline. Otherwise Access closes with 4401 and a failed or foreign reauth
-with 4402. Revocation closes with 4403 only after the durable local fence
+the deadline. A connection that registers with an already-expired permit stays
+available for that in-band REAUTH grace but does not publish online presence
+until a valid REAUTH extends the deadline; production handshakes also reject a
+permit that was already expired when verified. Otherwise Access closes with
+4401 and a failed or foreign reauth with 4402. Revocation closes with 4403
+only after the durable local fence
 commits. An unanswered keepalive closes with 4409 (retryable idle timeout) and
-a slow consumer with 4408. A request the principal is not allowed to make is
-refused with an ACK `forbidden` without closing the socket (or closed with 4400
-when the connection cannot continue); a transient authority-store failure closes
-with 1011 and is retryable. 4403 is reserved for a durable revocation.
+a slow consumer with 4408. A workspace quota block closes affected Device and
+managed-session connections with 4410 and refuses a new handshake with HTTP
+429; both are retryable and keep pairing and grants. The same 4410 close applies
+to a valid REAUTH from a principal the quota block refuses; 4400 is reserved for
+non-quota policy violations where the socket cannot continue. A request the
+principal is not allowed to make is otherwise refused with an ACK `forbidden`
+without closing the socket; a transient authority-store failure closes with 1011
+and is retryable. 4403 is reserved for a durable revocation.
 
 Admission is bounded twice: `ws.max_connections_per_ip` counts the
 trusted-proxy-resolved client address (never the raw peer behind an ingress)
@@ -62,6 +70,14 @@ pending-ACK budget; over a single ordered TCP/WebSocket stream there is no
 same-connection retry loop or 10-minute receiver dedupe cache. A slow or
 unresponsive consumer is disconnected (`4408` / `4409`) rather than buffering
 without bound.
+
+For a reliable Host request waiting on an ACK, an ACK already observed before
+the target socket closes wins even if the peer closes immediately after
+writing it. If the socket closes without an observed ACK, Access does not fail
+the publish immediately: it re-evaluates subscribers and can deliver to a live
+replacement or reconnected Host within the publish context. With no replacement
+the publish waits until that context ends; an expired ACK waiter or an ended
+context is final.
 
 ## Presence, metering and revocation
 

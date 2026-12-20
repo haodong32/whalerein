@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -129,6 +130,23 @@ func TestSubmitReferencedCommandRequiresReadableObject(t *testing.T) {
 	}
 	if len(f.store.rows) != 0 {
 		t.Fatal("unreadable reference was admitted")
+	}
+}
+
+// CheckPayload reports payload.ErrForbidden when the staged object's grant or
+// scope no longer authorizes it (inactive/superseded grant, mismatched scope,
+// foreign backend, or owner). That is a terminal authorization refusal, not a
+// retryable transport outage: submitting it must return ErrForbidden (HTTP 403)
+// instead of ErrUnavailable (HTTP 503), which would invite endless retries.
+func TestSubmitReferencedCommandWithForbiddenScopeIsTerminal(t *testing.T) {
+	f := newFixture(t)
+	f.payloads.err = payload.ErrForbidden
+	request, _ := referencedCommand(f.now)
+	if _, _, err := f.service.Submit(context.Background(), input(request)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("forbidden reference = %v, want ErrForbidden", err)
+	}
+	if len(f.store.rows) != 0 {
+		t.Fatal("forbidden reference was admitted")
 	}
 }
 

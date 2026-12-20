@@ -132,10 +132,14 @@ func (s *Service) RevokeHostGrantProof(ctx context.Context, proof HostProof) err
 	scope := grantScope(grant, proof.HostID, proof.DeviceID)
 	at := s.now()
 	finish := func() {}
+	// Keep the admission fence active through enforcement. A fresh pairing
+	// racing the revocation then fails its apply step and retries once the
+	// exact grant generation is fully fenced, instead of being admitted and
+	// then denied or dropped by the stale scope.
+	defer func() { finish() }()
 	revoked, err := s.store.RevokeExactGrant(ctx, proof.HostID, proof.DeviceID, proof.GrantID, proof.GrantGeneration, at, func() {
 		finish = s.admission.BeginGrantRevoke(proof.HostID, proof.DeviceID)
 	})
-	finish()
 	if err != nil || !revoked {
 		return mapStoreError(err)
 	}

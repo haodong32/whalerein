@@ -58,6 +58,11 @@ func (s *testDeviceGrants) CompleteCloudDeviceRevocationAt(_ context.Context, _ 
 	return nil
 }
 
+func (s *testDeviceGrants) ClearCloudDeviceRevocation(_ context.Context, _, _, _ string) error {
+	s.events = append(s.events, "clear")
+	return s.fail
+}
+
 func (s *testDeviceGrants) EnforceRevocationScope(_ context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error) {
 	s.events = append(s.events, "enforce")
 	if s.fail != nil {

@@ -74,6 +74,98 @@ async fn terminal_interruption_preserves_the_reason_for_queries_and_observers() 
 }
 
 #[tokio::test]
+async fn terminal_lane_failures_keep_their_terminal_outcome() {
+    // Every terminal connection code must stay an authorization/upgrade
+    // outcome on the request lane instead of becoming a retryable "lane not
+    // ready" transport error. The Access wire vocabulary folds revoked and
+    // not_paired into forbidden, but the error message must keep which
+    // terminal reason ended the connection.
+    let mut failures = Vec::new();
+    for (snapshot_code, expected_code, authorization_lost, message_fragment) in [
+        ("unauthorized", "unauthorized", true, "unauthorized"),
+        ("forbidden", "forbidden", true, "forbidden"),
+        ("revoked", "forbidden", true, "revoked"),
+        ("not_paired", "forbidden", true, "not paired"),
+        ("authority_closed", "forbidden", true, "authority closed"),
+        (
+            "protocol_version_incompatible",
+            "protocol_version_incompatible",
+            false,
+            "incompatible",
+        ),
+    ] {
+        let (connection, _server) = scripted_connection().await;
+        connection.update(ConnectionSnapshot::terminal("host-1", snapshot_code));
+
+        let error = match connection
+            .wait_request_lane(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+        {
+            Ok(_) => panic!("terminal lane {snapshot_code} must not yield a request lane"),
+            Err(error) => error,
+        };
+        assert!(
+            !error.is_retryable_transport(),
+            "terminal lane {snapshot_code} must not be retried as transport"
+        );
+        let core = CoreError::from(error);
+        let code = core.code();
+        let lost = core.device_authorization_lost();
+        let display = core.to_string();
+        if code != expected_code
+            || lost != authorization_lost
+            || !display.contains(message_fragment)
+        {
+            failures.push(format!(
+                "{snapshot_code}: got code={code} authorization_lost={lost} display={display:?}, want code={expected_code} authorization_lost={authorization_lost} message containing {message_fragment:?}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "terminal lane mapping drifted: {failures:#?}"
+    );
+}
+
+#[tokio::test]
+async fn authority_closed_terminal_snapshot_is_terminal_authority_loss() {
+    // Access closes a revoked session/device with 4403; the connection records
+    // the resulting `CoreError::AuthorityClosed` code string. Waiters must get
+    // a terminal authority outcome instead of a retryable "unavailable".
+    let (connection, _server) = scripted_connection().await;
+    connection.update(ConnectionSnapshot::terminal("host-1", "authority_closed"));
+
+    let ready = connection
+        .wait_ready(&Cancellation::new())
+        .await
+        .expect_err("a terminal authority closure must not become ready");
+    assert!(
+        matches!(ready, CoreError::AuthorityClosed(_)),
+        "wait_ready must preserve AuthorityClosed, got {ready:?}"
+    );
+    assert_eq!(ready.code(), "authority_closed");
+
+    let lane = match connection
+        .wait_request_lane(tokio::time::Instant::now() + Duration::from_secs(1))
+        .await
+    {
+        Ok(_) => panic!("a terminal authority closure must not yield a request lane"),
+        Err(error) => error,
+    };
+    assert!(
+        !lane.is_retryable_transport(),
+        "terminal authority closure must not be retried as transport"
+    );
+    let core = CoreError::from(lane);
+    assert_eq!(core.code(), "forbidden");
+    assert!(core.device_authorization_lost());
+    assert!(
+        core.to_string().contains("authority closed"),
+        "lane error must name the authority closure: {core:?}"
+    );
+}
+
+#[tokio::test]
 async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
     use crate::access::transport::RELAY_EPOCH_V6;
     use tokio::sync::oneshot::error::TryRecvError;

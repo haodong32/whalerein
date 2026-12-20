@@ -807,6 +807,47 @@ func TestTranslateAuthErrors(t *testing.T) {
 	}
 }
 
+// A Device bearer relay call can end because the Host authority is not
+// provable or because its grant ended. The relay boundary must keep the typed
+// AuthorityDenial so the HTTP classifier can emit the stable reason
+// (authority_unavailable, grant_revoked, ...) instead of a generic status.
+func TestTranslateAuthPreservesAuthorityDenialReason(t *testing.T) {
+	cases := []struct {
+		name       string
+		denial     *auth.AuthorityDenial
+		wantReason string
+		wantErr    error
+	}{
+		{
+			name:       "authority unavailable",
+			denial:     &auth.AuthorityDenial{Reason: auth.ReasonAuthorityUnavailable, StatusCode: 503},
+			wantReason: auth.ReasonAuthorityUnavailable,
+			wantErr:    ErrUnavailable,
+		},
+		{
+			name:       "grant revoked",
+			denial:     &auth.AuthorityDenial{Reason: auth.ReasonGrantRevoked, StatusCode: 403},
+			wantReason: auth.ReasonGrantRevoked,
+			wantErr:    ErrForbidden,
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			got := translateAuth(test.denial)
+			if !errors.Is(got, test.wantErr) {
+				t.Fatalf("translateAuth(%v) = %v, want %v", test.denial, got, test.wantErr)
+			}
+			var preserved *auth.AuthorityDenial
+			if !errors.As(got, &preserved) {
+				t.Fatalf("translateAuth(%v) = %v, lost the typed AuthorityDenial", test.denial, got)
+			}
+			if preserved.Reason != test.wantReason {
+				t.Fatalf("preserved reason = %q, want %q", preserved.Reason, test.wantReason)
+			}
+		})
+	}
+}
+
 func TestPurposeHelpers(t *testing.T) {
 	if purposeName(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT) != "PAYLOAD_PURPOSE_EVENT" {
 		t.Fatal("purpose name")

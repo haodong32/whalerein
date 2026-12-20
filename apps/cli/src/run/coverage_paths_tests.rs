@@ -704,17 +704,51 @@ async fn app_create_human_output_names_the_confirmed_session() {
     );
 }
 
+// A failed initial history read is retained by Core as a failed open with no
+// cached timeline. The command exits 5 with `unavailable`, names the history/open
+// failure, and still exercised exactly one history read.
 #[tokio::test]
-async fn app_open_history_failure_is_not_reported_as_success() {
+async fn app_open_history_failure_reports_unavailable_and_names_history() {
     let f = Fixture::paired().await;
     f.access.host.lock().unwrap().history_reverse_error =
         Some(whalerein_proto::ErrorCode::Unavailable);
     let outcome = f.run(&["app", "open", "session-1"]).await;
-    assert_ne!(outcome.exit, 0, "{outcome:?}");
+    assert_eq!(
+        f.access.host.lock().unwrap().history_reads,
+        1,
+        "app open must issue exactly one initial history read"
+    );
+    assert_eq!(outcome.exit, 5, "{outcome:?}");
     let value = outcome.to_json();
     assert_eq!(value["command"], "app.open");
-    assert!(value["error"].is_object(), "{value}");
-    assert!(outcome.human.contains("error:"), "{}", outcome.human);
+    assert_eq!(value["error"]["code"], "unavailable", "{value}");
+    assert_eq!(value["error"]["action"], "retry", "{value}");
+    let state = &value["data"]["snapshot"]["state"];
+    assert_eq!(state["status"], "failed", "{value}");
+    assert_eq!(state["error"]["code"], "unavailable", "{value}");
+    assert_eq!(state["history"]["error"]["code"], "unavailable", "{value}");
+    assert_eq!(state["availability"], "agent_offline", "{value}");
+    assert_eq!(state["history"]["loading"], false, "{value}");
+    assert_eq!(state["history"]["complete"], false, "{value}");
+    assert_eq!(state["history"]["cached"], false, "{value}");
+    assert!(
+        state["timeline"]
+            .as_array()
+            .is_some_and(|timeline| timeline.is_empty()),
+        "an initial history failure must not fabricate a timeline: {value}"
+    );
+    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("history") && message.contains("open"),
+        "the failure must name the history/open failure, not a generic error: {value}"
+    );
+    assert!(
+        outcome.human.contains("error:")
+            && outcome.human.contains("(unavailable)")
+            && outcome.human.contains("history"),
+        "human output must identify the failure and its code, not just any error: {}",
+        outcome.human
+    );
 }
 
 #[tokio::test]

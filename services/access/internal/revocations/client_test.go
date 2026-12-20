@@ -301,15 +301,31 @@ func TestNewRequiresTheChannelConfiguration(t *testing.T) {
 type fakeCommandApplier struct {
 	removed []string
 	revoked []string
+	cleared []string
+	events  []string
+	fenced  map[string]bool
 }
 
 func (f *fakeCommandApplier) RemoveHostFromLog(_ context.Context, hostID, _ string, _ json.RawMessage) error {
 	f.removed = append(f.removed, hostID)
+	f.events = append(f.events, "removed:"+hostID)
 	return nil
 }
 
 func (f *fakeCommandApplier) RevokeDeviceFromLog(_ context.Context, _, _, deviceID string) error {
 	f.revoked = append(f.revoked, deviceID)
+	f.events = append(f.events, "revoked:"+deviceID)
+	if f.fenced == nil {
+		f.fenced = map[string]bool{}
+	}
+	f.fenced[deviceID] = true
+	return nil
+}
+
+func (f *fakeCommandApplier) ClearDeviceRevocationFromLog(_ context.Context, _, _, deviceID string) error {
+	f.cleared = append(f.cleared, deviceID)
+	f.events = append(f.events, "cleared:"+deviceID)
+	delete(f.fenced, deviceID)
 	return nil
 }
 
@@ -356,6 +372,46 @@ func TestSyncAppliesHostRemovedAndDeviceRevokedAndSkipsOverlapRetrigger(t *testi
 	}
 	if triggered != 1 {
 		t.Fatalf("overlap re-triggered onApplied: triggered=%d, want 1", triggered)
+	}
+}
+
+// A page ordered device_revoked then device_cleared must apply both in order:
+// rotation clears the tombstone the revocation just recorded before the cursor
+// advances, so a subsequent pairing is not fenced by a stale entry.
+func TestSyncAppliesDeviceRevokedThenDeviceClearedInOrderAndAdvancesCursor(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	entries := []map[string]any{
+		{
+			"seq": 1, "kind": "device_revoked", "targetId": "dev-1",
+			"payload": map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "dev-1"},
+		},
+		{
+			"seq": 2, "kind": "device_cleared", "targetId": "dev-1",
+			"payload": map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "dev-1"},
+		},
+	}
+	server := gapPageHandler(t, map[string]any{"entries": entries, "next": 2})
+	fence := &fakeFence{}
+	cmds := &fakeCommandApplier{}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCommandApplier(cmds, nil)
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(cmds.events) != 2 || cmds.events[0] != "revoked:dev-1" || cmds.events[1] != "cleared:dev-1" {
+		t.Fatalf("command order = %v, want revoked then cleared", cmds.events)
+	}
+	if cmds.fenced["dev-1"] {
+		t.Fatal("device_revoked then device_cleared left the Device fence installed")
+	}
+	if fence.seq != 2 || !client.Fresh(now) {
+		t.Fatalf("cursor = %d fresh=%v, want 2 and fresh", fence.seq, client.Fresh(now))
 	}
 }
 
@@ -719,7 +775,7 @@ func TestSyncAcceptsALegalSequenceHoleWhenNotCompacted(t *testing.T) {
 // TestSyncRefusesMalformedCommandPayloads covers M3: malformed host_removed or
 // device_revoked payloads must fail the page instead of advancing past them.
 func TestSyncRefusesMalformedCommandPayloads(t *testing.T) {
-	for _, kind := range []string{"host_removed", "device_revoked"} {
+	for _, kind := range []string{"host_removed", "device_revoked", "device_cleared"} {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 			server := gapPageHandler(t, map[string]any{
@@ -760,6 +816,7 @@ func TestSyncRefusesAnUnenforcedCommandWithoutACommandApplier(t *testing.T) {
 	}{
 		{"host_removed", map[string]any{"operationId": "op-1"}},
 		{"device_revoked", map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "device-1"}},
+		{"device_cleared", map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "device-1"}},
 	} {
 		t.Run(test.kind, func(t *testing.T) {
 			server := gapPageHandler(t, map[string]any{

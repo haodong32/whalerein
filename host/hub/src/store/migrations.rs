@@ -9,7 +9,7 @@ use super::{presence, Store, StoreError, StoreResult};
 use crate::state_acl::secure_state_file;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 pub(super) const SCHEMA_V1: &str = r#"
 CREATE TABLE meta (
@@ -406,6 +406,21 @@ impl Store {
                     )?;
                 }
             }
+            if found < 14 {
+                // Older builds wrote every confirmed result, including
+                // conversation pages, queue text and attachment bytes, into
+                // journal.result. Scrub every non-control row while keeping
+                // recovery results for the explicit control allowlist.
+                let placeholders = vec!["?"; crate::types::DURABLE_RESULT_KINDS.len()].join(", ");
+                let sql = format!(
+                    "UPDATE journal SET result = NULL
+                     WHERE result IS NOT NULL AND kind NOT IN ({placeholders})"
+                );
+                tx.execute(
+                    &sql,
+                    rusqlite::params_from_iter(crate::types::DURABLE_RESULT_KINDS.iter().copied()),
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -519,4 +534,75 @@ pub(super) fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut value = path.as_os_str().to_os_string();
     value.push(suffix);
     std::path::PathBuf::from(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_scrubs_content_bearing_journal_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        // Create the current schema, then rewind its ledger and seed rows as an
+        // older build would have written them.
+        drop(Store::open(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 13).unwrap();
+            for (operation_id, kind, result) in [
+                (
+                    "op-history",
+                    "read_history",
+                    r#"{"messages":[{"text":"secret"}]}"#,
+                ),
+                (
+                    "op-queue",
+                    "queue_list",
+                    r#"{"entries":[{"text":"secret"}]}"#,
+                ),
+                ("op-pull", "attachment_pull", r#"{"data":"c2VjcmV0"}"#),
+                ("op-send", "send", r#"{"message_id":"m1"}"#),
+                ("op-open", "attachment_open", r#"{"handle":"h1"}"#),
+            ] {
+                conn.execute(
+                    "INSERT INTO journal(authority, grant_id, operation_id, digest, kind,
+                                           state, result, created_at, updated_at)
+                     VALUES ('auth', 'grant', ?1, 'digest', ?2, 'confirmed', ?3, 1, 1)",
+                    rusqlite::params![operation_id, kind, result],
+                )
+                .unwrap();
+            }
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let conn = store.lock();
+        for operation in ["op-history", "op-queue", "op-pull"] {
+            let result: Option<String> = conn
+                .query_row(
+                    "SELECT result FROM journal WHERE operation_id = ?1",
+                    [operation],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                result.is_none(),
+                "{operation} leaked content across the journal migration: {result:?}"
+            );
+        }
+        for (operation, expected) in [
+            ("op-send", r#"{"message_id":"m1"}"#),
+            ("op-open", r#"{"handle":"h1"}"#),
+        ] {
+            let result: Option<String> = conn
+                .query_row(
+                    "SELECT result FROM journal WHERE operation_id = ?1",
+                    [operation],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(result.as_deref(), Some(expected));
+        }
+    }
 }

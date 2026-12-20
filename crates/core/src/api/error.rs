@@ -606,6 +606,103 @@ pub fn error_code_exit_code(code: ErrorCode) -> u8 {
     }
 }
 
+/// One representative `CoreError` for every stable code `CoreError::code()`
+/// can return. Kept beside the mapping so a new variant or wire classification
+/// makes the app-state classification table test fail or need an update.
+#[cfg(test)]
+impl CoreError {
+    pub(crate) fn all_code_samples() -> Vec<Self> {
+        let mut samples = vec![
+            Self::InvalidInput(String::new()),
+            Self::NotFound(String::new()),
+            Self::Unauthorized,
+            Self::AuthenticationRequired,
+            Self::AuthorizationExpired,
+            Self::Revoked,
+            Self::RevokedRetentionUnverified,
+            Self::AuthorityClosed("unauthorized".into()),
+            Self::QuotaExhausted {
+                meter: None,
+                reset_at: None,
+                retry_after_ms: None,
+            },
+            Self::HostOffline,
+            Self::HostRejected,
+            Self::Timeout,
+            Self::UnknownResult,
+            Self::Conflict(String::new()),
+            Self::Unsupported,
+            Self::ProtocolIncompatible,
+            Self::SelectionRequired {
+                candidates: String::new(),
+            },
+            Self::InstanceUnavailable {
+                instance_id: String::new(),
+            },
+            Self::ApprovalDigestMismatch,
+            Self::PairingCancelled,
+            Self::Cancelled,
+            Self::PairingFenced,
+            Self::PairingCommittedUnavailable,
+            Self::PairingCommittedUnconfirmed,
+            Self::FingerprintMismatch {
+                expected: String::new(),
+                actual: String::new(),
+            },
+            Self::NotPaired,
+            Self::ChannelMismatch,
+            Self::StaleCommand {
+                request_id: String::new(),
+                command_id: String::new(),
+            },
+            Self::Host {
+                code: None,
+                message: String::new(),
+            },
+            Self::Source {
+                code: None,
+                message: String::new(),
+            },
+            Self::Api {
+                code: None,
+                message: String::new(),
+            },
+            Self::Unavailable(String::new()),
+            Self::Cache(String::new()),
+            Self::Security(String::new()),
+            Self::Internal(String::new()),
+            Self::Config(String::new()),
+            Self::Configuration(Box::new(ConfigurationError::Storage)),
+            Self::Configuration(Box::new(ConfigurationError::CatalogInvalid)),
+            Self::Configuration(Box::new(ConfigurationError::InvalidUrl { field: "api" })),
+            Self::Configuration(Box::new(ConfigurationError::InvalidTls {
+                message: String::new(),
+            })),
+            // Configuration modes that only exist in test builds still reach
+            // `code()` through the same `ConfigurationError` branch.
+            Self::Configuration(Box::new(ConfigurationError::InvalidMode {
+                environment: String::new(),
+            })),
+            Self::Configuration(Box::new(ConfigurationError::InvalidModeFields {
+                environment: String::new(),
+            })),
+            Self::Configuration(Box::new(ConfigurationError::AuthorityOverride {
+                environment: String::new(),
+            })),
+        ];
+        // Every protocol `ErrorCode` variant can surface through a Host,
+        // Source or Access boundary; `channel_replaced` uses wire value 220.
+        for raw in (0..=29).chain(std::iter::once(220)) {
+            let code = ErrorCode::try_from(raw).expect("proto error code");
+            samples.push(Self::Host {
+                code: Some(code),
+                message: String::new(),
+            });
+        }
+        samples
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

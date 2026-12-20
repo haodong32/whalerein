@@ -20,6 +20,22 @@ struct AttachmentPreviewSheetTests {
             .appendingPathComponent("AttachmentPreviewSheetTests-\(UUID().uuidString)")
     }
 
+    private func appSource(_ relativePath: String) throws -> String {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        for _ in 0..<4 {
+            let candidate = directory.appendingPathComponent("WhaleRein", isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return try String(
+                    contentsOf: candidate.appendingPathComponent(relativePath),
+                    encoding: .utf8
+                )
+            }
+            directory.deleteLastPathComponent()
+        }
+        Issue.record("app source root not found from #filePath")
+        return ""
+    }
+
     @Test("the loader runs once per URL and stores decoded text")
     func loaderRunsOncePerURL() async throws {
         let url = temporaryURL()
@@ -55,5 +71,31 @@ struct AttachmentPreviewSheetTests {
 
         #expect(AttachmentPreviewTextLoader.load(from: url) == .tooLarge)
         #expect(AttachmentPreviewTextLoader.load(from: url, maxBytes: 8) == .tooLarge)
+    }
+
+    @Test("preview toolbar Share and Copy expose explicit accessible labels and copy state")
+    func previewToolbarAccessibilityWiring() throws {
+        let source = try appSource("Views/AttachmentPreviewSheet.swift")
+        let lines = source
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        func containsWire(_ sequence: [String]) -> Bool {
+            guard sequence.count <= lines.count else { return false }
+            return (0...(lines.count - sequence.count)).contains { start in
+                Array(lines[start..<(start + sequence.count)]) == sequence
+            }
+        }
+        // The accessible label, value and identifier must be wired in one
+        // modifier chain on each toolbar action; loose substring checks could
+        // pass while the modifiers drifted to another button.
+        #expect(containsWire([
+            ".accessibilityLabel(Text(L10nKey.conversationAttachmentShare.key))",
+            ".accessibilityIdentifier(\"attachment.preview.share\")",
+        ]))
+        #expect(containsWire([
+            ".accessibilityLabel(Text(L10nKey.conversationAttachmentCopy.key))",
+            ".accessibilityValue(Text(copyFeedback.isCopied ? L10nKey.commonCopied.key : \"\"))",
+            ".accessibilityIdentifier(\"attachment.preview.copy\")",
+        ]))
     }
 }

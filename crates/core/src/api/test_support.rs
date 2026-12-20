@@ -885,6 +885,14 @@ pub struct FakeHost {
     pub history_reverse_gate: Option<HistoryReadGate>,
     pending_history_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     pub history_reverse_error: Option<ErrorCode>,
+    /// Reply to an offline WebSocket query with a bare `HostOffline` status
+    /// and no wire error code, so Core surfaces `host_offline` instead of the
+    /// generic `unavailable`.
+    pub pure_host_offline_reply: bool,
+    /// Make the next `ReadHistory` query reply look like a bare offline Host
+    /// answer, even while `host_online` is true.
+    pub history_offline_once: bool,
+    history_offline_reply: bool,
     pub history_empty_first_page: bool,
     pub history_watch_projection: Option<String>,
     pub history_forward_error: Option<ErrorCode>,
@@ -1271,6 +1279,9 @@ impl FakeHost {
             history_reverse_gate: None,
             pending_history_gate: None,
             history_reverse_error: None,
+            pure_host_offline_reply: false,
+            history_offline_once: false,
+            history_offline_reply: false,
             history_empty_first_page: false,
             history_watch_projection: None,
             history_forward_error: None,
@@ -2310,6 +2321,11 @@ impl FakeHost {
             Some(Payload::OpenAttachment(open)) => return self.attachment_open(open),
             Some(Payload::ReadHistory(read)) => {
                 use whalerein_proto::*;
+                if self.history_offline_once {
+                    self.history_offline_once = false;
+                    self.history_offline_reply = true;
+                    return Err(ErrorCode::Unavailable);
+                }
                 self.history_reads += 1;
                 self.history_request_bytes.push(read.max_bytes);
                 let session = Some(SessionKey {
@@ -3584,7 +3600,12 @@ fn ws_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::Ho
     // lane. An offline Host rejects the query lane before dispatch so a client
     // reports host_offline instead of waiting for an uncertain command.
     if !host.host_online {
-        let mut result = ws_error_result(request, ErrorCode::Unavailable);
+        let code = if host.pure_host_offline_reply {
+            ErrorCode::Unspecified
+        } else {
+            ErrorCode::Unavailable
+        };
+        let mut result = ws_error_result(request, code);
         result.status = OnlineStatus::HostOffline as i32;
         return (result, 0);
     }
@@ -3594,7 +3615,17 @@ fn ws_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::Ho
     };
     let response = host.host_request(&request.host_id, &body);
     let delay_ms = response.delay_ms;
-    let outcome = if response.status == 200 {
+    let history_offline = std::mem::take(&mut host.history_offline_reply);
+    let outcome = if history_offline {
+        Some((
+            OnlineStatus::HostOffline as i32,
+            Vec::new(),
+            0,
+            request.command_id.clone(),
+            request.channel_id.clone(),
+            request.payload_digest.clone(),
+        ))
+    } else if response.status == 200 {
         host.requests.get(&request.request_id).map(|state| {
             (
                 state.status,

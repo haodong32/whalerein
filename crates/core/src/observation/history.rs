@@ -2,6 +2,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
@@ -14,7 +16,7 @@ use crate::api::core::watch::UpdateSink;
 use crate::api::{
     Core, CoreError, CoreResult, HistoryContinuity, HistorySnapshot, SessionEventPayload,
 };
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, HistoryUnavailability};
 use crate::history::{bounded, HistoryPage, HistoryPageRequest};
 use crate::session::SessionKey;
 use crate::sync::validate_batch;
@@ -62,6 +64,43 @@ impl PendingHistory {
     }
 }
 
+/// What unavailability code was last published to the client. Kept separate
+/// from `snapshot_required` (which gates the next snapshot read) so a live
+/// event that may have cleared the store's error re-arms one fresh report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnavailableReport {
+    Clean,
+    Reported(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum LiveRecoveryState {
+    Idle = 0,
+    Seen = 1,
+}
+
+/// Typed cross-task recovery signal for live events that can clear a
+/// transport-class history failure in the conversation store.
+#[derive(Clone, Default)]
+pub(super) struct LiveRecovery(Arc<AtomicU8>);
+
+impl LiveRecovery {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn mark(&self) {
+        self.0
+            .store(LiveRecoveryState::Seen as u8, Ordering::SeqCst);
+    }
+
+    pub(super) fn take(&self) -> bool {
+        self.0.swap(LiveRecoveryState::Idle as u8, Ordering::SeqCst)
+            == LiveRecoveryState::Seen as u8
+    }
+}
+
 /// The observation's forward position is independent of the reverse cut
 /// returned in its history snapshot and the full synchronization cache.
 pub(super) struct PagedHistory {
@@ -70,13 +109,26 @@ pub(super) struct PagedHistory {
     recent: Option<WirePage>,
     established: bool,
     invalidated: bool,
-    unavailable: Option<String>,
+    /// Set when an unavailability report was published and cleared when a
+    /// snapshot installs; it forces the next read to take a fresh baseline.
+    snapshot_required: bool,
+    /// Last unavailability code published to the client; same-code retries on
+    /// one connection stay deduped until a live recovery signal arrives.
+    unavailable_report: UnavailableReport,
+    /// Set when a delivered live update could have recovered the store's
+    /// history failure (attach State baseline, State update, committed
+    /// message, Current Questions).
+    live_recovery: LiveRecovery,
     pending: Option<PendingHistory>,
     seen: VecDeque<String>,
 }
 
 impl PagedHistory {
-    pub(super) fn new(key: &SessionKey, (count, bytes): (u32, u32)) -> Self {
+    pub(super) fn new(
+        key: &SessionKey,
+        (count, bytes): (u32, u32),
+        live_recovery: LiveRecovery,
+    ) -> Self {
         let mut request = HistoryPageRequest::new(key.clone());
         (request.max_messages, request.max_bytes) = bounded(count, bytes);
         Self {
@@ -85,10 +137,19 @@ impl PagedHistory {
             recent: None,
             established: false,
             invalidated: false,
-            unavailable: None,
+            snapshot_required: false,
+            unavailable_report: UnavailableReport::Clean,
+            live_recovery,
             pending: None,
             seen: VecDeque::new(),
         }
+    }
+
+    /// Record that a live update which the store treats as recovery evidence
+    /// was delivered. The next failed history read re-reports once even when
+    /// it repeats the previous code.
+    pub(super) fn mark_live_recovery(&self) {
+        self.live_recovery.mark();
     }
 
     pub(super) async fn publish_cache(
@@ -176,7 +237,7 @@ impl PagedHistory {
             .as_ref()
             .filter(|pos| !self.invalidated && pos.projection == projection)
             .cloned();
-        let needs_snapshot = !self.established || self.unavailable.is_some();
+        let needs_snapshot = !self.established || self.snapshot_required;
         let projection = projection.to_owned();
         let head = head.to_owned();
         Box::pin(async move {
@@ -207,7 +268,8 @@ impl PagedHistory {
     ) -> CoreResult<()> {
         let PreparedHistory { repair, baseline } = prepared;
         let Some((page, recent)) = baseline else {
-            self.unavailable = None;
+            self.snapshot_required = false;
+            self.unavailable_report = UnavailableReport::Clean;
             return self
                 .apply_repair(core, conversation, repair.expect("prepared repair"), sink)
                 .await;
@@ -247,7 +309,8 @@ impl PagedHistory {
         self.recent = Some(recent);
         self.established = true;
         self.invalidated = false;
-        self.unavailable = None;
+        self.snapshot_required = false;
+        self.unavailable_report = UnavailableReport::Clean;
         self.persist(core);
         sink.publish(SessionEventPayload::HistorySnapshot(HistorySnapshot {
             page,
@@ -280,8 +343,26 @@ impl PagedHistory {
     }
 
     pub(super) async fn unavailable(&mut self, code: &str, sink: &mut EventSink<'_>) {
-        if self.unavailable.as_deref() != Some(code) {
-            self.unavailable = Some(code.into());
+        // Consume the live-recovery signal on every failed read.
+        //
+        // A visible cached/online history baseline lets the store's live-event
+        // recovery clear a retained (non-transport) history error, so a
+        // repeated failure after that live event must be reported again. A
+        // cache-only baseline sets `position` through `publish_cache` while
+        // `established` remains false until the first online install; either
+        // state means the store has a timeline to keep visible. Without any
+        // baseline, a retained failure must stay deduped. Transport
+        // unavailability always re-arms because the store clears it on live
+        // events even before a baseline exists.
+        let has_history_baseline = self.established || self.position.is_some();
+        let transport = HistoryUnavailability::from_code(code) == HistoryUnavailability::Transport;
+        if self.live_recovery.take() && (has_history_baseline || transport) {
+            self.unavailable_report = UnavailableReport::Clean;
+        }
+        if !matches!(&self.unavailable_report, UnavailableReport::Reported(reported) if reported == code)
+        {
+            self.unavailable_report = UnavailableReport::Reported(code.into());
+            self.snapshot_required = true;
             sink.publish(SessionEventPayload::HistoryUnavailable { code: code.into() })
                 .await;
         }
@@ -367,7 +448,15 @@ impl PagedHistory {
                 self.persist(core);
             }
         }
-        publish_changes(conversation, &batch.changes, sink).await
+        let has_changes = !batch.changes.is_empty();
+        publish_changes(conversation, &batch.changes, sink).await?;
+        if has_changes {
+            // A committed live message can clear a transport-class history
+            // error in the store; a later identical failure must be reported
+            // again.
+            self.mark_live_recovery();
+        }
+        Ok(())
     }
 
     fn persist(&self, core: &Core) {

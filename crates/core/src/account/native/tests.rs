@@ -7,28 +7,66 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[tokio::test]
 async fn scoped_device_rejections_keep_stable_client_outcomes() {
     let server = MockServer::start(Arc::new(|request| {
-        let status = match request.path.as_str() {
-            "/device_revoked" | "/step_up_required" | "/forbidden" => 403,
+        let path = request.path.as_str();
+        let status = match path {
+            "/device_revoked"
+            | "/device_revoked_with_host_scope"
+            | "/step_up_required"
+            | "/forbidden"
+            | "/scope_revoked"
+            | "/host_scope_revoked"
+            | "/session_scope_revoked"
+            | "/device_scope_revoked"
+            | "/empty_scope_revoked"
+            | "/device_unbound"
+            | "/device_mismatch"
+            | "/device_not_ready"
+            | "/proof_key_changed"
+            | "/wrong_host" => 403,
             "/authorization_expired"
             | "/intent_conflict"
             | "/host_ineligible"
-            | "/device_quota_exceeded" => 409,
+            | "/device_quota_exceeded"
+            | "/authority_not_ready"
+            | "/challenge_expired" => 409,
             "/missing" => 404,
             "/invalid" => 400,
+            "/authority_too_long" => 400,
             "/request_timeout" => 408,
             "/gateway_timeout" => 504,
             _ => 503,
         };
-        MockResponse::json(
-            status,
-            &json!({"code": request.path.trim_start_matches('/')}),
-        )
+        let body = match path {
+            "/device_revoked_with_host_scope" => {
+                json!({"code": "device_revoked", "scope": "host"})
+            }
+            "/host_scope_revoked" => json!({"code": "scope_revoked", "scope": "host"}),
+            "/session_scope_revoked" => json!({"code": "scope_revoked", "scope": "session"}),
+            "/device_scope_revoked" => json!({"code": "scope_revoked", "scope": "device"}),
+            "/empty_scope_revoked" => json!({"code": "scope_revoked", "scope": ""}),
+            _ => json!({"code": path.trim_start_matches('/')}),
+        };
+        MockResponse::json(status, &body)
     }))
     .await;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = Client::new();
     for (path, expected) in [
         ("device_revoked", "revoked"),
+        ("device_revoked_with_host_scope", "revoked"),
+        ("scope_revoked", "revoked"),
+        ("device_scope_revoked", "revoked"),
+        ("empty_scope_revoked", "revoked"),
+        ("host_scope_revoked", "rejected"),
+        ("session_scope_revoked", "authentication_required"),
+        ("device_unbound", "authentication_required"),
+        ("device_mismatch", "authentication_required"),
+        ("proof_key_changed", "authentication_required"),
+        ("device_not_ready", "unavailable"),
+        ("wrong_host", "not_found"),
+        ("authority_not_ready", "unavailable"),
+        ("authority_too_long", "invalid_argument"),
+        ("challenge_expired", "conflict"),
         ("step_up_required", "authentication_required"),
         ("authorization_expired", "authorization_expired"),
         ("intent_conflict", "conflict"),
@@ -55,7 +93,138 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
             assert_eq!(error.exit_code(), 4);
             assert_eq!(error.source_layer(), "cloud");
         }
+        match path {
+            "scope_revoked"
+            | "device_revoked"
+            | "device_revoked_with_host_scope"
+            | "device_scope_revoked"
+            | "empty_scope_revoked" => {
+                assert_eq!(error.action(), "reauth");
+                assert_eq!(error.exit_code(), 4);
+            }
+            "host_scope_revoked" => {
+                assert_eq!(error.action(), "refresh");
+                assert_eq!(error.exit_code(), 6);
+                assert!(
+                    !error.device_authorization_lost(),
+                    "a Host-scoped revocation must not look like global device authorization loss"
+                );
+            }
+            "session_scope_revoked" => {
+                assert_eq!(error.action(), "reauth");
+                assert_eq!(error.exit_code(), 4);
+                assert_eq!(error.source_layer(), "cloud");
+                assert!(
+                    !error.device_authorization_lost(),
+                    "a session-scoped rejection must not look like global device authorization loss"
+                );
+            }
+            "device_unbound" | "device_mismatch" | "proof_key_changed" => {
+                assert_eq!(error.action(), "reauth");
+                assert_eq!(error.exit_code(), 4);
+            }
+            "device_not_ready" | "authority_not_ready" => {
+                assert_eq!(error.action(), "retry");
+                assert_eq!(error.exit_code(), 5);
+            }
+            "wrong_host" => {
+                assert_eq!(error.action(), "refresh");
+                assert_eq!(error.exit_code(), 3);
+            }
+            "authority_too_long" => {
+                assert_eq!(error.action(), "fix_input");
+                assert_eq!(error.exit_code(), 2);
+            }
+            "challenge_expired" => {
+                assert_eq!(error.action(), "refresh");
+                assert_eq!(error.exit_code(), 8);
+            }
+            _ => {}
+        }
     }
+}
+
+#[tokio::test]
+async fn rejection_reads_problem_scope_without_losing_status_or_code() {
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/with_scope" => {
+            MockResponse::json(403, &json!({"code": "scope_revoked", "scope": "host"}))
+        }
+        "/session_scope" => {
+            MockResponse::json(403, &json!({"code": "scope_revoked", "scope": "session"}))
+        }
+        "/device_revoked_host_scope" => {
+            MockResponse::json(403, &json!({"code": "device_revoked", "scope": "host"}))
+        }
+        "/without_scope" => MockResponse::json(403, &json!({"code": "scope_revoked"})),
+        "/null_scope" => MockResponse::json(403, &json!({"code": "scope_revoked", "scope": null})),
+        _ => MockResponse::json(400, &json!({"message": "no problem code"})),
+    }))
+    .await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let client = Client::new();
+
+    let (status, code, scope) = rejection(
+        client
+            .get(server.url().join("with_scope").unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code.as_deref(), Some("scope_revoked"));
+    assert_eq!(scope.as_deref(), Some("host"));
+
+    let (status, code, scope) = rejection(
+        client
+            .get(server.url().join("session_scope").unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code.as_deref(), Some("scope_revoked"));
+    assert_eq!(scope.as_deref(), Some("session"));
+
+    let (status, code, scope) = rejection(
+        client
+            .get(server.url().join("device_revoked_host_scope").unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code.as_deref(), Some("device_revoked"));
+    assert_eq!(scope.as_deref(), Some("host"));
+
+    for path in ["without_scope", "null_scope"] {
+        let (status, code, scope) = rejection(
+            client
+                .get(server.url().join(path).unwrap())
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(code.as_deref(), Some("scope_revoked"), "{path}");
+        assert_eq!(scope, None, "{path}");
+    }
+
+    let (status, code, scope) = rejection(
+        client
+            .get(server.url().join("missing_code").unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code, None);
+    assert_eq!(scope, None);
 }
 
 fn native_test_instance(
@@ -783,6 +952,80 @@ async fn regional_session_replaces_a_fresh_permit_for_another_access_origin() {
         second.permit(),
         Some("permit-b"),
         "a fresh permit for another Access origin must not answer the B request"
+    );
+}
+
+#[tokio::test]
+async fn a_permission_challenge_expiry_retries_once_with_a_fresh_challenge() {
+    let challenge_calls = Arc::new(AtomicUsize::new(0));
+    let permission_calls = Arc::new(AtomicUsize::new(0));
+    let seen_challenges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let challenges = challenge_calls.clone();
+    let permissions = permission_calls.clone();
+    let recorded = seen_challenges.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        match request.path.as_str() {
+            "/api/v1/client/session/permission/challenge" => {
+                let call = challenges.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "challengeId": format!("challenge-{call}"),
+                        "nonce": URL_SAFE_NO_PAD.encode([9u8; 32]),
+                        "expiresAt": unix_now() + 60,
+                    }),
+                )
+            }
+            "/api/v1/client/session/permission" => {
+                let call = permissions.fetch_add(1, Ordering::SeqCst);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(body["challengeId"].as_str().unwrap_or_default().to_owned());
+                if call == 0 {
+                    return MockResponse::json(409, &json!({"code": "challenge_expired"}));
+                }
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "region": "fixture-region",
+                        "accessOrigin": "https://access.fixture.test",
+                        "expiresAt": unix_now() + 300,
+                        "permit": "fixture-permit",
+                    }),
+                )
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "fixture-device".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let active = seed_session(&client, "fixture-session");
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let session = client
+        .regional_session(&identity)
+        .await
+        .expect("an expired permission challenge must retry once with a fresh challenge");
+    assert_eq!(session.permit(), Some("fixture-permit"));
+    assert_eq!(challenge_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(permission_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *seen_challenges.lock().unwrap(),
+        vec!["challenge-0".to_owned(), "challenge-1".to_owned()],
+        "the retry must present the fresh challenge, not reuse the expired one"
     );
 }
 
@@ -2499,22 +2742,24 @@ async fn legacy_session_cached_regional_permit_is_not_reported_current() {
 }
 
 #[tokio::test]
-async fn client_installation_revocation_and_key_rotation_use_scoped_routes() {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+async fn client_installation_rotation_uses_one_scoped_operation() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(
+        String,
+        String,
+        serde_json::Value,
+    )>::new()));
     let recorded = seen.clone();
     let server = MockServer::start(Arc::new(move |request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
         recorded
             .lock()
             .unwrap()
-            .push((request.method.clone(), request.path.clone()));
+            .push((request.method.clone(), request.path.clone(), body));
         match request.path.as_str() {
-            "/api/v1/client/clients/client-1/revoke" => {
-                MockResponse::json(200, &json!({"state":"revoked"}))
-            }
             "/api/v1/client/clients/client-1/keys" => {
                 MockResponse::json(200, &json!({"state":"active"}))
             }
-            "/api/v1/client/clients/client-bad/revoke" => {
+            "/api/v1/client/clients/client-bad/keys" => {
                 MockResponse::json(409, &json!({"code":"intent_conflict"}))
             }
             _ => MockResponse::empty(404),
@@ -2531,38 +2776,38 @@ async fn client_installation_revocation_and_key_rotation_use_scoped_routes() {
         })
         .unwrap();
 
+    let key = [7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN];
     assert_eq!(
         client
-            .revoke_client_installation("client-1", "revoke-operation")
-            .await
-            .unwrap(),
-        "revoked"
-    );
-    assert_eq!(
-        client
-            .rotate_client_installation(
-                "client-1",
-                "rotate-operation",
-                &[7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
-            )
+            .rotate_client_installation("client-1", "rotate-operation", &key)
             .await
             .unwrap(),
         "active"
     );
     assert_eq!(
         client
-            .revoke_client_installation("client-bad", "revoke-operation")
+            .rotate_client_installation("client-bad", "rotate-operation", &key)
             .await
             .unwrap_err()
             .code(),
         "conflict"
     );
     let seen = seen.lock().unwrap().clone();
-    assert!(seen.contains(&(
-        "POST".into(),
-        "/api/v1/client/clients/client-1/revoke".into()
-    )));
-    assert!(seen.contains(&("POST".into(), "/api/v1/client/clients/client-1/keys".into())));
+    assert_eq!(
+        seen.len(),
+        2,
+        "rotation must be one request per attempt: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(method, path, body)| {
+            method == "POST"
+                && path.ends_with("/keys")
+                && body.get("retainSession").is_none()
+                && body.get("operationId").is_some()
+                && body.get("deviceIdentityKey").is_some()
+        }),
+        "rotation must be a single scoped key operation without a prior revoke/retain mode: {seen:?}"
+    );
 }
 
 #[tokio::test]

@@ -74,13 +74,15 @@ final class SwiftMathRenderer: MathRenderer {
         }
     }
 
-    private let cache = NSCache<NSString, CachedFormula>()
+    private let cacheLimit: Int
+    private var cache: [NSString: CachedFormula] = [:]
+    /// Keys from least to most recently used; bounded by `cacheLimit`.
+    private var order: [NSString] = []
     private let lock = NSLock()
-    private var cachedCount = 0
     private var renders = 0
 
     init(cacheLimit: Int = 96) {
-        cache.countLimit = max(1, cacheLimit)
+        self.cacheLimit = max(1, cacheLimit)
     }
 
     func accessibilityLabel(for latex: String) -> String { latex }
@@ -111,7 +113,7 @@ final class SwiftMathRenderer: MathRenderer {
     func cachedImageCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return cachedCount
+        return cache.count
     }
 
     func renderCount() -> Int {
@@ -124,7 +126,7 @@ final class SwiftMathRenderer: MathRenderer {
         let source = latex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, fontSize > 0 else { return nil }
         let key = cacheKey(source, fontSize: fontSize, mode: mode)
-        if let cached = cache.object(forKey: key) {
+        if let cached = cachedEntry(for: key) {
             return cached
         }
         #if canImport(SwiftMath)
@@ -139,15 +141,42 @@ final class SwiftMathRenderer: MathRenderer {
         guard error == nil, let image else { return nil }
         let descent = layoutInfo?.descent ?? (image.size.height * 0.22)
         let entry = CachedFormula(image: image, descent: descent)
-        lock.lock()
-        cachedCount += 1
-        renders += 1
-        lock.unlock()
-        cache.setObject(entry, forKey: key)
+        store(entry, for: key)
         return entry
         #else
         return nil
         #endif
+    }
+
+    /// Returns a live entry and marks it most recently used.
+    private func cachedEntry(for key: NSString) -> CachedFormula? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = cache[key] else { return nil }
+        if let index = order.firstIndex(of: key) {
+            order.remove(at: index)
+        }
+        order.append(key)
+        return entry
+    }
+
+    /// Stores one freshly rendered entry, evicting the least recently used
+    /// entry when the bounded cache is full.
+    private func store(_ entry: CachedFormula, for key: NSString) {
+        lock.lock()
+        defer { lock.unlock() }
+        if cache[key] == nil {
+            if order.count >= cacheLimit, !order.isEmpty {
+                let evicted = order.removeFirst()
+                cache.removeValue(forKey: evicted)
+            }
+            order.append(key)
+        } else if let index = order.firstIndex(of: key) {
+            order.remove(at: index)
+            order.append(key)
+        }
+        cache[key] = entry
+        renders += 1
     }
 
     private func cacheKey(_ latex: String, fontSize: CGFloat, mode: Mode) -> NSString {

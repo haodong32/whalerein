@@ -399,6 +399,11 @@ func (s *Service) queueAttach(attach *whalereinv1.HostRouteAttach) {
 	if current := s.pendingAttaches[attach.GetHostId()]; current != nil && attachIsNewer(current, attach) {
 		return
 	}
+	// A strictly newer attach supersedes an older queued close; leaving the
+	// close in the in-memory queue would replay a stale terminal route.
+	if closing := s.pending[attach.GetHostId()]; closing != nil && closing.GetGeneration() <= attach.GetGeneration() {
+		delete(s.pending, attach.GetHostId())
+	}
 	s.pendingAttaches[attach.GetHostId()] = attach
 	if s.Pending != nil {
 		if raw, err := protojson.Marshal(attach); err == nil {
@@ -416,6 +421,12 @@ func (s *Service) queueClose(ready *whalereinv1.HostReady, hostID string) {
 	if s.pendingAttaches[hostID].GetGeneration() > ready.GetRouteGeneration() ||
 		s.pending[hostID].GetGeneration() > ready.GetRouteGeneration() {
 		return
+	}
+	// The close supersedes any queued attach for this generation or older.
+	// Keeping both would let Reconcile re-open the route for a Host that has
+	// already shut down before inventorying the close.
+	if attach := s.pendingAttaches[hostID]; attach != nil && attach.GetGeneration() <= ready.GetRouteGeneration() {
+		delete(s.pendingAttaches, hostID)
 	}
 	if s.pending == nil {
 		s.pending = map[string]*whalereinv1.HostRoute{}

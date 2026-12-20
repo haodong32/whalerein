@@ -647,6 +647,77 @@ fn one_line_details_and_nested_details_parse() {
 }
 
 #[test]
+fn details_body_inline_code_tags_do_not_count_as_nesting() {
+    let cases = [
+        (
+            "<details><summary>S</summary>Use `<details>` here.</details>",
+            vec!["<details>"],
+        ),
+        (
+            "<details><summary>S</summary>Close `</details>` first.</details>",
+            vec!["</details>"],
+        ),
+        (
+            "<details><summary>S</summary>Close `</details>` then open `<details>`.</details>",
+            vec!["</details>", "<details>"],
+        ),
+    ];
+    for (source, expected_codes) in cases {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(
+            document.root_ids.len(),
+            1,
+            "one details root for {source:?}"
+        );
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!(
+                "expected details for {source:?}, got {:?}",
+                root(&document, 0).kind
+            );
+        };
+        assert_eq!(text(summary), "S");
+        let blocks = children(&document, child_block_ids);
+        assert_eq!(blocks.len(), 1, "one body paragraph for {source:?}");
+        let codes: Vec<&str> = inlines(blocks[0])
+            .iter()
+            .filter_map(|span| match &span.kind {
+                InlineKind::Code { value } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, expected_codes, "inline code spans for {source:?}");
+    }
+}
+
+#[test]
+fn details_body_fenced_code_tags_do_not_count_as_nesting() {
+    let source = "<details><summary>S</summary>\n\n```html\n<details>\n```\n\nBody\n\n</details>\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    assert_eq!(document.root_ids.len(), 1);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "S");
+    let blocks = children(&document, child_block_ids);
+    assert_eq!(blocks.len(), 2, "fenced code plus body paragraph");
+    match &blocks[0].kind {
+        MarkdownBlockKind::Code { content, .. } => assert_eq!(content, "<details>\n"),
+        other => panic!("expected code block, got {other:?}"),
+    }
+    assert_eq!(text(inlines(blocks[1])), "Body");
+}
+
+#[test]
 fn details_after_inline_text_or_container_prefix_stays_in_place() {
     let inline_source = "hello <details><summary>S</summary>body</details>";
     let document = parse(inline_source);

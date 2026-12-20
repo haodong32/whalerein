@@ -354,7 +354,8 @@ rather than migrated in place (see the Cloud release notes).
   wholesale "delete Swift presentation models, consume snapshots directly"
   rewrite is rejected (high churn, low gain, generated layer stays). With Xcode
   27.2 available the full iOS simulator build succeeds and `ios-unit` passes
-  158/158; a symbol audit of every `#[uniffi::export]` function against the Swift
+  its 529-case plan (523 passed, 6 gated StreamMarkdown benchmarks skipped); a
+  symbol audit of every `#[uniffi::export]` function against the Swift
   app found no unused hand-written export (the apparent misses are Rust unit-test
   names and generated converter helpers). Android is explicitly out of scope for
   this pass, so no export used only by Android can be removed. Nothing further

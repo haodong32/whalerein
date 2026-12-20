@@ -211,6 +211,47 @@ func TestSubmitPublishesReceiptForTheOwnDeviceLane(t *testing.T) {
 	}
 }
 
+func TestSubmitRejectsADedupedReceiptUnderANewRequestIdentity(t *testing.T) {
+	reqs := &fakeRequests{receipt: &whalereinv1.RequestReceipt{
+		RequestId: "req-old",
+		CommandId: "cmd-1",
+		Status:    whalereinv1.OnlineStatus_succeeded,
+	}}
+	pub := &fakePublisher{}
+	service := newService(t, &fakeAuth{}, reqs, nil, pub)
+	request := validCommand()
+	request.RequestId = "req-new"
+
+	service.Submit(context.Background(), commandMessage(t, testDevice, request))
+
+	if reqs.submits != 1 || len(pub.receipts) != 1 {
+		t.Fatalf("submits=%d receipts=%d", reqs.submits, len(pub.receipts))
+	}
+	if pub.receipts[0].GetRequestId() != "req-new" ||
+		pub.receipts[0].GetCommandId() != "cmd-1" ||
+		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
+		t.Fatalf("receipt body = %+v", pub.receipts[0])
+	}
+}
+
+func TestSubmitReturnsTheDurableReceiptForTheSameRequestIdentity(t *testing.T) {
+	reqs := &fakeRequests{receipt: &whalereinv1.RequestReceipt{
+		RequestId: testReq,
+		CommandId: "cmd-1",
+		Status:    whalereinv1.OnlineStatus_succeeded,
+	}}
+	pub := &fakePublisher{}
+	service := newService(t, &fakeAuth{}, reqs, nil, pub)
+
+	service.Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+
+	if len(pub.receipts) != 1 ||
+		pub.receipts[0].GetRequestId() != testReq ||
+		pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_succeeded {
+		t.Fatalf("receipt = %+v", pub.receipts)
+	}
+}
+
 func TestSubmitRejectsForeignPublisherWithoutReply(t *testing.T) {
 	authn := &fakeAuth{}
 	reqs := &fakeRequests{}
