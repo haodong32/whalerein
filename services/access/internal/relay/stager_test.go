@@ -399,9 +399,13 @@ func TestStagerCheckRejectsInvalidReferencesAndExpiredObjects(t *testing.T) {
 		t.Fatalf("foreign owner = %v", err)
 	}
 	reference.OwnerNodeId = "node-1"
-	state.object = store.PayloadObject{State: store.PayloadReserved}
+	state.object = store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_700_000_100_000)}
 	if err := service.CheckPayload(context.Background(), reference, scope); !errors.Is(err, payload.ErrNotReady) {
 		t.Fatalf("reserved object = %v, want ErrNotReady", err)
+	}
+	state.object = store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_699_999_999_000)}
+	if err := service.CheckPayload(context.Background(), reference, scope); !errors.Is(err, payload.ErrExpired) {
+		t.Fatalf("expired reservation = %v, want ErrExpired", err)
 	}
 	state.object = store.PayloadObject{
 		State: store.PayloadReady, ExpiresAt: time.UnixMilli(1_700_000_100_000),
@@ -419,10 +423,11 @@ func TestStagerCheckRejectsInvalidReferencesAndExpiredObjects(t *testing.T) {
 // A reference check is the gate before admission, forwarding and notice
 // publication. It must report the same lifecycle outcomes as the payload and
 // relay-object paths: a still-reserved upload is "not ready" (retryable),
-// while a ready object past its expiry or a missing object is a permanent
-// expired/not-found outcome. The relay HTTP contract maps an incomplete
-// upload to 409 conflict and a fixed expiry to 410 expired, never to one
-// another; a caller cannot decide whether to retry from a single ErrExpired.
+// while an object past its expiry -- ready or still reserved -- or a missing
+// object is a permanent expired/not-found outcome. The relay HTTP contract
+// maps an incomplete upload to 409 conflict and a fixed expiry to 410 expired,
+// never to one another; a caller cannot decide whether to retry from a single
+// ErrExpired.
 func TestStagerCheckPayloadDistinguishesNotReadyReadyExpiredAndMissing(t *testing.T) {
 	service, state, _ := stagerFixture(t)
 	scope := store.PayloadCheckScope{Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT}
@@ -437,7 +442,8 @@ func TestStagerCheckPayloadDistinguishesNotReadyReadyExpiredAndMissing(t *testin
 		store  error
 		want   error
 	}{
-		{"reserved upload", store.PayloadObject{State: store.PayloadReserved}, nil, payload.ErrNotReady},
+		{"live reserved upload", store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_700_000_100_000)}, nil, payload.ErrNotReady},
+		{"reserved upload past retention", store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_699_999_999_000)}, nil, payload.ErrExpired},
 		{"ready but elapsed", store.PayloadObject{State: store.PayloadReady, ExpiresAt: time.UnixMilli(1_699_999_999_000)}, nil, payload.ErrExpired},
 		{"expired state", store.PayloadObject{State: store.PayloadExpired}, nil, payload.ErrExpired},
 		{"deleted state", store.PayloadObject{State: store.PayloadDeleted}, nil, payload.ErrExpired},

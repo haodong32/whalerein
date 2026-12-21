@@ -49,22 +49,26 @@ func TestSubmitReferencedCommandClassifiesPayloadOutcomes(t *testing.T) {
 
 // A referenced command admitted while WebSocket presence was not yet known and
 // forwarded later must settle with the error code matching what happened to
-// its ciphertext. A Host rejection carrying retryable `unavailable` for a
-// permanently gone object makes the client retry a command that can never be
-// forwarded; the typed codes let it re-upload (expired), report absence
-// (not_found) or reject bad input (invalid_argument).
+// its ciphertext. A deterministic inaccessible-reference fact -- expired,
+// missing, malformed or forbidden -- is terminal rejected with the typed code
+// so the client re-uploads (expired), reports absence (not_found) or rejects
+// bad input (invalid_argument). A transient store/payload outage is not proof
+// that the reference is unreadable: it must defer through the bounded publish
+// retries and record the unconfirmed `unknown` only when that budget is
+// exhausted, instead of terminalizing the first attempt as rejected.
 func TestForwardDueReferencedPreflightClassifiesPayloadOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		payloadErr error
 		want       whalereinv1.ErrorCode
+		transient  bool
 	}{
-		{"expired object", payload.ErrExpired, whalereinv1.ErrorCode_expired},
-		{"missing object", payload.ErrNotFound, whalereinv1.ErrorCode_not_found},
-		{"not ready object", payload.ErrNotReady, whalereinv1.ErrorCode_unavailable},
-		{"invalid reference", payload.ErrInvalid, whalereinv1.ErrorCode_invalid_argument},
-		{"forbidden scope", payload.ErrForbidden, whalereinv1.ErrorCode_forbidden},
-		{"unclassified failure", errors.New("store down"), whalereinv1.ErrorCode_unavailable},
+		{"expired object", payload.ErrExpired, whalereinv1.ErrorCode_expired, false},
+		{"missing object", payload.ErrNotFound, whalereinv1.ErrorCode_not_found, false},
+		{"invalid reference", payload.ErrInvalid, whalereinv1.ErrorCode_invalid_argument, false},
+		{"forbidden scope", payload.ErrForbidden, whalereinv1.ErrorCode_forbidden, false},
+		{"not ready object", payload.ErrNotReady, 0, true},
+		{"unclassified failure", errors.New("store down"), 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -103,6 +107,43 @@ func TestForwardDueReferencedPreflightClassifiesPayloadOutcomes(t *testing.T) {
 			stored, err := data.GetRequest(ctx, row.RequestID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.transient {
+				// The first claim is deferred, not finalized: the row keeps
+				// its received status and stays pending another attempt.
+				if stored.Status != whalereinv1.OnlineStatus_received ||
+					stored.ForwardState != store.ForwardPending || stored.ForwardAttempts != 1 {
+					t.Fatalf("transient preflight outcome = status:%s state:%q attempts:%d, want received/pending attempt 1",
+						store.StatusName(stored.Status), stored.ForwardState, stored.ForwardAttempts)
+				}
+				// Keep the client waiting through the bounded retries.
+				if renewed, err := data.RenewClientLease(ctx, "d1", row.RequestID, time.Hour); err != nil || !renewed {
+					t.Fatalf("renew client lease: renewed=%v err=%v", renewed, err)
+				}
+				for attempt := 2; attempt <= service.cfg.MaxAttempts; attempt++ {
+					current = current.Add(service.cfg.RetryInterval + time.Second)
+					if err := service.ForwardDue(ctx); err != nil {
+						t.Fatal(err)
+					}
+					stored, err = data.GetRequest(ctx, row.RequestID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if stored.ForwardAttempts != attempt {
+						t.Fatalf("attempt = %d, want %d", stored.ForwardAttempts, attempt)
+					}
+				}
+				// The exhausted budget records the unconfirmed outcome
+				// instead of a terminal rejected fact the outage never proved.
+				if stored.Status != whalereinv1.OnlineStatus_unknown ||
+					stored.ErrorCode != whalereinv1.ErrorCode_unavailable {
+					t.Fatalf("exhausted transient preflight = status:%s code:%s, want unknown/unavailable",
+						store.StatusName(stored.Status), stored.ErrorCode)
+				}
+				if len(relay.published) != 0 {
+					t.Fatalf("transiently unreadable referenced command was forwarded: %d", len(relay.published))
+				}
+				return
 			}
 			if stored.Status != whalereinv1.OnlineStatus_rejected || stored.ErrorCode != tc.want {
 				t.Fatalf("preflight outcome = status:%s code:%s, want rejected/%s",
