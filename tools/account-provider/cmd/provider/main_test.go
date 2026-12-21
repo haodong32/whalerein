@@ -216,7 +216,7 @@ func TestIssuanceHonoursExplicitIdentifiersAndTimes(t *testing.T) {
 	body := `{"purpose":"device_pairing","workspaceId":"ws-fixture-1","authorizationId":"auth-fixed",` +
 		`"hostId":"host-1","deviceId":"device-1","operationId":"op-fixed",` +
 		`"issuedAtUnixMs":1700000000000,"expiresAtUnixMs":1700000060000,` +
-		`"hostPubkeys":["not-base64!!"],"devicePubkeys":[]}`
+		`"hostPubkeys":["` + base64.RawURLEncoding.EncodeToString([]byte("host-signing")) + `"],"devicePubkeys":[]}`
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/fixture/authorizations", strings.NewReader(body)))
 	if recorder.Code != http.StatusCreated {
@@ -238,6 +238,40 @@ func TestIssuanceHonoursExplicitIdentifiersAndTimes(t *testing.T) {
 	if parsed.Authorization.IssuedAtUnixMS != 1_700_000_000_000 ||
 		parsed.Authorization.ExpiresAtUnixMS != 1_700_000_060_000 {
 		t.Fatalf("explicit timestamps ignored: %+v", parsed.Authorization)
+	}
+}
+
+func TestIssuanceRejectsMalformedKeyMaterial(t *testing.T) {
+	_, handler := newTestProvider(t)
+	for name, body := range map[string]string{
+		"malformed host key": `{"purpose":"device_pairing","workspaceId":"ws-fixture-1",` +
+			`"hostPubkeys":["not-base64!!"]}`,
+		"malformed device key": `{"purpose":"device_pairing","workspaceId":"ws-fixture-1",` +
+			`"devicePubkeys":["%%%"]}`,
+		"padded host key": `{"purpose":"device_pairing","workspaceId":"ws-fixture-1",` +
+			`"hostPubkeys":["YQ=="]}`,
+		"non-canonical host key": `{"purpose":"device_pairing","workspaceId":"ws-fixture-1",` +
+			`"hostPubkeys":["YR"]}`,
+		"non-canonical session proof key": `{"purpose":"device_pairing","workspaceId":"ws-fixture-1",` +
+			`"sessionProofPublicKey":"YR"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(
+				recorder,
+				httptest.NewRequest(http.MethodPost, "/fixture/authorizations", strings.NewReader(body)),
+			)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for malformed key material, got %d: %s", recorder.Code, recorder.Body.String())
+			}
+			var parsed map[string]string
+			if err := json.Unmarshal(recorder.Body.Bytes(), &parsed); err != nil {
+				t.Fatal(err)
+			}
+			if parsed["code"] != "invalid_argument" {
+				t.Fatalf("expected invalid_argument, got %+v", parsed)
+			}
+		})
 	}
 }
 
