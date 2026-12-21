@@ -30,7 +30,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          lfs: ${{ matrix.kind == 'node' || matrix.kind == 'rust' }}
+        env:
+          # The ~30 MB snapshot baselines are only needed by the dedicated
+          # snapshot lane, so never smudge them on checkout.
+          GIT_LFS_SKIP_SMUDGE: '1'
+      - name: Fetch LFS assets except snapshot baselines
+        if: matrix.kind == 'node' || matrix.kind == 'rust'
+        run: |
+          set -euo pipefail
+          git lfs pull --exclude="apps/ios/WhaleReinSnapshotTests/__Snapshots__/**"
       - name: Select affected projects
         id: selection
         env:

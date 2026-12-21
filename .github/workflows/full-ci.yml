@@ -116,8 +116,15 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          lfs: ${{ matrix.kind == 'node' || matrix.kind == 'rust' }}
+        env:
+          # Snapshot baselines stay on the LFS server for the dedicated
+          # snapshot lane and are excluded from the fetch below.
+          GIT_LFS_SKIP_SMUDGE: '1'
+      - name: Fetch LFS assets except snapshot baselines
+        if: matrix.kind == 'node' || matrix.kind == 'rust'
+        run: |
+          set -euo pipefail
+          git lfs pull --exclude="apps/ios/WhaleReinSnapshotTests/__Snapshots__/**"
 
       - name: Set up Go
         if: matrix.kind == 'go' || matrix.kind == 'node'
@@ -557,8 +564,13 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          lfs: true
+        env:
+          # Native checks compile the desktop icons, not the snapshot baselines.
+          GIT_LFS_SKIP_SMUDGE: '1'
+      - name: Fetch LFS assets except snapshot baselines
+        run: |
+          set -euo pipefail
+          git lfs pull --exclude="apps/ios/WhaleReinSnapshotTests/__Snapshots__/**"
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3

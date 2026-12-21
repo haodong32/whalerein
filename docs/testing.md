@@ -115,8 +115,10 @@ builds still run there, while only the listed platforms run tests and coverage.
   `.local-docs/snapshots/index.html` (view it directly via `file://`, or use
   `./repo report snapshots [--bundle-images]` to regenerate it). Golden PNGs live
   under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` and are tracked by Git
-  LFS (`lfs: true` on CI checkout). CI keeps this lane as a separate
-  **non-blocking** job until the baselines stabilise. See
+  LFS. To keep the baselines off ordinary jobs, CI checkouts skip LFS smudging
+  and fetch only the small assets each lane builds (`git lfs pull --include=...`);
+  only the snapshot lane needs the ~30 MB of reference PNGs. CI keeps this lane
+  as a separate **non-blocking** job until the baselines stabilise. See
   [tools/repo/README.md](../tools/repo/README.md#snapshot-tests).
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing

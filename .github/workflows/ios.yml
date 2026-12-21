@@ -116,8 +116,14 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          lfs: true
+        env:
+          # The app icon assets are required to build; the snapshot baselines
+          # are only fetched by the dedicated snapshot lane.
+          GIT_LFS_SKIP_SMUDGE: '1'
+      - name: Fetch LFS assets except snapshot baselines
+        run: |
+          set -euo pipefail
+          git lfs pull --exclude="apps/ios/WhaleReinSnapshotTests/__Snapshots__/**"
 
       - name: Verify the Xcode version
         run: |
@@ -356,8 +362,14 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          lfs: true
+        env:
+          # The app icon assets are required to build; the snapshot baselines
+          # are only fetched by the dedicated snapshot lane.
+          GIT_LFS_SKIP_SMUDGE: '1'
+      - name: Fetch LFS assets except snapshot baselines
+        run: |
+          set -euo pipefail
+          git lfs pull --exclude="apps/ios/WhaleReinSnapshotTests/__Snapshots__/**"
 
       - name: Verify the Xcode version
         run: xcodebuild -version

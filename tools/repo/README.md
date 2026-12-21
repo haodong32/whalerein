@@ -560,7 +560,9 @@ RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --simulator SIMULATOR_UDID   # full 
   identical files are deduplicated by content hash. It is mutually exclusive
   with `--bundle-images`.
 - Golden PNGs under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/**/*.png` are
-  tracked by Git LFS; CI checkouts must enable `lfs: true`. CI runs this lane as
+  tracked by Git LFS. Ordinary CI jobs skip LFS smudging and pull only the small
+  build assets they need, so the snapshot baselines are fetched only by the
+  snapshot lane. CI runs this lane as
   a separate non-blocking job until the baselines are stable.
 - The gallery source is `reports/snapshot_html.py` plus
   `templates/snapshot-report.html`; tests use a temporary fixture tree and never
