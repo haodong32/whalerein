@@ -713,9 +713,10 @@ fn unobservable_interrupt_hint(command: &Command) -> String {
         Command::Forget { .. } => {
             "Inspect the local device state with `whalerein status`; local keys may be partially removed. Pair again or forget --local-only as appropriate.".to_owned()
         }
-        Command::QuestionCancel { .. } => {
-            "Inspect the question state with `whalerein session question list <session-id>` and retry the cancellation only if it is still pending.".to_owned()
-        }
+        Command::QuestionCancel { session, .. } => format!(
+            "Inspect the question state with `whalerein session question list {}` and retry the cancellation only if it is still pending.",
+            crate::output::sanitize_field(session),
+        ),
         Command::Recover { request } => format!(
             "Inspect retained operations with `whalerein operation list`, then retry `whalerein operation recover {}`; the original operation may already have executed.",
             crate::output::sanitize_field(request),
@@ -924,7 +925,11 @@ mod tests {
         let message = value["error"]["message"].as_str().unwrap();
         assert!(!message.contains("Nothing was sent"), "{message}");
         assert!(message.contains("Do not resend"), "{message}");
-        assert!(message.contains("session question list"), "{message}");
+        assert!(
+            message.contains("session question list session-1"),
+            "the guidance must name the actual session: {message}"
+        );
+        assert!(!message.contains("<session-id>"), "{message}");
         assert!(message.contains("only if it is still pending"), "{message}");
     }
 
