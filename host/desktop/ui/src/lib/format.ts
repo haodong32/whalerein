@@ -304,8 +304,10 @@ export function formatUptime(seconds: number | null): string {
 }
 
 const PLAIN_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bDSH plugins\b/gi, 'DSH support packages'],
   [/\bDSH plugin\b/gi, 'DSH support'],
-  [/\bplugins?\b/gi, 'support'],
+  [/\bplugins\b/gi, 'support packages'],
+  [/\bplugin\b/gi, 'support'],
   [/\battach(?:ed|ment|ing|es)?\b/gi, 'connect'],
   [/\binstall(?:ed|ing|s)?\b/gi, 'set up'],
   [/\bsources?\b/gi, 'agents'],

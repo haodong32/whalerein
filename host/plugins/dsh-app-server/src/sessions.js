@@ -144,10 +144,14 @@ export function createSessions(ctx, {
     let offset = 0
     if (params.cursor !== undefined) {
       const [kind, expected, start] = readCursor(params.cursor)
-      if (kind !== 'list' || !Number.isSafeInteger(start) || start < 0 || start >= visible.length) {
+      if (kind !== 'list' || !Number.isSafeInteger(start) || start < 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid list cursor')
       }
+      // A structurally valid cursor from an older inventory is a stale target
+      // even when the inventory shrank past its position: report the change so
+      // the caller restarts pagination instead of treating it as a bad cursor.
       if (inventory !== expected) throw rpcError(ERROR.GUARD_MISMATCH, 'session inventory changed')
+      if (start >= visible.length) throw rpcError(ERROR.INVALID_PARAMS, 'invalid list cursor')
       offset = start
     }
     const window = visible.slice(offset, offset + limit)
@@ -183,20 +187,25 @@ export function createSessions(ctx, {
     }
     // Classify missing placement before calling create. The same native
     // errors can occur inside attachment or preset setup after a write.
-    const workspaces = ctx.get?.('workspaceRegistry')
-    const workspace = request.workspaceId === undefined ? undefined : workspaces?.get?.(request.workspaceId)
-    if (request.workspaceId !== undefined && typeof workspaces?.get === 'function' && !workspace) {
-      throw rpcError(ERROR.CREATE_WORKSPACE_NOT_FOUND, 'requested workspace not found')
+    let workspace
+    if (request.workspaceId !== undefined) {
+      const workspaces = optionalService(ctx, 'workspaceRegistry')
+      workspace = workspaces?.get?.(request.workspaceId)
+      if (typeof workspaces?.get === 'function' && !workspace) {
+        throw rpcError(ERROR.CREATE_WORKSPACE_NOT_FOUND, 'requested workspace not found')
+      }
     }
-    const presets = ctx.get?.('agentPresets')
-    if (request.agentPreset !== undefined && typeof presets?.resolve === 'function') {
-      try {
-        await presets.resolve(request.agentPreset)
-      } catch (error) {
-        if (error?.code === 'agent-preset/not-found') {
-          throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'requested agent preset not found')
+    if (request.agentPreset !== undefined) {
+      const presets = optionalService(ctx, 'agentPresets')
+      if (typeof presets?.resolve === 'function') {
+        try {
+          await presets.resolve(request.agentPreset)
+        } catch (error) {
+          if (error?.code === 'agent-preset/not-found') {
+            throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'requested agent preset not found')
+          }
+          throw error
         }
-        throw error
       }
     }
     // The controller only returns the chosen identity. Probe the inventory for
@@ -222,7 +231,14 @@ export function createSessions(ctx, {
   bind('session.fork', ['fork'], async params => {
     const sessionId = sessionIdOf(params)
     const atSeq = optionalNumber(params.at_seq, 'at_seq')
-    const workspace = ctx.get?.('workspaceRegistry')?.list?.().find(row => row.sessionIds.includes(sessionId))
+    let workspace
+    try {
+      workspace = optionalService(ctx, 'workspaceRegistry')?.list?.()
+        .find(row => row.sessionIds.includes(sessionId))
+    } catch {
+      // Workspace attachment is best-effort; an unreadable registry cannot
+      // prove the fork placement invalid or block the native fork.
+    }
     return lifecycle.run(workspace, async () => {
       const value = await controller.fork({ sessionId, atSeq })
       return { session_id: value.sessionId, parent_session_id: sessionId }

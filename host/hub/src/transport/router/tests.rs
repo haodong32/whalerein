@@ -642,6 +642,49 @@ async fn query_host_with_command(
     router.handle(request).await.unwrap()
 }
 
+/// Send one durable COMMAND request (`RequestKind::Command`) with an explicit
+/// operation id, matching what Access forwards for a Device command.
+async fn command_host_with_id(
+    router: &HostRouter,
+    device: &mut Device,
+    request_id: &str,
+    command_id: &str,
+    payload: RequestPayload,
+) -> HostResult {
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = request_aad(&RequestAad {
+        request_id,
+        host_id: "host-1",
+        device_id: &device.id,
+        kind: RequestKind::Command,
+        command_id,
+        expires_at_unix_ms: expires,
+    });
+    let frame = device.seal(&aad, &payload);
+    let mut request = request(
+        request_id,
+        RequestKind::Command,
+        device,
+        frame.encode_to_vec(),
+    );
+    request.command_id = command_id.to_string();
+    request.expires_at_unix_ms = expires;
+    router.handle(request).await.unwrap()
+}
+
+fn send_command_payload(session: &str) -> RequestPayload {
+    RequestPayload {
+        payload: Some(request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: session.to_string(),
+                text: "hello".into(),
+                delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                ..Default::default()
+            },
+        )),
+    }
+}
+
 async fn query_with_command(
     router: &HostRouter,
     device: &mut Device,
@@ -2117,6 +2160,248 @@ async fn a_duplicate_command_while_admitted_reports_explicit_in_progress() {
     held.release();
     let first = dispatch.await.unwrap().unwrap();
     assert_eq!(first.state, crate::ReceiptState::Confirmed);
+}
+
+/// After a Host reconnect its connection-scoped channels are cleared. A
+/// command retry arriving before the Device channel is reinstalled is a
+/// pre-dispatch transport condition: it reports the structured retryable
+/// `channel_replaced` class instead of a terminal Unauthorized rejection.
+#[tokio::test]
+async fn a_missing_channel_command_after_reconnect_is_a_retryable_predispatch_outcome() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    router.reset_connection();
+    let result = command_host_with_id(
+        &router,
+        &mut device,
+        "q-reconnect-command",
+        "c-reconnect-command",
+        send_command_payload("0123456789abcdef0123456789abcdef"),
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32,
+        "{result:?}"
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::ChannelReplaced as i32,
+        "{result:?}"
+    );
+    assert_eq!(
+        result.error_message, "channel is not installed",
+        "{result:?}"
+    );
+
+    // A query on the same lost channel keeps its existing wire class; only the
+    // durable command path is ambiguous after a reconnect.
+    let query = query_host(
+        &router,
+        &mut device,
+        "q-reconnect-query",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    assert_eq!(
+        query.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32,
+        "{query:?}"
+    );
+}
+
+/// A missing-channel command retry whose journal entry is still Admitted keeps
+/// the documented duplicate answer: explicit in-progress (`host_accepted`).
+#[tokio::test]
+async fn a_missing_channel_command_with_an_admitted_journal_reports_in_progress() {
+    let (hub, router, mut device) = fixture().await;
+    let held = crate::Gate::new();
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send()
+    .with_execute_gate(held.clone());
+    let _ = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let operation = crate::RoutedOperation {
+        operation_id: "missing-channel-admitted".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(
+            crate::PublicSessionId::from_hex(session.clone()).unwrap(),
+        ),
+        kind: crate::OperationKind::Send,
+        payload: crate::OperationPayload::Deliver {
+            text: "hello".into(),
+            images: Vec::new(),
+            mode: crate::DeliveryMode::StartIfIdle,
+        },
+        deadline_ms: 30_000,
+    };
+    let owner = DeviceId::parse(PHONE).unwrap();
+    let dispatch = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.dispatch(&owner, operation).await }
+    });
+    held.wait_entered().await;
+    router.reset_connection();
+
+    let duplicate = command_host_with_id(
+        &router,
+        &mut device,
+        "q-missing-channel-admitted",
+        "missing-channel-admitted",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        whalerein_proto::OnlineStatus::HostAccepted as i32,
+        "{duplicate:?}"
+    );
+    assert_eq!(
+        duplicate.error_code,
+        whalerein_proto::ErrorCode::Conflict as i32,
+        "{duplicate:?}"
+    );
+    assert_eq!(
+        duplicate.error_message, "operation is still in progress",
+        "{duplicate:?}"
+    );
+
+    held.release();
+    let first = dispatch.await.unwrap().unwrap();
+    assert_eq!(first.state, crate::ReceiptState::Confirmed);
+}
+
+/// The durable journal proves the command already completed; a missing-channel
+/// retry returns the retryable pre-dispatch class and never re-executes it.
+#[tokio::test]
+async fn a_missing_channel_command_retry_does_not_replay_a_confirmed_journal_entry() {
+    let (hub, router, mut device) = fixture().await;
+    let source = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first = command_host_with_id(
+        &router,
+        &mut device,
+        "q-confirmed-retry-original",
+        "confirmed-retry",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{first:?}"
+    );
+    assert_eq!(source.execute_count("reg-a"), 1);
+
+    router.reset_connection();
+    let retry = command_host_with_id(
+        &router,
+        &mut device,
+        "q-confirmed-retry-again",
+        "confirmed-retry",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        retry.status,
+        whalerein_proto::OnlineStatus::Rejected as i32,
+        "{retry:?}"
+    );
+    assert_eq!(
+        retry.error_code,
+        whalerein_proto::ErrorCode::ChannelReplaced as i32,
+        "{retry:?}"
+    );
+    assert_eq!(retry.error_message, "channel is not installed", "{retry:?}");
+    assert_eq!(
+        source.execute_count("reg-a"),
+        1,
+        "a missing-channel retry must not execute the confirmed command again"
+    );
+}
+
+/// A journal entry already marked Unknown keeps its documented duplicate
+/// answer (outer unknown + unavailable) even when the channel is missing.
+#[tokio::test]
+async fn a_missing_channel_command_with_an_unknown_journal_reports_unknown() {
+    let (hub, router, mut device) = fixture().await;
+    let spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "reg-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-1", "One", true, true, None,
+    ))
+    .with_send()
+    .disconnect_after_admit();
+    let source = attach_spec(&hub, spec).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first = command_host_with_id(
+        &router,
+        &mut device,
+        "q-unknown-retry-original",
+        "unknown-retry",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "{first:?}"
+    );
+    assert_eq!(
+        first.error_code,
+        whalerein_proto::ErrorCode::Unavailable as i32,
+        "{first:?}"
+    );
+    assert_eq!(source.execute_count("reg-a"), 1);
+
+    router.reset_connection();
+    let retry = command_host_with_id(
+        &router,
+        &mut device,
+        "q-unknown-retry-again",
+        "unknown-retry",
+        send_command_payload(&session),
+    )
+    .await;
+    assert_eq!(
+        retry.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "{retry:?}"
+    );
+    assert_eq!(
+        retry.error_code,
+        whalerein_proto::ErrorCode::Unavailable as i32,
+        "{retry:?}"
+    );
+    assert_eq!(
+        retry.error_message, "operation outcome is uncertain",
+        "{retry:?}"
+    );
+    assert_eq!(
+        source.execute_count("reg-a"),
+        1,
+        "the unknown journal duplicate must not re-execute"
+    );
 }
 
 #[test]
@@ -5642,6 +5927,69 @@ async fn approvals_are_listed_and_typed() {
     );
 }
 
+/// A definite source refusal keeps its wire class instead of collapsing into
+/// an internal failure; transient transport failures stay retryable internal.
+#[tokio::test]
+async fn approval_list_preserves_definite_source_classes() {
+    type ApprovalFailureCase = (fn() -> crate::AdapterError, ErrorCode, &'static str);
+    let cases: [ApprovalFailureCase; 3] = [
+        (
+            || crate::AdapterError::ResponseTooLarge,
+            ErrorCode::PayloadTooLarge,
+            "source response exceeds the transport budget",
+        ),
+        (
+            || crate::AdapterError::Unsupported,
+            ErrorCode::UnsupportedCapability,
+            "unsupported",
+        ),
+        (
+            || crate::AdapterError::Transport("socket closed".into()),
+            ErrorCode::Internal,
+            "approval list failed (transport)",
+        ),
+    ];
+    for (index, (error, expected_code, expected_detail)) in cases.into_iter().enumerate() {
+        let (hub, router, mut device) = fixture().await;
+        let spec = shared_spec("reg-a")
+            .with_approval(crate::ApprovalRequest {
+                native_id: "approval-error".into(),
+                session: crate::NativeSessionId("native-1".into()),
+                turn: None,
+                tool_name: "shell".into(),
+                call_id: "call-error".into(),
+                reason: "run".into(),
+                version: 1,
+                expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+                native_guard: "guard-error".into(),
+            })
+            .with_approval_list_error(error);
+        let _ = attach_spec(&hub, spec).await;
+        establish(&router, &mut device).await;
+        let result = query_host(
+            &router,
+            &mut device,
+            &format!("q-approval-error-{index}"),
+            RequestPayload {
+                payload: Some(request_payload::Payload::ListApprovals(
+                    whalerein_proto::ListApprovals {
+                        session_id: String::new(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert_eq!(
+            result.error_code, expected_code as i32,
+            "case {index}: {result:?}"
+        );
+        assert!(
+            result.error_message.ends_with(expected_detail),
+            "case {index}: {result:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn question_interest_gets_a_descriptor_and_a_complete_empty_page() {
     let (hub, router, mut device) = fixture().await;
@@ -5824,6 +6172,111 @@ async fn serve_relay_bytes(bytes: Vec<u8>) -> (String, tokio::task::JoinHandle<(
     (format!("http://{address}"), handle)
 }
 
+/// Answer a raw object request with headers only, advertising a declared body
+/// length that is larger than the Host's legacy-reference cap.
+async fn serve_relay_headers_only(content_length: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 8192];
+        let _ = stream.read(&mut buffer).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {content_length}\r\nconnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    (format!("http://{address}"), handle)
+}
+
+/// Serve one S3 access-http style exchange: the object route answers with a
+/// download plan and the provider route answers with the payload bytes.
+async fn serve_relay_plan(
+    payload: Vec<u8>,
+    owner: &str,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = serde_json::json!({
+        "url": format!("http://{address}/provider/object"),
+        "headers": [{"name": "x-plan-header", "value": "plan-value"}],
+        "expiresAtUnixMs": (crate::util::now_unix_ms() + 60_000).to_string(),
+        "ciphertextBytes": payload.len().to_string(),
+        "sha256": base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&payload)),
+        "ownerNodeId": owner,
+    })
+    .to_string();
+    let handle = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let mut read = 0;
+            loop {
+                let count = stream.read(&mut buffer[read..]).await.unwrap();
+                read += count;
+                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let (content_type, body) = if index == 0 {
+                ("application/json", plan.clone().into_bytes())
+            } else {
+                ("application/octet-stream", payload.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn referenced_body_fetches_an_s3_download_plan() {
+    use sha2::{Digest, Sha256};
+    let (_hub, router, device) = fixture().await;
+    let payload = vec![9u8; 32];
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        owner_node_id: "access-node-1".into(),
+        ciphertext_bytes: payload.len() as u64,
+        sha256: Sha256::digest(&payload).to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        purpose: whalerein_proto::PayloadPurpose::Request as i32,
+    };
+    let (url, server) = serve_relay_plan(payload, "access-node-1").await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut referenced = request("ref-plan-fetch", RequestKind::Query, &device, Vec::new());
+    referenced.body_reference = Some(reference);
+    let result = router.handle(referenced).await.unwrap();
+    // The plan was followed and its bytes matched the reference, so the body
+    // reached request authentication. A plan returned as ciphertext would have
+    // failed the length/digest check with InvalidArgument.
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("plan server completes")
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]
+        .to_ascii_lowercase()
+        .contains("x-plan-header: plan-value"));
+}
+
 #[tokio::test]
 async fn referenced_bodies_are_fetched_and_verified() {
     use sha2::{Digest, Sha256};
@@ -5912,6 +6365,35 @@ async fn referenced_bodies_are_fetched_and_verified() {
         whalerein_proto::ErrorCode::Unauthorized as i32
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_legacy_referenced_body_over_the_host_cap_is_invalid_argument() {
+    let (_hub, router, device) = fixture().await;
+    let (url, server) =
+        serve_relay_headers_only(crate::transport::access::MAX_LEGACY_REFERENCED_BODY_BYTES + 1)
+            .await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ..Default::default()
+    };
+    let mut referenced = request(
+        "ref-legacy-oversize",
+        RequestKind::Query,
+        &device,
+        Vec::new(),
+    );
+    referenced.body_reference = Some(reference);
+    let result = router.handle(referenced).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("headers-only server completes")
+        .unwrap();
 }
 
 #[tokio::test]

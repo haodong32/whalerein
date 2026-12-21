@@ -10,7 +10,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use whalerein_adapter_jsonrpc::{
     read_line, FrameError, PendingRequests, RegisterError, RequestIds,
 };
-use whalerein_hub::AdapterError;
+use whalerein_hub::{AdapterError, RejectCode};
 
 use crate::protocol::{Initialize, Notification, RpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION};
 
@@ -38,14 +38,29 @@ pub(crate) enum RpcFailure {
 impl From<RpcFailure> for AdapterError {
     fn from(error: RpcFailure) -> Self {
         match &error {
-            RpcFailure::Remote(remote) if matches!(remote.code, -32001 | -32601) => {
-                Self::Unsupported
-            }
-            RpcFailure::Remote(remote) if remote.code == -32014 => Self::Unauthorized,
-            RpcFailure::Remote(remote) if remote.code == -32015 => Self::ResponseTooLarge,
-            RpcFailure::Remote(remote) if remote.code == -32016 => Self::CreateWorkspaceNotFound,
-            RpcFailure::Remote(remote) if remote.code == -32017 => Self::CreatePresetNotFound,
-            RpcFailure::Remote(_) | RpcFailure::FrameLimit => Self::Protocol(error.to_string()),
+            // Read, observe and control calls share this conversion. The App
+            // Server's application-level rejections are definite outcomes and
+            // keep the same classification `command_error` gives commands, so
+            // Hub can answer with the matching wire code instead of treating a
+            // deterministic refusal as an uncertain protocol failure.
+            RpcFailure::Remote(remote) => match remote.code {
+                -32001 | -32601 => Self::Unsupported,
+                -32002 => Self::Rejected(RejectCode::NotFound),
+                -32003 => Self::Rejected(RejectCode::Conflict),
+                -32004 => Self::Rejected(RejectCode::Expired),
+                -32005 | -32010 => Self::Rejected(RejectCode::StaleTarget),
+                -32011 => Self::Rejected(RejectCode::ProtocolMismatch),
+                -32600 | -32602 => Self::Rejected(RejectCode::InvalidRequest),
+                -32014 => Self::Unauthorized,
+                -32015 => Self::ResponseTooLarge,
+                -32016 => Self::CreateWorkspaceNotFound,
+                -32017 => Self::CreatePresetNotFound,
+                // Codes that may follow a native mutation, or that name no
+                // definite native rejection, stay uncertain for non-command
+                // callers as well.
+                _ => Self::Protocol(error.to_string()),
+            },
+            RpcFailure::FrameLimit => Self::Protocol(error.to_string()),
             RpcFailure::Blocked => Self::AttachmentRejected(error.to_string()),
             _ => Self::Transport(error.to_string()),
         }

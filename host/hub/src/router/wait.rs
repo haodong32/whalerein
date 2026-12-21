@@ -119,11 +119,137 @@ impl WaitTarget {
     }
 }
 
-fn wait_error(error: AdapterError) -> HubError {
+pub(crate) fn wait_error(error: AdapterError) -> HubError {
     match error {
-        AdapterError::Unsupported => HubError::Unsupported,
+        AdapterError::Unsupported | AdapterError::Rejected(RejectCode::Unsupported) => {
+            HubError::Unsupported
+        }
         AdapterError::Unauthorized => HubError::SourceUnauthorized,
-        AdapterError::ResponseTooLarge => HubError::SourceResponseTooLarge,
+        AdapterError::ResponseTooLarge | AdapterError::Rejected(RejectCode::PayloadTooLarge) => {
+            HubError::SourceResponseTooLarge
+        }
+        AdapterError::Rejected(RejectCode::NotFound) => HubError::SessionNotFound,
+        AdapterError::Rejected(RejectCode::StaleTarget) => HubError::StaleTarget,
+        AdapterError::Rejected(RejectCode::Conflict) | AdapterError::Rejected(RejectCode::Busy) => {
+            HubError::Busy
+        }
+        AdapterError::Rejected(RejectCode::Expired) => HubError::Expired,
+        AdapterError::Rejected(RejectCode::ScopeDenied) => HubError::ScopeDenied,
+        AdapterError::Rejected(RejectCode::InvalidRequest) => {
+            HubError::InvalidRequest("invalid_request".into())
+        }
+        // The RPC rejection carries no protocol numbers; expose the stable class.
+        AdapterError::Rejected(RejectCode::ProtocolMismatch) => HubError::ProtocolMismatch {
+            offered: 0,
+            expected: 0,
+        },
         _ => HubError::Adapter("source wait failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::AdapterError;
+    use crate::error::HubError;
+    use crate::transport::router::hub_error;
+    use crate::types::RejectCode;
+    use whalerein_proto::ErrorCode;
+
+    /// Wait reads preserve the adapter's definite wire class so Core can show
+    /// `not_found`/refresh for a gone Session instead of `internal`/retry, while
+    /// conflict/stale-target/expired stay retryable and infrastructure errors
+    /// remain internal.
+    #[test]
+    fn wait_start_adapter_outcomes_keep_their_wire_class() {
+        for (error, code, detail) in [
+            (
+                AdapterError::Rejected(RejectCode::NotFound),
+                ErrorCode::NotFound,
+                "session not found",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::StaleTarget),
+                ErrorCode::Conflict,
+                "stale target",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Conflict),
+                ErrorCode::Conflict,
+                "busy",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Busy),
+                ErrorCode::Conflict,
+                "busy",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Expired),
+                ErrorCode::Expired,
+                "expired",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Unsupported),
+                ErrorCode::UnsupportedCapability,
+                "unsupported",
+            ),
+            (
+                AdapterError::Unsupported,
+                ErrorCode::UnsupportedCapability,
+                "unsupported",
+            ),
+            (
+                AdapterError::Unauthorized,
+                ErrorCode::Unauthorized,
+                "source authorization failed",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::ScopeDenied),
+                ErrorCode::Forbidden,
+                "scope denied",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::PayloadTooLarge),
+                ErrorCode::PayloadTooLarge,
+                "source response exceeds the transport budget",
+            ),
+            (
+                AdapterError::ResponseTooLarge,
+                ErrorCode::PayloadTooLarge,
+                "source response exceeds the transport budget",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::InvalidRequest),
+                ErrorCode::InvalidArgument,
+                "invalid_request",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::ProtocolMismatch),
+                ErrorCode::ProtocolVersionIncompatible,
+                "protocol version incompatible",
+            ),
+        ] {
+            assert_eq!(
+                hub_error(wait_error(error)),
+                (code, detail.to_string()),
+                "wait error class"
+            );
+        }
+        for error in [
+            AdapterError::Transport("socket closed".into()),
+            AdapterError::Protocol("bad frame".into()),
+            AdapterError::Internal("boom".into()),
+            AdapterError::AttachmentRejected("attachment".into()),
+            AdapterError::CreateWorkspaceNotFound,
+            AdapterError::CreatePresetNotFound,
+            AdapterError::Rejected(RejectCode::Internal),
+        ] {
+            let mapped = wait_error(error);
+            assert!(
+                matches!(mapped, HubError::Adapter(_)),
+                "expected Adapter, got {mapped:?}"
+            );
+            assert_eq!(hub_error(mapped).0, ErrorCode::Internal);
+        }
     }
 }

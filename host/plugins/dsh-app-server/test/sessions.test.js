@@ -114,6 +114,27 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   assert.ok(summary.next_cursor)
 })
 
+test('a list cursor whose inventory shrank reports a guard mismatch', async () => {
+  const { call, rows } = makeFixture()
+  const first = await call('session.list', { limit: 1 })
+  assert.ok(first.next_cursor)
+  // The cursor was issued for a valid inventory; removing a later Session makes
+  // its position unreachable, which is an inventory change, not a malformed cursor.
+  rows.splice(1)
+  await assert.rejects(call('session.list', { limit: 1, cursor: first.next_cursor }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+
+  // A cursor that matches the current inventory but points past its end remains
+  // an invalid cursor instead of producing an empty page.
+  const { cursorFor, fingerprint } = await import('../src/session-values.js')
+  const inventory = fingerprint(rows.map(row => row.sessionId))
+  await assert.rejects(
+    call('session.list', { limit: 1, cursor: cursorFor(['list', inventory, rows.length]) }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+})
+
 test('marks sessions archived by the workspace registry in summaries and full listings', async () => {
   const { call } = makeFixture({}, { workspaceRegistry: { archivedSessionIds: ['session-other'] } })
   const first = await call('session.list', { limit: 1, summary_only: true })
@@ -234,6 +255,69 @@ test('classifies missing placement only before native create dispatch', async ()
   await assert.rejects(create({ preset: 'installed' }, client()), { code: ERROR.UNAVAILABLE })
   assert.equal(calls, 1)
   api.close()
+})
+
+test('session create tolerates uninjected optional workspace and preset services', async () => {
+  let creates = 0
+  const controller = {
+    async create() {
+      creates++
+      return { sessionId: 'created-fixture' }
+    },
+  }
+  const api = createSessions({
+    get(key) {
+      if (key === 'workspaceRegistry' || key === 'agentPresets') {
+        throw new Error(`cannot get property "${key}" without inject`)
+      }
+      return key === 'sessionController' ? controller : undefined
+    },
+  })
+  const peer = client()
+  // Optional services are only consulted for the placement they own: an
+  // injection error cannot fail a create that requested neither a workspace
+  // nor a preset.
+  assert.deepEqual(await api.methods['session.create']({ cwd: '/fixture' }, peer), {
+    session_id: 'created-fixture', disposition: 'created',
+  })
+  assert.deepEqual(await api.methods['session.create']({ workspace_id: 'workspace-1' }, peer), {
+    session_id: 'created-fixture', disposition: 'created',
+  })
+  assert.deepEqual(await api.methods['session.create']({ preset: 'installed' }, peer), {
+    session_id: 'created-fixture', disposition: 'created',
+  })
+  assert.equal(creates, 3)
+  api.close()
+})
+
+test('session fork tolerates an absent or unreadable workspace registry', async () => {
+  for (const registry of [
+    () => { throw new Error('cannot get property "workspaceRegistry" without inject') },
+    () => ({ list() { throw new Error('registry unavailable') } }),
+  ]) {
+    let forks = 0
+    const controller = {
+      async fork(request) {
+        forks++
+        assert.equal(request.sessionId, 'session-1')
+        return { sessionId: 'forked-fixture' }
+      },
+    }
+    const api = createSessions({
+      get(key) {
+        if (key === 'workspaceRegistry') return registry()
+        return key === 'sessionController' ? controller : undefined
+      },
+    })
+    // Workspace attachment is best-effort; neither an injection error nor an
+    // unreadable registry can block the native fork.
+    assert.deepEqual(
+      await api.methods['session.fork']({ session_id: 'session-1' }, client()),
+      { session_id: 'forked-fixture', parent_session_id: 'session-1' },
+    )
+    assert.equal(forks, 1)
+    api.close()
+  }
 })
 
 test('resumes a reverse projection at an exclusive position without moving its cut', async () => {

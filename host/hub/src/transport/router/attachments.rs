@@ -384,9 +384,9 @@ impl HostRouter {
         let object = uploaded.map_err(|error| {
             self.metrics.upload_failure(match error {
                 AccessError::Transport(_) => UploadFailureReason::Transport,
-                AccessError::Rejected { .. } | AccessError::InvalidBody => {
-                    UploadFailureReason::Rejected
-                }
+                AccessError::Rejected { .. }
+                | AccessError::InvalidBody
+                | AccessError::BodyTooLarge => UploadFailureReason::Rejected,
             });
             (
                 ErrorCode::Unavailable,
@@ -760,6 +760,7 @@ impl HostRouter {
             AccessError::Transport(_) => "transport",
             AccessError::Rejected { .. } => "rejected",
             AccessError::InvalidBody => "invalid body",
+            AccessError::BodyTooLarge => "body too large",
         }
     }
 

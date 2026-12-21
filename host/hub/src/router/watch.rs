@@ -14,7 +14,7 @@ use crate::types::{
 };
 
 use super::{
-    error_kind, question_digest, routed_approval, AuthorityBinding, Grant, Hub, InstanceRow,
+    question_digest, routed_approval, watch_start_error, AuthorityBinding, Grant, Hub, InstanceRow,
     RoutedEvent, RoutedQuestion, SessionRow, WatchHandle,
 };
 
@@ -139,9 +139,7 @@ impl Hub {
                 },
             )
             .await
-            .map_err(|error| {
-                HubError::Adapter(format!("watch could not start ({})", error_kind(&error)))
-            })?;
+            .map_err(watch_start_error)?;
         let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
         let authority_changes = self.authority_changes.subscribe();
         let agent_changes = self.agent_changes.subscribe();

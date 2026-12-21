@@ -322,6 +322,50 @@ test('Advanced surfaces the relay configuration error next to the relay settings
   await expect(connection.getByRole('alert')).toContainText(
     'Could not read the configured relay CA.'
   );
+  // The saved relay did not change, but retrying re-reads the environment
+  // (for example after the CA file is fixed). The error state must not leave
+  // Apply permanently disabled for the persisted value.
+  const apply = connection.getByRole('button', { name: 'Apply', exact: true });
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:8443' });
+  await expect(connection.getByRole('alert')).toHaveCount(0);
+});
+
+test('Settings and Advanced explain a Hub startup failure', async (t) => {
+  const settings = await windowTest(t, { scenario: 'startup-error' });
+  await expect(settings.getByRole('alert')).toContainText(
+    'the Hub service could not start: the state directory is unavailable.'
+  );
+  await expect(settings.getByRole('heading', { name: 'Sign in to WhaleRein' })).toBeVisible();
+  await expect(settings.getByText('No local agents found.')).toBeVisible();
+
+  const advanced = await windowTest(t, { route: '/advanced', scenario: 'startup-error' });
+  await expect(advanced.getByRole('alert')).toContainText(
+    'the Hub service could not start: the state directory is unavailable.'
+  );
+});
+
+test('Settings surfaces initial source and runtime load failures with retry', async (t) => {
+  const discovery = await windowTest(t, { scenario: 'discovery-error' });
+  // The account/settings shell still loads; only the agents read failed.
+  await expect(button(discovery, 'Sign out')).toBeVisible();
+  await expect(discovery.getByRole('alert')).toContainText('Agent discovery failed');
+  // The runtime snapshot still supplies rows; the error explains that the
+  // control/discovery read failed rather than hiding the shell.
+  await expect(discovery.locator('li.agent').first()).toBeVisible();
+  await discovery.evaluate(() => window.__whaleReinHubMock.setDiscoveryFailure(false));
+  await button(discovery, 'Retry').click();
+  await expect(discovery.getByRole('alert')).toHaveCount(0);
+  await expect(discovery.locator('li.agent').first()).toBeVisible();
+
+  const runtime = await windowTest(t, { scenario: 'runtime-error' });
+  await expect(runtime.getByRole('alert')).toContainText('Runtime snapshot unavailable.');
+  // Source rows still render from listSources; only the runtime read is missing.
+  await expect(runtime.locator('li.agent').first()).toBeVisible();
+  await runtime.evaluate(() => window.__whaleReinHubMock.setRuntimeSnapshotFailure(false));
+  await button(runtime, 'Retry').click();
+  await expect(runtime.getByRole('alert')).toHaveCount(0);
 });
 
 test('AC-16 Hub source contains no WebView alert dialog or custom appearance control', async () => {
@@ -576,6 +620,16 @@ test('Retrying a failed DSH App Server repair clears the previous error', async 
   await waitForCall(page, 'apply_dsh_app_server', { id: 'dsh-plugin-conflict' });
   await expect(row).toContainText('Restart this DSH profile');
   await expect(row.getByRole('alert')).toHaveCount(0);
+});
+
+test('DSH App Server conflict copy stays grammatical and keeps the Plugin conflict state', async (t) => {
+  const page = await windowTest(t, { scenario: 'dsh-app-server-conflict' });
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · Work' });
+  await expect(row).toContainText('Plugin conflict');
+  await expect(row).toContainText(
+    'Both DSH support packages are set up. Repair this profile and restart DSH.'
+  );
+  await expect(row).not.toContainText('Both DSH support are installed');
 });
 
 test('Diagnostics redact raw secrets and endpoints and stay inside Advanced', async (t) => {

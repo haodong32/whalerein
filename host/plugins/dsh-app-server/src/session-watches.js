@@ -22,6 +22,12 @@ export function createSessionWatches(controller, previewTrace) {
     if (!entries) return
     for (const entry of entries) {
       if (!entry.questions || entry.signal.aborted) continue
+      if (!entry.ready) {
+        // The opening snapshot and RPC response are still pending; a change
+        // reported now cannot be matched to a watch the client does not know.
+        entry.pendingQuestionChange = true
+        continue
+      }
       entry.client.notify('question.changed', { watch_id: entry.id, session_id: sessionId })
     }
   }
@@ -47,6 +53,8 @@ export function createSessionWatches(controller, previewTrace) {
       client,
       signal,
       questions: params.interests?.questions === true,
+      ready: false,
+      pendingQuestionChange: false,
     }
     const close = () => {
       subscriptions.delete(id)
@@ -121,6 +129,10 @@ export function createSessionWatches(controller, previewTrace) {
     setImmediate(async () => {
       try {
         if (signal.aborted) return
+        // From here on the transport has the watch ID and the response is
+        // queued before the snapshot; flush any question change that arrived
+        // during opening after the snapshot it belongs to.
+        entry.ready = true
         const firstSeq = snapshot.records?.[0]?.event?.seq ?? seq
         if (fromSeq !== undefined && (fromSeq > seq || (snapshot.hasMore && fromSeq < firstSeq - 1))) {
           gap('resume_unavailable')
@@ -132,6 +144,10 @@ export function createSessionWatches(controller, previewTrace) {
           gap('snapshot_too_large')
         } else {
           publish(snapshot)
+        }
+        if (entry.pendingQuestionChange) {
+          entry.pendingQuestionChange = false
+          client.notify('question.changed', { watch_id: id, session_id: sessionId })
         }
         for await (const event of iterator) forward(event)
         flushSettlement()

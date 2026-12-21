@@ -1,5 +1,80 @@
 use super::*;
 
+/// Map one adapter attach failure to the Hub error that keeps its definite
+/// class. `Unsupported` and adapter protocol mismatch carry no source detail
+/// and are actionable by the desktop caller; all other attach diagnostics stay
+/// a generic adapter failure (showing unsafe-endpoint details to a Device or UI
+/// is a product/UX decision, §10).
+fn attach_error(error: AdapterError) -> HubError {
+    match error {
+        AdapterError::Unsupported
+        | AdapterError::Rejected(crate::types::RejectCode::Unsupported) => HubError::Unsupported,
+        AdapterError::Rejected(crate::types::RejectCode::ProtocolMismatch) => {
+            HubError::ProtocolMismatch {
+                offered: 0,
+                expected: 0,
+            }
+        }
+        other => HubError::Adapter(format!(
+            "source could not be attached ({})",
+            error_kind(&other)
+        )),
+    }
+}
+
+/// Map one adapter attachment-read failure to the Hub error that preserves its
+/// definite class. Transient/infrastructure failures stay retryable instead of
+/// presenting as an authorization loss; an oversized source response keeps its
+/// deterministic payload class; protocol, input and state rejections keep their
+/// own deterministic wire classes rather than looking like authorization loss.
+/// Native authorization/scope denials and the pending missing/expired decision
+/// keep the existing non-retryable `scope_denied` outcome (§10.5A).
+pub(crate) fn attachment_read_error(error: AdapterError) -> HubError {
+    use crate::types::RejectCode;
+    match error {
+        AdapterError::Unsupported => HubError::Unsupported,
+        AdapterError::ResponseTooLarge => HubError::SourceResponseTooLarge,
+        AdapterError::AttachmentRejected(detail) => HubError::AttachmentRejected(detail),
+        AdapterError::Unauthorized => {
+            HubError::AttachmentRejected("native authorization failed".into())
+        }
+        AdapterError::Rejected(code) => match code {
+            RejectCode::Unsupported => HubError::Unsupported,
+            RejectCode::PayloadTooLarge => HubError::SourceResponseTooLarge,
+            RejectCode::ProtocolMismatch => HubError::ProtocolMismatch {
+                offered: 0,
+                expected: 0,
+            },
+            RejectCode::InvalidRequest => HubError::InvalidRequest("invalid_request".into()),
+            RejectCode::StaleTarget => HubError::StaleTarget,
+            RejectCode::Conflict | RejectCode::Busy => HubError::Busy,
+            RejectCode::Internal => HubError::Adapter("attachment read failed (rejected)".into()),
+            // Authorization loss/scope denial and the pending missing/expired
+            // product decision keep the existing non-retryable scope outcome.
+            RejectCode::ScopeDenied | RejectCode::Expired | RejectCode::NotFound => {
+                HubError::AttachmentRejected(format!("native read rejected ({})", code.wire_code()))
+            }
+        },
+        other => HubError::Adapter(format!("attachment read failed ({})", error_kind(&other))),
+    }
+}
+
+/// Map one adapter approval-list failure. An unsupported listing and an
+/// oversized source response are definite outcomes with their own wire class;
+/// other source failures stay retryable internal (source authorization and
+/// missing-session classes remain a product/WIRE decision, §10).
+fn approval_list_error(error: AdapterError) -> HubError {
+    match error {
+        AdapterError::Unsupported
+        | AdapterError::Rejected(crate::types::RejectCode::Unsupported) => HubError::Unsupported,
+        AdapterError::ResponseTooLarge
+        | AdapterError::Rejected(crate::types::RejectCode::PayloadTooLarge) => {
+            HubError::SourceResponseTooLarge
+        }
+        other => HubError::Adapter(format!("approval list failed ({})", error_kind(&other))),
+    }
+}
+
 impl Hub {
     /// Open the Hub with default isolation limits.
     pub fn open(config: HubConfig) -> HubResult<Arc<Self>> {
@@ -202,12 +277,10 @@ impl Hub {
         };
         let adapter = adapter
             .ok_or_else(|| HubError::Adapter("no adapter is registered for this product".into()))?;
-        let attached = adapter.attach(&source.candidate).await.map_err(|error| {
-            HubError::Adapter(format!(
-                "source could not be attached ({})",
-                error_kind(&error)
-            ))
-        })?;
+        let attached = adapter
+            .attach(&source.candidate)
+            .await
+            .map_err(attach_error)?;
         self.ensure_open()?;
         if self.authority.require()?.authority != binding.authority {
             return Err(HubError::StaleTarget);
@@ -633,10 +706,7 @@ impl Hub {
             .connection
             .open_attachment(&NativeSessionId(session.native_id.clone()), reference)
             .await
-            .map_err(|error| match error {
-                crate::adapter::AdapterError::Unsupported => HubError::Unsupported,
-                error => HubError::AttachmentRejected(error.to_string()),
-            })?;
+            .map_err(attachment_read_error)?;
         let handle = random_hex(16);
         self.store.insert_attachment(
             binding.authority.as_str(),
@@ -687,10 +757,7 @@ impl Hub {
             .connection
             .pull_attachment(&row.native_handle, offset, max_bytes)
             .await
-            .map_err(|error| match error {
-                crate::adapter::AdapterError::Unsupported => HubError::Unsupported,
-                error => HubError::AttachmentRejected(error.to_string()),
-            })?;
+            .map_err(attachment_read_error)?;
         Ok(AttachmentChunk {
             data: chunk.data,
             offset: chunk.offset,
@@ -1164,9 +1231,7 @@ impl Hub {
             let pending = tokio::time::timeout_at(deadline, connection.approvals(native.as_ref()))
                 .await
                 .map_err(|_| HubError::Offline)?
-                .map_err(|error| {
-                    HubError::Adapter(format!("approval list failed ({})", error_kind(&error)))
-                })?;
+                .map_err(approval_list_error)?;
             if self.authority.require()? != binding
                 || self.grants.authenticate(&binding, device)?.grant_id != grant.grant_id
                 || !self.registry.is_publishable(

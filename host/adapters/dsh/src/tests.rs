@@ -426,6 +426,14 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
             }
+            "session.history" if params["session_id"] == "missing-history" => {
+                send(
+                    &mut writer,
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32002,"message":"native target not found"}}),
+                )
+                .await;
+                continue;
+            }
             "session.history" if params["session_id"] == "reply-approval" => json!({
                 "events":[{
                     "type":"user/message","seq":1,
@@ -1540,6 +1548,29 @@ async fn projected_history_resumes_before_the_first_retained_row() {
     assert!(second.complete && second.next_cursor.is_none());
     assert_eq!(second.head_cursor, Some(HistoryCursor("seq:3".into())));
     assert_eq!(second.messages[0].message_id, "m1");
+    server.abort();
+}
+
+/// A native read rejected with NOT_FOUND (for example a Session deleted in DSH
+/// before Hub observed the deletion, or a stale cursor/target) is a definite
+/// outcome. It must reach Hub as a typed rejection so the client gets
+/// `not_found`/refresh guidance instead of an uncertain `unavailable` result
+/// that invites retrying a deterministic failure.
+#[tokio::test]
+async fn missing_native_history_is_a_typed_rejection_not_an_uncertain_failure() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let error = connection
+        .read_history(&NativeSessionId("missing-history".into()), None, 2)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AdapterError::Rejected(RejectCode::NotFound)),
+        "a native not-found read must stay a definite rejection, got {error:?}"
+    );
     server.abort();
 }
 

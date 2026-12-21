@@ -112,3 +112,112 @@ test('expiry closes the downstream local approval without aborting the tool', as
   assert.equal(requestEvent.signal, original.signal)
   arbiter.close()
 })
+
+test('local approvals restore the caller signal on success and close', async () => {
+  const arbiter = createArbiter()
+  const original = new AbortController()
+  const success = request(original.signal)
+  let observed
+  assert.equal(await arbiter.requestApproval(success, () => {
+    observed = success.signal
+    return 'allowed-once'
+  }), 'allowed-once')
+  await delay(0)
+  assert.notEqual(observed, original.signal)
+  assert.equal(success.signal, original.signal)
+
+  const detached = request(original.signal)
+  const local = Promise.withResolvers()
+  const pending = arbiter.requestApproval(detached, () => {
+    detached.signal.addEventListener('abort', () => local.resolve('cancelled'), { once: true })
+    return local.promise
+  })
+  await delay(0)
+  const forwarded = detached.signal
+  arbiter.close()
+  assert.equal(await pending, 'unavailable')
+  await delay(0)
+  assert.equal(forwarded.aborted, true)
+  assert.equal(detached.signal, original.signal)
+})
+
+test('local approvals without a caller signal clear it once the local answer settles', async () => {
+  const arbiter = createArbiter()
+  const requestEvent = request()
+  let observed
+  assert.equal(await arbiter.requestApproval(requestEvent, () => {
+    observed = requestEvent.signal
+    return 'allowed-always'
+  }), 'allowed-always')
+  await delay(0)
+  assert.ok(observed instanceof AbortSignal)
+  assert.equal(requestEvent.signal, undefined)
+  arbiter.close()
+})
+
+test('a rejected local approval restores the caller signal', async () => {
+  const arbiter = createArbiter({ ttlMs: 20 })
+  const original = new AbortController()
+  const requestEvent = request(original.signal)
+  const result = arbiter.requestApproval(requestEvent, () => {
+    throw new Error('fixture local failure')
+  })
+  assert.equal(await result, 'unavailable')
+  assert.equal(requestEvent.signal, original.signal)
+  arbiter.close()
+})
+
+test('local approvals leave a signal replaced by a later layer untouched', async () => {
+  const arbiter = createArbiter()
+  const original = new AbortController()
+  const replacement = new AbortController()
+  const requestEvent = request(original.signal)
+  const result = arbiter.requestApproval(requestEvent, () => {
+    requestEvent.signal = replacement.signal
+    return 'rejected'
+  })
+  assert.equal(await result, 'rejected')
+  await delay(0)
+  assert.equal(requestEvent.signal, replacement.signal)
+  arbiter.close()
+})
+
+test('remote decisions and caller aborts reach the local waiter before restoring', async () => {
+  const arbiter = createArbiter()
+  const original = new AbortController()
+  const decided = request(original.signal)
+  const observed = Promise.withResolvers()
+  const local = Promise.withResolvers()
+  const pending = arbiter.requestApproval(decided, () => {
+    observed.resolve(decided.signal)
+    return local.promise
+  })
+  const forwarded = await observed.promise
+  await delay(0)
+  const [approval] = arbiter.methods['approval.list']({}).items
+  assert.equal(arbiter.methods['approval.decide']({ ...approval, decision: 'approve' }).outcome, 'confirmed')
+  assert.equal(await pending, 'allowed-once')
+  assert.notEqual(forwarded, original.signal)
+  await delay(0)
+  assert.equal(forwarded.aborted, true)
+  assert.equal(decided.signal, forwarded)
+  local.resolve('unavailable')
+  await delay(0)
+  assert.equal(decided.signal, original.signal)
+  assert.equal(original.signal.aborted, false)
+
+  const aborted = request(original.signal)
+  const caller = Promise.withResolvers()
+  const aborting = arbiter.requestApproval(aborted, () => {
+    aborted.signal.addEventListener('abort', () => caller.resolve('cancelled'), { once: true })
+    return caller.promise
+  })
+  await delay(0)
+  const forwardedByCaller = aborted.signal
+  original.abort()
+  assert.equal(await aborting, 'cancelled')
+  await delay(0)
+  assert.equal(forwardedByCaller.aborted, true)
+  assert.equal(aborted.signal, original.signal)
+  arbiter.close()
+})

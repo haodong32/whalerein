@@ -133,26 +133,26 @@ async fn attachment_file_upload_streams_presigned_s3_parts() {
 }
 
 #[tokio::test]
-async fn attachment_file_upload_retries_without_parts_and_reports_rejection() {
+async fn attachment_file_upload_retries_without_parts_on_manifest_refusal() {
     use tokio::io::AsyncWriteExt;
     let (_dir, path) = spooled_file(b"hello");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut bodies = Vec::new();
-        for _ in 0..2 {
+        for index in 0..2 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let raw = read_http_request(&mut stream)
                 .await
                 .expect("complete request");
             let request = String::from_utf8_lossy(&raw);
             bodies.push(request[request.find("\r\n\r\n").unwrap() + 4..].to_string());
-            stream
-                .write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            let response = if index == 0 {
+                "HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         }
         bodies
@@ -170,6 +170,44 @@ async fn attachment_file_upload_retries_without_parts_and_reports_rejection() {
     let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
     assert_eq!(first["partIntents"].as_array().unwrap().len(), 1);
     assert!(second["partIntents"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn attachment_file_upload_does_not_retry_a_500_refusal() {
+    use tokio::io::AsyncWriteExt;
+    let (_dir, path) = spooled_file(b"hello");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        // A server error is an authoritative refusal for this deployment; an
+        // empty-manifest retry would be invalid on S3 and hide the real status.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let raw = read_http_request(&mut stream)
+            .await
+            .expect("complete request");
+        let request = String::from_utf8_lossy(&raw);
+        bodies.push(request[request.find("\r\n\r\n").unwrap() + 4..].to_string());
+        stream
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        bodies
+    });
+    let error = upload_spooled_file(&path, 5, format!("http://{address}"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        whalerein_hub::transport::access::AccessError::Rejected { status: 500 }
+    ));
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 1);
+    let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(first["partIntents"].as_array().unwrap().len(), 1);
 }
 
 #[test]

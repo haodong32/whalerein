@@ -1440,11 +1440,18 @@ pub(crate) fn outcome_for_receipt_state(state: ReceiptState) -> OperationOutcome
     }
 }
 
+/// Detail text legacy Hosts emit for a missing Device channel. Access matches
+/// this exact string as a pre-dispatch channel failure, so the bytes are a
+/// rolling-compatibility wire contract: never change them without updating
+/// `proto/v1/WIRE.md` and the Access matcher together.
+pub(crate) const LEGACY_CHANNEL_NOT_INSTALLED_DETAIL: &str = "channel is not installed";
+
 pub(crate) fn channel_error(error: RegistryError) -> (ErrorCode, String) {
     match error {
-        RegistryError::UnknownChannel => {
-            (ErrorCode::Unauthorized, "channel is not installed".into())
-        }
+        RegistryError::UnknownChannel => (
+            ErrorCode::Unauthorized,
+            LEGACY_CHANNEL_NOT_INSTALLED_DETAIL.into(),
+        ),
         RegistryError::DeviceMismatch => (ErrorCode::Forbidden, "channel device mismatch".into()),
         RegistryError::MissingGrant => (ErrorCode::Unauthorized, "channel has no grant".into()),
         RegistryError::ChannelConflict => (ErrorCode::Conflict, "channel already installed".into()),
@@ -1463,6 +1470,10 @@ pub(crate) fn parse_session(id: String) -> Result<crate::PublicSessionId, (Error
 pub(crate) fn hub_error(error: HubError) -> (ErrorCode, String) {
     match error {
         HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::ProtocolMismatch { .. } => (
+            ErrorCode::ProtocolVersionIncompatible,
+            "protocol version incompatible".into(),
+        ),
         HubError::SourceUnauthorized => (ErrorCode::Unauthorized, error.to_string()),
         HubError::SourceResponseTooLarge => (ErrorCode::PayloadTooLarge, error.to_string()),
         HubError::RecoveryRequired => (
@@ -1490,6 +1501,7 @@ pub(crate) fn hub_error(error: HubError) -> (ErrorCode, String) {
         HubError::SessionNotFound => (ErrorCode::NotFound, "session not found".into()),
         HubError::ApprovalNotFound => (ErrorCode::NotFound, "approval not found".into()),
         HubError::QuestionNotFound => (ErrorCode::NotFound, "question not found".into()),
+        HubError::AttachmentNotFound => (ErrorCode::NotFound, "attachment not found".into()),
         HubError::ApprovalGuardMismatch => (ErrorCode::Conflict, "approval guard mismatch".into()),
         HubError::StaleTarget => (ErrorCode::Conflict, "stale target".into()),
         HubError::OperationConflict(_) => (
@@ -1616,7 +1628,20 @@ mod tests {
                 ErrorCode::Unauthorized,
                 "device unauthorized",
             ),
+            (
+                HubError::ProtocolMismatch {
+                    offered: 2,
+                    expected: 1,
+                },
+                ErrorCode::ProtocolVersionIncompatible,
+                "protocol version incompatible",
+            ),
             (HubError::RightDenied, ErrorCode::Forbidden, "right denied"),
+            (
+                HubError::AttachmentNotFound,
+                ErrorCode::NotFound,
+                "attachment not found",
+            ),
             (
                 HubError::ApprovalGuardMismatch,
                 ErrorCode::Conflict,
@@ -1768,12 +1793,26 @@ mod tests {
         );
         assert_eq!(
             channel_error(RegistryError::UnknownChannel),
-            (ErrorCode::Unauthorized, "channel is not installed".into())
+            (
+                ErrorCode::Unauthorized,
+                LEGACY_CHANNEL_NOT_INSTALLED_DETAIL.into()
+            )
         );
         assert!(matches!(
             parse_session("not-hex".into()),
             Err((ErrorCode::InvalidArgument, _))
         ));
+    }
+
+    #[test]
+    fn legacy_channel_not_installed_detail_keeps_documented_bytes() {
+        // Access classifies this exact detail for rolling compatibility with
+        // Hosts that predate the structured channel_replaced code (see
+        // proto/v1/WIRE.md); renaming the constant must not change the wire.
+        assert_eq!(
+            LEGACY_CHANNEL_NOT_INSTALLED_DETAIL,
+            "channel is not installed"
+        );
     }
 
     #[test]

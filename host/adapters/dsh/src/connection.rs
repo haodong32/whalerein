@@ -1867,6 +1867,46 @@ mod tests {
         ));
     }
 
+    /// Read, observe and control calls convert RPC failures through
+    /// `From<RpcFailure>`. The App Server's application-level rejections
+    /// (not-found, already-resolved, expired, guard/incarnation mismatch,
+    /// protocol mismatch, invalid request/params) are definite outcomes and
+    /// must stay typed rejections so Hub can answer with the matching wire
+    /// code instead of collapsing them into an uncertain protocol failure.
+    #[test]
+    fn read_rpc_rejections_keep_their_definite_classification() {
+        for (rpc, expected) in [
+            (-32002, RejectCode::NotFound),
+            (-32003, RejectCode::Conflict),
+            (-32004, RejectCode::Expired),
+            (-32005, RejectCode::StaleTarget),
+            (-32010, RejectCode::StaleTarget),
+            (-32011, RejectCode::ProtocolMismatch),
+            (-32600, RejectCode::InvalidRequest),
+            (-32602, RejectCode::InvalidRequest),
+        ] {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    AdapterError::from(RpcFailure::Remote(RpcError { code: rpc }))
+                ),
+                format!("{:?}", AdapterError::Rejected(expected)),
+                "read RPC code {rpc}"
+            );
+        }
+        // Replies that may follow a native mutation, or that name no definite
+        // native rejection, must stay uncertain for non-command callers.
+        for rpc in [-32012, -32013, -32603] {
+            assert!(
+                matches!(
+                    AdapterError::from(RpcFailure::Remote(RpcError { code: rpc })),
+                    AdapterError::Protocol(_)
+                ),
+                "read RPC code {rpc} must remain uncertain"
+            );
+        }
+    }
+
     #[test]
     fn queue_context_blocks_stay_visible_without_action_authority() {
         let items = json!([

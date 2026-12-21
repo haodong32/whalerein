@@ -1053,6 +1053,41 @@ fn error_kind(error: &AdapterError) -> &'static str {
     }
 }
 
+/// Map one adapter watch-start failure to the Hub error that preserves its
+/// definite class. A source that rejects a watch start because the Session is
+/// gone, the target moved, or the capability/credentials/response are unusable
+/// must reach the client with that wire class instead of collapsing into
+/// `internal`/uncertain; only unclassified or infrastructure failures stay
+/// `HubError::Adapter` (mapped to a retryable internal error).
+pub(crate) fn watch_start_error(error: AdapterError) -> HubError {
+    match error {
+        AdapterError::Rejected(RejectCode::NotFound) => HubError::SessionNotFound,
+        AdapterError::Rejected(RejectCode::StaleTarget) => HubError::StaleTarget,
+        AdapterError::Rejected(RejectCode::Conflict) | AdapterError::Rejected(RejectCode::Busy) => {
+            HubError::Busy
+        }
+        AdapterError::Rejected(RejectCode::Expired) => HubError::Expired,
+        AdapterError::Rejected(RejectCode::Unsupported) | AdapterError::Unsupported => {
+            HubError::Unsupported
+        }
+        AdapterError::Unauthorized => HubError::SourceUnauthorized,
+        AdapterError::Rejected(RejectCode::ScopeDenied) => HubError::ScopeDenied,
+        AdapterError::Rejected(RejectCode::PayloadTooLarge) | AdapterError::ResponseTooLarge => {
+            HubError::SourceResponseTooLarge
+        }
+        AdapterError::Rejected(RejectCode::InvalidRequest) => {
+            HubError::InvalidRequest("invalid_request".into())
+        }
+        // The adapter's RPC rejection does not carry the peer's protocol
+        // numbers; the stable class is what the client acts on.
+        AdapterError::Rejected(RejectCode::ProtocolMismatch) => HubError::ProtocolMismatch {
+            offered: 0,
+            expected: 0,
+        },
+        other => HubError::Adapter(format!("watch could not start ({})", error_kind(&other))),
+    }
+}
+
 fn question_digest(public_id: &str, version: i64) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -1490,6 +1525,159 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(incarnation.endpoint, "Local Studio bridge");
+    }
+
+    /// Attach failures that carry a definite, display-safe class keep it;
+    /// transport and local-endpoint diagnostics stay a generic internal
+    /// failure for the desktop caller.
+    #[tokio::test]
+    async fn attach_preserves_actionable_adapter_classes() {
+        type AttachFailureCase = (fn() -> AdapterError, fn(&HubError) -> bool, &'static str);
+        let cases: [AttachFailureCase; 3] = [
+            (
+                || AdapterError::Unsupported,
+                |error| matches!(error, HubError::Unsupported),
+                "unsupported",
+            ),
+            (
+                || AdapterError::Rejected(RejectCode::ProtocolMismatch),
+                |error| {
+                    matches!(
+                        error,
+                        HubError::ProtocolMismatch {
+                            offered: 0,
+                            expected: 0
+                        }
+                    )
+                },
+                "protocol mismatch",
+            ),
+            (
+                || AdapterError::Transport("socket closed".into()),
+                |error| {
+                    matches!(
+                        error,
+                        HubError::Adapter(detail) if detail.contains("(transport)")
+                    )
+                },
+                "transport",
+            ),
+        ];
+        for (error, expected, name) in cases {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let hub = Hub::open(HubConfig::new(dir.path())).expect("open hub");
+            hub.set_authority(
+                crate::AuthorityId::standalone("fixture").expect("authority"),
+                ServiceMode::Standalone,
+            )
+            .expect("authority");
+            let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+                "attach-error-reg",
+                "Fixture",
+                "attach-error-fingerprint",
+                StoreKind::Isolated,
+            )
+            .with_attach_error(error)]));
+            hub.register_adapter(adapter).expect("adapter");
+            let discovered = hub.discover().await.expect("discover");
+            let source = discovered.into_iter().next().expect("candidate");
+            let failure = hub.attach(&source).await.expect_err(name);
+            assert!(expected(&failure), "{name}: {failure:?}");
+        }
+    }
+
+    /// The attachment-read mapper keeps non-authorization deterministic classes
+    /// (protocol, input, state, payload, capability) intact and pins the classes
+    /// that intentionally stay under the non-retryable scope outcome: native
+    /// authorization/scope denials and the pending missing/expired decision.
+    #[test]
+    fn attachment_read_error_preserves_non_auth_classes_and_pins_scope_denials() {
+        use crate::transport::router::hub_error;
+        use whalerein_proto::ErrorCode;
+
+        let cases: Vec<(AdapterError, ErrorCode, &'static str)> = vec![
+            (
+                AdapterError::Rejected(RejectCode::ProtocolMismatch),
+                ErrorCode::ProtocolVersionIncompatible,
+                "protocol version incompatible",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::InvalidRequest),
+                ErrorCode::InvalidArgument,
+                "invalid_request",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::StaleTarget),
+                ErrorCode::Conflict,
+                "stale target",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Conflict),
+                ErrorCode::Conflict,
+                "busy",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Busy),
+                ErrorCode::Conflict,
+                "busy",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Unsupported),
+                ErrorCode::UnsupportedCapability,
+                "unsupported",
+            ),
+            (
+                AdapterError::Unsupported,
+                ErrorCode::UnsupportedCapability,
+                "unsupported",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::PayloadTooLarge),
+                ErrorCode::PayloadTooLarge,
+                "source response exceeds the transport budget",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Internal),
+                ErrorCode::Internal,
+                "adapter failure: attachment read failed (rejected)",
+            ),
+            (
+                AdapterError::Transport("socket closed".into()),
+                ErrorCode::Internal,
+                "adapter failure: attachment read failed (transport)",
+            ),
+            // Pinned scope outcome: authorization/scope denials and the pending
+            // missing/expired product/WIRE decision (§10.5A).
+            (
+                AdapterError::AttachmentRejected("native read failed".into()),
+                ErrorCode::Forbidden,
+                "scope_denied",
+            ),
+            (
+                AdapterError::Unauthorized,
+                ErrorCode::Forbidden,
+                "scope_denied",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::ScopeDenied),
+                ErrorCode::Forbidden,
+                "scope_denied",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::NotFound),
+                ErrorCode::Forbidden,
+                "scope_denied",
+            ),
+            (
+                AdapterError::Rejected(RejectCode::Expired),
+                ErrorCode::Forbidden,
+                "scope_denied",
+            ),
+        ];
+        for (error, expected_code, expected_detail) in cases {
+            let actual = hub_error(super::actions::attachment_read_error(error));
+            assert_eq!(actual, (expected_code, expected_detail.to_string()));
+        }
     }
 
     #[tokio::test]

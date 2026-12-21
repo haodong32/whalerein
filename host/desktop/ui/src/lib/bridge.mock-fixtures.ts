@@ -37,6 +37,9 @@ export type Scenario =
   | 'standalone-unset'
   | 'standalone'
   | 'standalone-error'
+  | 'startup-error'
+  | 'discovery-error'
+  | 'runtime-error'
   | 'empty'
   | 'loading'
   | 'network-error'
@@ -72,6 +75,9 @@ export const SCENARIOS = new Set<Scenario>([
   'standalone-unset',
   'standalone',
   'standalone-error',
+  'startup-error',
+  'discovery-error',
+  'runtime-error',
   'empty',
   'loading',
   'network-error',
@@ -118,6 +124,8 @@ interface MockAgent {
 export const RESTART_DETAIL =
   'Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.';
 const UNSUPPORTED_DETAIL = 'This agent type is not supported yet.';
+export const STARTUP_FAILURE_DETAIL =
+  'the Hub service could not start: the state directory is unavailable.';
 
 function mockError(
   code: string,
@@ -319,6 +327,7 @@ function baseAgents(): MockAgent[] {
 }
 
 export function demoAgents(scenario: Scenario): MockAgent[] {
+  if (scenario === 'startup-error') return [];
   if (scenario === 'dsh-app-server-conflict') {
     return [
       {
@@ -332,7 +341,7 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
           bundledVersion: '1.0.0',
           installedVersion: '1.0.0',
           runningVersion: null,
-          detail: null,
+          detail: 'Both DSH plugins are installed. Repair this profile and restart DSH.',
           repairable: true
         }
       },
@@ -538,7 +547,8 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
     'session-expired',
     'sign-in-error',
     'errors',
-    'network-error'
+    'network-error',
+    'startup-error'
   ].includes(scenario);
   const signedIn = !standalone && !signedOut;
   return projectServiceSettings({
@@ -553,7 +563,12 @@ export function initialServiceSettings(scenario: Scenario, debug: boolean): Serv
     hostName: 'Studio Mac',
     hostId: 'host-test-1',
     fingerprint: 'A4F29C0188E37B1D',
-    error: scenario === 'standalone-error' ? 'Could not read the configured relay CA.' : undefined
+    error:
+      scenario === 'standalone-error'
+        ? 'Could not read the configured relay CA.'
+        : scenario === 'startup-error'
+          ? STARTUP_FAILURE_DETAIL
+          : undefined
   });
 }
 
@@ -565,7 +580,7 @@ interface MockCloud {
 }
 
 export function initialCloud(scenario: Scenario): MockCloud {
-  if (scenario === 'cloud') {
+  if (scenario === 'cloud' || scenario === 'discovery-error' || scenario === 'runtime-error') {
     return {
       state: 'ready',
       authority: 'cloud:northwind:design',
