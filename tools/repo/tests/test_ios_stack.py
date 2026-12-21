@@ -161,3 +161,31 @@ def test_down_refuses_legacy_containers_without_a_recorded_run_identity(
     assert any("does not belong to this run" in error for error in payload["errors"])
     assert not run.exists()
     assert (stack.DATA_DIR / "last-down.json").exists()
+
+
+def test_down_uses_the_run_marker_after_an_interrupted_run(stack, tmp_path, monkeypatch, capsys):
+    run = tmp_path / "run"
+    run.mkdir()
+    # An interrupted run never reached state.json; only the teardown marker
+    # written before supervision started records its identity.
+    (run / "run.marker").write_text("run-from-marker\n")
+    monkeypatch.setattr(stack, "container_info", lambda name: None)
+    monkeypatch.setattr(stack, "_pid_alive", lambda pid: False)
+    seen = []
+
+    def owned_pids(directory, run_id):
+        seen.append(run_id)
+        return [4242] if run_id == "run-from-marker" else []
+
+    monkeypatch.setattr(stack, "find_owned_pids", owned_pids)
+
+    result = stack.cmd_down(argparse.Namespace(state=str(run)))
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert result == 1
+    assert seen and set(seen) == {"run-from-marker"}, (
+        "down must scan with the run.marker fallback after an interrupted run"
+    )
+    assert payload["remaining"] == ["pid:4242"]
+    assert run.exists(), "a run with surviving processes keeps its directory"

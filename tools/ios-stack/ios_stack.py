@@ -1174,11 +1174,14 @@ def find_owned_pids(directory: Path, run_id: str | None) -> list[int]:
     return found
 
 
-def cleanup_run(directory: Path, state: dict | None = None) -> dict:
-    """Best-effort cleanup that only touches this run's labelled resources."""
-    removed: list[str] = []
-    errors: list[str] = []
-    pids = read_json(directory / "pids.json") or {}
+def resolve_run_id(directory: Path, state: dict | None = None) -> str | None:
+    """Return the run identity recorded before an interrupted run became ready.
+
+    The explicit command state and the persisted state file win, because they
+    carry the run the caller asked about. An interrupted run (no state.json yet,
+    or a down after a failed update) still leaves the teardown marker written
+    before supervision started, so the marker is the fallback identity.
+    """
     run_id = (state or {}).get("run_id") or (read_json(directory / "state.json") or {}).get(
         "run_id"
     )
@@ -1187,6 +1190,15 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
             run_id = (directory / "run.marker").read_text().strip()
         except FileNotFoundError:
             pass
+    return run_id
+
+
+def cleanup_run(directory: Path, state: dict | None = None) -> dict:
+    """Best-effort cleanup that only touches this run's labelled resources."""
+    removed: list[str] = []
+    errors: list[str] = []
+    pids = read_json(directory / "pids.json") or {}
+    run_id = resolve_run_id(directory, state)
     markers = [
         f"_supervise --dir {directory}",
         f"{RUN_MARKER_ARG} {run_id}" if run_id else "",
@@ -1465,8 +1477,7 @@ def cmd_down(args: argparse.Namespace) -> int:
                 continue
             if info is not None:
                 remaining.append(name)
-        run_id = (state or {}).get("run_id")
-        for pid in find_owned_pids(directory, run_id):
+        for pid in find_owned_pids(directory, resolve_run_id(directory, state)):
             remaining.append(f"pid:{pid}")
         result["remaining"] = remaining
         if remaining or cleanup["errors"]:
