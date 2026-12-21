@@ -19,6 +19,11 @@ packages:
   SwiftMath:
     url: https://github.com/mgriebling/SwiftMath
     exactVersion: "1.8.0"
+  # Golden-snapshot engine. Linked only to WhaleReinSnapshotTests; the app and
+  # the Unit/UI/Integration plans must never build this package.
+  SnapshotTesting:
+    url: https://github.com/pointfreeco/swift-snapshot-testing
+    exactVersion: "1.19.7"
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -200,6 +205,30 @@ targets:
         embed: false
         link: true
 
+  # Golden-snapshot suite. Hosted (so the Keychain/app environment matches the
+  # app) but built only by the WhaleReinSnapshot scheme. Reference PNGs live in
+  # WhaleReinSnapshotTests/__Snapshots__, which sits outside the synchronized
+  # source folders below on purpose: a synchronized folder would auto-include
+  # every PNG recorded after project generation. See TestPlans/Snapshot.xctestplan.
+  WhaleReinSnapshotTests:
+    templates: [HostedTests]
+    sources:
+      - path: WhaleReinSnapshotTests/Support
+        type: syncedFolder
+      - path: WhaleReinSnapshotTests/Suites
+        type: syncedFolder
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.whalerein.ios.snapshottests
+    dependencies:
+      - target: WhaleRein
+        link: false
+      - target: WhaleReinMobile
+        embed: false
+        link: true
+      - package: SnapshotTesting
+        product: SnapshotTesting
+
 schemes:
   WhaleRein:
     build:
@@ -285,3 +314,18 @@ schemes:
     test:
       testPlans:
         - path: TestPlans/UI.xctestplan
+
+  # Golden-snapshot entry point: Debug app host + snapshot test target only.
+  # The shared `WhaleRein` scheme, the Unit plan and `./repo test ios-unit`
+  # deliberately do not reference WhaleReinSnapshotTests.
+  WhaleReinSnapshot:
+    build:
+      preActions: [*prepareBindings]
+      targets:
+        WhaleRein: all
+        WhaleReinSnapshotTests: [test]
+    test:
+      config: Debug
+      testPlans:
+        - path: TestPlans/Snapshot.xctestplan
+          defaultPlan: true

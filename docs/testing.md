@@ -6,6 +6,7 @@
 |---|---|---|
 | Unit | Module behavior, validation, state transitions and errors. | Native toolchains and isolated fixtures. |
 | Integration | Protocol compatibility, SQLite storage, WebSocket transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
+| Snapshot (iOS goldens) | Pixel/layout regressions of SwiftUI screens and components rendered offline at fixed traits. | macOS, Xcode and a simulator; `Snapshot` test plan only. |
 | Release | Target DSH versions/configurations, platform SecretStore, production TLS and deployment. | Actual target environments. |
 
 Pinned Linux integration covers the repository's test profiles. Release
@@ -27,6 +28,7 @@ risk:
 | `storage` / `transport` | Real PostgreSQL transactions/migrations; the real WebSocket data plane, TLS, handshake and in-process channel enforcement. | Single infrastructure boundary. |
 | `chain` | Multi-process CLI ↔ Access ↔ WebSocket ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
 | `native-dsh` | Real DSH adapter contracts, real DSH streaming/approval/recovery, Playwright browser UI, bundle provenance. | Highest cost; do not duplicate generic protocol, pairing, revocation or state-machine matrices here. |
+| iOS golden snapshots (`ios-snapshot`) | Visual regressions of `apps/ios/WhaleRein` screens, sheets and components across the seven UI buckets, fixed traits and dark/iPad/large-font samples. | Separate `Snapshot` plan, never mixed into `ios-unit` coverage or the `--fast` loop; record from a reviewed baseline change only. |
 
 - Test cross-cutting middleware (auth/revocation, deduplication, redaction) once
   in middleware/router unit tests plus 1–2 end-to-end smokes; do not copy
@@ -53,6 +55,7 @@ Choose integration targets by changed behavior, not directory count:
 - Storage transactions, persistence or migrations: `./repo test storage`.
 - WebSocket/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
 - CLI/Access/Host request flow, approval, deduplication or recovery: `./repo test chain --only TEXT` during iteration, then `./repo test chain`.
+- SwiftUI layout, color or copy changes in `apps/ios` views and components: `./repo test ios-snapshot --only <Component>Snapshots` and review the gallery; record only intentional baseline changes.
 - Real DSH adapter, session or browser interactions: `./repo test native-dsh`.
 - Complete Linux integration (`./repo test integration`): reserve for release validation or cross-group risks that narrower targets cannot prove.
 
@@ -103,6 +106,18 @@ builds still run there, while only the listed platforms run tests and coverage.
   locked or headless login keychain cannot stall or silently pass them; CI and
   any local run that should exercise the real keychain must set the variable in
   an unlocked session.
+- **iOS golden snapshots**: `./repo test ios-snapshot` builds the `Snapshot`
+  test plan on the `WhaleReinSnapshot` scheme and renders the seven UI buckets
+  with `swift-snapshot-testing`. It is fully isolated from `ios-unit`, the Unit
+  plan, `./repo test ios-unit --fast` and the 90% coverage gate. Record or update
+  baselines with `RECORD_SNAPSHOTS=1 ./repo test ios-snapshot [--only TEXT]`, then
+  rerun without the variable to verify determinism. Each run refreshes
+  `.local-docs/snapshots/index.html` (view it directly via `file://`, or use
+  `./repo report snapshots [--bundle-images]` to regenerate it). Golden PNGs live
+  under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/` and are tracked by Git
+  LFS (`lfs: true` on CI checkout). CI keeps this lane as a separate
+  **non-blocking** job until the baselines stabilise. See
+  [tools/repo/README.md](../tools/repo/README.md#snapshot-tests).
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing
   SDK/device exits with prerequisite status `3`. See

@@ -1,0 +1,790 @@
+"""Offline snapshot gallery: image-first layout, filtering contract and escaping."""
+
+import base64
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from repo.reports import snapshot_html
+
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c6360000002000154a24f5f0000000049454e44ae426082"
+)
+DIFF = PNG + b"\x00"
+
+REFERENCE_ROOT = "apps/ios/WhaleReinSnapshotTests/__Snapshots__"
+ACTUAL_ROOT = ".local-docs/snapshots/latest"
+
+
+def _record(bucket, kind, component, state, variant, status, **overrides):
+    record = {
+        "id": f"ios/{bucket}/{kind}/{component}/{state}__{variant}",
+        "platform": "ios",
+        "bucket": bucket,
+        "kind": kind,
+        "component": component,
+        "state": state,
+        "variant": variant,
+        "status": status,
+        "reference": f"{REFERENCE_ROOT}/{bucket}/{kind}/{component}/{state}__{variant}.png",
+        "actual": f"{ACTUAL_ROOT}/{bucket}/{kind}/{component}/{state}__{variant}.png",
+        "diff": None,
+        "test": f"{component.title().replace('-', '')}Snapshots/test_{state.replace('-', '_')}",
+        "recordedAt": "2026-12-20T10:00:00Z",
+    }
+    record.update(overrides)
+    return record
+
+
+def _write(path, content=PNG):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+@pytest.fixture
+def gallery(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_REFERENCE_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    root.mkdir()
+    changed = _record(
+        "01-root",
+        "component",
+        "connection-status",
+        "online",
+        "iphone_light",
+        "changed",
+        diff=f"{ACTUAL_ROOT}/01-root/component/connection-status/online__iphone_light.diff.png",
+    )
+    duplicate = {**changed, "status": "matched", "recordedAt": "2026-12-20T11:00:00Z"}
+    screen = _record(
+        "06-rich-content",
+        "screen",
+        "conversation",
+        "live",
+        "iphone_light",
+        "matched",
+    )
+    sheet = _record(
+        "06-rich-content",
+        "sheet",
+        "tool-output",
+        "detail",
+        "ipad_dark",
+        "new",
+        reference=None,
+    )
+    failed = _record(
+        "06-rich-content",
+        "component",
+        "markdown-code-block",
+        "python-basic",
+        "iphone_light_largefont",
+        "failed",
+        actual=f"{ACTUAL_ROOT}/06-rich-content/component/markdown-code-block/missing.png",
+    )
+    hostile = _record(
+        "07-settings",
+        "component",
+        "<script>alert('x')</script>",
+        "</code><img src=x onerror=alert(1)>",
+        "weird",
+        "changed",
+        reference=None,
+        actual=f"{ACTUAL_ROOT}/07-settings/component/hostile.png",
+        test='"><script>alert(1)</script>',
+    )
+    android = _record(
+        "03-sessions",
+        "component",
+        "session-row",
+        "running",
+        "iphone_dark",
+        "new",
+        platform="android",
+        reference=None,
+    )
+    unknown = _record(
+        "99-extra",
+        "widget",
+        "mystery",
+        "state",
+        "",
+        "unexpected",
+        platform="web",
+        reference=None,
+        actual=None,
+    )
+    results = [changed, duplicate, screen, sheet, failed, hostile, android, unknown]
+    for record in (changed, screen, sheet, hostile, android):
+        if record["reference"]:
+            _write(root / record["reference"])
+        if record["actual"]:
+            _write(root / record["actual"])
+    _write(root / changed["diff"], DIFF)
+    _write(root / failed["reference"])
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "results.jsonl").write_text(
+        "\n".join(json.dumps(record) for record in results) + "\nnot-json\n"
+    )
+    (artifacts / "run.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "ios",
+                "generatedAt": "2026-12-20T10:00:00Z",
+                "mode": "verify",
+                "runConfiguration": {
+                    "xcode": "Xcode 27.3 (27C47)",
+                    "simulator": "iPhone 18 Pro",
+                    "runtime": "iOS 27.2",
+                    "arch": "arm64",
+                    "gitCommit": "f7889515",
+                    "displayScale": 2.0,
+                    "precision": 1.0,
+                    "perceptualPrecision": 0.98,
+                },
+            }
+        )
+    )
+    return root, artifacts
+
+
+def test_snapshot_gallery_is_image_first_with_working_filter_controls(gallery):
+    root, artifacts = gallery
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert outcome["results"] == 7
+    assert outcome["components"] == 7
+    assert outcome["platforms"] == ["android", "ios", "web"]
+    assert outcome["buckets"] == [
+        "01-root",
+        "03-sessions",
+        "06-rich-content",
+        "07-settings",
+        "99-extra",
+    ]
+    assert outcome["mode"] == "verify"
+    assert page.count('class="snapshot-thumb') == 7
+    assert 'id="topbar"' in page
+    assert 'id="snapshot-search"' in page
+    assert 'placeholder="Search component, state or id   ( / )"' in page
+    assert 'id="bucket-sidebar"' in page
+    assert 'id="overview-dialog"' in page
+    assert 'id="lightbox"' in page
+    assert 'id="bucket-menu"' in page
+    assert 'id="kind-menu"' in page
+    assert 'id="display-menu"' in page
+    assert 'data-size="m"' in page
+    assert 'id="clear-filters"' in page
+    assert 'id="result-count"' in page
+    assert 'class="stats' not in page
+    assert "snapshot-card" not in page
+    assert 'id="snapshot-filters"' not in page
+
+
+def test_snapshot_gallery_groups_buckets_kinds_and_components_in_order(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert page.index('id="bucket-01-root"') < page.index('id="bucket-03-sessions"')
+    assert page.index('id="bucket-06-rich-content"') < page.index('id="bucket-07-settings"')
+    section = page.split('id="bucket-06-rich-content"', 1)[1]
+    screens = section.index('data-kind="screen"')
+    sheets = section.index('data-kind="sheet"')
+    components = section.index('data-kind="component"')
+    assert screens < sheets < components
+    assert (
+        section.index("Screens")
+        < section.index("Sheets &amp; Alerts")
+        < section.index("Components")
+    )
+    assert "screen-filmstrip" in section
+    assert "component-masonry" in section
+    assert "connection-status" in page
+
+
+def test_snapshot_gallery_escapes_untrusted_text_everywhere(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert "<script>alert(1)</script>" not in page
+    assert "<script>alert('x')</script>" not in page
+    assert "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;" in page
+    assert '<img src="x"' not in page
+    embedded = page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0]
+    assert "<script" not in embedded
+    assert "\\u003cscript\\u003e" in embedded
+
+
+def test_snapshot_gallery_uses_file_relative_thumbnail_image_references(gallery):
+    root, artifacts = gallery
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert (
+        'src="../../apps/ios/WhaleReinSnapshotTests/__Snapshots__/01-root/component/'
+        'connection-status/online__iphone_light.png"' in page
+    )
+    assert '"actual": "latest/01-root/component/connection-status/' in page
+    assert outcome["missing_images"] == 1
+    assert "Image unavailable" in page
+    assert 'loading="lazy"' in page and 'decoding="async"' in page
+    assert 'class="tile-frame"' in page
+    assert 'class="tile-caption"' in page
+
+
+def test_snapshot_gallery_bundles_images_content_addressed(gallery):
+    root, artifacts = gallery
+    destination = root / "bundle" / "index.html"
+    outcome = snapshot_html.render(root, output=destination, bundle_images=True)
+    page = destination.read_text()
+
+    assert outcome["bundled_images"] > 0
+    copied = sorted((destination.parent / "images").iterdir())
+    assert len(copied) == outcome["bundled_images"]
+    assert all(len(path.stem) == 64 for path in copied)
+    assert 'src="images/' in page
+    assert "../../apps/ios" not in page
+    assert len(copied) < 7
+
+
+def test_snapshot_gallery_empty_artifacts_render_an_empty_state(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    root = tmp_path / "empty"
+    root.mkdir()
+    outcome = snapshot_html.render(root)
+    page = (root / ".local-docs/snapshots/index.html").read_text()
+
+    assert outcome["results"] == 0
+    assert outcome["platforms"] == []
+    assert outcome["mode"] == "unknown"
+    assert page.count('class="thumb"') == 0
+    assert "No snapshots recorded at" in page
+    assert "No snapshots need attention." in page
+    assert "No run.json recorded for this gallery." in page
+    assert "Run './repo test ios-snapshot'" in page
+    assert "<span></span>" not in page
+    assert 'data-attention-count="0"' in page
+
+
+def test_snapshot_gallery_honors_artifact_root_override(tmp_path, monkeypatch):
+    root = tmp_path / "worktree"
+    root.mkdir()
+    artifacts = tmp_path / "elsewhere"
+    artifacts.mkdir()
+    record = _record(
+        "01-root", "component", "badge", "on", "iphone_light", "new", reference=None, actual=None
+    )
+    (artifacts / "results.jsonl").write_text(json.dumps(record) + "\n")
+    monkeypatch.setenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", str(artifacts))
+
+    outcome = snapshot_html.render(root)
+    assert outcome["html"] == str(artifacts / "index.html")
+    assert outcome["results"] == 1
+    explicit = snapshot_html.render(root, artifact_directory=artifacts, output=tmp_path / "x.html")
+    assert explicit["results"] == 1
+    assert (tmp_path / "x.html").is_file()
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    nested = snapshot_html.render(root, artifact_directory=artifacts, output=directory)
+    assert nested["html"] == str(directory / "index.html")
+    assert (directory / "index.html").is_file()
+
+
+def test_snapshot_gallery_tolerates_array_results_and_unknown_values(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+    record = _record(
+        "99-extra",
+        "widget",
+        "mystery",
+        "state",
+        "",
+        "unexpected",
+        platform="web",
+        reference=None,
+        actual=None,
+    )
+    (artifacts / "results.jsonl").write_text(json.dumps([record]))
+    (artifacts / "run.json").write_text("{not json")
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    assert outcome["results"] == 1
+    assert outcome["mode"] == "unknown"
+    assert 'data-status="failed"' in page
+    assert "99-extra" in page
+    assert "web" in page
+
+
+def test_snapshot_gallery_exposes_thumbnail_filters_sidebar_and_lightbox(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    for attribute in (
+        "data-bucket",
+        "data-kind",
+        "data-status",
+        "data-theme",
+        "data-form-factor",
+        "data-font-size",
+        "data-search",
+        "data-snapshot",
+    ):
+        assert attribute in page
+    assert 'data-status-filter="attention"' in page
+    assert 'data-bucket-filter=""' in page
+    assert 'data-bucket-filter="01-root"' in page
+    assert 'data-kind-filter="screen"' in page
+    assert 'data-theme-filter="dark"' in page
+    assert 'data-form-filter="ipad"' in page
+    assert 'data-font-filter="largefont"' in page
+    assert 'class="kind-tag"' in page
+    assert "tile-chips" in page
+    assert "variant-band" in page
+    assert 'data-band="iphone_light"' in page
+    assert 'data-band="ipad_dark"' in page
+    assert ">Dark<" in page
+    assert ">iPad<" in page
+    assert ">Large font<" in page
+    assert 'data-theme="dark"' in page
+    assert 'data-form-factor="ipad"' in page
+    assert 'data-font-size="largefont"' in page
+    assert 'id="lb-copy-id"' in page
+    assert 'id="lb-copy-reproduce"' in page
+    assert 'id="lb-zoom"' in page
+    assert 'id="lb-prev"' in page
+    assert 'id="lb-next"' in page
+    assert 'id="lb-tabs"' in page
+    assert "Before / After" in page
+    assert "Pixel diff" in page
+    assert "Reference" in page and "Actual" in page
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    for item in embedded["items"]:
+        assert item["status"].title() not in item["tags"]
+    assert "Third-party license: daisyUI 5.5.14" in page
+    assert "--thumb-h:160px" in page
+    assert "--thumb-h:230px" in page
+    assert "--thumb-h:320px" in page
+
+
+def test_snapshot_gallery_overview_drawer_holds_summary_and_run_config(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    overview = page.split('id="overview-dialog"', 1)[1]
+
+    assert "Snapshot overview" in overview
+    assert "Needs attention" in overview
+    assert "data-attention=" in overview
+    assert "Buckets" in overview
+    assert "Xcode 27.3 (27C47)" in overview
+    assert "Xcode 27.3 (27C47)" not in page.split('id="overview-dialog"', 1)[0]
+    assert "f7889515" in overview
+    assert "0.98" in overview
+    assert "Run configuration" in overview
+    assert 'data-attention-count="5"' in page
+    assert 'id="attention-banner"' in page
+
+
+def test_snapshot_gallery_renders_screen_and_sheet_filmstrips_and_component_masonry(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    # Screens and sheets are justified filmstrips with uniform two-line captions.
+    assert page.count('class="screen-filmstrip"') == 1
+    assert page.count('class="sheet-filmstrip"') == 1
+    assert page.count('class="snapshot-thumb filmstrip-tile screen-tile"') == 1
+    assert page.count('class="snapshot-thumb filmstrip-tile sheet-tile"') == 1
+    assert 'class="snapshot-thumb filmstrip-tile sheet-tile"' in page
+    sheet_section = page.split('data-kind="sheet"', 1)[1].split("</section>", 1)[0]
+    assert "sheet-filmstrip" in sheet_section
+    assert "component-masonry" not in sheet_section
+    screen_section = page.split('data-kind="screen"', 1)[1].split("</section>", 1)[0]
+    assert "screen-filmstrip" in screen_section
+    assert "component-masonry" not in screen_section
+
+    # Every filmstrip tile carries state then component caption lines with titles;
+    # card thumbs carry only the state caption.
+    assert page.count('class="tile-state" data-state-label=') == 7
+    assert page.count('class="tile-component" data-component-label=') == 2
+    assert 'class="tile-chips"' in page
+    assert "tile-status" not in page
+
+    # Masonry holds only component-kind cards (sheets no longer use cards).
+    assert page.count('class="component-card"') == 5
+    assert page.count('class="component-masonry"') >= 1
+    # Default layout is the dense compact masonry; ordered mode is an opt-in override.
+    masonry = page.split(".component-masonry {", 1)[1].split("}", 1)[0]
+    assert "columns:3" in masonry
+    card_block = page.split(".component-card {", 1)[1].split("}", 1)[0]
+    assert "break-inside:avoid" in card_block
+    ordered_block = page.split(".layout-ordered .component-masonry {", 1)[1].split("}", 1)[0]
+    assert "display:grid" in ordered_block
+    assert "minmax(330px,1fr)" in ordered_block
+    assert ".component-card .ordinal { display:none" in page
+    assert ".layout-ordered .component-card .ordinal { display:inline-flex" in page
+    assert "component-card-head" in page
+    assert "component-states" in page
+    assert page.count('class="snapshot-thumb card-thumb"') == 5
+    assert 'class="component-card"' in page
+    assert 'data-component="tool-output"' in page
+    assert 'data-component="conversation"' in page
+    assert page.count('data-component="tool-output"') == 1
+    assert page.count('data-component="conversation"') == 1
+
+    # Uniform caption block and pluralization.
+    assert ">1 state<" in page
+    assert "1 states" not in page
+    assert "0 states" not in page
+    assert "height:2.5em" in page
+
+
+def test_snapshot_gallery_orders_and_labels_variant_bands(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    root = tmp_path / "bands"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+    variants = [
+        ("alpha", "state-b", "iphone_light"),
+        ("alpha", "state-a", "iphone_light"),
+        ("alpha", "state-a", "iphone_light_largefont"),
+        ("beta", "state-a", "iphone_dark"),
+        ("beta", "state-a", "iphone_dark_largefont"),
+        ("gamma", "state-a", "ipad_light"),
+        ("gamma", "state-a", "weird"),
+    ]
+    records = [
+        _record(
+            "01-root",
+            "component",
+            component,
+            state,
+            variant,
+            "matched",
+            reference=None,
+            actual=None,
+        )
+        for component, state, variant in variants
+    ]
+    (artifacts / "results.jsonl").write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n"
+    )
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    section = page.split('data-kind="component"', 1)[1]
+
+    band_order = [
+        "iphone_light",
+        "iphone_light_largefont",
+        "iphone_dark",
+        "iphone_dark_largefont",
+        "ipad_light",
+        "unknown",
+    ]
+    positions = {band: section.index(f'data-band="{band}"') for band in band_order}
+    assert positions == dict(sorted(positions.items(), key=lambda item: band_order.index(item[0])))
+    assert positions["iphone_dark"] < positions["ipad_light"]
+    assert "iPhone · Light (default)" in section
+    assert "iPhone · Light · Large font" in section
+    assert "iPhone · Dark" in section
+    assert "iPhone · Dark · Large font" in section
+    assert "iPad · Light" in section
+    assert "Other variants" in section
+
+    default_band = section.split('data-band="iphone_light"', 1)[1].split(
+        '<div class="variant-band"', 1
+    )[0]
+    assert 'class="band-count">2<' in default_band
+    assert default_band.index('data-state="state-a"') < default_band.index('data-state="state-b"')
+    # A component may appear once per band: alpha is carded in default and large font.
+    alpha_cards = re.findall(r'<article class="component-card"[^>]*data-component="alpha"', section)
+    assert len(alpha_cards) == 2
+
+
+def test_snapshot_gallery_lightbox_uses_floating_viewer_chrome(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    lightbox = page.split('id="lightbox"', 1)[1]
+
+    assert 'class="lb-shell"' in lightbox
+    assert 'class="lb-bar"' in lightbox
+    assert 'class="lb-foot"' in lightbox
+    assert 'id="lb-copy-id"' in lightbox
+    assert 'id="lb-copy-reproduce"' in lightbox
+    assert 'id="lb-zoom"' in lightbox
+    assert 'id="lb-prev"' in lightbox and 'id="lb-next"' in lightbox
+    assert "rgba(12,12,14,.94)" in page
+    assert "max-width:min(92vw,1280px)" in page
+    assert "actual size" in page.lower()
+    assert "new URLSearchParams(window.location.search).get('theme')" in page
+
+
+def test_snapshot_gallery_inline_script_only_references_existing_element_ids(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    script = page.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    referenced = set(re.findall(r"getElementById\('([^']+)'\)", script))
+    referenced.update(re.findall(r"byId\(\'([^\']+)\'\)", script))
+    missing = {identifier for identifier in referenced if f'id="{identifier}"' not in page}
+    assert not missing
+    assert "Object.values(filterIds)" not in script
+    assert "filterIds" not in script
+
+
+OVERSIZED_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    + b"\x00\x00\x00\x0dIHDR"
+    + (2000).to_bytes(4, "big")
+    + (3000).to_bytes(4, "big")
+    + b"\x08\x06\x00\x00\x00"
+    + b"fake-pixels"
+)
+WEBP_BYTES = b"RIFF\x16\x00\x00\x00WEBPVP8 " + b"fake-webp-payload"
+
+
+def _fake_tool(available):
+    def which(name):
+        return f"/usr/bin/{name}" if name in available else None
+
+    return which
+
+
+def test_snapshot_gallery_embeds_images_as_webp_data_uris(gallery, monkeypatch):
+    root, artifacts = gallery
+    oversized = root / changed_actual(root)
+    oversized.write_bytes(OVERSIZED_PNG)
+    calls = []
+
+    def fake_run(arguments, **kwargs):
+        calls.append(list(arguments))
+        return SimpleNamespace(returncode=0, stdout=WEBP_BYTES)
+
+    monkeypatch.setattr(snapshot_html.shutil, "which", _fake_tool({"cwebp"}))
+    monkeypatch.setattr(snapshot_html.subprocess, "run", fake_run)
+    destination = root / "embedded" / "index.html"
+    outcome = snapshot_html.render(root, output=destination, embed_images=True)
+    page = destination.read_text()
+
+    assert outcome["image_mode"] == "embedded"
+    assert outcome["embedded_images"] == 3
+    assert outcome["embedded_webp"] == 3
+    assert outcome["embedded_original_png"] == 0
+    assert outcome["deduplicated_images"] > 0
+    assert "data:image/webp;base64," in page
+    assert "data:image/png;base64," not in page
+    assert 'src="images/' not in page
+    assert "Image unavailable" in page
+    resize_calls = [call for call in calls if "-resize" in call]
+    assert resize_calls and "800" in resize_calls[0] and "1200" in resize_calls[0]
+    assert (
+        page.count('"data:image/webp;base64,')
+        or page.count("data:image/webp;base64,") > (outcome["embedded_images"])
+    )
+
+
+def changed_actual(root):
+    record = json.loads((root / ".local-docs/snapshots/results.jsonl").read_text().splitlines()[0])
+    return record["actual"]
+
+
+def test_snapshot_gallery_embeds_original_png_without_transcoder(gallery, monkeypatch):
+    root, artifacts = gallery
+    (root / changed_actual(root)).write_bytes(b"not really an image")
+    monkeypatch.setattr(snapshot_html.shutil, "which", _fake_tool(set()))
+    destination = root / "embedded-png" / "index.html"
+    outcome = snapshot_html.render(root, output=destination, embed_images=True)
+    page = destination.read_text()
+
+    assert outcome["embedded_original_png"] == 3
+    assert outcome["embedded_webp"] == 0
+    embedded = re.search(r"data:image/png;base64,([A-Za-z0-9+/=]+)", page)
+    assert embedded is not None
+    assert base64.b64decode(embedded.group(1)).startswith(b"\x89PNG")
+
+
+def test_snapshot_gallery_embeds_sips_resized_png_on_macos(gallery, monkeypatch):
+    root, artifacts = gallery
+    (root / changed_actual(root)).write_bytes(OVERSIZED_PNG)
+    monkeypatch.setattr(snapshot_html.sys, "platform", "darwin")
+    monkeypatch.setattr(snapshot_html.shutil, "which", _fake_tool({"sips"}))
+
+    def fake_run(arguments, **kwargs):
+        destination = Path(arguments[arguments.index("--out") + 1])
+        destination.write_bytes(b"\x89PNG\r\n\x1a\nresized")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(snapshot_html.subprocess, "run", fake_run)
+    destination = root / "embedded-sips" / "index.html"
+    outcome = snapshot_html.render(root, output=destination, embed_images=True)
+    page = destination.read_text()
+
+    assert outcome["embedded_resized_png"] == 1
+    assert outcome["embedded_original_png"] == 2
+    assert "data:image/png;base64," in page
+
+
+def test_snapshot_gallery_rejects_bundle_and_embed_together(gallery):
+    root, artifacts = gallery
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        snapshot_html.render(root, bundle_images=True, embed_images=True)
+
+
+def test_snapshot_gallery_embed_never_upscales_small_images(gallery, monkeypatch):
+    root, artifacts = gallery
+    calls = []
+
+    def fake_run(arguments, **kwargs):
+        calls.append(list(arguments))
+        return SimpleNamespace(returncode=0, stdout=WEBP_BYTES)
+
+    monkeypatch.setattr(snapshot_html.shutil, "which", _fake_tool({"cwebp"}))
+    monkeypatch.setattr(snapshot_html.subprocess, "run", fake_run)
+    snapshot_html.render(root, output=root / "small" / "index.html", embed_images=True)
+    assert calls and all("-resize" not in call for call in calls)
+
+
+def test_snapshot_gallery_falls_back_when_cwebp_fails(gallery, monkeypatch):
+    root, artifacts = gallery
+    monkeypatch.setattr(snapshot_html.shutil, "which", _fake_tool({"cwebp"}))
+    monkeypatch.setattr(
+        snapshot_html.subprocess,
+        "run",
+        lambda arguments, **kwargs: SimpleNamespace(returncode=1, stdout=b"not-webp"),
+    )
+    outcome = snapshot_html.render(
+        root, output=root / "failed-webp" / "index.html", embed_images=True
+    )
+    assert outcome["embedded_webp"] == 0
+    assert outcome["embedded_original_png"] == 2
+
+
+def test_snapshot_gallery_has_sticky_band_context_and_back_to_top(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert ".bucket-heading { position:sticky" in page
+    assert ".band-heading { position:sticky" in page
+    assert "scroll-margin-top:calc(" in page
+    assert "--topbar-h" in page and "--mobile-nav-h" in page
+    assert 'id="back-to-top"' in page
+    assert 'aria-label="Back to top"' in page
+    assert "prefers-reduced-motion: reduce" in page
+    assert "backToTop.hidden" in page
+    assert "window.scrollTo" in page
+    band_block = page.split(".band-heading {", 1)[1].split("}", 1)[0]
+    assert "background:var(--color-base-200)" in band_block
+    assert "opacity:" not in band_block
+    assert "border-bottom:1px solid var(--color-base-300)" in band_block
+    assert "z-index:24" in band_block
+    bucket_block = page.split(".bucket-heading {", 1)[1].split("}", 1)[0]
+    assert "background:var(--color-base-200)" in bucket_block
+    assert "z-index:25" in bucket_block
+
+
+def test_snapshot_gallery_lightbox_has_share_download_and_band_label(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    lightbox = page.split('id="lightbox"', 1)[1]
+
+    assert 'id="lb-copy-link"' in lightbox
+    assert 'id="lb-download" download' in lightbox
+    assert 'id="lb-band"' in lightbox
+    assert "Copy link" in lightbox
+    assert "Download" in lightbox
+    assert "copyLinkButton.setAttribute('data-copy', base + '#'" in page
+    assert "downloadButton.setAttribute('download'" in page
+    assert "window.location.href.split('#')[0]" in page
+    assert "bandNode.textContent = item.band" in page
+    assert '"band":' in page
+    assert "iPhone \\u00b7 Light (default)" in page
+
+
+def test_snapshot_gallery_sidebar_kind_breakdown_is_clickable(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    sidebar = page.split('id="bucket-sidebar"', 1)[1].split("</aside>", 1)[0]
+
+    assert 'class="kind-chip"' in sidebar
+    assert 'data-kind-filter="component"' in sidebar
+    assert 'data-kind-filter="screen"' in sidebar
+    assert 'aria-pressed="false"' in sidebar
+    assert ".kind-chip.active" in page
+    assert "updatePressed('[data-kind-filter]'" in page
+
+
+def test_snapshot_gallery_overview_indexes_components_and_bands_show_ordinals(gallery):
+    root, artifacts = gallery
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    overview = page.split('id="overview-dialog"', 1)[1]
+
+    assert "component-index" in overview
+    assert ">Component<" in overview and ">Bands<" in overview
+    assert overview.count("component-jump") == outcome["components"] == 7
+    assert 'data-jump="component-' in overview
+    assert "iPhone · Light (default)" in overview
+    assert "iPhone · Dark" in overview or "iPad · Light" in overview
+    assert 'class="ordinal"' in page
+    assert 'data-ordinal="' in page
+    assert 'class="tile-ordinal"' in page
+    assert "[data-jump]" in page
+    assert "jump-highlight" in page
+
+
+def test_snapshot_gallery_search_highlights_captions_and_variant_tokens(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    assert "function highlightLabel(" in page
+    assert "document.createElement('mark')" in page
+    assert ".tile-caption mark" in page
+    assert 'data-state-label="' in page
+    assert 'data-component-label="' in page
+    assert "Search component, state or id   ( / )" in page
+    assert "Escape" in page and "clearButton.click()" in page
+    variant_tokens = re.findall(r'data-search="([^"]*)"', page)
+    assert variant_tokens
+    assert any("iphone" in token and "light" in token for token in variant_tokens)
+
+
+def test_snapshot_gallery_has_persisted_compact_ordered_layout_toggle(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    menu = page.split('id="display-menu"', 1)[1].split("</details>", 1)[0]
+    overview = page.split('id="overview-dialog"', 1)[1]
+
+    assert 'role="group" aria-label="Component card layout"' in menu
+    assert 'data-layout="compact"' in menu and 'aria-pressed="true"' in menu
+    assert 'data-layout="ordered"' in menu and 'aria-pressed="false"' in menu
+    assert ">Compact<" in menu and ">Ordered<" in menu
+    assert "snapshot-gallery-layout" in page
+    assert "layout-ordered" in page
+    assert "var savedLayout = 'compact'" in page
+    assert "document.documentElement.classList.toggle('layout-ordered', ordered)" in page
+    assert "document.body.dataset.cardLayout" in page
+    assert "setLayout('compact', true)" in page
+    assert "Compact</strong> layout" in overview
+    assert "Ordered</strong> layout" in overview
+    assert "Display → Layout" in overview

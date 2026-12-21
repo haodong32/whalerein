@@ -25,6 +25,7 @@ without executing a task.
 | `generate ios` | Generate the Xcode project on macOS. Xcode prepares Rust bindings during builds. |
 | `test [TARGET]` | Run native unit tests by default; see selection below. |
 | `report RUN_DIRECTORY` | Render saved report.json as report.html in the run directory. |
+| `report snapshots [--bundle-images\|--embed-images] [--output PATH]` | Aggregate saved golden snapshot results and rerender the offline gallery (default `.local-docs/snapshots/index.html`). `--embed-images` inlines every image as a `data:` URI into one self-contained HTML file. |
 | `recover RUN_DIRECTORY` | Clean up resources whose ownership is recorded in an abandoned run. |
 | `proto` | Generate committed Go/JS bindings. Use `check proto` to verify consistency. |
 | `bench` | Measure the plugin–Access–client path under controlled network conditions. |
@@ -406,12 +407,19 @@ validation are required. The command accepts:
 ./repo test protocol-vectors --list
 ./repo test integration
 ./repo test ios-integration --simulator SIMULATOR_UDID
+./repo test ios-snapshot --simulator SIMULATOR_UDID
+RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only ConnectionStatusSnapshots
 ```
 
 `protocol` is an alias for `protocol-vectors`. `integration` runs
 `protocol-vectors`, `storage`, `transport`, `chain`, and `native-dsh`. The iOS targets require a native macOS host. Use
 `ios-unit`, `ios-ui`, and `ios-integration` for whole plans, or `ios-ui-smoke`
 for the CI smoke selection. Bare test selects registered unit targets only.
+
+The iOS golden snapshot plan is a fifth leaf (`ios-snapshot`) and is isolated
+from `ios-unit`: it builds the `Snapshot` test plan on the `WhaleReinSnapshot`
+scheme, never enters the Unit coverage gate and is not selected by a bare
+`./repo test`. See [Snapshot tests](#snapshot-tests).
 
 The Android JDK-only project is `android-state` (Kotlin/JVM, Gradle included
 build). It is a normal unit target and supports `check`, `test`, `--only` and
@@ -441,6 +449,7 @@ Instrumentation case selection filters parsed case IDs, and an unmatched
 | `--integration-timeout SECONDS` | Linux integration targets | Positive run deadline covering preparation through execution, defaults to 7200 seconds. |
 | `--simulator UDID` | iOS targets | Exact Simulator device UDID. |
 | `--shard INDEX/COUNT` | `ios-ui` | Run a 1-based shard of the sorted XCTest inventory, with 2–8 shards. Incompatible with `--only`. |
+| `--record` | `ios-snapshot` | Record or update golden baselines instead of verifying. Equivalent to `RECORD_SNAPSHOTS=1` for that run. |
 
 Run different iOS shards on separate simulators or runners. Cover all shards of
 one revision and one test plan to verify the full UI suite.
@@ -479,6 +488,83 @@ For example, with project ID `host` and file `test/example.test.js`:
 
 The first selects the slash name; the second selects the literal tilde name.
 The example file/names illustrate syntax; use actual IDs from your saved report.
+
+## Snapshot tests
+
+`ios-snapshot` renders the seven-bucket golden snapshot plan on a real iOS
+simulator and writes an offline review gallery. It needs macOS, Xcode and a
+simulator UDID when more than one iPhone is booted.
+
+```bash
+./repo generate ios
+./repo test ios-snapshot --only ConnectionStatusSnapshots --simulator SIMULATOR_UDID
+RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only ConnectionStatusSnapshots --simulator SIMULATOR_UDID
+RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --simulator SIMULATOR_UDID   # full re-record
+./repo report snapshots
+./repo report snapshots --bundle-images --output /tmp/snapshot-gallery/index.html
+./repo report snapshots --embed-images --output /tmp/standalone-gallery.html
+```
+
+- The plan builds `TestPlans/Snapshot.xctestplan` on the `WhaleReinSnapshot`
+  scheme. `ios-unit`, `ios-ui` and `ios-integration` keep the `WhaleRein` scheme
+  and never build the snapshot target, so `--fast` and the Unit coverage gate
+  are unaffected.
+- `--only` is a literal case-sensitive substring of the XCTest identifier
+  (`WhaleReinSnapshotTests/<Class>/test_<state>`), `--list` discovers cases
+  without running bodies, and `--only`/`--list` fail when nothing matches.
+  `--json` and `--output` keep the usual run-directory contract.
+- Record mode is requested with `RECORD_SNAPSHOTS=1` (truthy `1`/`true`/`yes`/`on`)
+  or `--record`; every other run verifies. Verification failures keep the run
+  report and exit non-zero while still refreshing the gallery.
+- The runner injects absolute worktree paths into a derived `verification.xctestrun`
+  (`TestTargets.EnvironmentVariables`):
+  `WHALEREIN_SNAPSHOT_REFERENCE_ROOT` (`apps/ios/WhaleReinSnapshotTests/__Snapshots__`),
+  `WHALEREIN_SNAPSHOT_ARTIFACT_ROOT` (`.local-docs/snapshots`),
+  `WHALEREIN_SNAPSHOT_REPO_ROOT`, `WHALEREIN_SNAPSHOT_RECORD` (`1`/`0`) and
+  `WHALEREIN_SNAPSHOT_RUN_CONFIG` (JSON with xcode, simulator, runtime, arch and
+  git commit). The harness adds display scale and precision fields itself.
+- Artifacts stay untracked under `.local-docs/snapshots/`: `results.jsonl`
+  (append-only, one JSON object per snapshot, deduplicated by `id` keeping the
+  newest `recordedAt`), `run.json` (mode plus run configuration), `latest/`
+  (actual/diff PNGs) and the generated `index.html`. The gallery is regenerated
+  after every `ios-snapshot` run; a render failure is reported on stderr but does
+  not mask the test or verification exit code.
+- The gallery is one offline HTML page that reuses the packaged daisyUI assets
+  inline (no CDN, no new frontend build) and is designed around the images: a
+  slim sticky top bar (status chips, search, bucket/kind/display filter menus,
+  thumbnail-size control, Overview) and a sticky bucket sidebar on wide screens
+  (a scrollable chip row on narrow screens). Each bucket renders screens and
+  sheets as dense justified filmstrips with uniform two-line captions (state,
+  then component) and chips overlaid on the image, and components as
+  multi-column component cards with their states wrapped inside, so
+  single-state components do not leave empty rows and all screens scan in a few
+  rows. Thumbnail sizes are S/M/L (screens 200/300/420px, sheets 180/260/360px,
+  in-card states 160/230/320px × 0.75). The lightbox is a viewer: dark neutral
+  backdrop with a centered screenshot, floating top toolbar (status, copy,
+  Fit/Actual size, prev/next, close) and a bottom metadata line with the full
+  snapshot id and bucket/kind/component.
+  Search and filters combine, hide empty cards and groups, and update the
+  result count; `/` focuses search.
+  Clicking a thumbnail opens a near-fullscreen lightbox with prev/next, zoom,
+  copy-id/copy-reproduce, and reference/actual/diff tabs plus a before/after
+  slider for changed or failed snapshots. Run configuration, the bucket summary
+  and the needs-attention list live in an Overview drawer that is closed by
+  default; it opens automatically only when something needs review. By default
+  image references are relative so the file opens directly via `file://`;
+  `--bundle-images` copies referenced images content-addressed into
+  `<output dir>/images/` for artifact uploads; `--embed-images` inlines every
+  image as a `data:` URI so a single HTML file works in sandboxed previews
+  (blob/srcdoc iframes) that cannot resolve relative subresources. Embedded
+  mode prefers downscaled WebP via `cwebp` (max dimension 1200px, quality 82,
+  never upscaled), then macOS `sips` PNG resizing, then the original PNG bytes;
+  identical files are deduplicated by content hash. It is mutually exclusive
+  with `--bundle-images`.
+- Golden PNGs under `apps/ios/WhaleReinSnapshotTests/__Snapshots__/**/*.png` are
+  tracked by Git LFS; CI checkouts must enable `lfs: true`. CI runs this lane as
+  a separate non-blocking job until the baselines are stable.
+- The gallery source is `reports/snapshot_html.py` plus
+  `templates/snapshot-report.html`; tests use a temporary fixture tree and never
+  require a simulator.
 
 ## Test scope and cost notices
 
@@ -590,7 +676,8 @@ Unix-only suite still gets checks and builds on Windows.
 | `runners/` | Ecosystem-specific commands, discovery and coverage. `runners/kotlin.py` owns the JDK-only Gradle state runner; `runners/android.py` owns explicit device suites and the Core bridge JVM suite. |
 | `process.py` | Child processes, deadlines, process-group cancellation and capture. |
 | `reports/model.py` | Versioned facts, validation and atomic persistence. |
-| `reports/html.py` | Offline HTML presentation. |
+| `reports/html.py` | Offline HTML presentation for test reports. |
+| `reports/snapshot_html.py` | Offline snapshot gallery: dedupe, relative or bundled images and daisyUI presentation. |
 | `doctor.py`, `proto.py`, `commits.py` | Independent repository workflows. |
 
 The CLI resolves a target once and delegates to its native runner.

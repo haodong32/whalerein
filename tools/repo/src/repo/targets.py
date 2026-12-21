@@ -26,6 +26,7 @@ INTEGRATION = (
 )
 IOS = (
     Target("ios-unit", "ios", "iOS XCTest unit plan"),
+    Target("ios-snapshot", "ios", "iOS XCTest golden snapshot plan"),
     Target("ios-ui", "ios", "iOS XCTest UI plan"),
     Target("ios-ui-smoke", "ios", "four CI UI smoke cases", leaf=False),
     Target("ios-integration", "ios", "iOS stack-backed integration plan"),

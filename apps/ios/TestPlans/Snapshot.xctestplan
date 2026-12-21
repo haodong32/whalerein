@@ -1,0 +1,31 @@
+{
+  "configurations" : [
+    {
+      "id" : "C0A1B2C3-D4E5-4F60-8192-A3B4C5D6E7FB",
+      "name" : "Default",
+      "options" : {
+        "language" : "en",
+        "region" : "US"
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "codeCoverage" : false,
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:WhaleRein.xcodeproj",
+      "identifier" : "4FF69D3BE0B801079DB544C1",
+      "name" : "WhaleRein"
+    }
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:WhaleRein.xcodeproj",
+        "identifier" : "6F548DEDFDBFDE0A4ECE5F51",
+        "name" : "WhaleReinSnapshotTests"
+      }
+    }
+  ],
+  "version" : 1
+}

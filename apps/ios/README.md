@@ -137,6 +137,7 @@ are scoped to each run under `.data/runs/`. Identify devices with
 | `WhaleRein` | `Unit` (default), `Integration`, `UI` | app + all test targets | Build and `-testPlan` selection |
 | `WhaleReinTests` | `Unit` | `WhaleReinTests` | Focused unit runs (XCTest + Swift Testing) |
 | `WhaleReinUITests` | `UI` | `WhaleReinUITests` | Focused XCTest/XCUIAutomation runs |
+| `WhaleReinSnapshot` | `Snapshot` | `WhaleReinSnapshotTests` | Golden-image record/verify |
 
 The `WhaleRein` scheme includes the `WhaleReinIntegrationTests` target in the
 `Integration` test plan.
@@ -237,12 +238,14 @@ WhaleRein/
   Views/          SwiftUI screens and reusable rows
   Resources/      Localizable.xcstrings, Assets.xcassets
 WhaleReinTests/         Swift Testing unit tests
+WhaleReinSnapshotTests/ Golden-image suites (Suites/) + harness/fixtures (Support/)
+                        and committed baselines (__Snapshots__/)
 WhaleReinUITests/       XCTest UI tests
 WhaleReinIntegrationTests/ Stack-backed Integration suite
 Config/WhaleRein-Info.plist
 Config/WhaleRein-Debug-Info.plist
 Config/BuildMetadata.xcconfig (generated, git-ignored)
-TestPlans/{Unit,Integration,UI}.xctestplan
+TestPlans/{Unit,Integration,UI,Snapshot}.xctestplan
 scripts/{build,generate-project,release-surface-scan,verify-build-channels}.sh
 ```
 
@@ -554,6 +557,74 @@ view.
   and Xcode. The Unit plan's `ContractParityTests/testLocalStackParity` remains
   an explicit skip; the live contract comparison is this stack-backed plan, not
   the placeholder.
+
+## Snapshot tests
+
+The client keeps a golden-image baseline for screens, sheets and components.
+`WhaleReinSnapshotTests` renders SwiftUI views offscreen with
+`pointfreeco/swift-snapshot-testing` and compares them against committed PNGs.
+It is a separate hosted unit-test target built only by the `WhaleReinSnapshot`
+scheme and the `Snapshot` test plan, so the `WhaleRein` scheme, the `Unit` plan,
+`./repo test ios-unit` and unit coverage never build or run it.
+
+```sh
+UDID=<simulator-udid>
+
+# Verify every recorded baseline; fails on a missing baseline or a mismatch.
+./repo test ios-snapshot --simulator "$UDID"
+
+# Iterate on one suite/class (case-sensitive XCTest-id substring) or one bucket.
+./repo test ios-snapshot --only SmokeSnapshots --simulator "$UDID"
+./repo test ios-snapshot --only 06_ --simulator "$UDID"
+
+# Record or update baselines.
+RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only <ClassName> --simulator "$UDID"
+
+# Regenerate the offline gallery only.
+./repo report snapshots
+```
+
+References live under
+`apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`
+(buckets `01-root` … `07-settings`; kinds `screen`, `sheet`, `component`;
+variants `iphone_light`, `iphone_dark`, `ipad_light`,
+`iphone_light_largefont`). Every run exports the rendered image to
+`.local-docs/snapshots/latest/<bucket>/<kind>/<component>/…png` and a
+`<state>__<variant>.diff.png` for mismatches, appends one JSON object per
+snapshot to `.local-docs/snapshots/results.jsonl`, writes `run.json`, and the
+`ios-snapshot` lane regenerates `.local-docs/snapshots/index.html`. `.local-docs/`
+is untracked, so PNGs can be inspected directly instead of unpacking `.xcresult`.
+
+Rendering is deterministic: `Support/SnapshotHarness.swift` fixes locale
+`en_US`, timezone `UTC`, Gregorian calendar, display scale `2.0`, the
+`2026-01-01T00:00:00Z` clock, animations off, and the iPhone `393×852 pt` /
+iPad `1024×768 pt` canvases, and injects `colorScheme` and `dynamicTypeSize`.
+Capture goes through a zero-safe-area window attached to the app's
+`UIWindowScene`, made key and captured with `drawHierarchy(afterScreenUpdates:)`
+after freezing time-based Core Animation, so iOS 26/27 Liquid Glass, material
+surfaces and SF Symbols composite as they do on screen; `CALayer.render` remains
+a documented lossy fallback for hosts without a window scene. The comparison
+tolerance is `precision: 0.999, perceptualPrecision: 0.98`: the render-server
+capture path can move a handful of glass-edge pixels by one channel value
+between runs (worst observed 0.99972 match, 0.028% of pixels), so the 0.1% pixel
+budget absorbs that dither while still failing real layout/color/text
+regressions.
+Bucket suites live in `WhaleReinSnapshotTests/Suites/`, shared fixtures in
+`Support/SnapshotFixtures.swift`, bucket fixtures in
+`Support/Fixtures_<bucket>.swift`; the harness API is frozen by
+`.local-docs/plans/2026-12-20-golden-snapshot-contract.md`.
+
+Direct `xcodebuild test -scheme WhaleReinSnapshot -testPlan Snapshot` runs also
+work without the repo runner: create `.local-docs/snapshots/record.marker` (or
+set `RECORD_SNAPSHOTS=1`) before the run and remove it afterwards to record.
+`WHALEREIN_SNAPSHOT_REFERENCE_ROOT`, `_ARTIFACT_ROOT`, `_REPO_ROOT`, `_RECORD`
+and `_RUN_CONFIG` override the derived paths and run metadata; the repo runner
+injects absolute worktree paths because it builds from a mirror copy of the
+tree.
+
+Baseline PNGs are covered by the repository's Git LFS rules (`*.png`), so a CI
+checkout that runs the Snapshot plan needs `lfs: true` or the baselines are LFS
+pointer files. The Snapshot plan is not a required CI gate yet.
 
 ## Known limitations
 
