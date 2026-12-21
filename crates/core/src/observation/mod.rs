@@ -71,6 +71,20 @@ fn watch_fatal(error: &CoreError) -> bool {
     if matches!(error.code(), "payload_too_large" | "invalid_argument") {
         return true;
     }
+    // A Host-proven missing Session (or the source instance that owns it)
+    // cannot be repaired by rebuilding the transport; surface `not_found`
+    // instead of reconnecting until cancellation. A stale target or busy
+    // source is reported as `conflict` and stays reconnectable because it can
+    // clear on the next source incarnation.
+    if matches!(
+        error,
+        CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::NotFound),
+            ..
+        }
+    ) {
+        return true;
+    }
     if matches!(
         error.code(),
         // A scope denial is an authoritative answer, not a transport problem.

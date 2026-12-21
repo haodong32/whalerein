@@ -1083,6 +1083,14 @@ impl DeviceWsClient {
             return Err(AccessError::protocol("request receipt identity mismatch"));
         }
         if receipt.status == whalerein_proto::OnlineStatus::Rejected as i32 {
+            // A rejection that names the durable command id is Access's strict
+            // receipt-identity response to a duplicate command id submitted
+            // under a new request id. The command layer must recover that
+            // durable outcome by command id (WIRE); returning a generic denial
+            // here would discard the evidence and look like failed authority.
+            if !receipt.command_id.is_empty() {
+                return Ok(receipt);
+            }
             return Err(AccessError {
                 reason: "Access rejected the command request".to_owned(),
                 status: Some(403),
@@ -2694,7 +2702,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_request_ws_maps_a_rejected_receipt_to_a_forbidden_error() {
+    async fn submit_request_ws_maps_a_bodyless_rejected_receipt_to_a_forbidden_error() {
         let (client, mut outbound) = request_client();
         let requests = client.requests.clone();
         tokio::spawn(async move {
@@ -2716,6 +2724,38 @@ mod tests {
             .expect_err("rejected receipt must fail");
         assert_eq!(error.status, Some(403));
         assert_eq!(error.code, Some(whalerein_proto::ErrorCode::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn submit_request_ws_returns_a_rejected_duplicate_receipt_for_recovery() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        tokio::spawn(async move {
+            let _ = outbound.recv().await;
+            requests.dispatch(
+                3,
+                RequestLane::Receipt,
+                "req-1",
+                RequestLaneReply::Receipt(RequestReceipt {
+                    request_id: "req-1".to_owned(),
+                    command_id: "cmd-1".to_owned(),
+                    status: whalerein_proto::OnlineStatus::Rejected as i32,
+                    ..RequestReceipt::default()
+                }),
+            );
+        });
+        let mut request = command_request("req-1");
+        request.command_id = "cmd-1".to_owned();
+        let receipt = client
+            .submit_request_ws(&request)
+            .await
+            .expect("a rejection naming the durable command must reach the command layer");
+        assert_eq!(
+            receipt.status,
+            whalerein_proto::OnlineStatus::Rejected as i32
+        );
+        assert_eq!(receipt.command_id, "cmd-1");
+        assert_eq!(receipt.request_id, "req-1");
     }
 
     #[tokio::test]

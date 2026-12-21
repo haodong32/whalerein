@@ -59,6 +59,51 @@ struct SubmitFailure {
     definitely_unsent: bool,
 }
 
+/// Submission receipt classification. Only the WebSocket command lane can
+/// report a duplicate command id backed by an earlier durable request; the
+/// receipt echoes that durable command id while answering this new request
+/// identity.
+#[derive(Debug)]
+enum SubmittedReceipt {
+    Receipt(RequestReceipt),
+    DuplicateRejected(RequestReceipt),
+}
+
+impl SubmittedReceipt {
+    fn receipt(&self) -> &RequestReceipt {
+        match self {
+            Self::Receipt(receipt) | Self::DuplicateRejected(receipt) => receipt,
+        }
+    }
+}
+
+/// Result of an authoritative recovery probe by durable command id.
+#[derive(Debug)]
+pub(crate) enum RecoveredCommand {
+    /// The Host journal proved a terminal or explicitly-unknown outcome.
+    Outcome(Box<CommandHandle>),
+    /// The Host journal explicitly proved no command with this identity
+    /// exists.
+    NotFound,
+    /// A durable row exists (or was expected) but did not reach a proven
+    /// outcome within the foreground budget, or the budget expired after only
+    /// retryable query failures. Never proof of absence; callers must not
+    /// resubmit or report the identity as absent.
+    Pending,
+}
+
+/// One journal recovery probe. Bundled so the probe entry points stay within
+/// the argument-count lint while keeping identity and transport inputs explicit.
+#[derive(Clone, Copy)]
+pub(crate) struct RecoveryProbe<'a> {
+    pub(crate) host_id: &'a str,
+    pub(crate) device_id: &'a str,
+    pub(crate) channel: &'a SecureChannel,
+    pub(crate) request_id: &'a str,
+    pub(crate) command_id: &'a str,
+    pub(crate) wait_for_absent: bool,
+}
+
 struct Admission {
     config: crate::api::config::ConfigStore,
     profile: std::path::PathBuf,
@@ -513,11 +558,11 @@ impl CommandService {
         let bound = self.admitted_result_bound(request);
         #[cfg(test)]
         if self.legacy_http_query && self.connection_for(&request.host_id).is_err() {
-            let receipt = self
+            let submitted = self
                 .submit(request)
                 .await
                 .map_err(|failure| failure.error)?;
-            if let Some(status) = DomainStatus::from_proto(receipt.status) {
+            if let Some(status) = DomainStatus::from_proto(submitted.receipt().status) {
                 if status.is_terminal() && status != DomainStatus::Succeeded {
                     return Err(status_error(status, None));
                 }
@@ -570,6 +615,13 @@ impl CommandService {
             Some(whalerein_proto::request_payload::Payload::CreateSession(_)) => ("create", ""),
             Some(whalerein_proto::request_payload::Payload::ForkSession(request)) => {
                 ("fork", request.session_id.as_str())
+            }
+            // A question answer is scoped to the session whose batch it
+            // answers. Record that session beside the durable command identity
+            // so recovery can refuse to attribute an answer handle to another
+            // session without guessing from a caller-supplied batch id.
+            Some(whalerein_proto::request_payload::Payload::AnswerQuestion(answer)) => {
+                ("", answer.session_id.as_str())
             }
             _ => ("", ""),
         };
@@ -695,8 +747,8 @@ impl CommandService {
             self.cache.remove_unsent_command(&request_id)?;
             return Err(error);
         }
-        let receipt = match self.submit(&request).await {
-            Ok(receipt) => receipt,
+        let submitted = match self.submit(&request).await {
+            Ok(submitted) => submitted,
             Err(failure) => {
                 if failure.definitely_unsent {
                     self.cache.remove_unsent_command(&request_id)?;
@@ -704,6 +756,29 @@ impl CommandService {
                 return Err(failure.error);
             }
         };
+        let receipt = match submitted {
+            SubmittedReceipt::Receipt(receipt) => receipt,
+            SubmittedReceipt::DuplicateRejected(_) => {
+                // Access rejects a duplicate command id submitted under a new
+                // request id with a receipt naming the durable command. Its
+                // identity was already checked against this request in
+                // `submit`; the new request has no durable row to wait on, so
+                // recover the Host journal outcome by command id instead of
+                // treating the rejection as a failed or unauthorized command
+                // (WIRE).
+                return self
+                    .recover_duplicate_command(
+                        host_id,
+                        device_id,
+                        channel,
+                        &request_id,
+                        &command_id,
+                    )
+                    .await;
+            }
+        };
+        let receipt_status =
+            DomainStatus::from_proto(receipt.status).unwrap_or(DomainStatus::Unknown);
         // The original R is registered now; renew exactly it while the Host
         // acceptance receipt and the terminal result are awaited.
         let _heartbeat = CommandHeartbeat::start(
@@ -711,8 +786,6 @@ impl CommandService {
             self.request_lane_for(&request.host_id),
             request_id.clone(),
         );
-        let receipt_status =
-            DomainStatus::from_proto(receipt.status).unwrap_or(DomainStatus::Unknown);
         // A terminal copy can describe a previously attempted command. In
         // particular, an WebSocket completion ACK may be lost after delivery, so
         // host_offline is not by itself proof that the command was unsent.
@@ -1022,15 +1095,163 @@ impl CommandService {
         }
     }
 
-    /// Recover a terminal command payload over the current channel after a
-    /// reconnect. The host is the execution dedupe point, keyed by command id.
-    pub async fn get_command_result(
+    /// Recover the durable outcome of a command id that Access rejected as a
+    /// duplicate submitted under a new request id.
+    ///
+    /// The new request identity has no durable Access row to wait on, so the
+    /// Host journal is authoritative. Probe it by command id within the
+    /// foreground budget without replaying the command; a found row that is
+    /// still `Admitted` or `Unknown` is not proof of failure, so the pending
+    /// identity is kept until the budget expires.
+    async fn recover_duplicate_command(
+        &self,
+        host_id: &str,
+        device_id: &str,
+        channel: &SecureChannel,
+        request_id: &str,
+        command_id: &str,
+    ) -> CoreResult<CommandHandle> {
+        match self
+            .recover_command_by_id(host_id, device_id, channel, request_id, command_id, true)
+            .await?
+        {
+            RecoveredCommand::Outcome(handle) => Ok(*handle),
+            RecoveredCommand::NotFound | RecoveredCommand::Pending => Err(CoreError::UnknownResult),
+        }
+    }
+
+    /// Probe the Host journal by command id within the foreground budget.
+    ///
+    /// `wait_for_absent` distinguishes a duplicate (whose original may still be
+    /// reaching the journal) from a recovery-first probe that may legitimately
+    /// name a command that was never submitted. No probe replays the command.
+    /// `ChannelMismatch` becomes `StaleCommand` so the caller can retry on a
+    /// fresh channel.
+    ///
+    /// `NotFound` is returned only when the Host explicitly answered that no
+    /// row exists. Running out of budget is never proof of absence: even when
+    /// every probe failed with retryable transport or query errors, the
+    /// identity stays `Pending` so callers do not resubmit or report the
+    /// command as absent.
+    pub(crate) async fn recover_command_by_id(
+        &self,
+        host_id: &str,
+        device_id: &str,
+        channel: &SecureChannel,
+        request_id: &str,
+        command_id: &str,
+        wait_for_absent: bool,
+    ) -> CoreResult<RecoveredCommand> {
+        let probe = RecoveryProbe {
+            host_id,
+            device_id,
+            channel,
+            request_id,
+            command_id,
+            wait_for_absent,
+        };
+        self.recover_command_by_id_within(FOREGROUND_WAIT, &probe)
+            .await
+    }
+
+    /// Test-only entry point with a shortened foreground budget so tests can
+    /// exercise budget exhaustion without waiting the production interval.
+    #[cfg(test)]
+    pub(crate) async fn recover_command_by_id_with_budget(
+        &self,
+        budget: Duration,
+        probe: &RecoveryProbe<'_>,
+    ) -> CoreResult<RecoveredCommand> {
+        self.recover_command_by_id_within(budget, probe).await
+    }
+
+    async fn recover_command_by_id_within(
+        &self,
+        budget: Duration,
+        probe: &RecoveryProbe<'_>,
+    ) -> CoreResult<RecoveredCommand> {
+        let RecoveryProbe {
+            host_id,
+            device_id,
+            channel,
+            request_id,
+            command_id,
+            wait_for_absent,
+        } = *probe;
+        let deadline = Instant::now() + budget;
+        let mut attempt = 0u32;
+        loop {
+            match self
+                .lookup_command_result(host_id, device_id, channel, command_id)
+                .await
+            {
+                Ok(Some(result)) => {
+                    let status =
+                        DomainStatus::from_proto(result.status).unwrap_or(DomainStatus::Unknown);
+                    if !matches!(status, DomainStatus::Received | DomainStatus::HostAccepted) {
+                        match self.handle_from_command_result(request_id, command_id, &result) {
+                            Ok(handle) => {
+                                return Ok(RecoveredCommand::Outcome(Box::new(handle)));
+                            }
+                            // Found but not terminal yet (Admitted or Unknown):
+                            // not proof of failure; keep probing.
+                            Err(CoreError::UnknownResult) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                Ok(None) if !wait_for_absent => return Ok(RecoveredCommand::NotFound),
+                Ok(None) => {}
+                Err(CoreError::ChannelMismatch) => {
+                    return Err(CoreError::StaleCommand {
+                        request_id: request_id.to_owned(),
+                        command_id: command_id.to_owned(),
+                    });
+                }
+                Err(error)
+                    if error.device_authorization_lost()
+                        || matches!(
+                            error,
+                            CoreError::Revoked
+                                | CoreError::RevokedRetentionUnverified
+                                | CoreError::AuthenticationRequired
+                                | CoreError::AuthorizationExpired
+                                | CoreError::AuthorityClosed(_)
+                                | CoreError::FingerprintMismatch { .. }
+                                | CoreError::Security(_)
+                        ) =>
+                {
+                    return Err(error);
+                }
+                Err(CoreError::UnknownResult | CoreError::Timeout | CoreError::Unavailable(_)) => {}
+                // Any other query refusal is not proof about the durable
+                // command; report the safe unknown instead of a failure.
+                Err(_) => return Err(CoreError::UnknownResult),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // The budget expired without an authoritative answer. A
+                // recovery-first probe may have seen only retryable transport
+                // or query failures, so absence is not proven here; callers
+                // must keep the identity pending.
+                return Ok(RecoveredCommand::Pending);
+            }
+            let backoff = Duration::from_millis(100u64 << attempt.min(4));
+            tokio::time::sleep(backoff.min(remaining)).await;
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    /// Read the Host journal entry for one command id. `Ok(None)` means the
+    /// Host explicitly proved the command is absent; transport and query
+    /// failures stay `Err`.
+    async fn lookup_command_result(
         &self,
         host_id: &str,
         device_id: &str,
         channel: &SecureChannel,
         command_id: &str,
-    ) -> CoreResult<CommandResult> {
+    ) -> CoreResult<Option<CommandResult>> {
         let response = self
             .query(
                 host_id,
@@ -1047,13 +1268,28 @@ impl CommandService {
             .await?;
         match response.payload {
             Some(whalerein_proto::response_payload::Payload::CommandResult(result)) => {
-                if !result.found {
-                    return Err(CoreError::UnknownResult);
+                if result.found {
+                    Ok(Some(result))
+                } else {
+                    Ok(None)
                 }
-                Ok(result)
             }
             _ => Err(CoreError::UnknownResult),
         }
+    }
+
+    /// Recover a terminal command payload over the current channel after a
+    /// reconnect. The host is the execution dedupe point, keyed by command id.
+    pub async fn get_command_result(
+        &self,
+        host_id: &str,
+        device_id: &str,
+        channel: &SecureChannel,
+        command_id: &str,
+    ) -> CoreResult<CommandResult> {
+        self.lookup_command_result(host_id, device_id, channel, command_id)
+            .await?
+            .ok_or(CoreError::UnknownResult)
     }
 
     /// Decode the terminal payload carried by a `CommandResult`.
@@ -1525,14 +1761,27 @@ impl CommandService {
         &self,
         request: &HostRequest,
         deadline: Instant,
-    ) -> Result<RequestReceipt, AccessError> {
+    ) -> Result<SubmittedReceipt, AccessError> {
         match self.request_lane_within(&request.host_id, deadline).await {
-            Ok(lane) => lane.submit(request).await,
+            Ok(lane) => {
+                let receipt = lane.submit(request).await?;
+                let duplicate = DomainStatus::from_proto(receipt.status)
+                    == Some(DomainStatus::Rejected)
+                    && !receipt.command_id.is_empty();
+                Ok(if duplicate {
+                    SubmittedReceipt::DuplicateRejected(receipt)
+                } else {
+                    SubmittedReceipt::Receipt(receipt)
+                })
+            }
             Err(error) if self.connections.is_none() => {
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     let _ = error;
-                    self.access.submit_request(&request.host_id, request).await
+                    self.access
+                        .submit_request(&request.host_id, request)
+                        .await
+                        .map(SubmittedReceipt::Receipt)
                 }
                 #[cfg(not(any(test, feature = "test-support")))]
                 {
@@ -1583,20 +1832,20 @@ impl CommandService {
         }
     }
 
-    async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, SubmitFailure> {
+    async fn submit(&self, request: &HostRequest) -> Result<SubmittedReceipt, SubmitFailure> {
         let deadline = self.lane_deadline(request);
         let mut last_error = None;
         let mut definitely_unsent = true;
         for _ in 0..MAX_SUBMIT_ATTEMPTS {
             match self.submit_on_lane(request, deadline).await {
-                Ok(receipt) => {
-                    if !receipt_matches_request(&receipt, request) {
+                Ok(submitted) => {
+                    if !receipt_matches_request(submitted.receipt(), request) {
                         return Err(SubmitFailure {
                             error: CoreError::Security("request receipt identity mismatch".into()),
                             definitely_unsent: false,
                         });
                     }
-                    return Ok(receipt);
+                    return Ok(submitted);
                 }
                 Err(error) if error.is_retryable_transport() => {
                     definitely_unsent &= error.definitely_not_sent();
@@ -1638,12 +1887,12 @@ impl CommandService {
                                 definitely_unsent: false,
                             });
                         }
-                        return Ok(RequestReceipt {
+                        return Ok(SubmittedReceipt::Receipt(RequestReceipt {
                             request_id: state.request_id,
                             status: state.status,
                             command_id: state.command_id,
                             expires_at_unix_ms: state.expires_at_unix_ms,
-                        });
+                        }));
                     }
                     last_error = Some(error);
                     break;

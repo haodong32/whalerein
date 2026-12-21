@@ -580,6 +580,7 @@ impl AppController {
             pairing_revoked: spec.pairing_revoked,
             forget_device_failure: spec.forget_device_failure,
             pairing_silent: spec.pairing_silent,
+            pairing_commit_delay_ms: 0,
             pairing_prompt: spec
                 .pairing_prompt
                 .clone()

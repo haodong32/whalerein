@@ -102,6 +102,11 @@ struct CloudFixture {
     revision: u64,
     logout_requests: u64,
     host_unavailable: bool,
+    /// When set, the target-idempotent revoke response returns this existing
+    /// durable operation id instead of echoing the request's id.
+    revocation_operation: Option<String>,
+    /// Operation ids sent to the Host/Device revoke endpoint, in request order.
+    revocation_requests: Vec<String>,
 }
 
 impl CloudFixture {
@@ -164,6 +169,17 @@ impl CloudFixture {
             "/api/v1/client/hosts/host-2/pairing" if self.host_unavailable => {
                 MockResponse::empty(503)
             }
+            path if path.starts_with("/api/v1/client/clients/") && path.ends_with("/keys") => {
+                let client_id = path.split('/').nth(5).unwrap_or_default();
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "clientId": client_id,
+                        "keyGeneration": 2,
+                        "state": "active",
+                    }),
+                )
+            }
             "/api/v1/client/hosts/host-1/pairing" | "/api/v1/client/hosts/host-2/pairing" => {
                 let host = request.path.split('/').nth(5).unwrap();
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -202,10 +218,10 @@ impl CloudFixture {
                 && path.ends_with("/revoke") =>
             {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
-                MockResponse::json(
-                    200,
-                    &json!({"operationId": body["operationId"], "state":"revoked"}),
-                )
+                let requested = body["operationId"].as_str().unwrap().to_owned();
+                self.revocation_requests.push(requested.clone());
+                let operation = self.revocation_operation.clone().unwrap_or(requested);
+                MockResponse::json(200, &json!({"operationId": operation, "state":"revoked"}))
             }
             "/api/v1/client/sessions" => MockResponse::json(
                 200,
@@ -252,9 +268,23 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     }));
     let host_key = regional.lock().unwrap().host.identity.public_key().to_vec();
     let first_region = regional.clone();
-    let (access, access_ca) = MockServer::start_tls(Arc::new(move |request| {
-        first_region.lock().unwrap().handle(request)
-    }))
+    // Access can truncate the Host directory; script that explicitly so
+    // recovery must not treat a partial listing as proof of absence.
+    let hosts_truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let header_flag = hosts_truncated.clone();
+    let (access, access_ca) = MockServer::start_tls_with_headers(
+        Arc::new(move |request| first_region.lock().unwrap().handle(request)),
+        Arc::new(move |request| {
+            if header_flag.load(std::sync::atomic::Ordering::Relaxed)
+                && request.method == "GET"
+                && request.path == "/v1/hosts"
+            {
+                vec![("X-Whalerein-Hosts-Truncated".to_owned(), "true".to_owned())]
+            } else {
+                Vec::new()
+            }
+        }),
+    )
     .await;
     let second_region = regional.clone();
     let (standby, standby_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -268,6 +298,8 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         revision: 0,
         logout_requests: 0,
         host_unavailable: true,
+        revocation_operation: None,
+        revocation_requests: Vec::new(),
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -413,6 +445,20 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         region.outcome = "ready";
         region.host.hide_primary_from_hosts = true;
     }
+    // A truncated listing may simply omit the recovered Host past Access's
+    // page limit. That is not proof the recovered grant is gone, so recovery
+    // stays retryable and the pending pairing is preserved instead of mapping
+    // a legitimate receipt to a security failure (and later `Revoked`).
+    hosts_truncated.store(true, std::sync::atomic::Ordering::Relaxed);
+    let truncated = core.recover_cloud_pairing(partial).await.unwrap_err();
+    assert!(
+        matches!(&truncated, CoreError::Unavailable(message) if message.contains("incomplete")),
+        "a truncated Host grant listing must stay retryable: {truncated:?}"
+    );
+    assert_eq!(core.pending_cloud_pairings().unwrap(), pending);
+    hosts_truncated.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Once the listing is complete and does not name the Host, the recovered
+    // receipt is a proven security mismatch.
     assert!(matches!(
         core.recover_cloud_pairing(partial).await,
         Err(CoreError::Security(_))
@@ -486,7 +532,13 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     assert_eq!(core.cloud_session_id().unwrap(), active_session);
     assert_eq!(second.device_id, recovered.device_id);
     assert!(core.pending_cloud_pairings().unwrap().is_empty());
+    // Another profile or operator already committed this Host/Device
+    // revocation. Cloud returns that row's durable operation id; the accepted
+    // revocation must settle locally instead of being treated as a scope
+    // mismatch just because this profile's new operation id was not the first.
+    cloud.lock().unwrap().revocation_operation = Some("other-actor-revocation".into());
     let revoked = core.revoke_cloud("host-2").await.unwrap();
+    assert_eq!(revoked.operation_id, "other-actor-revocation");
     assert_eq!(revoked.state, cloud_pairing::CloudRevocationState::Revoked);
     core.set_default_host("host-1").unwrap();
     cloud.lock().unwrap().access_origin = standby.url();
@@ -675,4 +727,277 @@ async fn cloud_transport_deduplicates_concurrent_renewals_and_revalidates_soft_e
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn cloud_core_for_revocation_test() -> (
+    Core,
+    Arc<Mutex<CloudFixture>>,
+    MockServer,
+    MockServer,
+    tempfile::TempDir,
+) {
+    let mut host = FakeHost::new();
+    host.extra_host = true;
+    let regional = Arc::new(Mutex::new(RegionalFixture {
+        host,
+        drop_finish_reply: false,
+        outcome: "ready",
+        ready_grant_id: "grant-1".into(),
+        original_operation: None,
+        failed_hello: None,
+    }));
+    let host_key = regional.lock().unwrap().host.identity.public_key().to_vec();
+    let region = regional.clone();
+    let (access, access_ca) = MockServer::start_tls(Arc::new(move |request| {
+        region.lock().unwrap().handle(request)
+    }))
+    .await;
+    let cloud = Arc::new(Mutex::new(CloudFixture {
+        access_origin: access.url(),
+        host_key,
+        session_number: 0,
+        revision: 0,
+        logout_requests: 0,
+        host_unavailable: false,
+        revocation_operation: None,
+        revocation_requests: Vec::new(),
+    }));
+    let handler = cloud.clone();
+    let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
+        handler.lock().unwrap().handle(request)
+    }))
+    .await;
+    cloud_ca.extend(access_ca);
+
+    let directory = tempfile::tempdir().unwrap();
+    let container = directory.path().join("container");
+    std::fs::create_dir(&container).unwrap();
+    let path = container.join("cloud.toml");
+    Core::write_config(
+        &path,
+        &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+    )
+    .unwrap();
+    let backend = Arc::new(crate::api::MemorySecretStore::new());
+    let mut instance = Instance::open(&path).unwrap();
+    let definition = &mut instance.cloud.as_mut().unwrap().definition;
+    definition.api_origin = Some(account.url().to_string());
+    definition.issuer = Some(account.url().join("oidc").unwrap().to_string());
+    instance.ca_pem = Some(cloud_ca);
+    let instance = Arc::new(instance);
+    let secrets = Arc::new(InstanceSecrets {
+        backend,
+        instance: instance.clone(),
+    });
+    let core = Core::from_parts(
+        CoreOptions {
+            data_dir: instance.runtime_dir(),
+            secrets,
+        },
+        None,
+        Some(instance),
+        Arc::default(),
+        None,
+    );
+    core.login(|_| {}).await.unwrap();
+    let paired = core.connect_cloud("host-2").await.expect("initial pairing");
+    assert_eq!(paired.host_id, "host-2");
+    (core, cloud, access, account, directory)
+}
+
+#[tokio::test]
+async fn cloud_revocation_rejects_an_empty_operation_id() {
+    let (core, cloud, _access, _account, _directory) = cloud_core_for_revocation_test().await;
+    // A malformed response with no operation identity must not be accepted as
+    // a revocation or persisted as one.
+    cloud.lock().unwrap().revocation_operation = Some(String::new());
+    let rejected = core.revoke_cloud("host-2").await.unwrap_err();
+    assert!(
+        matches!(
+            rejected,
+            CoreError::Security(ref message)
+                if message == "Cloud revocation operation identity is missing"
+        ),
+        "{rejected:?}"
+    );
+    let requests = cloud.lock().unwrap().revocation_requests.clone();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].is_empty());
+    assert_ne!(
+        core.local_cloud_revocation_state().unwrap(),
+        Some("revoked")
+    );
+}
+
+#[tokio::test]
+async fn cloud_revocation_reuses_the_adopted_durable_id_on_retry() {
+    let (core, cloud, _access, _account, _directory) = cloud_core_for_revocation_test().await;
+    // Cloud already holds another actor's durable revocation id for this
+    // Host/Device. The accepted id is adopted and reused on a later retry.
+    cloud.lock().unwrap().revocation_operation = Some("durable-revocation".into());
+    let first = core.revoke_cloud("host-2").await.expect("first revocation");
+    assert_eq!(first.operation_id, "durable-revocation");
+    assert_eq!(first.state, cloud_pairing::CloudRevocationState::Revoked);
+    let requests = cloud.lock().unwrap().revocation_requests.clone();
+    assert_eq!(requests.len(), 1);
+    assert_ne!(requests[0], "durable-revocation");
+    assert_eq!(
+        core.local_cloud_revocation_state().unwrap(),
+        Some("revoked")
+    );
+
+    let retry = core.revoke_cloud("host-2").await.expect("revocation retry");
+    assert_eq!(retry.operation_id, "durable-revocation");
+    let requests = cloud.lock().unwrap().revocation_requests.clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1], "durable-revocation",
+        "a retry must reuse the adopted durable operation id"
+    );
+}
+
+/// A client-key rotation revokes every Host grant. The local profile keeps its
+/// old Host pin and cached pairing material, so re-pairing that same Host must
+/// not treat the authoritative absence of a reusable grant as a fatal error.
+#[tokio::test]
+async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
+    let regional = Arc::new(Mutex::new(RegionalFixture {
+        host: FakeHost::new(),
+        drop_finish_reply: false,
+        outcome: "ready",
+        ready_grant_id: "grant-1".into(),
+        original_operation: None,
+        failed_hello: None,
+    }));
+    let host_key = regional.lock().unwrap().host.identity.public_key().to_vec();
+    let first_region = regional.clone();
+    // Access can truncate the Host directory; script that explicitly so the
+    // re-pair path must not treat a partial grant listing as authoritative.
+    let hosts_truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let header_flag = hosts_truncated.clone();
+    let (access, access_ca) = MockServer::start_tls_with_headers(
+        Arc::new(move |request| first_region.lock().unwrap().handle(request)),
+        Arc::new(move |request| {
+            if header_flag.load(std::sync::atomic::Ordering::Relaxed)
+                && request.method == "GET"
+                && request.path == "/v1/hosts"
+            {
+                vec![("X-Whalerein-Hosts-Truncated".to_owned(), "true".to_owned())]
+            } else {
+                Vec::new()
+            }
+        }),
+    )
+    .await;
+    let cloud = Arc::new(Mutex::new(CloudFixture {
+        access_origin: access.url(),
+        host_key,
+        session_number: 0,
+        revision: 0,
+        logout_requests: 0,
+        host_unavailable: false,
+        revocation_operation: None,
+        revocation_requests: Vec::new(),
+    }));
+    let handler = cloud.clone();
+    let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
+        handler.lock().unwrap().handle(request)
+    }))
+    .await;
+    cloud_ca.extend(access_ca);
+
+    let directory = tempfile::tempdir().unwrap();
+    let container = directory.path().join("container");
+    std::fs::create_dir(&container).unwrap();
+    let path = container.join("cloud.toml");
+    Core::write_config(
+        &path,
+        &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+    )
+    .unwrap();
+    let backend = Arc::new(crate::api::MemorySecretStore::new());
+    let mut instance = Instance::open(&path).unwrap();
+    let definition = &mut instance.cloud.as_mut().unwrap().definition;
+    definition.api_origin = Some(account.url().to_string());
+    definition.issuer = Some(account.url().join("oidc").unwrap().to_string());
+    instance.ca_pem = Some(cloud_ca);
+    let instance = Arc::new(instance);
+    let secrets = Arc::new(InstanceSecrets {
+        backend: backend.clone(),
+        instance: instance.clone(),
+    });
+    let core = Core::from_parts(
+        CoreOptions {
+            data_dir: instance.runtime_dir(),
+            secrets,
+        },
+        None,
+        Some(instance),
+        Arc::default(),
+        None,
+    );
+
+    core.login(|_| {}).await.unwrap();
+    let initial = core.connect_cloud("host-1").await.expect("initial pairing");
+    assert!(initial.operation_id.is_some());
+    assert_eq!(initial.host_grant_id.as_deref(), Some("grant-1"));
+    assert!(core.is_paired());
+    let finishes_before = regional.lock().unwrap().host.pair_finish_calls;
+    assert!(finishes_before >= 1, "the initial pairing must finish once");
+
+    // The Cloud rotation revokes every Host grant. Access therefore no longer
+    // lists the revoked Host as a reusable grant for this Device.
+    core.rotate_device().await.expect("client rotation");
+    regional.lock().unwrap().host.hide_primary_from_hosts = true;
+    {
+        // A fresh Host-owned grant identity distinguishes the re-paired grant
+        // from the revoked one in both the FINISH reply and the ready status.
+        let mut fixture = regional.lock().unwrap();
+        fixture.ready_grant_id = "grant-2".into();
+        fixture.host.pair_grant_id = "grant-2".into();
+    }
+
+    // A truncated listing can hide a still-valid grant. Re-pairing must not
+    // begin while the listing is incomplete; the caller gets a retryable
+    // error and no fresh pairing is admitted.
+    hosts_truncated.store(true, std::sync::atomic::Ordering::Relaxed);
+    let truncated = core.connect_cloud("host-1").await.unwrap_err();
+    assert!(
+        matches!(&truncated, CoreError::Unavailable(message) if message.contains("incomplete")),
+        "a truncated Host grant listing must stay retryable: {truncated:?}"
+    );
+    assert_eq!(
+        regional.lock().unwrap().host.pair_finish_calls,
+        finishes_before,
+        "an incomplete listing must not start a fresh pairing"
+    );
+    assert!(
+        core.pending_cloud_pairings().unwrap().is_empty(),
+        "an incomplete listing must not admit a replacement pairing"
+    );
+    hosts_truncated.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let repaired = core
+        .connect_cloud("host-1")
+        .await
+        .expect("a rotated client must be able to re-pair its ineligible Host");
+    assert!(
+        repaired.operation_id.is_some(),
+        "re-pairing must run a fresh pairing, not reuse the revoked grant"
+    );
+    assert_eq!(repaired.host_id, "host-1");
+    assert_eq!(repaired.host_grant_id.as_deref(), Some("grant-2"));
+    assert_eq!(
+        core.current_config().unwrap().host_grant_id_for("host-1"),
+        Some("grant-2"),
+        "the fresh grant identity must be persisted locally"
+    );
+    assert_eq!(
+        regional.lock().unwrap().host.pair_finish_calls,
+        finishes_before + 1,
+        "re-pairing must finish a new pairing, not replay the old one"
+    );
+    core.ensure_channel("host-1", true)
+        .await
+        .expect("the re-paired grant must open an authenticated channel");
 }

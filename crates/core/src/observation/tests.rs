@@ -1557,6 +1557,78 @@ fn a_scope_denial_ends_a_watch_instead_of_reconnecting() {
     assert!(!watch_fatal(&CoreError::Timeout));
 }
 
+#[test]
+fn a_host_proven_missing_session_is_fatal_but_a_stale_target_is_not() {
+    // A Host-proven missing Session (or the source instance that owns it) is
+    // deterministic; rebuilding the transport cannot make it reappear.
+    assert!(watch_fatal(&CoreError::Host {
+        code: Some(whalerein_proto::ErrorCode::NotFound),
+        message: "rejected".into(),
+    }));
+    // A newer source incarnation reports a stale target or busy source as
+    // conflict; reconnecting can resolve it.
+    for code in [
+        whalerein_proto::ErrorCode::Conflict,
+        whalerein_proto::ErrorCode::Expired,
+        whalerein_proto::ErrorCode::Internal,
+    ] {
+        assert!(
+            !watch_fatal(&CoreError::Host {
+                code: Some(code),
+                message: "failed".into(),
+            }),
+            "{code:?} must stay reconnectable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_watch_start_not_found_ends_the_observation_instead_of_reconnecting() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(CoreOptions {
+        data_dir: dir.path().to_path_buf(),
+        secrets: Arc::new(MemorySecretStore::new()),
+    })
+    .unwrap();
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    core.sessions("host-1").await.unwrap();
+    access.host.lock().unwrap().watch_start_error = Some(whalerein_proto::ErrorCode::NotFound);
+    let key = core.session_key("session-1").await.unwrap();
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while observation.next_event().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    assert!(
+        ended,
+        "a Host-proven missing Session must close the observation"
+    );
+    let error = observation
+        .take_terminal_error()
+        .expect("the not_found cause is available to the adapter");
+    assert_eq!(error.code(), "not_found");
+    assert_eq!(error.action(), "refresh");
+    let attempts = access.host.lock().unwrap().query_attempts;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        access.host.lock().unwrap().query_attempts,
+        attempts,
+        "a terminal not_found must not reconnect"
+    );
+}
+
 #[tokio::test]
 async fn a_deterministic_lease_failure_ends_the_watch_instead_of_reconnecting() {
     // An oversized or malformed renewal is guaranteed to fail again. The watch

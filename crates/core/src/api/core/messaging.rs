@@ -1,6 +1,7 @@
 //! Commands, queue operations, messaging, approvals and questions.
 
 use super::*;
+use crate::commands::RecoveredCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthorityDelivery {
@@ -1440,6 +1441,110 @@ impl Core {
             .await
     }
 
+    /// Recover a previously submitted question answer by its stable command id
+    /// without reading the question batch again or replaying the command.
+    ///
+    /// Returns `Ok(None)` only when the Host journal proves no command with
+    /// that identity exists, so a caller with a fresh `--command-id` can fall
+    /// through to the normal guarded read/validate/submit path. A found command
+    /// that is still unsettled returns `UnknownResult` (never `None`), so the
+    /// caller does not resubmit blindly.
+    ///
+    /// A recovered answer is attributed to `key.session_id` only when this
+    /// profile recorded that command as an answer for the same session. The
+    /// durable response carries the batch id but no session identity (Host
+    /// batch ids are session-derived but opaque to Core, and a settled batch
+    /// may no longer be readable), so a caller-supplied batch id cannot prove
+    /// the session. A locally recorded answer for another session is refused
+    /// with `Conflict`; an answer with no local session binding (for example
+    /// one originated by another profile) is refused with `UnknownResult`
+    /// instead of being attributed by batch id alone.
+    pub async fn recover_answer_command(
+        &self,
+        key: &SessionKey,
+        command_id: &str,
+    ) -> CoreResult<Option<CommandHandle>> {
+        self.authorized_session(key)?;
+        if command_id.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "command identity is required".into(),
+            ));
+        }
+        let host = key.host_id.as_str();
+        let config = self.require_config()?;
+        let expected_session = self.cloud_session_id()?;
+        let commands = self
+            .command_service_for_session(expected_session.as_deref())
+            .await?;
+        let cache = self.cache()?;
+        let local_request_id = cache.request_id_for_command(command_id)?;
+        let local_identity = match &local_request_id {
+            Some(request_id) => cache.command_identity(request_id)?,
+            None => None,
+        };
+        let local_session = local_identity.as_ref().and_then(|(kind, session)| {
+            (kind.is_empty() && !session.is_empty()).then_some(session.as_str())
+        });
+        // A command this profile recorded as an answer for a different session
+        // must never be recovered through this session's key, even when the
+        // caller passes a matching batch id. Refuse before any Host I/O.
+        if let Some(session) = local_session {
+            if session != key.session_id {
+                return Err(CoreError::Conflict(
+                    "recovered answer belongs to another session".into(),
+                ));
+            }
+        }
+        // Project onto the original local request identity when one is known;
+        // a command originated elsewhere has no local row, so its durable
+        // command id is the stable projection key. Such a handle is still
+        // checked for a local answer session binding below.
+        let request_id = local_request_id.unwrap_or_else(|| command_id.to_owned());
+        let mut channel = self.ensure_channel(host, false).await?;
+        let recovered = match commands
+            .recover_command_by_id(
+                host,
+                &config.device_id,
+                &channel,
+                &request_id,
+                command_id,
+                false,
+            )
+            .await
+        {
+            Err(CoreError::StaleCommand { .. }) => {
+                let stale_channel_id = channel.channel_id().to_owned();
+                channel = self.ensure_channel_after(host, &stale_channel_id).await?;
+                commands
+                    .recover_command_by_id(
+                        host,
+                        &config.device_id,
+                        &channel,
+                        &request_id,
+                        command_id,
+                        false,
+                    )
+                    .await?
+            }
+            other => other?,
+        };
+        match recovered {
+            RecoveredCommand::Outcome(handle) => {
+                if handle.question_receipt.is_some()
+                    && local_session != Some(key.session_id.as_str())
+                {
+                    // The Host found a durable answer handle, whose batch id
+                    // matches whatever batch the caller supplied, but this
+                    // profile cannot prove it belongs to `key.session_id`.
+                    return Err(CoreError::UnknownResult);
+                }
+                Ok(Some(*handle))
+            }
+            RecoveredCommand::NotFound => Ok(None),
+            RecoveredCommand::Pending => Err(CoreError::UnknownResult),
+        }
+    }
+
     /// A caller-supplied command ID allows a different client to explicitly
     /// cancel the accepted open answer without exposing its content.
     pub async fn answer_question_with_id(
@@ -1470,6 +1575,15 @@ impl Core {
             ));
         }
         let host = key.host_id.as_str();
+        // A caller-supplied command id can identify a durable command admitted
+        // under an earlier request id. When this profile already recorded that
+        // identity, a recovered Succeeded receipt can legitimately carry the
+        // phase produced by the original attempt even though the re-read batch
+        // has advanced since then.
+        let retrying = match command_id {
+            Some(id) => self.cache()?.request_id_for_command(id)?.is_some(),
+            None => false,
+        };
         let handle = self
             .control_with_id(
                 host,
@@ -1504,7 +1618,13 @@ impl Core {
         if handle.status == OnlineStatus::Succeeded {
             let expected_receipt_phase = phase.receipt_phase();
             if !handle.question_receipt.as_ref().is_some_and(|receipt| {
-                receipt.batch_id == batch.batch_id && receipt.phase == expected_receipt_phase
+                receipt.batch_id == batch.batch_id
+                    && (receipt.phase == expected_receipt_phase
+                        || (retrying
+                            && matches!(
+                                receipt.phase.as_str(),
+                                "QUESTION_SETTLED" | "QUESTION_REPLY_QUEUED"
+                            )))
             }) {
                 return Err(CoreError::UnknownResult);
             }

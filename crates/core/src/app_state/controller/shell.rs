@@ -223,6 +223,7 @@ impl AppController {
             let prompt_deadline = tokio::time::Instant::now()
                 + Duration::from_millis(crate::app_state::policy::PAIRING_PROMPT_TIMEOUT_MS);
             let mut prompt_open = true;
+            let mut prompt_deadline_active = true;
             let mut decision_deadline: Option<tokio::time::Instant> = None;
             let mut timed_out = false;
             let result = loop {
@@ -235,6 +236,10 @@ impl AppController {
                                         clock.now_unix_ms(),
                                     );
                                 shared.apply_pairing_prompt(generation, prompt, expires_at);
+                                // The prompt window is satisfied once a prompt
+                                // is delivered; only the decision deadline
+                                // applies from here.
+                                prompt_deadline_active = false;
                                 decision_deadline = Some(
                                     tokio::time::Instant::now()
                                         + Duration::from_millis(
@@ -246,7 +251,7 @@ impl AppController {
                         }
                     }
                     _ = tokio::time::sleep_until(prompt_deadline),
-                        if prompt_open && decision_deadline.is_none() =>
+                        if prompt_deadline_active && decision_deadline.is_none() =>
                     {
                         // No prompt inside the documented window: fence the
                         // attempt so an immediate retry is not a conflict.
@@ -262,8 +267,16 @@ impl AppController {
                         // The user did not answer in time; reject through the
                         // same channel PairingDecide uses so Core releases the
                         // synchronous callback.
-                        timed_out = shared.reject_pairing_decision(generation);
                         decision_deadline = None;
+                        if shared.reject_pairing_decision(generation) {
+                            timed_out = true;
+                            break Err(CoreError::Timeout);
+                        }
+                        // PairingDecide already consumed the decision, so the
+                        // owner answered and Core may still be committing the
+                        // approved pairing. The expired prompt window must not
+                        // abort that commit; keep waiting for its result.
+                        prompt_deadline_active = false;
                     }
                     result = &mut attempt => break result,
                 }
