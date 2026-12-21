@@ -1,21 +1,15 @@
-// Coordinator for TranscriptCollectionView: diffing, targeted cell
-// reconfiguration, zero-jump older-history prepend, and smooth bottom pinning.
+// Coordinator for TranscriptCollectionView: row application, zero-jump
+// older-history prepends, and the transcript scroll anchor wiring.
+//
+// Display projection lives in `TranscriptDisplayBuilder` (pure value logic) and
+// scroll intent lives in `TranscriptScrollAnchor` (one explicit four-state
+// machine). This file only moves rows into the diffable data source and
+// executes the anchor's decisions, so there is exactly one place where the
+// transcript scrolls itself.
 
 import SwiftUI
 import UIKit
 import WhaleReinMobile
-
-/// Visibility rule for the older-history header. A capped window still needs
-/// its explanation row even when no older page is currently fetchable.
-enum TranscriptHistoryHeaderVisibility {
-    static func shows(history: HistoryView?, timelineIsEmpty: Bool) -> Bool {
-        guard let history, !timelineIsEmpty else { return false }
-        return history.loading
-            || history.error != nil
-            || history.hasMore
-            || history.windowCapped
-    }
-}
 
 extension TranscriptCollectionView {
     @MainActor
@@ -24,31 +18,34 @@ extension TranscriptCollectionView {
         private var hostId: String
         private var sessionId: String
         private var reasoningVisible = false
-        private var isNearBottomBinding: Binding<Bool>
-        private var hasUnreadBelowBinding: Binding<Bool>
+        private let isNearBottomBinding: Binding<Bool>
+        private let hasUnreadBelowBinding: Binding<Bool>
 
         private weak var collectionView: TranscriptUIKitCollectionView?
-        private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>?
+        /// Scroll surface the anchor talks to. Production wires the collection
+        /// view; tests substitute a fake so intent transitions and the bottom
+        /// convergence primitives run without a rendered cell hierarchy.
+        private weak var scrollHost: (any TranscriptScrollHost)?
+        private(set) var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>?
 
-        private var itemsById: [String: TimelineItem] = [:]
-        private var showsTimeDividerById: [String: Bool] = [:]
-        private var isTurnEndById: [String: Bool] = [:]
-        private var isActiveWorkStepById: [String: Bool] = [:]
-        private var precedingWorkBlocksById: [String: [TimelineBlock]] = [:]
-        private var messageFingerprints: [String: TranscriptMessageFingerprint] = [:]
-        private var lastHistoryFingerprint: TranscriptHistoryFingerprint?
-        private var lastFirstMessageId: String?
-        private var lastMessageIds: [String] = []
+        private var builder = TranscriptDisplayBuilder()
+        private(set) var anchor = TranscriptScrollAnchor()
+        private var rowsById: [String: TranscriptMessageRow] = [:]
+        private var rowIds: [TranscriptRowID] = []
+        private var hasAppliedRows = false
+
         private var lastConversationRevision: UInt64?
         private var lastReasoningVisible: Bool?
         private var lastShowsWorking = false
         private var lastIsRunning = false
         private var lastScrollTrigger = 0
         private var lastLiveLength = 0
-        private var didInitialScrollToBottom = false
-        private(set) var isPinnedToBottom = true
-        private var isApplyingUpdate = false
-        private var pendingBottomPin = false
+        private var pendingConverge = false
+        private var isApplyingRows = false
+        private var isApplyingPrepend = false
+        private var isConverging = false
+        private var isPerformingProgrammaticScroll = false
+        private var reportScheduled = false
 
         init(
             bridge: AppStateBridge,
@@ -64,8 +61,12 @@ extension TranscriptCollectionView {
             self.hasUnreadBelowBinding = hasUnreadBelow
         }
 
-        func configure(collectionView: TranscriptUIKitCollectionView) {
+        func configure(
+            collectionView: TranscriptUIKitCollectionView,
+            scrollHost: (any TranscriptScrollHost)? = nil
+        ) {
             self.collectionView = collectionView
+            self.scrollHost = scrollHost ?? collectionView
 
             let historyRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Void> {
                 [weak self] cell, _, _ in
@@ -79,29 +80,25 @@ extension TranscriptCollectionView {
 
             let messageRegistration = UICollectionView.CellRegistration<UICollectionViewCell, String> {
                 [weak self] cell, _, itemId in
-                guard let self, let item = self.itemsById[itemId] else { return }
+                guard let self, let row = self.rowsById[itemId] else { return }
                 cell.backgroundConfiguration = .clear()
                 let bridge = self.bridge
                 let reasoningVisible = self.reasoningVisible
                 let hostId = self.hostId
                 let sessionId = self.sessionId
-                let showsTimeDivider = self.showsTimeDividerById[itemId] ?? false
-                let isTurnEnd = self.isTurnEndById[itemId] ?? false
-                let isActiveWorkStep = self.isActiveWorkStepById[itemId] ?? false
-                let precedingWorkBlocks = self.precedingWorkBlocksById[itemId] ?? []
                 cell.contentConfiguration = UIHostingConfiguration {
                     MessageRowView(
                         bridge: bridge,
-                        item: item,
+                        item: row.item,
                         reasoningVisible: reasoningVisible,
                         hostId: hostId,
                         sessionId: sessionId,
-                        showsTimeDivider: showsTimeDivider,
-                        isTurnEnd: isTurnEnd,
-                        isActiveWorkStep: isActiveWorkStep,
-                        precedingWorkBlocks: precedingWorkBlocks
+                        showsTimeDivider: row.showsTimeDivider,
+                        isTurnEnd: row.isTurnEnd,
+                        isActiveWorkStep: row.isActiveWorkStep,
+                        precedingWorkBlocks: row.precedingWork
                     )
-                    .id(item.id)
+                    .id(row.item.id)
                     .transaction { $0.animation = nil }
                 }
                 .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -151,7 +148,7 @@ extension TranscriptCollectionView {
             sessionId: String,
             scrollToBottomTrigger: Int
         ) {
-            guard let collectionView, let dataSource else { return }
+            guard collectionView != nil, let dataSource else { return }
 
             let sessionChanged = self.hostId != hostId || self.sessionId != sessionId
             self.bridge = bridge
@@ -160,7 +157,7 @@ extension TranscriptCollectionView {
             self.sessionId = sessionId
 
             if sessionChanged {
-                resetSessionState()
+                resetSession()
             }
 
             let conversation = bridge.conversation
@@ -170,28 +167,25 @@ extension TranscriptCollectionView {
             let forceScroll = scrollToBottomTrigger != lastScrollTrigger
             lastScrollTrigger = scrollToBottomTrigger
 
-            let liveLength = bridge.live.text.count + bridge.live.reasoning.count + bridge.live.tools.count
+            let liveLength = bridge.live.text.count
+                + bridge.live.reasoning.count
+                + bridge.live.tools.count
             let liveGrew = liveLength != lastLiveLength && liveLength > 0
             lastLiveLength = liveLength
 
             // O(1) fast path during high-frequency live streaming: when Core's
             // conversation revision and presentation flags are unchanged, skip
-            // timeline scanning and DiffableDataSource work completely.
+            // projection and DiffableDataSource work completely.
             if !sessionChanged,
-               didInitialScrollToBottom,
+               hasAppliedRows,
                conversation?.revision == lastConversationRevision,
                reasoningVisible == lastReasoningVisible,
                showsWorking == lastShowsWorking,
                isRunning == lastIsRunning {
                 if forceScroll {
-                    isPinnedToBottom = true
-                    reportNearBottom(true)
-                    reportUnreadBelow(false)
-                    pinToBottom(animated: true)
-                } else if isPinnedToBottom && liveGrew {
-                    scheduleBottomPin()
-                } else if !isPinnedToBottom && liveGrew {
-                    reportUnreadBelow(true)
+                    request(.jumpRequested)
+                } else if liveGrew {
+                    request(.contentAppended)
                 }
                 return
             }
@@ -201,333 +195,79 @@ extension TranscriptCollectionView {
             lastShowsWorking = showsWorking
             lastIsRunning = isRunning
 
-            let timeline = conversation?.timeline ?? []
-            let history = conversation?.history
-            let showsHeader = TranscriptHistoryHeaderVisibility.shows(
-                history: history,
-                timelineIsEmpty: timeline.isEmpty
+            let projection = builder.project(
+                timeline: conversation?.timeline ?? [],
+                history: conversation?.history,
+                reasoningVisible: reasoningVisible,
+                isRunning: isRunning,
+                liveIsEmpty: bridge.live.isEmpty,
+                showsWorking: showsWorking,
+                currentRowIds: rowIds
             )
-
-            var nextItemsById: [String: TimelineItem] = Dictionary(minimumCapacity: timeline.count)
-            var nextShowsTimeDivider: [String: Bool] = Dictionary(minimumCapacity: timeline.count)
-            var nextIsTurnEnd: [String: Bool] = Dictionary(minimumCapacity: timeline.count)
-            var nextIsActiveWorkStep: [String: Bool] = Dictionary(minimumCapacity: timeline.count)
-            var nextPrecedingWork: [String: [TimelineBlock]] = Dictionary(minimumCapacity: timeline.count)
-            var nextMessageIds: [String] = []
-            nextMessageIds.reserveCapacity(timeline.count)
-            var changedRows: [TranscriptRowID] = []
-
-            let timeDividerGapMs: Int64 = 5 * 60 * 1000
-            var previousTimestamp: Int64?
-
-            func isWorkOnly(_ item: TimelineItem) -> Bool {
-                if item.role == .tool { return !item.blocks.isEmpty }
-                guard item.role == .assistant, !item.blocks.isEmpty else { return false }
-                return item.blocks.allSatisfy { block in
-                    switch block.payload {
-                    case .reasoning, .tool: true
-                    default: false
-                    }
-                }
-            }
-
-            func workBlocks(of item: TimelineItem) -> [TimelineBlock] {
-                item.blocks.filter { block in
-                    switch block.payload {
-                    case .reasoning, .tool: true
-                    default: false
-                    }
-                }
-            }
-
-            // Build display entries: while a turn is actively running at the tail,
-            // show each work-only step live; once a final assistant reply arrives
-            // or the turn completes, fold consecutive work-only steps into one
-            // collapsed disclosure on the final assistant row (Codex style).
-            struct DisplayEntry {
-                let item: TimelineItem
-                let isActiveWorkStep: Bool
-                let precedingWork: [TimelineBlock]
-            }
-            var entries: [DisplayEntry] = []
-            entries.reserveCapacity(timeline.count)
-            var idx = 0
-            while idx < timeline.count {
-                if isWorkOnly(timeline[idx]) {
-                    var end = idx
-                    while end < timeline.count && isWorkOnly(timeline[end]) {
-                        end += 1
-                    }
-                    let atRunningTail = end == timeline.count && isRunning
-                    if atRunningTail {
-                        for k in idx..<end {
-                            entries.append(DisplayEntry(
-                                item: timeline[k],
-                                isActiveWorkStep: true,
-                                precedingWork: []
-                            ))
-                        }
-                        idx = end
-                    } else if end < timeline.count && timeline[end].role == .assistant {
-                        let folded = timeline[idx..<end].flatMap(workBlocks(of:))
-                        entries.append(DisplayEntry(
-                            item: timeline[end],
-                            isActiveWorkStep: false,
-                            precedingWork: folded
-                        ))
-                        idx = end + 1
-                    } else {
-                        let folded = timeline[idx..<(end - 1)].flatMap(workBlocks(of:))
-                        entries.append(DisplayEntry(
-                            item: timeline[end - 1],
-                            isActiveWorkStep: false,
-                            precedingWork: folded
-                        ))
-                        idx = end
-                    }
-                } else {
-                    entries.append(DisplayEntry(
-                        item: timeline[idx],
-                        isActiveWorkStep: false,
-                        precedingWork: []
-                    ))
-                    idx += 1
-                }
-            }
-
-            for (entryIndex, entry) in entries.enumerated() {
-                let item = entry.item
-                nextItemsById[item.id] = item
-                nextMessageIds.append(item.id)
-                nextIsActiveWorkStep[item.id] = entry.isActiveWorkStep
-                nextPrecedingWork[item.id] = entry.precedingWork
-
-                let showsDivider: Bool
-                if item.authoredAtUnixMs > 0 {
-                    if let prev = previousTimestamp {
-                        showsDivider = (item.authoredAtUnixMs - prev) >= timeDividerGapMs
-                    } else {
-                        showsDivider = true
-                    }
-                    previousTimestamp = item.authoredAtUnixMs
-                } else {
-                    showsDivider = false
-                }
-                nextShowsTimeDivider[item.id] = showsDivider
-
-                let isTurnEnd: Bool
-                if item.role == .assistant && item.state == .committed && !entry.isActiveWorkStep {
-                    let nextRole = entries[(entryIndex + 1)...].first?.item.role
-                    if let nextRole {
-                        isTurnEnd = nextRole == .user
-                    } else {
-                        isTurnEnd = !isRunning && bridge.live.isEmpty
-                    }
-                } else {
-                    isTurnEnd = false
-                }
-                nextIsTurnEnd[item.id] = isTurnEnd
-
-                let fp = TranscriptMessageFingerprint(
-                    item: item,
-                    reasoningVisible: reasoningVisible,
-                    showsTimeDivider: showsDivider,
-                    isTurnEnd: isTurnEnd,
-                    isActiveWorkStep: entry.isActiveWorkStep,
-                    precedingWork: entry.precedingWork
-                )
-                if let previous = messageFingerprints[item.id], previous != fp {
-                    changedRows.append(.message(item.id))
-                }
-                messageFingerprints[item.id] = fp
-            }
-            itemsById = nextItemsById
-            showsTimeDividerById = nextShowsTimeDivider
-            isTurnEndById = nextIsTurnEnd
-            isActiveWorkStepById = nextIsActiveWorkStep
-            precedingWorkBlocksById = nextPrecedingWork
-
-            let historyFp = showsHeader ? TranscriptHistoryFingerprint(history: history) : nil
-            if showsHeader, let prev = lastHistoryFingerprint, prev != historyFp {
-                changedRows.append(.historyHeader)
-            }
-            lastHistoryFingerprint = historyFp
-
-            var rowIds: [TranscriptRowID] = []
-            rowIds.reserveCapacity(nextMessageIds.count + 2)
-            if showsHeader { rowIds.append(.historyHeader) }
-            for id in nextMessageIds { rowIds.append(.message(id)) }
-            if showsWorking { rowIds.append(.working) }
-
-            let newFirstMessageId = nextMessageIds.first
-            let isPrepend = !sessionChanged
-                && didInitialScrollToBottom
-                && lastFirstMessageId != nil
-                && newFirstMessageId != lastFirstMessageId
-                && nextMessageIds.contains(lastFirstMessageId!)
-            let didAppendOrToggleWorking = nextMessageIds.last != lastMessageIds.last
-                || (showsWorking && dataSource.indexPath(for: .working) == nil)
+            rowsById = projection.rowsById
+            rowIds = projection.rowIds
 
             let currentIds = dataSource.snapshot().itemIdentifiers
-            if currentIds != rowIds || !changedRows.isEmpty {
+            if currentIds != projection.rowIds || !projection.changedRows.isEmpty {
                 var snapshot = NSDiffableDataSourceSnapshot<Int, TranscriptRowID>()
                 snapshot.appendSections([0])
-                snapshot.appendItems(rowIds, toSection: 0)
-                if !changedRows.isEmpty {
-                    let existing = Set(rowIds)
-                    let valid = changedRows.filter { existing.contains($0) && currentIds.contains($0) }
-                    if !valid.isEmpty {
-                        snapshot.reconfigureItems(valid)
-                    }
+                snapshot.appendItems(projection.rowIds, toSection: 0)
+                if !projection.changedRows.isEmpty {
+                    snapshot.reconfigureItems(projection.changedRows)
                 }
-                isApplyingUpdate = true
-                if isPrepend {
-                    applyPrependPreservingOffset(snapshot: snapshot, in: collectionView, dataSource: dataSource)
+                isApplyingRows = true
+                if projection.isPrepend {
+                    applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
                 } else {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     dataSource.apply(snapshot, animatingDifferences: false)
                     CATransaction.commit()
                 }
-                isApplyingUpdate = false
+                isApplyingRows = false
             }
 
-            lastFirstMessageId = newFirstMessageId
-            lastMessageIds = nextMessageIds
-
-            if !didInitialScrollToBottom && !rowIds.isEmpty {
-                didInitialScrollToBottom = true
-                isPinnedToBottom = true
-                reportNearBottom(true)
-                reportUnreadBelow(false)
-                scrollToBottomInitial()
-            } else if forceScroll {
-                isPinnedToBottom = true
-                reportNearBottom(true)
-                reportUnreadBelow(false)
-                pinToBottom(animated: true)
-            } else if isPinnedToBottom && !isPrepend && (didAppendOrToggleWorking || liveGrew) {
-                scheduleBottomPin()
-            } else if !isPinnedToBottom && !isPrepend && (didAppendOrToggleWorking || liveGrew) {
-                reportUnreadBelow(true)
+            if !projection.isEmpty {
+                hasAppliedRows = true
             }
-        }
 
-        private func resetSessionState() {
-            didInitialScrollToBottom = false
-            isPinnedToBottom = true
-            lastFirstMessageId = nil
-            lastMessageIds = []
-            lastConversationRevision = nil
-            lastReasoningVisible = nil
-            lastShowsWorking = false
-            lastIsRunning = false
-            itemsById.removeAll()
-            showsTimeDividerById.removeAll()
-            isTurnEndById.removeAll()
-            isActiveWorkStepById.removeAll()
-            precedingWorkBlocksById.removeAll()
-            messageFingerprints.removeAll()
-            lastHistoryFingerprint = nil
-            lastLiveLength = 0
-            reportNearBottom(true)
-            reportUnreadBelow(false)
-        }
-
-        private func applyPrependPreservingOffset(
-            snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
-            in collectionView: UICollectionView,
-            dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>
-        ) {
-            let oldHeight = collectionView.contentSize.height
-            let oldOffsetY = collectionView.contentOffset.y
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            dataSource.apply(snapshot, animatingDifferences: false)
-            collectionView.layoutIfNeeded()
-            let delta = collectionView.contentSize.height - oldHeight
-            if delta > 0 {
-                collectionView.setContentOffset(
-                    CGPoint(x: collectionView.contentOffset.x, y: oldOffsetY + delta),
-                    animated: false
-                )
-            }
-            CATransaction.commit()
-        }
-
-        func handleBoundsChange() {
-            guard !isApplyingUpdate, didInitialScrollToBottom, isPinnedToBottom,
-                  let collectionView,
-                  !collectionView.isDragging, !collectionView.isDecelerating, !collectionView.isTracking
-            else { return }
-            pinToBottom(animated: false)
-        }
-
-        func handleContentHeightGrew() {
-            guard !isApplyingUpdate, didInitialScrollToBottom, isPinnedToBottom,
-                  lastShowsWorking || lastIsRunning,
-                  let collectionView,
-                  !collectionView.isDragging, !collectionView.isDecelerating, !collectionView.isTracking
-            else { return }
-            pinToBottom(animated: false)
-        }
-
-        private func scheduleBottomPin() {
-            guard !pendingBottomPin else { return }
-            pendingBottomPin = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.pendingBottomPin = false
-                guard self.isPinnedToBottom else { return }
-                self.pinToBottom(animated: false)
+            if forceScroll {
+                request(.jumpRequested)
+            } else if projection.isPrepend {
+                if anchor.state == .jumpingToBottom {
+                    // The offset-preserving apply cancels the in-flight jump
+                    // animation, so its completion callback never arrives;
+                    // reconcile it like an animation end instead of stranding
+                    // the anchor mid-jump.
+                    request(.animationEnded)
+                } else {
+                    // Preserving the offset is preserving the reader's position,
+                    // so the anchor must not move; only refresh its reports.
+                    publishAnchorReports()
+                }
+            } else if projection.didAppendOrToggleWorking || liveGrew {
+                request(.contentAppended)
+            } else {
+                request(.rowsReady)
             }
         }
 
-        private func scrollToBottomInitial() {
-            guard let collectionView, let dataSource else { return }
-            let count = dataSource.snapshot().numberOfItems
-            guard count > 0 else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            collectionView.layoutIfNeeded()
-            let lastIndex = IndexPath(item: count - 1, section: 0)
-            collectionView.scrollToItem(at: lastIndex, at: .bottom, animated: false)
-            collectionView.layoutIfNeeded()
-            collectionView.setContentOffset(CGPoint(x: 0, y: bottomOffsetY(for: collectionView)), animated: false)
-            CATransaction.commit()
-        }
+        // MARK: - Geometry and reader intent
 
-        private func pinToBottom(animated: Bool) {
-            guard let collectionView else { return }
-            let targetY = bottomOffsetY(for: collectionView)
-            guard abs(collectionView.contentOffset.y - targetY) > 0.5 else { return }
-            collectionView.setContentOffset(CGPoint(x: 0, y: targetY), animated: animated)
-        }
-
-        /// Distance from the visible bottom edge to the end of the content.
-        ///
-        /// Only `adjustedContentInset.bottom` participates: UIKit folds the
-        /// composer safe-area inset, the home indicator and any explicit content
-        /// inset into it, so the transcript never re-derives the composer height.
-        private func distanceFromBottom(in scrollView: UIScrollView) -> CGFloat {
-            let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
-            let contentBottom = scrollView.contentSize.height + scrollView.adjustedContentInset.bottom
-            return max(0, contentBottom - visibleBottom)
-        }
-
-        private func bottomOffsetY(for scrollView: UIScrollView) -> CGFloat {
-            let maxY = scrollView.contentSize.height
-                - scrollView.bounds.height
-                + scrollView.adjustedContentInset.bottom
-            return max(-scrollView.adjustedContentInset.top, maxY)
+        /// Single geometry hook from the collection view: viewport size,
+        /// content height (including `0 -> non-zero`) or adjusted insets changed.
+        func handleLayoutGeometryChanged() {
+            guard scrollHost != nil, !isApplyingRows, !isApplyingPrepend else { return }
+            request(.layoutGeometryChanged)
         }
 
         func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-            isPinnedToBottom = true
-            reportNearBottom(true)
-            reportUnreadBelow(false)
-            pinToBottom(animated: true)
+            request(.jumpRequested)
             return false
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            request(.willBeginDragging)
         }
 
         func scrollViewWillEndDragging(
@@ -535,40 +275,202 @@ extension TranscriptCollectionView {
             withVelocity velocity: CGPoint,
             targetContentOffset: UnsafeMutablePointer<CGPoint>
         ) {
-            let targetVisibleBottom = targetContentOffset.pointee.y + scrollView.bounds.height
-            let targetDistance = scrollView.contentSize.height
-                + scrollView.adjustedContentInset.bottom
-                - targetVisibleBottom
-            isPinnedToBottom = velocity.y >= 0 && targetDistance <= 40
+            request(
+                .willEndDragging(
+                    velocityY: velocity.y,
+                    targetOffsetY: targetContentOffset.pointee.y
+                )
+            )
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isApplyingUpdate, didInitialScrollToBottom else { return }
-            let distance = distanceFromBottom(in: scrollView)
-            let nearBottom = distance <= 40
-            if scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking {
-                isPinnedToBottom = nearBottom
+            // Programmatic scrolls fire `scrollViewDidScroll` synchronously, and
+            // a deceleration flag can still read as true at that instant. Feeding
+            // those frames to the anchor would misread a jump as a reader drag.
+            guard !isApplyingRows, !isApplyingPrepend, !isPerformingProgrammaticScroll else {
+                return
             }
-            reportNearBottom(distance <= 100)
-            if nearBottom {
-                reportUnreadBelow(false)
-            }
+            request(.didScroll)
         }
 
-        private func reportNearBottom(_ value: Bool) {
-            guard isNearBottomBinding.wrappedValue != value else { return }
-            DispatchQueue.main.async { [isNearBottomBinding] in
-                if isNearBottomBinding.wrappedValue != value {
-                    isNearBottomBinding.wrappedValue = value
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            guard !decelerate else { return }
+            flushScheduledConvergence()
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            flushScheduledConvergence()
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            request(.animationEnded)
+            flushScheduledConvergence()
+        }
+
+        // MARK: - Anchor execution
+
+        private var lastRowIndex: Int? {
+            rowIds.isEmpty ? nil : rowIds.count - 1
+        }
+
+        private func currentMetrics() -> TranscriptScrollMetrics {
+            guard let scrollHost else { return .empty }
+            return TranscriptScrollMetrics(
+                viewportHeight: scrollHost.viewportHeight,
+                contentHeight: scrollHost.contentHeight,
+                adjustedTopInset: scrollHost.adjustedTopInset,
+                adjustedBottomInset: scrollHost.adjustedBottomInset,
+                contentOffsetY: scrollHost.contentOffsetY,
+                isUserInteracting: scrollHost.isUserInteracting,
+                hasRows: !rowIds.isEmpty
+            )
+        }
+
+        private func request(_ event: TranscriptAnchorEvent) {
+            perform(anchor.handle(event, metrics: currentMetrics()))
+        }
+
+        private func perform(_ request: TranscriptAnchorScrollRequest) {
+            guard let scrollHost else { return }
+            switch request {
+            case .none:
+                break
+            case .convergeImmediately:
+                convergeToBottomImmediately()
+            case .scheduleConverge:
+                scheduleBottomConvergence()
+            case .animateToBottom:
+                var didStartAnimation = false
+                withProgrammaticScroll {
+                    didStartAnimation = TranscriptBottomConvergence.animateToBottom(
+                        host: scrollHost,
+                        lastRowIndex: lastRowIndex
+                    )
                 }
+                if !didStartAnimation {
+                    // Layout already converged the viewport (or the list emptied),
+                    // so `scrollViewDidEndScrollingAnimation` will never fire.
+                    self.request(.animationEnded)
+                    return
+                }
+            case .cancelProgrammaticScroll:
+                withProgrammaticScroll { scrollHost.stopScrolling() }
+            }
+            publishAnchorReports()
+        }
+
+        /// Marks the scroll calls it wraps as programmatic, so their synchronous
+        /// `scrollViewDidScroll` frames cannot be mistaken for reader intent.
+        private func withProgrammaticScroll(_ body: () -> Void) {
+            let wasPerformingProgrammaticScroll = isPerformingProgrammaticScroll
+            isPerformingProgrammaticScroll = true
+            defer { isPerformingProgrammaticScroll = wasPerformingProgrammaticScroll }
+            body()
+        }
+
+        /// The only synchronous bottom anchor in the transcript. Guards against
+        /// re-entering itself, because convergence can trigger a layout pass
+        /// that samples geometry and asks to converge again.
+        private func convergeToBottomImmediately() {
+            guard let scrollHost, !isConverging, !isApplyingRows, !isApplyingPrepend else { return }
+            isConverging = true
+            withProgrammaticScroll {
+                TranscriptBottomConvergence.convergeImmediately(
+                    host: scrollHost,
+                    lastRowIndex: lastRowIndex
+                )
+            }
+            isConverging = false
+        }
+
+        /// Coalesces high-frequency streaming appends into one convergence on
+        /// the next runloop, and re-checks that the reader is still at the
+        /// bottom before moving anything.
+        private func scheduleBottomConvergence() {
+            guard !pendingConverge else { return }
+            pendingConverge = true
+            DispatchQueue.main.async { [weak self] in
+                self?.flushScheduledConvergence()
             }
         }
 
-        private func reportUnreadBelow(_ value: Bool) {
-            guard hasUnreadBelowBinding.wrappedValue != value else { return }
-            DispatchQueue.main.async { [hasUnreadBelowBinding] in
-                if hasUnreadBelowBinding.wrappedValue != value {
-                    hasUnreadBelowBinding.wrappedValue = value
+        /// Honors a pending coalesced convergence once the viewport is free.
+        ///
+        /// A reader who takes over the gesture keeps the request pending instead
+        /// of dropping it, and the gesture-end delegates flush it, so the last
+        /// streaming growth is never lost behind an interaction guard.
+        private func flushScheduledConvergence() {
+            guard pendingConverge, let scrollHost else { return }
+            guard anchor.state == .pinnedToBottom, !scrollHost.isUserInteracting else { return }
+            pendingConverge = false
+            convergeToBottomImmediately()
+            publishAnchorReports()
+        }
+
+        private func resetSession() {
+            builder.reset()
+            rowsById.removeAll()
+            rowIds = []
+            hasAppliedRows = false
+            lastConversationRevision = nil
+            lastReasoningVisible = nil
+            lastShowsWorking = false
+            lastIsRunning = false
+            lastLiveLength = 0
+            pendingConverge = false
+            _ = perform(anchor.handle(.reset, metrics: .empty))
+        }
+
+        /// Applies a snapshot that prepends older history without moving the
+        /// visible content: the content grows above the viewport, so the reader's
+        /// offset shifts by exactly the growth.
+        func applyPrependPreservingOffset(
+            snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
+            dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>
+        ) {
+            guard let scrollHost else { return }
+            let oldHeight = scrollHost.contentHeight
+            let oldOffsetY = scrollHost.contentOffsetY
+            isApplyingPrepend = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dataSource.apply(snapshot, animatingDifferences: false)
+            scrollHost.layoutNow()
+            let delta = scrollHost.contentHeight - oldHeight
+            if delta > 0 {
+                scrollHost.setOffsetY(oldOffsetY + delta, animated: false)
+            }
+            CATransaction.commit()
+            isApplyingPrepend = false
+        }
+
+        // MARK: - SwiftUI reports
+
+        /// Publishes the anchor's reports to SwiftUI.
+        ///
+        /// A frame can carry several samples (a drag frame that flips the button,
+        /// then a jump that flips it back). Capturing the value at scheduling time
+        /// would let the earlier, stale sample win once the block ran, because the
+        /// dedupe check would have already seen the old binding value. So one
+        /// delivery per frame reads the anchor at delivery time instead.
+        private func publishAnchorReports() {
+            guard !reportScheduled else { return }
+            reportScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.reportScheduled = false
+                let isNearBottom = self.anchor.isNearBottom
+                let hasUnreadBelow = self.anchor.hasUnreadBelow
+                if self.isNearBottomBinding.wrappedValue != isNearBottom {
+                    self.isNearBottomBinding.wrappedValue = isNearBottom
+                }
+                if self.hasUnreadBelowBinding.wrappedValue != hasUnreadBelow {
+                    self.hasUnreadBelowBinding.wrappedValue = hasUnreadBelow
+                }
+                // A sample landed while this delivery was queued; publish it too.
+                if self.anchor.isNearBottom != isNearBottom
+                    || self.anchor.hasUnreadBelow != hasUnreadBelow {
+                    self.publishAnchorReports()
                 }
             }
         }

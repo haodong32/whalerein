@@ -77,11 +77,24 @@ older-page reads when the reader approaches the older edge. It fences those
 requests by traversal so a replaced window cannot receive an old page.
 
 The persistent transcript reports geometry and reader intent. It follows the
-bottom while the reader is there and restores a visible row at its previous
-viewport offset while reading earlier messages. SwiftUI lays out the rows already loaded by the history pager in one stable
-stack. Offset correction reads the current native scroll position alongside
-the measured row. Send receipts, question changes,
-history prepends and keyboard changes share this viewport policy.
+bottom while the reader is there and keeps the current offset while reading
+earlier messages; history prepends, send receipts, question changes and
+keyboard or composer changes share this viewport policy.
+
+`Views/TranscriptScrollAnchor.swift` owns that intent as one explicit
+four-state machine (`awaitingInitialLayout`, `pinnedToBottom`,
+`jumpingToBottom`, `readingHistory`) plus the single bottom-convergence
+primitive: lay out, align the last row's bottom, then force the exact bottom
+offset. Only reader interaction leaves the bottom; once pinned, any viewport,
+content-size, adjusted-inset, append or live-growth change converges back, for
+idle and running sessions alike. The collection view funnels `bounds.size`,
+`contentSize.height` (including `0 -> non-zero`) and
+`adjustedContentInsetDidChange()` into one geometry hook, so a self-sizing row
+or a mounting composer cannot strand the transcript above the bottom.
+
+`Views/TranscriptDisplayBuilder.swift` is the pure projection — work-step
+folding, time dividers, turn-end flags, row identity and fingerprint diffing —
+with no UIKit dependency, so it is unit-testable without a render loop.
 Command status has its own identity. A committed message settles a pending
 presentation row only when the command has an authoritative association.
 An accepted send keeps its local row while that association is absent.
