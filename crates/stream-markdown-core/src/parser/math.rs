@@ -89,6 +89,19 @@ enum LineAction {
     Prose,
 }
 
+/// How a line's raw HTML opener affects block classification.
+#[derive(Clone, Copy, Debug)]
+enum HtmlStart {
+    /// Recognize every CommonMark raw HTML block (types 1-7).
+    All,
+    /// Do not start a new HTML block on this line; used when the line itself
+    /// holds a hoisted `<details>` opener and must not become raw HTML.
+    Skip,
+    /// Recognize only raw-text HTML blocks (types 1-5), whose contents are
+    /// literal text rather than nested HTML elements.
+    RawTextOnly,
+}
+
 /// Result of classifying one source line, including the container information
 /// the math pre-pass needs to know whether the line continues the same
 /// paragraph or starts a new block.
@@ -136,12 +149,16 @@ impl BlockState {
         Self::default()
     }
 
-    /// Whether `line` belongs to a fenced, indented or raw HTML code block.
-    pub(crate) fn line_is_code(&mut self, line: &str, skip_html_start: bool) -> bool {
-        self.analyze_line(line, skip_html_start).action == LineAction::Code
+    /// Whether `line` belongs to a fenced, indented or raw-text HTML code
+    /// block. Raw HTML block tags such as `<div>` stay prose here because a
+    /// `<details>` inside them is still a real HTML element, while raw-text
+    /// elements (`<pre>`, `<script>`, comments, ...) contain literal tags that
+    /// must not become structure.
+    pub(crate) fn line_is_details_protected(&mut self, line: &str) -> bool {
+        self.analyze_line(line, HtmlStart::RawTextOnly).action == LineAction::Code
     }
 
-    fn analyze_line(&mut self, line: &str, skip_html_start: bool) -> LineAnalysis {
+    fn analyze_line(&mut self, line: &str, html_start: HtmlStart) -> LineAnalysis {
         let mut cursor = LineCursor::new(line);
         let mut matched = 0usize;
         for (index, container) in self.containers.iter().enumerate() {
@@ -291,19 +308,22 @@ impl BlockState {
         }
         cursor = content_cursor;
         let rest = &line[cursor.pos..];
-        if !skip_html_start {
-            if let Some(html) = html_block_start(rest, self.paragraph_open) {
-                let ends_same_line = match html {
-                    HtmlBlockEnd::Contains(end) => details::find_ci(rest, end).is_some(),
-                    HtmlBlockEnd::BlankLine => false,
-                };
-                if !ends_same_line {
-                    self.html_block = Some(html);
-                    self.html_block_containers = self.containers.len();
-                }
-                self.paragraph_open = false;
-                return LineAnalysis::analyzed(LineAction::Code, matched);
+        let html = match html_start {
+            HtmlStart::Skip => None,
+            HtmlStart::All => html_block_start(rest, self.paragraph_open),
+            HtmlStart::RawTextOnly => rest.strip_prefix('<').and_then(html_block_type_1_to_5),
+        };
+        if let Some(html) = html {
+            let ends_same_line = match html {
+                HtmlBlockEnd::Contains(end) => details::find_ci(rest, end).is_some(),
+                HtmlBlockEnd::BlankLine => false,
+            };
+            if !ends_same_line {
+                self.html_block = Some(html);
+                self.html_block_containers = self.containers.len();
             }
+            self.paragraph_open = false;
+            return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         if let Some(open) = fence_opens(rest) {
             self.fence = Some(open);
@@ -619,7 +639,14 @@ impl Scanner<'_> {
                 None
             };
         let before_details = details_offset.map(|_| self.blocks.clone());
-        let mut analysis = self.blocks.analyze_line(line, details_offset.is_some());
+        let mut analysis = self.blocks.analyze_line(
+            line,
+            if details_offset.is_some() {
+                HtmlStart::Skip
+            } else {
+                HtmlStart::All
+            },
+        );
         let mut action = analysis.action;
         if let Some(offset) = details_offset {
             // `details_start` only sees the line's own prefix. A line that
@@ -662,7 +689,7 @@ impl Scanner<'_> {
             // or is already code): restore the state and analyze it normally
             // so the line can start a raw HTML block.
             self.blocks = before_details.expect("details candidate saved state");
-            analysis = self.blocks.analyze_line(line, false);
+            analysis = self.blocks.analyze_line(line, HtmlStart::All);
             action = analysis.action;
         }
         // An empty line sits directly on its newline: there is no line text to
@@ -737,7 +764,7 @@ impl Scanner<'_> {
         let Some(&next) = self.bytes.get(index + 1) else {
             return false;
         };
-        if index > 0 && self.bytes[index - 1] == b'\\' {
+        if escaped_by_backslash_run(self.bytes, index) {
             // An escaped backslash: `\\(` is literal text.
             return false;
         }
@@ -842,13 +869,25 @@ impl Scanner<'_> {
                     }
                     index += run;
                 }
-                b'\\' if index + 1 < end && self.bytes[index + 1] == b')' => {
-                    paren.push(index);
-                    index += 2;
-                }
-                b'\\' if index + 1 < end && self.bytes[index + 1] == b']' => {
-                    bracket.push(index);
-                    index += 2;
+                b'\\' => {
+                    // A delimiter backslash closes only when it is not part of
+                    // a longer escaped/line-break run. `\\)` is `\\` followed
+                    // by a literal `)`, while `\\\)` ends with a real `\)`.
+                    let mut run_end = index;
+                    while run_end < end && self.bytes[run_end] == b'\\' {
+                        run_end += 1;
+                    }
+                    let run = run_end - index;
+                    #[cfg(test)]
+                    record_scan_work(run.saturating_sub(1));
+                    if run % 2 == 1 && run_end < end {
+                        match self.bytes[run_end] {
+                            b')' => paren.push(run_end - 1),
+                            b']' => bracket.push(run_end - 1),
+                            _ => {}
+                        }
+                    }
+                    index = run_end;
                 }
                 _ => {
                     let character = self.source[index..]
@@ -890,7 +929,7 @@ impl Scanner<'_> {
                 return next;
             }
             let before = blocks.clone();
-            let analysis = blocks.analyze_line(line, false);
+            let analysis = blocks.analyze_line(line, HtmlStart::All);
             if analysis.action == LineAction::Code
                 || (!analysis.lazy_continuation
                     && analysis.matched_containers < before.containers.len())
@@ -912,6 +951,22 @@ fn run_length(bytes: &[u8], byte: u8) -> usize {
         .iter()
         .take_while(|&&candidate| candidate == byte)
         .count()
+}
+
+/// The number of consecutive backslashes ending immediately before `index`.
+fn preceding_backslashes(bytes: &[u8], index: usize) -> usize {
+    let mut start = index;
+    while start > 0 && bytes[start - 1] == b'\\' {
+        start -= 1;
+    }
+    index - start
+}
+
+/// Whether the backslash at `index` is preceded by an odd number of
+/// backslashes. Two backslashes are one escaped backslash (or a TeX line
+/// break), so only an odd run leaves this backslash as a delimiter.
+fn escaped_by_backslash_run(bytes: &[u8], index: usize) -> bool {
+    preceding_backslashes(bytes, index) % 2 == 1
 }
 
 /// For every backtick run in `source`, the end offset of the next run of the
@@ -1531,6 +1586,23 @@ mod tests {
     #[test]
     fn escaped_backslash_is_not_math() {
         assert_eq!(preprocess_text(r"\\[x\\]"), r"\\[x\\]");
+    }
+
+    #[cfg(feature = "math")]
+    #[test]
+    fn escaped_closers_do_not_end_latex_math() {
+        assert_eq!(preprocess_text(r"\(x \\) y\)"), r"$x \\) y$");
+        assert_eq!(preprocess_text(r"\(x \\)"), r"\(x \\)");
+        assert_eq!(preprocess_text(r"\[x \\] y\]"), r"$$x \\] y$$");
+        assert_eq!(preprocess_text(r"\[x \\]"), r"\[x \\]");
+        // Odd runs close at the final backslash; even runs leave the `)`/`]`
+        // literal so the search continues to the real closer.
+        assert_eq!(preprocess_text(r"\(x \\\) y\)"), r"$x \\$ y\)");
+        assert_eq!(preprocess_text(r"\(x \\\\) y\)"), r"$x \\\\) y$");
+        assert_eq!(preprocess_text(r"\[x \\\] y\]"), r"$$x \\$$ y\]");
+        // An odd run leaves the final backslash as a real opener: the first
+        // two are a TeX line break (or escaped backslash).
+        assert_eq!(preprocess_text(r"\\\(x\)"), r"\\$x$");
     }
 
     #[test]
