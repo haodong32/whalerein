@@ -318,9 +318,37 @@ extension AppStateBridge {
     func sessionConnectionPresentation(hostId: String) -> ConnectionPresentation {
         guard let host = host(hostId) else { return .connecting }
         let snapshot = sessionHostId == hostId ? sessionList : nil
-        let inventoryLoaded = snapshot?.displayState == .content || snapshot?.displayState == .empty
-        return Self.connectionPresentation(
-            status: hostStatus(for: hostId, fallbackOnline: host.online),
+        return Self.sessionConnectionPresentation(
+            hasHostSnapshot: hasHostSnapshot(hostId),
+            rawStatus: hostStatus(for: hostId, fallbackOnline: host.online),
+            snapshot: snapshot
+        )
+    }
+
+    /// Derive the session-list connection badge from the Host's monitor status
+    /// and the current session-list snapshot.
+    ///
+    /// Cached rows (`showingCached == true`) never carry a live Agent inventory,
+    /// so we omit Agent counts until a live response arrives and show
+    /// `.connecting` while initial handshake/sync is still in flight.
+    nonisolated static func sessionConnectionPresentation(
+        hasHostSnapshot: Bool,
+        rawStatus: HostConnectionStatus,
+        snapshot: SessionListSnapshot?
+    ) -> ConnectionPresentation {
+        let inventoryLoaded = snapshot.map {
+            !$0.showingCached
+                && ($0.displayState == .content || $0.displayState == .empty)
+        } ?? false
+        let hasFailed = snapshot?.displayState == .failed || snapshot?.error != nil
+        let awaitingInitialSync: Bool = {
+            guard rawStatus.isOnline, !hasFailed else { return false }
+            if !hasHostSnapshot && !inventoryLoaded { return true }
+            if snapshot?.showingCached == true { return true }
+            return false
+        }()
+        return connectionPresentation(
+            status: awaitingInitialSync ? .connecting : rawStatus,
             agents: inventoryLoaded ? (snapshot?.agents ?? []) : nil,
             showingCached: snapshot?.showingCached ?? false
         )

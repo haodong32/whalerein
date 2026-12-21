@@ -80,7 +80,7 @@ function archivedSessionIds(ctx) {
   }
 }
 
-function sessionSummary(row, state, archived = false) {
+function sessionSummary(row, state, archived = false, needsConfirmation = false) {
   // Clients building the session directory need the title plus lightweight live
   // status. Including all projections would let one pending question block the
   // whole inventory.
@@ -93,6 +93,7 @@ function sessionSummary(row, state, archived = false) {
     running: Boolean(state?.running ?? row.running),
     queued_prompts: Array.isArray(state?.queue) ? state.queue.length : 0,
     archived: Boolean(archived),
+    needs_confirmation: Boolean(needsConfirmation),
   }
 }
 
@@ -104,6 +105,7 @@ function directoryRows(items) {
 
 export function createSessions(ctx, {
   pendingQueueEnabled = true, previewTrace, preferredProbeTimeoutMs = PROBE_TIMEOUT_MS,
+  hasPendingApproval = () => false,
 } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const modelController = optionalService(ctx, 'modelController')
@@ -155,15 +157,26 @@ export function createSessions(ctx, {
       offset = start
     }
     const window = visible.slice(offset, offset + limit)
+    const needsConfirmation = sessionId =>
+      questions.hasOpen(sessionId) || Boolean(hasPendingApproval(sessionId))
     let projected
     if (params.summary_only === true) {
       const states = typeof controller.state === 'function'
         ? await Promise.all(window.map(row => nativeState(row.sessionId, client.signal).catch(() => null)))
         : window.map(() => null)
       projected = window.map((row, index) =>
-        sessionSummary(row, states[index], archived.has(String(row.sessionId))))
+        sessionSummary(
+          row,
+          states[index],
+          archived.has(String(row.sessionId)),
+          needsConfirmation(row.sessionId),
+        ))
     } else {
-      projected = window.map(row => ({ ...row, archived: archived.has(String(row.sessionId)) }))
+      projected = window.map(row => ({
+        ...row,
+        archived: archived.has(String(row.sessionId)),
+        needs_confirmation: needsConfirmation(row.sessionId),
+      }))
     }
     const page = boundedItems(projected)
     const next = offset + page.length

@@ -154,6 +154,7 @@ impl Hub {
         let context = WatchContext {
             store: self.store.clone(),
             registry: self.registry.clone(),
+            catalog_changes: self.catalog_changes.clone(),
             authority,
             grant_id: grant.grant_id.clone(),
             instance: instance.public_id.clone(),
@@ -177,6 +178,7 @@ impl Hub {
 struct WatchContext {
     store: Arc<Store>,
     registry: Arc<Registry>,
+    catalog_changes: tokio::sync::broadcast::Sender<()>,
     authority: String,
     grant_id: String,
     instance: String,
@@ -329,6 +331,13 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             if session.0 != context.native {
                 return None;
             }
+            if context
+                .store
+                .set_session_running(&context.authority, context.session.as_str(), running)
+                .unwrap_or(false)
+            {
+                let _ = context.catalog_changes.send(());
+            }
             Some(RoutedEvent::RunPhaseChanged {
                 session: context.session.clone(),
                 running,
@@ -365,6 +374,7 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             if alias.retired || !alias.active {
                 return None;
             }
+            let _ = context.catalog_changes.send(());
             Some(RoutedEvent::ApprovalRequested {
                 instance: context.instance.clone(),
                 approval: routed_approval(alias, context.instance.clone()).ok()?,
@@ -393,6 +403,7 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     &alias.public_id,
                     "resolved",
                 );
+                let _ = context.catalog_changes.send(());
             }
             Some(RoutedEvent::ApprovalResolved {
                 approval: PublicApprovalId::from_hex(alias.public_id).ok()?,
@@ -560,6 +571,7 @@ mod tests {
                         running: false,
                         queued_prompts: 0,
                         archived: false,
+                        needs_confirmation: false,
                     },
                     None,
                 )
@@ -577,9 +589,11 @@ mod tests {
         let pub_a = PublicSessionId::from_hex(session_a.public_id.clone()).expect("pub a");
         let pub_b = PublicSessionId::from_hex(session_b.public_id.clone()).expect("pub b");
 
+        let (catalog_changes, _) = tokio::sync::broadcast::channel(16);
         let ctx_a = WatchContext {
             store: Arc::clone(&store),
             registry: Arc::clone(&registry),
+            catalog_changes: catalog_changes.clone(),
             authority: authority.into(),
             grant_id: "grant-1".into(),
             instance: agent_id.into(),
@@ -591,6 +605,7 @@ mod tests {
         let ctx_b = WatchContext {
             store: Arc::clone(&store),
             registry: Arc::clone(&registry),
+            catalog_changes,
             authority: authority.into(),
             grant_id: "grant-1".into(),
             instance: agent_id.into(),

@@ -346,6 +346,28 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.list_session_models(&key).await })
     }
 
+    fn cached_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<ModelCatalog>>> {
+        let host_id = host_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        Box::pin(async move { self.core.cached_model_catalog(&host_id, &agent_id) })
+    }
+
+    fn save_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        catalog: &ModelCatalog,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let catalog = catalog.clone();
+        Box::pin(async move { self.core.save_model_catalog(&host_id, &agent_id, &catalog) })
+    }
+
     fn load_session_details(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionSummary>> {
         let key = key.clone();
         Box::pin(async move { self.core.get_session(&key).await })

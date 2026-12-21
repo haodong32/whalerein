@@ -204,6 +204,23 @@ pub trait CoreBackend: Send + Sync + 'static {
         key: &SessionKey,
     ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>>;
     fn load_model_catalog(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>>;
+
+    fn cached_model_catalog(
+        &self,
+        _host_id: &str,
+        _agent_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<ModelCatalog>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn save_model_catalog(
+        &self,
+        _host_id: &str,
+        _agent_id: &str,
+        _catalog: &ModelCatalog,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Read one Host-qualified session summary for the management screen.
     fn load_session_details(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionSummary>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })

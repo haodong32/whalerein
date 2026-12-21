@@ -58,7 +58,8 @@ struct ComposerOptionsView: View {
     var picker: ModelPickerView? { management?.picker }
     private var effective: EffectiveModelView? { picker?.effective ?? management?.effectiveModel }
     var isModelLoading: Bool {
-        management?.catalogStatus == .loading || management?.sessionModelStatus == .loading
+        picker == nil
+            && (management?.catalogStatus == .loading || management?.sessionModelStatus == .loading)
     }
     var isSubmitting: Bool { management?.selection.status == .submitting }
 
@@ -199,9 +200,12 @@ struct ComposerOptionsView: View {
                     }
                 }
             case .confirmed, .uncertain:
-                let unconfirmedDefault = selection.defaultPersistence != nil
-                    && !selection.defaultPersistenceConfirmed
-                if selection.status == .uncertain || unconfirmedDefault {
+                // DSH always reports `default_persistence = "unconfirmed"` on
+                // successful session model updates; the model section footer
+                // already discloses that behavior, so only true uncertainty or
+                // explicit persistence failures surface an alert card here.
+                let defaultFailed = selection.defaultPersistence == "failed"
+                if selection.status == .uncertain || defaultFailed {
                     Section {
                         if selection.status == .uncertain {
                             MutationReceiptView(
@@ -209,7 +213,7 @@ struct ComposerOptionsView: View {
                                 operationId: selection.command?.commandId
                             )
                         }
-                        if unconfirmedDefault {
+                        if defaultFailed {
                             Text(L10nKey.modelDefaultUnconfirmed.key)
                                 .foregroundStyle(.orange)
                         }

@@ -33,6 +33,7 @@ pub struct SessionRow {
     pub running: bool,
     pub queued_prompts: u32,
     pub archived: bool,
+    pub needs_confirmation: bool,
 }
 
 impl fmt::Debug for SessionRow {
@@ -207,7 +208,8 @@ impl Store {
                     "UPDATE sessions SET incarnation = ?4, title = ?5, cwd = ?6, active = 1,
                             stale = 0, scope_store_id = ?7, scope_proved = ?8,
                             verified_target = ?9, generation = ?10, updated_at = ?11,
-                            running = ?12, queued_prompts = ?13, archived = ?14
+                            running = ?12, queued_prompts = ?13, archived = ?14,
+                            needs_confirmation = ?15
                      WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
                     params![
                         authority,
@@ -224,6 +226,7 @@ impl Store {
                         summary.running as i64,
                         summary.queued_prompts as i64,
                         summary.archived as i64,
+                        summary.needs_confirmation as i64,
                     ],
                 )?;
                 public_id
@@ -235,10 +238,10 @@ impl Store {
                                           native_id, title, cwd, active, stale, scope_store_id,
                                           scope_proved, verified_target, generation,
                                           updated_at, created_at, agent_id, running,
-                                          queued_prompts, archived)
+                                          queued_prompts, archived, needs_confirmation)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10, ?11, ?12, ?13,
                          (SELECT agent_id FROM agents WHERE authority_id = ?1 AND registration = ?3),
-                         ?14, ?15, ?16)",
+                         ?14, ?15, ?16, ?17)",
                     params![
                         authority,
                         public_id,
@@ -256,6 +259,7 @@ impl Store {
                         summary.running as i64,
                         summary.queued_prompts as i64,
                         summary.archived as i64,
+                        summary.needs_confirmation as i64,
                     ],
                 )?;
                 public_id
@@ -482,6 +486,22 @@ impl Store {
             params![authority, registration],
         )?;
         Ok(())
+    }
+
+    /// Update one active session's cached `running` state. Returns `true` when
+    /// the stored value changed.
+    pub fn set_session_running(
+        &self,
+        authority: &str,
+        public_id: &str,
+        running: bool,
+    ) -> StoreResult<bool> {
+        let changed = self.lock().execute(
+            "UPDATE sessions SET running = ?3
+             WHERE authority = ?1 AND public_id = ?2 AND active = 1 AND running <> ?3",
+            params![authority, public_id, running as i64],
+        )?;
+        Ok(changed > 0)
     }
 
     // ------------------------------------------------------------------
@@ -832,7 +852,7 @@ impl Store {
 
 const SESSION_SELECT: &str = "SELECT public_id, registration, incarnation, native_id, title, cwd, \
     active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id, \
-    parent_session_id, running, queued_prompts, archived FROM sessions";
+    parent_session_id, running, queued_prompts, archived, needs_confirmation FROM sessions";
 
 const APPROVAL_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
     native_session, native_turn, native_id, native_guard, tool_name, call_id, reason, version, \
@@ -862,6 +882,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         running: row.get::<_, i64>(15)? != 0,
         queued_prompts: row.get::<_, i64>(16)?.max(0) as u32,
         archived: row.get::<_, i64>(17)? != 0,
+        needs_confirmation: row.get::<_, i64>(18)? != 0,
     })
 }
 

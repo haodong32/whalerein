@@ -59,7 +59,7 @@ export function createQuestions(ctx, controller, onChanged) {
   if (typeof service?.answer !== 'function' || typeof service.attachWait !== 'function' ||
       typeof agents?.get !== 'function' || (!hasRoots && !hasList) ||
       typeof controller?.projections !== 'function' || typeof ctx.on !== 'function') {
-    return { methods: {}, close() {} }
+    return { hasOpen: () => false, methods: {}, close() {} }
   }
 
   const open = new Map()
@@ -439,7 +439,16 @@ export function createQuestions(ctx, controller, onChanged) {
     return { outcome: 'unknown' }
   }
 
+  function hasOpen(sessionId) {
+    const target = String(sessionId)
+    for (const record of open.values()) {
+      if (record.item.session_id === target) return true
+    }
+    return false
+  }
+
   return {
+    hasOpen,
     methods: {
       'question.list': list,
       'question.content': content,

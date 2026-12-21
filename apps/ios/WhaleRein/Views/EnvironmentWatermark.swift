@@ -34,8 +34,7 @@ extension View {
         if let label {
             overlay(alignment: .topTrailing) {
                 EnvironmentWatermarkBadge(text: label)
-                    .padding(.top, 6)
-                    .padding(.trailing, 10)
+                    .ignoresSafeArea(edges: .top)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("developer.environmentWatermark")
             }
@@ -53,18 +52,20 @@ private struct EnvironmentWatermarkBadge: View {
     let text: String
 
     var body: some View {
-        Text(verbatim: text)
-            .font(.caption2.weight(.bold))
-            .kerning(0.5)
-            .foregroundStyle(.orange)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(.thinMaterial, in: Capsule())
-            .overlay(
-                Capsule().strokeBorder(Color.orange.opacity(0.6), lineWidth: 0.5)
-            )
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: text))
+        ZStack {
+            Text(verbatim: text)
+                .font(.system(size: 8.5, weight: .bold))
+                .kerning(0.5)
+                .foregroundStyle(.white)
+                .frame(width: 112, height: 15)
+                .background(Color.orange.opacity(0.88))
+                .rotationEffect(.degrees(45))
+                .position(x: 46, y: 30)
+        }
+        .frame(width: 82, height: 82)
+        .clipped()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: text))
     }
 }
 #endif

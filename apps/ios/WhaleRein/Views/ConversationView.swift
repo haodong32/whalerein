@@ -21,6 +21,7 @@ struct ConversationView: View {
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
     @State private var jumpNonce = 0
+    @State private var composerHeight: CGFloat = 0
 
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
@@ -62,6 +63,11 @@ struct ConversationView: View {
                         focused: $composerFocused
                     )
                     .modifier(ComposerBackdropModifier())
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        composerHeight = height
+                    }
                 }
             }
             .onAppear { bridge.defaultRunningDelivery = defaultRunningDelivery }
@@ -159,6 +165,7 @@ struct ConversationView: View {
                 hostId: hostId,
                 sessionId: sessionId,
                 scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
+                bottomContentInset: showsComposer ? composerHeight : 0,
                 isNearBottom: $transcriptNearBottom,
                 hasUnreadBelow: $hasUnreadBelow
             )

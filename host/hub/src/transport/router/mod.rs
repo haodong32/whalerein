@@ -901,6 +901,28 @@ async fn run_catalog_broadcaster(
     }
 }
 
+/// Cadence for local first-page inventory reconciliation while at least one
+/// Device channel is connected. Idle Hosts with zero connected clients skip
+/// every tick without touching local Agents or SQLite.
+const CATALOG_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn run_catalog_reconciler(
+    hub: std::sync::Weak<Hub>,
+    channels: Arc<ChannelRegistry>,
+    interval: std::time::Duration,
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        let Some(hub) = hub.upgrade() else {
+            return;
+        };
+        if channels.latest_device_channels().is_empty() {
+            continue;
+        }
+        let _ = hub.reconcile_live_catalog().await;
+    }
+}
+
 /// Result of one durable cache row lookup before remote verification.
 enum AttachmentCacheLookup {
     Hit(Box<whalerein_proto::AttachmentMetadata>),
