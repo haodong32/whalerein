@@ -224,10 +224,15 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   ACK-aware request publish, per-connection presence binding, Host handshake
   idempotency, Host dispatch detaching from a lost connection, relay durable
   result binding and second-rounding tolerance, degraded `host list`, and the
-  wait timeout observation across a reconnect. One ordering-dependent flake was
-  observed once in a full `chain` run (the ambiguous-publish case failed at 9s,
-  passes standalone and in the next full run); treat a single failure as
-  requiring a re-run before attributing it to a product regression.
+  wait timeout observation across a reconnect. The ambiguous-publish case is
+  deterministic: the fault proxy suppresses all Host-to-Access confirmation
+  frames after the fault, while Access defers pre-dispatch channel rejections
+  and the Host returns a retryable/journal-aware outcome for missing-channel
+  command retries (a published row stays `received`, an unpublished row
+  exhausts as `unknown`; a later authenticated result settles either).
+  Deterministic Access/Host boundary regressions cover that interleaving. If a
+  standalone run still fails, reproduce it outside the full suite before
+  attributing it to a product regression.
 - The `protocol` group fails locally with `linux-platform-build-failed`. Root
   cause reproduced outside the runner: the `node-dependencies` stage segfaults
   in `pnpm install` (exit 139) when the buildkit cache mount
