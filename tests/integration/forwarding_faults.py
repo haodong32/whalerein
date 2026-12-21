@@ -2,8 +2,8 @@
 
 These helpers inject real socket-level faults. They never fake an Access
 status, a Host journal entry or a source effect: the WebSocket PUBLISH really
-reaches the Host, only its confirmation (the ACK frame) is lost on the way back
-to Access.
+reaches the Host, only its confirmation (the ACK/result frame) is lost on the
+way back to Access.
 """
 
 import base64
@@ -142,11 +142,15 @@ class AmbiguousHostRequestProxy:
     """WebSocket proxy that loses the confirmation of one command delivery.
 
     Access hands Hosts this proxy as their WebSocket endpoint. When Access
-    sends a COMMAND HostRequest toward the Host, the frame is forwarded and the
-    connection is then dropped before the Host's ACK can confirm delivery. The
-    command may therefore already have executed while Access sees an ambiguous
-    send, which is exactly the documented window. There is no application
-    receipt in epoch 6, so this proxy withholds the only remaining confirmation.
+    sends a COMMAND HostRequest toward the Host, the fault flag is set *before*
+    the frame is forwarded. From then on every Host→Access frame on that
+    connection is dropped, so the Host's ACK, its terminal result and any error
+    reply cannot race the socket teardown into Access. The connection is closed
+    after forwarding the command. The command may therefore already have
+    executed while Access sees an ambiguous send, which is exactly the
+    documented window. There is no application receipt in epoch 6, so this
+    proxy withholds the only remaining confirmation. Replacement connections
+    opened by retries are faulted the same way while the proxy is armed.
     """
 
     def __init__(self, host_id, upstream=("127.0.0.1", 18082)):
@@ -249,7 +253,7 @@ class AmbiguousHostRequestProxy:
         state = {"faulted": False}
         relay = threading.Lock()
         reader = threading.Thread(
-            target=self._pump_client, args=(client, upstream), daemon=True
+            target=self._pump_client, args=(client, upstream, state), daemon=True
         )
         reader.start()
         try:
@@ -266,12 +270,18 @@ class AmbiguousHostRequestProxy:
                     pass
             reader.join(timeout=5)
 
-    def _pump_client(self, client, upstream):
+    def _pump_client(self, client, upstream, state):
         try:
             while True:
                 chunk = client.recv(65536)
                 if not chunk:
                     return
+                # After the command publish is faulted, no Host frame (ACK,
+                # result or rejection) may reach Access. Keep draining the
+                # socket so the Host cannot block on a full buffer, but drop
+                # the bytes deterministically instead of racing the teardown.
+                if state["faulted"]:
+                    continue
                 upstream.sendall(chunk)
         except OSError:
             return
