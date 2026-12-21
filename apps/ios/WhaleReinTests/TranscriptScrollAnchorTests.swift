@@ -788,6 +788,55 @@ struct TranscriptCoordinatorAnchoringTests {
         #expect(coordinator.anchor.state == .pinnedToBottom)
         #expect(coordinator.anchor.isNearBottom)
     }
+
+    @Test("reader expansion from pinned-to-bottom switches to readingHistory without yanking to bottom")
+    func readerExpansionTransitionsOutOfPinnedWithoutYanking() {
+        var anchor = TranscriptScrollAnchor()
+        let bottomMetrics = TranscriptScrollMetrics(
+            viewportHeight: 844,
+            contentHeight: 1_800,
+            adjustedTopInset: 0,
+            adjustedBottomInset: 100,
+            contentOffsetY: 1_056,
+            isUserInteracting: false,
+            hasRows: true
+        )
+        _ = anchor.handle(.rowsReady, metrics: bottomMetrics)
+        #expect(anchor.state == .pinnedToBottom)
+
+        let req = anchor.handle(.readerToggledExpansion, metrics: bottomMetrics)
+        #expect(req == .none)
+        #expect(anchor.state == .readingHistory)
+
+        // Subsequent self-sizing growth from the expanded disclosure must not
+        // pull the viewport back to the bottom.
+        var grown = bottomMetrics
+        grown.contentHeight += 240
+        let afterGrowth = anchor.handle(.layoutGeometryChanged, metrics: grown)
+        #expect(afterGrowth == .none)
+        #expect(anchor.state == .readingHistory)
+    }
+
+    @Test("reader expansion cancels an in-flight jump animation")
+    func readerExpansionCancelsInFlightJump() {
+        var anchor = TranscriptScrollAnchor()
+        let readingMetrics = TranscriptScrollMetrics(
+            viewportHeight: 844,
+            contentHeight: 2_000,
+            adjustedTopInset: 0,
+            adjustedBottomInset: 100,
+            contentOffsetY: 100,
+            isUserInteracting: false,
+            hasRows: true
+        )
+        _ = anchor.handle(.rowsReady, metrics: readingMetrics)
+        _ = anchor.handle(.jumpRequested, metrics: readingMetrics)
+        #expect(anchor.state == .jumpingToBottom)
+
+        let req = anchor.handle(.readerToggledExpansion, metrics: readingMetrics)
+        #expect(req == .cancelProgrammaticScroll)
+        #expect(anchor.state == .readingHistory)
+    }
 }
 
 /// Observable stand-in for a SwiftUI `@State` pair.

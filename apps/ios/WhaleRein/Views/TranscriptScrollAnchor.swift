@@ -76,6 +76,8 @@ enum TranscriptAnchorEvent: Equatable {
     case contentAppended
     /// Jump-to-Bottom from the control, a send, or a status-bar tap.
     case jumpRequested
+    /// Reader tapped to expand or collapse an inline work/tool disclosure.
+    case readerToggledExpansion
     case animationEnded
     case willBeginDragging
     case didScroll
@@ -213,6 +215,20 @@ struct TranscriptScrollAnchor: Equatable {
                 }
                 state = .jumpingToBottom
                 return .animateToBottom
+            }
+
+        case .readerToggledExpansion:
+            switch state {
+            case .awaitingInitialLayout:
+                return .none
+            case .jumpingToBottom:
+                state = .readingHistory
+                refreshReports(metrics)
+                return .cancelProgrammaticScroll
+            case .pinnedToBottom, .readingHistory:
+                state = .readingHistory
+                refreshReports(metrics)
+                return .none
             }
 
         case .animationEnded:

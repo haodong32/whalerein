@@ -24,5 +24,6 @@ struct ConversationTranscriptView: View {
             isNearBottom: $isNearBottom,
             hasUnreadBelow: $hasUnreadBelow
         )
+        .ignoresSafeArea(.container, edges: [.top, .bottom])
     }
 }

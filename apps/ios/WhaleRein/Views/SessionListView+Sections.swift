@@ -43,7 +43,7 @@ extension SessionListView {
                     modePicker
                 }
             }
-            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         }
@@ -178,21 +178,25 @@ extension SessionListView {
             Button {
                 bridge.setShowsArchived(!bridge.showsArchived)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: "archivebox")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote)
                     Text(bridge.showsArchived ? L10nKey.sessionsHideArchived.key : L10nKey.sessionsShowArchived.key)
-                        .font(.subheadline)
+                        .font(.footnote)
+                    Text(verbatim: "(\(bridge.archivedCount))")
+                        .font(.footnote.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(verbatim: "\(bridge.archivedCount)")
-                        .font(.subheadline.monospacedDigit())
+                    Spacer(minLength: 0)
+                    Image(systemName: bridge.showsArchived ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.tertiary)
                 }
+                .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
             .accessibilityIdentifier("sessions.archivedToggle")
         }
     }
@@ -243,6 +247,7 @@ extension SessionListView {
                     await bridge.setSessionWorkspaceFilter(nil)
                 }
             }
+            .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("sessions.clearFilters")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -263,10 +268,16 @@ extension SessionListView {
                 Button(L10n.hostsAdd.key) {
                     onAddHost()
                 }
+                .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("sessions.addHost")
+                Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("sessions.noHostsRetry")
+            } else {
+                Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("sessions.noHostsRetry")
             }
-            Button(L10n.commonRetry.key) { Task { await onRefresh() } }
-                .accessibilityIdentifier("sessions.noHostsRetry")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("sessions.noHosts")
@@ -289,6 +300,7 @@ extension SessionListView {
             Text(L10nKey.errorKey(for: code).key)
         } actions: {
             Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("sessions.hostsFailed")
@@ -303,6 +315,7 @@ extension SessionListView {
             Button(L10nKey.sessionsShowArchived.key) {
                 bridge.setShowsArchived(true)
             }
+            .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("sessions.archivedOnly.showArchived")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -322,6 +335,7 @@ extension SessionListView {
             Text(L10nKey.errorKey(for: code).key)
         } actions: {
             Button(L10nKey.commonRetry.key) { Task { await onRefresh() } }
+                .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("sessions.failed")
@@ -338,8 +352,12 @@ extension SessionListView {
                     openCreateSheet(for: host)
                 }
                 .buttonStyle(.borderedProminent)
+                Button(L10nKey.commonRetry.key) { Task { await onRefresh() } }
+                    .buttonStyle(.bordered)
+            } else {
+                Button(L10nKey.commonRetry.key) { Task { await onRefresh() } }
+                    .buttonStyle(.borderedProminent)
             }
-            Button(L10nKey.commonRetry.key) { Task { await onRefresh() } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("sessions.empty")
@@ -461,6 +479,7 @@ struct ProjectSectionsView: View {
                     await bridge.setSessionWorkspaceFilter(nil)
                 }
             }
+            .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("projects.clearFilters")
         }
         .accessibilityIdentifier("projects.filteredEmpty")

@@ -166,12 +166,9 @@ struct RootView: View {
         case .upgradeRequired:
             ConversationRootPlaceholderView(app: app)
         case .restoring:
-            VStack(spacing: 12) {
-                WhaleReinMarkView(size: 40)
-                ProgressView()
-                Text(L10n.conversationRestoring.key).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView(L10n.conversationRestoring.key)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .paired:
             pairedRoot
         case .cloudSignIn:
@@ -202,6 +199,7 @@ struct RootView: View {
                 Button(L10n.commonRetry.key) {
                     Task { _ = await app.retryConfiguration() }
                 }
+                .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("cloud.retry")
             }
             .accessibilityIdentifier("cloud.unavailable")

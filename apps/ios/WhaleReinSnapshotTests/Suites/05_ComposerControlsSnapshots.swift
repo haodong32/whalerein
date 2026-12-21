@@ -137,6 +137,35 @@ final class Composer05ViewSnapshots: XCTestCase {
             canvas: canvas
         )
     }
+
+    func test_composer_allStacked() throws {
+        let bridge = try AppStateBridge.fixture(
+            ComposerSnapshotFixtures.spec(
+                queue: [
+                    ComposerSnapshotFixtures.queueItem(
+                        id: "queue-1",
+                        text: "Add a dark snapshot for the approval card"
+                    ),
+                    ComposerSnapshotFixtures.queueItem(
+                        id: "queue-2",
+                        text: "Run the snapshot verify pass twice"
+                    ),
+                ],
+                approval: ComposerSnapshotFixtures.approval(),
+                draftText: "Steer the running turn with this note.",
+                running: true
+            )
+        )
+        bridge.conversationActionError = .errorTimeout
+        assertSnapshotView(
+            composer(bridge, delivery: .queue),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer",
+            state: "all-stacked",
+            canvas: CGSize(width: 393, height: 560)
+        )
+    }
 }
 
 // MARK: - Composer options bar
@@ -190,6 +219,73 @@ final class Composer05OptionsBarSnapshots: XCTestCase {
             kind: .component,
             component: "composer-options-bar",
             state: "offline-disabled",
+            canvas: canvas
+        )
+    }
+
+    func test_optionsBar_loading() throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        var mgmt = try XCTUnwrap(bridge.sessionManagement)
+        mgmt.revision += 1
+        mgmt.picker = nil
+        mgmt.effectiveModel = nil
+        mgmt.sessionModelStatus = .loading
+        bridge.apply(.sessionManagement(mgmt))
+        assertSnapshotView(
+            bar(bridge),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-options-bar",
+            state: "loading",
+            canvas: canvas
+        )
+    }
+
+    func test_optionsBar_submitting() throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        var mgmt = try XCTUnwrap(bridge.sessionManagement)
+        mgmt.revision += 1
+        mgmt.selection.status = .submitting
+        bridge.apply(.sessionManagement(mgmt))
+        assertSnapshotView(
+            bar(bridge),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-options-bar",
+            state: "submitting",
+            canvas: canvas
+        )
+    }
+
+    func test_optionsBar_warningStale() throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        var mgmt = try XCTUnwrap(bridge.sessionManagement)
+        mgmt.revision += 1
+        mgmt.picker?.stale = true
+        bridge.apply(.sessionManagement(mgmt))
+        assertSnapshotView(
+            bar(bridge),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-options-bar",
+            state: "warning-stale",
+            canvas: canvas
+        )
+    }
+
+    func test_optionsBar_disambiguatedProvider() throws {
+        let bridge = try AppStateBridge.scenario("management.model-picker")
+        var mgmt = try XCTUnwrap(bridge.sessionManagement)
+        mgmt.revision += 1
+        mgmt.picker?.effective?.disambiguateProvider = true
+        mgmt.effectiveModel?.disambiguateProvider = true
+        bridge.apply(.sessionManagement(mgmt))
+        assertSnapshotView(
+            bar(bridge),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-options-bar",
+            state: "disambiguated-provider",
             canvas: canvas
         )
     }
@@ -548,6 +644,52 @@ final class Composer05PendingQueueSnapshots: XCTestCase {
             state: "single-item",
             variant: .dark,
             canvas: canvas
+        )
+    }
+
+    func test_queueStrip_expandedMultiItem() throws {
+        let bridge = try queueBridge(items: multiItems)
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                PendingQueueStrip(bridge: bridge, initialExpanded: true),
+                padding: 12
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "pending-queue-strip",
+            state: "expanded-multi-item",
+            canvas: CGSize(width: 393, height: 260)
+        )
+    }
+
+    func test_queueStrip_expandedMultiItem_dark() throws {
+        let bridge = try queueBridge(items: multiItems)
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                PendingQueueStrip(bridge: bridge, initialExpanded: true),
+                padding: 12
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "pending-queue-strip",
+            state: "expanded-multi-item",
+            variant: .dark,
+            canvas: CGSize(width: 393, height: 260)
+        )
+    }
+
+    func test_queueStrip_editSheet() {
+        assertSnapshotView(
+            QueueEditSheet(
+                text: .constant("Add a dark snapshot for the approval card"),
+                onCancel: {},
+                onSave: { _ in }
+            ),
+            bucket: .composerControls,
+            kind: .sheet,
+            component: "pending-queue-edit",
+            state: "editing",
+            canvas: CGSize(width: 393, height: 340)
         )
     }
 }

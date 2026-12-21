@@ -31,19 +31,19 @@ extension SessionListView {
                 }
                 .accessibilityIdentifier("sessions.hostMenu.\(candidate.hostId)")
             }
-        }
 
-        if !eligibleCloudHosts.isEmpty, let cloud {
-            Section(L10n.cloudDirectoryAvailableToConnect.key) {
+            if let cloud {
                 ForEach(eligibleCloudHosts) { candidate in
+                    let label = candidate.displayName.isEmpty
+                        ? candidate.shortHostId
+                        : cleanHostName(candidate.displayName)
                     Button {
                         Task { await cloud.connect(candidate) }
                     } label: {
-                        Label(
-                            candidate.displayName.isEmpty ? candidate.shortHostId : candidate.displayName,
-                            systemImage: "plus.circle"
-                        )
+                        Text(verbatim: label)
+                        Text(L10n.cloudHostOnline.key)
                     }
+                    .accessibilityIdentifier("sessions.hostMenu.\(candidate.hostId)")
                 }
             }
         }

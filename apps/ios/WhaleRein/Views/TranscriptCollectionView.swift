@@ -35,6 +35,12 @@ struct TranscriptCollectionView: UIViewRepresentable {
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .interactive
         collectionView.contentInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            collectionView.topEdgeEffect.style = .soft
+            collectionView.bottomEdgeEffect.style = .soft
+        }
+        #endif
         collectionView.delegate = context.coordinator
         collectionView.onLayoutGeometryChanged = { [weak coordinator = context.coordinator] in
             coordinator?.handleLayoutGeometryChanged()

@@ -162,10 +162,24 @@ struct LocalizationSourceScanTests {
             guard let entry = raw as? [String: Any] else { continue }
             let localizations = entry["localizations"] as? [String: Any] ?? [:]
             for language in ["en", "zh-Hans"] {
-                let unit = (localizations[language] as? [String: Any])?["stringUnit"] as? [String: Any]
-                let value = (unit?["value"] as? String ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if value.isEmpty {
+                let loc = localizations[language] as? [String: Any]
+                if let unit = loc?["stringUnit"] as? [String: Any] {
+                    let value = (unit["value"] as? String ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if value.isEmpty {
+                        missing.append("\(key) [\(language)]")
+                    }
+                } else if let plural = (loc?["variations"] as? [String: Any])?["plural"] as? [String: Any],
+                          !plural.isEmpty {
+                    for (variant, variantRaw) in plural {
+                        let unit = (variantRaw as? [String: Any])?["stringUnit"] as? [String: Any]
+                        let value = (unit?["value"] as? String ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if value.isEmpty {
+                            missing.append("\(key) [\(language).\(variant)]")
+                        }
+                    }
+                } else {
                     missing.append("\(key) [\(language)]")
                 }
             }

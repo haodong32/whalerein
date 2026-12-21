@@ -52,15 +52,17 @@ struct ConversationView: View {
                     .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                ComposerView(
-                    bridge: bridge,
-                    hostId: hostId,
-                    sessionId: sessionId,
-                    isCached: isCached,
-                    defaultRunningDelivery: defaultRunningDelivery,
-                    focused: $composerFocused
-                )
-                .modifier(ComposerBackdropModifier())
+                if showsComposer {
+                    ComposerView(
+                        bridge: bridge,
+                        hostId: hostId,
+                        sessionId: sessionId,
+                        isCached: isCached,
+                        defaultRunningDelivery: defaultRunningDelivery,
+                        focused: $composerFocused
+                    )
+                    .modifier(ComposerBackdropModifier())
+                }
             }
             .onAppear { bridge.defaultRunningDelivery = defaultRunningDelivery }
             .onChange(of: defaultRunningDelivery) { _, value in
@@ -163,6 +165,14 @@ struct ConversationView: View {
         }
     }
 
+    private var showsComposer: Bool {
+        guard let conversation else { return false }
+        if isEmpty && (conversation.status == .loading || conversation.status == .failed) {
+            return false
+        }
+        return true
+    }
+
     private var isEmpty: Bool {
         guard let conversation else { return true }
         return conversation.timeline.isEmpty
@@ -192,6 +202,7 @@ struct ConversationView: View {
                     )
                 }
             }
+            .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("conversation.retry")
         }
         .accessibilityIdentifier("conversation.error")

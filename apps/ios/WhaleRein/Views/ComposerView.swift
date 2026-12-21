@@ -12,6 +12,7 @@ struct ComposerView: View {
     @FocusState.Binding var focused: Bool
 
     @State private var showsOptions = false
+    @State private var queueExpanded = false
     @State private var feedback = 0
 
     private var conversation: ConversationSnapshot? {
@@ -72,37 +73,64 @@ struct ComposerView: View {
         conversation?.composer.interrupting == true
     }
 
+    private var showsOptionsBar: Bool {
+        if conversation?.composer.canSelectModel == true { return true }
+        guard let mgmt = bridge.sessionManagement,
+              mgmt.session?.hostId == hostId,
+              mgmt.session?.sessionId == sessionId
+        else { return false }
+        return mgmt.picker?.effective != nil
+            || mgmt.effectiveModel != nil
+            || mgmt.selection.status == .submitting
+            || mgmt.sessionModelStatus == .loading
+            || mgmt.catalogStatus == .loading
+    }
+
+    private var queueCount: Int {
+        conversation?.queue?.items.count ?? 0
+    }
+
     var body: some View {
         VStack(spacing: 6) {
-            if conversation != nil, let errorKey = bridge.conversationActionError {
-                HStack(spacing: 6) {
-                    Label(errorKey.key, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        bridge.conversationActionError = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.commonClose.key)
-                }
-                .accessibilityIdentifier("composer.error")
-            }
             if conversation != nil {
                 PendingInputSlotView(bridge: bridge)
             }
-            if !(conversation?.queue?.items.isEmpty ?? true) {
-                PendingQueueStrip(bridge: bridge)
+            if queueCount > 0 && queueExpanded {
+                PendingQueueStrip(
+                    bridge: bridge,
+                    initialExpanded: true,
+                    onToggleExpanded: {
+                        withAnimation(.snappy(duration: 0.2)) { queueExpanded = false }
+                    }
+                )
             }
-            if conversation != nil, isConfirmedOffline {
-                recoveryStrip
+            if conversation != nil {
+                ComposerStatusBanner(
+                    actionError: bridge.conversationActionError,
+                    isConfirmedOffline: isConfirmedOffline,
+                    isUnavailable: conversation?.availability == .unavailable,
+                    offlineLabel: offlineLabel,
+                    canReconnect: conversation?.composer.canReconnect == true,
+                    onDismissError: { bridge.conversationActionError = nil },
+                    onReconnect: { Task { await bridge.reconnectConversation() } }
+                )
             }
-            ComposerOptionsBar(bridge: bridge, hostId: hostId, sessionId: sessionId) { showsOptions = true }
+            if showsOptionsBar || queueCount > 0 {
+                HStack(spacing: 8) {
+                    if showsOptionsBar {
+                        ComposerOptionsBar(bridge: bridge, hostId: hostId, sessionId: sessionId) { showsOptions = true }
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                    if queueCount > 0 {
+                        PendingQueuePill(count: queueCount, expanded: $queueExpanded)
+                    }
+                }
+            }
             inputRow
+        }
+        .onChange(of: queueCount) { _, count in
+            if count == 0 { queueExpanded = false }
         }
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(
@@ -121,35 +149,6 @@ struct ComposerView: View {
         .padding(.top, 6)
         .padding(.bottom, 10)
         .sensoryFeedback(.success, trigger: feedback)
-    }
-
-    /// The single recovery affordance for a confirmed-offline conversation. It
-    /// never touches the draft, the focus state, or the keyboard.
-    private var recoveryStrip: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "wifi.slash")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text(verbatim: offlineLabel)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            if conversation?.composer.canReconnect == true {
-                Button(L10n.conversationReconnect.key) {
-                    Task { await bridge.reconnectConversation() }
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
-                .frame(minWidth: 44, minHeight: 44)
-                .accessibilityIdentifier("composer.reconnect")
-            }
-        }
-        .padding(.horizontal, 4)
-        .frame(minHeight: 44)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("composer.recovery")
     }
 
     private var offlineLabel: String {
@@ -210,6 +209,7 @@ struct ComposerView: View {
     private var actionButton: some View {
         HStack(spacing: 6) {
             if canStop {
+                let stopProminent = !hasText
                 Button {
                     feedback += 1
                     Task { await bridge.interruptTurn() }
@@ -218,15 +218,16 @@ struct ComposerView: View {
                         if isInterrupting {
                             ProgressView()
                                 .controlSize(.mini)
-                                .tint(.white)
+                                .tint(stopProminent ? Color(.systemBackground) : Color.primary)
                         } else {
                             Image(systemName: "stop.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(.white)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(stopProminent ? Color(.systemBackground) : Color.primary)
                         }
                     }
                     .frame(width: 34, height: 34)
-                    .background(isInterrupting ? Color.red.opacity(0.6) : Color.red, in: Circle())
+                    .background(stopProminent ? Color.primary : Color(.tertiarySystemFill), in: Circle())
+                    .opacity(isInterrupting ? 0.65 : 1)
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -239,12 +240,26 @@ struct ComposerView: View {
                     feedback += 1
                     Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
                 } label: {
-                    Image(systemName: buttonSymbol)
-                        .font(.system(size: 15, weight: .semibold))
+                    if running {
+                        HStack(spacing: 4) {
+                            Image(systemName: buttonSymbol).font(.system(size: 12, weight: .bold))
+                            Text(runningDelivery == .steer ? L10n.conversationDeliverySteer.key : L10n.conversationDeliveryQueue.key)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
                         .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                        .frame(width: 34, height: 34)
-                        .background(buttonBackground, in: Circle())
-                        .contentShape(Circle())
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(buttonBackground, in: Capsule())
+                        .contentShape(Capsule())
+                    } else {
+                        Image(systemName: buttonSymbol)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                            .frame(width: 34, height: 34)
+                            .background(buttonBackground, in: Circle())
+                            .contentShape(Circle())
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(!canAct)
@@ -266,12 +281,11 @@ struct ComposerView: View {
 
     private var buttonSymbol: String {
         guard running else { return "arrow.up" }
-        return runningDelivery == .steer ? "arrowshape.turn.up.right.fill" : "text.badge.plus"
+        return runningDelivery == .steer ? "arrow.turn.down.right" : "arrow.up"
     }
 
     private var buttonBackground: Color {
-        guard canAct else { return Color(.quaternarySystemFill) }
-        return running && runningDelivery == .steer ? .orange : .accentColor
+        canAct ? .accentColor : Color(.quaternarySystemFill)
     }
 
     private var buttonLabel: L10nKey {

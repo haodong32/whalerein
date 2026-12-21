@@ -681,6 +681,28 @@ final class ConversationBucketScreenSnapshots: XCTestCase {
         )
     }
 
+    func test_longOverflowTranscript() async throws {
+        let base = ConversationFixtures.transcriptMessages()
+        var messages: [[String: Any]] = []
+        for round in 0..<3 {
+            for (index, item) in base.enumerated() {
+                var copy = item
+                copy["id"] = "item-long-\(round)-\(index)"
+                copy["at"] = ConversationFixtures.fixedUnixMs + Int64(round * 60_000 + index * 1_000)
+                messages.append(copy)
+            }
+        }
+        let bridge = try ConversationFixtures.makeBridge(messages: messages)
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .conversation,
+            kind: .screen,
+            component: "conversation-transcript",
+            state: "long-overflow",
+            settle: .async(seconds: 0.9)
+        )
+    }
+
     func test_emptyConversation() async throws {
         let bridge = try ConversationFixtures.makeBridge()
         assertSnapshotView(

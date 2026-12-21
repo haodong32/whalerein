@@ -96,7 +96,11 @@ extension TranscriptCollectionView {
                         showsTimeDivider: row.showsTimeDivider,
                         isTurnEnd: row.isTurnEnd,
                         isActiveWorkStep: row.isActiveWorkStep,
-                        precedingWorkBlocks: row.precedingWork
+                        precedingWorkBlocks: row.precedingWork,
+                        expandedBlockIds: row.expandedKeys,
+                        onToggleExpand: { [weak self] key in
+                            self?.toggleBlockExpansion(rowId: .message(itemId), itemId: itemId, key: key)
+                        }
                     )
                     .id(row.item.id)
                     .transaction { $0.animation = nil }
@@ -202,7 +206,8 @@ extension TranscriptCollectionView {
                 isRunning: isRunning,
                 liveIsEmpty: bridge.live.isEmpty,
                 showsWorking: showsWorking,
-                currentRowIds: rowIds
+                currentRowIds: rowIds,
+                expandedBlockIds: bridge.expandedBlockIds
             )
             rowsById = projection.rowsById
             rowIds = projection.rowIds
@@ -250,6 +255,72 @@ extension TranscriptCollectionView {
             } else {
                 request(.rowsReady)
             }
+        }
+
+        /// Toggles an inline work/tool disclosure while keeping the tapped
+        /// row's top edge anchored in the viewport so it never jumps away from
+        /// the reader's thumb.
+        func toggleBlockExpansion(rowId: TranscriptRowID, itemId: String, key: String) {
+            guard let collectionView, let scrollHost, let dataSource,
+                  let existing = rowsById[itemId],
+                  let indexPath = dataSource.indexPath(for: rowId)
+            else {
+                bridge.toggleBlockExpansion(key)
+                return
+            }
+
+            let anchorInViewport: CGFloat? = collectionView
+                .layoutAttributesForItem(at: indexPath)
+                .map { $0.frame.minY - scrollHost.contentOffsetY }
+
+            bridge.toggleBlockExpansion(key)
+            let scopedKeys = builder.updateExpandedKeys(
+                for: itemId,
+                expandedBlockIds: bridge.expandedBlockIds
+            )
+            rowsById[itemId] = TranscriptMessageRow(
+                item: existing.item,
+                isActiveWorkStep: existing.isActiveWorkStep,
+                precedingWork: existing.precedingWork,
+                showsTimeDivider: existing.showsTimeDivider,
+                isTurnEnd: existing.isTurnEnd,
+                expandedKeys: scopedKeys
+            )
+
+            // Transition the scroll anchor out of `pinnedToBottom` before
+            // layout runs so self-sizing growth does not yank the header up.
+            request(.readerToggledExpansion)
+
+            var snapshot = dataSource.snapshot()
+            guard snapshot.indexOfItem(rowId) != nil else { return }
+            snapshot.reconfigureItems([rowId])
+
+            isApplyingRows = true
+            withProgrammaticScroll {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                dataSource.apply(snapshot, animatingDifferences: false)
+                scrollHost.layoutNow()
+                if let anchorInViewport,
+                   let newIndexPath = dataSource.indexPath(for: rowId),
+                   let newMinY = collectionView.layoutAttributesForItem(at: newIndexPath)?.frame.minY {
+                    let minOffset = -scrollHost.adjustedTopInset
+                    let maxOffset = max(
+                        minOffset,
+                        scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset
+                    )
+                    let desiredOffset = min(maxOffset, max(minOffset, newMinY - anchorInViewport))
+                    if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
+                        scrollHost.setOffsetY(desiredOffset, animated: false)
+                    }
+                }
+                CATransaction.commit()
+            }
+            isApplyingRows = false
+
+            // Refresh distance/near-bottom reports after the anchored resize.
+            _ = anchor.handle(.didScroll, metrics: currentMetrics())
+            publishAnchorReports()
         }
 
         // MARK: - Geometry and reader intent

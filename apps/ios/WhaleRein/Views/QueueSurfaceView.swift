@@ -1,13 +1,26 @@
-// Collapsible pending-queue strip above the composer with in-place editing.
+// Collapsible pending-queue strip above the composer with inline steer,
+// tap-to-edit text, overflow menu for secondary/destructive actions, and a
+// focused edit sheet.
 
 import SwiftUI
 import WhaleReinMobile
 
 struct PendingQueueStrip: View {
     let bridge: AppStateBridge
-    @State private var expanded = false
+    var onToggleExpanded: (() -> Void)? = nil
+    @State private var expanded: Bool
     @State private var editingItem: QueueItemView?
     @State private var editingText = ""
+
+    init(
+        bridge: AppStateBridge,
+        initialExpanded: Bool = false,
+        onToggleExpanded: (() -> Void)? = nil
+    ) {
+        self.bridge = bridge
+        self.onToggleExpanded = onToggleExpanded
+        _expanded = State(initialValue: initialExpanded)
+    }
 
     private var items: [QueueItemView] { bridge.conversation?.queue?.items ?? [] }
     private var sessionKey: String {
@@ -19,40 +32,54 @@ struct PendingQueueStrip: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                if let onToggleExpanded {
+                    onToggleExpanded()
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                }
             } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text(verbatim: title)
                         .font(.caption.weight(.semibold))
-                    Text(verbatim: items.first?.text ?? "")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                    if !expanded, let preview = items.first?.text, !preview.isEmpty {
+                        Text(verbatim: preview)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 4)
                     Image(systemName: expanded ? "chevron.down" : "chevron.up")
-                        .font(.caption2)
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
-                .frame(minHeight: 44)
+                .frame(minHeight: 36)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("queue.header")
 
             if expanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(items) { item in
-                        row(item)
+                Divider()
+                    .padding(.vertical, 2)
+                if items.count > 3 {
+                    ScrollView {
+                        itemList
                     }
+                    .frame(maxHeight: 200)
+                } else {
+                    itemList
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 4)
         .liquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityIdentifier("queue.strip")
         .onChange(of: sessionKey) { _, _ in
@@ -65,82 +92,193 @@ struct PendingQueueStrip: View {
             }
         }
         .sheet(item: $editingItem) { item in
-            NavigationStack {
-                Form {
-                    TextField(L10n.conversationDraftPlaceholder.key, text: $editingText, axis: .vertical)
-                        .lineLimit(2...8)
-                }
-                .navigationTitle(L10nKey.queueEdit.key)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(L10n.commonCancel.key) { editingItem = nil }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(L10nKey.queueSaveEdit.key) {
-                            let trimmed = editingText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else { return }
-                            editingItem = nil
-                            Task {
-                                await bridge.performQueueAction(
-                                    itemId: item.itemId,
-                                    action: .edit,
-                                    text: trimmed
-                                )
-                            }
-                        }
-                        .disabled(editingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            QueueEditSheet(
+                text: $editingText,
+                onCancel: { editingItem = nil },
+                onSave: { trimmed in
+                    editingItem = nil
+                    Task {
+                        await bridge.performQueueAction(
+                            itemId: item.itemId,
+                            action: .edit,
+                            text: trimmed
+                        )
                     }
                 }
-            }
+            )
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
             .privacyShieldFromEnvironment()
         }
     }
 
-    private func row(_ item: QueueItemView) -> some View {
-        HStack(spacing: 6) {
-            Text(verbatim: item.text)
-                .font(.caption)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if item.actions.contains(.promote) {
-                Button {
-                    Task { await bridge.performQueueAction(itemId: item.itemId, action: .promote) }
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+    private var itemList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 {
+                    Divider()
+                        .padding(.leading, 22)
                 }
-                .accessibilityLabel(L10n.conversationSteerNow.key)
-                .accessibilityIdentifier("queue.promote.\(item.itemId)")
+                row(item, index: index)
             }
-            if item.actions.contains(.edit) {
+        }
+    }
+
+    private func row(_ item: QueueItemView, index: Int) -> some View {
+        let canEdit = item.actions.contains(.edit)
+        let canRemove = item.actions.contains(.remove)
+        return HStack(alignment: .center, spacing: 8) {
+            Text(verbatim: "\(index + 1)")
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(.tertiary)
+                .frame(width: 14, alignment: .leading)
+
+            if canEdit {
                 Button {
                     editingText = item.text
                     editingItem = item
                 } label: {
-                    Image(systemName: "pencil")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    rowText(item.text)
                 }
-                .accessibilityLabel(L10n.conversationMessageEdit.key)
-                .accessibilityIdentifier("queue.edit.\(item.itemId)")
+                .buttonStyle(.plain)
+            } else {
+                rowText(item.text)
             }
-            if item.actions.contains(.remove) {
-                Button(role: .destructive) {
-                    Task { await bridge.performQueueAction(itemId: item.itemId, action: .remove) }
-                } label: {
-                    Image(systemName: "trash")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+
+            HStack(spacing: 4) {
+                if item.actions.contains(.promote) {
+                    Button {
+                        Task { await bridge.performQueueAction(itemId: item.itemId, action: .promote) }
+                    } label: {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 28, height: 28)
+                            .background(Color.accentColor.opacity(0.12), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.conversationSteerNow.key)
+                    .accessibilityIdentifier("queue.promote.\(item.itemId)")
                 }
-                .accessibilityLabel(L10n.conversationMessageDelete.key)
-                .accessibilityIdentifier("queue.remove.\(item.itemId)")
+
+                if canEdit || canRemove {
+                    Menu {
+                        if canEdit {
+                            Button {
+                                editingText = item.text
+                                editingItem = item
+                            } label: {
+                                Label(L10n.conversationMessageEdit.key, systemImage: "pencil")
+                            }
+                            .accessibilityIdentifier("queue.edit.\(item.itemId)")
+                        }
+                        if canRemove {
+                            Button(role: .destructive) {
+                                Task { await bridge.performQueueAction(itemId: item.itemId, action: .remove) }
+                            } label: {
+                                Label(L10n.conversationMessageDelete.key, systemImage: "trash")
+                            }
+                            .accessibilityIdentifier("queue.remove.\(item.itemId)")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10nKey.queueEdit.key)
+                    .accessibilityIdentifier("queue.menu.\(item.itemId)")
+                }
             }
         }
-        .buttonStyle(.borderless)
-        .padding(.vertical, 0)
+        .padding(.vertical, 6)
+    }
+
+    private func rowText(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.footnote)
+            .foregroundStyle(.primary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+}
+
+struct PendingQueuePill: View {
+    let count: Int
+    @Binding var expanded: Bool
+
+    private var title: String {
+        String(format: L10n.conversationQueueTitle.string, Int64(count))
+    }
+
+    var body: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(expanded ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                Text(verbatim: title)
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Image(systemName: expanded ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .liquidGlass(in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color(.separator).opacity(0.28), lineWidth: 0.5)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("queue.header")
+    }
+}
+
+struct QueueEditSheet: View {
+    @Binding var text: String
+    let onCancel: () -> Void
+    let onSave: (String) -> Void
+    @FocusState private var isFocused: Bool
+
+    private var trimmed: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
+                    .lineLimit(3...8)
+                    .focused($isFocused)
+            }
+            .navigationTitle(L10nKey.queueEdit.key)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.commonCancel.key, action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10nKey.queueSaveEdit.key) {
+                        guard !trimmed.isEmpty else { return }
+                        onSave(trimmed)
+                    }
+                    .disabled(trimmed.isEmpty)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
     }
 }

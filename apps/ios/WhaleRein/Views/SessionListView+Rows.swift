@@ -43,8 +43,8 @@ struct SessionRowCell: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        Spacer(minLength: 6)
                     }
-                    Spacer(minLength: 6)
                     if !row.agentAvailable {
                         Text(L10nKey.sessionsAgentOffline.key)
                             .font(.caption2.weight(.medium))
@@ -128,12 +128,22 @@ struct SessionStatusBadge: View {
                 accessibilityId: "session.status.needsConfirmation"
             )
         case .running:
-            pill(
-                label: L10nKey.sessionsRunning.key,
-                symbol: "circle.fill",
-                tint: .accentColor,
-                accessibilityId: "session.status.running"
-            )
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.accentColor)
+                    .frame(width: 10, height: 10)
+                    .accessibilityHidden(true)
+                Text(L10nKey.sessionsRunning.key)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .fixedSize()
+            .accessibilityIdentifier("session.status.running")
         case .queued:
             pill(
                 label: L10nKey.sessionsQueued.key,
@@ -142,12 +152,18 @@ struct SessionStatusBadge: View {
                 accessibilityId: "session.status.queued"
             )
         case .unread:
-            pill(
-                label: L10nKey.sessionsUnread.key,
-                symbol: "circle.fill",
-                tint: .blue,
-                accessibilityId: "session.status.unread"
-            )
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.blue)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(L10nKey.sessionsUnread.key)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.blue)
+                    .lineLimit(1)
+            }
+            .fixedSize()
+            .accessibilityIdentifier("session.status.unread")
         case .idle:
             EmptyView()
         }

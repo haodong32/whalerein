@@ -11,31 +11,17 @@ struct CloudDirectoryHostRow: View {
     @State private var showsHostID = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "desktopcomputer")
-                .font(.title3)
-                .foregroundStyle(isOnline ? Color.primary : Color.secondary)
-                .frame(width: 28)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: host.displayName.isEmpty ? hostIdLabel : host.displayName)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(isOnline ? Color.green : Color(.tertiaryLabel))
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                    Text(stateKey.key)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        Group {
+            if canActivate {
+                Button(action: activate) {
+                    rowContent
                 }
+                .buttonStyle(.plain)
+                .disabled(isActivationDisabled)
+            } else {
+                rowContent
             }
-            Spacer(minLength: 8)
-            action
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
         .contextMenu {
             Button {
                 showsHostID = true
@@ -55,39 +41,102 @@ struct CloudDirectoryHostRow: View {
         }
     }
 
+    private var rowContent: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "desktopcomputer")
+                .font(.title3)
+                .foregroundStyle(isOnline ? Color.primary : Color.secondary)
+                .frame(width: 28)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: host.displayName.isEmpty ? hostIdLabel : host.displayName)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(canActivate ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if isTransientState {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.secondary)
+                            .frame(width: 12, height: 12)
+                            .accessibilityHidden(true)
+                    } else {
+                        Circle()
+                            .fill(isOnline ? Color.green : Color(.tertiaryLabel))
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
+                    Text(stateKey.key)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 8)
+            trailingAccessory
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
+    private var isConnecting: Bool {
+        cloud.isConnectingHostId == host.hostId
+    }
+
+    private var canActivate: Bool {
+        switch host.access {
+        case .authorized:
+            return true
+        case .eligible(let online):
+            return online
+        case .unavailable:
+            return false
+        }
+    }
+
+    private var isActivationDisabled: Bool {
+        if !cloud.isDirectoryFresh {
+            return true
+        }
+        if case .eligible = host.access {
+            return cloud.isConnectingHostId != nil
+        }
+        return false
+    }
+
+    private func activate() {
+        switch host.access {
+        case .authorized:
+            cloud.openHost(host)
+        case .eligible(let online) where online:
+            Task { await cloud.connect(host) }
+        case .eligible, .unavailable:
+            break
+        }
+    }
+
     private var isOnline: Bool {
-        stateKey == .cloudHostOnline || stateKey == .cloudHostEligible
+        stateKey == .cloudHostOnline
+    }
+
+    private var isTransientState: Bool {
+        stateKey == .conversationConnectionConnecting
+            || stateKey == .conversationConnectionReconnecting
     }
 
     @ViewBuilder
-    private var action: some View {
-        switch host.access {
-        case .authorized:
-            Button(L10n.cloudHostOpen.key) {
-                cloud.openHost(host)
-            }
-            .glassButtonStyle(controlSize: .small)
-            .disabled(!cloud.isDirectoryFresh)
-            .accessibilityIdentifier("cloud.host.open.\(host.hostId)")
-        case .eligible(let online) where online:
-            Button {
-                Task { await cloud.connect(host) }
-            } label: {
-                if cloud.isConnectingHostId == host.hostId {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text(L10n.cloudHostConnect.key)
-                }
-            }
-            .glassButtonStyle(prominent: true, controlSize: .small)
-            .disabled(cloud.isConnectingHostId != nil || !cloud.isDirectoryFresh)
-            .accessibilityIdentifier("cloud.host.connect.\(host.hostId)")
-        case .eligible, .unavailable:
-            EmptyView()
+    private var trailingAccessory: some View {
+        if canActivate && !isConnecting {
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
     }
 
     private var stateKey: L10nKey {
+        if isConnecting {
+            return .conversationConnectionConnecting
+        }
         switch host.access {
         case .authorized(let online):
             // Once the Host connection has a snapshot, it is authoritative and
@@ -108,7 +157,7 @@ struct CloudDirectoryHostRow: View {
             }
             return online ? .cloudHostOnline : .cloudHostOffline
         case .eligible(let online):
-            return online ? .cloudHostEligible : .cloudHostOffline
+            return online ? .cloudHostOnline : .cloudHostOffline
         case .unavailable:
             return .cloudHostUnavailable
         }

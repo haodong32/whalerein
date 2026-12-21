@@ -31,29 +31,97 @@ struct ConversationScrollEdgeModifier: ViewModifier {
     }
 }
 
-/// Keeps the floating composer legible over content on pre-iOS 26 releases
-/// where the native scroll-edge effect is unavailable.
+/// Softens transcript content passing behind the floating composer (including
+/// the upper model chip row, which extends above UIKit's default bottom edge
+/// effect band) across all iOS versions.
 struct ComposerBackdropModifier: ViewModifier {
     func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            content
-        } else {
-            content.background { feather }
-        }
-        #else
         content.background { feather }
-        #endif
     }
 
     private var feather: some View {
         LinearGradient(
-            colors: [Color(.systemBackground).opacity(0), Color(.systemBackground)],
+            stops: [
+                .init(color: Color(.systemBackground).opacity(0), location: 0),
+                .init(color: Color(.systemBackground).opacity(0.72), location: 0.28),
+                .init(color: Color(.systemBackground).opacity(0.92), location: 0.62),
+                .init(color: Color(.systemBackground), location: 1),
+            ],
             startPoint: .top,
             endPoint: .bottom
         )
+        .padding(.top, -16)
         .ignoresSafeArea(edges: .bottom)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Composer status banner
+
+/// Single deduplicated banner above the composer: shows either a distinct
+/// action error or the confirmed-offline recovery strip, never both stacked.
+struct ComposerStatusBanner: View {
+    let actionError: L10nKey?
+    let isConfirmedOffline: Bool
+    let isUnavailable: Bool
+    let offlineLabel: String
+    let canReconnect: Bool
+    let onDismissError: () -> Void
+    let onReconnect: () -> Void
+
+    var body: some View {
+        let sameAsOffline = isConfirmedOffline && actionError?.string == offlineLabel
+        if let errorKey = actionError, !sameAsOffline {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .accessibilityHidden(true)
+                Text(errorKey.key)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: onDismissError) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.commonClose.key)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .accessibilityIdentifier("composer.error")
+        } else if isConfirmedOffline {
+            HStack(spacing: 8) {
+                Image(systemName: isUnavailable ? "exclamationmark.triangle.fill" : "wifi.slash")
+                    .font(.caption)
+                    .foregroundStyle(isUnavailable ? Color.orange : Color.secondary)
+                    .accessibilityHidden(true)
+                Text(verbatim: offlineLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if canReconnect {
+                    Button(L10n.conversationReconnect.key, action: onReconnect)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("composer.reconnect")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("composer.recovery")
+        }
     }
 }
