@@ -1530,9 +1530,14 @@ impl Core {
         };
         match recovered {
             RecoveredCommand::Outcome(handle) => {
-                if handle.question_receipt.is_some()
-                    && local_session != Some(key.session_id.as_str())
-                {
+                // This entry point recovers answer handles by command id; a
+                // durable non-answer command must never surface through it.
+                if handle.question_receipt.is_none() {
+                    return Err(CoreError::Conflict(
+                        "recovered command is not a question answer".into(),
+                    ));
+                }
+                if local_session != Some(key.session_id.as_str()) {
                     // The Host found a durable answer handle, whose batch id
                     // matches whatever batch the caller supplied, but this
                     // profile cannot prove it belongs to `key.session_id`.
