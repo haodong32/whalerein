@@ -399,20 +399,27 @@ impl ShellStore {
         }
     }
 
-    /// Apply one authoritative connection transition.
-    pub(crate) fn apply_connection(&mut self, snapshot: ConnectionSnapshot) {
+    /// Apply one authoritative connection transition, returning the previous
+    /// connection state for this Host when one was already observed.
+    pub(crate) fn apply_connection(
+        &mut self,
+        snapshot: ConnectionSnapshot,
+    ) -> Option<crate::api::ConnectionState> {
         let known = self
             .identity
             .hosts
             .iter()
             .any(|host| host.host_id == snapshot.host_id);
         if !known {
-            return;
+            return None;
         }
-        self.identity
+        let previous = self
+            .identity
             .connections
-            .insert(snapshot.host_id.clone(), snapshot);
+            .insert(snapshot.host_id.clone(), snapshot)
+            .map(|old| old.state);
         self.bump();
+        previous
     }
 
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {

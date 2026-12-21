@@ -749,6 +749,11 @@ impl Core {
         self.connections.subscribe()
     }
 
+    /// App-wide stream of Host-authored catalog invalidation hints `(host_id, version)`.
+    pub fn subscribe_catalog_changes(&self) -> tokio::sync::broadcast::Receiver<(String, u64)> {
+        self.connections.subscribe_catalog_changes()
+    }
+
     /// Confirm that this profile currently authorizes one Host identity.
     ///
     /// Discovery must never imply that an unknown or unpinned Host can be used:

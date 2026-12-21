@@ -87,6 +87,7 @@ fn seal(core: &Core, update: SessionUpdate) -> EventEnvelope {
     let bytes = EventPayload {
         watch_closed: None,
         update: Some(update),
+        catalog_changed: None,
     }
     .encode_to_vec();
     let frame = channel.seal_event(&aad, &bytes).unwrap();

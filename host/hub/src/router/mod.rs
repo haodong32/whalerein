@@ -476,6 +476,7 @@ pub struct Hub {
     authority_changes: tokio::sync::broadcast::Sender<()>,
     closed: AtomicBool,
     agent_changes: tokio::sync::broadcast::Sender<String>,
+    catalog_changes: tokio::sync::broadcast::Sender<()>,
     open_answers: question::OpenAnswers,
     grant_revocations: tokio::sync::watch::Sender<()>,
     /// Last time a background inventory refresh was scheduled per checked

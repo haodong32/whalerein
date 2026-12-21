@@ -349,6 +349,9 @@ impl Hub {
             Some(instance_public),
             session_public,
         )?;
+        if receipt.state == ReceiptState::Confirmed && operation.kind.persists_result() {
+            self.notify_catalog_changed();
+        }
         Ok(receipt)
     }
 

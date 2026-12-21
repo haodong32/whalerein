@@ -814,6 +814,7 @@ pub(crate) async fn run_watch(
             whalerein_proto::EventPayload {
                 update: Some(update),
                 watch_closed: None,
+                catalog_changed: None,
             },
             true,
         )
@@ -887,6 +888,7 @@ pub(crate) async fn run_watch(
                         if !emit(whalerein_proto::EventPayload {
                             update: Some(update),
                             watch_closed: None,
+                            catalog_changed: None,
                         }, false) {
                             return;
                         }
@@ -942,6 +944,7 @@ pub(crate) async fn run_watch(
                             whalerein_proto::EventPayload {
                                 update: Some(update),
                                 watch_closed: None,
+                                catalog_changed: None,
                             },
                             true,
                         ) {
@@ -987,6 +990,7 @@ pub(crate) async fn run_watch(
                             whalerein_proto::EventPayload {
                                 update: Some(update),
                                 watch_closed: None,
+                                catalog_changed: None,
                             },
                             false,
                         ) {
@@ -1007,6 +1011,7 @@ pub(crate) async fn run_watch(
                         if !emit(whalerein_proto::EventPayload {
                             update: Some(update),
                             watch_closed: None,
+                            catalog_changed: None,
                         }, false) {
                             return;
                         }
@@ -1025,6 +1030,7 @@ pub(crate) async fn run_watch(
                                 session: Some(session.clone()),
                                 reason: "session_deleted".into(),
                             }),
+                            catalog_changed: None,
                         }, false);
                         return;
                     }
@@ -1036,6 +1042,7 @@ pub(crate) async fn run_watch(
                                 session: Some(session.clone()),
                                 reason: "session_withdrawn".into(),
                             }),
+                            catalog_changed: None,
                         }, false);
                         return;
                     }
@@ -1059,6 +1066,7 @@ pub(crate) async fn run_watch(
                                 whalerein_proto::EventPayload {
                                     update: Some(update),
                                     watch_closed: None,
+                                    catalog_changed: None,
                                 },
                                 false,
                             ) {

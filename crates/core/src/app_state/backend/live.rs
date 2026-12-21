@@ -238,12 +238,17 @@ impl CoreBackend for LiveCoreBackend {
                 core.disconnect_host(&host_id);
             }
             let (sender, changes) = mpsc::channel(64);
+            let (catalog_sender, catalog_changes) = mpsc::channel(64);
             if hosts.is_empty() {
-                return Ok(HostMonitorSubscription { changes });
+                return Ok(HostMonitorSubscription {
+                    changes,
+                    catalog_changes: Some(catalog_changes),
+                });
             }
             *monitored.lock().expect("monitored hosts") = hosts.clone();
             let scope = hosts.clone();
             let mut events = core.subscribe_connections();
+            let mut catalog_events = core.subscribe_catalog_changes();
             let task = tokio::spawn(async move {
                 for host_id in &scope {
                     let core = core.clone();
@@ -255,20 +260,33 @@ impl CoreBackend for LiveCoreBackend {
                     });
                 }
                 loop {
-                    match events.recv().await {
-                        Ok(snapshot) if scope.contains(&snapshot.host_id) => {
-                            if sender.send(snapshot).await.is_err() {
-                                return;
+                    tokio::select! {
+                        recv = events.recv() => match recv {
+                            Ok(snapshot) if scope.contains(&snapshot.host_id) => {
+                                if sender.send(snapshot).await.is_err() {
+                                    return;
+                                }
                             }
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        },
+                        recv = catalog_events.recv() => match recv {
+                            Ok((host_id, version)) if scope.contains(&host_id) => {
+                                let _ = catalog_sender.try_send((host_id, version));
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                        },
                     }
                 }
             });
             *monitor.lock().expect("host monitor") = Some(task);
-            Ok(HostMonitorSubscription { changes })
+            Ok(HostMonitorSubscription {
+                changes,
+                catalog_changes: Some(catalog_changes),
+            })
         })
     }
 

@@ -695,6 +695,44 @@ impl ConversationStore {
         Some((session, self.open_generation))
     }
 
+    /// Whether the open conversation for `host_id` is stuck in a recoverable
+    /// offline/transient-failure state with no active watch. Terminal states
+    /// never auto-reconnect.
+    pub(crate) fn needs_auto_reconnect(&self, host_id: &str) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if session.host_id != host_id {
+            return false;
+        }
+        if matches!(
+            self.availability,
+            ConversationAvailability::Live
+                | ConversationAvailability::Reconnecting
+                | ConversationAvailability::SessionDeleted
+        ) {
+            return false;
+        }
+        if let Some(error) = self.error.as_ref() {
+            if matches!(
+                error.code,
+                ErrorCode::Revoked
+                    | ErrorCode::Unauthorized
+                    | ErrorCode::AuthenticationRequired
+                    | ErrorCode::AuthorizationExpired
+                    | ErrorCode::NotFound
+                    | ErrorCode::ProtocolIncompatible
+                    | ErrorCode::Unsupported
+            ) {
+                return false;
+            }
+        }
+        matches!(
+            self.availability,
+            ConversationAvailability::HostOffline | ConversationAvailability::AgentOffline
+        ) || self.status == LoadStatus::Failed
+    }
+
     pub(crate) fn watch_ended(&mut self) {
         self.watch.ended = true;
         if matches!(

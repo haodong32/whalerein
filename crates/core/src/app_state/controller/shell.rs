@@ -119,9 +119,72 @@ impl AppController {
             .await
             .map_err(AppError::from)?;
         let shared = Arc::clone(&self.shared);
+        let mut catalog_rx = subscription.catalog_changes;
+        let mut last_catalog_version: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
         let task = tokio::spawn(async move {
-            while let Some(snapshot) = subscription.changes.recv().await {
-                shared.commit(&token, |state| state.shell.apply_connection(snapshot));
+            loop {
+                tokio::select! {
+                    maybe_snapshot = subscription.changes.recv() => {
+                        let Some(snapshot) = maybe_snapshot else {
+                            break;
+                        };
+                        let host_id = snapshot.host_id.clone();
+                        let now_connected = snapshot.state == crate::api::ConnectionState::Connected;
+                        let mut should_reconcile = false;
+                        shared.commit(&token, |state| {
+                            let prev = state.shell.apply_connection(snapshot);
+                            if now_connected && state.session_list.host_id() == host_id {
+                                let transitioned_to_connected =
+                                    prev.is_some_and(|p| p != crate::api::ConnectionState::Connected);
+                                if transitioned_to_connected || state.session_list.needs_reconcile() {
+                                    should_reconcile = true;
+                                }
+                            }
+                        });
+                        if should_reconcile {
+                            conversation::schedule_session_list_reconcile(
+                                Arc::clone(&shared),
+                                host_id.clone(),
+                            );
+                        }
+                        if now_connected {
+                            conversation::schedule_conversation_auto_reconnect(
+                                Arc::clone(&shared),
+                                host_id,
+                            );
+                        }
+                    }
+                    maybe_catalog = async {
+                        match catalog_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let Some((host_id, version)) = maybe_catalog else {
+                            catalog_rx = None;
+                            continue;
+                        };
+                        let seen = last_catalog_version.entry(host_id.clone()).or_insert(0);
+                        if version > *seen {
+                            *seen = version;
+                            let is_active_host = {
+                                let state = shared.state.lock().expect("app state");
+                                state.session_list.host_id() == host_id
+                            };
+                            if is_active_host {
+                                conversation::schedule_session_list_reconcile(
+                                    Arc::clone(&shared),
+                                    host_id.clone(),
+                                );
+                            }
+                            conversation::schedule_conversation_auto_reconnect(
+                                Arc::clone(&shared),
+                                host_id,
+                            );
+                        }
+                    }
+                }
             }
         });
         *self.shared.host_monitor.lock().expect("host monitor") = Some(task);

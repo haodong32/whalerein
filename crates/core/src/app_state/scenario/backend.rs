@@ -428,7 +428,12 @@ impl CoreBackend for ScenarioBackend {
         for host_id in hosts {
             let _ = sender.try_send(self.connection_snapshot(&host_id));
         }
-        Box::pin(async move { Ok(HostMonitorSubscription { changes }) })
+        Box::pin(async move {
+            Ok(HostMonitorSubscription {
+                changes,
+                catalog_changes: None,
+            })
+        })
     }
 
     fn stop_host_monitor(&self) -> BoxFuture<'_, CoreResult<()>> {

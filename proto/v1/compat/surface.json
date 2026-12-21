@@ -144,6 +144,7 @@
     "whalerein.v1.HistoryRead",
     "whalerein.v1.HistoryReset",
     "whalerein.v1.HostCapabilities",
+    "whalerein.v1.HostCatalogChanged",
     "whalerein.v1.HostClients",
     "whalerein.v1.HostCredential",
     "whalerein.v1.HostDirectory",

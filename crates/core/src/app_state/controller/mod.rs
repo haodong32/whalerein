@@ -113,6 +113,14 @@ struct PairingRuntime {
     attempt: Option<PairingAttempt>,
 }
 
+/// Single-flight session list reconciler state shared across monitor events.
+#[derive(Default)]
+struct SessionListReconcile {
+    in_flight_host: Option<String>,
+    dirty_host: Option<String>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForgetMode {
     Device,
@@ -160,6 +168,7 @@ struct Shared {
     /// reconnect after its own check passed.
     observation_start: tokio::sync::Mutex<()>,
     host_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    session_list_reconcile: Mutex<SessionListReconcile>,
     pairing: Mutex<PairingRuntime>,
     downloads: Mutex<HashMap<(SessionRef, String), Cancellation>>,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
@@ -483,6 +492,15 @@ impl Shared {
         if let Some(task) = self.host_monitor.lock().expect("host monitor").take() {
             task.abort();
         }
+        let mut reconcile = self
+            .session_list_reconcile
+            .lock()
+            .expect("session list reconcile");
+        reconcile.in_flight_host = None;
+        reconcile.dirty_host = None;
+        if let Some(task) = reconcile.task.take() {
+            task.abort();
+        }
     }
 
     fn stop_observation(&self) {
@@ -597,6 +615,7 @@ impl AppController {
                 observation: Mutex::new(None),
                 observation_start: tokio::sync::Mutex::new(()),
                 host_monitor: Mutex::new(None),
+                session_list_reconcile: Mutex::new(SessionListReconcile::default()),
                 pairing: Mutex::new(PairingRuntime::default()),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),
@@ -621,6 +640,7 @@ impl AppController {
                 observation: Mutex::new(None),
                 observation_start: tokio::sync::Mutex::new(()),
                 host_monitor: Mutex::new(None),
+                session_list_reconcile: Mutex::new(SessionListReconcile::default()),
                 pairing: Mutex::new(PairingRuntime::default()),
                 downloads: Mutex::new(HashMap::new()),
                 attachment_changed: tokio::sync::Notify::new(),

@@ -412,6 +412,7 @@ pub(crate) struct HostConnection {
     runtime: Arc<Runtime>,
     changes: watch::Sender<ConnectionSnapshot>,
     global: broadcast::Sender<ConnectionSnapshot>,
+    catalog_changes: broadcast::Sender<(String, u64)>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     stop: AtomicBool,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -438,7 +439,16 @@ pub(crate) struct HostConnection {
 }
 
 impl HostConnection {
+    #[cfg(test)]
     fn start(input: ConnectionInput, global: broadcast::Sender<ConnectionSnapshot>) -> Arc<Self> {
+        Self::start_with_catalog(input, global, broadcast::channel(8).0)
+    }
+
+    fn start_with_catalog(
+        input: ConnectionInput,
+        global: broadcast::Sender<ConnectionSnapshot>,
+        catalog_changes: broadcast::Sender<(String, u64)>,
+    ) -> Arc<Self> {
         let initial = ConnectionSnapshot::new(&input.host_id, ConnectionState::Connecting);
         let (changes, _) = watch::channel(initial);
         let (recycle_tx, recycle_rx) = watch::channel(Recycle::default());
@@ -448,6 +458,7 @@ impl HostConnection {
             runtime: input.runtime.clone(),
             changes,
             global,
+            catalog_changes,
             subscribers: Arc::new(Mutex::new(Vec::new())),
             stop: AtomicBool::new(false),
             task: Mutex::new(None),
@@ -786,6 +797,18 @@ impl HostConnection {
     /// observer; the transport keeps running. In trace mode the accepted or
     /// rejected local enqueue is stamped with the subscriber's queue pressure.
     fn fan_out(&self, class: DeliveryClass, envelope: &EventEnvelope) {
+        if class == DeliveryClass::Control && envelope.trace_id == "catalog" {
+            if let Some(channel) = self.runtime.channel(&self.host_id) {
+                if let Ok(crate::sync::OpenedEvent::CatalogChanged(changed)) =
+                    crate::sync::open_event(&channel, envelope)
+                {
+                    let _ = self
+                        .catalog_changes
+                        .send((self.host_id.clone(), changed.version));
+                }
+            }
+            return;
+        }
         let bytes = envelope.encoded_len();
         let bench_enabled = self.bench.enabled();
         let frame = bench_enabled.then(|| {
@@ -1146,14 +1169,17 @@ pub(crate) fn test_connection(
 pub(crate) struct HostConnections {
     entries: Mutex<HashMap<String, Arc<HostConnection>>>,
     changes: broadcast::Sender<ConnectionSnapshot>,
+    catalog_changes: broadcast::Sender<(String, u64)>,
 }
 
 impl HostConnections {
     pub(crate) fn new() -> Self {
         let (changes, _) = broadcast::channel(64);
+        let (catalog_changes, _) = broadcast::channel(64);
         Self {
             entries: Mutex::new(HashMap::new()),
             changes,
+            catalog_changes,
         }
     }
 
@@ -1168,6 +1194,10 @@ impl HostConnections {
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<ConnectionSnapshot> {
         self.changes.subscribe()
+    }
+
+    pub(crate) fn subscribe_catalog_changes(&self) -> broadcast::Receiver<(String, u64)> {
+        self.catalog_changes.subscribe()
     }
 
     /// A running connection, if one exists.
@@ -1188,7 +1218,11 @@ impl HostConnections {
             }
         }
         let host_id = input.host_id.clone();
-        let connection = HostConnection::start(input, self.changes.clone());
+        let connection = HostConnection::start_with_catalog(
+            input,
+            self.changes.clone(),
+            self.catalog_changes.clone(),
+        );
         entries.insert(host_id, connection.clone());
         connection
     }
