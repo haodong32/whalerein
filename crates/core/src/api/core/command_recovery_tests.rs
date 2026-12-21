@@ -542,6 +542,87 @@ async fn a_duplicate_command_under_a_new_request_recovers_the_durable_outcome() 
     assert!(core.pending_commands().unwrap().is_empty());
 }
 
+/// A duplicate command id submitted under a fresh request id while the
+/// original request is still pending must settle that original identity. The
+/// rejected request identity registered no durable row, so leaving it behind
+/// would report the same command twice in `operation list` while the original
+/// pending identity never settles.
+#[tokio::test]
+async fn a_duplicate_command_settles_the_original_pending_request_identity() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let payload = RequestPayload {
+        payload: Some(whalerein_proto::request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: "session-1".into(),
+                text: "fixture".into(),
+                ..Default::default()
+            },
+        )),
+    };
+    // The first submission is durable on the Host, but its local projection is
+    // lost (modelled by restoring the pending status): the original request
+    // identity R1 stays pending while the command is already durable.
+    let first = core
+        .control_with_identity(
+            "host-1",
+            payload.clone(),
+            Some("stable-command"),
+            Some("r1"),
+        )
+        .await
+        .expect("first submission");
+    assert_eq!(first.command_id, "stable-command");
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+    core.cache()
+        .unwrap()
+        .put_command("r1", "stable-command", OnlineStatus::Unknown, None)
+        .unwrap();
+    let pending = core.pending_commands().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, "r1");
+    assert_eq!(pending[0].status, OnlineStatus::Unknown);
+
+    access
+        .host
+        .lock()
+        .unwrap()
+        .reject_duplicate_command_receipts = true;
+    let recovered = core
+        .control_with_identity("host-1", payload, Some("stable-command"), Some("r2"))
+        .await
+        .expect("a rejected duplicate must recover the durable outcome");
+    assert_eq!(
+        recovered.request_id, "r1",
+        "the recovered outcome must settle the original identity"
+    );
+    assert_eq!(recovered.command_id, "stable-command");
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    let cache = core.cache().unwrap();
+    assert_eq!(
+        cache.get_command("r1").unwrap(),
+        Some(("stable-command".into(), "succeeded".into(), None)),
+        "the original pending identity must settle"
+    );
+    assert_eq!(
+        cache.get_command("r2").unwrap(),
+        None,
+        "the rejected duplicate identity must not remain as a row"
+    );
+    assert!(core.pending_commands().unwrap().is_empty());
+    let host = access.host.lock().unwrap();
+    assert_eq!(host.duplicate_command_rejections, 1);
+    assert_eq!(
+        host.commands_seen, 1,
+        "the durable command identity must not execute twice"
+    );
+}
+
 /// The CLI re-reads the current batch on a retry. When the first answer
 /// advanced the batch but it is still answerable, the recovered receipt may
 /// carry the original phase (`QUESTION_SETTLED`) rather than the phase derived
@@ -846,6 +927,34 @@ async fn recover_answer_command_refuses_an_answer_without_local_session_binding(
         "an answer handle without local session provenance must stay unassigned: {recovered:?}"
     );
     assert_eq!(access.host.lock().unwrap().commands_seen, 0);
+}
+
+/// The answer recovery path must only surface answer handles. A command id
+/// naming a durable non-answer command (for example a message send) must be
+/// refused instead of being returned as a recovered answer.
+#[tokio::test]
+async fn recover_answer_command_refuses_a_durable_non_answer_command() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let sent = core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .expect("message command");
+    assert_eq!(sent.status, OnlineStatus::Succeeded);
+    assert!(sent.question_receipt.is_none());
+    let recovered = core
+        .recover_answer_command(&key("host-1", "session-1"), &sent.command_id)
+        .await;
+    assert!(
+        matches!(&recovered, Err(CoreError::Conflict(message)) if message.contains("not a question answer")),
+        "a durable non-answer command must be refused by answer recovery: {recovered:?}"
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
 }
 
 #[tokio::test]

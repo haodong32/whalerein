@@ -1103,6 +1103,12 @@ impl CommandService {
     /// foreground budget without replaying the command; a found row that is
     /// still `Admitted` or `Unknown` is not proof of failure, so the pending
     /// identity is kept until the budget expires.
+    ///
+    /// When this profile still holds the original pending identity for the
+    /// same command, recover onto that identity and drop the rejected new one.
+    /// Otherwise the projection would settle a request identity that never had
+    /// a durable row while the original identity stayed pending, and
+    /// `operation list` would report the same command twice.
     async fn recover_duplicate_command(
         &self,
         host_id: &str,
@@ -1111,8 +1117,35 @@ impl CommandService {
         request_id: &str,
         command_id: &str,
     ) -> CoreResult<CommandHandle> {
+        let original_request_id = self
+            .cache
+            .pending_commands()?
+            .into_iter()
+            .find(|pending| {
+                pending.command_id == command_id
+                    && pending.host_id == host_id
+                    && pending.device_id == device_id
+                    && pending.request_id != request_id
+            })
+            .map(|pending| pending.request_id);
+        let projection_request_id = match original_request_id {
+            Some(original) => {
+                // The rejected request identity registered no durable row;
+                // discard it so it never shows up as its own command.
+                self.cache.remove_unsent_command(request_id)?;
+                original
+            }
+            None => request_id.to_owned(),
+        };
         match self
-            .recover_command_by_id(host_id, device_id, channel, request_id, command_id, true)
+            .recover_command_by_id(
+                host_id,
+                device_id,
+                channel,
+                &projection_request_id,
+                command_id,
+                true,
+            )
             .await?
         {
             RecoveredCommand::Outcome(handle) => Ok(*handle),

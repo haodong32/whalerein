@@ -473,7 +473,12 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     ));
     assert_eq!(core.pending_cloud_pairings().unwrap(), pending);
     regional.lock().unwrap().ready_grant_id = "grant-1".into();
+    // A Host that is present in the returned page is proven even when Access
+    // truncated the same listing, so recovery must commit instead of staying
+    // retryable.
+    hosts_truncated.store(true, std::sync::atomic::Ordering::Relaxed);
     let recovered = core.recover_cloud_pairing(partial).await.unwrap();
+    hosts_truncated.store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(recovered.operation_id.as_ref(), Some(partial));
     assert_eq!(recovered.host_grant_id.as_deref(), Some("grant-1"));
     assert_eq!(
@@ -948,6 +953,24 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
     // The Cloud rotation revokes every Host grant. Access therefore no longer
     // lists the revoked Host as a reusable grant for this Device.
     core.rotate_device().await.expect("client rotation");
+    // A truncated listing that still names the Host already proves the pinned
+    // grant is reusable; truncation must not force a fresh pairing.
+    hosts_truncated.store(true, std::sync::atomic::Ordering::Relaxed);
+    let reused = core
+        .connect_cloud("host-1")
+        .await
+        .expect("a truncated listing that names the Host proves the grant reusable");
+    hosts_truncated.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        reused.operation_id.is_none(),
+        "a reusable listed grant needs no fresh pairing"
+    );
+    assert_eq!(reused.host_grant_id.as_deref(), Some("grant-1"));
+    assert_eq!(
+        regional.lock().unwrap().host.pair_finish_calls,
+        finishes_before,
+        "reusing the listed grant must not finish a new pairing"
+    );
     regional.lock().unwrap().host.hide_primary_from_hosts = true;
     {
         // A fresh Host-owned grant identity distinguishes the re-paired grant
