@@ -33,6 +33,9 @@ class Xcode:
         self.executed = None
         self.commands = []
         self.seen_contract = None
+        self.snapshot_variables = None
+        self.inventory_names = ()
+        self.out = Messages()
 
     def require(self, tool):
         return tool
@@ -45,7 +48,7 @@ class Xcode:
             return self.result(
                 {
                     "devices": {
-                        "runtime": [
+                        "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
                             {
                                 "isAvailable": True,
                                 "name": "iPhone 17",
@@ -71,7 +74,12 @@ class Xcode:
             return self.result()
         if args[0] == "rsync":
             shutil.copytree(args[-2], args[-1], dirs_exist_ok=True)
-            Path(args[-1]).chmod(0o755)
+            # Real rsync creates writable directories even when the frozen
+            # source capture is sealed read-only; copytree preserves the seal.
+            destination = Path(args[-1])
+            for path in [destination, *destination.rglob("*")]:
+                if not path.is_symlink():
+                    path.chmod(path.stat().st_mode | 0o200)
             return self.result()
         if args[:2] == ("docker", "info"):
             return self.result(raw="aarch64")
@@ -81,6 +89,10 @@ class Xcode:
             return self.result()
         if args == ("bash", "apps/ios/scripts/generate-project.sh"):
             return self.result(code=int(self.fault == "generate"))
+        if args == ("xcodebuild", "-version"):
+            return self.result(raw="Xcode 27.3\nBuild version 27C47")
+        if args == ("git", "rev-parse", "--short", "HEAD"):
+            return self.result(raw="f7889515")
         if args[:2] == ("xcodebuild", "build-for-testing"):
             assert ("bash", "apps/ios/scripts/generate-project.sh") in self.commands
             if self.fault == "compile":
@@ -127,6 +139,7 @@ class Xcode:
                 ]
             }
             Path(args[-1]).write_text(json.dumps(inventory))
+            self.inventory_names = tuple(self.names)
             return self.result()
         if args[1].endswith("ios_stack.py"):
             state = Path(args[args.index("--state") + 1]).resolve()
@@ -163,12 +176,19 @@ class Xcode:
                     "TestTargets"
                 ][0]["EnvironmentVariables"]
                 assert variables["EXISTING"] == "yes"
-                assert variables["WHALEREIN_IOS_STACK_INVITATION_URI"] == "test-invitation"
+                if "WHALEREIN_SNAPSHOT_REPO_ROOT" in variables:
+                    self.snapshot_variables = variables
+                else:
+                    assert variables["WHALEREIN_IOS_STACK_INVITATION_URI"] == "test-invitation"
             self.executed = [
                 arg.removeprefix("-only-testing:")
                 for arg in args
                 if arg.startswith("-only-testing:")
             ]
+            if not self.executed:
+                self.executed = [
+                    f"WhaleReinTests/TinyTests/{name}" for name in self.inventory_names
+                ]
             if self.fault == "cancel":
                 return self.result(code=130)
             Path(args[args.index("-resultBundlePath") + 1]).mkdir()
@@ -204,6 +224,18 @@ class Xcode:
             returncode=code,
             stdout=raw if raw is not None else json.dumps(document),
         )
+
+
+class Messages:
+    def __init__(self):
+        self.infos = []
+        self.errors = []
+
+    def info(self, message):
+        self.infos.append(str(message))
+
+    def error(self, message):
+        self.errors.append(str(message))
 
 
 @pytest.fixture
@@ -369,3 +401,185 @@ def test_ios_simulator_boot_retries_and_reports_failure(checkout, tmp_path):
     assert bad.exit_code == 1
     verification = json.loads((tmp_path / "fail" / "report.json").read_text())["verification"]
     assert verification["error_code"] == "simulator-boot-failed"
+
+
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c6360000002000154a24f5f0000000049454e44ae426082"
+)
+SNAPSHOT_ID = "ios/01-root/component/connection-status/online__iphone_light"
+SNAPSHOT_REFERENCE = (
+    "apps/ios/WhaleReinSnapshotTests/__Snapshots__/01-root/component/"
+    "connection-status/online__iphone_light.png"
+)
+SNAPSHOT_RESULT = {
+    "id": SNAPSHOT_ID,
+    "platform": "ios",
+    "bucket": "01-root",
+    "kind": "component",
+    "component": "connection-status",
+    "state": "online",
+    "variant": "iphone_light",
+    "status": "matched",
+    "reference": SNAPSHOT_REFERENCE,
+    "actual": (
+        ".local-docs/snapshots/latest/01-root/component/connection-status/online__iphone_light.png"
+    ),
+    "diff": None,
+    "test": "ConnectionStatusSnapshots/test_online",
+    "recordedAt": "2026-12-20T10:00:00Z",
+}
+
+
+def _snapshot_artifacts(root):
+    artifacts = root / ".local-docs/snapshots"
+    actual = artifacts / "latest/01-root/component/connection-status/online__iphone_light.png"
+    actual.parent.mkdir(parents=True)
+    actual.write_bytes(PNG)
+    reference = root / SNAPSHOT_REFERENCE
+    reference.parent.mkdir(parents=True)
+    reference.write_bytes(PNG)
+    (artifacts / "results.jsonl").write_text(json.dumps(SNAPSHOT_RESULT) + "\n")
+    (artifacts / "run.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "platform": "ios",
+                "mode": "verify",
+                "runConfiguration": {"displayScale": 2.0},
+            }
+        )
+    )
+    return artifacts
+
+
+def test_ios_snapshot_plan_uses_its_own_scheme_and_injects_the_environment(checkout, tmp_path):
+    artifacts = _snapshot_artifacts(checkout)
+    xcode = Xcode(None)
+    result = ios.run_ios(
+        xcode,
+        checkout,
+        "ios-snapshot",
+        output=tmp_path / "snapshot-run",
+        simulator=DEVICE,
+    )
+    assert result.exit_code == 0
+    build = next(args for args in xcode.commands if args[:2] == ("xcodebuild", "build-for-testing"))
+    assert build[build.index("-scheme") + 1] == "WhaleReinSnapshot"
+    assert build[build.index("-testPlan") + 1] == "Snapshot"
+    variables = xcode.snapshot_variables
+    assert variables is not None
+    assert variables["WHALEREIN_SNAPSHOT_REFERENCE_ROOT"] == str(
+        checkout / "apps/ios/WhaleReinSnapshotTests/__Snapshots__"
+    )
+    assert variables["WHALEREIN_SNAPSHOT_ARTIFACT_ROOT"] == str(checkout / ".local-docs/snapshots")
+    assert variables["WHALEREIN_SNAPSHOT_REPO_ROOT"] == str(checkout)
+    assert variables["WHALEREIN_SNAPSHOT_RECORD"] == "0"
+    configuration = json.loads(variables["WHALEREIN_SNAPSHOT_RUN_CONFIG"])
+    assert configuration == {
+        "xcode": "Xcode 27.3 (27C47)",
+        "simulator": "iPhone 17",
+        "runtime": "iOS 27.2",
+        "arch": configuration["arch"],
+        "gitCommit": "f7889515",
+    }
+    assert configuration["arch"]
+    assert xcode.seen_contract is not None and not xcode.seen_contract.exists()
+    gallery = artifacts / "index.html"
+    assert gallery.is_file()
+    assert SNAPSHOT_ID in gallery.read_text()
+
+
+def test_ios_snapshot_recording_requests_the_record_flag(checkout, tmp_path, monkeypatch):
+    _snapshot_artifacts(checkout)
+    xcode = Xcode(None)
+    result = ios.run_ios(
+        xcode,
+        checkout,
+        "ios-snapshot",
+        output=tmp_path / "record-run",
+        simulator=DEVICE,
+        record=True,
+    )
+    assert result.exit_code == 0
+    assert xcode.snapshot_variables["WHALEREIN_SNAPSHOT_RECORD"] == "1"
+
+    monkeypatch.setenv("RECORD_SNAPSHOTS", "yes")
+    environment = Xcode(None)
+    result = ios.run_ios(
+        environment,
+        checkout,
+        "ios-snapshot",
+        output=tmp_path / "environment-run",
+        simulator=DEVICE,
+    )
+    assert result.exit_code == 0
+    assert environment.snapshot_variables["WHALEREIN_SNAPSHOT_RECORD"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        ("on", True),
+        ("0", False),
+        ("false", False),
+        ("", False),
+    ],
+)
+def test_record_requests_accept_truthy_environment_values(value, expected):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("RECORD_SNAPSHOTS", value)
+        assert ios._record_requested({}) is expected
+    assert ios._record_requested({"record": True}) is True
+
+
+def test_snapshot_plan_uses_its_own_scheme():
+    assert ios.PLANS["ios-snapshot"] == "Snapshot"
+    assert ios.SCHEMES["ios-snapshot"] == "WhaleReinSnapshot"
+    # Other plans keep their existing schemes; only the snapshot plan is new.
+    assert ios.SCHEMES["ios-unit"] == "WhaleReinTests"
+    assert ios.SCHEMES["ios-ui"] == "WhaleRein"
+    assert ios.SCHEMES["ios-integration"] == "WhaleRein"
+    assert ios._runtime_label("com.apple.CoreSimulator.SimRuntime.iOS-27-2") == "iOS 27.2"
+    assert ios._runtime_label("iOS 18") == "iOS 18"
+
+
+def test_ios_snapshot_refreshes_the_gallery_after_a_failed_run(checkout, tmp_path):
+    artifacts = _snapshot_artifacts(checkout)
+    xcode = Xcode("compile")
+    result = ios.run_ios(
+        xcode,
+        checkout,
+        "ios-snapshot",
+        output=tmp_path / "failed-run",
+        simulator=DEVICE,
+    )
+    assert result.exit_code == 1
+    gallery = artifacts / "index.html"
+    assert gallery.is_file()
+    assert SNAPSHOT_ID in gallery.read_text()
+
+
+@pytest.mark.parametrize(("fault", "exit_code"), [(None, 0), ("compile", 1)])
+def test_snapshot_gallery_failure_does_not_mask_the_run_outcome(
+    checkout, tmp_path, monkeypatch, fault, exit_code
+):
+    _snapshot_artifacts(checkout)
+
+    def broken(root, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ios.snapshot_html, "render", broken)
+    xcode = Xcode(fault)
+    result = ios.run_ios(
+        xcode,
+        checkout,
+        "ios-snapshot",
+        output=tmp_path / "run",
+        simulator=DEVICE,
+    )
+    assert result.exit_code == exit_code
+    assert any("Snapshot gallery could not be rendered" in message for message in xcode.out.errors)

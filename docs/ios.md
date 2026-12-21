@@ -123,6 +123,7 @@ Operational commands, scheme behavior and build metadata are documented in the
 | `Unit` | `./repo test ios-unit` | Swift Testing units for conversation state, presentation, delivery, drafts, diagnostics, and localization. |
 | `UI` | `./repo test ios-ui` | XCUITest journeys over deterministic fixtures, including navigation, layouts, and accessibility. |
 | `Integration` | `./repo test ios-integration` | Stack-backed XCTest journeys over Swift, UniFFI, Rust Core, Access, and a disposable host fixture. |
+| `Snapshot` | `./repo test ios-snapshot` | Golden-image record/verify for screens, sheets, and components (separate `WhaleReinSnapshot` scheme). |
 
 Use `--simulator UDID` to select an available device. The command can use a
 single available device or a single booted iPhone by default. Use `--only TEXT`
@@ -187,6 +188,60 @@ same time wait behind each other: on 2026-12-18 five iOS runs from one account
 kept four macOS jobs running and queued every new one for 10-46 minutes. Moving
 a lane to another macOS image does not add slots; shortening the job or reducing
 how many branches verify at once is what shortens the wait.
+
+## Golden snapshot tests
+
+`WhaleReinSnapshotTests` is a hosted unit-test target that renders SwiftUI
+screens, sheets, and components offscreen with
+`pointfreeco/swift-snapshot-testing` (pinned to an exact version) and compares
+them with committed PNG baselines. It has its own `Snapshot` test plan and
+`WhaleReinSnapshot` scheme; the `WhaleRein` scheme, the `Unit` plan,
+`./repo test ios-unit`, and unit coverage never build or run it. The target is
+compiled with the Debug app host, so `@testable import WhaleRein` sees the same
+localization and fixtures as the app.
+
+```bash
+UDID=<simulator-udid>
+
+# Verify; a missing baseline or a pixel mismatch fails the test and writes a diff.
+./repo test ios-snapshot --simulator "$UDID"
+./repo test ios-snapshot --only SmokeSnapshots --simulator "$UDID"
+
+# Record or update baselines.
+RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only <ClassName> --simulator "$UDID"
+
+# Regenerate the offline acceptance gallery from saved results.
+./repo report snapshots
+```
+
+Baselines use the cross-platform naming contract
+`apps/ios/WhaleReinSnapshotTests/__Snapshots__/<bucket>/<kind>/<component>/<state>__<variant>.png`,
+with buckets `01-root` … `07-settings` and variants `iphone_light`,
+`iphone_dark`, `ipad_light`, and `iphone_light_largefont`. Each run also writes
+`.local-docs/snapshots/latest/…` (the rendered PNG and a
+`<state>__<variant>.diff.png` on mismatch), appends `.local-docs/snapshots/results.jsonl`,
+writes `run.json`, and regenerates `.local-docs/snapshots/index.html`. Those
+artifacts are untracked by design, so agents and reviewers inspect PNGs directly
+without unpacking an `.xcresult`.
+
+Determinism is owned by the harness: fixed `en_US` locale, `UTC` timezone and
+Gregorian calendar, a fixed `2026-01-01T00:00:00Z` clock, animations disabled,
+display scale `2.0`, iPhone `393×852 pt` / iPad `1024×768 pt` canvases, and
+injected `colorScheme`/`dynamicTypeSize`. Capture uses a zero-safe-area window
+attached to the app's `UIWindowScene`, made key and rendered with
+`drawHierarchy(afterScreenUpdates:)` after time-based Core Animation is frozen,
+so Liquid Glass, material surfaces and SF Symbols composite as on screen; the
+CPU `CALayer.render` path is a documented lossy fallback. Comparison uses
+`precision: 0.999, perceptualPrecision: 0.98`: the render-server capture path can
+move a handful of glass-edge pixels by one channel value between runs (worst
+observed 0.99972 match, 0.028% of pixels, max delta 1), so the 0.1% pixel budget
+absorbs that antialias dither while still catching layout, color, and text
+regressions. Baseline
+PNGs are tracked by Git LFS (`*.png`), so a CI checkout that runs the Snapshot
+plan must set `lfs: true`. The plan is not yet a required CI gate. The harness
+API and directory ownership are fixed by
+`.local-docs/plans/2026-12-20-golden-snapshot-contract.md`; suites live in
+`WhaleReinSnapshotTests/Suites/` and fixtures in `Support/`.
 
 ## Local integration stack
 

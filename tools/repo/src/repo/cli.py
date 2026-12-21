@@ -84,7 +84,7 @@ Full reference: tools/repo/README.md""",
         "test": "Run native unit tests by default; integration tests are opt-in.",
         "bench": "Measure the plugin–Access–client path under controlled network conditions.",
         "bench-compare": "Compare saved benchmark runs under the predeclared protocol.",
-        "report": "Render saved JSON test results as offline HTML without running tests.",
+        "report": "Render saved JSON test results or the snapshot gallery as offline HTML.",
         "recover": "Clean up resources still owned by an abandoned verification run.",
         "proto": "Generate committed Go/JS protobuf bindings and Go/Node/Rust transport profiles.",
     }
@@ -105,9 +105,15 @@ Full reference: tools/repo/README.md""",
             "  ./repo test android-ui --only AC-12.rich\n"
             "  ./repo test protocol-vectors\n"
             "  ./repo test chain --parallel 2\n"
-            "  ./repo test integration"
+            "  ./repo test integration\n"
+            "  ./repo test ios-unit --simulator <UDID>\n"
+            "  RECORD_SNAPSHOTS=1 ./repo test ios-snapshot --only ConnectionStatusSnapshots"
         ),
-        "report": "  ./repo report .data/runs/my-check",
+        "report": (
+            "  ./repo report .data/runs/my-check\n"
+            "  ./repo report snapshots\n"
+            "  ./repo report snapshots --bundle-images --output .local-docs/snapshots/index.html"
+        ),
         "recover": "  ./repo recover .data/runs/interrupted-check",
         "proto": "  ./repo proto",
         "bench": (
@@ -205,6 +211,11 @@ Full reference: tools/repo/README.md""",
                 help="fast local incremental run for ios-unit (skips mirror copy and packaging)",
             )
             sub.add_argument(
+                "--record",
+                action="store_true",
+                help="ios-snapshot only: record or update golden baselines instead of verifying",
+            )
+            sub.add_argument(
                 "--parallel",
                 type=int,
                 default=None,
@@ -229,7 +240,34 @@ Full reference: tools/repo/README.md""",
                 metavar="UDID",
                 help="select a native iOS simulator by UDID",
             )
-        if name in {"report", "recover"}:
+        if name == "report":
+            sub.add_argument(
+                "directory",
+                nargs="?",
+                type=Path,
+                metavar="RUN_DIRECTORY",
+                help="run directory containing report.json, or the literal 'snapshots' "
+                "for the golden snapshot gallery",
+            )
+            sub.add_argument(
+                "--bundle-images",
+                action="store_true",
+                help="snapshots only: copy referenced images into the output directory",
+            )
+            sub.add_argument(
+                "--embed-images",
+                action="store_true",
+                help="snapshots only: inline every image as a data URI in one self-contained "
+                "HTML file (mutually exclusive with --bundle-images)",
+            )
+            sub.add_argument(
+                "--output",
+                type=Path,
+                metavar="PATH",
+                help="snapshots only: gallery destination "
+                "(default: .local-docs/snapshots/index.html)",
+            )
+        if name == "recover":
             sub.add_argument(
                 "directory",
                 type=Path,
@@ -413,6 +451,35 @@ def dispatch(args, root, runner):
         runner.out.info("Recovery: " + outcome["status"])
         return outcome, int(outcome["status"] != "complete")
     if args.command == "report":
+        if args.directory is None:
+            raise UsageError(
+                "select a run directory or the literal 'snapshots'\n"
+                "Run './repo report --help' for usage."
+            )
+        if args.directory == Path("snapshots"):
+            from .reports import snapshot_html
+
+            if args.bundle_images and args.embed_images:
+                raise UsageError("--bundle-images and --embed-images are mutually exclusive")
+            outcome = snapshot_html.render(
+                root,
+                output=args.output,
+                bundle_images=args.bundle_images,
+                embed_images=args.embed_images,
+            )
+            runner.out.info("Snapshot gallery: " + outcome["html"])
+            if outcome["image_mode"] == "embedded":
+                runner.out.info(
+                    f"Embedded images: {outcome['embedded_images']} data URIs "
+                    f"({outcome['embedded_webp']} WebP, "
+                    f"{outcome['embedded_original_png']} PNG, "
+                    f"{outcome['deduplicated_images']} deduplicated)"
+                )
+            return outcome, 0
+        if args.bundle_images or args.embed_images or args.output is not None:
+            raise UsageError(
+                "--bundle-images, --embed-images and --output require the 'snapshots' gallery"
+            )
         directory = args.directory.resolve()
         source = directory / "report.json"
         if not source.is_file():
@@ -609,6 +676,8 @@ def dispatch(args, root, runner):
             return testing.saved_test_result(result, runner.out)
         if args.fast and (kind != "ios" or target.name != "ios-unit"):
             raise UsageError("--fast is only supported for ios-unit")
+        if args.record and (kind != "ios" or target.name != "ios-snapshot"):
+            raise UsageError("--record is only supported for ios-snapshot")
         if kind == "ios":
             if any(
                 (
@@ -642,6 +711,7 @@ def dispatch(args, root, runner):
                 simulator=args.simulator,
                 list_only=args.list_only,
                 shard=shard,
+                record=args.record,
             )
             return testing.saved_test_result(result, runner.out)
         selected = [target.project] if target and target.project else projects

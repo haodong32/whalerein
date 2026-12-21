@@ -1,0 +1,688 @@
+// Deterministic fixtures for the `02-onboarding` golden-snapshot bucket.
+//
+// The onboarding surfaces are driven by two presentation models
+// (`CloudSignInModel` and `PairingModel`) plus one bridge-derived component
+// (`CloudDirectoryHostRow`). The fixtures here build those models directly and
+// push them into a state with their public reduce/event API, so a snapshot
+// never depends on a live Cloud account, a live system auth sheet or a Host.
+//
+// The directory host-row matrix needs `AppStateBridge` host snapshots because
+// the row treats a Host connection snapshot as authoritative over Cloud
+// presence. `hostRowBridge()` creates the deterministic scenario bridge (the
+// same fixture backend the unit tests use) and overlays one immutable shell
+// projection per connection state; Core refuses to apply older revisions, so a
+// later async refresh cannot overwrite the staged rows.
+//
+// All identity, time and text values are fixed; nothing here reads the wall
+// clock or the system random generator.
+
+import CoreGraphics
+import Foundation
+import QuartzCore
+import SwiftUI
+import UIKit
+import WhaleReinMobile
+import XCTest
+
+@testable import WhaleRein
+
+@MainActor
+enum OnboardingBucketFixtures {
+    // MARK: - Accounts and directory data
+
+    static let account = CloudAccount(
+        accountId: "cloud-account-fixture",
+        email: "ada@example.com",
+        issuer: "https://auth.example.com",
+        subject: "subject-fixture",
+        workspaceId: "workspace-fixture"
+    )
+
+    /// One Cloud directory entry. The access class is derived by
+    /// `CloudDirectoryHost.access` from `deviceAccess`/`enrollmentState`.
+    static func cloudHost(
+        hostId: String,
+        displayName: String,
+        online: Bool = true,
+        deviceAccess: String = "ready",
+        enrollmentState: String = "enrolled",
+        pairingEligible: Bool = false,
+        enrolled: Bool = true
+    ) -> CloudDirectoryHost {
+        CloudDirectoryHost(
+            hostId: hostId,
+            displayName: displayName,
+            enrolled: enrolled,
+            online: online,
+            presence: online ? "online" : "offline",
+            observation: "direct",
+            enrollmentState: enrollmentState,
+            pairingEligible: pairingEligible,
+            deviceAccess: deviceAccess
+        )
+    }
+
+    /// Mixed directory used by the `.loaded` screen: an authorized online
+    /// computer, an authorized offline computer, a connectable eligible one and
+    /// a revoked (unavailable) one.
+    static var directoryHosts: [CloudDirectoryHost] {
+        [
+            cloudHost(hostId: "host-studio-mac", displayName: "Studio Mac"),
+            cloudHost(
+                hostId: "host-travel-laptop",
+                displayName: "Travel Laptop",
+                online: false
+            ),
+            cloudHost(
+                hostId: "host-office-mini",
+                displayName: "Office Mini",
+                deviceAccess: "pending",
+                enrollmentState: "pending",
+                pairingEligible: true
+            ),
+            cloudHost(
+                hostId: "host-retired-box",
+                displayName: "Retired Box",
+                online: false,
+                deviceAccess: "revoked"
+            ),
+        ]
+    }
+
+    // MARK: - Cloud sign-in model builders
+
+    /// Signed-out welcome model. `errorCode` covers the sign-in error banner;
+    /// the phase stays `.signedOut` so the welcome page is still rendered.
+    static func signedOutModel(errorCode: AppErrorCode? = nil) -> CloudSignInModel {
+        let model = makeCloudModel()
+        if let errorCode {
+            model.apply(.signInFailed(errorCode))
+        }
+        return model
+    }
+
+    static func busyModel(_ phase: CloudSignInPhase) -> CloudSignInModel {
+        let model = makeCloudModel()
+        switch phase {
+        case .starting:
+            model.apply(.signInStarted)
+        case .authorizing:
+            model.apply(.signInStarted)
+            model.apply(.authorizing)
+        case .completing:
+            model.apply(.signInStarted)
+            model.apply(.authorizing)
+            model.apply(.completionStarted)
+        case .restoring:
+            model.apply(.restoreStarted)
+        case .signedOut, .signedIn:
+            break
+        }
+        return model
+    }
+
+    /// Signed-in model with the directory pushed into `state`. A failed refresh
+    /// applied after a loaded read keeps the rows and raises `errorCode`.
+    static func directoryModel(
+        _ state: CloudDirectoryState,
+        errorCode: AppErrorCode? = nil,
+        logoutPending: Bool = false
+    ) -> CloudSignInModel {
+        let model = makeCloudModel()
+        model.apply(.restored(account: account, logoutPending: logoutPending))
+        switch state {
+        case .idle:
+            break
+        case .loading:
+            model.apply(.directoryStarted)
+        case .empty:
+            model.apply(.directoryLoaded([]))
+        case .loaded(let hosts):
+            model.apply(.directoryLoaded(hosts))
+        case .unavailable(let code):
+            model.apply(.directoryStarted)
+            model.apply(.directoryFailed(code))
+        }
+        if let errorCode {
+            model.apply(.directoryFailed(errorCode))
+        }
+        return model
+    }
+
+    /// Model in the auto-connecting landing state. `CloudAutoConnectingView` is
+    /// file-private, so the screen is reached through its only production entry
+    /// point: `CloudSignInRootView` renders it when the model is signed in and
+    /// auto-connecting to the sole online host.
+    static func autoConnectingModel(hostName: String = "Studio Mac") -> CloudSignInModel {
+        let model = directoryModel(.loaded(directoryHosts))
+        model.autoConnectingHostName = hostName
+        return model
+    }
+
+    static func makeCloudModel() -> CloudSignInModel {
+        CloudSignInModel(
+            service: OnboardingStubCloudService(),
+            fence: CloudSignInFence(instanceId: "cloud-production", activationGeneration: 0)
+        )
+    }
+
+    // MARK: - Service selection
+
+    static func serviceSelectionContext(
+        isFixture: Bool = false,
+        hasConfiguration: Bool = true
+    ) -> ServiceSelectionContext {
+        let store = hasConfiguration
+            ? AppConfigurationStore(fixture: fixtureConfiguration())
+            : nil
+        return ServiceSelectionContext(
+            configuration: store,
+            activeInstance: store?.activeInstance,
+            actions: ServiceSelectionActions(
+                switchToService: { _ in nil },
+                enableLocal: { _ in nil },
+                removeLocalCA: { nil }
+            ),
+            isFixture: isFixture,
+            exitFixture: isFixture ? {} : nil
+        )
+    }
+
+    static func fixtureConfiguration() -> AppConfiguration {
+        AppConfiguration.fixture(
+            documentURL: URL(fileURLWithPath: "/tmp/whalerein-snapshot/client.toml"),
+            activeInstanceID: "cloud-production"
+        )
+    }
+
+    // MARK: - Pairing fixtures
+
+    static let validLink = InvitationParser.makeLink(
+        accessURL: URL(string: "https://hub.example.com/access")!,
+        token: "fixture-pairing-token-0001",
+        hostId: "host-travel-laptop"
+    )
+
+    static let malformedLink = "this-is-not-an-invitation-link"
+
+    static var pairingPrompt: PairingPrompt {
+        PairingPrompt(
+            hostId: "host-travel-laptop",
+            accessURL: URL(string: "https://hub.example.com/access")!,
+            fingerprint: "9f2c41ab77de0b356e1290c45d88a1f3aa0c22b7d4e9",
+            fingerprintDisplay: "9F2C 41AB 77DE 0B35 6E12 90C4 5D88 A1F3",
+            displayName: "Travel Laptop",
+            osFamily: "macOS",
+            expiresAt: SnapshotFixtures.fixedNow.addingTimeInterval(600)
+        )
+    }
+
+    /// Pairing model with no bridge. The DEBUG override seams replace the Host
+    /// round-trip, so state transitions stay synchronous and deterministic.
+    static func pairingModel() -> PairingModel {
+        PairingModel(bridge: nil)
+    }
+
+    // MARK: - Host-row bridge
+
+    /// Shell host overlay entries for the directory host-row matrix. Each entry
+    /// carries the Core connection snapshot that `CloudDirectoryHostRow` treats
+    /// as authoritative.
+    static func hostEntries() -> [HostRow] {
+        [
+            hostEntry(hostId: "host-row-connected", state: "connected", online: true),
+            hostEntry(hostId: "host-row-degraded", state: "degraded", online: true),
+            hostEntry(hostId: "host-row-connecting", state: "connecting", online: true),
+            hostEntry(hostId: "host-row-reconnecting", state: "reconnecting", online: true),
+            hostEntry(hostId: "host-row-offline", state: "offline", online: false),
+            hostEntry(
+                hostId: "host-row-unavailable",
+                state: "offline",
+                code: "revoked",
+                online: false
+            ),
+        ]
+    }
+
+    static func hostEntry(
+        hostId: String,
+        state: String?,
+        code: String? = nil,
+        online: Bool
+    ) -> HostRow {
+        HostRow(
+            hostId: hostId,
+            displayName: hostId,
+            online: online,
+            protocolVersion: 1,
+            agentCount: 1,
+            summaryStale: false,
+            connectionState: state,
+            connectionCode: code,
+            connectionSinceUnixMs: UInt64(
+                SnapshotFixtures.fixedNow.timeIntervalSince1970 * 1000
+            ),
+            pairedLocally: true,
+            inCloudDirectory: true
+        )
+    }
+
+    /// Deterministic scenario bridge with one shell projection staged at a
+    /// higher revision than the scenario's own snapshot, so the host-row matrix
+    /// rows resolve against the statuses above.
+    static func hostRowBridge() throws -> AppStateBridge {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        guard var shell = bridge.shell else {
+            throw SessionServiceError(.internalError)
+        }
+        shell.revision = shell.revision &+ 1_000
+        shell.hosts = hostEntries()
+        bridge.apply(.shell(shell))
+        return bridge
+    }
+
+    // MARK: - Component row matrix
+
+    /// The host row the matrix test names, paired with the Cloud directory
+    /// entry that classifies it. `appState` rows override the Cloud presence
+    /// with the staged Core connection snapshot.
+    struct HostRowFixture {
+        let host: CloudDirectoryHost
+        let expectedTitle: String
+        let identifier: String
+        let requiresBridge: Bool
+    }
+
+    static var hostRowMatrix: [HostRowFixture] {
+        [
+            HostRowFixture(
+                host: cloudHost(hostId: "host-row-connected", displayName: "Studio Mac"),
+                expectedTitle: "Studio Mac",
+                identifier: "authorized-connected",
+                requiresBridge: true
+            ),
+            HostRowFixture(
+                host: cloudHost(hostId: "host-row-degraded", displayName: "Studio Mac"),
+                expectedTitle: "Studio Mac",
+                identifier: "authorized-degraded",
+                requiresBridge: true
+            ),
+            HostRowFixture(
+                host: cloudHost(hostId: "host-row-connecting", displayName: "Studio Mac"),
+                expectedTitle: "Studio Mac",
+                identifier: "authorized-connecting",
+                requiresBridge: true
+            ),
+            HostRowFixture(
+                host: cloudHost(hostId: "host-row-reconnecting", displayName: "Studio Mac"),
+                expectedTitle: "Studio Mac",
+                identifier: "authorized-reconnecting",
+                requiresBridge: true
+            ),
+            HostRowFixture(
+                host: cloudHost(
+                    hostId: "host-row-offline",
+                    displayName: "Travel Laptop",
+                    online: false
+                ),
+                expectedTitle: "Travel Laptop",
+                identifier: "authorized-offline",
+                requiresBridge: true
+            ),
+            HostRowFixture(
+                host: cloudHost(
+                    hostId: "host-row-unavailable",
+                    displayName: "Retired Box",
+                    online: false
+                ),
+                expectedTitle: "Retired Box",
+                identifier: "authorized-unavailable",
+                requiresBridge: true
+            ),
+            HostRowFixture(
+                host: cloudHost(
+                    hostId: "host-row-eligible-online",
+                    displayName: "Office Mini",
+                    deviceAccess: "pending",
+                    enrollmentState: "pending",
+                    pairingEligible: true
+                ),
+                expectedTitle: "Office Mini",
+                identifier: "eligible-online",
+                requiresBridge: false
+            ),
+            HostRowFixture(
+                host: cloudHost(
+                    hostId: "host-row-eligible-offline",
+                    displayName: "Office Mini",
+                    online: false,
+                    deviceAccess: "pending",
+                    enrollmentState: "pending",
+                    pairingEligible: true
+                ),
+                expectedTitle: "Office Mini",
+                identifier: "eligible-offline",
+                requiresBridge: false
+            ),
+            HostRowFixture(
+                host: cloudHost(
+                    hostId: "host-row-unavailable",
+                    displayName: "Retired Box",
+                    online: false,
+                    deviceAccess: "revoked"
+                ),
+                expectedTitle: "Retired Box",
+                identifier: "unavailable",
+                requiresBridge: false
+            ),
+        ]
+    }
+
+    // MARK: - View builders
+
+    static func rootView(
+        cloud: CloudSignInModel,
+        appState: AppStateBridge? = nil
+    ) -> some View {
+        CloudSignInRootView(
+            cloud: cloud,
+            serviceSelection: serviceSelectionContext(),
+            appState: appState
+        )
+    }
+
+    static func cloudWelcomeActionsComponent() -> some View {
+        CloudWelcomeActions(cloud: signedOutModel())
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity)
+            .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    static func invitationRootView(pairing: PairingModel, isModal: Bool = false) -> some View {
+        NavigationStack {
+            InvitationView(pairing: pairing, isModal: isModal)
+        }
+    }
+
+    static func pairingConfirmationSheet(pairing: PairingModel) -> some View {
+        NavigationStack {
+            PairingConfirmationView(pairing: pairing)
+        }
+    }
+
+    static func serviceSelectionView(
+        showsDeveloperOptions: Bool = false,
+        isFixture: Bool = false
+    ) -> some View {
+        ServiceSelectionView(
+            showsDeveloperOptions: showsDeveloperOptions,
+            context: serviceSelectionContext(isFixture: isFixture)
+        )
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    static func serviceConfigurationFailureView(retry: (() async -> Bool)?) -> some View {
+        ServiceConfigurationFailureView(retry: retry)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    static func fixtureServiceNoticeView() -> some View {
+        FixtureServiceNotice(context: serviceSelectionContext(isFixture: true))
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    static func hostRowSurface(
+        host: CloudDirectoryHost,
+        cloud: CloudSignInModel,
+        appState: AppStateBridge?
+    ) -> some View {
+        CloudDirectoryHostRow(
+            cloud: cloud,
+            host: host,
+            hostIdLabel: host.shortHostId,
+            appState: appState
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    static let componentCanvas = CGSize(width: 393, height: 84)
+    static let largeFontRowCanvas = CGSize(width: 393, height: 120)
+}
+
+// MARK: - Stub Cloud service
+
+/// Minimal `CloudAccountService` for direct model construction. The onboarding
+/// snapshots only read the reduced presentation state, so every operation
+/// returns a fixed value and is never driven by a test.
+@MainActor
+final class OnboardingStubCloudService: CloudAccountService {
+    func cloudAuthStart() async throws -> CloudAuthAttempt {
+        CloudAuthAttempt(
+            url: URL(string: "https://auth.example.com/authorize?state=fixture-state")!,
+            attemptId: "attempt-fixture"
+        )
+    }
+
+    func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
+        OnboardingBucketFixtures.account
+    }
+
+    func cloudAuthCancel() async {}
+
+    func cloudStatus() async throws -> CloudAccountStatus {
+        CloudAccountStatus(account: nil, logoutPending: false)
+    }
+
+    func cloudRefreshStatus() async throws -> CloudAccount {
+        OnboardingBucketFixtures.account
+    }
+
+    func cloudSignOut() async throws -> Bool { true }
+
+    func cloudHosts() async throws -> [CloudDirectoryHost] {
+        OnboardingBucketFixtures.directoryHosts
+    }
+
+    func connectCloud(hostId: String) async throws -> CloudConnectResult {
+        CloudConnectResult(
+            operationId: nil,
+            hostId: hostId,
+            deviceId: "device-fixture",
+            fingerprint: "fingerprint-fixture"
+        )
+    }
+}
+
+// MARK: - Async gate for the in-flight confirmation snapshot
+
+/// Suspends one async confirmation until the test releases it, so the
+/// `PairingConfirmationView` submitting state can be rendered deterministically.
+@MainActor
+final class OnboardingSuspensionGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { self.continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+
+    /// Waits until `condition` is true, bounded so a broken state transition
+    /// fails the test instead of hanging it.
+    static func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<200 where !condition() {
+            await Task.yield()
+        }
+    }
+}
+
+// MARK: - Glass-aware renderer
+
+// The frozen `SnapshotHarness` renders with `CALayer.render(in:)`, which cannot
+// capture the iOS 26+ Liquid Glass button material used by the onboarding
+// surfaces (`glassButtonStyle`): it renders as an opaque black backdrop, so the
+// whole welcome / invitation / pairing / directory-row page was recorded black.
+//
+// `swift-snapshot-testing` documents `drawHierarchy(in:afterScreenUpdates:)` in
+// a real key window as the supported path for `UIVisualEffect`-backed content.
+// This renderer mirrors the harness determinism exactly (same locale, calendar,
+// timezone, color scheme, dynamic type, display scale 2.0, animations disabled,
+// zero safe-area window) but draws the hierarchy through a scene-attached key
+// window so the glass material composites like it does on device. The image is
+// then handed to the frozen harness assertion entry point
+// `assertSnapshotImage`, so recording, diffing, naming and aggregation are
+// unchanged.
+@MainActor
+enum OnboardingGlassRenderer {
+    static func image<V: View>(
+        _ view: V,
+        canvas: CGSize,
+        variant: SnapshotVariant
+    ) -> UIImage? {
+        precondition(canvas.width > 0 && canvas.height > 0, "snapshot canvas must be non-empty")
+
+        let previousAnimationsEnabled = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(false)
+        defer {
+            UIView.setAnimationsEnabled(previousAnimationsEnabled)
+            CATransaction.flush()
+        }
+
+        let styled = view
+            .environment(\.locale, SnapshotFixtures.locale)
+            .environment(\.calendar, SnapshotFixtures.calendar)
+            .environment(\.timeZone, SnapshotFixtures.timeZone)
+            .environment(\.colorScheme, variant.colorScheme)
+            .environment(\.dynamicTypeSize, variant.dynamicTypeSize)
+            .transaction { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+            .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+            .background(Color(uiColor: .systemBackground))
+
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first
+        else {
+            return nil
+        }
+
+        let window = OnboardingSnapshotWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: canvas)
+        window.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        if #available(iOS 17.0, *) {
+            window.traitOverrides.displayScale = variant.displayScale
+            window.traitOverrides.preferredContentSizeCategory = variant.contentSizeCategory
+            window.traitOverrides.horizontalSizeClass =
+                variant.formFactor == .ipad ? .regular : .compact
+            window.traitOverrides.verticalSizeClass = .regular
+        }
+
+        let root = UIViewController()
+        root.view.backgroundColor = .white
+        root.view.frame = window.frame
+        window.rootViewController = root
+
+        let controller = UIHostingController(rootView: styled)
+        controller.overrideUserInterfaceStyle = variant.theme == .dark ? .dark : .light
+        root.addChild(controller)
+        controller.view.frame = CGRect(
+            origin: CGPoint(x: 10_000, y: 10_000), size: canvas
+        )
+        controller.view.autoresizingMask = []
+        root.view.addSubview(controller.view)
+        controller.didMove(toParent: root)
+
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        root.view.layoutIfNeeded()
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        for _ in 0..<3 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            controller.view.setNeedsLayout()
+            controller.view.layoutIfNeeded()
+        }
+
+        let format = UIGraphicsImageRendererFormat(for: variant.traits)
+        format.scale = variant.displayScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: controller.view.bounds, format: format)
+        let image = renderer.image { _ in
+            controller.view.drawHierarchy(
+                in: controller.view.bounds, afterScreenUpdates: true
+            )
+        }
+
+        controller.view.removeFromSuperview()
+        controller.removeFromParent()
+        window.isHidden = true
+        return image
+    }
+}
+
+/// Key window with no safe-area insets, mirroring `SnapshotHarness`'s
+/// `SnapshotWindow` so the canvas is never inset by the notch or home indicator.
+private final class OnboardingSnapshotWindow: UIWindow {
+    override var safeAreaInsets: UIEdgeInsets { .zero }
+}
+
+// MARK: - Glass-aware assertion entry point
+
+@MainActor
+extension XCTestCase {
+    /// Renders a view that contains iOS 26+ Liquid Glass controls through
+    /// `OnboardingGlassRenderer` and verifies it with the frozen harness naming,
+    /// diff and aggregation pipeline.
+    func assertOnboardingGlassSnapshot<V: View>(
+        _ view: V,
+        bucket: SnapshotBucket,
+        kind: SnapshotKind,
+        component: String,
+        state: String,
+        variant: SnapshotVariant = .default,
+        canvas: CGSize? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        testName: String = #function
+    ) {
+        guard let image = OnboardingGlassRenderer.image(
+            view, canvas: canvas ?? variant.canvas, variant: variant
+        ) else {
+            XCTFail(
+                "glass-aware snapshot renderer could not attach to a window scene",
+                file: file,
+                line: line
+            )
+            return
+        }
+        assertSnapshotImage(
+            image,
+            bucket: bucket,
+            kind: kind,
+            component: component,
+            state: state,
+            variant: variant,
+            file: file,
+            line: line,
+            testName: testName
+        )
+    }
+}

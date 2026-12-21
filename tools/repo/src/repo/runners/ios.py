@@ -15,17 +15,27 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..errors import ToolMissingError
+from ..reports import snapshot_html
 from ..sources import SourceSelection
 from ..verification import Invocation, VerificationError, run_suite
 
 PROJECT_GENERATOR = ("bash", "apps/ios/scripts/generate-project.sh")
 
-PLANS = {"ios-unit": "Unit", "ios-ui": "UI", "ios-ui-smoke": "UI", "ios-integration": "Integration"}
+PLANS = {
+    "ios-unit": "Unit",
+    "ios-ui": "UI",
+    "ios-ui-smoke": "UI",
+    "ios-integration": "Integration",
+    "ios-snapshot": "Snapshot",
+}
 SCHEMES = {
     "ios-unit": "WhaleReinTests",
     "ios-ui": "WhaleRein",
     "ios-ui-smoke": "WhaleRein",
     "ios-integration": "WhaleRein",
+    # The snapshot plan has its own scheme so the other plans never build the
+    # snapshot target.
+    "ios-snapshot": "WhaleReinSnapshot",
 }
 # Kept in sync with apps/ios/scripts/prepare-bindings.py:INPUTS by test_ci.py.
 BINDING_INPUTS = (
@@ -102,7 +112,23 @@ def _simulator(ctx, runner, root, selected):
         ctx.run(runner, ["xcrun", "simctl", "list", "devices", "available", "-j"], root),
         "simulator-inventory-failed",
     )["devices"]
-    return _select_simulator_device(devices, selected)
+    device = _select_simulator_device(devices, selected)
+    runtime = next(
+        (
+            label
+            for label, group in devices.items()
+            if any(item.get("udid") == device["udid"] for item in group)
+        ),
+        "unknown",
+    )
+    return device, _runtime_label(runtime)
+
+
+def _runtime_label(name):
+    match = re.search(r"iOS-(\d+)(?:-(\d+))?", name)
+    if match is None:
+        return name
+    return "iOS " + match.group(1) + (("." + match.group(2)) if match.group(2) else "")
 
 
 def _lease(ctx, udid):
@@ -173,6 +199,87 @@ def _write_contract(pristine, private, variables):
     fd = os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as handle:
         plistlib.dump(plist, handle)
+
+
+def _derived_contract(ctx, pristine, variables):
+    """Publish a private xctestrun carrying per-run environment variables."""
+    test_run = pristine.with_name("verification.xctestrun")
+    ctx.register_cleanup("xctest-contract", lambda deadline: test_run.unlink(missing_ok=True))
+    ctx.record_resource(
+        "xctest-contract",
+        {
+            "kind": "xctest-contract",
+            "path": str(test_run.relative_to(ctx.run_directory)),
+        },
+    )
+    _write_contract(pristine, test_run, variables)
+    return test_run
+
+
+def _record_requested(configuration):
+    value = os.environ.get("RECORD_SNAPSHOTS", "")
+    return bool(configuration.get("record")) or value.strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _xcode_version(ctx, runner, root):
+    result = ctx.run(runner, ["xcodebuild", "-version"], root)
+    if not result.ok:
+        return "unknown"
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    name = lines[0] if lines else ""
+    build = next(
+        (line.partition("Build version")[2].strip() for line in lines if "Build version" in line),
+        "",
+    )
+    if name and build:
+        return f"{name} ({build})"
+    return name or "unknown"
+
+
+def _git_commit(ctx, runner, root):
+    result = ctx.run(runner, ["git", "rev-parse", "--short", "HEAD"], root)
+    return result.stdout.strip() if result.ok and result.stdout.strip() else "unknown"
+
+
+def _snapshot_environment(ctx, runner, root, device, runtime, record):
+    """Absolute worktree paths plus the run configuration for the harness."""
+    root = Path(root).resolve()
+    configuration = {
+        "xcode": _xcode_version(ctx, runner, root),
+        "simulator": device.get("name", "unknown"),
+        "runtime": runtime,
+        "arch": platform_machine(),
+        "gitCommit": _git_commit(ctx, runner, root),
+    }
+    return {
+        "WHALEREIN_SNAPSHOT_REFERENCE_ROOT": str(snapshot_html.reference_root(root)),
+        "WHALEREIN_SNAPSHOT_ARTIFACT_ROOT": str(snapshot_html.artifact_root(root)),
+        "WHALEREIN_SNAPSHOT_REPO_ROOT": str(root),
+        "WHALEREIN_SNAPSHOT_RECORD": "1" if record else "0",
+        "WHALEREIN_SNAPSHOT_RUN_CONFIG": json.dumps(configuration, sort_keys=True),
+    }
+
+
+def platform_machine():
+    import platform
+
+    return platform.machine() or "unknown"
+
+
+def _refresh_snapshot_gallery(runner, root):
+    """Regenerate the offline gallery; a render failure never masks the run."""
+    try:
+        outcome = snapshot_html.render(root)
+    except Exception as exc:
+        runner.out.error(f"Snapshot gallery could not be rendered: {exc}")
+        return None
+    runner.out.info("Snapshot gallery: " + outcome["html"])
+    return outcome
 
 
 def _stack_root():
@@ -374,6 +481,8 @@ def _build(ctx, runner, root, captured, target, plan, destination):
         with ctx.phase("artifact-publication"):
             products = derived / "Build" / "Products"
             runs = list(products.glob(f"{scheme}_{plan}_*.xctestrun"))
+            if not runs:
+                runs = list(products.glob(f"*_{plan}_*.xctestrun"))
             if len(runs) != 1:
                 raise VerificationError("ambiguous-xctestrun")
             published = ctx.run_directory / "products"
@@ -411,7 +520,7 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
                 runner.require(tool)
             if not ctx.run(runner, ["docker", "info", "--format", "{{.Architecture}}"], root).ok:
                 raise VerificationError("docker-unavailable", 3)
-        device = _simulator(ctx, runner, root, simulator)
+        device, runtime = _simulator(ctx, runner, root, simulator)
         udid = device["udid"]
         with ctx.phase("lock-wait"):
             _lease(ctx, udid)
@@ -488,6 +597,11 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
             )
             return
     test_run = pristine
+    if target == "ios-snapshot":
+        with ctx.phase("snapshot-configuration"):
+            record = _record_requested(ctx.invocation.configuration)
+            variables = _snapshot_environment(ctx, runner, root, device, runtime, record)
+            test_run = _derived_contract(ctx, pristine, variables)
     if target == "ios-integration":
         with ctx.phase("readiness"):
             source = ctx.run_directory / "ios-build"
@@ -504,19 +618,7 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
             if not install.ok:
                 raise VerificationError("ios-stack-node-dependencies-failed")
             environment = _start_stack(ctx, runner, source, revision)
-            test_run = pristine.with_name("verification.xctestrun")
-            ctx.register_cleanup(
-                "xctest-contract",
-                lambda deadline: test_run.unlink(missing_ok=True),
-            )
-            ctx.record_resource(
-                "xctest-contract",
-                {
-                    "kind": "xctest-contract",
-                    "path": str(test_run.relative_to(ctx.run_directory)),
-                },
-            )
-            _write_contract(pristine, test_run, environment)
+            test_run = _derived_contract(ctx, pristine, environment)
     bundle = ctx.run_directory / "native.xcresult"
     only_cases = (
         [f"-only-testing:{identifier}" for identifier in selected]
@@ -678,20 +780,26 @@ def run_ios(
     *,
     list_only=False,
     shard=None,
+    record=False,
 ):
     ci = os.environ.get("GITHUB_ACTIONS") == "true"
-    return run_suite(
-        Invocation(
-            "ci" if ci else "local",
-            target,
-            (SourceSelection("public", root, revision="HEAD" if ci else None),),
-            case_filter=case_filter,
-            output=output,
-            timeout=3600,
-            configuration={"list_only": list_only, "shard": shard},
-        ),
-        lambda ctx: _run_platform(ctx, runner, root, target, simulator, shard),
-    )
+    try:
+        return run_suite(
+            Invocation(
+                "ci" if ci else "local",
+                target,
+                (SourceSelection("public", root, revision="HEAD" if ci else None),),
+                case_filter=case_filter,
+                output=output,
+                timeout=3600,
+                configuration={"list_only": list_only, "shard": shard, "record": record},
+            ),
+            lambda ctx: _run_platform(ctx, runner, root, target, simulator, shard),
+        )
+    finally:
+        # A gallery refresh must not mask the test or verification outcome.
+        if target == "ios-snapshot":
+            _refresh_snapshot_gallery(runner, root)
 
 
 def _stop_stack(runner, source, name, ownership, deadline):

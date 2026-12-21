@@ -1,0 +1,380 @@
+// Fixtures for bucket `06-rich-content`: deterministic StreamMarkdown documents
+// plus attachment cards and the attachment preview sheet.
+//
+// Owned by the `06-rich-content` bucket agent. Every document is a static,
+// synthetic string: no user content, no secrets and no network fetches (remote
+// images render their alt text only). Documents are parsed eagerly with the
+// Rust engine so `StreamMarkdownView(document:)` renders synchronously on the
+// first frame and the snapshot never races the asynchronous parse path.
+//
+// The harness owns locale/timezone/clock/traits; this file only supplies view
+// inputs and canvas sizes.
+
+import Foundation
+import SwiftUI
+import WhaleReinMobile
+import XCTest
+
+@testable import WhaleRein
+
+enum RichContentFixtures {
+    // MARK: - Configuration
+
+    /// Shared renderer configuration: SwiftMath for formula states, English
+    /// default copy, no clipboard side effects. Parsing is fully enabled so a
+    /// single configuration covers every primitive in this bucket.
+    static let configuration: StreamMarkdownConfiguration = {
+        var configuration = StreamMarkdownConfiguration()
+        configuration.mathRenderer = SwiftMathRenderer.shared
+        return configuration
+    }()
+
+    // MARK: - Documents
+
+    static func committedDocument(_ text: String) -> MarkdownDocument {
+        StreamMarkdownEngine.parse(text, options: configuration.options(streaming: false))
+    }
+
+    static func streamingDocument(_ text: String) -> MarkdownDocument {
+        StreamMarkdownEngine.parse(text, options: configuration.options(streaming: true))
+    }
+
+    /// Renders one pre-parsed document. `isStreaming` only changes the flag the
+    /// view records; the document override wins regardless.
+    static func markdownSurface(_ text: String, streaming: Bool = false) -> some View {
+        let document = streaming ? streamingDocument(text) : committedDocument(text)
+        return StreamMarkdownView(
+            document: document,
+            isStreaming: streaming,
+            theme: .system,
+            configuration: configuration
+        )
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Canvases
+
+    static let headingsCanvas = CGSize(width: 393, height: 330)
+    static let inlineCanvas = CGSize(width: 393, height: 330)
+    static let listsCanvas = CGSize(width: 393, height: 360)
+    static let quoteCanvas = CGSize(width: 393, height: 150)
+    static let alertsCanvas = CGSize(width: 393, height: 460)
+    static let codeCanvas = CGSize(width: 393, height: 260)
+    static let diffCanvas = CGSize(width: 393, height: 330)
+    static let streamingCodeCanvas = CGSize(width: 393, height: 250)
+    static let longLineCanvas = CGSize(width: 393, height: 220)
+    static let foldedCodeCanvas = CGSize(width: 393, height: 570)
+    static let tableCanvas = CGSize(width: 393, height: 250)
+    static let wideTableCanvas = CGSize(width: 393, height: 280)
+    static let mathCanvas = CGSize(width: 393, height: 190)
+    static let compactMathCanvas = CGSize(width: 393, height: 170)
+    static let detailsCanvas = CGSize(width: 393, height: 160)
+    static let footnoteCanvas = CGSize(width: 393, height: 210)
+    static let articleCanvas = CGSize(width: 393, height: 700)
+    static let attachmentCardCanvas = CGSize(width: 393, height: 130)
+    static let previewSheetCanvas = CGSize(width: 393, height: 560)
+
+    // MARK: - StreamMarkdown text samples
+
+    /// H1–H6 in one document, so a single snapshot proves every heading level.
+    static let headings = """
+        # Heading level one
+
+        ## Heading level two
+
+        ### Heading level three
+
+        #### Heading level four
+
+        ##### Heading level five
+
+        ###### Heading level six
+        """
+
+    /// Paragraph and inline styles: bold, italic, strikethrough, inline code,
+    /// link, inline formula, image alt placeholder and a footnote reference.
+    static let inlineStyles = """
+        A paragraph exercising **bold text**, *italic text*, ~~struck text~~ and \
+        `inline code` together with a [documentation link](https://example.com/docs).
+
+        An image placeholder ![architecture diagram](https://example.com/diagram.png) \
+        and an inline formula $E = mc^2$ share this line with a footnote reference[^fixture-note].
+
+        [^fixture-note]: Inline fixture footnote definition.
+        """
+
+    /// Ordered, unordered, nested and task lists.
+    static let lists = """
+        1. Ordered item one
+        2. Ordered item two with **emphasis**
+           - Nested bullet below item two
+             - Deeper bullet level three
+        3. Ordered item three
+
+        - Unordered item one
+        - Unordered item two
+          - Nested unordered item
+
+        - [x] Completed task
+        - [ ] Pending task
+          - [x] Nested completed task
+        """
+
+    /// A plain quote and a nested quote, with no GitHub alert kind.
+    static let quote = """
+        > A plain block quote with **emphasis** and an `inline code` span.
+        >
+        > > A nested quote inside the quote.
+        """
+
+    /// All five GitHub alerts, in the order GitHub documented them.
+    static let alerts = """
+        > [!NOTE]
+        > An informational note about the release.
+
+        > [!TIP]
+        > A helpful tip for the reviewer.
+
+        > [!IMPORTANT]
+        > Something important to keep in mind.
+
+        > [!WARNING]
+        > Something to be careful about.
+
+        > [!CAUTION]
+        > Something to avoid.
+        """
+
+    /// Swift syntax highlighting with line numbers and the copy control.
+    static let codeSyntax = """
+        ```swift
+        struct SnapshotRequest {
+            let component: String
+            let state: String
+        }
+
+        func render(_ request: SnapshotRequest) -> String {
+            "\\(request.component)/\\(request.state)"
+        }
+        ```
+        """
+
+    /// A unified diff: added, removed, hunk and context lines.
+    static let codeDiff = """
+        ```diff
+        @@ -12,7 +12,9 @@ struct StreamMarkdownView {
+        -    let document: MarkdownDocument
+        +    let document: MarkdownDocument
+        +    let isStreaming: Bool
+             let configuration: StreamMarkdownConfiguration
+        -    let theme: StreamMarkdownTheme
+        +    let theme: StreamMarkdownTheme = .system
+         }
+        ```
+        """
+
+    /// An unclosed fence parsed with `streaming: true`, so the IR reports
+    /// `isClosed == false` and the header shows the in-progress state.
+    static let codeStreaming = """
+        ```python
+        def summarize(values: list[int]) -> int:
+            total = 0
+            for value in values:
+                total += value
+            return total
+        """
+
+    /// A single very long line: the scroll body keeps the gutter aligned while
+    /// the text overflows horizontally.
+    static let codeLongLine = """
+        ```swift
+        let fixtureSummary = "The quick brown fox jumps over the lazy dog while the snapshot harness pumps the main run loop, lays out the hosting controller and rasterises the transcript surface at two times the display scale so every inline run keeps its exact typographic position across machines and runs."
+        ```
+        """
+
+    /// More lines than `foldCodeLineThreshold` (25), so the block starts folded
+    /// and shows the "Show all N lines" footer.
+    static let codeFolded: String = {
+        var lines = ["```swift"]
+        for index in 1...40 {
+            lines.append("let streamedValue\(index) = \(index) * 3")
+        }
+        lines.append("```")
+        return lines.joined(separator: "\n")
+    }()
+
+    /// Left/center/right column alignment in one table.
+    static let tableAligned = """
+        | Component | State | Images |
+        | :--- | :---: | ---: |
+        | markdown | heading | 6 |
+        | code block | folded | 40 |
+        | math block | valid | 2 |
+        """
+
+    /// Seven columns with long header cells: wider than the phone canvas, so
+    /// the table falls back to its horizontal scroll body.
+    static let tableWide = """
+        | Bucket | Kind | Component | State | Variant | Status | Reference |
+        | --- | --- | --- | --- | --- | --- | --- |
+        | 06-rich-content | component | stream-markdown-code-block | swift-syntax-highlight | iphone_light | matched | golden |
+        | 06-rich-content | component | stream-markdown-table | wide-multi-column | iphone_light | matched | golden |
+        | 06-rich-content | component | attachment-card | not-downloaded | iphone_light | matched | golden |
+        """
+
+    /// A valid closed `$$` formula rendered through SwiftMath.
+    static let mathValid = #"""
+        $$
+        \int_0^1 x^2 \, dx = \frac{1}{3}
+        $$
+        """#
+
+    /// An unclosed `$$` fence parsed as a streaming document, so the block
+    /// degrades to the monospaced LaTeX source.
+    static let mathStreaming = #"""
+        $$
+        \sum_{i=1}^{n} i = \frac{n(n+1)}{2}
+        """#
+
+    /// A closed formula whose LaTeX the typesetter rejects; the block must fall
+    /// back to source text instead of a blank view.
+    static let mathInvalid = #"""
+        $$
+        \notacommand{1}{\frac{}{}}
+        $$
+        """#
+
+    /// Collapsed `<details>` disclosure with a summary and nested content.
+    static let details = """
+        <details>
+        <summary>Collapsible detail</summary>
+
+        A paragraph inside the disclosure with `code` and a list.
+
+        - detail bullet one
+        - detail bullet two
+
+        </details>
+        """
+
+    /// A footnote reference in a paragraph plus its definition block.
+    static let footnote = """
+        A committed paragraph carrying a footnote reference[^fixture-footnote] mid-sentence.
+
+        [^fixture-footnote]: The footnote definition paragraph rendered where the author placed it.
+        """
+
+    /// Mixed article used for the dark and large-font variants.
+    static let article = """
+        ## Snapshot article
+
+        A committed paragraph with **bold**, *italic*, `inline code` and a \
+        [link](https://example.com/docs) renders as one text run.
+
+        - first list item
+        - second list item with more text
+          - nested list item
+
+        > A short quote closes the article.
+        """
+
+    // MARK: - Attachment fixtures
+
+    static let attachmentName = "release-checklist.pdf"
+    static let attachmentSize: UInt64 = 48_000
+    static let attachmentRef = "att-fixture-1"
+
+    /// The attachment card uses no bridge in these snapshots: the transfer
+    /// states that require a live `AttachmentsSnapshot` are reported as gaps.
+    static func attachmentCard(available: Bool) -> some View {
+        AttachmentBlockView(
+            bridge: nil,
+            mediaType: "application/pdf",
+            name: attachmentName,
+            size: attachmentSize,
+            available: available,
+            attachmentRef: attachmentRef,
+            hostId: SnapshotFixtures.sampleHostId,
+            sessionId: SnapshotFixtures.sampleSessionId
+        )
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Attachment preview sheet
+
+    /// A deterministic, guaranteed-missing URL: the sheet's share control is
+    /// hidden for every preview state, and the injected loader owns the content.
+    static let previewURL = URL(
+        fileURLWithPath: "/tmp/whalerein-snapshot-fixtures/attachment-preview", isDirectory: false
+    )
+
+    static let previewMarkdown = """
+        ## Release notes
+
+        The snapshot suite now covers **StreamMarkdown** primitives and attachment \
+        cards. Review the golden images before merging.
+
+        - markdown
+        - code block
+        - table
+        """
+
+    static let previewCode = """
+        struct PreviewFixture {
+            let name: String
+            let mediaType: String
+        }
+
+        let fixture = PreviewFixture(name: "parser.swift", mediaType: "text/swift")
+        print(fixture.name)
+        """
+
+    static let previewLoader = PreviewLoader()
+
+    final class PreviewLoader {
+        func text(_ value: String) -> @Sendable (URL) async -> AttachmentPreviewText {
+            { _ in .text(value) }
+        }
+
+        var tooLarge: @Sendable (URL) async -> AttachmentPreviewText {
+            { _ in .tooLarge }
+        }
+
+        var unavailable: @Sendable (URL) async -> AttachmentPreviewText {
+            { _ in .unavailable }
+        }
+
+        /// Never resolves within the snapshot's settle window, so the sheet stays
+        /// in its loading state. The long sleep is cancelled when the view goes
+        /// away after the render.
+        var loading: @Sendable (URL) async -> AttachmentPreviewText {
+            { _ in
+                try? await Task.sleep(nanoseconds: 600_000_000_000)
+                return .unavailable
+            }
+        }
+    }
+
+    /// Pre-parses the markdown preview body so `MarkdownView` inside the sheet
+    /// hits the committed-document cache and paints on the first frame.
+    static func warmPreviewMarkdownCache() {
+        _ = StreamMarkdownEngine.parse(previewMarkdown, options: defaultMarkdownParseOptions())
+    }
+
+    static func previewSheet(
+        name: String,
+        mediaType: String,
+        isMarkdown: Bool,
+        loader: @escaping @Sendable (URL) async -> AttachmentPreviewText
+    ) -> some View {
+        AttachmentPreviewSheet(
+            url: previewURL,
+            name: name,
+            mediaType: mediaType,
+            isMarkdown: isMarkdown,
+            loader: loader
+        )
+    }
+}
