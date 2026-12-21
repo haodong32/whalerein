@@ -1,0 +1,421 @@
+// Explicit transcript scroll anchor: one mutually exclusive intent, one
+// transition table, and the bottom-convergence primitives.
+//
+// The transcript previously tracked scroll intent with several interacting
+// booleans (`didInitialScrollToBottom`, `isPinnedToBottom`, `pendingBottomPin`,
+// and the `lastShowsWorking || lastIsRunning` gate around content growth). That
+// combination is why idle sessions stopped re-pinning to the bottom while
+// self-sizing rows expanded, and why Jump-to-Bottom flickered the control on
+// the first frame of its own animation.
+//
+// This module replaces the flags with a single four-state machine plus a
+// narrow host seam. The machine is pure value logic, so every transition is
+// unit-testable; the convergence primitives only talk to `TranscriptScrollHost`,
+// which `TranscriptUIKitCollectionView` implements in production and a fake
+// implements in tests.
+
+import CoreGraphics
+import Foundation
+import QuartzCore
+
+/// Mutually exclusive scroll intent of the transcript viewport.
+enum TranscriptAnchorState: Equatable {
+    /// Waiting for a first valid viewport (`viewport height > 0`) and rows.
+    case awaitingInitialLayout
+    /// Glued to the bottom. Any bounds, inset, content-size, append or live
+    /// growth converges back to the bottom, for idle and running sessions alike.
+    case pinnedToBottom
+    /// Programmatic animated jump-to-bottom in flight. Transient
+    /// `nearBottom == false` frames are suppressed until the animation ends.
+    case jumpingToBottom
+    /// Reader-controlled position. Never scrolls on its own; new tail content
+    /// only raises the unread marker.
+    case readingHistory
+}
+
+/// One geometry sample of the transcript viewport.
+struct TranscriptScrollMetrics: Equatable {
+    var viewportHeight: CGFloat = 0
+    var contentHeight: CGFloat = 0
+    var adjustedTopInset: CGFloat = 0
+    var adjustedBottomInset: CGFloat = 0
+    var contentOffsetY: CGFloat = 0
+    /// The reader is dragging, tracking or decelerating.
+    var isUserInteracting: Bool = false
+    /// The projection has at least one row, so bottom anchoring is meaningful.
+    var hasRows: Bool = false
+
+    static let empty = TranscriptScrollMetrics()
+
+    var isViewportValid: Bool { viewportHeight > 0 }
+
+    /// Distance from the visible bottom edge to the end of the content.
+    ///
+    /// Only `adjustedContentInset.bottom` participates: UIKit folds the
+    /// composer safe-area inset, the home indicator and any explicit content
+    /// inset into it, so the transcript never re-derives the composer height.
+    var distanceFromBottom: CGFloat {
+        max(0, contentHeight + adjustedBottomInset - (contentOffsetY + viewportHeight))
+    }
+
+    /// Content offset that shows the end of the content.
+    var bottomOffsetY: CGFloat {
+        max(-adjustedTopInset, contentHeight - viewportHeight + adjustedBottomInset)
+    }
+}
+
+/// Inputs that can move the transcript anchor.
+enum TranscriptAnchorEvent: Equatable {
+    /// Session reset: forget all scroll intent and wait for the next layout.
+    case reset
+    /// Rows were projected into the data source (initial render or update).
+    case rowsReady
+    /// `bounds.size`, `contentSize.height` or `adjustedContentInset` changed.
+    case layoutGeometryChanged
+    /// Tail row added, working row toggled, or live content grew.
+    case contentAppended
+    /// Jump-to-Bottom from the control, a send, or a status-bar tap.
+    case jumpRequested
+    case animationEnded
+    case willBeginDragging
+    case didScroll
+    case willEndDragging(velocityY: CGFloat, targetOffsetY: CGFloat)
+}
+
+/// What the coordinator must do to the scroll view for one anchor event.
+enum TranscriptAnchorScrollRequest: Equatable {
+    case none
+    /// Anchor to the bottom synchronously (same runloop, no animation).
+    case convergeImmediately
+    /// Anchor to the bottom on the next runloop, coalescing streaming updates.
+    case scheduleConverge
+    /// Animate to the bottom, then reconcile on
+    /// `scrollViewDidEndScrollingAnimation`.
+    case animateToBottom
+    /// Cancel an in-flight programmatic scroll so the gesture owns the position.
+    case cancelProgrammaticScroll
+}
+
+/// The transcript scroll anchor state machine.
+///
+/// Every event has exactly one transition per state; see the transition table
+/// in the design notes. Invariants enforced here:
+/// - no session-shape gate: `pinnedToBottom` converges on geometry changes for
+///   idle and running sessions alike;
+/// - `jumpingToBottom` never reports `nearBottom == false`, so the control does
+///   not flicker on the first animation frame;
+/// - only reader interaction can leave the bottom, and only proximity can
+///   return to it.
+struct TranscriptScrollAnchor: Equatable {
+    /// A reader within this distance of the bottom is "at the bottom".
+    static let pinThreshold: CGFloat = 40
+    /// A reader within this distance of the bottom still sees the control as
+    /// near-bottom (the control appears below the threshold).
+    static let nearBottomThreshold: CGFloat = 100
+    /// Below this distance the transcript already sits at the bottom.
+    static let convergedThreshold: CGFloat = 0.5
+    /// Post-animation reconciliation distance.
+    static let reconcileThreshold: CGFloat = 1
+
+    private(set) var state: TranscriptAnchorState = .awaitingInitialLayout
+    private(set) var isNearBottom = true
+    private(set) var hasUnreadBelow = false
+    private(set) var distanceFromBottom: CGFloat = 0
+
+    /// Applies one event and returns the scroll action the coordinator must take.
+    mutating func handle(
+        _ event: TranscriptAnchorEvent,
+        metrics: TranscriptScrollMetrics
+    ) -> TranscriptAnchorScrollRequest {
+        distanceFromBottom = metrics.distanceFromBottom
+        switch event {
+        case .reset:
+            state = .awaitingInitialLayout
+            isNearBottom = true
+            hasUnreadBelow = false
+            return .none
+
+        case .rowsReady:
+            switch state {
+            case .awaitingInitialLayout:
+                return anchorInitialLayoutIfReady(metrics)
+            case .pinnedToBottom:
+                // In-place growth (a reconfigured row, an expanding block) can
+                // arrive without a tail-id change. A dropped convergence here
+                // would strand the transcript above the bottom until the next
+                // gesture, so a ready update re-pins just like a geometry change.
+                guard !metrics.isUserInteracting else {
+                    refreshReports(metrics)
+                    return .none
+                }
+                return .convergeImmediately
+            case .jumpingToBottom, .readingHistory:
+                return .none
+            }
+
+        case .layoutGeometryChanged:
+            // Geometry changes while the reader owns the position must never
+            // move it; the same is true mid-jump, where the animation owns it.
+            guard !metrics.isUserInteracting else {
+                refreshReports(metrics)
+                return .none
+            }
+            switch state {
+            case .awaitingInitialLayout:
+                return anchorInitialLayoutIfReady(metrics)
+            case .pinnedToBottom:
+                isNearBottom = true
+                return .convergeImmediately
+            case .jumpingToBottom:
+                // Safety net for an animation that already landed (or never
+                // started): once the viewport is at the bottom again the jump
+                // is done, and staying mid-jump would ignore every later event.
+                if metrics.distanceFromBottom <= Self.convergedThreshold {
+                    state = .pinnedToBottom
+                    isNearBottom = true
+                    hasUnreadBelow = false
+                }
+                return .none
+            case .readingHistory:
+                return .none
+            }
+
+        case .contentAppended:
+            switch state {
+            case .awaitingInitialLayout:
+                return anchorInitialLayoutIfReady(metrics)
+            case .pinnedToBottom:
+                return .scheduleConverge
+            case .jumpingToBottom:
+                return .none
+            case .readingHistory:
+                hasUnreadBelow = true
+                return .none
+            }
+
+        case .jumpRequested:
+            isNearBottom = true
+            hasUnreadBelow = false
+            switch state {
+            case .awaitingInitialLayout:
+                return anchorInitialLayoutIfReady(metrics)
+            case .pinnedToBottom:
+                guard metrics.distanceFromBottom > Self.convergedThreshold else { return .none }
+                state = .jumpingToBottom
+                return .animateToBottom
+            case .jumpingToBottom, .readingHistory:
+                // An animation that starts at the bottom would never fire its
+                // completion callback, leaving the anchor stuck mid-jump; settle
+                // it instead.
+                guard metrics.distanceFromBottom > Self.convergedThreshold else {
+                    state = .pinnedToBottom
+                    return .none
+                }
+                state = .jumpingToBottom
+                return .animateToBottom
+            }
+
+        case .animationEnded:
+            guard state == .jumpingToBottom else { return .none }
+            state = .pinnedToBottom
+            isNearBottom = true
+            hasUnreadBelow = false
+            return metrics.distanceFromBottom > Self.reconcileThreshold ? .convergeImmediately : .none
+
+        case .willBeginDragging:
+            // A gesture outranks an in-flight programmatic scroll. The anchor
+            // stays in `jumpingToBottom` until the next scroll sample decides
+            // between pinned and reading, so the drag is never fought.
+            return state == .jumpingToBottom ? .cancelProgrammaticScroll : .none
+
+        case .didScroll:
+            if metrics.isUserInteracting {
+                switch state {
+                case .awaitingInitialLayout:
+                    break
+                case .pinnedToBottom:
+                    if metrics.distanceFromBottom > Self.pinThreshold {
+                        state = .readingHistory
+                    }
+                case .jumpingToBottom:
+                    state = metrics.distanceFromBottom <= Self.pinThreshold
+                        ? .pinnedToBottom
+                        : .readingHistory
+                case .readingHistory:
+                    if metrics.distanceFromBottom <= Self.pinThreshold {
+                        state = .pinnedToBottom
+                    }
+                }
+            }
+            refreshReports(metrics)
+            return .none
+
+        case let .willEndDragging(velocityY, targetOffsetY):
+            guard state != .awaitingInitialLayout else { return .none }
+            let targetDistance = max(
+                0,
+                metrics.contentHeight
+                    + metrics.adjustedBottomInset
+                    - (targetOffsetY + metrics.viewportHeight)
+            )
+            state = velocityY >= 0 && targetDistance <= Self.pinThreshold
+                ? .pinnedToBottom
+                : .readingHistory
+            refreshReports(metrics)
+            return .none
+        }
+    }
+
+    /// First valid layout with rows: anchor to the bottom immediately.
+    private mutating func anchorInitialLayoutIfReady(
+        _ metrics: TranscriptScrollMetrics
+    ) -> TranscriptAnchorScrollRequest {
+        guard state == .awaitingInitialLayout, metrics.isViewportValid, metrics.hasRows else {
+            refreshReports(metrics)
+            return .none
+        }
+        state = .pinnedToBottom
+        isNearBottom = true
+        hasUnreadBelow = false
+        return .convergeImmediately
+    }
+
+    private mutating func refreshReports(_ metrics: TranscriptScrollMetrics) {
+        switch state {
+        case .awaitingInitialLayout, .jumpingToBottom:
+            isNearBottom = true
+        case .pinnedToBottom, .readingHistory:
+            isNearBottom = metrics.distanceFromBottom <= Self.nearBottomThreshold
+        }
+        if metrics.distanceFromBottom <= Self.pinThreshold {
+            hasUnreadBelow = false
+        }
+    }
+}
+
+/// Detects changes in the three geometry signals the transcript must react to.
+///
+/// `contentSize.height` is compared against `nil` on the first sample and
+/// against the previous value afterwards, so a `0 -> non-zero` transition is
+/// reported. The old collection view gated that transition on
+/// `lastContentHeight > 0`, which is exactly why the first self-sizing pass of
+/// an idle session never re-pinned to the bottom.
+struct TranscriptGeometrySampler: Equatable {
+    private var lastViewportHeight: CGFloat?
+    private var lastContentHeight: CGFloat?
+    private var lastAdjustedTopInset: CGFloat?
+    private var lastAdjustedBottomInset: CGFloat?
+
+    /// Returns true when any geometry signal changed since the previous sample.
+    mutating func consume(
+        viewportHeight: CGFloat,
+        contentHeight: CGFloat,
+        adjustedTopInset: CGFloat,
+        adjustedBottomInset: CGFloat
+    ) -> Bool {
+        let changed = lastViewportHeight != viewportHeight
+            || lastContentHeight != contentHeight
+            || lastAdjustedTopInset != adjustedTopInset
+            || lastAdjustedBottomInset != adjustedBottomInset
+        lastViewportHeight = viewportHeight
+        lastContentHeight = contentHeight
+        lastAdjustedTopInset = adjustedTopInset
+        lastAdjustedBottomInset = adjustedBottomInset
+        return changed
+    }
+}
+
+/// The scroll-view surface the anchor needs.
+///
+/// Production implementation: `TranscriptUIKitCollectionView`. Tests inject a
+/// fake so the convergence primitives and the coordinator wiring can be
+/// exercised without a rendered cell hierarchy.
+@MainActor
+protocol TranscriptScrollHost: AnyObject {
+    var viewportHeight: CGFloat { get }
+    var contentHeight: CGFloat { get }
+    var adjustedTopInset: CGFloat { get }
+    var adjustedBottomInset: CGFloat { get }
+    var contentOffsetY: CGFloat { get }
+    /// Dragging, tracking or decelerating.
+    var isUserInteracting: Bool { get }
+    var isDecelerating: Bool { get }
+    /// True while the host is inside its own layout pass; nested layout is
+    /// then pointless and convergence must not request it.
+    var isInsideLayoutPass: Bool { get }
+    func layoutNow()
+    func scrollToRowBottom(_ index: Int, animated: Bool)
+    func setOffsetY(_ y: CGFloat, animated: Bool)
+    func stopScrolling()
+}
+
+/// The single bottom-convergence primitive pair.
+@MainActor
+enum TranscriptBottomConvergence {
+    /// Synchronous bottom anchor: lay out, align the last row's bottom, then
+    /// force the exact bottom offset. Used for the first paint, self-sizing
+    /// growth, inset changes, and post-animation reconciliation.
+    ///
+    /// Both steps matter: `scrollToRow` resolves the estimated-height guess that
+    /// a `setContentOffset` alone would leave short, and the trailing
+    /// `setContentOffset` nails the end of the content after the self-sizing
+    /// pass the scroll itself may trigger.
+    static func convergeImmediately(host: TranscriptScrollHost, lastRowIndex: Int?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if !host.isInsideLayoutPass {
+            host.layoutNow()
+        }
+        if let lastRowIndex {
+            host.scrollToRowBottom(lastRowIndex, animated: false)
+            if !host.isInsideLayoutPass {
+                host.layoutNow()
+            }
+        }
+        host.setOffsetY(host.bottomOffsetY, animated: false)
+    }
+
+    /// Animated bottom anchor. Momentum is stopped first, an already converged
+    /// viewport needs no animation, otherwise the bottom offset is animated;
+    /// `scrollViewDidEndScrollingAnimation` reconciles the estimate.
+    ///
+    /// The animation deliberately targets the offset instead of calling
+    /// `scrollToItem(animated: true)`. `scrollToItem` starts no animation when
+    /// the last row already sits inside the visible tail — for example when the
+    /// remaining distance comes from `adjustedContentInset.bottom`, or the last
+    /// row is taller than the viewport. `scrollViewDidEndScrollingAnimation`
+    /// would then never arrive and the anchor would stay in `jumpingToBottom`,
+    /// ignoring every later geometry or append event until the reader drags.
+    /// A target more than `convergedThreshold` away always animates and always
+    /// reports completion, and the completion handler re-aligns the last row.
+    /// Returns `true` when an animated scroll was started and UIKit will report
+    /// `scrollViewDidEndScrollingAnimation`, or `false` when no animation ran
+    /// (already converged or empty), so the caller can settle the anchor
+    /// immediately instead of waiting for a callback that will never arrive.
+    @discardableResult
+    static func animateToBottom(host: TranscriptScrollHost, lastRowIndex: Int?) -> Bool {
+        if host.isDecelerating {
+            host.stopScrolling()
+        }
+        guard lastRowIndex != nil,
+              host.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold
+        else { return false }
+        if !host.isInsideLayoutPass {
+            host.layoutNow()
+        }
+        guard host.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold else { return false }
+        host.setOffsetY(host.bottomOffsetY, animated: true)
+        return true
+    }
+}
+
+extension TranscriptScrollHost {
+    var bottomOffsetY: CGFloat {
+        max(-adjustedTopInset, contentHeight - viewportHeight + adjustedBottomInset)
+    }
+
+    var distanceFromBottom: CGFloat {
+        max(0, contentHeight + adjustedBottomInset - (contentOffsetY + viewportHeight))
+    }
+}

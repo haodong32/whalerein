@@ -43,6 +43,14 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemBackground))
             .modifier(ConversationScrollEdgeModifier())
+            .overlay(alignment: .bottomTrailing) {
+                // Above the scroll-edge feather so the floating control is
+                // never washed out by the pre-iOS 26 gradient.
+                jumpToBottomControl
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 8)
+                    .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 ComposerView(
                     bridge: bridge,
@@ -53,10 +61,6 @@ struct ConversationView: View {
                     focused: $composerFocused
                 )
                 .modifier(ComposerBackdropModifier())
-                .overlay(alignment: .topTrailing) {
-                    jumpToBottomControl
-                        .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
-                }
             }
             .onAppear { bridge.defaultRunningDelivery = defaultRunningDelivery }
             .onChange(of: defaultRunningDelivery) { _, value in
@@ -220,8 +224,10 @@ struct ConversationView: View {
 
     // MARK: - Jump to bottom
     //
-    // The control lives on the composer's safe-area inset, so it always floats
-    // exactly one gap above the composer regardless of the composer's height.
+    // The control floats on the transcript canvas itself, directly above the
+    // composer safe-area inset. Anchoring it inside the parent frame keeps its
+    // hit-test region reliable, makes it follow any composer height for free,
+    // and never changes `adjustedContentInset` when it appears or disappears.
 
     @ViewBuilder
     private var jumpToBottomControl: some View {
@@ -248,8 +254,6 @@ struct ConversationView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .padding(.trailing, 16)
-            .offset(y: -48)
             .transition(.scale.combined(with: .opacity))
             .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
             .accessibilityIdentifier("conversation.jumpToBottom")

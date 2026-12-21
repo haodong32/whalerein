@@ -6,12 +6,6 @@ import SwiftUI
 import UIKit
 import WhaleReinMobile
 
-enum TranscriptRowID: Hashable {
-    case historyHeader
-    case message(String)
-    case working
-}
-
 struct TranscriptCollectionView: UIViewRepresentable {
     let bridge: AppStateBridge
     let reasoningVisible: Bool
@@ -42,11 +36,8 @@ struct TranscriptCollectionView: UIViewRepresentable {
         collectionView.keyboardDismissMode = .interactive
         collectionView.contentInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
         collectionView.delegate = context.coordinator
-        collectionView.onBoundsSizeChanged = { [weak coordinator = context.coordinator] in
-            coordinator?.handleBoundsChange()
-        }
-        collectionView.onContentHeightGrew = { [weak coordinator = context.coordinator] in
-            coordinator?.handleContentHeightGrew()
+        collectionView.onLayoutGeometryChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.handleLayoutGeometryChanged()
         }
         context.coordinator.configure(collectionView: collectionView)
         return collectionView
@@ -63,64 +54,82 @@ struct TranscriptCollectionView: UIViewRepresentable {
     }
 }
 
+/// Collection view that funnels every geometry signal the scroll anchor needs
+/// through one hook.
+///
+/// Three signals matter, and one signal alone is never enough:
+/// - `bounds.size` changes when the viewport is first laid out or rotates;
+/// - `contentSize.height` changes while self-sizing rows expand from their
+///   estimated height, including the `0 -> non-zero` first transition;
+/// - `adjustedContentInset` changes when the composer safe-area inset mounts,
+///   grows (draft / approval / question bar) or the keyboard moves, which can
+///   change `bounds.size` not at all.
 final class TranscriptUIKitCollectionView: UICollectionView {
-    var onBoundsSizeChanged: (() -> Void)?
-    var onContentHeightGrew: (() -> Void)?
-    private var lastBoundsSize: CGSize = .zero
-    private var lastContentHeight: CGFloat = 0
+    var onLayoutGeometryChanged: (() -> Void)?
+    private var geometrySampler = TranscriptGeometrySampler()
+    /// True while the host runs its own layout pass; convergence then must not
+    /// request a nested layout.
+    private(set) var isInsideLayoutPass = false
 
     override func layoutSubviews() {
+        // Stay inside the flag while sampling: convergence triggered by the
+        // sample runs at the end of this layout pass and must not request a
+        // nested layout. Restore rather than clear it, so a nested pass cannot
+        // drop the outer pass's protection.
+        let wasInsideLayoutPass = isInsideLayoutPass
+        isInsideLayoutPass = true
         super.layoutSubviews()
-        if bounds.size != lastBoundsSize {
-            lastBoundsSize = bounds.size
-            onBoundsSizeChanged?()
-        }
-        let currentHeight = contentSize.height
-        if currentHeight != lastContentHeight {
-            let grew = currentHeight > lastContentHeight && lastContentHeight > 0
-            lastContentHeight = currentHeight
-            if grew {
-                onContentHeightGrew?()
-            }
-        }
+        sampleLayoutGeometry()
+        isInsideLayoutPass = wasInsideLayoutPass
+    }
+
+    override func adjustedContentInsetDidChange() {
+        super.adjustedContentInsetDidChange()
+        sampleLayoutGeometry()
+    }
+
+    /// Samples the three geometry signals and forwards a single change hook.
+    /// Exposed for tests; the layout and inset callbacks are the production
+    /// entry points.
+    func sampleLayoutGeometry() {
+        let changed = geometrySampler.consume(
+            viewportHeight: bounds.height,
+            contentHeight: contentSize.height,
+            adjustedTopInset: adjustedContentInset.top,
+            adjustedBottomInset: adjustedContentInset.bottom
+        )
+        guard changed else { return }
+        onLayoutGeometryChanged?()
     }
 }
 
-struct TranscriptMessageFingerprint: Equatable {
-    let item: TimelineItem
-    let reasoningVisible: Bool
-    let showsTimeDivider: Bool
-    let isTurnEnd: Bool
-    let isActiveWorkStep: Bool
-    let precedingWork: [TimelineBlock]
+extension TranscriptUIKitCollectionView: TranscriptScrollHost {
+    var viewportHeight: CGFloat { bounds.height }
+    var contentHeight: CGFloat { contentSize.height }
+    var adjustedTopInset: CGFloat { adjustedContentInset.top }
+    var adjustedBottomInset: CGFloat { adjustedContentInset.bottom }
+    var contentOffsetY: CGFloat { contentOffset.y }
+    // `isDecelerating` is satisfied by the inherited `UIScrollView` property.
+    var isUserInteracting: Bool { isDragging || isTracking || isDecelerating }
 
-    init(
-        item: TimelineItem,
-        reasoningVisible: Bool,
-        showsTimeDivider: Bool,
-        isTurnEnd: Bool,
-        isActiveWorkStep: Bool,
-        precedingWork: [TimelineBlock]
-    ) {
-        self.item = item
-        self.reasoningVisible = reasoningVisible
-        self.showsTimeDivider = showsTimeDivider
-        self.isTurnEnd = isTurnEnd
-        self.isActiveWorkStep = isActiveWorkStep
-        self.precedingWork = precedingWork
+    func layoutNow() {
+        layoutIfNeeded()
     }
-}
 
-struct TranscriptHistoryFingerprint: Equatable {
-    let loading: Bool
-    let hasMore: Bool
-    let canLoadOlder: Bool
-    let errorCode: ErrorCode?
+    func scrollToRowBottom(_ index: Int, animated: Bool) {
+        guard numberOfSections > 0,
+              index >= 0,
+              index < numberOfItems(inSection: 0)
+        else { return }
+        scrollToItem(at: IndexPath(item: index, section: 0), at: .bottom, animated: animated)
+    }
 
-    init(history: HistoryView?) {
-        self.loading = history?.loading ?? false
-        self.hasMore = history?.hasMore ?? false
-        self.canLoadOlder = history?.canLoadOlder ?? false
-        self.errorCode = history?.error?.code
+    func setOffsetY(_ y: CGFloat, animated: Bool) {
+        setContentOffset(CGPoint(x: 0, y: y), animated: animated)
+    }
+
+    func stopScrolling() {
+        setContentOffset(contentOffset, animated: false)
+        layer.removeAllAnimations()
     }
 }

@@ -1,0 +1,363 @@
+// Pure display projection for the conversation transcript.
+//
+// This module owns every layout decision the transcript makes about its rows —
+// work-step folding, time dividers, turn-end flags, row identity, and
+// fingerprint diffing — with no UIKit or SwiftUI dependency. Keeping the
+// algorithm free of view types lets unit tests exercise the full projection
+// without a host, a render loop, or a diffable data source; the collection view
+// stays a thin renderer over `TranscriptDisplayProjection`.
+
+import Foundation
+import WhaleReinMobile
+
+/// Stable identity of one transcript row.
+enum TranscriptRowID: Hashable {
+    case historyHeader
+    case message(String)
+    case working
+}
+
+/// Visibility rule for the older-history header. A capped window still needs
+/// its explanation row even when no older page is currently fetchable.
+enum TranscriptHistoryHeaderVisibility {
+    static func shows(history: HistoryView?, timelineIsEmpty: Bool) -> Bool {
+        guard let history, !timelineIsEmpty else { return false }
+        return history.loading
+            || history.error != nil
+            || history.hasMore
+            || history.windowCapped
+    }
+}
+
+/// Everything a message cell renders for one item. A row is reconfigured only
+/// when its fingerprint changes, so value equality is the diffing contract.
+struct TranscriptMessageFingerprint: Equatable {
+    let item: TimelineItem
+    let reasoningVisible: Bool
+    let showsTimeDivider: Bool
+    let isTurnEnd: Bool
+    let isActiveWorkStep: Bool
+    let precedingWork: [TimelineBlock]
+
+    init(
+        item: TimelineItem,
+        reasoningVisible: Bool,
+        showsTimeDivider: Bool,
+        isTurnEnd: Bool,
+        isActiveWorkStep: Bool,
+        precedingWork: [TimelineBlock]
+    ) {
+        self.item = item
+        self.reasoningVisible = reasoningVisible
+        self.showsTimeDivider = showsTimeDivider
+        self.isTurnEnd = isTurnEnd
+        self.isActiveWorkStep = isActiveWorkStep
+        self.precedingWork = precedingWork
+    }
+}
+
+/// Older-history state that the header cell paints. Only these fields force a
+/// header reconfiguration; paging bookkeeping that the header cannot show does
+/// not.
+struct TranscriptHistoryFingerprint: Equatable {
+    let loading: Bool
+    let hasMore: Bool
+    let canLoadOlder: Bool
+    let errorCode: ErrorCode?
+
+    init(history: HistoryView?) {
+        self.loading = history?.loading ?? false
+        self.hasMore = history?.hasMore ?? false
+        self.canLoadOlder = history?.canLoadOlder ?? false
+        self.errorCode = history?.error?.code
+    }
+}
+
+/// One visible message row after work-step folding.
+struct TranscriptMessageRow: Equatable {
+    let item: TimelineItem
+    let isActiveWorkStep: Bool
+    let precedingWork: [TimelineBlock]
+    let showsTimeDivider: Bool
+    let isTurnEnd: Bool
+}
+
+/// Immutable result of one projection pass.
+struct TranscriptDisplayProjection: Equatable {
+    /// Visible message rows in display order.
+    let rows: [TranscriptMessageRow]
+    /// The same rows keyed by item id, for cell configuration lookups.
+    let rowsById: [String: TranscriptMessageRow]
+    let showsHistoryHeader: Bool
+    /// Row identities in display order: header first, messages, working last.
+    let rowIds: [TranscriptRowID]
+    /// Rows whose fingerprint changed and that already exist in the currently
+    /// applied row ids, so a reconfigure is safe. New rows are created instead.
+    let changedRows: [TranscriptRowID]
+    /// True when older history was prepended above the first row, so the
+    /// renderer must preserve the visible content offset.
+    let isPrepend: Bool
+    /// True when the tail message changed or the working row must appear, which
+    /// tells the scroll anchor that content grew at the bottom.
+    let didAppendOrToggleWorking: Bool
+
+    var isEmpty: Bool { rowIds.isEmpty }
+}
+
+/// Stateful projector that turns Core's conversation snapshot into diffable
+/// transcript rows.
+///
+/// The builder keeps only what the next pass needs to classify changes:
+/// per-row fingerprints, the history fingerprint, and the previous row ids.
+/// Call `reset()` when the open session changes so fingerprints from another
+/// conversation never masquerade as mutations.
+struct TranscriptDisplayBuilder {
+    /// A visible row before time-divider and turn-end annotation.
+    private struct DisplayEntry {
+        let item: TimelineItem
+        let isActiveWorkStep: Bool
+        let precedingWork: [TimelineBlock]
+    }
+
+    private var messageFingerprints: [String: TranscriptMessageFingerprint] = [:]
+    private var lastHistoryFingerprint: TranscriptHistoryFingerprint?
+    private var lastFirstMessageId: String?
+    private var lastMessageIds: [String] = []
+    private var hasBuiltOnce = false
+
+    /// Drops every cached fingerprint and previous-row identity. The next
+    /// projection is treated as the first one for the new session.
+    mutating func reset() {
+        messageFingerprints.removeAll()
+        lastHistoryFingerprint = nil
+        lastFirstMessageId = nil
+        lastMessageIds = []
+        hasBuiltOnce = false
+    }
+
+    /// Projects one conversation snapshot into display rows.
+    ///
+    /// - Parameters:
+    ///   - timeline: Core's merged history/live/optimistic timeline.
+    ///   - history: Older-history paging state, or nil when history is not paged.
+    ///   - reasoningVisible: Whether reasoning text is currently presented.
+    ///   - isRunning: Whether a turn is running; drives the live work tail.
+    ///   - liveIsEmpty: Whether the streaming live preview has no content yet.
+    ///   - showsWorking: Whether the working indicator row belongs at the tail.
+    ///   - currentRowIds: Row ids currently applied by the renderer.
+    mutating func project(
+        timeline: [TimelineItem],
+        history: HistoryView?,
+        reasoningVisible: Bool,
+        isRunning: Bool,
+        liveIsEmpty: Bool,
+        showsWorking: Bool,
+        currentRowIds: [TranscriptRowID]
+    ) -> TranscriptDisplayProjection {
+        let showsHistoryHeader = TranscriptHistoryHeaderVisibility.shows(
+            history: history,
+            timelineIsEmpty: timeline.isEmpty
+        )
+
+        let entries = Self.displayEntries(timeline: timeline, isRunning: isRunning)
+
+        var rows: [TranscriptMessageRow] = []
+        rows.reserveCapacity(entries.count)
+        var rowsById: [String: TranscriptMessageRow] = Dictionary(minimumCapacity: entries.count)
+        var messageIds: [String] = []
+        messageIds.reserveCapacity(entries.count)
+        var changedRows: [TranscriptRowID] = []
+
+        let timeDividerGapMs: Int64 = 5 * 60 * 1000
+        var previousTimestamp: Int64?
+
+        for (entryIndex, entry) in entries.enumerated() {
+            let item = entry.item
+
+            // A zero timestamp (optimistic or clock-less item) never opens a
+            // divider and never becomes the baseline for the next gap check.
+            let showsTimeDivider: Bool
+            if item.authoredAtUnixMs > 0 {
+                if let previous = previousTimestamp {
+                    showsTimeDivider = (item.authoredAtUnixMs - previous) >= timeDividerGapMs
+                } else {
+                    showsTimeDivider = true
+                }
+                previousTimestamp = item.authoredAtUnixMs
+            } else {
+                showsTimeDivider = false
+            }
+
+            // The turn footer belongs on a committed final assistant reply. A
+            // later user row proves the turn closed; at the tail only an idle
+            // turn with an empty live preview counts as closed.
+            let isTurnEnd: Bool
+            if item.role == .assistant && item.state == .committed && !entry.isActiveWorkStep {
+                if entryIndex + 1 < entries.count {
+                    isTurnEnd = entries[entryIndex + 1].item.role == .user
+                } else {
+                    isTurnEnd = !isRunning && liveIsEmpty
+                }
+            } else {
+                isTurnEnd = false
+            }
+
+            let row = TranscriptMessageRow(
+                item: item,
+                isActiveWorkStep: entry.isActiveWorkStep,
+                precedingWork: entry.precedingWork,
+                showsTimeDivider: showsTimeDivider,
+                isTurnEnd: isTurnEnd
+            )
+            rows.append(row)
+            rowsById[item.itemId] = row
+            messageIds.append(item.itemId)
+
+            let fingerprint = TranscriptMessageFingerprint(
+                item: item,
+                reasoningVisible: reasoningVisible,
+                showsTimeDivider: showsTimeDivider,
+                isTurnEnd: isTurnEnd,
+                isActiveWorkStep: entry.isActiveWorkStep,
+                precedingWork: entry.precedingWork
+            )
+            if let previous = messageFingerprints[item.itemId], previous != fingerprint {
+                changedRows.append(.message(item.itemId))
+            }
+            messageFingerprints[item.itemId] = fingerprint
+        }
+
+        // Drop fingerprints for rows that left the visible window so the cache
+        // cannot grow without bound across a long history session.
+        for staleId in lastMessageIds where rowsById[staleId] == nil {
+            messageFingerprints.removeValue(forKey: staleId)
+        }
+
+        let historyFingerprint = showsHistoryHeader
+            ? TranscriptHistoryFingerprint(history: history)
+            : nil
+        if showsHistoryHeader, let previous = lastHistoryFingerprint, previous != historyFingerprint {
+            changedRows.append(.historyHeader)
+        }
+        lastHistoryFingerprint = historyFingerprint
+
+        var rowIds: [TranscriptRowID] = []
+        rowIds.reserveCapacity(messageIds.count + 2)
+        if showsHistoryHeader { rowIds.append(.historyHeader) }
+        for id in messageIds { rowIds.append(.message(id)) }
+        if showsWorking { rowIds.append(.working) }
+
+        let newFirstMessageId = messageIds.first
+        let isPrepend: Bool
+        if hasBuiltOnce, let previousFirstMessageId = lastFirstMessageId {
+            isPrepend = newFirstMessageId != previousFirstMessageId
+                && messageIds.contains(previousFirstMessageId)
+        } else {
+            isPrepend = false
+        }
+
+        let didAppendOrToggleWorking = messageIds.last != lastMessageIds.last
+            || (showsWorking && !currentRowIds.contains(.working))
+
+        // A changed row that is brand new is created by the snapshot apply and
+        // must not be reconfigured; keep only rows that already exist.
+        let newRowIds = Set(rowIds)
+        let currentIds = Set(currentRowIds)
+        var seenChangedRows = Set<TranscriptRowID>(minimumCapacity: changedRows.count)
+        var validChangedRows: [TranscriptRowID] = []
+        validChangedRows.reserveCapacity(changedRows.count)
+        for rowId in changedRows {
+            guard newRowIds.contains(rowId), currentIds.contains(rowId) else { continue }
+            guard seenChangedRows.insert(rowId).inserted else { continue }
+            validChangedRows.append(rowId)
+        }
+
+        hasBuiltOnce = true
+        lastFirstMessageId = newFirstMessageId
+        lastMessageIds = messageIds
+
+        return TranscriptDisplayProjection(
+            rows: rows,
+            rowsById: rowsById,
+            showsHistoryHeader: showsHistoryHeader,
+            rowIds: rowIds,
+            changedRows: validChangedRows,
+            isPrepend: isPrepend,
+            didAppendOrToggleWorking: didAppendOrToggleWorking
+        )
+    }
+
+    // MARK: - Work-step folding
+
+    /// Folds consecutive work-only items into display entries (Codex style):
+    /// while a turn is actively running at the tail, every work-only step stays
+    /// its own live row; once a final assistant reply arrives or the turn
+    /// completes, the run collapses into one disclosure on a single row.
+    private static func displayEntries(timeline: [TimelineItem], isRunning: Bool) -> [DisplayEntry] {
+        var entries: [DisplayEntry] = []
+        entries.reserveCapacity(timeline.count)
+        var idx = 0
+        while idx < timeline.count {
+            if isWorkOnly(timeline[idx]) {
+                var end = idx
+                while end < timeline.count && isWorkOnly(timeline[end]) {
+                    end += 1
+                }
+                if end == timeline.count && isRunning {
+                    for k in idx..<end {
+                        entries.append(DisplayEntry(
+                            item: timeline[k],
+                            isActiveWorkStep: true,
+                            precedingWork: []
+                        ))
+                    }
+                    idx = end
+                } else if end < timeline.count && timeline[end].role == .assistant {
+                    let folded = timeline[idx..<end].flatMap { workBlocks(of: $0) }
+                    entries.append(DisplayEntry(
+                        item: timeline[end],
+                        isActiveWorkStep: false,
+                        precedingWork: folded
+                    ))
+                    idx = end + 1
+                } else {
+                    let folded = timeline[idx..<(end - 1)].flatMap { workBlocks(of: $0) }
+                    entries.append(DisplayEntry(
+                        item: timeline[end - 1],
+                        isActiveWorkStep: false,
+                        precedingWork: folded
+                    ))
+                    idx = end
+                }
+            } else {
+                entries.append(DisplayEntry(
+                    item: timeline[idx],
+                    isActiveWorkStep: false,
+                    precedingWork: []
+                ))
+                idx += 1
+            }
+        }
+        return entries
+    }
+
+    /// A work-only item carries nothing renderable on its own: a tool message,
+    /// or an assistant message whose blocks are all reasoning/tool steps.
+    private static func isWorkOnly(_ item: TimelineItem) -> Bool {
+        if item.role == .tool { return !item.blocks.isEmpty }
+        guard item.role == .assistant, !item.blocks.isEmpty else { return false }
+        return item.blocks.allSatisfy(isWorkBlock)
+    }
+
+    /// The reasoning/tool blocks a folded run contributes to its disclosure.
+    private static func workBlocks(of item: TimelineItem) -> [TimelineBlock] {
+        item.blocks.filter(isWorkBlock)
+    }
+
+    private static func isWorkBlock(_ block: TimelineBlock) -> Bool {
+        switch block.payload {
+        case .reasoning, .tool: true
+        default: false
+        }
+    }
+}

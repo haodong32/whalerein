@@ -1,0 +1,433 @@
+// Regressions for the pure transcript display projection: work-step folding,
+// time dividers, turn-end flags, row identity ordering, change detection and
+// prepend/append classification.
+
+import Foundation
+import Testing
+import WhaleReinMobile
+@testable import WhaleRein
+
+@Suite("Transcript display builder")
+struct TranscriptDisplayBuilderTests {
+    // MARK: - Fixtures
+
+    /// Reference clock; 2026-01-01T00:00:00Z.
+    private static let baseUnixMs: Int64 = 1_767_225_600_000
+    private static let minuteMs: Int64 = 60 * 1000
+
+    private func block(_ id: String, _ payload: BlockPayload) -> TimelineBlock {
+        TimelineBlock(blockId: id, streaming: false, payload: payload)
+    }
+
+    private func item(
+        _ id: String,
+        role: ItemRole,
+        state: ItemState = .committed,
+        blocks: [TimelineBlock],
+        at unixMs: Int64? = nil
+    ) -> TimelineItem {
+        TimelineItem(
+            itemId: id,
+            role: role,
+            state: state,
+            blocks: blocks,
+            authoredAtUnixMs: unixMs ?? Self.baseUnixMs,
+            attemptId: nil,
+            clientId: nil,
+            operationId: nil,
+            turnDurationMs: nil
+        )
+    }
+
+    private func user(_ id: String, _ value: String, at unixMs: Int64? = nil) -> TimelineItem {
+        item(id, role: .user, blocks: [block("\(id)-text", .text(text: value))], at: unixMs)
+    }
+
+    private func assistant(
+        _ id: String,
+        _ value: String,
+        state: ItemState = .committed,
+        at unixMs: Int64? = nil
+    ) -> TimelineItem {
+        item(
+            id,
+            role: .assistant,
+            state: state,
+            blocks: [block("\(id)-text", .text(text: value))],
+            at: unixMs
+        )
+    }
+
+    private func reasoningItem(_ id: String, _ value: String, at unixMs: Int64? = nil) -> TimelineItem {
+        item(
+            id,
+            role: .assistant,
+            blocks: [block("\(id)-reasoning", .reasoning(text: value))],
+            at: unixMs
+        )
+    }
+
+    private func toolBlock(_ id: String, name: String = "bash") -> TimelineBlock {
+        block(
+            id,
+            .tool(
+                callId: "call-\(id)",
+                name: name,
+                summary: nil,
+                state: .succeeded,
+                progress: nil,
+                failureCode: nil,
+                output: nil,
+                questions: []
+            )
+        )
+    }
+
+    private func toolItem(_ id: String, name: String = "bash", at unixMs: Int64? = nil) -> TimelineItem {
+        item(id, role: .tool, blocks: [toolBlock("\(id)-tool", name: name)], at: unixMs)
+    }
+
+    private func history(
+        loading: Bool = false,
+        cached: Bool = false,
+        hasMore: Bool = false,
+        canLoadOlder: Bool = false,
+        complete: Bool = false,
+        windowCapped: Bool = false,
+        error: AppError? = nil
+    ) -> HistoryView {
+        HistoryView(
+            loading: loading,
+            cached: cached,
+            hasMore: hasMore,
+            canLoadOlder: canLoadOlder,
+            complete: complete,
+            windowCapped: windowCapped,
+            error: error
+        )
+    }
+
+    private func project(
+        _ timeline: [TimelineItem],
+        with builder: inout TranscriptDisplayBuilder,
+        history: HistoryView? = nil,
+        reasoningVisible: Bool = false,
+        isRunning: Bool = false,
+        liveIsEmpty: Bool = true,
+        showsWorking: Bool = false,
+        currentRowIds: [TranscriptRowID] = []
+    ) -> TranscriptDisplayProjection {
+        builder.project(
+            timeline: timeline,
+            history: history,
+            reasoningVisible: reasoningVisible,
+            isRunning: isRunning,
+            liveIsEmpty: liveIsEmpty,
+            showsWorking: showsWorking,
+            currentRowIds: currentRowIds
+        )
+    }
+
+    // MARK: - Work-step folding
+
+    @Test("a running tail keeps every work-only step as its own active row")
+    func runningTailKeepsStepsSeparate() {
+        var builder = TranscriptDisplayBuilder()
+        let timeline = [toolItem("work-1"), toolItem("work-2", name: "read")]
+
+        let projection = project(timeline, with: &builder, isRunning: true)
+
+        #expect(projection.rowIds == [.message("work-1"), .message("work-2")])
+        #expect(projection.rows.map(\.isActiveWorkStep) == [true, true])
+        #expect(projection.rows.allSatisfy { $0.precedingWork.isEmpty })
+    }
+
+    @Test("a completed turn folds consecutive work steps into the final assistant row")
+    func completedTurnFoldsWorkIntoFinalAssistant() {
+        var builder = TranscriptDisplayBuilder()
+        let reasoning = block("work-1-reasoning", .reasoning(text: "checking files"))
+        let tool = toolBlock("work-2-tool")
+        let timeline = [
+            item("work-1", role: .assistant, blocks: [reasoning]),
+            item("work-2", role: .tool, blocks: [tool]),
+            assistant("answer", "all done"),
+        ]
+
+        let projection = project(timeline, with: &builder, isRunning: false)
+
+        #expect(projection.rowIds == [.message("answer")])
+        #expect(projection.rows.count == 1)
+        let row = projection.rowsById["answer"]
+        #expect(row?.isActiveWorkStep == false)
+        #expect(row?.precedingWork == [reasoning, tool])
+        #expect(projection.rowsById["work-1"] == nil)
+        #expect(projection.rowsById["work-2"] == nil)
+    }
+
+    @Test("a trailing completed work run folds into its last item")
+    func trailingCompletedWorkFoldsIntoLastItem() {
+        var builder = TranscriptDisplayBuilder()
+        let reasoning = block("work-1-reasoning", .reasoning(text: "checking files"))
+        let tool = toolBlock("work-2-tool")
+        let timeline = [
+            user("u1", "hello"),
+            item("work-1", role: .assistant, blocks: [reasoning]),
+            item("work-2", role: .tool, blocks: [tool]),
+        ]
+
+        let projection = project(timeline, with: &builder, isRunning: false)
+
+        #expect(projection.rowIds == [.message("u1"), .message("work-2")])
+        let row = projection.rowsById["work-2"]
+        #expect(row?.isActiveWorkStep == false)
+        #expect(row?.precedingWork == [reasoning])
+        #expect(projection.rowsById["work-1"] == nil)
+    }
+
+    // MARK: - Time dividers
+
+    @Test("time dividers open on the first timestamp and at five-minute gaps")
+    func timeDividersFollowGapRule() {
+        var builder = TranscriptDisplayBuilder()
+        let gap = 5 * Self.minuteMs
+        let timeline = [
+            user("u1", "first", at: Self.baseUnixMs),
+            user("u2", "gap", at: Self.baseUnixMs + gap),
+            user("u3", "short", at: Self.baseUnixMs + gap + 1),
+        ]
+
+        let projection = project(timeline, with: &builder)
+
+        #expect(projection.rows.map(\.showsTimeDivider) == [true, true, false])
+    }
+
+    @Test("zero timestamps never open a divider and never reset the gap baseline")
+    func zeroTimestampDoesNotResetDividerBaseline() {
+        var builder = TranscriptDisplayBuilder()
+        let gap = 5 * Self.minuteMs
+        let timeline = [
+            user("u1", "clocked", at: Self.baseUnixMs),
+            user("u2", "no clock", at: 0),
+            user("u3", "close", at: Self.baseUnixMs + gap - 1),
+        ]
+
+        let projection = project(timeline, with: &builder)
+
+        #expect(projection.rows.map(\.showsTimeDivider) == [true, false, false])
+    }
+
+    // MARK: - Turn-end flags
+
+    @Test("a committed assistant reply followed by a user row closes the turn")
+    func assistantFollowedByUserIsTurnEnd() {
+        var builder = TranscriptDisplayBuilder()
+        let timeline = [
+            assistant("a1", "first answer"),
+            user("u1", "next"),
+        ]
+
+        let projection = project(timeline, with: &builder)
+
+        #expect(projection.rowsById["a1"]?.isTurnEnd == true)
+        #expect(projection.rowsById["u1"]?.isTurnEnd == false)
+    }
+
+    @Test("the tail assistant row closes the turn only when idle with no live text")
+    func tailTurnEndRequiresIdleAndEmptyLive() {
+        let timeline = [user("u1", "hi"), assistant("a1", "done")]
+
+        var runningBuilder = TranscriptDisplayBuilder()
+        let running = project(timeline, with: &runningBuilder, isRunning: true, liveIsEmpty: true)
+        #expect(running.rowsById["a1"]?.isTurnEnd == false)
+
+        var streamingBuilder = TranscriptDisplayBuilder()
+        let streaming = project(timeline, with: &streamingBuilder, isRunning: false, liveIsEmpty: false)
+        #expect(streaming.rowsById["a1"]?.isTurnEnd == false)
+
+        var idleBuilder = TranscriptDisplayBuilder()
+        let idle = project(timeline, with: &idleBuilder, isRunning: false, liveIsEmpty: true)
+        #expect(idle.rowsById["a1"]?.isTurnEnd == true)
+    }
+
+    @Test("only committed assistant rows carry the turn end")
+    func uncommittedAssistantIsNotTurnEnd() {
+        var builder = TranscriptDisplayBuilder()
+        let timeline = [
+            user("u1", "hi"),
+            assistant("a1", "working", state: .pending),
+        ]
+
+        let projection = project(timeline, with: &builder, isRunning: false, liveIsEmpty: true)
+
+        #expect(projection.rowsById["a1"]?.isTurnEnd == false)
+    }
+
+    // MARK: - Change detection
+
+    @Test("identical projections report no changed rows")
+    func identicalProjectionReportsNoChanges() {
+        var builder = TranscriptDisplayBuilder()
+        let timeline = [user("u1", "hi"), assistant("a1", "hello")]
+
+        let first = project(timeline, with: &builder)
+        let second = project(timeline, with: &builder, currentRowIds: first.rowIds)
+
+        #expect(second.changedRows.isEmpty)
+    }
+
+    @Test("mutating one message reports exactly that row")
+    func mutatedMessageReportsSingleRow() {
+        var builder = TranscriptDisplayBuilder()
+        let initial = [user("u1", "hi"), assistant("a1", "hello")]
+        let first = project(initial, with: &builder)
+
+        let mutated = [initial[0], assistant("a1", "hello again")]
+        let second = project(mutated, with: &builder, currentRowIds: first.rowIds)
+
+        #expect(second.changedRows == [.message("a1")])
+    }
+
+    @Test("a newly added row is created instead of reconfigured")
+    func addedRowIsNotReportedAsChanged() {
+        var builder = TranscriptDisplayBuilder()
+        let initial = [user("u1", "one"), user("u2", "two")]
+        let first = project(initial, with: &builder)
+
+        let appended = initial + [user("u3", "three")]
+        let second = project(appended, with: &builder, currentRowIds: first.rowIds)
+
+        #expect(second.changedRows.isEmpty)
+        #expect(second.didAppendOrToggleWorking)
+    }
+
+    // MARK: - Row identity
+
+    @Test("row ids lead with the history header and end with the working row")
+    func rowIdsOrdering() {
+        var builder = TranscriptDisplayBuilder()
+        let timeline = [user("u1", "one"), assistant("a1", "two")]
+
+        let projection = project(
+            timeline,
+            with: &builder,
+            history: history(loading: true),
+            showsWorking: true
+        )
+
+        #expect(projection.showsHistoryHeader)
+        #expect(projection.rowIds == [.historyHeader, .message("u1"), .message("a1"), .working])
+        #expect(projection.rows.map(\.item.itemId) == ["u1", "a1"])
+    }
+
+    @Test("an empty timeline hides the history header but may still show working")
+    func emptyTimelineHidesHeader() {
+        var builder = TranscriptDisplayBuilder()
+
+        let withWorking = project(
+            [],
+            with: &builder,
+            history: history(loading: true),
+            showsWorking: true
+        )
+        #expect(withWorking.showsHistoryHeader == false)
+        #expect(withWorking.rowIds == [.working])
+        #expect(withWorking.isEmpty == false)
+
+        var emptyBuilder = TranscriptDisplayBuilder()
+        let empty = project([], with: &emptyBuilder)
+        #expect(empty.rowIds.isEmpty)
+        #expect(empty.isEmpty)
+    }
+
+    @Test("the history header shows for paging states on a non-empty timeline")
+    func historyHeaderVisibility() {
+        let error = AppError(code: .timeout, retryable: true)
+
+        #expect(TranscriptHistoryHeaderVisibility.shows(history: nil, timelineIsEmpty: false) == false)
+        #expect(
+            TranscriptHistoryHeaderVisibility.shows(history: history(loading: true), timelineIsEmpty: true)
+                == false
+        )
+        #expect(
+            TranscriptHistoryHeaderVisibility.shows(history: history(loading: true), timelineIsEmpty: false)
+        )
+        #expect(
+            TranscriptHistoryHeaderVisibility.shows(history: history(error: error), timelineIsEmpty: false)
+        )
+        #expect(
+            TranscriptHistoryHeaderVisibility.shows(history: history(hasMore: true), timelineIsEmpty: false)
+        )
+        #expect(
+            TranscriptHistoryHeaderVisibility.shows(
+                history: history(windowCapped: true),
+                timelineIsEmpty: false
+            )
+        )
+        #expect(
+            TranscriptHistoryHeaderVisibility.shows(history: history(complete: true), timelineIsEmpty: false)
+                == false
+        )
+    }
+
+    // MARK: - Prepend and append
+
+    @Test("prepending older history is detected as a prepend")
+    func prependedHistoryIsDetected() {
+        var builder = TranscriptDisplayBuilder()
+        let gap = 10 * Self.minuteMs
+        let b = user("b", "b", at: Self.baseUnixMs)
+        let c = user("c", "c", at: Self.baseUnixMs + gap)
+        let first = project([b, c], with: &builder)
+
+        let a = user("a", "a", at: Self.baseUnixMs - gap)
+        let second = project([a, b, c], with: &builder, currentRowIds: first.rowIds)
+
+        #expect(second.isPrepend)
+        #expect(second.changedRows.isEmpty)
+    }
+
+    @Test("appending at the tail is not a prepend")
+    func appendedRowIsNotPrepend() {
+        var builder = TranscriptDisplayBuilder()
+        let gap = 10 * Self.minuteMs
+        let b = user("b", "b", at: Self.baseUnixMs)
+        let c = user("c", "c", at: Self.baseUnixMs + gap)
+        let first = project([b, c], with: &builder)
+
+        let d = user("d", "d", at: Self.baseUnixMs + 2 * gap)
+        let second = project([b, c, d], with: &builder, currentRowIds: first.rowIds)
+
+        #expect(second.isPrepend == false)
+        #expect(second.didAppendOrToggleWorking)
+    }
+
+    @Test("reset drops prepend and change history")
+    func resetClearsHistory() {
+        var builder = TranscriptDisplayBuilder()
+        let gap = 10 * Self.minuteMs
+        let b = user("b", "b", at: Self.baseUnixMs)
+        let c = user("c", "c", at: Self.baseUnixMs + gap)
+        let first = project([b, c], with: &builder)
+
+        builder.reset()
+
+        let a = user("a", "a", at: Self.baseUnixMs - gap)
+        let afterReset = project([a, b, c], with: &builder, currentRowIds: first.rowIds)
+
+        #expect(afterReset.isPrepend == false)
+        #expect(afterReset.changedRows.isEmpty)
+    }
+
+    @Test("reset drops stored fingerprints so the same text is not a change")
+    func resetDropsFingerprints() {
+        var builder = TranscriptDisplayBuilder()
+        let timeline = [user("u1", "hello")]
+        _ = project(timeline, with: &builder)
+
+        builder.reset()
+
+        let rebuilt = project(timeline, with: &builder)
+        #expect(rebuilt.changedRows.isEmpty)
+        #expect(rebuilt.isPrepend == false)
+    }
+}
