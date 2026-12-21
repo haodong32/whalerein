@@ -151,7 +151,15 @@ Session IDs belong to the selected Host.
   For a script, use `--input FILE` with an `answers` array of objects containing
   `id`, `selected` (option labels), and optional `custom` text. Use `-` for
   standard input. Include the reviewed `--epoch`, `--version`, `--digest`, and
-  `--phase` from JSON to bind it to a specific batch revision.
+  `--phase` from JSON to bind it to a specific batch revision. Supplying
+  `--command-id ID` recovers that command identity from the Host journal before
+  reading the question, so a retry still returns the original outcome after the
+  batch has settled or advanced; only when the Host proves the identity absent
+  does the command fall through to a fresh answer (and its input requirements).
+  Recovery is scoped to the session of the local answer command: a command id
+  recorded for another session is refused with `conflict` (exit 8), and an
+  unbound or foreign answer handle is not attributed to the requested session
+  and returns `unknown` (exit 7) instead of being blindly resubmitted.
 - `session send <id> <text>` follows the submitted message's reply and renders
   the confirmed committed message in the original command. `--detach` returns
   the submission receipt. `--timeout <seconds>` limits observation. Pending
@@ -168,7 +176,14 @@ Session IDs belong to the selected Host.
   shows the complete text. JSON always carries complete values.
 - `operation list` displays retained operations. `operation recover <id>`
   checks the original operation using its recorded target. Recover uncertain
-  sends before submitting another message.
+  sends before submitting another message. An interrupt during recovery reports
+  `unknown` (exit 7); inspect `operation list` and retry `operation recover <id>`,
+  because recovery may already have completed the original operation or
+  submitted its pairing finish. After a revocation, opaque unconfirmed command
+  identities retained for review are listed under `unconfirmed_revoked_commands`
+  (human rows end in `unconfirmed_revoked`); they carry no Host or command
+  data, are not recoverable through this profile, and must not be reused for a
+  new pairing.
 - `doctor` asks one Host for its canonical, redacted `RuntimeSnapshot` and shows
   build, uptime, Cloud, source, channel, watch and recent-error sections; it does
   not probe directories or infer source state. `doctor --export <file>` writes

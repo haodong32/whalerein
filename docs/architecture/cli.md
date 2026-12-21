@@ -164,14 +164,34 @@ while a signal after submission is an unresolved outcome (exit 7, `unknown`,
 retained command identities and recovery guidance). Commands whose remote or
 local effect has no pending-command snapshot (`device revoke`, `device rotate`,
 `device forget`, `account revoke-session`, `account revoke-all-sessions`,
-`logout`) report `unknown` (exit 7) instead of claiming nothing was sent.
+`question cancel`, `operation recover`, `logout`) report `unknown` (exit 7)
+instead of claiming nothing was sent. In particular, `question cancel` sends a
+best-effort
+cancellation query rather than a journaled command, so an interrupt after it
+starts cannot prove that the Host did not receive the request. `operation
+recover` may submit a pairing recovery FINISH or retire an earlier command
+while creating no new pending-command identity; an interrupted recovery is
+retried with `operation recover <id>` after inspecting `operation list`.
 Mutating headless `app` actions report possible pending work (exit 7); read-only
 `app` actions and scenarios cancel with exit 2.
+
+`host connect` after a committed pairing is a special case of the same rule:
+the pairing (and its Cloud receipt) may already be durable when the bounded
+connection wait is interrupted, so the interrupt reports exit 7 `unknown` with
+the confirmed pairing recorded (`paired=true`) and retry guidance, rather than
+exit 2 `cancelled`.
 
 Cloud `device revoke --host` exits 8 with `revocations_pending` (action
 `retry`) while Cloud reports the revocation pending; only a confirmed
 `revoked` response exits 0. Pending `account revoke-*` and `logout` remain
 exit 0 with explicit pending notices in human and JSON output.
+
+Revocation retains only opaque unconfirmed request identities. `operation
+list` reports them in `data.unconfirmed_revoked_commands` and as
+`unconfirmed_revoked` human rows, giving the unverified-retention review
+guidance an actionable destination. Those rows carry no Host, command or
+content data, and the identities are not recoverable through the profile; they
+are review evidence and must not be reused for a new pairing.
 
 Interactive confirmation prompts and `--stdin`/`--invite-stdin` reads poll raw
 stdin in 100 ms slices under a temporary synchronous handler, so partial lines

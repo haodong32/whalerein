@@ -757,6 +757,7 @@ enum QuestionArgs {
         #[arg(long, value_name = "FILE")]
         input: Option<PathBuf>,
         /// Stable command identity for explicit cancellation and recovery.
+        /// When supplied, recover that command by id before reading the question.
         #[arg(long, value_name = "COMMAND_ID")]
         command_id: Option<String>,
         /// Select the Host for this operation.
@@ -1246,6 +1247,7 @@ pub enum Command {
         phase: Option<String>,
         input: Option<PathBuf>,
         /// Stable command identity for explicit cancellation and recovery.
+        /// When supplied, recover that command by id before reading the question.
         command_id: Option<String>,
     },
 
