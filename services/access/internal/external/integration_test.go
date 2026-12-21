@@ -2,10 +2,12 @@ package external_test
 
 // End-to-end acceptance for external account mode.
 //
-// The test starts the independent account-provider fixture as a real HTTP
-// service, signs an authorization with the fixture's issuer key, and drives
-// stock Access over HTTP. Nothing here imports Access from the fixture: the
-// two sides meet only through the public contract.
+// The fixture signs portable authorizations with the account-provider's own
+// canonical/signer packages, renders Host proofs from the WIRE text without
+// Access helpers, and drives stock Access over HTTP. The real
+// tools/account-provider/cmd/provider HTTP fixture is exercised separately in
+// provider_fixture_integration_test.go. The two sides meet only through the
+// public contract; no provider code imports Access.
 
 import (
 	"context"
@@ -19,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +35,8 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
+	providercanonical "github.com/whalerein/whalerein/tools/account-provider/canonical"
+	providersigner "github.com/whalerein/whalerein/tools/account-provider/signer"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -42,40 +47,28 @@ const (
 	adminToken = "integration-admin"
 )
 
-// issuerKey is one fixture issuer key with its published window.
-type issuerKey struct {
-	id     string
-	public ed25519.PublicKey
-	sign   ed25519.PrivateKey
-	from   time.Time
-	to     time.Time
+// accountProvider is the provider side of the acceptance test: it issues
+// portable authorizations and publishes the verification keys Access pins.
+type accountProvider interface {
+	issue(t *testing.T, auth *whalereinv1.ExternalAuthorization) *whalereinv1.ExternalAuthorization
+	trust(t *testing.T) (external.Trust, ed25519.PublicKey)
 }
 
-func newIssuerKey(t *testing.T) issuerKey {
-	t.Helper()
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return issuerKey{
-		id:     "issuer-1",
-		public: publicKey,
-		sign:   privateKey,
-		from:   time.Unix(0, 0),
-		to:     time.Unix(0, 0).Add(876000 * time.Hour),
-	}
-}
-
-// provider is the independent fixture: it issues authorizations and never
-// shares a package with Access.
+// provider is the in-process independent fixture. It signs with the
+// account-provider's canonical and signer packages and never imports Access's
+// canonical/proof helpers.
 type provider struct {
-	key    issuerKey
+	keys   *providersigner.Set
 	server *httptest.Server
 }
 
 func newProvider(t *testing.T) *provider {
 	t.Helper()
-	p := &provider{key: newIssuerKey(t)}
+	keys, err := providersigner.NewSet(issuerID, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &provider{keys: keys}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -85,20 +78,85 @@ func newProvider(t *testing.T) *provider {
 	return p
 }
 
-// issue mints one portable authorization over the canonical text form.
+// trust exposes the provider-published keys as an Access trust configuration.
+func (p *provider) trust(t *testing.T) (external.Trust, ed25519.PublicKey) {
+	t.Helper()
+	active, err := p.keys.Active(time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := p.keys.VerificationKeys()
+	keys := make([]external.VerificationKey, 0, len(published))
+	for _, entry := range published {
+		id, _ := entry["keyId"].(string)
+		encoded, _ := entry["key"].(string)
+		publicKey, err := base64.RawURLEncoding.DecodeString(encoded)
+		if err != nil || len(publicKey) != ed25519.PublicKeySize {
+			t.Fatalf("provider published an invalid key %q", id)
+		}
+		notBefore, _ := entry["notBefore"].(int64)
+		notAfter, _ := entry["notAfter"].(int64)
+		keys = append(keys, external.VerificationKey{
+			ID:        id,
+			PublicKey: ed25519.PublicKey(publicKey),
+			NotBefore: time.UnixMilli(notBefore),
+			NotAfter:  time.UnixMilli(notAfter),
+		})
+	}
+	return external.Trust{
+		Issuer:          issuerID,
+		ServiceIdentity: serviceURL,
+		Region:          regionID,
+		Keys:            keys,
+	}, active.PublicKey
+}
+
+// issue mints one portable authorization through the provider's own canonical
+// text form and key ring.
 func (p *provider) issue(t *testing.T, auth *whalereinv1.ExternalAuthorization) *whalereinv1.ExternalAuthorization {
 	t.Helper()
+	issuedAt := time.UnixMilli(auth.GetIssuedAtUnixMs()).UTC()
+	if auth.GetIssuedAtUnixMs() == 0 {
+		issuedAt = time.Now().UTC()
+		auth.IssuedAtUnixMs = issuedAt.UnixMilli()
+	}
+	key, err := p.keys.Active(issuedAt)
+	if err != nil {
+		t.Fatalf("provider active key: %v", err)
+	}
+	fields := providercanonical.Fields{
+		AuthVersion:           auth.GetAuthVersion(),
+		AuthorizationID:       auth.GetAuthorizationId(),
+		Issuer:                issuerID,
+		Audience:              serviceURL,
+		Purpose:               auth.GetPurpose(),
+		WorkspaceID:           auth.GetWorkspaceId(),
+		RegionID:              auth.GetRegionId(),
+		OperationID:           auth.GetOperationId(),
+		EnrollmentRevision:    auth.GetEnrollmentRevision(),
+		Precondition:          auth.GetPrecondition(),
+		ExpectedRevision:      auth.GetExpectedRevision(),
+		HostID:                auth.GetHostId(),
+		HostPubkeys:           auth.GetHostPublicKeys(),
+		DeviceID:              auth.GetDeviceId(),
+		DevicePubkeys:         auth.GetDevicePublicKeys(),
+		IssuedAtUnixMS:        auth.GetIssuedAtUnixMs(),
+		ExpiresAtUnixMS:       auth.GetExpiresAtUnixMs(),
+		Nonce:                 auth.GetNonce(),
+		SessionProofPublicKey: auth.GetSessionProofPublicKey(),
+		KeyID:                 key.ID,
+	}
 	auth.Issuer = issuerID
 	auth.Audience = serviceURL
-	auth.KeyId = p.key.id
-	auth.Signature = ed25519.Sign(p.key.sign, []byte(external.CanonicalInput(auth)))
+	auth.KeyId = key.ID
+	auth.Signature = key.Sign(providercanonical.Input(fields))
 	return auth
 }
 
 // harness is stock Access in external mode, over a real database.
 type harness struct {
 	server   *httptest.Server
-	provider *provider
+	provider accountProvider
 	// prepared keeps one signed request per Host so a retry replays the exact
 	// payload instead of generating new keys.
 	prepared     map[string]*whalereinv1.HostEnrollmentRequest
@@ -108,26 +166,16 @@ type harness struct {
 
 func newHarness(t *testing.T) harness {
 	t.Helper()
-	data, _ := storetest.NewSQLite(t)
-	issuer := newIssuerKey(t)
-	provider := newProvider(t)
-	// Access pins the fixture's public key and verifies independently.
-	provider.key = issuer
+	return newHarnessWithProvider(t, newProvider(t))
+}
 
-	trust := external.Trust{
-		Issuer:          issuerID,
-		ServiceIdentity: serviceURL,
-		Region:          regionID,
-		Keys: []external.VerificationKey{{
-			ID:        issuer.id,
-			PublicKey: issuer.public,
-			NotBefore: issuer.from,
-			NotAfter:  issuer.to,
-		}},
-	}
+func newHarnessWithProvider(t *testing.T, provider accountProvider) harness {
+	t.Helper()
+	data, _ := storetest.NewSQLite(t)
+	trust, authorityKey := provider.trust(t)
 	deps := externalDependencies(trust, data, "wss://access.fixture.test:443")
 	deps.NodeID, deps.Incarnation = "node-a", "inc-1"
-	deps.AuthorityPublicKey = issuer.public
+	deps.AuthorityPublicKey = authorityKey
 	deps.HostEnforcer = acceptEnforcer{}
 	service, err := external.New(deps)
 	if err != nil {
@@ -150,7 +198,7 @@ func newHarness(t *testing.T) harness {
 		server: server, provider: provider,
 		prepared:     map[string]*whalereinv1.HostEnrollmentRequest{},
 		signingKeys:  map[string]ed25519.PrivateKey{},
-		authorityKey: issuer.public,
+		authorityKey: authorityKey,
 	}
 }
 
@@ -193,7 +241,7 @@ func (h harness) enroll(t *testing.T, hostID, workspace, operationID string, iss
 		HostPqPublicKey:      noisePublic,
 	}
 	request.ProofSignature = ed25519.Sign(signingPrivate,
-		[]byte(external.ProofInput(authorization, operationID, signingPublic)))
+		[]byte(independentEnrollmentProofInput(authorization, operationID, signingPublic)))
 
 	h.prepared[hostID] = request
 	h.signingKeys[hostID] = signingPrivate
@@ -362,10 +410,37 @@ func (h harness) do(t *testing.T, method, path string, body []byte, headers map[
 	return response.StatusCode, payload
 }
 
+// independentEnrollmentProofInput renders the WIRE enrollment proof text without
+// calling Access's external.ProofInput, so Access's verification catches any
+// host/proof canonical drift.
+func independentEnrollmentProofInput(auth *whalereinv1.ExternalAuthorization, operationID string, hostSigningKey []byte) string {
+	return strings.Join([]string{
+		"whalerein/v1/enrollment",
+		"|" + auth.GetAuthorizationId(),
+		"|" + base64.RawURLEncoding.EncodeToString(auth.GetNonce()),
+		"|" + auth.GetHostId(),
+		"|" + base64.RawURLEncoding.EncodeToString(hostSigningKey),
+		"|" + operationID,
+	}, "")
+}
+
+// independentHostOwnershipProofInput renders the documented host-proof-v1 text
+// without calling Access's external.HostOwnershipProofInput.
+func independentHostOwnershipProofInput(purpose, hostID, subjectID string, issuedAtUnixMs int64, nonce string) string {
+	return strings.Join([]string{
+		"whalerein/v1/host-proof-v1",
+		"|" + purpose,
+		"|" + hostID,
+		"|" + subjectID,
+		"|" + strconv.FormatInt(issuedAtUnixMs, 10),
+		"|" + nonce,
+	}, "\n")
+}
+
 // hostProof signs the documented newline-joined proof text with a Host key.
 func hostProof(t *testing.T, signingKey ed25519.PrivateKey, purpose, hostID, subjectID string, at time.Time, nonce string) external.HostOwnershipProof {
 	t.Helper()
-	signature := ed25519.Sign(signingKey, []byte(external.HostOwnershipProofInput(purpose, hostID, subjectID, at.UnixMilli(), nonce)))
+	signature := ed25519.Sign(signingKey, []byte(independentHostOwnershipProofInput(purpose, hostID, subjectID, at.UnixMilli(), nonce)))
 	return external.HostOwnershipProof{
 		HostID: hostID, IssuedAtUnixMs: at.UnixMilli(), Nonce: nonce,
 		Signature: base64.RawURLEncoding.EncodeToString(signature),
@@ -482,7 +557,7 @@ func TestEnrollmentRejectsAMismatchedApproval(t *testing.T) {
 		HostPqPublicKey:      make([]byte, identity.PQPublicKeySize),
 	}
 	request.ProofSignature = ed25519.Sign(otherPrivate,
-		[]byte(external.ProofInput(authorization, "op-mismatch", other)))
+		[]byte(independentEnrollmentProofInput(authorization, "op-mismatch", other)))
 	body, err := protojson.Marshal(request)
 	if err != nil {
 		t.Fatal(err)
@@ -539,7 +614,7 @@ func TestConflictingPayloadIsRefused(t *testing.T) {
 		HostPqPublicKey:      noise,
 	}
 	changed.ProofSignature = ed25519.Sign(signingPrivate,
-		[]byte(external.ProofInput(authorization, "op-1", signingPublic)))
+		[]byte(independentEnrollmentProofInput(authorization, "op-1", signingPublic)))
 
 	if status, _ := h.post(t, changed); status != http.StatusConflict {
 		t.Fatalf("a changed payload must be refused with 409, got %d", status)

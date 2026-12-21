@@ -196,6 +196,26 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 	if result.GetRelayVersion() != RelayEpoch {
 		return fmt.Errorf("%w: unsupported relay epoch", ErrProtocolVersion)
 	}
+	// A Host reports a channel failure when a retried durable command reaches a
+	// replacement Host connection before the Device channel has been reinstalled,
+	// or when the channel is replaced while a response is opened or sealed.
+	// Either reply says nothing about an earlier attempt that may already have
+	// executed the command, so it must never become a terminal negative
+	// outcome. Keep the row in its bounded retry lifecycle; an unpublished row
+	// exhausts to unknown, while a published row stays received until a later
+	// authenticated result settles it.
+	if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_COMMAND &&
+		!terminalStatus(row.Status) &&
+		hostChannelFailure(result) {
+		if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, s.now(), s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+			return fmt.Errorf("defer command channel failure: %w", markErr)
+		}
+		s.logger.Info("host command channel failure deferred",
+			"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
+			"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID,
+			"code", result.GetErrorCode().String())
+		return nil
+	}
 	// A result carries exactly one representation when a body exists. A
 	// packet-sized terminal result may carry neither when the bulk body could
 	// not be admitted.
@@ -306,6 +326,34 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 			"request", s.masker.Request(row.RequestID))
 	}
 	return nil
+}
+
+// legacyChannelNotInstalledDetail is the human-readable detail a legacy Host
+// returned with status rejected/unauthorized when the Device channel was
+// missing before dispatch. It is rolling compatibility for Hosts that predate
+// the structured channel_replaced code; delete this matcher once the minimum
+// supported Host version always emits channel_replaced.
+const legacyChannelNotInstalledDetail = "channel is not installed"
+
+// hostChannelFailure reports a Host result whose command outcome could not be
+// carried by the Device channel: the channel was missing before dispatch
+// (current Hosts use channel_replaced; legacy Hosts report Unauthorized with
+// the canonical channel-lookup detail), rotated before decryption, or replaced
+// while the response was being sealed after execution. None of these is a
+// command outcome: an earlier ambiguous attempt may still have executed.
+func hostChannelFailure(result *whalereinv1.HostResult) bool {
+	status := result.GetStatus()
+	if status != whalereinv1.OnlineStatus_rejected && status != whalereinv1.OnlineStatus_failed {
+		return false
+	}
+	switch result.GetErrorCode() {
+	case whalereinv1.ErrorCode_channel_replaced:
+		return true
+	case whalereinv1.ErrorCode_unauthorized:
+		return result.GetErrorMessage() == legacyChannelNotInstalledDetail
+	default:
+		return false
+	}
 }
 
 // observeCommand emits one durable-command boundary. The request identity is

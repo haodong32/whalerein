@@ -586,8 +586,11 @@ func (s *Service) validateReference(reference *whalereinv1.PayloadReference, pur
 var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // checkReference proves an opaque reference is readable under the authorized
-// scope. A missing or unreadable object is reported as unavailable; it is
-// never replaced by an inline body Access cannot produce.
+// scope and preserves the payload lifecycle outcome so callers can classify
+// it. An expired, missing or malformed reference is a stable outcome; only a
+// not-ready upload, disabled storage or unclassified backend failure stays
+// retryable unavailable. An opaque reference is never replaced by an inline
+// body Access cannot produce.
 func (s *Service) checkReference(ctx context.Context, reference *whalereinv1.PayloadReference, scope store.PayloadCheckScope) error {
 	if reference == nil {
 		return nil
@@ -596,10 +599,18 @@ func (s *Service) checkReference(ctx context.Context, reference *whalereinv1.Pay
 		return ErrUnavailable
 	}
 	if err := s.payloads.CheckPayload(ctx, reference, scope); err != nil {
-		if errors.Is(err, payload.ErrForbidden) {
+		switch {
+		case errors.Is(err, payload.ErrForbidden):
 			return fmt.Errorf("%w: referenced ciphertext scope is not authorized", ErrForbidden)
+		case errors.Is(err, payload.ErrExpired):
+			return fmt.Errorf("%w: referenced ciphertext has expired", ErrExpired)
+		case errors.Is(err, payload.ErrNotFound):
+			return fmt.Errorf("%w: referenced ciphertext does not exist", ErrNotFound)
+		case errors.Is(err, payload.ErrInvalid):
+			return fmt.Errorf("%w: referenced ciphertext is invalid", ErrInvalidRequest)
+		default:
+			return fmt.Errorf("%w: referenced ciphertext is not readable", ErrUnavailable)
 		}
-		return fmt.Errorf("%w: referenced ciphertext is not readable", ErrUnavailable)
 	}
 	return nil
 }

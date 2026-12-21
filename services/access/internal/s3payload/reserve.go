@@ -85,7 +85,7 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 		s.scheduleCleanup(object.ObjectID)
 		return store.PayloadObject{}, nil, err
 	}
-	object, err = s.store.SetPayloadUploadID(ctx, object.ObjectID, uploadID, s.now().UTC())
+	updated, err := s.store.SetPayloadUploadID(ctx, object.ObjectID, uploadID, s.now().UTC())
 	if err != nil {
 		// The row is durable but the provider identity is not. Abort directly so
 		// no multipart attempt survives; cleanup can still settle the key.
@@ -93,6 +93,7 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 		s.scheduleCleanup(object.ObjectID)
 		return store.PayloadObject{}, nil, fmt.Errorf("%w: upload identity was not recorded", ErrUnavailable)
 	}
+	object = updated
 
 	ttl, err := s.presignTTL(object.ExpiresAt, now)
 	if err != nil {

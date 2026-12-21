@@ -147,10 +147,24 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		Request:   &request,
 	})
 	if err != nil {
-		if errors.Is(err, requests.ErrUnavailable) {
+		// Stable outcomes keep their documented receipt status, invalid input
+		// is a terminal rejected receipt, and everything else is an
+		// infrastructure failure: it must stay retryable instead of collapsing
+		// into a terminal rejected receipt that Core maps to Forbidden.
+		switch {
+		case errors.Is(err, requests.ErrUnavailable):
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, ws.ReplyHint{})
-		} else {
+		case errors.Is(err, requests.ErrNotFound):
+			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound, ws.ReplyHint{})
+		case errors.Is(err, requests.ErrExpired), errors.Is(err, requests.ErrConflict):
+			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyConflict, ws.ReplyHint{})
+		case errors.Is(err, requests.ErrInvalidRequest):
 			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		case errors.Is(err, requests.ErrForbidden):
+			// A stable authority denial is a terminal request refusal.
+			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		default:
+			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, ws.ReplyHint{})
 		}
 		return
 	}

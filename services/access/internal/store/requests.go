@@ -679,6 +679,34 @@ func buildStatusPredicate(transitions map[whalereinv1.OnlineStatus][]whalereinv1
 	return strings.Join(parts, " OR ")
 }
 
+// validTransportPreflight reports whether a TransportPreflight result is one of
+// the Access-local pre-dispatch facts: the outcome is decided before any frame
+// could be published, so a first, never-published attempt may record it as a
+// terminal rejected outcome. The store still degrades such a result to
+// unknown/unavailable when provenance is unknown, the row was published once,
+// or it is not the first forward attempt, because a delivery may already have
+// happened and a later Host result must be able to settle it. `unavailable` is
+// the transient referenced-body check failure: it is still Access-local (no
+// frame was published) and needs the same ambiguity guard, so the same
+// rule applies to it.
+func validTransportPreflight(status whalereinv1.OnlineStatus, code whalereinv1.ErrorCode) bool {
+	if status != whalereinv1.OnlineStatus_rejected {
+		return false
+	}
+	switch code {
+	case whalereinv1.ErrorCode_protocol_version_incompatible,
+		whalereinv1.ErrorCode_payload_too_large,
+		whalereinv1.ErrorCode_expired,
+		whalereinv1.ErrorCode_not_found,
+		whalereinv1.ErrorCode_forbidden,
+		whalereinv1.ErrorCode_invalid_argument,
+		whalereinv1.ErrorCode_unavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // ApplyHostResult conditionally updates the same request row. The WHERE clause
 // encodes exactly the allowed online status transitions.
 func (s *Store) ApplyHostResult(ctx context.Context, update HostResultUpdate) (bool, error) {
@@ -690,8 +718,7 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	if !validStatus(update.Status) {
 		return false, fmt.Errorf("apply host result: invalid status %q", update.Status)
 	}
-	if update.TransportPreflight && (update.Status != whalereinv1.OnlineStatus_rejected ||
-		(update.ErrorCode != whalereinv1.ErrorCode_protocol_version_incompatible && update.ErrorCode != whalereinv1.ErrorCode_payload_too_large)) {
+	if update.TransportPreflight && !validTransportPreflight(update.Status, update.ErrorCode) {
 		return false, errors.New("apply host result: invalid transport preflight")
 	}
 	if update.ResultBody == nil {

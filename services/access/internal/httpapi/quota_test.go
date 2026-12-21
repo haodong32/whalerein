@@ -70,7 +70,11 @@ func TestHostAuthorityReturnsTypedQuotaExhausted(t *testing.T) {
 	}
 }
 
-func TestRelayQuotaRefusesDeviceDataPlaneRequests(t *testing.T) {
+// The relay block is enforced on the Host-authority probe here; WebSocket and
+// request-lane refusals are covered by the ws and requestlane packages. Relay
+// object HTTPS routes are governed by the separate object block, not this
+// relay block (docs/architecture/access.md).
+func TestRelayQuotaRefusesHostAuthorityRequest(t *testing.T) {
 	quota := &fakeQuota{blocked: true, until: time.Now().Add(time.Hour)}
 	fixture := quotaFixture(t, quota)
 	recorder := doQuotaRequest(fixture.server.PublicHandler(), http.MethodGet, "/v1/hosts/h1/authority", "device-token")

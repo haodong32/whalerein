@@ -8,7 +8,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 const (
@@ -35,7 +34,7 @@ func (s *Service) SweepIncompleteUploads(ctx context.Context, now time.Time) (in
 		now = now.UTC()
 	}
 	cutoff := now.Add(-s.config.UploadTimeout)
-	live, err := s.liveUploadIDs(ctx)
+	live, err := s.liveUploadIDs(ctx, now)
 	if err != nil {
 		return 0, err
 	}
@@ -78,19 +77,18 @@ func (s *Service) SweepIncompleteUploads(ctx context.Context, now time.Time) (in
 
 // liveUploadIDs reads the reservations that may still be uploading. Only a
 // reserved, unexpired row protects its provider upload; an expired row is
-// owned by cleanup and is eligible for the age sweep.
-func (s *Service) liveUploadIDs(ctx context.Context) (map[string]bool, error) {
-	rows, err := s.store.S3PendingUploads(ctx, recoverBatch*recoverRounds)
+// owned by cleanup and is eligible for the age sweep. The complete live set is
+// read so a bounded reconciliation page cannot hide an older live upload.
+func (s *Service) liveUploadIDs(ctx context.Context, now time.Time) (map[string]bool, error) {
+	ids, err := s.store.S3LiveUploadIDs(ctx, now)
 	if err != nil {
 		return nil, fmt.Errorf("%w: upload sweep query failed", ErrUnavailable)
 	}
-	now := s.now().UTC()
-	live := make(map[string]bool, len(rows))
-	for _, object := range rows {
-		if object.UploadID == "" || object.State != store.PayloadReserved || !object.ExpiresAt.After(now) {
-			continue
+	live := make(map[string]bool, len(ids))
+	for _, uploadID := range ids {
+		if uploadID != "" {
+			live[uploadID] = true
 		}
-		live[object.UploadID] = true
 	}
 	return live, nil
 }

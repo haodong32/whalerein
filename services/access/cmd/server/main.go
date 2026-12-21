@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -142,6 +143,11 @@ type startupStoreOps struct {
 	migrate func(context.Context, *store.Store) error
 	close   func(*store.Store)
 	cleanup func(context.Context, cleanupStore, time.Duration, time.Duration, time.Duration, *slog.Logger, *diagnostics.Metrics)
+	// wired is a test seam invoked after the shared service context, listeners
+	// and lifecycle wiring exist but before runServices starts serving. It lets
+	// production-wiring tests inspect the actual context and force a serve
+	// error. Production leaves it nil.
+	wired func(serviceCtx context.Context, cancelService context.CancelFunc, publicListener net.Listener)
 }
 
 func defaultStartupStoreOps() startupStoreOps {

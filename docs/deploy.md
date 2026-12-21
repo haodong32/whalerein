@@ -22,6 +22,17 @@ cancelling the WebSocket, forwarder, control and cleanup workers. `runServices` 
 those components a 10 s budget. A clean stop is an exit code of `0` and the
 `access stopped` log record.
 
+The 10 s budget starts when the stop signal is handled and is shared by the
+one-second readiness-drain window, both HTTP server shutdowns and worker
+cancellation. In-flight HTTP requests (including ciphertext uploads and
+fetches) may finish while the budget remains. At budget expiry Access
+force-closes the remaining HTTP connections to abort those requests, cancels
+workers, and exits non-zero with `access stopped with error`; interrupted
+transfers fail and the client retries them, while already-committed durable
+state remains intact. A worker that ignores cancellation cannot extend the
+process past the budget; the shutdown times out with an explicit
+`workers did not stop within the shutdown budget` error instead of hanging.
+
 Docker's default stop timeout is 10 s, which would race the application budget
 and can end in `SIGKILL` (exit code `137`). The Compose service therefore sets:
 

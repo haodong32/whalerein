@@ -1293,6 +1293,12 @@ Host channel was replaced. Read-only waits may establish a fresh channel and
 retry within their original deadline; source unavailability, device revocation,
 explicit cancellation and request expiry retain their own error semantics.
 
+Legacy Hosts that predate `channel_replaced` report the same pre-dispatch
+condition as `rejected`/`unauthorized` with the detail text
+`channel is not installed`. Access matches that exact detail for compatibility
+and treats it as the same deferred channel failure (retry, never terminal),
+while newer Hosts use the structured `channel_replaced` code.
+
 Source failures from an authenticated wait or passive state read are carried
 inside the encrypted response. They retain their source error code and do not
 by themselves revoke the device or authorize a channel-replacement retry. If

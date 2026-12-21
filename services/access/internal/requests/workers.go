@@ -68,12 +68,25 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			}
 			if checkErr != nil {
 				code := whalereinv1.ErrorCode_unavailable
-				if errors.Is(checkErr, ErrForbidden) {
+				switch {
+				case errors.Is(checkErr, ErrForbidden):
 					code = whalereinv1.ErrorCode_forbidden
+				case errors.Is(checkErr, ErrExpired):
+					code = whalereinv1.ErrorCode_expired
+				case errors.Is(checkErr, ErrNotFound):
+					code = whalereinv1.ErrorCode_not_found
+				case errors.Is(checkErr, ErrInvalidRequest):
+					code = whalereinv1.ErrorCode_invalid_argument
 				}
+				// The reference check is an Access-local deterministic fact
+				// decided before any frame could reach the Host, so mark it
+				// as a transport preflight. The store still degrades it to
+				// unknown/unavailable when the row may already have been
+				// published or retried, because only a first, never-published
+				// attempt can claim the request was not executed.
 				if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
 					RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID,
-					Status: whalereinv1.OnlineStatus_rejected, ErrorCode: code,
+					Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code,
 					At: now,
 				}); applyErr != nil {
 					return applyErr
