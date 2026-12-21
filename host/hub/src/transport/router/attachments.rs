@@ -386,7 +386,8 @@ impl HostRouter {
                 AccessError::Transport(_) => UploadFailureReason::Transport,
                 AccessError::Rejected { .. }
                 | AccessError::InvalidBody
-                | AccessError::BodyTooLarge => UploadFailureReason::Rejected,
+                | AccessError::BodyTooLarge
+                | AccessError::BodyMismatch => UploadFailureReason::Rejected,
             });
             (
                 ErrorCode::Unavailable,
@@ -761,6 +762,7 @@ impl HostRouter {
             AccessError::Rejected { .. } => "rejected",
             AccessError::InvalidBody => "invalid body",
             AccessError::BodyTooLarge => "body too large",
+            AccessError::BodyMismatch => "body mismatch",
         }
     }
 

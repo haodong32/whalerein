@@ -800,6 +800,45 @@ fn plan_value(
     })
 }
 
+/// Serve one S3 plan exchange: the first connection answers the plan that
+/// matches `reference`, the second answers the provider object with
+/// `provider_body` and its real content length.
+async fn serve_plan_exchange(
+    reference: &whalerein_proto::PayloadReference,
+    provider_body: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = plan_value(address, reference, &[]).to_string();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut read = 0;
+            loop {
+                let count = stream.read(&mut buffer[read..]).await.unwrap();
+                read += count;
+                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let (content_type, body) = if index == 0 {
+                ("application/json", plan.clone().into_bytes())
+            } else {
+                ("application/octet-stream", provider_body.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    (format!("http://{address}"), server)
+}
+
 #[tokio::test]
 async fn s3_download_plan_is_followed_and_ciphertext_verified() {
     let payload = b"s3-plan-ciphertext".to_vec();
@@ -892,40 +931,55 @@ async fn download_plan_must_match_the_reference_before_contacting_the_provider()
 async fn s3_download_plan_provider_bytes_are_digest_checked() {
     let payload = b"expected-ciphertext".to_vec();
     let reference = download_reference(&payload, "access-node-1");
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let plan = plan_value(address, &reference, &[]).to_string();
-    let server = tokio::spawn(async move {
-        for index in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 64 * 1024];
-            let mut read = 0;
-            loop {
-                let count = stream.read(&mut buffer[read..]).await.unwrap();
-                read += count;
-                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
-                    break;
-                }
-            }
-            let (content_type, body) = if index == 0 {
-                ("application/json", plan.clone().into_bytes())
-            } else {
-                ("application/octet-stream", b"tampered-ciphertext".to_vec())
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            stream.write_all(&body).await.unwrap();
-            stream.shutdown().await.unwrap();
-        }
-    });
-    let error = AccessClient::new(format!("http://{address}"))
+    // Same length, different bytes: only the digest can reject this body.
+    let tampered = vec![b'x'; payload.len()];
+    let (url, server) = serve_plan_exchange(&reference, tampered).await;
+    let error = AccessClient::new(url)
         .fetch_relay_object(&reference, &HostIdentity::generate())
         .await
         .unwrap_err();
-    assert!(matches!(error, AccessError::InvalidBody), "error = {error}");
+    assert!(
+        matches!(error, AccessError::BodyMismatch),
+        "error = {error}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("server completes")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn s3_download_plan_provider_over_length_body_is_too_large() {
+    let payload = b"01234567".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let (url, server) = serve_plan_exchange(&reference, b"0123456789".to_vec()).await;
+    let error = AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::BodyTooLarge),
+        "error = {error}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("server completes")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn s3_download_plan_provider_short_body_is_a_body_mismatch() {
+    let payload = b"0123456789abcdef".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let (url, server) = serve_plan_exchange(&reference, b"0123456789".to_vec()).await;
+    let error = AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::BodyMismatch),
+        "error = {error}"
+    );
     tokio::time::timeout(std::time::Duration::from_secs(2), server)
         .await
         .expect("server completes")

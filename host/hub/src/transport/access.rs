@@ -44,6 +44,8 @@ pub enum AccessError {
     InvalidBody,
     #[error("access returned a body larger than the permitted limit")]
     BodyTooLarge,
+    #[error("access returned a body that does not match its expected length or digest")]
+    BodyMismatch,
 }
 
 /// Classification of one provider-backed attachment verify.
@@ -1171,21 +1173,34 @@ impl AccessClient {
                 status: response.status().as_u16(),
             });
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length != reference.ciphertext_bytes)
-        {
-            return Err(AccessError::InvalidBody);
+        // The provider body must be exactly the length the plan promised and
+        // the reference authorized. An over-long body is the same terminal
+        // size overflow as the raw-stream path; a short body or a digest
+        // disagreement is an integrity mismatch. Keep the two classes apart so
+        // the router can classify both like the raw-stream path instead of
+        // reporting a plan that validated as unavailable.
+        if let Some(length) = response.content_length() {
+            if length > reference.ciphertext_bytes {
+                return Err(AccessError::BodyTooLarge);
+            }
+            if length != reference.ciphertext_bytes {
+                return Err(AccessError::BodyMismatch);
+            }
         }
         let limit =
             usize::try_from(reference.ciphertext_bytes).map_err(|_| AccessError::InvalidBody)?;
-        let bytes = read_bounded_response(response, limit).await?;
+        let bytes = read_bounded_response(response, limit)
+            .await
+            .map_err(|error| match error {
+                AccessError::InvalidBody => AccessError::BodyTooLarge,
+                other => other,
+            })?;
         if bytes.len() as u64 != reference.ciphertext_bytes {
-            return Err(AccessError::InvalidBody);
+            return Err(AccessError::BodyMismatch);
         }
         use sha2::Digest as _;
         if sha2::Sha256::digest(&bytes).as_slice() != reference.sha256.as_slice() {
-            return Err(AccessError::InvalidBody);
+            return Err(AccessError::BodyMismatch);
         }
         Ok(bytes)
     }

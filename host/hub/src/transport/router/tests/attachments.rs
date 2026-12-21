@@ -3763,3 +3763,167 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
         "an opened-size fallback matches the equivalent byte-bearing identity"
     );
 }
+
+fn plan_reference(payload: &[u8]) -> whalerein_proto::PayloadReference {
+    use sha2::{Digest as _, Sha256};
+    whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        owner_node_id: "access-node-1".into(),
+        ciphertext_bytes: payload.len() as u64,
+        sha256: Sha256::digest(payload).to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        purpose: whalerein_proto::PayloadPurpose::Request as i32,
+    }
+}
+
+/// Serve one S3 plan exchange: the object route answers with a plan that
+/// matches `plan_payload`, and the provider route answers `provider_body` with
+/// its real content length.
+async fn serve_plan_then_provider_body(
+    plan_payload: &[u8],
+    provider_body: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = serde_json::json!({
+        "url": format!("http://{address}/provider/object"),
+        "headers": [],
+        "expiresAtUnixMs": (crate::util::now_unix_ms() + 60_000).to_string(),
+        "ciphertextBytes": plan_payload.len().to_string(),
+        "sha256": base64::engine::general_purpose::STANDARD.encode(Sha256::digest(plan_payload)),
+        "ownerNodeId": "access-node-1",
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let mut read = 0;
+            loop {
+                let count = stream.read(&mut buffer[read..]).await.unwrap();
+                read += count;
+                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let (content_type, body) = if index == 0 {
+                ("application/json", plan.clone().into_bytes())
+            } else {
+                ("application/octet-stream", provider_body.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    (format!("http://{address}"), server)
+}
+
+fn referenced_body_request(
+    device: &super::Device,
+    request_id: &str,
+    reference: whalerein_proto::PayloadReference,
+) -> HostRequest {
+    let mut request = request(request_id, RequestKind::Query, device, Vec::new());
+    request.body_reference = Some(reference);
+    request
+}
+
+/// A referenced body that disagrees with its declared length or digest must
+/// classify as `InvalidArgument` whichever representation Access chose: the
+/// S3 download plan is not allowed to surface an integrity failure as an
+/// unavailable body while the raw stream reports an invalid argument.
+#[tokio::test]
+async fn referenced_download_plan_integrity_failures_are_invalid_argument() {
+    let (_hub, router, device) = fixture().await;
+
+    // Provider body longer than the planned and declared length.
+    let payload = b"01234567".to_vec();
+    let (url, server) = serve_plan_then_provider_body(&payload, b"0123456789".to_vec()).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-plan-overlength",
+            plan_reference(&payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "an over-length download-plan body is an invalid argument"
+    );
+    server.await.unwrap();
+
+    // Same length, wrong digest.
+    let payload = b"expected-ciphertext".to_vec();
+    let tampered = vec![b'x'; payload.len()];
+    let (url, server) = serve_plan_then_provider_body(&payload, tampered).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-plan-digest",
+            plan_reference(&payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "a digest-mismatched download-plan body is an invalid argument"
+    );
+    server.await.unwrap();
+
+    // Provider body shorter than the planned and declared length.
+    let payload = b"0123456789abcdef".to_vec();
+    let (url, server) = serve_plan_then_provider_body(&payload, b"0123456789".to_vec()).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-plan-short",
+            plan_reference(&payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "a length-mismatched download-plan body is an invalid argument"
+    );
+    server.await.unwrap();
+
+    // The raw-stream equivalent keeps the same classification.
+    let (url, server) = serve_relay_bytes(vec![9u8; 10]).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ciphertext_bytes: 8,
+        ..Default::default()
+    };
+    reference.sha256 = vec![0u8; 32];
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-raw-overlength",
+            reference,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "a raw-stream over-length body is an invalid argument"
+    );
+    server.await.unwrap();
+}

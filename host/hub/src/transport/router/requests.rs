@@ -290,10 +290,12 @@ impl HostRouter {
             };
             body = match access.fetch_relay_object(reference, &self.identity).await {
                 Ok(bytes) => bytes,
+                // Every referenced-body integrity failure shares the raw-stream
+                // classification: an over-long body, a length or digest
+                // mismatch reported by an S3 download plan, or a plan that
+                // contradicts the reference is a terminal invalid argument,
+                // not a transient unavailability.
                 Err(AccessError::BodyTooLarge) => {
-                    // A declared length overflow is the same terminal length
-                    // mismatch as before; a legacy zero-length reference that
-                    // exceeds the Host cap is likewise an invalid argument.
                     let message = if reference.ciphertext_bytes == 0 {
                         "referenced body exceeds the Host limit"
                     } else {
@@ -305,6 +307,22 @@ impl HostRouter {
                         ErrorCode::InvalidArgument,
                         message,
                     );
+                }
+                Err(AccessError::BodyMismatch) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "referenced body length or digest mismatch",
+                    )
+                }
+                Err(AccessError::InvalidBody) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "referenced body or download plan is invalid",
+                    )
                 }
                 Err(_) => {
                     return self.reply(
@@ -570,6 +588,7 @@ impl HostRouter {
                             AccessError::Transport(_) => "transport".to_string(),
                             AccessError::InvalidBody => "invalid_body".to_string(),
                             AccessError::BodyTooLarge => "body_too_large".to_string(),
+                            AccessError::BodyMismatch => "body_mismatch".to_string(),
                         };
                         crate::observe::logging::warn(
                             crate::observe::logging::LogFields::new(
