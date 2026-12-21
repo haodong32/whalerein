@@ -150,6 +150,16 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 			"the fixture cannot sign as another issuer; use its own keys")
 		return
 	}
+	hostKeys, err := decodeKeys(request.HostPubkeys)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "malformed hostPubkeys")
+		return
+	}
+	deviceKeys, err := decodeKeys(request.DevicePubkeys)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "malformed devicePubkeys")
+		return
+	}
 
 	now := p.now()
 	issuedAt := now.UnixMilli()
@@ -178,15 +188,15 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 		Precondition:       request.Precondition,
 		ExpectedRevision:   request.ExpectedRevision,
 		HostID:             request.HostID,
-		HostPubkeys:        decodeKeys(request.HostPubkeys),
+		HostPubkeys:        hostKeys,
 		DeviceID:           request.DeviceID,
-		DevicePubkeys:      decodeKeys(request.DevicePubkeys),
+		DevicePubkeys:      deviceKeys,
 		IssuedAtUnixMS:     issuedAt,
 		ExpiresAtUnixMS:    expiresAt,
 		Nonce:              nonce,
 	}
 	if request.SessionProofPublicKey != "" {
-		proofKey, err := base64.RawURLEncoding.DecodeString(request.SessionProofPublicKey)
+		proofKey, err := base64.RawURLEncoding.Strict().DecodeString(request.SessionProofPublicKey)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "malformed sessionProofPublicKey")
 			return
@@ -215,9 +225,9 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 			"precondition":          fields.Precondition,
 			"expectedRevision":      fields.ExpectedRevision,
 			"hostId":                fields.HostID,
-			"hostPubkeys":           request.HostPubkeys,
+			"hostPubkeys":           encodeKeys(fields.HostPubkeys),
 			"deviceId":              fields.DeviceID,
-			"devicePubkeys":         request.DevicePubkeys,
+			"devicePubkeys":         encodeKeys(fields.DevicePubkeys),
 			"issuedAtUnixMs":        fields.IssuedAtUnixMS,
 			"expiresAtUnixMs":       fields.ExpiresAtUnixMS,
 			"nonce":                 base64.RawURLEncoding.EncodeToString(nonce),
@@ -229,16 +239,30 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func decodeKeys(values []string) [][]byte {
+func decodeKeys(values []string) ([][]byte, error) {
+	if values == nil {
+		return nil, nil
+	}
 	keys := make([][]byte, 0, len(values))
-	for _, value := range values {
-		decoded, err := base64.RawURLEncoding.DecodeString(value)
+	for index, value := range values {
+		decoded, err := base64.RawURLEncoding.Strict().DecodeString(value)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("key %d is not unpadded base64url: %w", index, err)
 		}
 		keys = append(keys, decoded)
 	}
-	return keys
+	return keys, nil
+}
+
+func encodeKeys(keys [][]byte) []string {
+	if keys == nil {
+		return nil
+	}
+	values := make([]string, 0, len(keys))
+	for _, key := range keys {
+		values = append(values, base64.RawURLEncoding.EncodeToString(key))
+	}
+	return values
 }
 
 func randomHex(bytes int) string {

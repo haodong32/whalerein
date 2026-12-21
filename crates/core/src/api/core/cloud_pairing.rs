@@ -408,10 +408,19 @@ impl Core {
                 },
             )
             .await?;
-        if outcome.operation_id != operation_id {
+        if outcome.operation_id.is_empty() {
             return Err(CoreError::Security(
-                "Cloud revocation scope mismatch".into(),
+                "Cloud revocation operation identity is missing".into(),
             ));
+        }
+        if outcome.operation_id != operation_id {
+            // Host/Device revocation is target-idempotent in Cloud: an accepted
+            // revocation row keeps the operation id recorded first, which may
+            // belong to another profile or to an operator. The response is
+            // bound to the authenticated Host/Device path; adopt that durable
+            // identity so this profile's retries send the same key instead of
+            // treating the already-committed revocation as a scope violation.
+            self.save_cloud_pairing(&key, &outcome.operation_id)?;
         }
         // Access is the enforcement authority. Completion does not discard
         // unrelated Host pins or the local Device and operation history.
@@ -560,15 +569,30 @@ impl Core {
         } else {
             self.access_client().await?
         };
-        let hosts = self
-            .settle(access.list_hosts().await.map_err(CoreError::from))
+        let (hosts, complete) = self
+            .settle(access.inspect_hosts().await.map_err(CoreError::from))
             .await?;
-        let host = hosts
-            .into_iter()
-            .find(|host| host.host_id == host_id)
-            .ok_or_else(|| {
-                CoreError::Unavailable("the existing Host grant is unconfirmed".into())
-            })?;
+        // Check the returned page before the truncation flag: a Host that is
+        // present there is proven reusable even when Access truncated the
+        // directory past its page limit.
+        let Some(host) = hosts.into_iter().find(|host| host.host_id == host_id) else {
+            // Access truncates the directory at its page limit. A partial
+            // listing cannot prove the grant is gone, so report a retryable
+            // outage instead of starting a fresh pairing over a still-valid
+            // grant.
+            if !complete {
+                return Err(CoreError::Unavailable(
+                    "the Host grant listing is incomplete; retry".into(),
+                ));
+            }
+            // A complete listing without the pin has no grant left to reuse;
+            // for example, client-key rotation revokes every Host grant while
+            // leaving the local profile in place. Report that as "nothing to
+            // reuse" so `connect_cloud` can start a fresh pairing and receipt
+            // verification maps the stale receipt to `Revoked`, instead of
+            // treating absence as a retryable outage that blocks re-pairing.
+            return Ok(None);
+        };
         if !crate::pairing::fingerprints_match(pin, &host.fingerprint) {
             return Err(CoreError::Security("Host fingerprint changed".into()));
         }
@@ -812,14 +836,24 @@ impl Core {
                 Err(CoreError::PairingFenced)
             }
             CloudPairingState::Ready => {
-                let hosts = access.list_hosts().await?;
-                if !hosts.iter().any(|host| {
-                    host.host_id == operation.host
-                        && crate::pairing::fingerprints_match(
-                            &host.fingerprint,
-                            &route.host_fingerprint,
-                        )
-                }) {
+                let (hosts, complete) = access.inspect_hosts().await?;
+                // The recovered Host may simply be past Access's listing limit,
+                // so a Host present in the returned page is confirmed even when
+                // the listing was truncated.
+                let Some(host) = hosts.iter().find(|host| host.host_id == operation.host) else {
+                    if !complete {
+                        // A truncated listing cannot prove the recovered grant
+                        // is gone: keep recovery retryable instead of mapping a
+                        // legitimate receipt to a security failure.
+                        return Err(CoreError::Unavailable(
+                            "the Host grant listing is incomplete; retry".into(),
+                        ));
+                    }
+                    return Err(CoreError::Security(
+                        "Recovered Host grant identity could not be confirmed".into(),
+                    ));
+                };
+                if !crate::pairing::fingerprints_match(&host.fingerprint, &route.host_fingerprint) {
                     return Err(CoreError::Security(
                         "Recovered Host grant identity could not be confirmed".into(),
                     ));

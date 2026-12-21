@@ -165,7 +165,12 @@
                 />
                 {#if relayError}<small id="relay-error" role="alert">{relayError}</small>{/if}
               </div>
-              <Button size="sm" variant="secondary" type="submit" disabled={busy || !dirty}>
+              <Button
+                size="sm"
+                variant="secondary"
+                type="submit"
+                disabled={busy || (!dirty && !settings.error)}
+              >
                 Apply
               </Button>
             </form>

@@ -28,6 +28,7 @@
   let owner = $state<OwnerSnapshot | null>(null);
   let controls = $state<SourceControl[]>([]);
   let error = $state('');
+  let agentsLoadError = $state('');
   let accountBusy = $state(false);
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
@@ -98,18 +99,30 @@
           refreshing
         )
           return;
+        const loadError =
+          runtime.status === 'rejected'
+            ? safeDetail(runtime.reason)
+            : sources.status === 'rejected'
+              ? safeDetail(sources.reason)
+              : '';
         if (runtime.status === 'fulfilled') snapshot = runtime.value;
-        if (sources.status !== 'fulfilled') return;
-        controls = sources.value;
-        if (
-          codexWaiting &&
-          codexSetup &&
-          controls.some(
-            (source) =>
-              source.id === codexSetup?.id && (source.status === 'off' || source.status === 'ready')
+        if (sources.status === 'fulfilled') {
+          controls = sources.value;
+          if (
+            codexWaiting &&
+            codexSetup &&
+            controls.some(
+              (source) =>
+                source.id === codexSetup?.id &&
+                (source.status === 'off' || source.status === 'ready')
+            )
           )
-        )
-          void connectCodex(codexSetup.id);
+            void connectCodex(codexSetup.id);
+        }
+        // Surface an initial/background read failure without replacing the
+        // account and relay shell that loaded independently. A successful
+        // read clears the stale error; periodic refresh and Retry both retry.
+        agentsLoadError = loadError;
       }
     );
     await accountRead;
@@ -475,6 +488,19 @@
               ? 'Sign in again to change which agents are shared.'
               : 'Sign in to change which agents are shared.'}
           </p>
+        {/if}
+        {#if agentsLoadError && !settings.error}
+          <Notice tone="danger" live>
+            <p>{agentsLoadError}</p>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={refreshing}
+              onclick={() => void refresh()}
+            >
+              Retry
+            </Button>
+          </Notice>
         {/if}
         {#if agents.length === 0}
           <div class="inset-group inset-row">

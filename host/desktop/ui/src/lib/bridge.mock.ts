@@ -23,6 +23,7 @@ import type {
 import {
   RESTART_DETAIL,
   SCENARIOS,
+  STARTUP_FAILURE_DETAIL,
   demoAgents,
   demoStudio,
   initialCloud,
@@ -55,6 +56,7 @@ interface HubMockControl {
   setCodexSocketReady(ready?: boolean): void;
   setDshControlOffline(): void;
   setDiscoveryFailure(enabled: boolean): void;
+  setRuntimeSnapshotFailure(enabled: boolean): void;
   setExternalPresence(agent: boolean, device: boolean): void;
   /**
    * Hold the next source reads open while capturing their response at request
@@ -116,6 +118,7 @@ export function createMockBridge(): HubBridge {
   let agents = demoAgents(scenario);
   let cloud = initialCloud(scenario);
   let recentErrors = initialRecentErrors(scenario);
+  let runtimeFailure = scenario === 'runtime-error';
   let pairingState: PairingState = 'waiting';
   let pairingDetail: string | null = null;
   let activePairing = false;
@@ -144,7 +147,7 @@ export function createMockBridge(): HubBridge {
   }
   let sourceHoldRemaining = 0;
   let sourceHoldDelayMs = 0;
-  let discoveryFailure = false;
+  let discoveryFailure = scenario === 'discovery-error';
   const holds: Record<
     BridgeHoldKind,
     { pending: BridgeHold | null; release: (() => void) | null }
@@ -258,6 +261,10 @@ export function createMockBridge(): HubBridge {
     }
   }
 
+  function ensureRuntimeAvailable() {
+    if (scenario === 'startup-error') throw new HubBridgeError(STARTUP_FAILURE_DETAIL);
+  }
+
   function controlsWire() {
     return agents
       .filter((agent) => !agent.snapshotOnly)
@@ -344,10 +351,13 @@ export function createMockBridge(): HubBridge {
   const bridge: HubBridge = {
     async runtimeSnapshot() {
       record('runtime_snapshot');
+      ensureRuntimeAvailable();
+      if (runtimeFailure) throw new HubBridgeError('Runtime snapshot unavailable.');
       return respondWithSource(() => projectRuntimeSnapshot(snapshotWire()));
     },
     async ownerSnapshot() {
       record('owner_snapshot');
+      ensureRuntimeAvailable();
       ensureNetwork();
       const response = projectOwnerSnapshot({
         clients,
@@ -399,6 +409,7 @@ export function createMockBridge(): HubBridge {
     },
     async diagnosticsEndpoint() {
       record('diagnostics_endpoint');
+      ensureRuntimeAvailable();
       await wait();
       ensureNetwork();
       return projectDiagnosticsEndpoint({
@@ -500,6 +511,7 @@ export function createMockBridge(): HubBridge {
     },
     async listSources() {
       record('list_sources');
+      ensureRuntimeAvailable();
       if (discoveryFailure) throw new HubBridgeError('Agent discovery failed');
       return respondWithSource(() => cloneControls());
     },
@@ -721,6 +733,9 @@ export function createMockBridge(): HubBridge {
     },
     setDiscoveryFailure(enabled) {
       discoveryFailure = enabled;
+    },
+    setRuntimeSnapshotFailure(enabled) {
+      runtimeFailure = enabled;
     },
     setExternalPresence(agent, device) {
       agents = agents.filter((entry) => entry.id !== 'external-agent');

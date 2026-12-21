@@ -122,6 +122,14 @@ pub struct SyntheticInstanceSpec {
     pub wait_state: Option<crate::WaitState>,
     #[cfg(test)]
     pub wait_error: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub attach_error: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub approval_list_error: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub attachment_open_error: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub attachment_pull_error_fn: Option<fn() -> AdapterError>,
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
@@ -160,6 +168,14 @@ impl SyntheticInstanceSpec {
             wait_state: None,
             #[cfg(test)]
             wait_error: None,
+            #[cfg(test)]
+            attach_error: None,
+            #[cfg(test)]
+            approval_list_error: None,
+            #[cfg(test)]
+            attachment_open_error: None,
+            #[cfg(test)]
+            attachment_pull_error_fn: None,
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
@@ -297,6 +313,30 @@ impl SyntheticInstanceSpec {
 
     pub fn with_approval(mut self, request: ApprovalRequest) -> Self {
         self.approvals.push(request);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_attach_error(mut self, error: fn() -> AdapterError) -> Self {
+        self.attach_error = Some(error);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_approval_list_error(mut self, error: fn() -> AdapterError) -> Self {
+        self.approval_list_error = Some(error);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_attachment_open_error(mut self, error: fn() -> AdapterError) -> Self {
+        self.attachment_open_error = Some(error);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_attachment_pull_error_fn(mut self, error: fn() -> AdapterError) -> Self {
+        self.attachment_pull_error_fn = Some(error);
         self
     }
 
@@ -625,6 +665,13 @@ impl AgentAdapter for SyntheticAdapter {
     }
 
     async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = self
+            .runtime_for_fingerprint(&candidate.endpoint.fingerprint)
+            .and_then(|runtime| runtime.spec.attach_error)
+        {
+            return Err(error());
+        }
         let runtime = self
             .runtime_for_fingerprint(&candidate.endpoint.fingerprint)
             .ok_or_else(|| AdapterError::AttachmentRejected("unknown synthetic endpoint".into()))?;
@@ -935,6 +982,10 @@ impl AgentConnection for SyntheticConnection {
         &self,
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = self.runtime.spec.approval_list_error {
+            return Err(error());
+        }
         Ok(self.runtime.spec.approvals.clone())
     }
 
@@ -1183,6 +1234,10 @@ impl AgentConnection for SyntheticConnection {
         self.runtime
             .attachment_open_count
             .fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(error) = self.runtime.spec.attachment_open_error {
+            return Err(error());
+        }
         let attachment = self
             .runtime
             .spec
@@ -1206,6 +1261,10 @@ impl AgentConnection for SyntheticConnection {
         offset: u64,
         max_bytes: u32,
     ) -> Result<crate::SourceAttachmentChunk, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = self.runtime.spec.attachment_pull_error_fn {
+            return Err(error());
+        }
         use sha2::{Digest, Sha256};
         self.runtime
             .max_pull_bytes

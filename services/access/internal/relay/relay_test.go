@@ -669,6 +669,33 @@ func TestDeleteIsScopedAndIdempotent(t *testing.T) {
 	}
 }
 
+// Delete is documented as idempotent for the same authorized scope. An expired
+// row is already terminal, so cancelling it must be a no-op success while a
+// read of the same reference still reports expiry.
+func TestDeleteOfExpiredObjectIsIdempotent(t *testing.T) {
+	service, authority, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	object := testObject()
+	object.ExpiresAt = testNow.Add(-time.Second)
+	metadata.objects[object.ObjectID] = object
+	payloads.object = object
+	authority.identity = auth.Identity{DeviceID: "device-1", SessionID: "session-1"}
+	request := ObjectRequest{ObjectID: object.ObjectID, RelayVersion: Epoch, BearerToken: "device-token"}
+
+	if _, err := service.Fetch(context.Background(), request); !errors.Is(err, ErrExpired) {
+		t.Fatalf("fetch expired = %v, want expired", err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		result, err := service.Delete(context.Background(), request)
+		if err != nil || result.Cancelled {
+			t.Fatalf("expired delete %d = %+v %v, want an idempotent no-op", attempt, result, err)
+		}
+	}
+	if payloads.cancelled != 2 {
+		t.Fatalf("backend cancels = %d, want cleanup scheduled both times", payloads.cancelled)
+	}
+}
+
 func TestDeleteHostAuthorityAndWrongOwner(t *testing.T) {
 	service, authority, metadata, payloads := newTestService(t, true)
 	metadata.grant = testGrant()

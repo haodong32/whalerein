@@ -168,7 +168,7 @@ fn protected_ranges(body: &str) -> Vec<Range<usize>> {
             .find('\n')
             .map_or(body.len(), |offset| cursor + offset);
         let line = &body[cursor..end];
-        if blocks.line_is_code(line, true) {
+        if blocks.line_is_details_protected(line) {
             if code_start.is_none() {
                 code_start = Some(cursor);
             }
@@ -353,6 +353,54 @@ mod tests {
     fn unclosed_details_is_not_extracted() {
         assert!(extract("<details>never closed", 0).is_none());
         assert!(extract("not details", 0).is_none());
+    }
+
+    #[test]
+    fn raw_text_html_tags_are_not_details_structure() {
+        for (source, expected_body) in [
+            (
+                "<details><summary>S</summary>\n<pre>\n</details>\n</pre>\n</details>\n",
+                "<pre>\n</details>\n</pre>",
+            ),
+            (
+                "<details><summary>S</summary>\n<script>\nconst markup = \"</details>\";\n</script>\n</details>\n",
+                "<script>\nconst markup = \"</details>\";\n</script>",
+            ),
+            (
+                "<details><summary>S</summary>\n<!-- </details> -->\n</details>\n",
+                "<!-- </details> -->",
+            ),
+            (
+                "<details><summary>S</summary>\n<style>\n</details>\n</style>\n</details>\n",
+                "<style>\n</details>\n</style>",
+            ),
+            (
+                "<details><summary>S</summary>\n<textarea>\n</details>\n</textarea>\n</details>\n",
+                "<textarea>\n</details>\n</textarea>",
+            ),
+            (
+                "<details><summary>S</summary>\n<?xml version=\"1.0\"\n</details>\n?>\n</details>\n",
+                "<?xml version=\"1.0\"\n</details>\n?>",
+            ),
+            (
+                "<details><summary>S</summary>\n<!DOCTYPE html\n</details>\n>\n</details>\n",
+                "<!DOCTYPE html\n</details>\n>",
+            ),
+            (
+                "<details><summary>S</summary>\n<![CDATA[ </details> ]]>\n</details>\n",
+                "<![CDATA[ </details> ]]>",
+            ),
+        ] {
+            let (end, fragment) =
+                extract(source, 0).unwrap_or_else(|| panic!("expected details for {source:?}"));
+            assert_eq!(
+                &source[end..],
+                "\n",
+                "outer region must end after the matching closing tag for {source:?}"
+            );
+            assert_eq!(fragment.summary, "S", "summary for {source:?}");
+            assert_eq!(fragment.body, expected_body, "body for {source:?}");
+        }
     }
 
     #[test]

@@ -13,6 +13,27 @@ use crate::http_url::encoded_endpoint;
 /// attachment object, not one transfer part; the string must not change.
 const ATTACHMENT_OBJECT_PURPOSE: &str = "PAYLOAD_PURPOSE_ATTACHMENT_PART";
 
+/// Bounds for one S3 download plan returned instead of a ciphertext stream.
+const MAX_PLAN_JSON_BYTES: usize = 64 * 1024;
+const MAX_PLAN_URL_BYTES: usize = 8 * 1024;
+const MAX_PLAN_HEADERS: usize = 32;
+const MAX_PLAN_HEADER_VALUE_BYTES: usize = 8 * 1024;
+const PLAN_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Documented fallback bound for a legacy referenced body that omits
+/// `ciphertext_bytes`. It matches the default Access `max_object_bytes` and the
+/// Host-advertised default transport envelope (16 MiB). Current Core always
+/// carries the exact reserved ciphertext length in the reference.
+pub(crate) const MAX_LEGACY_REFERENCED_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Bound on one Host control-plane call to Access (reserve, finish, verify,
+/// delete, fence or plan fetch). A black-holed Access must surface a bounded
+/// transport error instead of hanging attachment opens or maintenance forever.
+const ACCESS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bound on one provider part PUT or raw ciphertext transfer. It matches the
+/// documented Host `upload_timeout` (2 min in `docs/deploy.md`) and the
+/// `transferTimeoutMs` transport-profile value (120000 ms), so a stalled
+/// provider cannot hold an upload open past the documented budget.
+const ACCESS_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[derive(Debug, thiserror::Error)]
 pub enum AccessError {
     #[error("access request failed: {0}")]
@@ -21,6 +42,10 @@ pub enum AccessError {
     Rejected { status: u16 },
     #[error("access returned an invalid body")]
     InvalidBody,
+    #[error("access returned a body larger than the permitted limit")]
+    BodyTooLarge,
+    #[error("access returned a body that does not match its expected length or digest")]
+    BodyMismatch,
 }
 
 /// Classification of one provider-backed attachment verify.
@@ -59,12 +84,21 @@ pub struct AccessClient {
     base_url: String,
     http: reqwest::Client,
     provider_http: reqwest::Client,
+    request_timeout: std::time::Duration,
+    transfer_timeout: std::time::Duration,
+    plan_fetch_timeout: std::time::Duration,
 }
 
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+}
+
+fn json_i64(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
 }
 
 impl AccessClient {
@@ -80,7 +114,27 @@ impl AccessClient {
                 .use_preconfigured_tls(super::ws::provider_tls(roots))
                 .build()
                 .expect("valid provider TLS client configuration"),
+            request_timeout: ACCESS_REQUEST_TIMEOUT,
+            transfer_timeout: ACCESS_TRANSFER_TIMEOUT,
+            plan_fetch_timeout: PLAN_FETCH_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(
+        mut self,
+        request: std::time::Duration,
+        transfer: std::time::Duration,
+    ) -> Self {
+        self.request_timeout = request;
+        self.transfer_timeout = transfer;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_plan_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.plan_fetch_timeout = timeout;
+        self
     }
 
     pub(super) async fn revoke_device(
@@ -138,7 +192,8 @@ impl AccessClient {
             .http
             .post(format!("{}/v1/pairing/invitations", self.base_url))
             .header("content-type", "application/json")
-            .header("accept", "application/json");
+            .header("accept", "application/json")
+            .timeout(self.request_timeout);
         let response = request
             .json(&body)
             .send()
@@ -259,17 +314,28 @@ impl AccessClient {
                 .post(format!("{}/v1/relay/objects", self.base_url))
                 .header("content-type", "application/json")
                 .header("WhaleRein-Attachment-Scope", session_id)
+                .timeout(self.request_timeout)
                 .json(&reserve(reserve_at, &intents)),
         )
         .send()
         .await
         .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if !response.status().is_success() {
+        if !intents.is_empty()
+            && matches!(
+                response.status(),
+                reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
+            )
+        {
+            // access-http rejects the S3-only manifest with a contract/backend
+            // conflict or invalid argument; retry once without it. Any other
+            // refusal is authoritative and must not be replaced by a manifest-
+            // less retry (which an S3 deployment always rejects).
             response = with_trace(
                 self.http
                     .post(format!("{}/v1/relay/objects", self.base_url))
                     .header("content-type", "application/json")
                     .header("WhaleRein-Attachment-Scope", session_id)
+                    .timeout(self.request_timeout)
                     .json(&reserve(reserve_at, &[])),
             )
             .send()
@@ -319,7 +385,7 @@ impl AccessClient {
                     .get("url")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(AccessError::InvalidBody)?;
-                let mut request = self.provider_http.put(url);
+                let mut request = self.provider_http.put(url).timeout(self.transfer_timeout);
                 if let Some(headers) = grant.get("headers").and_then(serde_json::Value::as_array) {
                     for header in headers {
                         let name = header
@@ -395,6 +461,7 @@ impl AccessClient {
                 .header("WhaleRein-Host-Signature", signature)
                 .header("WhaleRein-Host-Id", host_id)
                 .header("WhaleRein-Device-Id", device_id)
+                .timeout(self.transfer_timeout)
                 .header(reqwest::header::CONTENT_LENGTH, bytes_len.to_string());
             if !trace_id.is_empty() {
                 request = request.header("x-whalerein-trace-id", trace_id);
@@ -426,6 +493,7 @@ impl AccessClient {
             .header("content-type", "application/json")
             .header("WhaleRein-Host-Id", host_id)
             .header("WhaleRein-Device-Id", device_id)
+            .timeout(self.request_timeout)
             .json(&serde_json::json!({
                 "relayVersion": 6,
                 "ciphertextBytes": bytes_len,
@@ -504,7 +572,7 @@ impl AccessClient {
                     .get("url")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(AccessError::InvalidBody)?;
-                let mut request = self.provider_http.put(url);
+                let mut request = self.provider_http.put(url).timeout(self.transfer_timeout);
                 if let Some(headers) = grant.get("headers").and_then(serde_json::Value::as_array) {
                     for header in headers {
                         let name = header
@@ -566,6 +634,7 @@ impl AccessClient {
             let response = self
                 .http
                 .put(upload_url)
+                .timeout(self.transfer_timeout)
                 .header("WhaleRein-Relay-Epoch", "6")
                 .header(
                     "WhaleRein-Host-Signed-At-Unix-Ms",
@@ -643,17 +712,26 @@ impl AccessClient {
             .post(format!("{}/v1/relay/objects", self.base_url))
             .header("content-type", "application/json")
             .header("WhaleRein-Attachment-Scope", session_id)
+            .timeout(self.request_timeout)
             .json(&reserve(reserve_at, &intents))
             .send()
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if !response.status().is_success() {
+        if !intents.is_empty()
+            && matches!(
+                response.status(),
+                reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
+            )
+        {
             // access-http rejects the S3-only manifest; retry once without it.
+            // Other refusals stay authoritative instead of becoming a second,
+            // always-invalid manifest-less reservation on an S3 deployment.
             response = self
                 .http
                 .post(format!("{}/v1/relay/objects", self.base_url))
                 .header("content-type", "application/json")
                 .header("WhaleRein-Attachment-Scope", session_id)
+                .timeout(self.request_timeout)
                 .json(&reserve(reserve_at, &[]))
                 .send()
                 .await
@@ -695,6 +773,7 @@ impl AccessClient {
                 self.base_url
             ))
             .header("content-type", "application/json")
+            .timeout(self.request_timeout)
             .json(&serde_json::json!({
                 "relayVersion": 6,
                 "ciphertextBytes": bytes.len(),
@@ -773,6 +852,7 @@ impl AccessClient {
             .http
             .post(format!("{}/v1/relay/objects", self.base_url))
             .header("content-type", "application/json")
+            .timeout(self.request_timeout)
             .json(&reserve(reserve_at, &intents))
             .send()
             .await
@@ -788,6 +868,7 @@ impl AccessClient {
                 .http
                 .post(format!("{}/v1/relay/objects", self.base_url))
                 .header("content-type", "application/json")
+                .timeout(self.request_timeout)
                 .json(&reserve(reserve_at, &[]))
                 .send()
                 .await
@@ -829,6 +910,7 @@ impl AccessClient {
                 self.base_url
             ))
             .header("content-type", "application/json")
+            .timeout(self.request_timeout)
             .json(&serde_json::json!({
                 "relayVersion": 6,
                 "ciphertextBytes": bytes.len(),
@@ -877,6 +959,7 @@ impl AccessClient {
                 "{}/v1/relay/objects/{object_id}/verify",
                 self.base_url
             ))
+            .timeout(self.request_timeout)
             .header("WhaleRein-Relay-Epoch", "6")
             .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
             .header("WhaleRein-Host-Signature", signature)
@@ -933,6 +1016,7 @@ impl AccessClient {
             .header("content-type", "application/json")
             .header("WhaleRein-Relay-Epoch", "6")
             .header("WhaleRein-Host-Id", host_id)
+            .timeout(self.request_timeout)
             .json(&serde_json::json!({
                 "host_id": host_id,
                 "scope": scope,
@@ -970,6 +1054,7 @@ impl AccessClient {
         let mut request = self
             .http
             .delete(format!("{}/v1/relay/objects/{object_id}", self.base_url))
+            .timeout(self.request_timeout)
             .header("WhaleRein-Relay-Epoch", "6")
             .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
             .header("WhaleRein-Host-Signature", signature)
@@ -991,20 +1076,95 @@ impl AccessClient {
     }
 
     /// Fetch one reserved ciphertext object as the Host authority.
+    ///
+    /// Access either streams the ciphertext (`octet-stream`) or, for an S3
+    /// deployment, returns a short-lived `RelayObjectDownloadPlan` whose signed
+    /// URL is read directly from the provider. Both representations end in an
+    /// exact length and SHA-256 check against the reference the Host was given.
     pub async fn fetch_relay_object(
         &self,
-        object_id: &str,
+        reference: &whalerein_proto::PayloadReference,
         identity: &HostIdentity,
     ) -> Result<Vec<u8>, AccessError> {
+        let object_id = reference.object_id.as_str();
         let signed_at = crate::util::now_unix_ms();
         let message = format!("whalerein/v1/host-auth|relay|object|6|{object_id}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
         let response = self
             .http
             .get(format!("{}/v1/relay/objects/{object_id}", self.base_url))
+            .timeout(self.transfer_timeout)
             .header("WhaleRein-Relay-Epoch", "6")
             .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
             .header("WhaleRein-Host-Signature", signature)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/octet-stream, application/json",
+            )
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AccessError::Rejected {
+                status: status.as_u16(),
+            });
+        }
+        let json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+        if json {
+            let body = read_bounded_response(response, MAX_PLAN_JSON_BYTES).await?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|_| AccessError::InvalidBody)?;
+            let plan = parse_download_plan(reference, &value, crate::util::now_unix_ms())?;
+            return self.fetch_download_plan(reference, plan).await;
+        }
+        // Current Core sends the exact reserved ciphertext length, so a
+        // declared length bounds the raw read too. A legacy zero-length
+        // reference gets the documented object/envelope cap rather than an
+        // unbounded read from a stalled or misbehaving Access.
+        let limit = if reference.ciphertext_bytes == 0 {
+            MAX_LEGACY_REFERENCED_BODY_BYTES
+        } else {
+            usize::try_from(reference.ciphertext_bytes).map_err(|_| AccessError::InvalidBody)?
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > u64::try_from(limit).unwrap_or(u64::MAX))
+        {
+            return Err(AccessError::BodyTooLarge);
+        }
+        read_bounded_response(response, limit)
+            .await
+            .map_err(|error| match error {
+                AccessError::InvalidBody => AccessError::BodyTooLarge,
+                other => other,
+            })
+    }
+
+    /// Follow one validated S3 download plan and return the exact ciphertext.
+    async fn fetch_download_plan(
+        &self,
+        reference: &whalerein_proto::PayloadReference,
+        plan: DownloadPlan,
+    ) -> Result<Vec<u8>, AccessError> {
+        let now = crate::util::now_unix_ms();
+        if plan.expires_at_unix_ms <= now {
+            return Err(AccessError::InvalidBody);
+        }
+        let remaining = std::time::Duration::from_millis(
+            u64::try_from(plan.expires_at_unix_ms.saturating_sub(now)).unwrap_or(0),
+        );
+        let timeout = remaining.min(self.plan_fetch_timeout);
+        let mut request = self.provider_http.get(plan.url).timeout(timeout);
+        for (name, value) in plan.headers {
+            request = request.header(name, value);
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
@@ -1013,12 +1173,160 @@ impl AccessClient {
                 status: response.status().as_u16(),
             });
         }
-        response
-            .bytes()
+        // The provider body must be exactly the length the plan promised and
+        // the reference authorized. An over-long body is the same terminal
+        // size overflow as the raw-stream path; a short body or a digest
+        // disagreement is an integrity mismatch. Keep the two classes apart so
+        // the router can classify both like the raw-stream path instead of
+        // reporting a plan that validated as unavailable.
+        if let Some(length) = response.content_length() {
+            if length > reference.ciphertext_bytes {
+                return Err(AccessError::BodyTooLarge);
+            }
+            if length != reference.ciphertext_bytes {
+                return Err(AccessError::BodyMismatch);
+            }
+        }
+        let limit =
+            usize::try_from(reference.ciphertext_bytes).map_err(|_| AccessError::InvalidBody)?;
+        let bytes = read_bounded_response(response, limit)
             .await
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| AccessError::Transport(error.to_string()))
+            .map_err(|error| match error {
+                AccessError::InvalidBody => AccessError::BodyTooLarge,
+                other => other,
+            })?;
+        if bytes.len() as u64 != reference.ciphertext_bytes {
+            return Err(AccessError::BodyMismatch);
+        }
+        use sha2::Digest as _;
+        if sha2::Sha256::digest(&bytes).as_slice() != reference.sha256.as_slice() {
+            return Err(AccessError::BodyMismatch);
+        }
+        Ok(bytes)
     }
+}
+
+struct DownloadPlan {
+    url: String,
+    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+    expires_at_unix_ms: i64,
+}
+
+/// Validate a download plan against the reference that authorized the read. A
+/// mismatched owner, length, digest or expired plan is rejected before the
+/// provider is contacted, so a substituted capability can never redirect the
+/// Host to another object or origin.
+fn parse_download_plan(
+    reference: &whalerein_proto::PayloadReference,
+    value: &serde_json::Value,
+    now: i64,
+) -> Result<DownloadPlan, AccessError> {
+    use sha2::Digest as _;
+    let owner = value
+        .get("ownerNodeId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if owner.is_empty() || owner != reference.owner_node_id {
+        return Err(AccessError::InvalidBody);
+    }
+    let ciphertext_bytes = value
+        .get("ciphertextBytes")
+        .and_then(json_u64)
+        .ok_or(AccessError::InvalidBody)?;
+    if ciphertext_bytes == 0 || ciphertext_bytes != reference.ciphertext_bytes {
+        return Err(AccessError::InvalidBody);
+    }
+    if reference.sha256.len() != sha2::Sha256::output_size() {
+        return Err(AccessError::InvalidBody);
+    }
+    let digest = value
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| STANDARD.decode(text).ok())
+        .ok_or(AccessError::InvalidBody)?;
+    if digest.len() != reference.sha256.len() || digest != reference.sha256 {
+        return Err(AccessError::InvalidBody);
+    }
+    let expires_at_unix_ms = value
+        .get("expiresAtUnixMs")
+        .and_then(json_i64)
+        .ok_or(AccessError::InvalidBody)?;
+    if expires_at_unix_ms <= now {
+        return Err(AccessError::InvalidBody);
+    }
+    let url = value
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|url| !url.is_empty() && url.len() <= MAX_PLAN_URL_BYTES)
+        .ok_or(AccessError::InvalidBody)?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| AccessError::InvalidBody)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(AccessError::InvalidBody);
+    }
+    let mut headers = Vec::new();
+    if let Some(list) = value.get("headers") {
+        let list = list.as_array().ok_or(AccessError::InvalidBody)?;
+        if list.len() > MAX_PLAN_HEADERS {
+            return Err(AccessError::InvalidBody);
+        }
+        for header in list {
+            let name = header
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or(AccessError::InvalidBody)?;
+            let lowered = name.to_ascii_lowercase();
+            if matches!(
+                lowered.as_str(),
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "host"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "content-length"
+            ) {
+                return Err(AccessError::InvalidBody);
+            }
+            let header_name = reqwest::header::HeaderName::from_bytes(lowered.as_bytes())
+                .map_err(|_| AccessError::InvalidBody)?;
+            let raw_value = header
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| value.len() <= MAX_PLAN_HEADER_VALUE_BYTES)
+                .ok_or(AccessError::InvalidBody)?;
+            let header_value = reqwest::header::HeaderValue::from_str(raw_value)
+                .map_err(|_| AccessError::InvalidBody)?;
+            headers.push((header_name, header_value));
+        }
+    }
+    Ok(DownloadPlan {
+        url: url.to_string(),
+        headers,
+        expires_at_unix_ms,
+    })
+}
+
+async fn read_bounded_response(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, AccessError> {
+    use futures_util::StreamExt as _;
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| AccessError::Transport(error.to_string()))?;
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(AccessError::InvalidBody);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn invitation_from_json(value: &serde_json::Value) -> Result<Invitation, AccessError> {

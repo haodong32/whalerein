@@ -26,6 +26,7 @@ INPUTS = (
     "crates/stream-markdown-core",
     "proto",
     "apps/ios/scripts/build-catalyst-slice.sh",
+    "apps/ios/scripts/prepare-bindings.py",
 )
 BUILD_ENV = (
     "CARGO_HOME",

@@ -917,6 +917,7 @@ async fn pairing_rejects_noninteractive_use_without_a_pin() {
         &"aa".repeat(32),
     ]);
     // No `--yes` and no terminal: the CLI refuses before any network work.
+    let progress = ConnectProgress::default();
     let outcome = pair(
         &core,
         &connect,
@@ -924,6 +925,7 @@ async fn pairing_rejects_noninteractive_use_without_a_pin() {
         "whalerein://pin",
         None,
         None,
+        &progress,
     )
     .await
     .unwrap();
@@ -1051,6 +1053,274 @@ async fn question_answer_rejects_an_unusable_digest_and_a_missing_input() {
         .as_str()
         .unwrap()
         .contains("supply --input FILE"));
+}
+
+fn write_question_answers(f: &Fixture) -> std::path::PathBuf {
+    let directory = f.directory.path().join("answers");
+    std::fs::create_dir_all(&directory).unwrap();
+    let answers = directory.join("answers.json");
+    std::fs::write(
+        &answers,
+        r#"{"answers":[{"id":"q","selected":["A"],"custom":null}]}"#,
+    )
+    .unwrap();
+    answers
+}
+
+#[tokio::test]
+async fn question_answer_command_id_recovers_a_settled_batch_without_rereading_or_resubmitting() {
+    let f = Fixture::paired().await;
+    let answers = write_question_answers(&f);
+    let args = [
+        "session",
+        "question",
+        "answer",
+        "session-1",
+        "batch-1",
+        "--input",
+        answers.to_str().unwrap(),
+        "--yes",
+        "--host",
+        "host-1",
+        "--command-id",
+        "stable-answer",
+    ];
+    let first = f.run(&args).await;
+    assert_eq!(first.exit, 0, "{first:?}");
+    assert_eq!(first.to_json()["data"]["command_id"], "stable-answer");
+    assert_eq!(first.to_json()["data"]["status"], "succeeded");
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 1);
+    let reads_after_first = f.access.host.lock().unwrap().question_reads;
+
+    // The first answer settled the batch. Recovering by command id must not
+    // require an answerable question, read it again, or execute a second time.
+    f.access.host.lock().unwrap().question_phase = whalerein_proto::QuestionPhase::QuestionSettled;
+    f.access
+        .host
+        .lock()
+        .unwrap()
+        .reject_duplicate_command_receipts = true;
+    let recovered = f.run(&args).await;
+    assert_eq!(recovered.exit, 0, "{recovered:?}");
+    let value = recovered.to_json();
+    assert_eq!(value["command"], "session.question.answer");
+    assert_eq!(value["data"]["command_id"], "stable-answer");
+    assert_eq!(value["data"]["status"], "succeeded");
+    assert_eq!(value["data"]["question_receipt"]["batch_id"], "batch-1");
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 1);
+    assert_eq!(
+        f.access.host.lock().unwrap().question_reads,
+        reads_after_first,
+        "recovery must not re-read the settled question batch"
+    );
+}
+
+#[tokio::test]
+async fn question_answer_fresh_command_id_falls_through_to_normal_validation() {
+    let f = Fixture::paired().await;
+    let answers = write_question_answers(&f);
+    f.access.host.lock().unwrap().question_phase = whalerein_proto::QuestionPhase::QuestionSettled;
+    let outcome = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-1",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "fresh-answer",
+        ])
+        .await;
+    assert_eq!(outcome.exit, 2, "{outcome:?}");
+    assert_eq!(outcome.to_json()["error"]["code"], "invalid_argument");
+    assert!(outcome.to_json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("current question phase"));
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 0);
+}
+
+#[tokio::test]
+async fn question_answer_command_id_rejects_a_recovered_answer_for_another_batch() {
+    let f = Fixture::paired().await;
+    let answers = write_question_answers(&f);
+    let first = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-1",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "stable-answer",
+        ])
+        .await;
+    assert_eq!(first.exit, 0, "{first:?}");
+
+    let mismatched = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-2",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "stable-answer",
+        ])
+        .await;
+    assert_eq!(mismatched.exit, 8, "{mismatched:?}");
+    assert_eq!(mismatched.to_json()["error"]["code"], "conflict");
+    assert!(mismatched.to_json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("another question batch"));
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 1);
+}
+
+#[tokio::test]
+async fn question_answer_command_id_rejects_a_recovered_answer_from_another_session() {
+    let f = Fixture::paired().await;
+    let answers = write_question_answers(&f);
+    let first = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-1",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "stable-answer",
+        ])
+        .await;
+    assert_eq!(first.exit, 0, "{first:?}");
+    let commands = f.access.host.lock().unwrap().commands_seen;
+    let reads = f.access.host.lock().unwrap().question_reads;
+
+    let cross_session = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-2",
+            "batch-1",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "stable-answer",
+        ])
+        .await;
+    assert_eq!(cross_session.exit, 8, "{cross_session:?}");
+    let value = cross_session.to_json();
+    assert_eq!(value["error"]["code"], "conflict");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("another session"));
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, commands);
+    assert_eq!(f.access.host.lock().unwrap().question_reads, reads);
+}
+
+#[tokio::test]
+async fn question_answer_command_id_does_not_attribute_an_unbound_foreign_answer() {
+    let f = Fixture::paired().await;
+    let answers = write_question_answers(&f);
+    let payload = whalerein_proto::ResponsePayload {
+        payload: Some(whalerein_proto::response_payload::Payload::QuestionReceipt(
+            whalerein_proto::QuestionReceipt {
+                batch_id: "batch-1".into(),
+                phase: whalerein_proto::QuestionPhase::QuestionSettled as i32,
+            },
+        )),
+        ..Default::default()
+    };
+    f.access
+        .host
+        .lock()
+        .unwrap()
+        .seed_command_result("foreign-answer", payload);
+
+    let foreign = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-1",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "foreign-answer",
+        ])
+        .await;
+    assert_eq!(foreign.exit, 7, "{foreign:?}");
+    assert_eq!(foreign.to_json()["error"]["code"], "unknown");
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 0);
+    assert_eq!(f.access.host.lock().unwrap().question_reads, 0);
+}
+
+#[tokio::test]
+async fn question_answer_command_id_does_not_report_another_command_as_its_success() {
+    let f = Fixture::paired().await;
+    let answers = write_question_answers(&f);
+    let sent = f
+        .run(&[
+            "session",
+            "send",
+            "session-1",
+            "hello",
+            "--host",
+            "host-1",
+            "--operation-id",
+            "55555555555555555555555555555555",
+        ])
+        .await;
+    assert_eq!(sent.exit, 0, "{sent:?}");
+
+    let mismatched = f
+        .run(&[
+            "session",
+            "question",
+            "answer",
+            "session-1",
+            "batch-1",
+            "--input",
+            answers.to_str().unwrap(),
+            "--yes",
+            "--host",
+            "host-1",
+            "--command-id",
+            "55555555555555555555555555555555",
+        ])
+        .await;
+    assert_eq!(mismatched.exit, 7, "{mismatched:?}");
+    assert_eq!(mismatched.to_json()["error"]["code"], "unknown");
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 1);
 }
 
 #[tokio::test]
@@ -1641,6 +1911,87 @@ async fn operation_list_names_a_journaled_command_and_recovers_it() {
 }
 
 #[tokio::test]
+async fn an_interrupted_operation_recover_reports_unknown_and_retry_guidance() {
+    let f = Fixture::paired().await;
+    f.access.host.lock().unwrap().drop_command_receipts = true;
+    let failed = f
+        .run(&["session", "send", "session-1", "hello", "--timeout", "1"])
+        .await;
+    assert_eq!(failed.exit, 7, "{failed:?}");
+    let request = failed.to_json()["data"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.drop_command_receipts = false;
+        f.access.ws.set_admitting(false);
+    }
+    let recovered = f
+        .run_with_interrupt(&["operation", "recover", &request], async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        })
+        .await;
+    assert_eq!(recovered.exit, 7, "{recovered:?}");
+    let value = recovered.to_json();
+    assert_eq!(value["error"]["code"], "unknown");
+    assert_eq!(value["data"]["interrupted"], true);
+    assert_eq!(value["data"]["effect"], "unobservable");
+    assert_eq!(value["data"]["retained_commands"], serde_json::json!([]));
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("Nothing was sent"), "{message}");
+    assert!(message.contains("operation recover"), "{message}");
+    assert!(message.contains(&request), "{message}");
+    assert!(message.contains("retry"), "{message}");
+}
+
+#[tokio::test]
+async fn operation_list_shows_command_identities_retained_after_revocation() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.session_create_supported = true;
+        host.drop_command_receipts = true;
+    }
+    let host = f.access.host.clone();
+    let signal = async move {
+        for _ in 0..500 {
+            if host.lock().unwrap().commands_seen > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("session.create never reached the Host");
+    };
+    let interrupted = f
+        .run_with_interrupt(
+            &["session", "create", "--host", "host-1", "--cwd", "/work"],
+            signal,
+        )
+        .await;
+    assert_eq!(interrupted.exit, 7, "{interrupted:?}");
+    let before = f.run(&["operation", "list"]).await;
+    let request = before.to_json()["data"]["pending_commands"][0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.access.host.lock().unwrap().drop_command_receipts = false;
+    let revoked = f.run(&["device", "revoke", "--yes"]).await;
+    assert_eq!(revoked.exit, 0, "{revoked:?}");
+    let after = f.run(&["operation", "list"]).await;
+    let value = after.to_json();
+    let retained = value["data"]["unconfirmed_revoked_commands"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        retained.iter().any(|id| id == request.as_str()),
+        "operation list must show the retained identity {request}: {value}"
+    );
+    assert!(after.human.contains(&request), "{}", after.human);
+}
+
+#[tokio::test]
 async fn finish_host_connect_keeps_a_pairing_that_is_not_yet_reachable() {
     let f = Fixture::paired().await;
     let directory = tempfile::tempdir().unwrap();
@@ -1716,6 +2067,7 @@ async fn pairing_human_output_marks_the_waiting_stage() {
     let directory = tempfile::tempdir().unwrap();
     let (_config, _secrets, core) = open_core(directory.path());
     let connect = command(&["host", "connect", "host-1"]);
+    let progress = ConnectProgress::default();
     let outcome = pair(
         &core,
         &connect,
@@ -1723,6 +2075,7 @@ async fn pairing_human_output_marks_the_waiting_stage() {
         &f.access.pairing_uri(),
         None,
         None,
+        &progress,
     )
     .await
     .unwrap();

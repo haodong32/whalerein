@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { combineAndRestore } from './combined-signal.js'
 import { ERROR, rpcError } from './constants.js'
 
 const LOCAL_OUTCOMES = new Set(['allowed-once', 'allowed-always', 'rejected', 'cancelled'])
@@ -129,8 +130,7 @@ export function createArbiter({ ttlMs = 300_000 } = {}) {
     const local = new AbortController()
     // Match the question broker: when the remote decision wins or expires,
     // cancel the downstream local waiter without aborting the native tool.
-    const forwardedSignal = signal ? AbortSignal.any([signal, local.signal]) : local.signal
-    request.signal = forwardedSignal
+    const { restore } = combineAndRestore(request, signal, local.signal)
     const entry = { item, resolve, signal, local }
     entry.abort = () => finish(entry, 'cancelled', 'cancelled', null)
     entry.timer = setTimeout(() => finish(entry, 'expired', 'unavailable', null), ttlMs).unref()
@@ -141,9 +141,7 @@ export function createArbiter({ ttlMs = 300_000 } = {}) {
       if (LOCAL_OUTCOMES.has(outcome)) finish(entry, outcome === 'cancelled' ? 'cancelled' : 'resolved', outcome, 'local')
     }).catch(() => {
       // The remote decision window stays open if no local answerer succeeds.
-    }).finally(() => {
-      if (request.signal === forwardedSignal) request.signal = signal
-    })
+    }).finally(restore)
     return promise
   }
 

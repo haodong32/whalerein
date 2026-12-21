@@ -718,6 +718,72 @@ fn details_body_fenced_code_tags_do_not_count_as_nesting() {
 }
 
 #[test]
+fn details_body_raw_text_html_tags_do_not_close_or_nest_details() {
+    for (source, expected_body) in [
+        (
+            "<details><summary>S</summary>\n<pre>\n</details>\n</pre>\n</details>\n",
+            "<pre>\n</details>\n</pre>",
+        ),
+        (
+            "<details><summary>S</summary>\n<script>\nconst markup = \"</details>\";\n</script>\n</details>\n",
+            "<script>\nconst markup = \"</details>\";\n</script>",
+        ),
+        (
+            "<details><summary>S</summary>\n<style>\n</details>\n</style>\n</details>\n",
+            "<style>\n</details>\n</style>",
+        ),
+        (
+            "<details><summary>S</summary>\n<textarea>\n</details>\n</textarea>\n</details>\n",
+            "<textarea>\n</details>\n</textarea>",
+        ),
+        // HTML block type 3: processing instructions end at `?>`.
+        (
+            "<details><summary>S</summary>\n<?xml version=\"1.0\"\n</details>\n?>\n</details>\n",
+            "<?xml version=\"1.0\"\n</details>\n?>",
+        ),
+        // HTML block type 4: declarations end on the line containing `>`, so
+        // the closing line also carries the `</details>` bait.
+        (
+            "<details><summary>S</summary>\n<!DOCTYPE html\n</details>>\n</details>\n",
+            "<!DOCTYPE html\n</details>>",
+        ),
+        // HTML block type 5: CDATA sections end at `]]>`.
+        (
+            "<details><summary>S</summary>\n<![CDATA[ </details> ]]>\n</details>\n",
+            "<![CDATA[ </details> ]]>",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!("expected one details root for {source:?}, got {:?}", root(&document, 0).kind);
+        };
+        assert_eq!(text(summary), "S", "summary for {source:?}");
+        let body = children(&document, child_block_ids)
+            .iter()
+            .map(|block| match &block.kind {
+                MarkdownBlockKind::Paragraph { inlines } => text(inlines),
+                MarkdownBlockKind::Code { content, .. } => content.clone(),
+                other => panic!("unexpected raw HTML body block for {source:?}: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(body, expected_body, "details body for {source:?}");
+        assert!(
+            !children(&document, child_block_ids)
+                .iter()
+                .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+            "raw text HTML tags must not become nested details for {source:?}: {body:?}"
+        );
+    }
+}
+
+#[test]
 fn details_after_inline_text_or_container_prefix_stays_in_place() {
     let inline_source = "hello <details><summary>S</summary>body</details>";
     let document = parse(inline_source);

@@ -4470,6 +4470,60 @@ async fn pairing_decision_timeout_rejects_the_prompt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pairing_approval_is_not_timed_out_while_its_commit_is_in_flight() {
+    let commit_delay = crate::app_state::policy::PAIRING_DECISION_TIMEOUT_MS + 5_000;
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            pairing_commit_delay_ms: commit_delay,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: None,
+        })
+        .await
+        .expect("approve");
+    // Let the backend receive the decision and enter its commit delay before
+    // virtual time advances.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(
+        crate::app_state::policy::PAIRING_DECISION_TIMEOUT_MS + 1,
+    ))
+    .await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let pending = pairing(&controller);
+    assert!(
+        pending.outcome.is_none(),
+        "an approved pairing was timed out while its commit was still in flight: {:?}",
+        pending.outcome
+    );
+    tokio::time::advance(Duration::from_millis(
+        commit_delay - crate::app_state::policy::PAIRING_DECISION_TIMEOUT_MS + 1,
+    ))
+    .await;
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    let outcome = pairing.outcome.expect("outcome");
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    assert_eq!(outcome.host_id.as_deref(), Some(scenario.host_id.as_str()));
+    assert!(outcome.code.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn pairing_start_timeout_fences_the_attempt_for_a_retry() {
     let controller = scenario_controller_with_behavior(
         "conversation.idle-ready",

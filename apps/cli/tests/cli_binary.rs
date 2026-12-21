@@ -3,9 +3,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use whalerein_core::api::test_support::wire as whalerein_proto;
+use whalerein_core::api::test_support::FakeAccess;
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_whalerein"))
@@ -172,7 +174,6 @@ fn verbose_diagnostics_report_the_process_exit_after_a_closed_stdout() {
 fn verbose_diagnostics_exit_even_with_a_blocked_stderr() {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::time::{Duration, Instant};
 
     let temp = tempfile::tempdir().unwrap();
     let config = selected(temp.path(), "standalone");
@@ -207,6 +208,72 @@ fn verbose_diagnostics_exit_even_with_a_blocked_stderr() {
     let result = child.wait_with_output().unwrap();
     drop(reader);
     assert_eq!(outcome(&result, 0)["command"], "status");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_connect_after_pairing_commit_reports_the_pairing() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let access = FakeAccess::start().await;
+    access.ws.set_admitting(false);
+    let host = access.host.lock().unwrap().host_id.clone();
+    let invitation = access.pairing_uri();
+
+    let mut child = invocation(&config)
+        .args(["host", "connect", "--invite-stdin", "--yes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(invitation.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+
+    // Pairing commits before the bounded WebSocket-readiness wait. Wait for
+    // the persisted default Host so the signal is delivered after the pairing
+    // is durable, while the command is still waiting for the Host connection.
+    let default_host = temp.path().join("instance/state/default-host.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if default_host.is_file()
+            && std::fs::read_to_string(&default_host).is_ok_and(|recorded| recorded.contains(&host))
+        {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("connect exited before pairing committed: {status}");
+        }
+        assert!(Instant::now() < deadline, "pairing did not commit in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "connect should still be waiting for the Host WebSocket"
+    );
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let value = outcome(&output, 7);
+    assert_eq!(value["command"], "host.connect");
+    assert_eq!(value["error"]["code"], "timeout");
+    assert_eq!(value["data"]["host_id"], host);
+    assert_eq!(value["data"]["paired"], true);
+    assert_eq!(value["data"]["ws_ready"], false);
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("paired"), "{message}");
+    assert!(message.contains("interrupted"), "{message}");
+    assert!(message.contains("host connect"), "{message}");
+    assert!(!message.contains("Nothing was sent"), "{message}");
 }
 
 #[test]

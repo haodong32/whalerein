@@ -315,6 +315,32 @@ async fn attachment_fixture_full(
     declared_size: Option<u64>,
     pull_error: bool,
 ) -> AttachmentFixture {
+    attachment_fixture_custom(
+        store,
+        scope_proved,
+        scope_store,
+        consent,
+        media_type,
+        declared_size,
+        pull_error,
+        |spec| spec,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attachment_fixture_custom(
+    store: crate::StoreKind,
+    scope_proved: bool,
+    scope_store: Option<&str>,
+    consent: bool,
+    media_type: &str,
+    declared_size: Option<u64>,
+    pull_error: bool,
+    customize: impl FnOnce(
+        crate::synthetic::SyntheticInstanceSpec,
+    ) -> crate::synthetic::SyntheticInstanceSpec,
+) -> AttachmentFixture {
     use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
 
     let dir = tempfile::tempdir().unwrap();
@@ -354,6 +380,7 @@ async fn attachment_fixture_full(
             None => spec.with_attachment("att-1", media_type, "note.txt", b"hello".to_vec()),
         }
     };
+    let spec = customize(spec);
     let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
     hub.register_adapter(adapter.clone()).unwrap();
     let instance = hub
@@ -2864,19 +2891,19 @@ async fn a_rejected_attachment_upload_is_unavailable() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_http_request(&mut stream)
-                .await
-                .expect("complete request");
-            stream
-                .write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            stream.shutdown().await.unwrap();
-        }
+        // A 500 is not an access-http manifest refusal: the reserve is sent
+        // once and its status is reported instead of retrying without parts.
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_http_request(&mut stream)
+            .await
+            .expect("complete request");
+        stream
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
     });
     fixture
         .router
@@ -2962,6 +2989,196 @@ async fn a_failed_pull_closes_the_native_handle_and_caches_nothing() {
         .unwrap();
     assert_eq!(rows, 0, "a failed pull never persists a cache row");
     server.abort();
+}
+
+#[tokio::test]
+async fn a_transient_attachment_open_failure_is_retryable_not_a_scope_denial() {
+    let fixture = attachment_fixture_custom(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        "text/plain",
+        None,
+        false,
+        |spec| {
+            spec.with_attachment_open_error(|| {
+                crate::AdapterError::Transport("socket closed".into())
+            })
+        },
+    )
+    .await;
+    let (code, detail) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fixture.handle,
+    )
+    .await
+    .unwrap_err();
+    // A transient source failure is not authorization loss and must stay
+    // retryable; only a definite native attachment rejection keeps the
+    // non-retryable scope outcome.
+    assert_eq!(
+        code,
+        whalerein_proto::ErrorCode::Internal,
+        "{code:?} {detail}"
+    );
+    assert_ne!(code, whalerein_proto::ErrorCode::Forbidden);
+    assert_ne!(detail, "scope_denied");
+    assert!(
+        detail.contains("attachment read failed (transport)"),
+        "{detail}"
+    );
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        0,
+        "a failed open never creates a native handle to close"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_attachment_pull_reports_payload_too_large() {
+    let fixture = attachment_fixture_custom(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        "text/plain",
+        None,
+        false,
+        |spec| spec.with_attachment_pull_error_fn(|| crate::AdapterError::ResponseTooLarge),
+    )
+    .await;
+    let (access, server) = serve_fixed_attachment_access(0).await;
+    fixture.router.set_access(access);
+    let (code, detail) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fixture.handle,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        code,
+        whalerein_proto::ErrorCode::PayloadTooLarge,
+        "{code:?} {detail}"
+    );
+    assert_ne!(code, whalerein_proto::ErrorCode::Forbidden);
+    assert_eq!(detail, "source response exceeds the transport budget");
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        1,
+        "a failed pull closes the native handle exactly once"
+    );
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "a failed pull never persists a cache row");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_protocol_mismatched_attachment_read_is_an_upgrade_failure_not_scope_denied() {
+    let fixture = attachment_fixture_custom(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        "text/plain",
+        None,
+        false,
+        |spec| {
+            spec.with_attachment_open_error(|| {
+                crate::AdapterError::Rejected(crate::RejectCode::ProtocolMismatch)
+            })
+        },
+    )
+    .await;
+    let (code, detail) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fixture.handle,
+    )
+    .await
+    .unwrap_err();
+    // DSH maps -32011 to Rejected(ProtocolMismatch): an upgrade failure, not
+    // authorization loss. It must not look like forbidden/reauth.
+    assert_eq!(
+        code,
+        whalerein_proto::ErrorCode::ProtocolVersionIncompatible,
+        "{code:?} {detail}"
+    );
+    assert_ne!(code, whalerein_proto::ErrorCode::Forbidden);
+    assert_eq!(detail, "protocol version incompatible");
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        0,
+        "a rejected open never creates a native handle to close"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_attachment_reads_are_unsupported_capability_not_scope_denied() {
+    fn direct_unsupported() -> crate::AdapterError {
+        crate::AdapterError::Unsupported
+    }
+    fn rejected_unsupported() -> crate::AdapterError {
+        crate::AdapterError::Rejected(crate::RejectCode::Unsupported)
+    }
+    type OpenError = fn() -> crate::AdapterError;
+    let cases: [(&str, OpenError); 2] = [
+        ("direct AdapterError::Unsupported", direct_unsupported),
+        ("AdapterError::Rejected(Unsupported)", rejected_unsupported),
+    ];
+    for (name, open_error) in cases {
+        let fixture = attachment_fixture_custom(
+            crate::StoreKind::Isolated,
+            true,
+            None,
+            false,
+            "text/plain",
+            None,
+            false,
+            |spec| spec.with_attachment_open_error(open_error),
+        )
+        .await;
+        let (code, detail) = open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fixture.handle,
+        )
+        .await
+        .unwrap_err();
+        // Both adapter spellings of "unsupported" are definite capability
+        // failures, not native authorization loss or the scope_denied bucket.
+        assert_eq!(
+            code,
+            whalerein_proto::ErrorCode::UnsupportedCapability,
+            "{name}: {code:?} {detail}"
+        );
+        assert_ne!(
+            code,
+            whalerein_proto::ErrorCode::Forbidden,
+            "{name}: unsupported must not be scope_denied"
+        );
+        assert_eq!(detail, "unsupported", "{name}");
+        assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1, "{name}");
+        assert_eq!(
+            fixture.adapter.attachment_close_count("reg-a"),
+            0,
+            "{name}: a rejected open never creates a native handle to close"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3545,4 +3762,168 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
         ),
         "an opened-size fallback matches the equivalent byte-bearing identity"
     );
+}
+
+fn plan_reference(payload: &[u8]) -> whalerein_proto::PayloadReference {
+    use sha2::{Digest as _, Sha256};
+    whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        owner_node_id: "access-node-1".into(),
+        ciphertext_bytes: payload.len() as u64,
+        sha256: Sha256::digest(payload).to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        purpose: whalerein_proto::PayloadPurpose::Request as i32,
+    }
+}
+
+/// Serve one S3 plan exchange: the object route answers with a plan that
+/// matches `plan_payload`, and the provider route answers `provider_body` with
+/// its real content length.
+async fn serve_plan_then_provider_body(
+    plan_payload: &[u8],
+    provider_body: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = serde_json::json!({
+        "url": format!("http://{address}/provider/object"),
+        "headers": [],
+        "expiresAtUnixMs": (crate::util::now_unix_ms() + 60_000).to_string(),
+        "ciphertextBytes": plan_payload.len().to_string(),
+        "sha256": base64::engine::general_purpose::STANDARD.encode(Sha256::digest(plan_payload)),
+        "ownerNodeId": "access-node-1",
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let mut read = 0;
+            loop {
+                let count = stream.read(&mut buffer[read..]).await.unwrap();
+                read += count;
+                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let (content_type, body) = if index == 0 {
+                ("application/json", plan.clone().into_bytes())
+            } else {
+                ("application/octet-stream", provider_body.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    (format!("http://{address}"), server)
+}
+
+fn referenced_body_request(
+    device: &super::Device,
+    request_id: &str,
+    reference: whalerein_proto::PayloadReference,
+) -> HostRequest {
+    let mut request = request(request_id, RequestKind::Query, device, Vec::new());
+    request.body_reference = Some(reference);
+    request
+}
+
+/// A referenced body that disagrees with its declared length or digest must
+/// classify as `InvalidArgument` whichever representation Access chose: the
+/// S3 download plan is not allowed to surface an integrity failure as an
+/// unavailable body while the raw stream reports an invalid argument.
+#[tokio::test]
+async fn referenced_download_plan_integrity_failures_are_invalid_argument() {
+    let (_hub, router, device) = fixture().await;
+
+    // Provider body longer than the planned and declared length.
+    let payload = b"01234567".to_vec();
+    let (url, server) = serve_plan_then_provider_body(&payload, b"0123456789".to_vec()).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-plan-overlength",
+            plan_reference(&payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "an over-length download-plan body is an invalid argument"
+    );
+    server.await.unwrap();
+
+    // Same length, wrong digest.
+    let payload = b"expected-ciphertext".to_vec();
+    let tampered = vec![b'x'; payload.len()];
+    let (url, server) = serve_plan_then_provider_body(&payload, tampered).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-plan-digest",
+            plan_reference(&payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "a digest-mismatched download-plan body is an invalid argument"
+    );
+    server.await.unwrap();
+
+    // Provider body shorter than the planned and declared length.
+    let payload = b"0123456789abcdef".to_vec();
+    let (url, server) = serve_plan_then_provider_body(&payload, b"0123456789".to_vec()).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-plan-short",
+            plan_reference(&payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "a length-mismatched download-plan body is an invalid argument"
+    );
+    server.await.unwrap();
+
+    // The raw-stream equivalent keeps the same classification.
+    let (url, server) = serve_relay_bytes(vec![9u8; 10]).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ciphertext_bytes: 8,
+        ..Default::default()
+    };
+    reference.sha256 = vec![0u8; 32];
+    let result = router
+        .handle(referenced_body_request(
+            &device,
+            "ref-raw-overlength",
+            reference,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        ErrorCode::InvalidArgument as i32,
+        "a raw-stream over-length body is an invalid argument"
+    );
+    server.await.unwrap();
 }

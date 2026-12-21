@@ -47,6 +47,58 @@ func TestInputIsDeterministic(t *testing.T) {
 	}
 }
 
+// TestInputMatchesTheAcceptanceVector pins the independent fixture to the
+// canonical text Access and Cloud verify. Property tests alone cannot catch a
+// shared field-order or encoding drift.
+func TestInputMatchesTheAcceptanceVector(t *testing.T) {
+	fields := Fields{
+		AuthVersion:        Version,
+		AuthorizationID:    "auth-1",
+		Issuer:             "https://console.example",
+		Audience:           "https://access.example",
+		Purpose:            "host_enrollment",
+		WorkspaceID:        "ws-1",
+		RegionID:           "region-a",
+		OperationID:        "op-1",
+		EnrollmentRevision: "2",
+		Precondition:       "",
+		ExpectedRevision:   "1",
+		HostID:             "host-1",
+		HostPubkeys:        keys("key-b", "key-a"),
+		DeviceID:           "",
+		DevicePubkeys:      nil,
+		IssuedAtUnixMS:     1700000000000,
+		ExpiresAtUnixMS:    1700000900000,
+		Nonce:              []byte{1, 2, 3, 4},
+		KeyID:              "issuer-1",
+	}
+	want := strings.Join([]string{
+		"whalerein/v1/ext-auth-v1",
+		"|auth-1",
+		"|https://console.example",
+		"|https://access.example",
+		"|host_enrollment",
+		"|ws-1",
+		"|region-a",
+		"|op-1",
+		"|2",
+		"|",
+		"|1",
+		"|host-1",
+		"|" + HashKeys(keys("key-a", "key-b")),
+		"|",
+		"|" + HashKeys(nil),
+		"|1700000000000",
+		"|1700000900000",
+		"|AQIDBA",
+		"|",
+		"|issuer-1",
+	}, "\n")
+	if got := Input(fields); got != want {
+		t.Fatalf("canonical input drifted from the acceptance vector:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestInputBindsEveryField(t *testing.T) {
 	base := Input(baseFields())
 	for name, mutate := range map[string]func(*Fields){
@@ -63,6 +115,8 @@ func TestInputBindsEveryField(t *testing.T) {
 		"host id":             func(f *Fields) { f.HostID = "host-2" },
 		"host keys":           func(f *Fields) { f.HostPubkeys = keys("host-signing", "host-noise-2") },
 		"device id":           func(f *Fields) { f.DeviceID = "device-1" },
+		"device keys":         func(f *Fields) { f.DevicePubkeys = keys("device-key", "device-noise") },
+		"auth version":        func(f *Fields) { f.AuthVersion = "whalerein/v1/ext-auth-v2" },
 		"issued at":           func(f *Fields) { f.IssuedAtUnixMS = 1001 },
 		"expires at":          func(f *Fields) { f.ExpiresAtUnixMS = 2001 },
 		"nonce":               func(f *Fields) { f.Nonce = []byte("fedcba9876543210") },

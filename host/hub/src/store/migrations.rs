@@ -539,9 +539,51 @@ pub(super) fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::OperationKind;
 
     #[test]
     fn migration_scrubs_content_bearing_journal_results() {
+        // Every durable control kind may keep a recovery result, and every
+        // non-control kind (plus an unknown future wire code) may have carried
+        // content in an older journal. The expectation is stated explicitly
+        // instead of being read from the allowlist, so a scrub written as a
+        // denylist of a few known query kinds cannot pass while another
+        // content-bearing kind survives.
+        let control = [
+            OperationKind::CreateSession,
+            OperationKind::Fork,
+            OperationKind::Send,
+            OperationKind::Interrupt,
+            OperationKind::SetModel,
+            OperationKind::Approve,
+            OperationKind::AnswerQuestion,
+            OperationKind::QueueEdit,
+            OperationKind::QueueRemove,
+            OperationKind::QueuePromote,
+            OperationKind::AttachmentOpen,
+            OperationKind::AttachmentClose,
+        ];
+        let non_control = [
+            OperationKind::ListInstances,
+            OperationKind::ListSessions,
+            OperationKind::ReadHistory,
+            OperationKind::ReadMessageReply,
+            OperationKind::ReadState,
+            OperationKind::Wait,
+            OperationKind::ReadModel,
+            OperationKind::Watch,
+            OperationKind::ListModels,
+            OperationKind::QueueList,
+            OperationKind::AttachmentPull,
+            OperationKind::Unknown("future_query".into()),
+        ];
+        assert_eq!(control.len(), 12, "durable control kind matrix changed");
+        assert_eq!(
+            non_control.len(),
+            12,
+            "non-control kind matrix changed; classify the new kind here"
+        );
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hub.sqlite");
         // Create the current schema, then rewind its ledger and seed rows as an
@@ -550,26 +592,14 @@ mod tests {
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", 13).unwrap();
-            for (operation_id, kind, result) in [
-                (
-                    "op-history",
-                    "read_history",
-                    r#"{"messages":[{"text":"secret"}]}"#,
-                ),
-                (
-                    "op-queue",
-                    "queue_list",
-                    r#"{"entries":[{"text":"secret"}]}"#,
-                ),
-                ("op-pull", "attachment_pull", r#"{"data":"c2VjcmV0"}"#),
-                ("op-send", "send", r#"{"message_id":"m1"}"#),
-                ("op-open", "attachment_open", r#"{"handle":"h1"}"#),
-            ] {
+            for (index, kind) in control.iter().chain(non_control.iter()).enumerate() {
+                let operation_id = format!("op-{index}");
+                let result = format!(r#"{{"secret":"content-{index}"}}"#);
                 conn.execute(
                     "INSERT INTO journal(authority, grant_id, operation_id, digest, kind,
                                            state, result, created_at, updated_at)
                      VALUES ('auth', 'grant', ?1, 'digest', ?2, 'confirmed', ?3, 1, 1)",
-                    rusqlite::params![operation_id, kind, result],
+                    rusqlite::params![operation_id, kind.wire_code(), result],
                 )
                 .unwrap();
             }
@@ -578,31 +608,58 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let conn = store.lock();
-        for operation in ["op-history", "op-queue", "op-pull"] {
+        for (index, kind) in control.iter().enumerate() {
             let result: Option<String> = conn
                 .query_row(
                     "SELECT result FROM journal WHERE operation_id = ?1",
-                    [operation],
+                    [format!("op-{index}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                result,
+                Some(format!(r#"{{"secret":"content-{index}"}}"#)),
+                "control kind {} lost its recovery result across the journal migration",
+                kind.wire_code()
+            );
+        }
+        for (offset, kind) in non_control.iter().enumerate() {
+            let operation = format!("op-{}", control.len() + offset);
+            let result: Option<String> = conn
+                .query_row(
+                    "SELECT result FROM journal WHERE operation_id = ?1",
+                    [&operation],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert!(
                 result.is_none(),
-                "{operation} leaked content across the journal migration: {result:?}"
+                "non-control kind {} kept content across the journal migration: {result:?}",
+                kind.wire_code()
             );
-        }
-        for (operation, expected) in [
-            ("op-send", r#"{"message_id":"m1"}"#),
-            ("op-open", r#"{"handle":"h1"}"#),
-        ] {
-            let result: Option<String> = conn
+            let state: String = conn
                 .query_row(
-                    "SELECT result FROM journal WHERE operation_id = ?1",
-                    [operation],
+                    "SELECT state FROM journal WHERE operation_id = ?1",
+                    [&operation],
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(result.as_deref(), Some(expected));
+            assert_eq!(
+                state,
+                "confirmed",
+                "the scrub must clear only the result column for {}",
+                kind.wire_code()
+            );
         }
+        // The scrub nulls content; it never deletes the journal row or
+        // rewrites the state/identity columns.
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM journal", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining,
+            (control.len() + non_control.len()) as i64,
+            "the scrub removed journal rows instead of clearing their results"
+        );
     }
 }

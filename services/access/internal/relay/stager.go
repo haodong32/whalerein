@@ -347,13 +347,34 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 	}
 	object, err := s.store.GetPayload(ctx, reference.GetObjectId())
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return payload.ErrNotFound
+		}
 		return err
 	}
 	if objectMode(object.Backend) != s.mode {
 		return payload.ErrForbidden
 	}
-	if object.State != store.PayloadReady || !object.ExpiresAt.After(s.now()) {
+	// Report the same lifecycle meanings as payload.Check and the relay
+	// object paths: a reservation whose upload is still in flight is not
+	// ready (a retryable conflict), while any object past its expiry has a
+	// permanently ended lifetime and must not be retried as "not ready".
+	// A reserved object that outlived its retention can never be finished, so
+	// it reports the same expired outcome as a ready object that elapsed.
+	switch object.State {
+	case store.PayloadReady:
+		if !object.ExpiresAt.After(s.now()) {
+			return payload.ErrExpired
+		}
+	case store.PayloadReserved:
+		if !object.ExpiresAt.After(s.now()) {
+			return payload.ErrExpired
+		}
+		return payload.ErrNotReady
+	case store.PayloadExpired, store.PayloadDeleted:
 		return payload.ErrExpired
+	default:
+		return payload.ErrNotFound
 	}
 	if object.Length != int64(reference.GetCiphertextBytes()) ||
 		!bytes.Equal(object.Digest, reference.GetSha256()) ||

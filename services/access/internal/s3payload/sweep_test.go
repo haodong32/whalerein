@@ -49,6 +49,82 @@ func TestSweepAbortsOnlyStaleUnownedMultipartUploads(t *testing.T) {
 	}
 }
 
+// SweepIncompleteUploads receives an explicit clock; live-reservation
+// ownership must be evaluated at that same instant. Using the service clock
+// instead can treat an unexpired live reservation as expired at the passed
+// instant and abort its provider upload.
+func TestSweepUsesItsExplicitNowForLiveReservationOwnership(t *testing.T) {
+	f := newFixture(t)
+	original := f.now
+	live, _ := f.reserve(31, []byte("live"))
+	f.fake.setUploadInitiated(live.UploadID, original.Add(-time.Hour))
+	// The service clock is far ahead, while the sweep's explicit now still sees
+	// the reservation as live.
+	f.now = original.Add(2 * time.Hour)
+	explicitNow := original.Add(10 * time.Minute)
+
+	swept, err := f.service.SweepIncompleteUploads(context.Background(), explicitNow)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if swept != 0 {
+		t.Fatalf("swept = %d, want 0", swept)
+	}
+	if _, ok := f.fake.upload(live.UploadID); !ok {
+		t.Fatal("a live reserved upload was aborted using the wrong clock")
+	}
+}
+
+// A live reservation beyond the bounded reconciliation page must still protect
+// its provider upload. The incomplete-upload sweep owns a complete live set;
+// using a capped sample would abort an active upload under a large backlog of
+// expired rows.
+func TestSweepProtectsLiveUploadBeyondTheReconciliationPage(t *testing.T) {
+	f := newFixture(t)
+	limits := store.PayloadLimits{
+		MaxObjectBytes:   1 << 20,
+		MaxHostBytes:     1 << 30,
+		MaxNodeBytes:     1 << 30,
+		MaxObjects:       1000,
+		MaxActiveUploads: 1000,
+	}
+	var live store.PayloadObject
+	for index := 0; index < 501; index++ {
+		object, _, err := f.service.Reserve(
+			context.Background(),
+			f.reserveInput(1000+index, []byte("x")),
+			partsOf([]byte("x")),
+			limits,
+		)
+		if err != nil {
+			t.Fatalf("reserve %d: %v", index, err)
+		}
+		live = object
+	}
+	// The first 500 rows fill the bounded reconciliation page with expired
+	// rows; the newest live row is outside it.
+	f.execSQL(
+		"UPDATE temporary_ciphertext_objects SET state = 'expired' WHERE object_id <> ?",
+		live.ObjectID,
+	)
+	f.fake.mu.Lock()
+	for _, upload := range f.fake.uploads {
+		upload.initiated = f.now.Add(-time.Hour)
+	}
+	f.fake.mu.Unlock()
+
+	swept, err := f.service.SweepIncompleteUploads(context.Background(), f.now)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if swept != 500 {
+		t.Fatalf("swept = %d, want 500 expired uploads", swept)
+	}
+	if _, ok := f.fake.upload(live.UploadID); !ok {
+		t.Fatal("a live reservation outside the reconciliation page was aborted")
+	}
+}
+
 // TestRecoverSweepsAbandonedMultipartUploads proves the startup reconciliation
 // path also aborts a stale unowned upload.
 func TestRecoverSweepsAbandonedMultipartUploads(t *testing.T) {

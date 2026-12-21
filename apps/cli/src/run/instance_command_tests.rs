@@ -770,6 +770,7 @@ async fn lost_standalone_confirmation_renders_and_recovers_the_exact_operation()
         fingerprint: None,
         name: None,
     };
+    let progress = ConnectProgress::default();
 
     let rejected = Box::pin(pair(
         &core,
@@ -778,6 +779,7 @@ async fn lost_standalone_confirmation_renders_and_recovers_the_exact_operation()
         &access.pairing_uri(),
         Some("invalid-pin"),
         None,
+        &progress,
     ))
     .await
     .unwrap();
@@ -792,6 +794,7 @@ async fn lost_standalone_confirmation_renders_and_recovers_the_exact_operation()
         &access.pairing_uri(),
         Some(&access.fingerprint()),
         Some("fixture"),
+        &progress,
     ))
     .await;
     let uncertain = finish_core_result(&core, &command, None, result);

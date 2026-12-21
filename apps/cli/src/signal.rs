@@ -620,9 +620,7 @@ impl Command {
             | Self::Interrupt { .. }
             | Self::SessionCreate { .. }
             | Self::SessionFork { .. }
-            | Self::QuestionCancel { .. }
             | Self::Answer { .. }
-            | Self::Recover { .. }
             | Self::Model {
                 action: ModelAction::Set { .. },
             }
@@ -635,6 +633,8 @@ impl Command {
             | Self::RotateDevice
             | Self::AccountRevokeAllSessions
             | Self::AccountRevokeSession { .. }
+            | Self::QuestionCancel { .. }
+            | Self::Recover { .. }
             | Self::Logout => CommandSemantics::UNOBSERVABLE,
             Self::Login { .. }
             | Self::AccountStatus
@@ -696,24 +696,32 @@ impl AppCommand {
     }
 }
 
-fn unobservable_interrupt_hint(command: &Command) -> &'static str {
+fn unobservable_interrupt_hint(command: &Command) -> String {
     match command {
         Command::AccountRevokeSession { .. } | Command::AccountRevokeAllSessions => {
-            "Inspect App sign-ins with `whalerein account sessions` and retry the revoke if the session is still listed."
+            "Inspect App sign-ins with `whalerein account sessions` and retry the revoke if the session is still listed.".to_owned()
         }
         Command::Logout => {
-            "Inspect the signed-in state with `whalerein status`; retry `whalerein logout` if remote sign-out is still pending."
+            "Inspect the signed-in state with `whalerein status`; retry `whalerein logout` if remote sign-out is still pending.".to_owned()
         }
         Command::Revoke => {
-            "Inspect the pairing with `whalerein status` (and `whalerein host list` for Cloud) and retry the revoke if the grant is still present."
+            "Inspect the pairing with `whalerein status` (and `whalerein host list` for Cloud) and retry the revoke if the grant is still present.".to_owned()
         }
         Command::RotateDevice => {
-            "Inspect the device state with `whalerein status`; if rotation did not complete, retry `whalerein device rotate` or re-pair every Host."
+            "Inspect the device state with `whalerein status`; if rotation did not complete, retry `whalerein device rotate` or re-pair every Host.".to_owned()
         }
         Command::Forget { .. } => {
-            "Inspect the local device state with `whalerein status`; local keys may be partially removed. Pair again or forget --local-only as appropriate."
+            "Inspect the local device state with `whalerein status`; local keys may be partially removed. Pair again or forget --local-only as appropriate.".to_owned()
         }
-        _ => "Inspect the command state before retrying.",
+        Command::QuestionCancel { session, .. } => format!(
+            "Inspect the question state with `whalerein session question list {}` and retry the cancellation only if it is still pending.",
+            crate::output::sanitize_field(session),
+        ),
+        Command::Recover { request } => format!(
+            "Inspect retained operations with `whalerein operation list`, then retry `whalerein operation recover {}`; the original operation may already have executed.",
+            crate::output::sanitize_field(request),
+        ),
+        _ => "Inspect the command state before retrying.".to_owned(),
     }
 }
 
@@ -876,6 +884,10 @@ mod tests {
             Command::AccountRevokeSession {
                 id: "session-1".to_owned(),
             },
+            Command::QuestionCancel {
+                session: "session-1".to_owned(),
+                command: "command-1".to_owned(),
+            },
             Command::Logout,
         ] {
             let outcome = interruption_outcome(&command, &[], &[], "trace");
@@ -891,5 +903,59 @@ mod tests {
             );
             assert!(message.contains("Do not resend"), "{command:?}: {message}");
         }
+    }
+
+    #[test]
+    fn an_interrupt_during_question_cancel_reports_unknown_with_question_guidance() {
+        // `session question cancel` submits a best-effort query rather than a
+        // journaled command, so an interrupt cannot prove that nothing reached
+        // the Host. It must not be classified as a pre-submission cancellation.
+        let command = Command::QuestionCancel {
+            session: "session-1".to_owned(),
+            command: "command-1".to_owned(),
+        };
+        let outcome = interruption_outcome(&command, &[], &[], "trace");
+        assert_eq!(outcome.exit, 7, "{outcome:?}");
+        let value = outcome.to_json();
+        assert_eq!(value["error"]["code"], "unknown");
+        assert_eq!(value["error"]["action"], "refresh");
+        assert_eq!(value["data"]["interrupted"], true);
+        assert_eq!(value["data"]["effect"], "unobservable");
+        assert_eq!(value["data"]["retained_commands"], serde_json::json!([]));
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("Nothing was sent"), "{message}");
+        assert!(message.contains("Do not resend"), "{message}");
+        assert!(
+            message.contains("session question list session-1"),
+            "the guidance must name the actual session: {message}"
+        );
+        assert!(!message.contains("<session-id>"), "{message}");
+        assert!(message.contains("only if it is still pending"), "{message}");
+    }
+
+    #[test]
+    fn an_interrupt_during_operation_recover_reports_unknown_with_retry_guidance() {
+        // Recovery can send a pairing FINISH or retire an earlier command while
+        // creating no new pending-command identity. An interrupt must not reuse
+        // the pre-submission "Nothing was sent" cancellation.
+        let command = Command::Recover {
+            request: "operation-1234567890abcdef1234567890abcdef".to_owned(),
+        };
+        let outcome = interruption_outcome(&command, &[], &[], "trace");
+        assert_eq!(outcome.exit, 7, "{outcome:?}");
+        let value = outcome.to_json();
+        assert_eq!(value["error"]["code"], "unknown");
+        assert_eq!(value["data"]["interrupted"], true);
+        assert_eq!(value["data"]["effect"], "unobservable");
+        assert_eq!(value["data"]["retained_commands"], serde_json::json!([]));
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("Nothing was sent"), "{message}");
+        assert!(message.contains("operation recover"), "{message}");
+        assert!(
+            message.contains("operation-1234567890abcdef1234567890abcdef"),
+            "{message}"
+        );
+        assert!(message.contains("retry"), "{message}");
+        assert!(message.contains("Do not resend"), "{message}");
     }
 }

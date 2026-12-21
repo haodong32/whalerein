@@ -1,6 +1,7 @@
 """Verify the iOS adapter's scope, identity, and private contract handling."""
 
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -14,6 +15,8 @@ import pytest
 from repo.process import ProcessResult
 from repo.runners import ios
 from repo.verification import VerificationError
+
+ROOT = Path(__file__).resolve().parents[3]
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="iOS orchestration uses POSIX resource leases"
@@ -583,3 +586,33 @@ def test_snapshot_gallery_failure_does_not_mask_the_run_outcome(
     )
     assert result.exit_code == exit_code
     assert any("Snapshot gallery could not be rendered" in message for message in xcode.out.errors)
+
+
+def _prepare_bindings_module():
+    script = ROOT / "apps/ios/scripts/prepare-bindings.py"
+    spec = importlib.util.spec_from_file_location("prepare_bindings", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_binding_fingerprints_cover_the_preparation_script(tmp_path):
+    """Changing the script that produces the bindings must invalidate cached outputs."""
+    prepare = _prepare_bindings_module()
+    script = tmp_path / "apps/ios/scripts/prepare-bindings.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("# first preparation script\n")
+    source_before = ios._binding_fingerprint(tmp_path)
+    stamp_before = prepare.inputs_fingerprint(tmp_path)
+
+    script.write_text("# second preparation script\n")
+    source_after = ios._binding_fingerprint(tmp_path)
+    stamp_after = prepare.inputs_fingerprint(tmp_path)
+
+    assert source_after != source_before, (
+        "the mobile binding source identity must change when its preparation script changes"
+    )
+    assert stamp_after != stamp_before, (
+        "the binding stamp and CI cache key must change when its preparation script changes"
+    )

@@ -217,6 +217,50 @@ impl HostRouter {
         self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
+    /// A command retry can arrive on a replacement Host connection before the
+    /// Device channel has been reinstalled. The previous connection may already
+    /// have executed the command, so a missing channel is a pre-dispatch
+    /// transport condition, never a terminal rejection. Consult the durable
+    /// journal: an in-progress or already-unknown command keeps its duplicate
+    /// answer, and every other case returns the structured retryable
+    /// `channel_replaced` classification so Access keeps the request ambiguous
+    /// until its bounded retry budget is exhausted.
+    fn command_channel_unavailable(&self, request: &HostRequest, device: &DeviceId) -> HostResult {
+        let command_id = if request.command_id.is_empty() {
+            request.request_id.as_str()
+        } else {
+            request.command_id.as_str()
+        };
+        match self.hub.command_result(device, command_id) {
+            Ok(Some(row)) => match row.state {
+                crate::store::JournalState::Admitted => self.reply(
+                    request,
+                    OnlineStatus::HostAccepted,
+                    ErrorCode::Conflict,
+                    "operation is still in progress",
+                ),
+                crate::store::JournalState::Unknown => self.reply(
+                    request,
+                    OnlineStatus::Unknown,
+                    ErrorCode::Unavailable,
+                    "operation outcome is uncertain",
+                ),
+                _ => self.reply(
+                    request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::ChannelReplaced,
+                    LEGACY_CHANNEL_NOT_INSTALLED_DETAIL,
+                ),
+            },
+            _ => self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::ChannelReplaced,
+                LEGACY_CHANNEL_NOT_INSTALLED_DETAIL,
+            ),
+        }
+    }
+
     pub(crate) async fn encrypted(&self, request: HostRequest) -> HostResult {
         if request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms()) {
             return self.reply(
@@ -244,11 +288,42 @@ impl HostRouter {
                     "referenced bodies are not configured",
                 );
             };
-            body = match access
-                .fetch_relay_object(&reference.object_id, &self.identity)
-                .await
-            {
+            body = match access.fetch_relay_object(reference, &self.identity).await {
                 Ok(bytes) => bytes,
+                // Every referenced-body integrity failure shares the raw-stream
+                // classification: an over-long body, a length or digest
+                // mismatch reported by an S3 download plan, or a plan that
+                // contradicts the reference is a terminal invalid argument,
+                // not a transient unavailability.
+                Err(AccessError::BodyTooLarge) => {
+                    let message = if reference.ciphertext_bytes == 0 {
+                        "referenced body exceeds the Host limit"
+                    } else {
+                        "referenced body length mismatch"
+                    };
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        message,
+                    );
+                }
+                Err(AccessError::BodyMismatch) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "referenced body length or digest mismatch",
+                    )
+                }
+                Err(AccessError::InvalidBody) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "referenced body or download plan is invalid",
+                    )
+                }
                 Err(_) => {
                     return self.reply(
                         &request,
@@ -347,12 +422,16 @@ impl HostRouter {
                 return denied("session authority scope mismatch");
             }
         }
+        let kind = RequestKind::try_from(request.kind).unwrap_or(RequestKind::Query);
         let channel = match self.channel_registry.open_channel(
             &request.channel_id,
             &request.device_id,
             crate::util::now_unix_ms(),
         ) {
             Ok(channel) => channel,
+            Err(RegistryError::UnknownChannel) if kind == RequestKind::Command => {
+                return self.command_channel_unavailable(&request, &device);
+            }
             Err(error) => {
                 let (code, detail) = channel_error(error);
                 return self.reply(&request, OnlineStatus::Rejected, code, &detail);
@@ -369,7 +448,6 @@ impl HostRouter {
                 )
             }
         };
-        let kind = RequestKind::try_from(request.kind).unwrap_or(RequestKind::Query);
         let aad = request_aad(&RequestAad {
             request_id: &request.request_id,
             host_id: &request.host_id,
@@ -509,6 +587,8 @@ impl HostRouter {
                             AccessError::Rejected { status } => format!("rejected:{status}"),
                             AccessError::Transport(_) => "transport".to_string(),
                             AccessError::InvalidBody => "invalid_body".to_string(),
+                            AccessError::BodyTooLarge => "body_too_large".to_string(),
+                            AccessError::BodyMismatch => "body_mismatch".to_string(),
                         };
                         crate::observe::logging::warn(
                             crate::observe::logging::LogFields::new(

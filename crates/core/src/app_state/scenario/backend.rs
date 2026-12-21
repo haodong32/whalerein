@@ -132,6 +132,9 @@ pub struct ScenarioBehavior {
     pub forget_device_failure: bool,
     /// Never publish a pairing prompt, exercising the prompt window.
     pub pairing_silent: bool,
+    /// Artificial delay between the approved pairing decision and its
+    /// committed outcome, exercising the completion window after a decision.
+    pub pairing_commit_delay_ms: u64,
     /// Confirmed prompt for a pairing attempt. Defaults to the scenario Host.
     pub pairing_prompt: Option<crate::api::PairingPrompt>,
 }
@@ -664,6 +667,12 @@ impl CoreBackend for ScenarioBackend {
                         actual: prompt_value.fingerprint.clone(),
                     });
                 }
+            }
+            if behavior.pairing_commit_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    behavior.pairing_commit_delay_ms,
+                ))
+                .await;
             }
             Ok(crate::api::PairingOutcome {
                 operation_id: None,

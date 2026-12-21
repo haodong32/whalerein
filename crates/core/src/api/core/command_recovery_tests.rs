@@ -467,6 +467,496 @@ async fn lost_question_answer_receipts_recover_without_another_source_call() {
     assert!(reopened.pending_commands().unwrap().is_empty());
 }
 
+/// A caller-supplied command id is the durable identity. Resubmitting it under
+/// a fresh request id is rejected by Access for that new identity, but WIRE
+/// requires the caller to recover the durable outcome by command id instead of
+/// treating the rejection as a failed or forbidden command.
+#[tokio::test]
+async fn a_duplicate_command_under_a_new_request_recovers_the_durable_outcome() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // Production submits controls on the WebSocket request lane; the legacy
+    // HTTP fixture does not implement Access's strict duplicate receipt.
+    core.use_ws_queries();
+    core.sessions("host-1").await.unwrap();
+    let question = core
+        .get_question(&key("host-1", "session-1"), "batch-1")
+        .await
+        .unwrap();
+    let answer = crate::api::QuestionAnswer {
+        id: "q".into(),
+        selected: vec!["A".into()],
+        custom: None,
+    };
+    let first = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &question,
+            vec![answer.clone()],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("first answer");
+    assert_eq!(first.command_id, "stable-answer");
+    assert_eq!(first.status, OnlineStatus::Succeeded);
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+
+    access
+        .host
+        .lock()
+        .unwrap()
+        .reject_duplicate_command_receipts = true;
+    let recovered = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &question,
+            vec![answer],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("a rejected duplicate must recover the durable outcome by command id");
+    assert_eq!(recovered.command_id, "stable-answer");
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    assert_eq!(
+        recovered
+            .question_receipt
+            .as_ref()
+            .map(|receipt| receipt.phase.as_str()),
+        Some("QUESTION_REPLY_QUEUED")
+    );
+    {
+        let host = access.host.lock().unwrap();
+        assert_eq!(
+            host.duplicate_command_rejections, 1,
+            "the fake Access duplicate branch must have run"
+        );
+        assert_eq!(
+            host.commands_seen, 1,
+            "the duplicate command identity must not execute twice"
+        );
+    }
+    assert!(core.pending_commands().unwrap().is_empty());
+}
+
+/// A duplicate command id submitted under a fresh request id while the
+/// original request is still pending must settle that original identity. The
+/// rejected request identity registered no durable row, so leaving it behind
+/// would report the same command twice in `operation list` while the original
+/// pending identity never settles.
+#[tokio::test]
+async fn a_duplicate_command_settles_the_original_pending_request_identity() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let payload = RequestPayload {
+        payload: Some(whalerein_proto::request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: "session-1".into(),
+                text: "fixture".into(),
+                ..Default::default()
+            },
+        )),
+    };
+    // The first submission is durable on the Host, but its local projection is
+    // lost (modelled by restoring the pending status): the original request
+    // identity R1 stays pending while the command is already durable.
+    let first = core
+        .control_with_identity(
+            "host-1",
+            payload.clone(),
+            Some("stable-command"),
+            Some("r1"),
+        )
+        .await
+        .expect("first submission");
+    assert_eq!(first.command_id, "stable-command");
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+    core.cache()
+        .unwrap()
+        .put_command("r1", "stable-command", OnlineStatus::Unknown, None)
+        .unwrap();
+    let pending = core.pending_commands().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, "r1");
+    assert_eq!(pending[0].status, OnlineStatus::Unknown);
+
+    access
+        .host
+        .lock()
+        .unwrap()
+        .reject_duplicate_command_receipts = true;
+    let recovered = core
+        .control_with_identity("host-1", payload, Some("stable-command"), Some("r2"))
+        .await
+        .expect("a rejected duplicate must recover the durable outcome");
+    assert_eq!(
+        recovered.request_id, "r1",
+        "the recovered outcome must settle the original identity"
+    );
+    assert_eq!(recovered.command_id, "stable-command");
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    let cache = core.cache().unwrap();
+    assert_eq!(
+        cache.get_command("r1").unwrap(),
+        Some(("stable-command".into(), "succeeded".into(), None)),
+        "the original pending identity must settle"
+    );
+    assert_eq!(
+        cache.get_command("r2").unwrap(),
+        None,
+        "the rejected duplicate identity must not remain as a row"
+    );
+    assert!(core.pending_commands().unwrap().is_empty());
+    let host = access.host.lock().unwrap();
+    assert_eq!(host.duplicate_command_rejections, 1);
+    assert_eq!(
+        host.commands_seen, 1,
+        "the durable command identity must not execute twice"
+    );
+}
+
+/// The CLI re-reads the current batch on a retry. When the first answer
+/// advanced the batch but it is still answerable, the recovered receipt may
+/// carry the original phase (`QUESTION_SETTLED`) rather than the phase derived
+/// from the re-read batch (`QUESTION_REPLY_QUEUED`).
+#[tokio::test]
+async fn a_duplicate_answer_recovers_after_the_re_read_batch_advanced() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    access.host.lock().unwrap().question_phase = whalerein_proto::QuestionPhase::QuestionOpen;
+    let original = core
+        .get_question(&key("host-1", "session-1"), "batch-1")
+        .await
+        .unwrap();
+    let answer = crate::api::QuestionAnswer {
+        id: "q".into(),
+        selected: vec!["A".into()],
+        custom: None,
+    };
+    let first = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &original,
+            vec![answer.clone()],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("first answer");
+    assert_eq!(
+        first
+            .question_receipt
+            .as_ref()
+            .map(|receipt| receipt.phase.as_str()),
+        Some("QUESTION_SETTLED")
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+
+    access.host.lock().unwrap().question_phase = whalerein_proto::QuestionPhase::QuestionContinued;
+    access
+        .host
+        .lock()
+        .unwrap()
+        .reject_duplicate_command_receipts = true;
+    let advanced = core
+        .get_question(&key("host-1", "session-1"), "batch-1")
+        .await
+        .unwrap();
+    assert_eq!(advanced.phase, "QUESTION_CONTINUED");
+    let recovered = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &advanced,
+            vec![answer],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("a recovered answer receipt keeps its original phase");
+    assert_eq!(recovered.command_id, "stable-answer");
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    assert_eq!(
+        recovered
+            .question_receipt
+            .as_ref()
+            .map(|receipt| receipt.phase.as_str()),
+        Some("QUESTION_SETTLED")
+    );
+    {
+        let host = access.host.lock().unwrap();
+        assert_eq!(
+            host.duplicate_command_rejections, 1,
+            "the fake Access duplicate branch must have run"
+        );
+        assert_eq!(
+            host.commands_seen, 1,
+            "the duplicate command identity must not execute twice"
+        );
+    }
+    assert!(core.pending_commands().unwrap().is_empty());
+}
+
+/// A rejected receipt must name the command identity the caller submitted.
+/// A foreign command id is a security mismatch, not authority to recover that
+/// other command, and must not probe the Host journal at all.
+#[tokio::test]
+async fn a_rejected_receipt_naming_a_foreign_command_id_is_not_used_for_recovery() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let question = core
+        .get_question(&key("host-1", "session-1"), "batch-1")
+        .await
+        .unwrap();
+    let answer = crate::api::QuestionAnswer {
+        id: "q".into(),
+        selected: vec!["A".into()],
+        custom: None,
+    };
+    let first = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &question,
+            vec![answer.clone()],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("first answer");
+    assert_eq!(first.status, OnlineStatus::Succeeded);
+    let probes_before = access.host.lock().unwrap().query_attempts;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.reject_duplicate_command_receipts = true;
+        host.duplicate_rejection_command_id_override = Some("foreign-answer".into());
+    }
+    let error = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &question,
+            vec![answer],
+            Some("stable-answer"),
+        )
+        .await
+        .expect_err("a rejected receipt naming another command must not recover it");
+    match &error {
+        CoreError::Security(message) => assert_eq!(
+            message.as_str(),
+            "request receipt identity mismatch",
+            "the foreign receipt must be rejected by the receipt identity check before duplicate recovery"
+        ),
+        other => panic!("a foreign receipt identity must be a security failure, got {other:?}"),
+    }
+    {
+        let host = access.host.lock().unwrap();
+        assert_eq!(
+            host.duplicate_command_rejections, 1,
+            "the fake Access duplicate branch must have run"
+        );
+        assert_eq!(
+            host.query_attempts, probes_before,
+            "a foreign command id must fail before any Host journal probe"
+        );
+        assert_eq!(host.commands_seen, 1, "no second execution may occur");
+    }
+    let pending = core.pending_commands().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].command_id, "stable-answer");
+}
+
+/// A CLI retry can recover a submitted answer without reading a current batch
+/// (which may already be settled or gone). The Host journal is authoritative,
+/// and absence is reported only when the Host proves it.
+#[tokio::test]
+async fn a_settled_answer_recovers_by_command_id_without_a_re_read() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    access.host.lock().unwrap().question_phase = whalerein_proto::QuestionPhase::QuestionOpen;
+    let original = core
+        .get_question(&key("host-1", "session-1"), "batch-1")
+        .await
+        .unwrap();
+    let answer = crate::api::QuestionAnswer {
+        id: "q".into(),
+        selected: vec!["A".into()],
+        custom: None,
+    };
+    let first = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &original,
+            vec![answer],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("first answer");
+    assert_eq!(first.status, OnlineStatus::Succeeded);
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+
+    // The batch is gone/advanced for the retry, and the first recovery probe
+    // sees HostAccepted before the journal settles.
+    access.host.lock().unwrap().question_phase = whalerein_proto::QuestionPhase::QuestionSettled;
+    access.host.lock().unwrap().pending_result_polls = 1;
+    let recovered = core
+        .recover_answer_command(&key("host-1", "session-1"), "stable-answer")
+        .await
+        .expect("recover by command id")
+        .expect("the Host journal proves the submitted answer");
+    assert_eq!(recovered.command_id, "stable-answer");
+    assert_eq!(recovered.status, OnlineStatus::Succeeded);
+    assert_eq!(
+        recovered
+            .question_receipt
+            .as_ref()
+            .map(|receipt| receipt.phase.as_str()),
+        Some("QUESTION_SETTLED")
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+    assert!(core.pending_commands().unwrap().is_empty());
+
+    // A truly fresh caller-supplied command id is proven absent by the Host
+    // and can fall through to the normal guarded submission.
+    assert!(core
+        .recover_answer_command(&key("host-1", "session-1"), "fresh-answer")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+}
+
+/// A durable answer belongs to the session whose question it answered. A
+/// caller cannot attribute that handle to another session by supplying its
+/// session key and the same batch id.
+#[tokio::test]
+async fn recover_answer_command_rejects_a_locally_recorded_answer_from_another_session() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let batch = core
+        .get_question(&key("host-1", "session-1"), "batch-1")
+        .await
+        .unwrap();
+    let answer = crate::api::QuestionAnswer {
+        id: "q".into(),
+        selected: vec!["A".into()],
+        custom: None,
+    };
+    let first = core
+        .answer_question_with_id(
+            &key("host-1", "session-1"),
+            &batch,
+            vec![answer],
+            Some("stable-answer"),
+        )
+        .await
+        .expect("first answer");
+    assert_eq!(first.status, OnlineStatus::Succeeded);
+    let queries_before = access.host.lock().unwrap().query_attempts;
+
+    let recovered = core
+        .recover_answer_command(&key("host-1", "session-2"), "stable-answer")
+        .await;
+    assert!(
+        matches!(&recovered, Err(CoreError::Conflict(message)) if message.contains("another session")),
+        "an answer handle recorded for session-1 must not be recovered through session-2: {recovered:?}"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().query_attempts,
+        queries_before,
+        "the session mismatch is refused from local provenance before Host recovery I/O"
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+}
+
+/// A durable answer handle with no local session binding cannot be attributed
+/// to the caller's session just because the caller supplies its batch id. This
+/// covers a handle originated by another profile (or a legacy command whose
+/// session scope was not recorded).
+#[tokio::test]
+async fn recover_answer_command_refuses_an_answer_without_local_session_binding() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let payload = whalerein_proto::ResponsePayload {
+        payload: Some(whalerein_proto::response_payload::Payload::QuestionReceipt(
+            whalerein_proto::QuestionReceipt {
+                batch_id: "batch-1".into(),
+                phase: whalerein_proto::QuestionPhase::QuestionSettled as i32,
+            },
+        )),
+        ..Default::default()
+    };
+    access
+        .host
+        .lock()
+        .unwrap()
+        .seed_command_result("foreign-answer", payload);
+
+    let recovered = core
+        .recover_answer_command(&key("host-1", "session-1"), "foreign-answer")
+        .await;
+    assert!(
+        matches!(recovered, Err(CoreError::UnknownResult)),
+        "an answer handle without local session provenance must stay unassigned: {recovered:?}"
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 0);
+}
+
+/// The answer recovery path must only surface answer handles. A command id
+/// naming a durable non-answer command (for example a message send) must be
+/// refused instead of being returned as a recovered answer.
+#[tokio::test]
+async fn recover_answer_command_refuses_a_durable_non_answer_command() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_ws_queries();
+    let sent = core
+        .send_message(&key("host-1", "session-1"), "fixture")
+        .await
+        .expect("message command");
+    assert_eq!(sent.status, OnlineStatus::Succeeded);
+    assert!(sent.question_receipt.is_none());
+    let recovered = core
+        .recover_answer_command(&key("host-1", "session-1"), &sent.command_id)
+        .await;
+    assert!(
+        matches!(&recovered, Err(CoreError::Conflict(message)) if message.contains("not a question answer")),
+        "a durable non-answer command must be refused by answer recovery: {recovered:?}"
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+}
+
 #[tokio::test]
 async fn accepted_command_recovery_handshake_failure_remains_unknown_and_keeps_identity() {
     let access = FakeAccess::start().await;
@@ -2726,4 +3216,73 @@ async fn pending_command_recovery_accepts_a_normalized_host_pin() {
     assert_eq!(recovered.command_id, pending[0].command_id);
     assert_eq!(recovered.status, OnlineStatus::Succeeded);
     assert!(core.pending_commands().unwrap().is_empty());
+}
+
+/// Retryable transport or query failures during a recovery-first probe are not
+/// proof that the Host never received the command. Only an explicit empty
+/// journal answer is authoritative absence, so budget exhaustion must keep the
+/// identity pending instead of reporting it as `NotFound`.
+#[tokio::test]
+async fn retryable_probe_failures_never_prove_command_absence() {
+    let access = FakeAccess::start().await;
+    let access_client =
+        Arc::new(AccessClient::new(access.url(), Some("device-token".into())).unwrap());
+    let runtime = crate::runtime::Runtime::new();
+    let identity = crate::security::StaticIdentity::generate();
+    let channel = crate::runtime::channel::ensure_channel(
+        &runtime,
+        &access_client,
+        &identity,
+        "host-1",
+        "d-1",
+        false,
+        Some(&access.fingerprint()),
+        Some("grant-1"),
+    )
+    .await
+    .unwrap();
+    let cache = Arc::new(Cache::open_in_memory([7u8; 32]).unwrap());
+    let service = CommandService::new(access_client, cache);
+
+    // Every Host journal probe fails with a retryable transport error.
+    access.host.lock().unwrap().drop_query_responses = true;
+    let outcome = service
+        .recover_command_by_id_with_budget(
+            Duration::from_millis(150),
+            &crate::commands::RecoveryProbe {
+                host_id: "host-1",
+                device_id: "d-1",
+                channel: &channel,
+                request_id: "request-1",
+                command_id: "command-1",
+                wait_for_absent: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, crate::commands::RecoveredCommand::Pending),
+        "retryable probe failures must not become Host-proven absence: {outcome:?}"
+    );
+
+    // Only an explicit empty journal answer proves absence.
+    access.host.lock().unwrap().drop_query_responses = false;
+    let outcome = service
+        .recover_command_by_id_with_budget(
+            Duration::from_millis(150),
+            &crate::commands::RecoveryProbe {
+                host_id: "host-1",
+                device_id: "d-1",
+                channel: &channel,
+                request_id: "request-2",
+                command_id: "fresh-command",
+                wait_for_absent: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, crate::commands::RecoveredCommand::NotFound),
+        "an explicit empty journal answer is authoritative absence: {outcome:?}"
+    );
 }

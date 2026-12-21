@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
+import { combineAndRestore } from './combined-signal.js'
 import { ERROR, rpcError } from './constants.js'
 import {
   callSignal, cursorFor, fingerprint, readCursor, requiredString, sessionIdOf,
@@ -126,7 +127,7 @@ export function createQuestions(ctx, controller, onChanged) {
     const remote = Promise.withResolvers()
     const stop = Promise.withResolvers()
     const completion = Promise.withResolvers()
-    request.signal = signal ? AbortSignal.any([signal, local.signal]) : local.signal
+    const { restore: restoreSignal } = combineAndRestore(request, signal, local.signal)
     const record = {
       agent, session, signal, timed: request.wait?.timed === true,
       order: ++nextOrder,
@@ -142,6 +143,8 @@ export function createQuestions(ctx, controller, onChanged) {
       answer => ({ kind: 'local', answer }),
       error => error?.code === 'NO_PROVIDER' ? stop.promise : { kind: 'error', error },
     )
+    // Restore rides the local handler's settlement, not this hook's return.
+    void runLocal.then(restoreSignal, restoreSignal)
     try {
       const result = await Promise.race([localResult, remote.promise, stop.promise])
       completion.resolve(result.kind)

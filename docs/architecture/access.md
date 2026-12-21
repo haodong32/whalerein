@@ -205,7 +205,8 @@ with status `429` and this stable document:
 
 `GET /v1/hosts/{host_id}/authority` and the WebSocket durable command channels
 (`command`, `read`, `heartbeat`) use that refusal; a blocked publish is refused
-with the forbidden ACK on the request lane. Control-plane calls stay available so a user can
+with a `503` receipt carrying `reason=quota_exhausted` and the meter reset as the retry
+hint on the request lane. Control-plane calls stay available so a user can
 always sign out or remove a Device: Device removal and revocation, host
 enrollment, credential replacement, pairing and Host listing are exempt. A
 quota check error fails open: the block list is cost protection, never an

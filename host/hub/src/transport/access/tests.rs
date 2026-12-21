@@ -42,6 +42,212 @@ async fn serve_once(status: u16, body: &'static str) -> (String, tokio::task::Jo
     (url, tokio::spawn(async move { handle.await.unwrap() }))
 }
 
+async fn serve_raw_once(
+    status: u16,
+    body: &'static [u8],
+) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        loop {
+            let count = stream.read(&mut buffer[read..]).await.unwrap();
+            read += count;
+            if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        stream.shutdown().await.unwrap();
+        request
+    });
+    let url = format!("http://{address}");
+    (url, tokio::spawn(async move { handle.await.unwrap() }))
+}
+
+/// Stream a raw body with no content-length, so the client must enforce its
+/// bound while reading instead of trusting an advertised size.
+async fn serve_raw_until_eof(body: &'static [u8]) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        loop {
+            let count = stream.read(&mut buffer[read..]).await.unwrap();
+            read += count;
+            if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        let response = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\nconnection: close\r\n\r\n";
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let _ = stream.write_all(body).await;
+        let _ = stream.shutdown().await;
+        request
+    });
+    let url = format!("http://{address}");
+    (url, tokio::spawn(async move { handle.await.unwrap() }))
+}
+
+/// Accept requests and hold every connection open without sending a response.
+async fn serve_hanging() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                let _ = stream.read(&mut buffer).await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+/// Send only response headers for a huge declared raw body. A bounded client
+/// must reject the declared length without waiting for the body.
+async fn serve_oversize_raw(content_length: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 8192];
+        let _ = stream.read(&mut buffer).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {content_length}\r\nconnection: close\r\n\r\n"
+        );
+        if stream.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+        // If a pre-fix client keeps reading, stream the claimed bytes so it
+        // can observe the full unbounded body; a bounded client closes early.
+        let chunk = [0x5au8; 64 * 1024];
+        let mut remaining = content_length;
+        while remaining > 0 {
+            let count = remaining.min(chunk.len());
+            if stream.write_all(&chunk[..count]).await.is_err() {
+                break;
+            }
+            remaining -= count;
+        }
+        let _ = stream.shutdown().await;
+    });
+    (format!("http://{address}"), handle)
+}
+
+enum ScriptedResponse {
+    Reply {
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    },
+    Hang,
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let count = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&buffer).to_string(),
+            Ok(count) => count,
+        };
+        buffer.extend_from_slice(&chunk[..count]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    let total = header_end + content_length;
+    while buffer.len() < total {
+        let count = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        buffer.extend_from_slice(&chunk[..count]);
+    }
+    String::from_utf8_lossy(&buffer[..buffer.len().min(total)]).to_string()
+}
+
+/// Answer a fixed sequence of requests; `Hang` holds the connection open
+/// without sending a response until the test aborts the server.
+async fn serve_scripted(
+    responses: Vec<ScriptedResponse>,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            requests.push(read_http_request(&mut stream).await);
+            match response {
+                ScriptedResponse::Reply {
+                    status,
+                    content_type,
+                    body,
+                } => {
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+                ScriptedResponse::Hang => {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            }
+        }
+        requests
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn access_http_reservation() -> String {
+    let object_id = "0123456789abcdef0123456789abcdef";
+    serde_json::json!({
+        "objectId": object_id,
+        "ownerNodeId": "access-node-1",
+        "uploadPath": format!("/v1/relay/objects/{object_id}/upload"),
+    })
+    .to_string()
+}
+
+fn s3_parts_reservation(part_bytes: usize, provider_url: &str) -> String {
+    serde_json::json!({
+        "objectId": "0123456789abcdef0123456789abcdef",
+        "ownerNodeId": "access-node-1",
+        "uploadParts": [{
+            "partNumber": 1,
+            "partBytes": part_bytes,
+            "url": format!("{provider_url}/part"),
+            "headers": [{"name": "x-test-header", "value": "1"}],
+        }],
+    })
+    .to_string()
+}
+
 fn invitation_body(token: &str) -> String {
     format!(
         r#"{{"token":"{token}","hostId":"host-1","expiresAtUnixMs":99,"pairingUri":"whalerein://pair?token={token}"}}"#
@@ -158,12 +364,307 @@ async fn an_unreachable_access_is_a_transport_error() {
     assert!(matches!(error, AccessError::Transport(_)));
 }
 
+// A black-holed Access/provider must surface a bounded transport error. Without
+// request timeouts, verify/delete/fence/fetch and reserve hang attachment opens,
+// cleanup, revocation purges and request-body fetches indefinitely.
+#[tokio::test]
+async fn stalled_access_calls_time_out_instead_of_hanging_attachment_lifecycle() {
+    let (url, server) = serve_hanging().await;
+    let identity = HostIdentity::generate();
+    let client = AccessClient::new(url).with_timeouts(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(50),
+    );
+    let object_id = "0123456789abcdef0123456789abcdef";
+    let reference = whalerein_proto::PayloadReference {
+        object_id: object_id.into(),
+        ..Default::default()
+    };
+    let bound = std::time::Duration::from_secs(5);
+
+    let error = tokio::time::timeout(
+        bound,
+        client.verify_attachment_object(object_id, "host-1", "device-1", "", &identity),
+    )
+    .await
+    .expect("verify must time out instead of hanging")
+    .expect_err("a stalled verify is not a valid outcome");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+
+    let error = tokio::time::timeout(
+        bound,
+        client.delete_attachment_object(object_id, "host-1", "device-1", "", &identity),
+    )
+    .await
+    .expect("delete must time out instead of hanging")
+    .expect_err("a stalled delete is not success");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+
+    let error = tokio::time::timeout(
+        bound,
+        client.fence_attachment_scope("host-1", "session-1", &identity),
+    )
+    .await
+    .expect("fence must time out instead of hanging")
+    .expect_err("a stalled fence is not success");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+
+    let error = tokio::time::timeout(bound, client.fetch_relay_object(&reference, &identity))
+        .await
+        .expect("fetch must time out instead of hanging")
+        .expect_err("a stalled fetch is not a body");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+
+    let error = tokio::time::timeout(
+        bound,
+        client.upload_attachment_object(
+            b"ciphertext",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "attachment-key",
+            crate::util::now_unix_ms() + 60_000,
+            &identity,
+        ),
+    )
+    .await
+    .expect("reserve must time out instead of hanging")
+    .expect_err("a stalled reserve is not an object");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+
+    let error = tokio::time::timeout(bound, client.create_pairing_invitation("host-1", &identity))
+        .await
+        .expect("pairing invitation must time out instead of hanging")
+        .expect_err("a stalled invitation is not a valid invitation");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_upload_and_finish_calls_time_out() {
+    let identity = HostIdentity::generate();
+    let bound = std::time::Duration::from_secs(5);
+    let short = std::time::Duration::from_millis(50);
+    let now = crate::util::now_unix_ms();
+
+    // Attachment file over access-http: reserve and raw upload succeed, finish
+    // hangs.
+    let (url, server) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: access_http_reservation(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+        ScriptedResponse::Hang,
+    ])
+    .await;
+    let client = AccessClient::new(url).with_timeouts(short, short);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.bin");
+    let ciphertext = b"attachment-ciphertext";
+    std::fs::write(&path, ciphertext).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext)
+    };
+    let error = tokio::time::timeout(
+        bound,
+        client.upload_attachment_file(
+            &file,
+            ciphertext.len() as u64,
+            &digest,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "attachment-key",
+            now + 60_000,
+            "",
+            &identity,
+        ),
+    )
+    .await
+    .expect("attachment finish must time out instead of hanging")
+    .expect_err("a stalled finish is not a published attachment");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+    server.abort();
+
+    // Result object over access-http: reserve and raw upload succeed, finish
+    // hangs.
+    let (url, server) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: access_http_reservation(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+        ScriptedResponse::Hang,
+    ])
+    .await;
+    let client = AccessClient::new(url).with_timeouts(short, short);
+    let error = tokio::time::timeout(
+        bound,
+        client.upload_result_object(
+            b"result-ciphertext",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "request-1",
+            now + 60_000,
+            1,
+            "connection-1",
+            &identity,
+        ),
+    )
+    .await
+    .expect("result finish must time out instead of hanging")
+    .expect_err("a stalled finish is not a published result");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_provider_part_puts_time_out() {
+    let identity = HostIdentity::generate();
+    let bound = std::time::Duration::from_secs(5);
+    let short = std::time::Duration::from_millis(50);
+    let now = crate::util::now_unix_ms();
+
+    // Attachment file S3 uploadParts: the reservation arrives and the provider
+    // part PUT stalls.
+    let (provider_url, provider) = serve_hanging().await;
+    let ciphertext = b"attachment-ciphertext";
+    let (url, server) = serve_scripted(vec![ScriptedResponse::Reply {
+        status: 200,
+        content_type: "application/json",
+        body: s3_parts_reservation(ciphertext.len(), &provider_url),
+    }])
+    .await;
+    let client = AccessClient::new(url).with_timeouts(short, short);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.bin");
+    std::fs::write(&path, ciphertext).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext)
+    };
+    let error = tokio::time::timeout(
+        bound,
+        client.upload_attachment_file(
+            &file,
+            ciphertext.len() as u64,
+            &digest,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "attachment-key",
+            now + 60_000,
+            "",
+            &identity,
+        ),
+    )
+    .await
+    .expect("attachment part PUT must time out instead of hanging")
+    .expect_err("a stalled part PUT is not an attachment");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+    provider.abort();
+    server.abort();
+
+    // Result object S3 uploadParts: same provider part PUT path via
+    // upload_reserved_bytes.
+    let (provider_url, provider) = serve_hanging().await;
+    let payload = b"result-ciphertext";
+    let (url, server) = serve_scripted(vec![ScriptedResponse::Reply {
+        status: 200,
+        content_type: "application/json",
+        body: s3_parts_reservation(payload.len(), &provider_url),
+    }])
+    .await;
+    let client = AccessClient::new(url).with_timeouts(short, short);
+    let error = tokio::time::timeout(
+        bound,
+        client.upload_result_object(
+            payload,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "request-1",
+            now + 60_000,
+            1,
+            "connection-1",
+            &identity,
+        ),
+    )
+    .await
+    .expect("result part PUT must time out instead of hanging")
+    .expect_err("a stalled part PUT is not a result");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+    provider.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_s3_download_plan_provider_times_out() {
+    let payload = b"plan-body".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let (provider_url, provider) = serve_hanging().await;
+    let plan = serde_json::json!({
+        "url": format!("{provider_url}/object"),
+        "headers": [],
+        "expiresAtUnixMs": (crate::util::now_unix_ms() + 60_000).to_string(),
+        "ciphertextBytes": reference.ciphertext_bytes.to_string(),
+        "sha256": STANDARD.encode(&reference.sha256),
+        "ownerNodeId": reference.owner_node_id,
+    })
+    .to_string();
+    let (url, server) = serve_scripted(vec![ScriptedResponse::Reply {
+        status: 200,
+        content_type: "application/json",
+        body: plan,
+    }])
+    .await;
+    let short = std::time::Duration::from_millis(50);
+    let client = AccessClient::new(url)
+        .with_timeouts(short, short)
+        .with_plan_timeout(short);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.fetch_relay_object(&reference, &HostIdentity::generate()),
+    )
+    .await
+    .expect("S3 plan provider read must time out instead of hanging")
+    .expect_err("a stalled provider is not ciphertext");
+    assert!(matches!(error, AccessError::Transport(_)), "{error:?}");
+    provider.abort();
+    server.abort();
+}
+
 #[tokio::test]
 async fn relay_objects_are_fetched_with_a_host_signature() {
-    let (url, captured) = serve_once(200, "ciphertext-bytes").await;
+    let (url, captured) = serve_raw_once(200, b"ciphertext-bytes").await;
     let identity = HostIdentity::generate();
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ..Default::default()
+    };
     let bytes = AccessClient::new(url)
-        .fetch_relay_object("0123456789abcdef0123456789abcdef", &identity)
+        .fetch_relay_object(&reference, &identity)
         .await
         .unwrap();
     assert_eq!(bytes, b"ciphertext-bytes");
@@ -191,13 +692,309 @@ async fn relay_objects_are_fetched_with_a_host_signature() {
 }
 
 #[tokio::test]
+async fn raw_fetch_is_bounded_by_the_declared_ciphertext_length() {
+    // Declared 8 bytes, server offers 10: the raw read must stop at the
+    // declared length instead of buffering the extra bytes first.
+    let (url, captured) = serve_raw_once(200, b"0123456789").await;
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ciphertext_bytes: 8,
+        ..Default::default()
+    };
+    let error = match AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+    {
+        Err(error) => error,
+        Ok(bytes) => panic!(
+            "raw fetch accepted {} bytes for a declared {} byte reference",
+            bytes.len(),
+            reference.ciphertext_bytes
+        ),
+    };
+    assert!(
+        matches!(error, AccessError::BodyTooLarge),
+        "error = {error}"
+    );
+    let _ = captured.await;
+}
+
+#[tokio::test]
+async fn raw_fetch_without_content_length_is_bounded_by_the_declared_length() {
+    let (url, captured) = serve_raw_until_eof(b"0123456789").await;
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ciphertext_bytes: 8,
+        ..Default::default()
+    };
+    let error = match AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+    {
+        Err(error) => error,
+        Ok(bytes) => panic!(
+            "raw fetch accepted {} streaming bytes for a declared {} byte reference",
+            bytes.len(),
+            reference.ciphertext_bytes
+        ),
+    };
+    assert!(
+        matches!(error, AccessError::BodyTooLarge),
+        "error = {error}"
+    );
+    let _ = captured.await;
+}
+
+#[tokio::test]
+async fn legacy_zero_length_raw_fetch_is_bounded_by_the_documented_cap() {
+    let (url, server) = serve_oversize_raw(MAX_LEGACY_REFERENCED_BODY_BYTES + 1).await;
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ..Default::default()
+    };
+    let error = match AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+    {
+        Err(error) => error,
+        Ok(bytes) => panic!(
+            "legacy zero-length raw fetch returned {} bytes, cap {}",
+            bytes.len(),
+            MAX_LEGACY_REFERENCED_BODY_BYTES
+        ),
+    };
+    assert!(
+        matches!(error, AccessError::BodyTooLarge),
+        "error = {error}"
+    );
+    server.abort();
+}
+
+fn download_reference(payload: &[u8], owner: &str) -> whalerein_proto::PayloadReference {
+    use sha2::{Digest as _, Sha256};
+    whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        owner_node_id: owner.into(),
+        ciphertext_bytes: payload.len() as u64,
+        sha256: Sha256::digest(payload).to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        purpose: whalerein_proto::PayloadPurpose::Request as i32,
+    }
+}
+
+fn plan_value(
+    address: std::net::SocketAddr,
+    reference: &whalerein_proto::PayloadReference,
+    headers: &[(&str, &str)],
+) -> serde_json::Value {
+    serde_json::json!({
+        "url": format!("http://{address}/provider/object"),
+        "headers": headers
+            .iter()
+            .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+            .collect::<Vec<_>>(),
+        "expiresAtUnixMs": (crate::util::now_unix_ms() + 60_000).to_string(),
+        "ciphertextBytes": reference.ciphertext_bytes.to_string(),
+        "sha256": STANDARD.encode(&reference.sha256),
+        "ownerNodeId": reference.owner_node_id,
+    })
+}
+
+/// Serve one S3 plan exchange: the first connection answers the plan that
+/// matches `reference`, the second answers the provider object with
+/// `provider_body` and its real content length.
+async fn serve_plan_exchange(
+    reference: &whalerein_proto::PayloadReference,
+    provider_body: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = plan_value(address, reference, &[]).to_string();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut read = 0;
+            loop {
+                let count = stream.read(&mut buffer[read..]).await.unwrap();
+                read += count;
+                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let (content_type, body) = if index == 0 {
+                ("application/json", plan.clone().into_bytes())
+            } else {
+                ("application/octet-stream", provider_body.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn s3_download_plan_is_followed_and_ciphertext_verified() {
+    let payload = b"s3-plan-ciphertext".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = plan_value(address, &reference, &[("x-provider-token", "signed-token")]).to_string();
+    let server_payload = payload.clone();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut read = 0;
+            loop {
+                let count = stream.read(&mut buffer[read..]).await.unwrap();
+                read += count;
+                if String::from_utf8_lossy(&buffer[..read]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let (content_type, body) = if index == 0 {
+                ("application/json", plan.clone().into_bytes())
+            } else {
+                ("application/octet-stream", server_payload.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let bytes = AccessClient::new(format!("http://{address}"))
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+        .unwrap();
+    assert_eq!(bytes, payload);
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("plan server completes")
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].starts_with("GET /provider/object "));
+    assert!(requests[1]
+        .to_ascii_lowercase()
+        .contains("x-provider-token: signed-token"));
+}
+
+#[tokio::test]
+async fn download_plan_must_match_the_reference_before_contacting_the_provider() {
+    let payload = b"plan-bytes".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let address = "127.0.0.1:1".parse().unwrap();
+    let mut wrong_owner = plan_value(address, &reference, &[]);
+    wrong_owner["ownerNodeId"] = "another-node".into();
+    let mut wrong_digest = plan_value(address, &reference, &[]);
+    wrong_digest["sha256"] = STANDARD.encode([0u8; 32]).into();
+    let mut wrong_length = plan_value(address, &reference, &[]);
+    wrong_length["ciphertextBytes"] = (reference.ciphertext_bytes + 1).to_string().into();
+    let mut expired = plan_value(address, &reference, &[]);
+    expired["expiresAtUnixMs"] = (crate::util::now_unix_ms() - 1).to_string().into();
+    let framing = plan_value(address, &reference, &[("content-length", "10")]);
+    for (name, plan) in [
+        ("wrong owner", wrong_owner),
+        ("wrong digest", wrong_digest),
+        ("wrong length", wrong_length),
+        ("expired", expired),
+        ("framing header", framing),
+    ] {
+        let body: &'static str = Box::leak(plan.to_string().into_boxed_str());
+        let (url, captured) = serve_once(200, body).await;
+        let error = AccessClient::new(url)
+            .fetch_relay_object(&reference, &HostIdentity::generate())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AccessError::InvalidBody),
+            "{name}: error = {error}"
+        );
+        let _ = captured.await;
+    }
+}
+
+#[tokio::test]
+async fn s3_download_plan_provider_bytes_are_digest_checked() {
+    let payload = b"expected-ciphertext".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    // Same length, different bytes: only the digest can reject this body.
+    let tampered = vec![b'x'; payload.len()];
+    let (url, server) = serve_plan_exchange(&reference, tampered).await;
+    let error = AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::BodyMismatch),
+        "error = {error}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("server completes")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn s3_download_plan_provider_over_length_body_is_too_large() {
+    let payload = b"01234567".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let (url, server) = serve_plan_exchange(&reference, b"0123456789".to_vec()).await;
+    let error = AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::BodyTooLarge),
+        "error = {error}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("server completes")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn s3_download_plan_provider_short_body_is_a_body_mismatch() {
+    let payload = b"0123456789abcdef".to_vec();
+    let reference = download_reference(&payload, "access-node-1");
+    let (url, server) = serve_plan_exchange(&reference, b"0123456789".to_vec()).await;
+    let error = AccessClient::new(url)
+        .fetch_relay_object(&reference, &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::BodyMismatch),
+        "error = {error}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("server completes")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_rejected_relay_fetch_is_typed() {
     let (url, captured) = serve_once(403, "{}").await;
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        ..Default::default()
+    };
     let error = AccessClient::new(url)
-        .fetch_relay_object(
-            "0123456789abcdef0123456789abcdef",
-            &HostIdentity::generate(),
-        )
+        .fetch_relay_object(&reference, &HostIdentity::generate())
         .await
         .unwrap_err();
     assert!(matches!(error, AccessError::Rejected { status: 403 }));
@@ -641,6 +1438,94 @@ async fn attachment_objects_upload_over_http_after_manifest_refusal() {
     assert!(requests[1].contains("PAYLOAD_PURPOSE_ATTACHMENT_PART"));
 }
 
+async fn serve_reserve_refusal(status: u16) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 65536];
+        let read = stream.read(&mut buffer).await.unwrap();
+        requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+        let response =
+            format!("HTTP/1.1 {status} Refused\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        // A wrong manifest-less retry is absorbed here so the test can both
+        // fail on the returned status and report how many requests were sent.
+        if let Ok(Ok((mut stream, _))) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await
+        {
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response =
+                "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn attachment_object_reserve_refusal_is_not_masked_by_a_manifest_retry() {
+    let (url, server) = serve_reserve_refusal(429).await;
+    let error = AccessClient::new(url)
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::Rejected { status: 429 }),
+        "error = {error}"
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn attachment_file_reserve_refusal_is_not_masked_by_a_manifest_retry() {
+    use sha2::{Digest as _, Sha256};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.ciphertext");
+    std::fs::write(&path, b"sealed").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = Sha256::digest(b"sealed").to_vec();
+    let (url, server) = serve_reserve_refusal(503).await;
+    let error = AccessClient::new(url)
+        .upload_attachment_file(
+            &file,
+            6,
+            &digest,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            "",
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AccessError::Rejected { status: 503 }),
+        "error = {error}"
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 1);
+}
+
 #[tokio::test]
 async fn attachment_objects_upload_s3_parts() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -968,4 +1853,21 @@ fn verify_hybrid(identity: &HostIdentity, message: &[u8], proof: &[u8]) {
         whalerein_crypto::HybridPublicKey::try_from(identity.public_key().as_slice()).unwrap();
     let signature = whalerein_crypto::HybridSignature::try_from(proof).unwrap();
     public.verify(message, &signature).unwrap();
+}
+
+/// The transfer bound is the Host-side upload budget, not the control-plane
+/// request bound. `docs/deploy.md` documents `upload_timeout` as 2 min and
+/// `proto/v1/transport_profiles.json` advertises `transferTimeoutMs` 120000.
+#[test]
+fn access_transfer_timeout_matches_documented_upload_budget() {
+    assert_eq!(
+        ACCESS_TRANSFER_TIMEOUT,
+        std::time::Duration::from_secs(120),
+        "Host upload transfer bound must match the documented 2 min upload_timeout"
+    );
+    assert_eq!(
+        ACCESS_REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(10),
+        "control-plane request bound stays separate and unchanged"
+    );
 }

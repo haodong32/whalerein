@@ -33,7 +33,7 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 			SHA256:          object.Digest,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true, false)
+	}, true, false, false)
 	if err != nil {
 		return UploadTarget{}, err
 	}
@@ -95,7 +95,7 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 			SHA256:          req.SHA256,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true, false)
+	}, true, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -203,7 +203,7 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true, true)
+	}, true, true, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -269,7 +269,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true, false)
+	}, true, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -477,7 +477,7 @@ func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, 
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, false, false)
+	}, false, false, true)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -516,8 +516,10 @@ func (s *Service) Cleanup(ctx context.Context) error {
 // loadObject performs the checks shared by every object route: epoch, owner,
 // object id, authentication, expiry and (optionally) the bound grant
 // revisions. The verify callback runs only for Host-authority callers and
-// builds the operation-specific canonical text.
-func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify bool) (store.PayloadObject, error) {
+// builds the operation-specific canonical text. Only Delete sets allowExpired:
+// an expired row is already terminal, so deleting it remains an idempotent
+// no-op while every read, verify, finish and upload still refuses it.
+func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify, allowExpired bool) (store.PayloadObject, error) {
 	if !s.Enabled() {
 		return store.PayloadObject{}, ErrDisabled
 	}
@@ -591,7 +593,7 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 	if limitVerify && !s.allowVerify(object.HostID) {
 		return store.PayloadObject{}, ErrRateLimited
 	}
-	if !object.ExpiresAt.After(s.now()) {
+	if !allowExpired && !object.ExpiresAt.After(s.now()) {
 		return store.PayloadObject{}, ErrExpired
 	}
 	if err := s.checkAttachmentFence(ctx, object); err != nil {

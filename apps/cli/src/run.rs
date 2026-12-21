@@ -1,6 +1,7 @@
 //! Command execution. All protocol behavior lives in `whalerein-core`.
 
 use std::io::{IsTerminal, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +15,9 @@ use whalerein_core::api::test_support::wire as whalerein_proto;
 use whalerein_core::api::{
     AttachmentLimits, AttachmentReference, Cancellation, ClientService, CreateSessionInput,
     DiagnosticContext, DiagnosticExportMode, DiagnosticExportTarget, DownloadRequest,
-    ObservationInterests, PairingDecision, PairingPrompt, PendingQueueAction, SecretStore,
-    SessionEventPayload, SessionInventoryRequest, SessionKey, SessionModel, WaitReason,
+    ObservationInterests, OnlineStatus, PairingDecision, PairingPrompt, PendingQueueAction,
+    SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey, SessionModel,
+    WaitReason,
 };
 use whalerein_core::conversation::ViewUpdate;
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
@@ -223,6 +225,45 @@ impl Execution {
 
     fn is_interactive(&self) -> bool {
         self.is_interactive_with_tty(std::io::stdin().is_terminal())
+    }
+}
+
+/// Pairing state that survives a `host connect` interrupt: the resolved Host
+/// (for pending-pairing and finish reporting) and whether pairing already
+/// committed before the bounded readiness wait.
+#[derive(Default)]
+struct ConnectProgress {
+    resolved_host: std::sync::Mutex<Option<String>>,
+    committed: AtomicBool,
+}
+
+impl ConnectProgress {
+    fn set_resolved(&self, host: &str) {
+        *self
+            .resolved_host
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(host.to_owned());
+    }
+
+    fn mark_committed(&self) {
+        self.committed.store(true, Ordering::SeqCst);
+    }
+
+    /// Record that pairing committed and this is its resolved Host.
+    fn resolve(&self, host: &str) {
+        self.set_resolved(host);
+        self.mark_committed();
+    }
+
+    fn resolved(&self) -> Option<String> {
+        self.resolved_host
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn committed(&self) -> bool {
+        self.committed.load(Ordering::SeqCst)
     }
 }
 
@@ -480,7 +521,7 @@ where
         Vec::new()
     };
     let cancellation = Cancellation::new();
-    let resolved_connect_host = std::sync::Mutex::new(None::<String>);
+    let connect_progress = ConnectProgress::default();
     let result = if matches!(command, Command::Answer { .. }) {
         run_answer(&core, &cli, &command, key, signal).await
     } else if matches!(command, Command::SessionDownload { .. }) {
@@ -495,7 +536,7 @@ where
             key,
             deadline,
             &cancellation,
-            &resolved_connect_host,
+            &connect_progress,
             output,
             #[cfg(any(test, feature = "bench"))]
             &cli_bench,
@@ -530,7 +571,7 @@ where
             key,
             deadline,
             &cancellation,
-            &resolved_connect_host,
+            &connect_progress,
             output,
             #[cfg(any(test, feature = "bench"))]
             &cli_bench,
@@ -548,14 +589,16 @@ where
                 }
                 if matches!(command, Command::Connect { .. }) {
                     drop(work);
-                    let resolved = resolved_connect_host
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    let resolved = connect_progress.resolved();
                     if let Ok(Some((id, host))) =
                         pending_pairing(&core, &command, resolved.as_deref())
                     {
                         return uncertain_pairing(&core, &command, &id, &host);
+                    }
+                    if connect_progress.committed() {
+                        if let Some(host) = resolved.as_deref() {
+                            return paired_connection_interrupted(&core, &command, host);
+                        }
                     }
                     return CliOutcome::local_failure(&command, "cancelled", "Host connection cancelled.", 2);
                 }
@@ -599,10 +642,7 @@ where
         }
         result => result,
     };
-    let resolved = resolved_connect_host
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let resolved = connect_progress.resolved();
     let mut outcome = finish_core_result(&core, &command, resolved.as_deref(), result);
     if let Some(key) = key {
         outcome.set_session_target(&command, key);
@@ -825,7 +865,7 @@ async fn dispatch(
     key: Option<&SessionKey>,
     deadline: Option<tokio::time::Instant>,
     cancellation: &Cancellation,
-    resolved_connect_host: &std::sync::Mutex<Option<String>>,
+    connect_progress: &ConnectProgress,
     output: &mut (impl std::io::Write + Send),
     #[cfg(any(test, feature = "bench"))] cli_bench: &BenchContext,
 ) -> Result<CliOutcome, CoreError> {
@@ -881,16 +921,16 @@ async fn dispatch(
                 "-",
                 fingerprint.as_deref(),
                 name.as_deref(),
+                connect_progress,
             )
             .await
         }
         Command::Connect { host, .. } => {
             if core.client_config().service == ClientService::WhaleReinCloud {
                 let selected = resolve_cloud_connect_host(core, host.as_deref()).await?;
-                *resolved_connect_host
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(selected.clone());
+                connect_progress.set_resolved(&selected);
                 let outcome = core.connect_cloud(&selected).await?;
+                connect_progress.mark_committed();
                 let data = json!({"host_id": selected, "connection": outcome});
                 finish_host_connect(core, command, cli, &selected, data, HOST_CONNECT_TIMEOUT).await
             } else if let Some(host) = host {
@@ -1198,6 +1238,13 @@ async fn dispatch(
             } else {
                 Vec::new()
             };
+            // A fresh profile has no state directory yet; operation list must
+            // not initialize one just to look for retained revocation evidence.
+            let retained_unconfirmed = if core.data_dir().is_dir() {
+                core.unconfirmed_revoked_commands()?
+            } else {
+                Vec::new()
+            };
             let pairings = match core.client_config().service {
                 ClientService::WhaleReinCloud => core.pending_cloud_pairings()?,
                 ClientService::Standalone => {
@@ -1226,6 +1273,14 @@ async fn dispatch(
                     ));
                 }
             }
+            for request in &retained_unconfirmed {
+                // Revocation retains only opaque request identities; the Host
+                // and command identity were deliberately not kept in that file.
+                human.push_str(&format!(
+                    "{}  unconfirmed_revoked\n",
+                    sanitize_field(request)
+                ));
+            }
             for (id, host) in &pairings {
                 human.push_str(&format!(
                     "{}  {}  pairing\n",
@@ -1246,7 +1301,7 @@ async fn dispatch(
             }
             Ok(CliOutcome::success(
                 command,
-                json!({"sends": sends, "pending_commands": commands, "pending_pairing": pairings.first(), "pending_pairings": pairings, "pairing_history": pairing_history}),
+                json!({"sends": sends, "pending_commands": commands, "unconfirmed_revoked_commands": retained_unconfirmed, "pending_pairing": pairings.first(), "pending_pairings": pairings, "pairing_history": pairing_history}),
                 human,
             ))
         }
@@ -1841,6 +1896,30 @@ fn uncertain_pairing(core: &Core, command: &Command, id: &str, host: &str) -> Cl
     outcome
 }
 
+/// A signal during the bounded post-pairing Host readiness wait must not claim
+/// that the connection was cancelled: pairing already committed and persisted.
+/// Report the confirmed pairing with an interrupted/unconfirmed connection so
+/// the caller retries the connection wait instead of pairing again.
+fn paired_connection_interrupted(core: &Core, command: &Command, host: &str) -> CliOutcome {
+    let mut outcome = core_error_outcome(command, CoreError::Timeout);
+    if let Some(error) = outcome.error.as_mut() {
+        error.diagnostic_id = Some(core.diagnostic_id().to_owned());
+        error.message = format!(
+            "Host {} is paired, but the connection wait was interrupted. Retry `whalerein host connect {}`.",
+            sanitize_field(host),
+            sanitize_field(host),
+        );
+    }
+    let _ = core.save_failure("timeout");
+    outcome.data = Some(json!({
+        "host_id": host,
+        "paired": true,
+        "ws_ready": false,
+        "interrupted": true,
+    }));
+    outcome
+}
+
 fn read_message_input(
     text: &str,
     stdin: bool,
@@ -1976,6 +2055,44 @@ where
         _ => None,
     };
     let key = resolved_key(key)?;
+    if let Some(command_id) = command_id {
+        // An explicit command id is a recovery handle first. Recover the
+        // durable Host journal outcome without reading or re-validating the
+        // question batch, which may already have settled or advanced. Only a
+        // proven absent command falls through to a fresh answer.
+        let recovered = tokio::select! {
+            biased;
+            _ = &mut signal => {
+                return Ok(CliOutcome::local_failure(
+                    command,
+                    "cancelled",
+                    "Question answer cancelled before submission.",
+                    2,
+                ));
+            }
+            result = core.recover_answer_command(key, command_id) => result?,
+        };
+        if let Some(handle) = recovered {
+            if handle.status != OnlineStatus::Succeeded {
+                return Err(CoreError::UnknownResult);
+            }
+            let Some(receipt) = &handle.question_receipt else {
+                // A recovered durable command that is not a question answer must
+                // not be reported as this answer's success.
+                return Err(CoreError::UnknownResult);
+            };
+            if receipt.batch_id != batch.as_str() {
+                return Err(CoreError::Conflict(
+                    "Recovered answer belongs to another question batch.".into(),
+                ));
+            }
+            return Ok(CliOutcome::success(
+                command,
+                command_data(&handle),
+                render_command(&handle),
+            ));
+        }
+    }
     if input.is_none() && !cli.is_interactive() {
         return Err(CoreError::InvalidInput(
             "Run in a terminal to answer interactively, or supply --input FILE.".into(),
@@ -2161,6 +2278,7 @@ async fn pair(
     uri: &str,
     fingerprint: Option<&str>,
     name: Option<&str>,
+    connect_progress: &ConnectProgress,
 ) -> Result<CliOutcome, CoreError> {
     // `-` reads the invitation from standard input so the one-time token never
     // appears in argv, `ps` output or shell history. Surrounding whitespace is
@@ -2254,6 +2372,7 @@ async fn pair(
         .await
     {
         Ok(outcome) => {
+            connect_progress.resolve(&outcome.host_id);
             let data = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
             finish_host_connect(
                 core,

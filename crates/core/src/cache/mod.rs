@@ -96,6 +96,10 @@ pub(crate) struct CommandIntent<'a> {
     pub access_url: &'a str,
     pub host_fingerprint: &'a str,
     pub command_kind: &'a str,
+    /// Session scope of the durable command: the parent for a fork, the
+    /// answered session for a question answer, or empty when the command has
+    /// no session scope. It is a recorded client-side fact, never derived from
+    /// a later caller-supplied batch id.
     pub command_parent_session_id: &'a str,
 }
 
@@ -841,6 +845,7 @@ impl Cache {
         Ok(())
     }
 
+    /// Recorded command kind and session scope for one request identity.
     pub(crate) fn command_identity(
         &self,
         request_id: &str,
@@ -852,6 +857,24 @@ impl Cache {
                 "SELECT command_kind, command_parent_session_id FROM commands WHERE request_id=?1",
                 [request_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Recorded request identity for a durable command id, preferring a
+    /// non-terminal row so recovery by command id settles the pending identity.
+    pub(crate) fn request_id_for_command(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<String>, CacheError> {
+        self.conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT request_id FROM commands WHERE command_id=?1 ORDER BY CASE WHEN status IN ('unknown', 'received', 'host_accepted') THEN 0 ELSE 1 END, updated_at_unix_ms DESC, request_id LIMIT 1",
+                [command_id],
+                |row| row.get(0),
             )
             .optional()
             .map_err(Into::into)

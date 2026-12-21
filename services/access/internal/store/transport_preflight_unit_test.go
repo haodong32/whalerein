@@ -11,7 +11,7 @@ import (
 func TestTransportPreflightMarkerCannotRewriteHostOutcomes(t *testing.T) {
 	tests := []HostResultUpdate{
 		{TransportPreflight: true, Status: whalereinv1.OnlineStatus_succeeded, ErrorCode: whalereinv1.ErrorCode_payload_too_large},
-		{TransportPreflight: true, Status: whalereinv1.OnlineStatus_rejected, ErrorCode: whalereinv1.ErrorCode_unavailable},
+		{TransportPreflight: true, Status: whalereinv1.OnlineStatus_rejected, ErrorCode: whalereinv1.ErrorCode_internal},
 	}
 	for _, update := range tests {
 		began := false

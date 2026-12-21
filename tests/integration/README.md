@@ -14,7 +14,6 @@ expanding scope or repeating a run.
 
 ```bash
 ./repo test protocol-vectors --only observation_artifact
-./repo test storage --parallel 2
 ./repo test chain --only test_send
 ./repo test native-dsh --only test_native_adapter_creation_concurrency_and_restart
 ./repo test protocol
@@ -36,15 +35,13 @@ on the native Linux runner at the dispatch revision and keeps its report as
 an artifact. Complete manual runs still require a main-ancestor revision and
 produce the full-suite verification record.
 
-The storage target compiles tagged Go test binaries and publishes the native
-case inventories and authored descriptions before importing its Python module.
-Tests already present in the unit binaries are excluded from the inventory.
 The transport target builds tagged Go tests for WebSocket packet boundaries,
-receiver budgets, staged messages, and delivery classes. The Rust Hub fixture
-runs the CLI identity flow against Access and also exercises the Host request
-router against retired epochs and invalid object responses. The identity case
-uses node-local SQLite and the fixture owner approves pairing through the same
-Hub API as the application owner.
+receiver budgets, staged messages, and delivery classes. The chain, native-dsh
+and transport targets compose those binaries and fixtures into their isolated
+cases. The Rust Hub fixture runs the CLI identity flow against Access and also
+exercises the Host request router against retired epochs and invalid object
+responses. The identity case uses node-local SQLite and the fixture owner
+approves pairing through the same Hub API as the application owner.
 
 ## Isolation and fixtures
 

@@ -209,7 +209,8 @@ func TestRunCleanupStopsPromptlyWhenContextIsCanceled(t *testing.T) {
 }
 
 // When expired requests and pairing tokens exist, cleanup processes them and records cleanup
-// counts.
+// counts. Both expected outcomes must be logged before cancellation so the test
+// does not race the second retention task under race/load.
 func TestRunCleanupClearsExpiredDataAndLogsCleanupCounts(t *testing.T) {
 	s, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
@@ -239,17 +240,25 @@ func TestRunCleanupClearsExpiredDataAndLogsCleanupCounts(t *testing.T) {
 		runCleanup(runCtx, s, 5*time.Millisecond, time.Hour, 30*24*time.Hour, logger, nil)
 		close(done)
 	}()
-	waitFor(t, time.Second, func() bool {
-		return strings.Contains(logs.String(), "expired request bodies cleared")
-	})
+	if err := waitFor(t, 5*time.Second, func() bool {
+		logged := logs.String()
+		return strings.Contains(logged, "expired request bodies cleared") &&
+			strings.Contains(logged, "expired pairing tokens deleted")
+	}); err != nil {
+		cancel()
+		t.Fatalf("cleanup did not log both expected outcomes: %v; logs = %s", err, logs.String())
+	}
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("cleanup did not stop")
 	}
-	if !strings.Contains(logs.String(), "expired pairing tokens deleted") {
-		t.Fatalf("logs = %s", logs.String())
+	logged := logs.String()
+	for _, want := range []string{"expired request bodies cleared", "expired pairing tokens deleted"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("missing %q in logs = %s", want, logged)
+		}
 	}
 }
 

@@ -67,20 +67,58 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				})
 			}
 			if checkErr != nil {
-				code := whalereinv1.ErrorCode_unavailable
-				if errors.Is(checkErr, ErrForbidden) {
+				// Only these classes are deterministic facts about the
+				// reference; a transient ErrUnavailable (or an unclassified
+				// decoding failure) is not evidence that it is unreadable.
+				deterministic := true
+				code := whalereinv1.ErrorCode_error_code_unspecified
+				switch {
+				case errors.Is(checkErr, ErrForbidden):
 					code = whalereinv1.ErrorCode_forbidden
+				case errors.Is(checkErr, ErrExpired):
+					code = whalereinv1.ErrorCode_expired
+				case errors.Is(checkErr, ErrNotFound):
+					code = whalereinv1.ErrorCode_not_found
+				case errors.Is(checkErr, ErrInvalidRequest):
+					code = whalereinv1.ErrorCode_invalid_argument
+				default:
+					deterministic = false
 				}
-				if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
-					RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID,
-					Status: whalereinv1.OnlineStatus_rejected, ErrorCode: code,
-					At: now,
-				}); applyErr != nil {
-					return applyErr
+				if deterministic {
+					// These classes are Access-local deterministic facts
+					// decided before any frame could reach the Host, so mark
+					// the result as a transport preflight. The store still
+					// degrades it to unknown/unavailable when the row may
+					// already have been published or retried, because only a
+					// first, never-published attempt can claim the request was
+					// not executed.
+					if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
+						RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID,
+						Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code,
+						At: now,
+					}); applyErr != nil {
+						return applyErr
+					}
+					s.metrics.ResultRejected()
+					s.logger.Warn("referenced request no longer readable",
+						"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID)
+					continue
 				}
-				s.metrics.ResultRejected()
-				s.logger.Warn("referenced request no longer readable",
-					"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID)
+				// Defer the transient failure through the bounded
+				// publish-retry budget like the host-offline ambiguous path,
+				// so a persistent outage exhausts to unknown instead of
+				// terminalizing the first attempt as rejected.
+				if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+					return markErr
+				}
+				if retry {
+					s.observeCommandRetry(row, attempt, observation.OutcomeTimeout, rowStarted)
+				}
+				s.logger.Warn("referenced request check unavailable; deferring",
+					"host", s.masker.Host(row.HostID),
+					"request", s.masker.Request(row.RequestID),
+					"attempt", attempt,
+					"trace_id", row.TraceID, "error", checkErr.Error())
 				continue
 			}
 		}

@@ -1,0 +1,191 @@
+"""Failure handling for the disposable iOS loopback stack control tool."""
+
+import argparse
+import importlib.util
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "tools" / "ios-stack" / "ios_stack.py"
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt", reason="ios-stack control uses POSIX locking and process groups"
+)
+
+
+@pytest.fixture
+def stack(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location("ios_stack_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "DATA_DIR", tmp_path / "data")
+    return module
+
+
+@contextmanager
+def held_lock(module):
+    import fcntl
+
+    module.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    handle = os.open(module.DATA_DIR / "update.lock", os.O_CREAT | os.O_WRONLY, 0o600)
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        yield
+    finally:
+        os.close(handle)
+
+
+def test_up_reports_a_held_stack_lock_without_a_traceback(stack, tmp_path, capsys):
+    with held_lock(stack):
+        result = stack.cmd_up(
+            argparse.Namespace(state=str(tmp_path / "run"), fresh=False, env=False, timeout=1)
+        )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "busy" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_down_reports_a_held_stack_lock_without_a_traceback(stack, tmp_path, capsys):
+    with held_lock(stack):
+        result = stack.cmd_down(argparse.Namespace(state=str(tmp_path / "run")))
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "busy" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_down_reports_an_unreachable_docker_daemon_instead_of_crashing(
+    stack, tmp_path, monkeypatch, capsys
+):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    docker = fake_bin / "docker"
+    docker.write_text("#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "state.json").write_text(json.dumps({"schema": stack.SCHEMA, "run_id": "run-1"}))
+
+    result = stack.cmd_down(argparse.Namespace(state=str(run)))
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "Traceback" not in captured.err
+    payload = json.loads(captured.out)
+    assert payload["cleaned"] is False
+    assert payload["remaining"] == []
+    assert any("Cannot verify container" in error for error in payload["errors"])
+    assert run.exists(), "an unverified cleanup must preserve the run directory"
+    assert (stack.DATA_DIR / "last-down.json").exists()
+
+
+def test_cleanup_removes_both_legacy_labelled_containers(stack, tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    removed = []
+    monkeypatch.setattr(stack, "find_owned_pids", lambda directory, run_id: [])
+
+    def remove(name, run_id):
+        removed.append(name)
+        return True
+
+    monkeypatch.setattr(stack, "remove_owned_container", remove)
+    result = stack.cleanup_run(run, {"run_id": "run-1"})
+
+    assert removed == [stack.LEGACY_POSTGRES_CONTAINER, stack.LEGACY_MOSQUITTO_CONTAINER]
+    assert result["removed_containers"] == removed
+
+
+def test_down_verifies_both_legacy_labelled_containers(stack, tmp_path, monkeypatch, capsys):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "state.json").write_text(json.dumps({"schema": stack.SCHEMA, "run_id": "run-1"}))
+    checked = []
+    monkeypatch.setattr(
+        stack,
+        "cleanup_run",
+        lambda directory, state=None: {
+            "removed_containers": [],
+            "errors": [],
+        },
+    )
+    monkeypatch.setattr(stack, "container_info", lambda name: checked.append(name) or None)
+    monkeypatch.setattr(stack, "find_owned_pids", lambda directory, run_id: [])
+
+    result = stack.cmd_down(argparse.Namespace(state=str(run)))
+
+    assert result == 0
+    assert checked == [stack.LEGACY_POSTGRES_CONTAINER, stack.LEGACY_MOSQUITTO_CONTAINER]
+
+
+def test_down_refuses_legacy_containers_without_a_recorded_run_identity(
+    stack, tmp_path, monkeypatch, capsys
+):
+    run = tmp_path / "missing-run"
+    labels = {
+        stack.LABEL_STACK: "1",
+        stack.LABEL_WORKTREE: stack.WORKTREE_ID,
+        stack.LABEL_RUN: "other-run",
+    }
+    monkeypatch.setattr(
+        stack,
+        "container_info",
+        lambda name: {
+            "id": "container-id",
+            "image": "legacy-image",
+            "state": {"Status": "running"},
+            "labels": labels,
+        },
+    )
+    monkeypatch.setattr(stack, "find_owned_pids", lambda directory, run_id: [])
+
+    result = stack.cmd_down(argparse.Namespace(state=str(run)))
+
+    captured = capsys.readouterr()
+    assert result == 1
+    payload = json.loads(captured.out)
+    assert payload["cleaned"] is False
+    assert payload["remaining"] == [
+        stack.LEGACY_POSTGRES_CONTAINER,
+        stack.LEGACY_MOSQUITTO_CONTAINER,
+    ]
+    assert any("does not belong to this run" in error for error in payload["errors"])
+    assert not run.exists()
+    assert (stack.DATA_DIR / "last-down.json").exists()
+
+
+def test_down_uses_the_run_marker_after_an_interrupted_run(stack, tmp_path, monkeypatch, capsys):
+    run = tmp_path / "run"
+    run.mkdir()
+    # An interrupted run never reached state.json; only the teardown marker
+    # written before supervision started records its identity.
+    (run / "run.marker").write_text("run-from-marker\n")
+    monkeypatch.setattr(stack, "container_info", lambda name: None)
+    monkeypatch.setattr(stack, "_pid_alive", lambda pid: False)
+    seen = []
+
+    def owned_pids(directory, run_id):
+        seen.append(run_id)
+        return [4242] if run_id == "run-from-marker" else []
+
+    monkeypatch.setattr(stack, "find_owned_pids", owned_pids)
+
+    result = stack.cmd_down(argparse.Namespace(state=str(run)))
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert result == 1
+    assert seen and set(seen) == {"run-from-marker"}, (
+        "down must scan with the run.marker fallback after an interrupted run"
+    )
+    assert payload["remaining"] == ["pid:4242"]
+    assert run.exists(), "a run with surviving processes keeps its directory"

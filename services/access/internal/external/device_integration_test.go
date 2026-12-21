@@ -97,6 +97,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	ctx := context.Background()
 	database, _ := storetest.NewSQLite(t)
 	provider := newProvider(t)
+	trust, _ := provider.trust(t)
 	hostKey := bytes.Repeat([]byte{1}, 32)
 	deviceKey := bytes.Repeat([]byte{2}, 32)
 	peer := &regionalPairingPeer{
@@ -112,10 +113,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deps := externalDependencies(external.Trust{
-		Issuer: issuerID, ServiceIdentity: serviceURL, Region: regionID,
-		Keys: []external.VerificationKey{{ID: provider.key.id, PublicKey: provider.key.public}},
-	}, database, "wss://access.fixture.test:443")
+	deps := externalDependencies(trust, database, "wss://access.fixture.test:443")
 	deps.DevicePairing, deps.DeviceGrants, deps.DeviceEnforcer = claims, database, enforcement
 	service, err := external.New(deps)
 	if err != nil {

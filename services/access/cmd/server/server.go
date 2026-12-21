@@ -572,7 +572,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	wsServer.SetAuthenticators(wsAuth{service: authService}, wsAuth{service: authService})
 	wsServer.SetHostDeviceGrants(hostDeviceGrants{store: db})
 	enforcer.SetRegistry(wsServer)
-	if err := wsServer.BindHandlers(ctx, ws.Handlers{
+	// One cancellable service context owns background workers and WebSocket
+	// readiness work. BindHandlers receives it so shutdown can cancel HostReady
+	// work even when a server error, not a signal, triggers the stop.
+	serviceCtx, cancelService, err := bindServiceHandlers(ctx, wsServer, ws.Handlers{
 		Result:      requestService.HandleHostResult,
 		Event:       eventService.Handle,
 		RequestLane: requestLaneService,
@@ -581,9 +584,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		VerifyReady: verifyReady,
 		Ready:       handleReady,
 		RememberKey: authService.RememberHostAuthorizationKey,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
+	defer cancelService()
 
 	dependencies := httpapi.Dependencies{
 		SeparateMetrics:          metricsAddr != "",
@@ -627,11 +632,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return fmt.Errorf("listen public: %w", err)
 	}
 
-	lifecycle := serviceLifecycle{
-		readiness:       readiness,
-		readyDelay:      time.Second,
-		shutdownTimeout: 120 * time.Second,
-	}
+	lifecycle := newServiceLifecycle(readiness)
+	lifecycle.workerCtx = serviceCtx
+	lifecycle.cancelWorkers = cancelService
 	if controlClient != nil {
 		lifecycle.onDrain = func() { controlClient.SetDraining(true) }
 	}
@@ -683,6 +686,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				MinVersion:   tls.VersionTLS13,
 			})
 		}
+	}
+
+	if ops.wired != nil {
+		ops.wired(serviceCtx, cancelService, publicListener)
 	}
 
 	var usageWorker func(context.Context) error

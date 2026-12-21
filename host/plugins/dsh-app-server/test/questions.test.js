@@ -148,6 +148,119 @@ test('open cancellation, caller abort, and plugin detachment settle only the own
   assert.deepEqual(await request, answer)
 })
 
+test('open request hooks restore the caller signal once the local answer resolves', async () => {
+  const { agent, answer, close, questions, scope } = setup()
+  const original = new AbortController()
+  const request = { agent, questions, signal: original.signal }
+
+  const result = await scope.capture(request, async () => answer)
+
+  assert.deepEqual(result, answer)
+  assert.equal(request.signal, original.signal)
+  assert.equal(original.signal.aborted, false)
+  close()
+})
+
+test('open request hooks restore the caller signal when the local handler throws', async () => {
+  const { agent, close, questions, scope } = setup()
+  const original = new AbortController()
+  const request = { agent, questions, signal: original.signal }
+  const failure = new Error('fixture local failure')
+
+  await assert.rejects(scope.capture(request, async () => { throw failure }), failure)
+
+  assert.equal(request.signal, original.signal)
+  close()
+})
+
+test('open request hooks restore the caller signal after plugin detachment', async () => {
+  const { agent, answer, close, questions, scope } = setup()
+  const original = new AbortController()
+  const request = { agent, questions, signal: original.signal }
+  const local = Promise.withResolvers()
+  let observed
+  const pending = scope.capture(request, () => {
+    observed = request.signal
+    return local.promise
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.notEqual(observed, original.signal)
+
+  close()
+  local.resolve(answer)
+
+  assert.deepEqual(await pending, answer)
+  assert.equal(request.signal, original.signal)
+})
+
+test('open request hooks leave a signal replaced by a later layer untouched', async () => {
+  const { agent, answer, close, questions, scope } = setup()
+  const original = new AbortController()
+  const replacement = new AbortController()
+  const request = { agent, questions, signal: original.signal }
+
+  const result = await scope.capture(request, async () => {
+    request.signal = replacement.signal
+    return answer
+  })
+
+  assert.deepEqual(result, answer)
+  assert.equal(request.signal, replacement.signal)
+  close()
+})
+
+test('open request hooks forward a combined signal that aborts with the caller', async () => {
+  const { agent, close, questions, scope } = setup()
+  const original = new AbortController()
+  const request = { agent, questions, signal: original.signal }
+  const observed = Promise.withResolvers()
+  const forwarded = Promise.withResolvers()
+  const pending = scope.capture(request, () => {
+    observed.resolve(request.signal)
+    request.signal.addEventListener('abort', () => forwarded.resolve(request.signal.reason), { once: true })
+    return new Promise(() => {})
+  })
+  const combined = await observed.promise
+  assert.notEqual(combined, original.signal)
+  assert.equal(combined.aborted, false)
+
+  const reason = new Error('fixture caller abort')
+  original.abort(reason)
+
+  assert.equal(await forwarded.promise, reason)
+  assert.equal(combined.aborted, true)
+  await assert.rejects(pending, { message: 'fixture caller abort' })
+  close()
+})
+
+test('open request hooks keep the combined signal live until the local handler settles', async () => {
+  const { agent, answer, call, close, list, questions, scope } = setup()
+  const original = new AbortController()
+  const request = { agent, questions, signal: original.signal }
+  const observed = Promise.withResolvers()
+  const local = Promise.withResolvers()
+  const pending = scope.capture(request, () => {
+    observed.resolve(request.signal)
+    return local.promise
+  })
+  const [item] = await list()
+  assert.deepEqual(await call('question.answer', { ...item, answer }), { outcome: 'confirmed' })
+
+  const combined = await observed.promise
+  await new Promise(resolve => setImmediate(resolve))
+  // The hook returned early on the remote answer, but the still-running local
+  // handler keeps observing the forwarded signal until it settles.
+  assert.equal(request.signal, combined)
+  assert.equal(combined.aborted, true)
+  assert.equal(original.signal.aborted, false)
+
+  local.resolve(answer)
+  await pending
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(request.signal, original.signal)
+  close()
+})
+
 test('continued answers use the exact live root and report native availability', async () => {
   const { answer, call, close, controller, list, questions, view, userQuestions } = setup()
   view.active.push({ callId: 'persisted-call', questions, state: 'continued' })

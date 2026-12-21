@@ -173,11 +173,16 @@ impl AppState {
         &self.products
     }
 
+    /// Record why the Hub is absent and publish the same reason through
+    /// `ServiceSettings.error`, so Settings and Advanced explain the startup
+    /// failure instead of rendering an empty, apparently usable Hub.
     pub fn set_startup_error(&self, error: impl Into<String>) {
+        let error = error.into();
         *self
             .startup_error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.clone());
+        self.service().error = Some(error);
     }
 
     fn service(&self) -> std::sync::MutexGuard<'_, ServiceRuntime> {
@@ -1278,6 +1283,11 @@ mod harness_tests {
             "the Hub service could not start: disk"
         );
         assert_eq!(state.service_settings().mode, "cloud");
+        assert_eq!(
+            state.service_settings().error.as_deref(),
+            Some("the Hub service could not start: disk"),
+            "windows must be able to explain a startup failure through service settings"
+        );
         assert_eq!(state.sign_in_status().state, SignInState::Idle);
     }
 
@@ -1747,6 +1757,14 @@ mod harness_tests {
             .err()
             .expect("no runtime")
             .starts_with("the Hub service could not start:"));
+        assert!(
+            state
+                .service_settings()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("the Hub service could not start:")),
+            "the startup failure must reach the Settings/Advanced error surface"
+        );
         assert!(state.hub().is_err());
     }
 

@@ -51,6 +51,33 @@ func (s *Store) S3PendingUploads(ctx context.Context, limit int) ([]PayloadObjec
 	return collectPayloads(rows)
 }
 
+// S3LiveUploadIDs returns every provider upload id still owned by a reserved,
+// unexpired row. The incomplete-upload sweep protects against a bounded
+// reconciliation page: a fixed LIMIT can omit an older live upload and let the
+// age sweep abort it even though its durable reservation still owns it.
+func (s *Store) S3LiveUploadIDs(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.poolQuery(ctx, `
+		SELECT upload_id FROM temporary_ciphertext_objects
+		WHERE backend = 's3' AND upload_id <> '' AND state = 'reserved' AND expires_at > ?1
+		ORDER BY updated_at, object_id`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var uploads []string
+	for rows.Next() {
+		var uploadID string
+		if err := rows.Scan(&uploadID); err != nil {
+			return nil, err
+		}
+		uploads = append(uploads, uploadID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return uploads, nil
+}
+
 // PayloadS3Stats is one aggregate snapshot for S3-backed rows. It mirrors
 // PayloadStats and adds the two counters cleanup and recovery need: uploads
 // with a provider id and expired rows waiting for a confirmed deletion.

@@ -258,6 +258,11 @@ fn sort_wire_sessions(sessions: &mut [whalerein_proto::SessionSummary]) {
 }
 
 type Handler = Arc<dyn Fn(MockRequest) -> MockResponse + Send + Sync>;
+pub type HeaderHook = Arc<dyn Fn(&MockRequest) -> Vec<(String, String)> + Send + Sync>;
+
+fn no_headers() -> HeaderHook {
+    Arc::new(|_| Vec::new())
+}
 
 pub struct MockServer {
     url: url::Url,
@@ -266,6 +271,13 @@ pub struct MockServer {
 
 impl MockServer {
     pub async fn start(handler: Handler) -> Self {
+        Self::start_with_headers(handler, no_headers()).await
+    }
+
+    /// Start an HTTP mock that can add response headers per request. Tests use
+    /// this for Access protocol headers such as the Host-listing truncation
+    /// flag, which the fixed response head cannot express.
+    pub async fn start_with_headers(handler: Handler, headers: HeaderHook) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -273,7 +285,7 @@ impl MockServer {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(serve_mock(stream, handler.clone()));
+                tokio::spawn(serve_mock(stream, handler.clone(), headers.clone()));
             }
         });
         Self {
@@ -290,6 +302,11 @@ impl MockServer {
 
     #[cfg(test)]
     pub async fn start_tls(handler: Handler) -> (Self, Vec<u8>) {
+        Self::start_tls_with_headers(handler, no_headers()).await
+    }
+
+    #[cfg(test)]
+    pub async fn start_tls_with_headers(handler: Handler, headers: HeaderHook) -> (Self, Vec<u8>) {
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use std::net::IpAddr;
 
@@ -317,9 +334,10 @@ impl MockServer {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let handler = handler.clone();
+                let headers = headers.clone();
                 tokio::spawn(async move {
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        serve_mock(stream, handler).await;
+                        serve_mock(stream, handler, headers).await;
                     }
                 });
             }
@@ -347,8 +365,10 @@ impl Drop for MockServer {
 async fn serve_mock(
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     handler: Handler,
+    headers: HeaderHook,
 ) {
     if let Some(request) = read_request(&mut stream).await {
+        let extra_headers = headers(&request);
         let response = handler(request);
         if response.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(response.delay_ms)).await;
@@ -367,12 +387,18 @@ async fn serve_mock(
         } else {
             "application/octet-stream"
         };
-        let header =
-            format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            response.status, reason, content_type, response.body.len()
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            response.status,
+            reason,
+            content_type,
+            response.body.len()
         );
-        let _ = stream.write_all(header.as_bytes()).await;
+        for (name, value) in extra_headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes()).await;
         let _ = stream.write_all(&response.body).await;
         let _ = stream.shutdown().await;
     }
@@ -748,6 +774,9 @@ pub struct FakeHost {
     /// Error returned for every read-only `CheckVersions` query. Used to prove
     /// that a version-check failure is classified instead of looping.
     pub version_check_error: Option<ErrorCode>,
+    /// Error returned for `WatchSession` start, to exercise watch-start
+    /// terminal versus retryable classification.
+    pub watch_start_error: Option<ErrorCode>,
     /// Exact version-check rows returned when the query succeeds.
     pub version_checks: Option<Vec<whalerein_proto::VersionCheck>>,
     handshake_request_ids: HashSet<String>,
@@ -815,6 +844,18 @@ pub struct FakeHost {
     pub omit_channel_receive: bool,
     pub revoke_after_command: bool,
     pub drop_command_receipts: bool,
+    /// Drop the HTTP response of every query submission, so the client sees a
+    /// retryable transport failure instead of a Host answer.
+    pub drop_query_responses: bool,
+    /// Answer a `command_id` already admitted under another request id with
+    /// the WebSocket receipt Access sends for a duplicate command identity:
+    /// `status=rejected` for the new request id, naming the durable command id.
+    pub reject_duplicate_command_receipts: bool,
+    /// Number of duplicate-command submissions the fake Access rejected.
+    pub duplicate_command_rejections: usize,
+    /// Overrides the durable command id named by a duplicate rejection, to
+    /// exercise the client's receipt identity check.
+    pub duplicate_rejection_command_id_override: Option<String>,
     /// When set, the fake Access answers every WebSocket command, read and
     /// heartbeat with `503` plus `reason=quota_exhausted` and this hint.
     pub quota_block_retry_after_ms: Option<u32>,
@@ -944,6 +985,12 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn command_result_ids(&self) -> Vec<String> {
         self.command_results.keys().cloned().collect()
+    }
+
+    /// Seed a durable Host journal result without a local client submission,
+    /// modelling a command that originated on another profile or device.
+    pub fn seed_command_result(&mut self, command_id: &str, payload: ResponsePayload) {
+        self.command_results.insert(command_id.to_owned(), payload);
     }
 
     pub fn set_query_unavailable(&mut self, value: bool) {
@@ -1184,6 +1231,7 @@ impl FakeHost {
             fail_handshake_polls_after_replacement: false,
             fail_handshake_polls: false,
             version_check_error: None,
+            watch_start_error: None,
             version_checks: None,
             handshake_request_ids: HashSet::new(),
             pending_source_error: None,
@@ -1228,6 +1276,10 @@ impl FakeHost {
             omit_channel_receive: false,
             revoke_after_command: false,
             drop_command_receipts: false,
+            drop_query_responses: false,
+            reject_duplicate_command_receipts: false,
+            duplicate_command_rejections: 0,
+            duplicate_rejection_command_id_override: None,
             quota_block_retry_after_ms: None,
             quota_blocked_frames: 0,
             omit_next_command_response_body: false,
@@ -2535,19 +2587,24 @@ impl FakeHost {
                     ..Default::default()
                 }
             }
-            Some(Payload::WatchSession(watch)) => ResponsePayload {
-                payload: Some(whalerein_proto::response_payload::Payload::WatchReady(
-                    fake_watch(
-                        &watch.session_id,
-                        &self.history_cut,
-                        self.history_watch_projection
-                            .as_deref()
-                            .unwrap_or("projection-1"),
-                        self.question_descriptor.clone(),
-                    ),
-                )),
-                ..Default::default()
-            },
+            Some(Payload::WatchSession(watch)) => {
+                if let Some(code) = self.watch_start_error {
+                    return Err(code);
+                }
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::WatchReady(
+                        fake_watch(
+                            &watch.session_id,
+                            &self.history_cut,
+                            self.history_watch_projection
+                                .as_deref()
+                                .unwrap_or("projection-1"),
+                            self.question_descriptor.clone(),
+                        ),
+                    )),
+                    ..Default::default()
+                }
+            }
             Some(Payload::CheckVersions(_)) => {
                 if let Some(code) = self.version_check_error {
                     return Ok(ResponsePayload {
@@ -2928,10 +2985,17 @@ impl FakeHost {
                     )
                 }
                 Some(whalerein_proto::request_payload::Payload::AnswerQuestion(answer)) => {
+                    let phase = if answer.expected_phase
+                        == whalerein_proto::QuestionPhase::QuestionOpen as i32
+                    {
+                        whalerein_proto::QuestionPhase::QuestionSettled
+                    } else {
+                        whalerein_proto::QuestionPhase::QuestionReplyQueued
+                    };
                     whalerein_proto::response_payload::Payload::QuestionReceipt(
                         whalerein_proto::QuestionReceipt {
                             batch_id: answer.batch_id,
-                            phase: whalerein_proto::QuestionPhase::QuestionReplyQueued as i32,
+                            phase: phase as i32,
                         },
                     )
                 }
@@ -3304,6 +3368,53 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                     let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
                         continue;
                     };
+                    let (duplicate, rejection_command_id) = {
+                        let mut host = shared.host.lock().unwrap();
+                        let duplicate = host.reject_duplicate_command_receipts
+                            && host.requests.values().any(|state| {
+                                state.command_id == request.command_id
+                                    && state.request_id != request.request_id
+                            });
+                        if duplicate {
+                            host.duplicate_command_rejections += 1;
+                        }
+                        (
+                            duplicate,
+                            host.duplicate_rejection_command_id_override.clone(),
+                        )
+                    };
+                    if duplicate {
+                        // Mirror Access's strict receipt identity: the new
+                        // request identity is rejected with a receipt that
+                        // still names the durable command, and the Host never
+                        // receives a second execution.
+                        let receipt = RequestReceipt {
+                            request_id: request.request_id.clone(),
+                            status: OnlineStatus::Rejected as i32,
+                            command_id: rejection_command_id
+                                .unwrap_or_else(|| request.command_id.clone()),
+                            expires_at_unix_ms: request.expires_at_unix_ms,
+                        };
+                        let reply_channel = crate::access::device_receipt_channel(
+                            &request.host_id,
+                            &request.device_id,
+                        );
+                        let message_id = {
+                            let mut inner = shared.state.lock().unwrap();
+                            inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                            inner.next_pkid
+                        };
+                        let bytes = ws_frame(
+                            crate::access::ws::FrameType::Deliver,
+                            crate::access::ws::FLAG_RELIABLE,
+                            &reply_channel,
+                            request.request_id.clone().into_bytes(),
+                            receipt.encode_to_vec(),
+                            u64::from(message_id),
+                        );
+                        let _ = outgoing.send(bytes);
+                        continue;
+                    }
                     let (receipt, state) = {
                         let mut host = shared.host.lock().unwrap();
                         if !host.host_online {
@@ -3778,6 +3889,11 @@ impl FakeAccess {
                 && request.path.ends_with("/requests")
                 && serde_json::from_slice::<HostRequest>(&request.body)
                     .is_ok_and(|request| request.kind == RequestKind::Command as i32);
+            let drop_query = host.drop_query_responses
+                && request.method == "POST"
+                && request.path.ends_with("/requests")
+                && serde_json::from_slice::<HostRequest>(&request.body)
+                    .is_ok_and(|request| request.kind == RequestKind::Query as i32);
             let mut response = host.handle(request);
             if hello {
                 host.pair_hello_calls += 1;
@@ -3787,7 +3903,7 @@ impl FakeAccess {
                 host.saved_pair_finish = Some((finish_body.unwrap(), response.body));
                 return MockResponse::empty(0);
             }
-            if drop_receipt || drop_revoke_receipt {
+            if drop_receipt || drop_revoke_receipt || drop_query {
                 MockResponse::empty(0)
             } else {
                 response
