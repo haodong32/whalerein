@@ -64,6 +64,8 @@ DSH_BIN = NATIVE_TOOLS / "node_modules/.bin/dsh"
 WORKTREE_ID = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:12]
 # Earlier runs may still need their labeled fixture container removed.
 LEGACY_POSTGRES_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-pg"
+LEGACY_MOSQUITTO_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-mqtt"
+LEGACY_CONTAINERS = (LEGACY_POSTGRES_CONTAINER, LEGACY_MOSQUITTO_CONTAINER)
 LABEL_STACK = "com.whalerein.ios-stack"
 LABEL_RUN = "com.whalerein.ios-stack.run"
 LABEL_WORKTREE = "com.whalerein.ios-stack.worktree"
@@ -907,7 +909,7 @@ log:
             self.source.close()
         except OSError:
             errors.append("DSH fixture cleanup failed")
-        for name in (LEGACY_POSTGRES_CONTAINER,):
+        for name in LEGACY_CONTAINERS:
             try:
                 if remove_owned_container(name, self.run_id):
                     removed.append(name)
@@ -1202,7 +1204,7 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
         start = starts.get(str(pid), "")
         if _pid_alive(pid) and not _terminate_pid(pid, start, markers) and _pid_alive(pid):
             errors.append(f"process ownership unverified: {pid}")
-    for name in (LEGACY_POSTGRES_CONTAINER,):
+    for name in LEGACY_CONTAINERS:
         try:
             if remove_owned_container(name, run_id):
                 removed.append(name)
@@ -1275,8 +1277,9 @@ def healthy_state(directory: Path) -> dict | None:
 
 def cmd_up(args: argparse.Namespace) -> int:
     directory, _state_path = resolve_state(args.state)
-    handle = lock_stack()
+    handle = None
     try:
+        handle = lock_stack()
         if not args.fresh:
             existing = healthy_state(directory)
             if existing is not None:
@@ -1345,7 +1348,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         sys.stderr.write(f"ios-stack up failed ({error.code}): {error.message}\n")
         return 1
     finally:
-        handle.close()
+        if handle is not None:
+            handle.close()
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -1429,7 +1433,11 @@ def cmd_restart(args: argparse.Namespace) -> int:
 
 def cmd_down(args: argparse.Namespace) -> int:
     directory, state_path = resolve_state(args.state)
-    handle = lock_stack()
+    try:
+        handle = lock_stack()
+    except StackError as error:
+        sys.stderr.write(f"ios-stack down failed ({error.code}): {error.message}\n")
+        return 1
     try:
         state = read_json(state_path)
         pids = read_json(directory / "pids.json") or {}
@@ -1448,8 +1456,13 @@ def cmd_down(args: argparse.Namespace) -> int:
             "state_path": str(state_path),
         }
         remaining = []
-        for name in (LEGACY_POSTGRES_CONTAINER,):
-            info = container_info(name)
+        for name in LEGACY_CONTAINERS:
+            try:
+                info = container_info(name)
+            except StackError as error:
+                if error.message not in cleanup["errors"]:
+                    cleanup["errors"].append(error.message)
+                continue
             if info is not None:
                 remaining.append(name)
         run_id = (state or {}).get("run_id")
@@ -1465,6 +1478,9 @@ def cmd_down(args: argparse.Namespace) -> int:
         atomic_write_json(DATA_DIR / "last-down.json", result, 0o600)
         print_json(result)
         return 0 if result["cleaned"] else 1
+    except StackError as error:
+        sys.stderr.write(f"ios-stack down failed ({error.code}): {error.message}\n")
+        return 1
     finally:
         handle.close()
 

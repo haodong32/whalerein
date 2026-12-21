@@ -335,6 +335,49 @@ def test_ios_pull_requests_split_the_app_plan_from_the_bindings_build():
     )
 
 
+def test_ios_plan_pins_the_release_scan_gate_in_the_emitted_matrix(monkeypatch, capsys):
+    """The workflow gates Release-only verification on matrix.release_scan.
+
+    A test-only PR skips the scan, while an app PR and every full matrix keep
+    it. Pin the emitted matrix key, not only the selector helper, because
+    .github/workflows/ios.yml reads matrix.release_scan and treats a missing
+    key as false, which would silently disable both Release-only steps.
+    """
+    for paths, expected in [
+        (["apps/ios/WhaleReinTests/AppRuntimeTests.swift"], False),
+        (["apps/ios/WhaleRein/App/WhaleReinApp.swift"], True),
+    ]:
+        monkeypatch.setattr(ci, "changed_paths", lambda *args, _paths=paths: _paths)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "ci",
+                "ios-plan",
+                "--event",
+                "pull_request",
+                "--action",
+                "synchronize",
+                "--base",
+                "base",
+                "--head",
+                "head",
+            ],
+        )
+        ci.main()
+        output = capsys.readouterr().out.splitlines()
+        assert output[:3] == ["build=true", "bindings=false", "integration=false"], output
+        matrix = json.loads(output[3].removeprefix("matrix="))
+        assert len(matrix["include"]) == 1, matrix
+        unit = matrix["include"][0]
+        assert unit["target"] == "ios-unit" and unit["release_scan"] is expected, (paths, unit)
+
+    for suite in ("", "unit", "smoke", "full"):
+        for job in ci.ios_matrix(suite)["include"]:
+            if job["name"] == "unit":
+                assert job["release_scan"] is True, (suite, job)
+
+
 def test_unknown_events_do_not_request_heavy_work():
     assert ci.android_device_changes(ROOT, "unknown", "", "", ["crates/core/src/api.rs"]) is False
     assert ci.ios_changes(ROOT, "unknown", "", "", "", ["crates/core/src/api.rs"]) == (

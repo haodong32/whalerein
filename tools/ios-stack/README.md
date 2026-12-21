@@ -69,9 +69,10 @@ The report is `ios-stack-validation.md`. The companion
 
 `up` prints the JSON contract on stdout and progress on stderr. It is
 idempotent: while the stack is healthy it prints the existing contract again.
-Use `up --fresh` to replace a running stack. `down` stops the processes, removes
-only the two labelled `whalerein-ios-stack-*` containers for this worktree, verifies the result,
-and removes `.data/ios-stack/current`.
+Use `up --fresh` to replace a running stack. `down` stops the processes,
+removes the two labelled legacy containers (`-pg`, `-mqtt`) for this worktree
+when their recorded run identity matches, verifies the result, and removes
+`.data/ios-stack/current`.
 
 The stack emits the file path for a selected Standalone CLI instance.
 
@@ -149,7 +150,7 @@ files are mode 0600; keep the directory user-owned.
 | `invitation [--json] [--refresh]` | Print the current invitation, or mint a fresh one that the Host is online for. |
 | `seed-event KIND` | Drive the native DSH fixture: `output` appends a committed message, `stream` emits preview `x`, holds `WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS` (default 600 ms), then commits `xy`, `preview` emits the preview `x` only, `final` commits `xy`, `approval` creates a pending approval and marks the session running, `running`/`idle` change runtime state. |
 | `restart access\|ws` | Recovery check: restart Access and wait for readiness. `ws` is an alias because the transport runs inside Access. |
-| `down` | Send supervisor shutdown, bound-wait, remove only labelled containers, verify no owned processes/containers remain, then remove `current/`. Exit 1 and keep evidence if verification fails. |
+| `down` | Send supervisor shutdown, bound-wait, remove only the labelled legacy containers whose run identity matches the recorded run, verify no owned processes/containers remain, then remove `current/`. Exit 1 and keep evidence if verification fails. |
 
 All commands accept `--state <state.json|run-dir>` after the subcommand. The
 default is `.data/ios-stack/current`.
@@ -339,7 +340,8 @@ not apply, but the plaintext limitation still does.
   survive in Access SQLite and the Host state directory.
 - Cleanup is verified: `down` exits nonzero and keeps `current/` if a container
   or owned process remains. It never removes unrelated Docker containers or
-  images.
+  images. A labelled legacy container with no matching recorded run identity is
+  refused rather than guessed.
 - `down` is safe to call repeatedly and after a crash (it falls back to the
   recorded state and command-line markers).
 
@@ -379,6 +381,11 @@ not apply, but the plaintext limitation still does.
 - `up` failure codes include `access_failed`, `host_failed`,
   `invitation_failed`, and `timeout`. The stack cleans up what it started
   before returning.
-- If a run is interrupted, `down` uses the recorded state and command markers;
-  if the state directory is gone, it still removes only containers carrying the
-  `com.whalerein.ios-stack=1` label when Docker is available.
+- If a run is interrupted, `down` uses the recorded state and command markers.
+  Legacy `-pg`/`-mqtt` containers are removed only when their
+  `com.whalerein.ios-stack.run` label matches the recorded run identity. If both
+  `state.json` and `run.marker` are gone, `down` cannot prove which run owns a
+  labelled container: it refuses that container (`container_conflict`), reports
+  it under `remaining`, writes `last-down.json`, and exits 1 (keeping
+  `current/` if present). Remove such a container manually only after confirming
+  its `com.whalerein.ios-stack.worktree` label matches this worktree.

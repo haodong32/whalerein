@@ -51,6 +51,7 @@ BINDING_INPUTS = (
     "crates/stream-markdown-core",
     "proto",
     "apps/ios/scripts/build-catalyst-slice.sh",
+    "apps/ios/scripts/prepare-bindings.py",
 )
 FAST_TEST_COUNT = re.compile(r"(?:Executed|Test run with) (\d+) tests?")
 SMOKE_CASES = {
