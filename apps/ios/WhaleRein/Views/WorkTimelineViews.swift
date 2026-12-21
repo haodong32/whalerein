@@ -1,0 +1,225 @@
+// Unified work-step timeline views shared by active turns and folded turn
+// disclosures. Expansion state flows in as a plain value snapshot plus an
+// anchor-preserving toggle callback from TranscriptCollectionCoordinator.
+
+import SwiftUI
+import WhaleReinMobile
+
+struct ActiveWorkStepRows: View {
+    let itemId: String
+    let bridge: AppStateBridge
+    let blocks: [TimelineBlock]
+    var expandedBlockIds: Set<String>? = nil
+    var onToggleExpand: ((String) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                switch block.payload {
+                case .tool(let callId, let name, let summary, let state, _, _, let output, let questions):
+                    let stepId = "\(itemId):t:\(index)"
+                    ToolLine(
+                        callId: callId,
+                        name: name,
+                        summary: summary,
+                        state: state,
+                        output: output,
+                        questions: questions,
+                        stepId: stepId,
+                        bridge: bridge,
+                        isExpandedOverride: expandedBlockIds?.contains(stepId),
+                        onToggleExpand: onToggleExpand.map { toggle in { toggle(stepId) } }
+                    )
+                case .reasoning(let text):
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        Text(verbatim: trimmed)
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(2)
+                    }
+                default:
+                    EmptyView()
+                }
+            }
+        }
+    }
+}
+
+struct TurnWorkDisclosure: View {
+    let itemId: String
+    let bridge: AppStateBridge
+    let blocks: [TimelineBlock]
+    var durationText: String? = nil
+    var expandedBlockIds: Set<String>? = nil
+    var onToggleExpand: ((String) -> Void)? = nil
+
+    private var isExpanded: Bool {
+        if let expandedBlockIds {
+            return expandedBlockIds.contains(itemId)
+        }
+        return bridge.expandedBlockIds.contains(itemId)
+    }
+
+    private var toolCount: Int {
+        blocks.filter { if case .tool = $0.payload { return true }; return false }.count
+    }
+
+    private var labelText: String {
+        WorkSummaryFormatter.label(toolCount: toolCount, durationText: durationText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if let onToggleExpand {
+                    onToggleExpand(itemId)
+                } else {
+                    bridge.toggleBlockExpansion(itemId)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: labelText)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("message.workDisclosure")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                        switch block.payload {
+                        case .reasoning(let text):
+                            let stepId = "\(itemId):r:\(index)"
+                            ReasoningStepRow(
+                                text: text,
+                                stepId: stepId,
+                                bridge: bridge,
+                                isExpandedOverride: expandedBlockIds?.contains(stepId),
+                                onToggleExpand: onToggleExpand.map { toggle in { toggle(stepId) } }
+                            )
+                        case .tool(let callId, let name, let summary, let state, _, _, let output, let questions):
+                            let stepId = "\(itemId):t:\(index)"
+                            ToolLine(
+                                callId: callId,
+                                name: name,
+                                summary: summary,
+                                state: state,
+                                output: output,
+                                questions: questions,
+                                stepId: stepId,
+                                bridge: bridge,
+                                isExpandedOverride: expandedBlockIds?.contains(stepId),
+                                onToggleExpand: onToggleExpand.map { toggle in { toggle(stepId) } }
+                            )
+                        default:
+                            EmptyView()
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 11)
+                .padding(.bottom, 2)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(Color(.separator).opacity(0.6))
+                        .frame(width: 1.5)
+                        .padding(.vertical, 2)
+                        .accessibilityHidden(true)
+                }
+                .padding(.leading, 4)
+            }
+        }
+    }
+}
+
+/// Reasoning block inside an expanded work disclosure. Short and medium notes
+/// display in full without an extra collapse control; only genuinely long
+/// chain-of-thought blocks (> 360 chars or > 6 lines) fold behind a toggle.
+private struct ReasoningStepRow: View {
+    let text: String
+    let stepId: String
+    let bridge: AppStateBridge
+    var isExpandedOverride: Bool? = nil
+    var onToggleExpand: (() -> Void)? = nil
+
+    private var trimmed: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var needsFold: Bool {
+        trimmed.count > 360 || trimmed.split(separator: "\n", omittingEmptySubsequences: false).count > 6
+    }
+
+    private var isExpanded: Bool {
+        if let isExpandedOverride {
+            return isExpandedOverride
+        }
+        return bridge.expandedBlockIds.contains(stepId)
+    }
+
+    var body: some View {
+        if !trimmed.isEmpty {
+            if needsFold {
+                Button {
+                    if let onToggleExpand {
+                        onToggleExpand()
+                    } else {
+                        bridge.toggleBlockExpansion(stepId)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: trimmed)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(isExpanded ? nil : 4)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(isExpanded ? L10n.conversationWorkCollapse.key : L10n.conversationWorkExpand.key)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text(verbatim: trimmed)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+enum WorkSummaryFormatter {
+    static func label(toolCount: Int, durationText: String?) -> String {
+        let toolsLabel = toolCount > 0
+            ? String.localizedStringWithFormat(L10n.conversationWorkingSummary.string, Int64(toolCount))
+            : nil
+        let workedLabel = durationText.map {
+            String(format: L10n.conversationWorkingWorkedFor.string, $0)
+        }
+        switch (workedLabel, toolsLabel) {
+        case let (worked?, tools?):
+            return "\(worked) · \(tools)"
+        case let (worked?, nil):
+            return worked
+        case let (nil, tools?):
+            return tools
+        case (nil, nil):
+            return L10n.conversationWorkingThought.string
+        }
+    }
+}

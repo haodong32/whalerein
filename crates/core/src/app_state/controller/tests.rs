@@ -1938,6 +1938,77 @@ async fn host_monitor_projects_connection_rows_and_stops() {
 }
 
 #[tokio::test]
+async fn host_monitor_reconnect_auto_reconciles_failed_session_list() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller.shared.update(|state| {
+        state.session_list.clear_hosts(&["host-local".to_owned()]);
+        let token = state.session_list.begin_load("host-local");
+        state
+            .session_list
+            .fail(token, AppError::new(ErrorCode::Timeout));
+    });
+    assert_eq!(
+        all(&controller).session_list.display_state,
+        crate::app_state::snapshot::SessionListDisplayState::Failed
+    );
+
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-local".to_owned()],
+        })
+        .await
+        .expect("monitor");
+
+    wait_until(&controller, |controller| {
+        let list = all(controller).session_list;
+        list.display_state == crate::app_state::snapshot::SessionListDisplayState::Content
+            && list.error.is_none()
+            && !list.rows.is_empty()
+    })
+    .await;
+
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+}
+
+#[tokio::test]
+async fn host_monitor_reconnect_auto_recovers_failed_conversation() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-1");
+    controller.shared.stop_observation();
+    controller.shared.update(|state| {
+        state.conversation.open(&session);
+        state
+            .conversation
+            .open_failed(AppError::new(ErrorCode::HostOffline));
+    });
+    assert_eq!(
+        all(&controller).conversation.status,
+        crate::app_state::snapshot::LoadStatus::Failed
+    );
+
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-local".to_owned()],
+        })
+        .await
+        .expect("monitor");
+
+    wait_until(&controller, |controller| {
+        all(controller).conversation.availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+}
+
+#[tokio::test]
 async fn device_lifecycle_and_default_host_are_applied() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller

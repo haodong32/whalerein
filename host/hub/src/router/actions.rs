@@ -122,6 +122,7 @@ impl Hub {
             authority_changes: tokio::sync::broadcast::channel(1).0,
             closed: AtomicBool::new(false),
             agent_changes: tokio::sync::broadcast::channel(32).0,
+            catalog_changes: tokio::sync::broadcast::channel(32).0,
             open_answers: question::OpenAnswers::default(),
             grant_revocations: tokio::sync::watch::channel(()).0,
             inventory_refresh: Mutex::new(BTreeMap::new()),
@@ -136,6 +137,17 @@ impl Hub {
     /// Durable operational store shared with the Host transport layer.
     pub(crate) fn store(&self) -> Arc<Store> {
         self.store.clone()
+    }
+
+    /// Subscribe to Host-level catalog invalidations (Agent presence or
+    /// Session inventory changes).
+    pub fn subscribe_catalog_changes(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.catalog_changes.subscribe()
+    }
+
+    /// Broadcast a best-effort Host catalog invalidation signal.
+    pub(crate) fn notify_catalog_changed(&self) {
+        let _ = self.catalog_changes.send(());
     }
 
     /// The active authority, if configured.
@@ -302,6 +314,9 @@ impl Hub {
             && previous != Some(Availability::Conflict)
         {
             let _ = self.agent_changes.send(registered.public_id.clone());
+        }
+        if previous != Some(registered.availability) {
+            self.notify_catalog_changed();
         }
         Ok(registered)
     }
@@ -1067,7 +1082,9 @@ impl Hub {
     pub fn mark_offline(&self, instance: &str) -> HubResult<()> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
-        self.registry.mark_offline(&binding.authority, instance)
+        self.registry.mark_offline(&binding.authority, instance)?;
+        self.notify_catalog_changed();
+        Ok(())
     }
 
     /// Admit or resume an eligible Cloud device without pairing.

@@ -129,10 +129,12 @@ struct StreamMarkdownTableView: View {
             if let accessible = inline.accessibilityText {
                 inline.text
                     .font(isHeader ? theme.captionStrongFont : .subheadline.monospacedDigit())
+                    .textRenderer(InlineCodeTextRenderer(background: theme.inlineCodeBackground))
                     .accessibilityLabel(Text(verbatim: accessible))
             } else {
                 inline.text
                     .font(isHeader ? theme.captionStrongFont : .subheadline.monospacedDigit())
+                    .textRenderer(InlineCodeTextRenderer(background: theme.inlineCodeBackground))
             }
         }
         .foregroundStyle(isHeader ? theme.secondaryLabel : theme.label)

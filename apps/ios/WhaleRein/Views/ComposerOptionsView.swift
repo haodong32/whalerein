@@ -15,6 +15,7 @@ struct ComposerOptionsView: View {
     let hostId: String
     let sessionId: String
     let source: ComposerOptionsSource
+    @State var pendingSelectionId: String?
 
     struct Projection {
         let picker: ModelPickerView?
@@ -80,6 +81,13 @@ struct ComposerOptionsView: View {
             .navigationTitle(Text("composer.sessionOptions"))
             .inlineNavigationTitle()
             .toolbar {
+                if isSubmitting && pendingSelectionId == nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityIdentifier("composer.options.submitting")
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10nKey.commonDone.key) { dismiss() }
                 }
@@ -102,21 +110,19 @@ struct ComposerOptionsView: View {
             if !model.efforts.isEmpty {
                 Section {
                     ForEach(model.efforts) { effort in
+                        let isDefault = !model.defaultEffort.isEmpty && effort.id == model.defaultEffort
+                        let isSelected = effective.effort == effort.id
+                            || (effective.effort == nil && isDefault)
                         effortRow(
                             provider: effective.provider,
                             model: effective.model,
-                            effortId: effort.id,
+                            effortId: isDefault ? nil : effort.id,
+                            rowId: "effort.\(effort.id)",
                             label: effort.name,
-                            selected: effective.effort == effort.id
+                            isDefault: isDefault,
+                            selected: isSelected
                         )
                     }
-                    effortRow(
-                        provider: effective.provider,
-                        model: effective.model,
-                        effortId: nil,
-                        label: defaultEffortLabel(model),
-                        selected: effective.effort == nil
-                    )
                 } header: {
                     Text("composer.reasoning")
                 } footer: {
@@ -135,36 +141,41 @@ struct ComposerOptionsView: View {
         }
     }
 
-    private func defaultEffortLabel(_ model: ModelPickerModelView) -> String {
-        guard let name = model.efforts.first(where: { $0.id == model.defaultEffort })?.name else {
-            return L10nKey.modelDefaultEffort.string
-        }
-        return "\(L10nKey.modelDefaultEffort.string) (\(name))"
-    }
-
     private func effortRow(
         provider: String,
         model: String,
         effortId: String?,
+        rowId: String,
         label: String,
+        isDefault: Bool,
         selected: Bool
     ) -> some View {
         Button {
-            select(provider: provider, model: model, effort: effortId)
+            guard !selected else { return }
+            select(provider: provider, model: model, effort: effortId, selectionId: rowId)
         } label: {
-            HStack {
+            HStack(spacing: 8) {
                 Text(verbatim: label)
                     .foregroundStyle(.primary)
+                if isDefault {
+                    Text(L10nKey.settingsDefaultCurrent.key)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
-                if selected {
+                if isSubmitting && pendingSelectionId == rowId {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if selected {
                     Image(systemName: "checkmark")
                         .fontWeight(.semibold)
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Color.accentColor)
                         .accessibilityHidden(true)
                 }
             }
             .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .disabled(isModelLoading || isSubmitting)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("composer.effort.\(effortId ?? "default")")
@@ -176,12 +187,8 @@ struct ComposerOptionsView: View {
     private var selectionStatus: some View {
         if let selection = management?.selection {
             switch selection.status {
-            case .idle:
+            case .idle, .submitting:
                 EmptyView()
-            case .submitting:
-                Section {
-                    ProgressView()
-                }
             case .failed:
                 // A stale catalog is rendered once by `modelSections`; here
                 // only the non-stale selection error is surfaced.
@@ -213,8 +220,10 @@ struct ComposerOptionsView: View {
         }
     }
 
-    func select(provider: String, model: String, effort: String?) {
+    func select(provider: String, model: String, effort: String?, selectionId: String) {
+        pendingSelectionId = selectionId
         Task {
+            defer { pendingSelectionId = nil }
             await bridge.selectModel(
                 hostId: hostId,
                 sessionId: sessionId,

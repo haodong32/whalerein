@@ -63,10 +63,8 @@ struct ProjectSessionsView: View {
             // The drill-down covers the root list, so it owns the archive
             // visibility control for the project scope. Without it, revealing
             // archived rows here would have no way to hide them again.
-            if Self.showsArchivedControl(
-                archivedCount: bridge.archivedCount,
-                showsArchived: bridge.showsArchived
-            ) {
+            if overlay == .content,
+               Self.showsArchivedControl(archivedCount: bridge.archivedCount, showsArchived: bridge.showsArchived) {
                 archivedToggle
             }
         }
@@ -80,7 +78,7 @@ struct ProjectSessionsView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(action: onCreate) {
-                    Image(systemName: "plus")
+                    Image(systemName: "square.and.pencil")
                 }
                 .disabled(!bridge.canCreateSession(hostId: hostId))
                 .accessibilityLabel(Text(L10nKey.sessionsCreateTitle.key))
@@ -144,21 +142,24 @@ struct ProjectSessionsView: View {
             Button {
                 bridge.setShowsArchived(!bridge.showsArchived)
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "archivebox")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: "archivebox").font(.footnote)
                     Text(bridge.showsArchived ? L10nKey.sessionsHideArchived.key : L10nKey.sessionsShowArchived.key)
-                        .font(.subheadline)
+                        .font(.footnote)
+                    Text(verbatim: "(\(bridge.archivedCount))")
+                        .font(.footnote.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(verbatim: "\(bridge.archivedCount)")
-                        .font(.subheadline.monospacedDigit())
+                    Spacer(minLength: 0)
+                    Image(systemName: bridge.showsArchived ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.tertiary)
                 }
+                .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
             .accessibilityIdentifier("project.archivedToggle")
         }
     }
@@ -193,6 +194,7 @@ struct ProjectSessionsView: View {
             Text(verbatim: project.cwd)
         } actions: {
             Button(L10nKey.commonRetry.key) { Task { await reload() } }
+                .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("project.empty")
@@ -208,6 +210,7 @@ struct ProjectSessionsView: View {
             Text(verbatim: project.cwd)
         } actions: {
             Button(L10n.commonRetry.key) { Task { await activate() } }
+                .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("project.stale.retry")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -224,6 +227,7 @@ struct ProjectSessionsView: View {
                     await bridge.setSessionWorkspaceFilter(project.cwd)
                 }
             }
+            .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("project.clearFilters")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -238,6 +242,7 @@ struct ProjectSessionsView: View {
             Button(L10nKey.sessionsShowArchived.key) {
                 bridge.setShowsArchived(true)
             }
+            .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("project.archivedOnly.showArchived")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -253,6 +258,7 @@ struct ProjectSessionsView: View {
             Text(L10nKey.errorKey(for: code).key)
         } actions: {
             Button(L10n.commonRetry.key) { Task { await reload() } }
+                .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("project.failed")

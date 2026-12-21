@@ -310,6 +310,14 @@ pub(super) async fn handle_envelope(
                 delivered: false,
             });
         }
+        Ok(crate::sync::OpenedEvent::CatalogChanged(_)) => {
+            return Ok(Handling {
+                flow: Flow::Continue,
+                disposition: DequeueDisposition::Stale,
+                reason: Some("catalog_changed"),
+                delivered: false,
+            });
+        }
         Ok(crate::sync::OpenedEvent::Duplicate) => {
             // A reconnect or outbox replay can legitimately redeliver an already-opened frame;
             // drop it without tearing down the live observation.

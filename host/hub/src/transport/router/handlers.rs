@@ -62,7 +62,8 @@ impl HostRouter {
             session_authorities: Arc::new(Mutex::new(HashMap::new())),
             cloud_route: Mutex::new(None),
             route_challenge: crate::util::random_hex(16),
-            outbox: Mutex::new(None),
+            outbox: Arc::new(Mutex::new(None)),
+            catalog_version: Arc::new(AtomicU64::new(0)),
             #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
             preview_trace: std::sync::OnceLock::new(),
             access: Arc::new(Mutex::new(None)),
@@ -582,6 +583,15 @@ impl HostRouter {
         let metrics = Arc::clone(&self.metrics);
         runtime.spawn(async move {
             run_attachment_maintenance(hub, metrics).await;
+        });
+        let hub_for_catalog = Arc::downgrade(&self.hub);
+        let channels = Arc::clone(&self.channel_registry);
+        let outbox = Arc::clone(&self.outbox);
+        let catalog_version = Arc::clone(&self.catalog_version);
+        let host_id = self.host_id.clone();
+        runtime.spawn(async move {
+            run_catalog_broadcaster(hub_for_catalog, channels, outbox, catalog_version, host_id)
+                .await;
         });
     }
 

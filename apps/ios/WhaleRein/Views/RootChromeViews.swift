@@ -125,7 +125,6 @@ struct KeychainLockedView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.large)
             .accessibilityIdentifier("keychain.retry")
             Spacer(minLength: 0)
         }
@@ -143,14 +142,10 @@ struct ConversationRootPlaceholderView: View {
         Group {
             switch app.rootState {
             case .restoring:
-                VStack(spacing: 12) {
-                    WhaleReinMarkView(size: 40)
-                    ProgressView()
-                    Text(L10n.conversationRestoring.key)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityIdentifier("conversation.restoring")
+                ProgressView(L10n.conversationRestoring.key)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("conversation.restoring")
             case .empty(.noHosts):
                 ContentUnavailableView {
                     Label(L10n.conversationNoHostsTitle.key, systemImage: "desktopcomputer")
@@ -165,13 +160,21 @@ struct ConversationRootPlaceholderView: View {
                         Button(L10n.hostsAdd.key) {
                             app.openManualPairing()
                         }
+                        .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("conversation.addHost")
-                    }
 
-                    Button(L10n.commonRetry.key) {
-                        Task { await app.bootstrapConversation() }
+                        Button(L10n.commonRetry.key) {
+                            Task { await app.bootstrapConversation() }
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("conversation.retry")
+                    } else {
+                        Button(L10n.commonRetry.key) {
+                            Task { await app.bootstrapConversation() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("conversation.retry")
                     }
-                    .accessibilityIdentifier("conversation.retry")
                 }
             case .empty(.noSessions):
                 ContentUnavailableView {
@@ -182,6 +185,7 @@ struct ConversationRootPlaceholderView: View {
                     Button(L10n.commonRetry.key) {
                         Task { await app.bootstrapConversation() }
                     }
+                    .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("conversation.retry")
                 }
             case .failed(.keychainUnavailable):
@@ -204,6 +208,7 @@ struct ConversationRootPlaceholderView: View {
                     Button(L10n.commonRetry.key) {
                         Task { await app.retryLaunch() }
                     }
+                    .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("conversation.retry")
                 }
             case .upgradeRequired(let code):
@@ -228,6 +233,7 @@ struct ConversationRootPlaceholderView: View {
                             await app.retryBlockedRoot()
                         }
                     }
+                    .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("conversation.upgradeRetry")
                 }
             case .ready:

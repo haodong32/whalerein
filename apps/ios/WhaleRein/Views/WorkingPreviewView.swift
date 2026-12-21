@@ -90,7 +90,7 @@ struct WorkingPreviewView: View {
 
             if reasoningExpanded && !live.reasoning.isEmpty {
                 Text(verbatim: live.reasoning)
-                    .font(.callout)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

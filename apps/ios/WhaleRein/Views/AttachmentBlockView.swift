@@ -14,6 +14,7 @@ struct AttachmentBlockView: View {
     let attachmentRef: String
     let hostId: String
     let sessionId: String
+    var embeddedInBubble: Bool = false
 
     @State private var previewURL: URL?
     @State private var sheetURL: URL?
@@ -133,7 +134,8 @@ struct AttachmentBlockView: View {
                 trailing
             }
             .padding(10)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .background(embeddedInBubble ? Color(.systemBackground) : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay { if embeddedInBubble { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(.separator).opacity(0.25), lineWidth: 0.5) } }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

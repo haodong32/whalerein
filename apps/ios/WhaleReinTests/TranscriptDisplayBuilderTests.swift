@@ -430,4 +430,54 @@ struct TranscriptDisplayBuilderTests {
         #expect(rebuilt.changedRows.isEmpty)
         #expect(rebuilt.isPrepend == false)
     }
+
+    @Test("toggling an expansion key only marks the owning row as changed")
+    func expansionKeysScopeToOwningRow() {
+        var builder = TranscriptDisplayBuilder()
+        let firstItem = user("u1", "first")
+        let secondItem = user("u2", "second")
+        let timeline = [firstItem, secondItem]
+
+        let initial = builder.project(
+            timeline: timeline,
+            history: nil,
+            reasoningVisible: true,
+            isRunning: false,
+            liveIsEmpty: true,
+            showsWorking: false,
+            currentRowIds: [],
+            expandedBlockIds: []
+        )
+        #expect(initial.changedRows.isEmpty)
+
+        let expanded = builder.project(
+            timeline: timeline,
+            history: nil,
+            reasoningVisible: true,
+            isRunning: false,
+            liveIsEmpty: true,
+            showsWorking: false,
+            currentRowIds: initial.rowIds,
+            expandedBlockIds: ["u1", "u1:t:0"]
+        )
+        #expect(expanded.changedRows == [.message("u1")])
+        #expect(expanded.rowsById["u1"]?.expandedKeys == ["u1", "u1:t:0"])
+        #expect(expanded.rowsById["u2"]?.expandedKeys.isEmpty == true)
+    }
+
+    @Test("work summary formatter avoids duplicating Worked and pluralizes tool count")
+    func workSummaryFormatterFormatsCleanly() {
+        let worked42 = String(format: L10n.conversationWorkingWorkedFor.string, "42s")
+        let worked1 = String(format: L10n.conversationWorkingWorkedFor.string, "1s")
+        let worked12 = String(format: L10n.conversationWorkingWorkedFor.string, "12s")
+        let twoTools = String.localizedStringWithFormat(L10n.conversationWorkingSummary.string, Int64(2))
+        let oneTool = String.localizedStringWithFormat(L10n.conversationWorkingSummary.string, Int64(1))
+
+        #expect(WorkSummaryFormatter.label(toolCount: 2, durationText: "42s") == "\(worked42) · \(twoTools)")
+        #expect(WorkSummaryFormatter.label(toolCount: 1, durationText: "1s") == "\(worked1) · \(oneTool)")
+        #expect(WorkSummaryFormatter.label(toolCount: 0, durationText: "12s") == worked12)
+        #expect(WorkSummaryFormatter.label(toolCount: 2, durationText: nil) == twoTools)
+        #expect(WorkSummaryFormatter.label(toolCount: 1, durationText: nil) == oneTool)
+        #expect(WorkSummaryFormatter.label(toolCount: 0, durationText: nil) == L10n.conversationWorkingThought.string)
+    }
 }

@@ -425,6 +425,13 @@ message Approval {
 }
 
 
+// Host-level catalog invalidation signal. Clients do not apply incremental
+// patches from this frame; they coalesce it into a single-flight session
+// list reconcile whenever `version` advances.
+message HostCatalogChanged {
+  uint64 version = 1;
+}
+
 // Encrypted event plaintext.
 message EventPayload {
   SessionUpdate update = 1;
@@ -432,6 +439,9 @@ message EventPayload {
   // frame because the stream is end-to-end encrypted; the Host sends it when
   // the source no longer has the session.
   WatchClosed watch_closed = 2;
+  // Best-effort Host-level catalog invalidation (Agent presence or Session
+  // summary changes) delivered over the encrypted events channel.
+  HostCatalogChanged catalog_changed = 3;
 }
 
 // Host-side terminal close. reason is a stable string; a client treats every

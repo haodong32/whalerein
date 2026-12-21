@@ -72,11 +72,14 @@ extension ComposerOptionsView {
     }
 
     private func modelRow(_ model: ModelPickerModelView) -> some View {
-        Button {
+        let rowId = "model.\(model.provider).\(model.model)"
+        return Button {
+            guard !model.isEffective else { return }
             select(
                 provider: model.provider,
                 model: model.model,
-                effort: model.defaultEffort.isEmpty ? nil : model.defaultEffort
+                effort: nil,
+                selectionId: rowId
             )
         } label: {
             HStack {
@@ -90,15 +93,19 @@ extension ComposerOptionsView {
                     }
                 }
                 Spacer()
-                if model.isEffective {
+                if isSubmitting && pendingSelectionId == rowId {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if model.isEffective {
                     Image(systemName: "checkmark")
                         .fontWeight(.semibold)
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Color.accentColor)
                         .accessibilityHidden(true)
                 }
             }
             .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .disabled(isModelLoading || isSubmitting)
         .accessibilityLabel(Text(
             model.disambiguateProvider
@@ -112,11 +119,15 @@ extension ComposerOptionsView {
     private func failureSection(_ failures: [AppModelProviderFailureView]) -> some View {
         Section {
             ForEach(failures) { failure in
-                Label(
-                    String(format: L10nKey.modelProviderFailed.string, failure.name),
-                    systemImage: "exclamationmark.triangle"
-                )
-                .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(verbatim: String(format: L10nKey.modelProviderFailed.string, failure.name))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
                 .accessibilityIdentifier("composer.model.failed.\(failure.id)")
             }
             Button(L10nKey.modelReload.key) { reload() }

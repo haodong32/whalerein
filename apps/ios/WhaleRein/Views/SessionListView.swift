@@ -96,7 +96,7 @@ struct SessionListView: View {
     }
 
     var hasArchivedControl: Bool {
-        guard effectiveDisplayState == .content || effectiveDisplayState == .empty else {
+        guard hostsPresentation == .content, sessionOverlay == .content else {
             return false
         }
         return bridge.archivedCount > 0 || bridge.showsArchived

@@ -61,6 +61,7 @@ pub struct ShellStatus {
 /// One live Host-connection stream owned by the app-state controller.
 pub struct HostMonitorSubscription {
     pub changes: mpsc::Receiver<ConnectionSnapshot>,
+    pub catalog_changes: Option<mpsc::Receiver<(String, u64)>>,
 }
 
 impl std::fmt::Debug for HostMonitorSubscription {
@@ -164,7 +165,10 @@ pub trait CoreBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, CoreResult<HostMonitorSubscription>> {
         Box::pin(async {
             let (_sender, changes) = mpsc::channel(1);
-            Ok(HostMonitorSubscription { changes })
+            Ok(HostMonitorSubscription {
+                changes,
+                catalog_changes: None,
+            })
         })
     }
     /// Stop the probe and its Host connections.

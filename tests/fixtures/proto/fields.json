@@ -1945,6 +1945,14 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.WatchClosed"
+        },
+        {
+          "json_name": "catalogChanged",
+          "name": "catalog_changed",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.HostCatalogChanged"
         }
       ]
     },
@@ -2406,6 +2414,17 @@
           "number": 300,
           "repeated": false,
           "type": "TYPE_BOOL"
+        }
+      ]
+    },
+    "HostCatalogChanged": {
+      "fields": [
+        {
+          "json_name": "version",
+          "name": "version",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT64"
         }
       ]
     },

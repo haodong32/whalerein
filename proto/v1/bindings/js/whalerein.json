@@ -3210,6 +3210,14 @@
                 }
               }
             },
+            "HostCatalogChanged": {
+              "fields": {
+                "version": {
+                  "type": "uint64",
+                  "id": 1
+                }
+              }
+            },
             "EventPayload": {
               "fields": {
                 "update": {
@@ -3219,6 +3227,10 @@
                 "watch_closed": {
                   "type": "WatchClosed",
                   "id": 2
+                },
+                "catalog_changed": {
+                  "type": "HostCatalogChanged",
+                  "id": 3
                 }
               }
             },

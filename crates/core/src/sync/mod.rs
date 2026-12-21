@@ -102,6 +102,7 @@ impl SyncService {
 pub(crate) enum OpenedEvent {
     Update(SessionUpdate),
     Closed(whalerein_proto::WatchClosed),
+    CatalogChanged(whalerein_proto::HostCatalogChanged),
     /// The AEAD counter was already accepted (e.g. reconnect or outbox redelivery).
     Duplicate,
     /// The AEAD counter fell behind the channel's 128-frame receive window.
@@ -152,6 +153,9 @@ pub(crate) fn open_event(
             return Err(CoreError::Security("invalid watch close scope".into()));
         }
         return Ok(OpenedEvent::Closed(closed));
+    }
+    if let Some(changed) = payload.catalog_changed {
+        return Ok(OpenedEvent::CatalogChanged(changed));
     }
     let update = payload
         .update
@@ -368,6 +372,7 @@ mod tests {
                     )),
                 }),
                 watch_closed: None,
+                catalog_changed: None,
             };
             let aad = EventAad {
                 host_id: "host-1",

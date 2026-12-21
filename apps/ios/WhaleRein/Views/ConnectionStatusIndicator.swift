@@ -7,8 +7,8 @@
 import SwiftUI
 
 enum ConnectionPresentation: Equatable {
-    case healthy(agentCount: Int)
-    case degraded(agentCount: Int)
+    case healthy(agentCount: Int?)
+    case degraded(agentCount: Int?)
     case connecting
     case reconnecting
     case hostOffline(cached: Bool)
@@ -32,7 +32,7 @@ enum ConnectionPresentation: Equatable {
     /// Project one Core Host status into the shared presentation.
     static func host(
         _ status: HostConnectionStatus,
-        agentCount: Int,
+        agentCount: Int?,
         showingCached: Bool
     ) -> ConnectionPresentation {
         switch status {
@@ -160,7 +160,13 @@ struct ConnectionStatusIndicator: View {
     private var label: String {
         switch shown {
         case .healthy(let count), .degraded(let count):
-            return String(format: L10nKey.sessionsStatusOnlineAgents.string, Int64(count))
+            guard let count else {
+                return L10nKey.cloudHostOnline.string
+            }
+            return String.localizedStringWithFormat(
+                NSLocalizedString(L10nKey.sessionsStatusOnlineAgents.rawValue, comment: ""),
+                Int64(count)
+            )
         case .connecting:
             return L10nKey.sessionsStatusConnecting.string
         case .reconnecting:

@@ -318,9 +318,10 @@ extension AppStateBridge {
     func sessionConnectionPresentation(hostId: String) -> ConnectionPresentation {
         guard let host = host(hostId) else { return .connecting }
         let snapshot = sessionHostId == hostId ? sessionList : nil
+        let inventoryLoaded = snapshot?.displayState == .content || snapshot?.displayState == .empty
         return Self.connectionPresentation(
             status: hostStatus(for: hostId, fallbackOnline: host.online),
-            agents: snapshot?.agents ?? [],
+            agents: inventoryLoaded ? (snapshot?.agents ?? []) : nil,
             showingCached: snapshot?.showingCached ?? false
         )
     }
@@ -615,11 +616,20 @@ extension AppStateBridge {
     }
 
     /// Project one Host and its Agent summaries into the shared presentation.
+    /// A `nil` `agents` inventory means the list has not loaded yet (loading or
+    /// failed), so the status renders as plain Online instead of `0 Agents`.
     nonisolated static func connectionPresentation(
         status: HostConnectionStatus,
-        agents: [SessionListAgentSummary],
+        agents: [SessionListAgentSummary]?,
         showingCached: Bool
     ) -> ConnectionPresentation {
+        guard let agents else {
+            return ConnectionPresentation.host(
+                status,
+                agentCount: nil,
+                showingCached: showingCached
+            )
+        }
         let online = agents.filter(\.isOnline).count
         if status.isOnline, !agents.isEmpty, online == 0 {
             let name = agents.count == 1 ? agents.first?.name : nil

@@ -188,7 +188,6 @@ enum InlineTextBuilder {
         if inlineCode {
             attributed.font = font ?? theme.inlineCodeFont
             attributed.foregroundColor = theme.label
-            attributed.backgroundColor = theme.inlineCodeBackground
         } else if let font {
             attributed.font = font
         }
@@ -197,7 +196,10 @@ enum InlineTextBuilder {
             if !inlineCode { attributed.foregroundColor = theme.linkColor }
         }
         let link = url.map { StreamMarkdownInlineLink(text: value, url: $0) }
-        return (Text(attributed), link)
+        let text = inlineCode
+            ? Text(attributed).customAttribute(InlineCodeTextAttribute())
+            : Text(attributed)
+        return (text, link)
     }
 
     private static func styled(_ text: Text, style: MarkdownInlineStyle) -> Text {
@@ -251,11 +253,47 @@ struct StreamMarkdownInlineTextView: View {
             if let accessible = inline.accessibilityText {
                 inline.text
                     .font(font)
+                    .textRenderer(InlineCodeTextRenderer(background: context.theme.inlineCodeBackground))
                     .accessibilityLabel(Text(verbatim: accessible))
             } else {
-                inline.text.font(font)
+                inline.text
+                    .font(font)
+                    .textRenderer(InlineCodeTextRenderer(background: context.theme.inlineCodeBackground))
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct InlineCodeTextAttribute: TextAttribute {}
+
+struct InlineCodeTextRenderer: TextRenderer {
+    let background: Color
+    var cornerRadius: CGFloat = 5
+
+    func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
+        for line in layout {
+            var pendingRect: CGRect?
+            for run in line {
+                if run[InlineCodeTextAttribute.self] != nil {
+                    let rect = run.typographicBounds.rect
+                    pendingRect = pendingRect.map { $0.union(rect) } ?? rect
+                } else {
+                    flushPill(&pendingRect, in: &ctx)
+                }
+            }
+            flushPill(&pendingRect, in: &ctx)
+            for run in line {
+                ctx.draw(run)
+            }
+        }
+    }
+
+    private func flushPill(_ rect: inout CGRect?, in ctx: inout GraphicsContext) {
+        guard let union = rect else { return }
+        let pillRect = union.insetBy(dx: -4, dy: -0.5)
+        let path = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).path(in: pillRect)
+        ctx.fill(path, with: .color(background))
+        rect = nil
     }
 }

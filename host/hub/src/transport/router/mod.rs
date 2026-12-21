@@ -821,6 +821,86 @@ async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>, metrics: Arc<Atta
     }
 }
 
+/// Coalesces Host-level catalog invalidations (Agent presence or Session
+/// lifecycle changes) and broadcasts a lightweight encrypted
+/// `HostCatalogChanged` frame to every connected Device channel.
+async fn run_catalog_broadcaster(
+    hub: std::sync::Weak<Hub>,
+    channels: Arc<ChannelRegistry>,
+    outbox: Arc<Mutex<Option<Outbox>>>,
+    catalog_version: Arc<AtomicU64>,
+    host_id: String,
+) {
+    let mut rx = {
+        let Some(hub) = hub.upgrade() else {
+            return;
+        };
+        hub.subscribe_catalog_changes()
+    };
+    let coalesce = std::time::Duration::from_millis(200);
+    loop {
+        match rx.recv().await {
+            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+        tokio::time::sleep(coalesce).await;
+        while matches!(
+            rx.try_recv(),
+            Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ) {}
+        if hub.upgrade().is_none() {
+            return;
+        }
+        let Some(active_outbox) = outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            continue;
+        };
+        let targets = channels.latest_device_channels();
+        if targets.is_empty() {
+            continue;
+        }
+        let version = catalog_version.fetch_add(1, Ordering::SeqCst) + 1;
+        let payload = whalerein_proto::EventPayload {
+            update: None,
+            watch_closed: None,
+            catalog_changed: Some(whalerein_proto::HostCatalogChanged { version }),
+        };
+        let encoded = payload.encode_to_vec();
+        let created_at = crate::util::now_unix_ms();
+        for (device_id, channel) in targets {
+            let aad = crate::transport::crypto::EventAad {
+                host_id: &host_id,
+                device_id: &device_id,
+                channel_id: channel.channel_id(),
+                created_at_unix_ms: created_at,
+            };
+            let Ok(frame) =
+                channel.seal_event(&crate::transport::crypto::event_aad(&aad), &encoded)
+            else {
+                continue;
+            };
+            let envelope = whalerein_proto::EventEnvelope {
+                host_id: host_id.clone(),
+                device_id: device_id.clone(),
+                channel_id: channel.channel_id().to_string(),
+                nonce: frame.nonce,
+                ciphertext: frame.ciphertext,
+                created_at_unix_ms: created_at,
+                trace_id: "catalog".to_owned(),
+                relay_version: relay_version(),
+                payload_reference: None,
+            };
+            let _ = active_outbox.sender.try_send(Outbound::Event {
+                device_id,
+                envelope,
+            });
+        }
+    }
+}
+
 /// Result of one durable cache row lookup before remote verification.
 enum AttachmentCacheLookup {
     Hit(Box<whalerein_proto::AttachmentMetadata>),
@@ -871,7 +951,8 @@ pub struct HostRouter {
     session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
     route_challenge: String,
-    outbox: Mutex<Option<Outbox>>,
+    outbox: Arc<Mutex<Option<Outbox>>>,
+    catalog_version: Arc<AtomicU64>,
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
     preview_trace: std::sync::OnceLock<Arc<preview_trace::Capture>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,

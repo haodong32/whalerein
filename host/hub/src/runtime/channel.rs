@@ -106,6 +106,27 @@ impl ChannelRegistry {
         Self::default()
     }
 
+    /// Return the most recently active Noise channel for each connected Device.
+    pub(crate) fn latest_device_channels(&self) -> Vec<(String, Arc<SecureChannel>)> {
+        let state = self.lock();
+        let mut latest: HashMap<&str, (i64, Arc<SecureChannel>)> = HashMap::new();
+        for channel in state.channels.values() {
+            let replace = latest
+                .get(channel.device.as_str())
+                .is_none_or(|(ts, _)| channel.last_activity_unix_ms >= *ts);
+            if replace {
+                latest.insert(
+                    channel.device.as_str(),
+                    (channel.last_activity_unix_ms, Arc::clone(&channel.secure)),
+                );
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(device, (_, secure))| (device.to_owned(), secure))
+            .collect()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner
             .lock()

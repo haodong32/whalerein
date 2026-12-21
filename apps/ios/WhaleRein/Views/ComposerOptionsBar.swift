@@ -9,12 +9,36 @@ struct ComposerOptionsBar: View {
     let sessionId: String
     let open: () -> Void
 
-    private var effective: EffectiveModelView? {
+    private var management: SessionManagementSnapshot? {
         guard let mgmt = bridge.sessionManagement,
               mgmt.session?.hostId == hostId,
               mgmt.session?.sessionId == sessionId
         else { return nil }
-        return mgmt.effectiveModel
+        return mgmt
+    }
+
+    private var effective: EffectiveModelView? {
+        management?.picker?.effective ?? management?.effectiveModel
+    }
+
+    private var isBusy: Bool {
+        guard let management else { return false }
+        if management.selection.status == .submitting {
+            return true
+        }
+        return effective == nil
+            && (management.sessionModelStatus == .loading || management.catalogStatus == .loading)
+    }
+
+    private var hasWarning: Bool {
+        guard let management else { return false }
+        if management.selection.status == .failed || management.selection.status == .uncertain {
+            return true
+        }
+        if management.picker?.stale == true {
+            return true
+        }
+        return effective == nil && management.catalogError != nil
     }
 
     @ViewBuilder
@@ -36,7 +60,8 @@ struct ComposerOptionsBar: View {
         let canSelect = bridge.conversation?.composer.canSelectModel == true
         return HStack {
             Button(action: open) {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    leadingGlyph(canSelect: canSelect)
                     if effective?.disambiguateProvider == true,
                        let provider = effective?.providerName, !provider.isEmpty {
                         Text(verbatim: provider)
@@ -45,31 +70,82 @@ struct ComposerOptionsBar: View {
                         Text(verbatim: "/")
                             .foregroundStyle(.tertiary)
                     }
-                    Text(verbatim: effective?.modelName ?? L10nKey.modelTitle.string)
+                    Text(verbatim: titleText(canSelect: canSelect))
+                        .foregroundStyle(titleColor(canSelect: canSelect))
                         .lineLimit(1)
                     if let effort = effective?.effortName ?? effective?.effort, !effort.isEmpty {
-                        Text(verbatim: "·")
-                            .foregroundStyle(.tertiary)
                         Text(verbatim: effort)
-                            .foregroundStyle(.secondary)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(canSelect ? Color.accentColor : Color.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (canSelect ? Color.accentColor : Color.secondary).opacity(0.12),
+                                in: Capsule()
+                            )
+                            .lineLimit(1)
                     }
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
+                    if canSelect {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 12)
+                .padding(.leading, 10)
+                .padding(.trailing, canSelect ? 10 : 12)
                 .padding(.vertical, 6)
                 .liquidGlass(in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color(.separator).opacity(0.28), lineWidth: 0.5)
+                }
             }
             .buttonStyle(.plain)
             .disabled(!canSelect)
-            .opacity(canSelect ? 1 : 0.55)
+            .opacity(canSelect ? 1 : 0.65)
             .accessibilityIdentifier("composer.model")
             Spacer(minLength: 0)
         }
         .padding(.vertical, 2)
+    }
+
+    private func titleText(canSelect: Bool) -> String {
+        if let name = effective?.modelName, !name.isEmpty {
+            return name
+        }
+        if isBusy {
+            return L10nKey.modelLoading.string
+        }
+        return canSelect ? L10nKey.modelChoose.string : L10nKey.modelOffline.string
+    }
+
+    private func titleColor(canSelect: Bool) -> Color {
+        if effective != nil {
+            return .primary
+        }
+        return canSelect || isBusy ? .secondary : Color(.tertiaryLabel)
+    }
+
+    @ViewBuilder
+    private func leadingGlyph(canSelect: Bool) -> some View {
+        if isBusy {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 12, height: 12)
+                .accessibilityHidden(true)
+        } else if hasWarning {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(canSelect ? Color.accentColor : Color.secondary)
+                .accessibilityHidden(true)
+        }
     }
 }

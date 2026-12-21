@@ -141,6 +141,14 @@ impl SessionListStore {
         &self.host_id
     }
 
+    /// Whether the active list is degraded (failed, showing cached rows, or
+    /// carrying a refresh error) and should reconcile once connectivity recovers.
+    pub(crate) fn needs_reconcile(&self) -> bool {
+        self.display_state == SessionListDisplayState::Failed
+            || self.showing_cached
+            || self.error.is_some()
+    }
+
     /// One Agent summary by id, if the catalog projected it.
     pub(crate) fn agent(&self, agent_id: &str) -> Option<&SessionListAgentSummary> {
         self.agents.iter().find(|agent| agent.agent_id == agent_id)

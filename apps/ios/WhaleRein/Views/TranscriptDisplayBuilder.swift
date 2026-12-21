@@ -38,6 +38,7 @@ struct TranscriptMessageFingerprint: Equatable {
     let isTurnEnd: Bool
     let isActiveWorkStep: Bool
     let precedingWork: [TimelineBlock]
+    let expandedKeys: Set<String>
 
     init(
         item: TimelineItem,
@@ -45,7 +46,8 @@ struct TranscriptMessageFingerprint: Equatable {
         showsTimeDivider: Bool,
         isTurnEnd: Bool,
         isActiveWorkStep: Bool,
-        precedingWork: [TimelineBlock]
+        precedingWork: [TimelineBlock],
+        expandedKeys: Set<String> = []
     ) {
         self.item = item
         self.reasoningVisible = reasoningVisible
@@ -53,6 +55,7 @@ struct TranscriptMessageFingerprint: Equatable {
         self.isTurnEnd = isTurnEnd
         self.isActiveWorkStep = isActiveWorkStep
         self.precedingWork = precedingWork
+        self.expandedKeys = expandedKeys
     }
 }
 
@@ -80,6 +83,23 @@ struct TranscriptMessageRow: Equatable {
     let precedingWork: [TimelineBlock]
     let showsTimeDivider: Bool
     let isTurnEnd: Bool
+    let expandedKeys: Set<String>
+
+    init(
+        item: TimelineItem,
+        isActiveWorkStep: Bool,
+        precedingWork: [TimelineBlock],
+        showsTimeDivider: Bool,
+        isTurnEnd: Bool,
+        expandedKeys: Set<String> = []
+    ) {
+        self.item = item
+        self.isActiveWorkStep = isActiveWorkStep
+        self.precedingWork = precedingWork
+        self.showsTimeDivider = showsTimeDivider
+        self.isTurnEnd = isTurnEnd
+        self.expandedKeys = expandedKeys
+    }
 }
 
 /// Immutable result of one projection pass.
@@ -135,6 +155,39 @@ struct TranscriptDisplayBuilder {
         hasBuiltOnce = false
     }
 
+    /// Extracts the subset of expansion keys scoped to one message row so
+    /// toggling one row never invalidates fingerprints of sibling rows.
+    static func scopedExpandedKeys(for itemId: String, from expandedBlockIds: Set<String>) -> Set<String> {
+        guard !expandedBlockIds.isEmpty else { return [] }
+        let prefix = "\(itemId):"
+        var result: Set<String> = []
+        for key in expandedBlockIds where key == itemId || key.hasPrefix(prefix) {
+            result.insert(key)
+        }
+        return result
+    }
+
+    /// Updates the cached fingerprint for a single row after an in-place
+    /// reader expansion toggle, returning the row's new scoped expansion set.
+    mutating func updateExpandedKeys(
+        for itemId: String,
+        expandedBlockIds: Set<String>
+    ) -> Set<String> {
+        let scoped = Self.scopedExpandedKeys(for: itemId, from: expandedBlockIds)
+        if let prev = messageFingerprints[itemId] {
+            messageFingerprints[itemId] = TranscriptMessageFingerprint(
+                item: prev.item,
+                reasoningVisible: prev.reasoningVisible,
+                showsTimeDivider: prev.showsTimeDivider,
+                isTurnEnd: prev.isTurnEnd,
+                isActiveWorkStep: prev.isActiveWorkStep,
+                precedingWork: prev.precedingWork,
+                expandedKeys: scoped
+            )
+        }
+        return scoped
+    }
+
     /// Projects one conversation snapshot into display rows.
     ///
     /// - Parameters:
@@ -145,6 +198,7 @@ struct TranscriptDisplayBuilder {
     ///   - liveIsEmpty: Whether the streaming live preview has no content yet.
     ///   - showsWorking: Whether the working indicator row belongs at the tail.
     ///   - currentRowIds: Row ids currently applied by the renderer.
+    ///   - expandedBlockIds: Currently expanded disclosure/step keys.
     mutating func project(
         timeline: [TimelineItem],
         history: HistoryView?,
@@ -152,7 +206,8 @@ struct TranscriptDisplayBuilder {
         isRunning: Bool,
         liveIsEmpty: Bool,
         showsWorking: Bool,
-        currentRowIds: [TranscriptRowID]
+        currentRowIds: [TranscriptRowID],
+        expandedBlockIds: Set<String> = []
     ) -> TranscriptDisplayProjection {
         let showsHistoryHeader = TranscriptHistoryHeaderVisibility.shows(
             history: history,
@@ -202,12 +257,17 @@ struct TranscriptDisplayBuilder {
                 isTurnEnd = false
             }
 
+            let rowExpandedKeys = Self.scopedExpandedKeys(
+                for: item.itemId,
+                from: expandedBlockIds
+            )
             let row = TranscriptMessageRow(
                 item: item,
                 isActiveWorkStep: entry.isActiveWorkStep,
                 precedingWork: entry.precedingWork,
                 showsTimeDivider: showsTimeDivider,
-                isTurnEnd: isTurnEnd
+                isTurnEnd: isTurnEnd,
+                expandedKeys: rowExpandedKeys
             )
             rows.append(row)
             rowsById[item.itemId] = row
@@ -219,7 +279,8 @@ struct TranscriptDisplayBuilder {
                 showsTimeDivider: showsTimeDivider,
                 isTurnEnd: isTurnEnd,
                 isActiveWorkStep: entry.isActiveWorkStep,
-                precedingWork: entry.precedingWork
+                precedingWork: entry.precedingWork,
+                expandedKeys: rowExpandedKeys
             )
             if let previous = messageFingerprints[item.itemId], previous != fingerprint {
                 changedRows.append(.message(item.itemId))

@@ -118,59 +118,7 @@ impl AppController {
         page_token: OpToken,
         request: crate::api::SessionListRequest,
     ) -> AppResult<()> {
-        let host_id = request.host_id.as_str();
-        // Cache-first paint: project cached SQLite rows before the network so
-        // the list has content immediately. The page then replaces them.
-        let cached = self
-            .shared
-            .backend
-            .cached_sessions(host_id)
-            .await
-            .unwrap_or_default();
-        let seen_marks = self
-            .shared
-            .backend
-            .session_seen_marks(host_id)
-            .await
-            .unwrap_or_default();
-        if !cached.is_empty() {
-            self.shared.commit(&scope, |state| {
-                state
-                    .session_list
-                    .apply_cached(page_token, host_id, &cached, &seen_marks, &[]);
-            });
-        }
-        let (page, agents) = tokio::join!(
-            self.shared.backend.load_session_page(&request),
-            self.shared.backend.load_session_agents(host_id)
-        );
-        let agents =
-            crate::app_state::stores::session_list::agent_summaries(&agents.unwrap_or_default());
-        match page {
-            Ok(list) => {
-                let mut seen_marks = seen_marks;
-                self.absorb_open_session_seen(host_id, &list, &mut seen_marks)
-                    .await;
-                self.shared.commit(&scope, |state| {
-                    state.session_list.apply_page(
-                        page_token,
-                        host_id,
-                        &list,
-                        &seen_marks,
-                        &agents,
-                        false,
-                    );
-                });
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared.commit(&scope, |state| {
-                    state.session_list.fail(page_token, error.clone());
-                });
-                Err(error)
-            }
-        }
+        finish_load_sessions_shared(&self.shared, scope, page_token, request).await
     }
 
     /// Load the next page of the currently filtered session list.
@@ -238,48 +186,6 @@ impl AppController {
                 Err(error)
             }
         }
-    }
-
-    /// Advance the open conversation's seen watermark when the new page names
-    /// it, so the list never paints the open session as unread.
-    async fn absorb_open_session_seen(
-        &self,
-        host_id: &str,
-        list: &crate::api::SessionList,
-        seen_marks: &mut std::collections::HashMap<String, i64>,
-    ) {
-        let open_session_id = {
-            let state = self.shared.state.lock().expect("app state");
-            state
-                .conversation
-                .session()
-                .filter(|open| open.host_id == host_id)
-                .map(|open| open.session_id.clone())
-        };
-        let Some(open_id) = open_session_id else {
-            return;
-        };
-        let Some(summary) = list
-            .sessions
-            .iter()
-            .find(|summary| summary.session_id == open_id)
-        else {
-            return;
-        };
-        if summary.updated_at_unix_ms <= 0 {
-            return;
-        }
-        let entry = seen_marks.entry(open_id.clone()).or_insert(0);
-        *entry = (*entry).max(summary.updated_at_unix_ms);
-        let key = crate::api::SessionKey {
-            host_id: host_id.to_owned(),
-            session_id: open_id,
-        };
-        let _ = self
-            .shared
-            .backend
-            .mark_session_seen(&key, summary.updated_at_unix_ms)
-            .await;
     }
 
     pub(super) async fn open_conversation(&self, session: &SessionRef) -> AppResult<()> {
@@ -414,58 +320,7 @@ impl AppController {
     }
 
     async fn start_observation(&self, generation: u64, session: &SessionRef) -> AppResult<()> {
-        let _observation_start = self.shared.observation_start.lock().await;
-        let still_open = {
-            let state = self.shared.state.lock().expect("app state");
-            state.conversation.is_current(generation, session)
-        };
-        if !still_open {
-            return Ok(());
-        }
-        let key = session.key();
-        let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
-        let interests = ObservationInterests::paged_conversation(30, packet_bytes);
-        match self.shared.backend.observe(&key, interests).await {
-            Ok(subscription) => {
-                let still_open = {
-                    let state = self.shared.state.lock().expect("app state");
-                    state.conversation.is_current(generation, session)
-                };
-                if !still_open {
-                    return Ok(());
-                }
-                let shared = Arc::clone(&self.shared);
-                let watched = session.clone();
-                let mut events = subscription.events;
-                let task = tokio::spawn(async move {
-                    while let Some(event) = events.recv().await {
-                        shared.apply_event(generation, event);
-                    }
-                    shared.end_watch(generation, &watched);
-                });
-                let mut observation = self.shared.observation.lock().expect("observation lock");
-                *observation = Some(Observation { task });
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared
-                    .update_conversation_quiet(generation, session, |conv| {
-                        let has_cache = !conv.snapshot().timeline.is_empty();
-                        if has_cache {
-                            conv.mark_unavailable(
-                                crate::app_state::stores::conversation::availability_for_error(
-                                    &error,
-                                ),
-                                error.clone(),
-                            );
-                        } else {
-                            conv.open_failed(error.clone());
-                        }
-                    });
-                Err(error)
-            }
-        }
+        start_observation_shared(&self.shared, generation, session).await
     }
 
     pub(super) async fn load_older_history(&self) -> AppResult<()> {
@@ -1307,6 +1162,247 @@ impl AppController {
                 }
                 Err(error)
             }
+        }
+    }
+}
+
+/// Schedule a single-flight session list reconcile for `host_id`.
+///
+/// Repeated connectivity or catalog-invalidation signals while a load is
+/// already in flight coalesce into one follow-up pass instead of spawning
+/// overlapping RPCs.
+pub(super) fn schedule_session_list_reconcile(shared: Arc<Shared>, host_id: String) {
+    if host_id.is_empty() {
+        return;
+    }
+    let mut guard = shared
+        .session_list_reconcile
+        .lock()
+        .expect("session list reconcile");
+    if guard.in_flight_host.as_deref() == Some(host_id.as_str()) {
+        guard.dirty_host = Some(host_id);
+        return;
+    }
+    if let Some(previous) = guard.task.take() {
+        previous.abort();
+    }
+    guard.in_flight_host = Some(host_id.clone());
+    guard.dirty_host = None;
+    let cancel = shared.identity_child_token();
+    let shared_for_task = Arc::clone(&shared);
+    let task = tokio::spawn(async move {
+        let mut next_host = Some(host_id);
+        while let Some(target_host) = next_host {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let started = shared_for_task.mutate_mut(|state| {
+                if state.session_list.host_id() != target_host {
+                    return None;
+                }
+                let scope = state.identity_scope();
+                let page_token = state.session_list.begin_load(&target_host);
+                let request = state.session_list.page_request(&target_host);
+                Some((scope, page_token, request))
+            });
+            if let Some((scope, page_token, request)) = started {
+                let _ =
+                    finish_load_sessions_shared(&shared_for_task, scope, page_token, request).await;
+            }
+            let mut guard = shared_for_task
+                .session_list_reconcile
+                .lock()
+                .expect("session list reconcile");
+            if let Some(dirty) = guard.dirty_host.take() {
+                guard.in_flight_host = Some(dirty.clone());
+                next_host = Some(dirty);
+            } else {
+                guard.in_flight_host = None;
+                next_host = None;
+            }
+        }
+    });
+    guard.task = Some(task);
+}
+
+async fn finish_load_sessions_shared(
+    shared: &Arc<Shared>,
+    scope: ScopeToken,
+    page_token: OpToken,
+    request: crate::api::SessionListRequest,
+) -> AppResult<()> {
+    let host_id = request.host_id.as_str();
+    // Cache-first paint: project cached SQLite rows before the network so
+    // the list has content immediately. The page then replaces them.
+    let cached = shared
+        .backend
+        .cached_sessions(host_id)
+        .await
+        .unwrap_or_default();
+    let seen_marks = shared
+        .backend
+        .session_seen_marks(host_id)
+        .await
+        .unwrap_or_default();
+    if !cached.is_empty() {
+        shared.commit(&scope, |state| {
+            state
+                .session_list
+                .apply_cached(page_token, host_id, &cached, &seen_marks, &[]);
+        });
+    }
+    let (page, agents) = tokio::join!(
+        shared.backend.load_session_page(&request),
+        shared.backend.load_session_agents(host_id)
+    );
+    let agents =
+        crate::app_state::stores::session_list::agent_summaries(&agents.unwrap_or_default());
+    match page {
+        Ok(list) => {
+            let mut seen_marks = seen_marks;
+            absorb_open_session_seen_shared(shared, host_id, &list, &mut seen_marks).await;
+            shared.commit(&scope, |state| {
+                state.session_list.apply_page(
+                    page_token,
+                    host_id,
+                    &list,
+                    &seen_marks,
+                    &agents,
+                    false,
+                );
+            });
+            Ok(())
+        }
+        Err(error) => {
+            let error = AppError::from(error);
+            shared.commit(&scope, |state| {
+                state.session_list.fail(page_token, error.clone());
+            });
+            Err(error)
+        }
+    }
+}
+
+async fn absorb_open_session_seen_shared(
+    shared: &Arc<Shared>,
+    host_id: &str,
+    list: &crate::api::SessionList,
+    seen_marks: &mut std::collections::HashMap<String, i64>,
+) {
+    let open_session_id = {
+        let state = shared.state.lock().expect("app state");
+        state
+            .conversation
+            .session()
+            .filter(|open| open.host_id == host_id)
+            .map(|open| open.session_id.clone())
+    };
+    let Some(open_id) = open_session_id else {
+        return;
+    };
+    let Some(summary) = list
+        .sessions
+        .iter()
+        .find(|summary| summary.session_id == open_id)
+    else {
+        return;
+    };
+    if summary.updated_at_unix_ms <= 0 {
+        return;
+    }
+    let entry = seen_marks.entry(open_id.clone()).or_insert(0);
+    *entry = (*entry).max(summary.updated_at_unix_ms);
+    let key = crate::api::SessionKey {
+        host_id: host_id.to_owned(),
+        session_id: open_id,
+    };
+    let _ = shared
+        .backend
+        .mark_session_seen(&key, summary.updated_at_unix_ms)
+        .await;
+}
+
+/// Reconnect an open conversation for `host_id` when it is stuck in a
+/// recoverable offline/failure state with no running observation task.
+pub(super) fn schedule_conversation_auto_reconnect(shared: Arc<Shared>, host_id: String) {
+    if host_id.is_empty() {
+        return;
+    }
+    let has_running_observation = shared
+        .observation
+        .lock()
+        .expect("observation lock")
+        .as_ref()
+        .is_some_and(|obs| !obs.task.is_finished());
+    if has_running_observation {
+        return;
+    }
+    let target = shared.mutate_mut(|state| {
+        if !state.conversation.needs_auto_reconnect(&host_id) {
+            return None;
+        }
+        state.conversation.begin_reconnect()
+    });
+    let Some((session, generation)) = target else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = start_observation_shared(&shared, generation, &session).await;
+    });
+}
+
+async fn start_observation_shared(
+    shared: &Arc<Shared>,
+    generation: u64,
+    session: &SessionRef,
+) -> AppResult<()> {
+    let _observation_start = shared.observation_start.lock().await;
+    let still_open = {
+        let state = shared.state.lock().expect("app state");
+        state.conversation.is_current(generation, session)
+    };
+    if !still_open {
+        return Ok(());
+    }
+    let key = session.key();
+    let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
+    let interests = ObservationInterests::paged_conversation(30, packet_bytes);
+    match shared.backend.observe(&key, interests).await {
+        Ok(subscription) => {
+            let still_open = {
+                let state = shared.state.lock().expect("app state");
+                state.conversation.is_current(generation, session)
+            };
+            if !still_open {
+                return Ok(());
+            }
+            let shared_for_task = Arc::clone(shared);
+            let watched = session.clone();
+            let mut events = subscription.events;
+            let task = tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    shared_for_task.apply_event(generation, event);
+                }
+                shared_for_task.end_watch(generation, &watched);
+            });
+            let mut observation = shared.observation.lock().expect("observation lock");
+            *observation = Some(Observation { task });
+            Ok(())
+        }
+        Err(error) => {
+            let error = AppError::from(error);
+            shared.update_conversation_quiet(generation, session, |conv| {
+                let has_cache = !conv.snapshot().timeline.is_empty();
+                if has_cache {
+                    conv.mark_unavailable(
+                        crate::app_state::stores::conversation::availability_for_error(&error),
+                        error.clone(),
+                    );
+                } else {
+                    conv.open_failed(error.clone());
+                }
+            });
+            Err(error)
         }
     }
 }
