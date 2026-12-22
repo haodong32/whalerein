@@ -37,6 +37,12 @@ type fakeStore struct {
 	disabled    map[string]time.Time
 	revocations map[string]uint64
 	removals    map[string]store.DisabledEnrollment
+	foreign     map[string]fakeForeignRemoval
+}
+
+type fakeForeignRemoval struct {
+	hostID string
+	target *store.RemovalTarget
 }
 
 func newFakeStore() *fakeStore {
@@ -48,6 +54,7 @@ func newFakeStore() *fakeStore {
 		nonces:      map[string]bool{},
 		disabled:    map[string]time.Time{},
 		removals:    map[string]store.DisabledEnrollment{},
+		foreign:     map[string]fakeForeignRemoval{},
 	}
 }
 
@@ -259,6 +266,95 @@ func (f *fakeStore) MarkRemovalEnforcedAt(_ context.Context, removalOperationID 
 	recorded.EnforcedAt = &at
 	f.removals[removalOperationID] = recorded
 	return nil
+}
+
+func (f *fakeStore) RecordForeignHostRemoval(
+	_ context.Context,
+	hostID string,
+	removalOperationID string,
+	target *store.RemovalTarget,
+	_ time.Time,
+) error {
+	if f.err != nil {
+		return f.err
+	}
+	if hostID == "" || removalOperationID == "" {
+		return nil
+	}
+	if recorded, ok := f.foreign[removalOperationID]; ok {
+		if recorded.hostID != hostID || !sameRemovalTarget(recorded.target, target) {
+			return store.ErrTargetMismatch
+		}
+		return nil
+	}
+	var stored *store.RemovalTarget
+	if target != nil {
+		copied := *target
+		stored = &copied
+	}
+	f.foreign[removalOperationID] = fakeForeignRemoval{hostID: hostID, target: stored}
+	return nil
+}
+
+func sameRemovalTarget(a, b *store.RemovalTarget) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// TargetBootstrapRemovalCover mirrors the real store's fail-closed rule over
+// both foreign tombstones and local removal rows.
+func (f *fakeStore) TargetBootstrapRemovalCover(
+	_ context.Context,
+	hostID string,
+	enrollmentOperationID string,
+	enrollmentRevision string,
+) (bool, error) {
+	if f.err != nil {
+		return false, f.err
+	}
+	for _, removal := range f.foreign {
+		if removal.hostID != hostID {
+			continue
+		}
+		removedOperation, removedRevision := "", ""
+		if removal.target != nil {
+			removedOperation, removedRevision = removal.target.EnrollmentOperationID, removal.target.EnrollmentRevision
+		}
+		if fakeRemovalCoversTargetBootstrap(removedOperation, removedRevision,
+			enrollmentOperationID, enrollmentRevision) {
+			return true, nil
+		}
+	}
+	for _, removal := range f.removals {
+		if removal.HostID != hostID {
+			continue
+		}
+		if fakeRemovalCoversTargetBootstrap(removal.Target.EnrollmentOperationID,
+			removal.Target.EnrollmentRevision, enrollmentOperationID, enrollmentRevision) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func fakeRemovalCoversTargetBootstrap(
+	removedOperation string,
+	removedRevision string,
+	enrollmentOperationID string,
+	enrollmentRevision string,
+) bool {
+	if removedOperation != "" && enrollmentOperationID != "" &&
+		removedOperation == enrollmentOperationID {
+		return true
+	}
+	removed, removedErr := strconv.ParseUint(removedRevision, 10, 64)
+	candidate, candidateErr := strconv.ParseUint(enrollmentRevision, 10, 64)
+	if removedErr == nil && candidateErr == nil && candidate > removed {
+		return false
+	}
+	return true
 }
 
 func (f *fakeStore) ConsumeHostProofNonce(_ context.Context, nonceHash []byte, purpose string, _ time.Time) (bool, error) {

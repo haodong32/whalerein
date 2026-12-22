@@ -150,7 +150,8 @@ no local enrollment for the Host.
 Access verifies the issuer, audience, region, purpose and expiry as for any
 authorization, then requires the host id, workspace, revision and both approved
 Host identity keys from the signed authorization to match the request. The
-`precondition` must be a valid opaque operation id; an empty or invalid value is
+`precondition` must be a valid opaque enrollment-operation id and must differ
+from the fresh recovery operation id; an empty, invalid or equal value is
 refused (`403 authorization refused`) so a migration cannot appear to succeed
 while Central's approved binding still names another operation. The Host proves
 possession with a `credential_replacement` proof whose subject is the
@@ -173,12 +174,18 @@ pair or the recovery is refused as differently bound.
 
 Until the target records `HostReady`, the pending bootstrap and any
 device-grant/revocation-fence rows for that Host are omitted from the target's
-control-plane heartbeat. `HostReady` runs the route attach before it advances
-the enrollment, and its immediate heartbeat trigger then reports the ready Host;
-this prevents Central's stale-route check from evicting the migrating Host
-before the target route exists. A failed route attach can still leave the ready
-enrollment visible to a later periodic heartbeat; closing that narrower window
-requires Central-side pending-migration tolerance.
+control-plane heartbeat, so Central's stale-route check cannot evict the
+migrating Host before the target route exists. Readiness advances only after a
+successful route attach or when the exact route generation is already open:
+`HostReady` marks the enrollment ready and triggers its immediate heartbeat
+only then. A terminal attach refusal or a queued attach leaves the enrollment
+pending; if a queued attach later succeeds in `Reconcile`,
+`route.Service.OnAttached` marks readiness and triggers the heartbeat, and a
+callback failure keeps the queued attach retryable. This rule is shared with
+the control-plane heartbeat description in
+[access.md](access.md#control-plane-heartbeat), including its pending-migration
+design note: Cloud has no explicit pending-migration state, so a hidden target
+bootstrap may appear to Central as awaiting enrollment/missing.
 
 A disabled enrollment can receive a higher revision only if sign-in occurred
 after disable and the workspace and both keys match its existing binding.

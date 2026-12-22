@@ -65,15 +65,11 @@ func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID str
 		// so a delayed target-scoped recovery authorization cannot later
 		// recreate the removed enrollment when the Host migrates here. A store
 		// failure stalls the revocation cursor instead of silently skipping the
-		// fence.
-		type foreignHostRemovalStore interface {
-			RecordForeignHostRemoval(ctx context.Context, hostID, removalOperationID string, target *store.RemovalTarget, at time.Time) error
-		}
-		if fs, ok := s.store.(foreignHostRemovalStore); ok {
-			if recErr := fs.RecordForeignHostRemoval(ctx, hostID, operationID,
-				(*store.RemovalTarget)(target), s.now()); recErr != nil {
-				return fmt.Errorf("external: record foreign host removal: %w", recErr)
-			}
+		// fence. Store requires this method so the tombstone cannot be skipped
+		// by omission.
+		if recErr := s.store.RecordForeignHostRemoval(ctx, hostID, operationID,
+			(*store.RemovalTarget)(target), s.now()); recErr != nil {
+			return fmt.Errorf("external: record foreign host removal: %w", recErr)
 		}
 		// A bootstrap may have committed between RemoveHost's ErrNotFound and
 		// the tombstone write. Re-run the same removal once now that the

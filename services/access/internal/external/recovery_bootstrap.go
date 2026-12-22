@@ -40,18 +40,14 @@ func (s *Service) bootstrapTargetRecovery(
 	// leaves a durable tombstone. A delayed recovery authorization for the
 	// removed enrollment must not recreate it; only a provably newer re-add
 	// (different original operation and higher numeric revision) may bootstrap.
-	type targetBootstrapRemovalStore interface {
-		TargetBootstrapRemovalCover(ctx context.Context, hostID, enrollmentOperationID, enrollmentRevision string) (bool, error)
+	// Store requires this method so the fence cannot be skipped by omission.
+	covered, coverErr := s.store.TargetBootstrapRemovalCover(ctx, hostID,
+		enrollment.OperationID, enrollment.EnrollmentRevision)
+	if coverErr != nil {
+		return nil, mapStoreError(coverErr)
 	}
-	if removalStore, ok := s.store.(targetBootstrapRemovalStore); ok {
-		covered, coverErr := removalStore.TargetBootstrapRemovalCover(ctx, hostID,
-			enrollment.OperationID, enrollment.EnrollmentRevision)
-		if coverErr != nil {
-			return nil, mapStoreError(coverErr)
-		}
-		if covered {
-			return nil, fmt.Errorf("%w: host was removed; delayed target bootstrap refused", ErrEnrollmentDisabled)
-		}
+	if covered {
+		return nil, fmt.Errorf("%w: host was removed; delayed target bootstrap refused", ErrEnrollmentDisabled)
 	}
 	if err := s.verifyHostOwnership(ctx, enrollment, proof, PurposeCredentialReplacement,
 		[]string{auth.GetAuthorizationId()}); err != nil {

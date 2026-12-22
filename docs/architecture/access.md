@@ -77,10 +77,17 @@ duplicate push for the exact generation already open locally. A terminal attach
 refusal or a queued attach leaves the enrollment pending; if the queued attach
 later succeeds in `Reconcile`,
 `route.Service.OnAttached` marks readiness and triggers the heartbeat, and a
-callback failure keeps the queued attach retryable. Accepted residual: while a
-target bootstrap is hidden, Central has no pending-migration representation and
-can observe the Host as awaiting enrollment/missing; closing that window needs
-Cloud-side pending-migration state.
+callback failure keeps the queued attach retryable.
+
+**Pending-migration design note.** Hiding is currently inferred from a field
+combination: `state = enrollment_pending`, a non-empty original `operation_id`
+and a different non-empty `current_credential_operation_id`. Cloud has no
+explicit `pending_migration` state, so while a target bootstrap is hidden it
+can observe the Host as awaiting enrollment/missing. The inference suffices
+for the current single-target handoff but couples the contract to enrollment
+internals; if multi-node migration or concurrent handoff evolves, Cloud should
+expose an explicit pending-migration state/flag and Access should report it
+directly instead of deriving it from those fields.
 
 ## Client address
 
@@ -597,6 +604,9 @@ the removal once more, closing the race where a bootstrap commits between the
 initial not-found result and the tombstone write. Legacy bodyless or
 unparseable-revision tombstones fence target bootstrap for that Host until a
 normal enrollment/re-add path; tombstone rows are retained (no cleanup job).
+The foreign-removal and coverage calls are required `external.Store` methods,
+not optional capabilities, so a store that omits either fails to compile rather
+than silently skipping the fence.
 
 Idle-Hub migration bootstraps an enrollment on a target node that has never
 held the Host. A targeted `host_credential_recovery` authorization must carry

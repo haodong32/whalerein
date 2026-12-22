@@ -23,6 +23,15 @@ type Store interface {
 	MarkEnrollmentReady(ctx context.Context, hostID string, at time.Time) (store.ExternalEnrollment, bool, error)
 	DisableEnrollmentWithTarget(ctx context.Context, hostID, removalOperationID string, expected *store.RemovalTarget, at time.Time) (store.DisabledEnrollment, error)
 	MarkRemovalEnforcedAt(ctx context.Context, removalOperationID string, applied *store.ConnectionRef, at time.Time) error
+	// RecordForeignHostRemoval persists a host_removed tombstone for a Host
+	// served by another node. It is a required Store method, not an optional
+	// capability: a Store implementation that omits it fails to compile so a
+	// delayed target bootstrap can never silently skip the removal fence.
+	RecordForeignHostRemoval(ctx context.Context, hostID, removalOperationID string, target *store.RemovalTarget, at time.Time) error
+	// TargetBootstrapRemovalCover reports whether a persisted removal fences a
+	// target bootstrap for the original enrollment operation and revision. It
+	// is required for the same compile-time fail-closed reason.
+	TargetBootstrapRemovalCover(ctx context.Context, hostID, enrollmentOperationID, enrollmentRevision string) (bool, error)
 	ReplaceHostCredential(ctx context.Context, operation store.ExternalOperation) (store.ExternalEnrollment, string, error)
 	BootstrapHostCredential(ctx context.Context, operation store.ExternalOperation, bootstrap store.ExternalEnrollment) (store.ExternalEnrollment, string, error)
 	ConsumeHostProofNonce(ctx context.Context, nonceHash []byte, purpose string, at time.Time) (bool, error)
