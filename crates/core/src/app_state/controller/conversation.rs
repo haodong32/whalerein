@@ -1246,6 +1246,17 @@ async fn finish_load_sessions_shared(
         .unwrap_or_default();
     if !cached.is_empty() {
         shared.commit(&scope, |state| {
+            // Cached rows are the only Agent provenance available on an
+            // offline start; seed the memo before any catalog hydration runs.
+            for summary in &cached {
+                if !summary.instance_id.is_empty() {
+                    state.session_management.record_session_agent(
+                        host_id,
+                        &summary.session_id,
+                        &summary.instance_id,
+                    );
+                }
+            }
             state
                 .session_list
                 .apply_cached(page_token, host_id, &cached, &seen_marks, &[]);

@@ -232,11 +232,14 @@ attached to the app's `UIWindowScene`, made key and rendered with
 `drawHierarchy(afterScreenUpdates:)` after time-based Core Animation is frozen,
 so Liquid Glass, material surfaces and SF Symbols composite as on screen; the
 CPU `CALayer.render` path is a documented lossy fallback. Comparison uses
-`precision: 0.999, perceptualPrecision: 0.98`: the render-server capture path can
+`precision: 0.999, perceptualPrecision: 1.0`: the render-server capture path can
 move a handful of glass-edge pixels by one channel value between runs (worst
 observed 0.99972 match, 0.028% of pixels, max delta 1), so the 0.1% pixel budget
 absorbs that antialias dither while still catching layout, color, and text
-regressions. Baseline
+regressions. Perceptual comparison is disabled because the library's
+CoreImage/Metal `CILabDeltaE` fast path amplifies tiny Display P3 dither into
+synthetic mismatch metrics and flakes under load; the deterministic sRGB
+byte-count pixel path is used instead. Baseline
 PNGs are tracked by Git LFS (`*.png`), so a CI checkout that runs the Snapshot
 plan must set `lfs: true`. The plan is not yet a required CI gate. The harness
 API and directory ownership are fixed by

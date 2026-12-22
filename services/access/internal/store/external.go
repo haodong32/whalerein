@@ -362,7 +362,14 @@ func (s *Store) Enrollment(ctx context.Context, hostID string) (ExternalEnrollme
 // removal lifecycle attached using two bulk queries instead of 2N+1 per-host
 // queries.
 func (s *Store) ListEnrollments(ctx context.Context) ([]ExternalEnrollment, error) {
-	rows, err := s.poolQuery(ctx, `SELECT `+enrollmentColumns+` FROM external_enrollments ORDER BY host_id`)
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: no database pool")
+	}
+	return listEnrollments(ctx, s.db)
+}
+
+func listEnrollments(ctx context.Context, q rowQuerier) ([]ExternalEnrollment, error) {
+	rows, err := q.Query(ctx, `SELECT `+enrollmentColumns+` FROM external_enrollments ORDER BY host_id`)
 	if err != nil {
 		return nil, fmt.Errorf("list enrollments: %w", err)
 	}
@@ -384,7 +391,7 @@ func (s *Store) ListEnrollments(ctx context.Context) ([]ExternalEnrollment, erro
 		return enrollments, nil
 	}
 
-	remRows, err := s.poolQuery(ctx, `
+	remRows, err := q.Query(ctx, `
 		SELECT removal_operation_id, host_id, workspace_id, enrollment_operation_id,
 		       enrollment_revision, disabled_at, enforced_at, revocations
 		FROM external_removals
@@ -608,6 +615,33 @@ func (s *Store) MarkEnrollmentReady(ctx context.Context, hostID string, at time.
 // operation and replaces the enrollment credential hash, the current issuance
 // operation and the credential generation in one transaction.
 func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOperation) (ExternalEnrollment, string, error) {
+	return s.replaceHostCredential(ctx, operation, nil)
+}
+
+// BootstrapHostCredential records a target-node enrollment from a signed
+// targeted credential-recovery authorization and installs its first
+// credential in one transaction. The enrollment keeps the original approved
+// enrollment operation id so Cloud can still resolve the same Host binding;
+// the recovery operation row and credential generation are keyed by the fresh
+// recovery operation id. An existing enrollment is never overwritten: a
+// matching recovery race may rotate its credential under the Host lock, while
+// a different revision, operation, workspace or Host key set is refused.
+func (s *Store) BootstrapHostCredential(ctx context.Context, operation ExternalOperation, bootstrap ExternalEnrollment) (ExternalEnrollment, string, error) {
+	if operation.OperationID == "" {
+		return ExternalEnrollment{}, "", errors.New("store: operation id is required")
+	}
+	if bootstrap.HostID == "" || bootstrap.WorkspaceID == "" || bootstrap.EnrollmentRevision == "" ||
+		bootstrap.OperationID == "" || len(bootstrap.HostSigningPublicKey) == 0 || len(bootstrap.HostPqPublicKey) == 0 {
+		return ExternalEnrollment{}, "", errors.New("store: bootstrap enrollment scope is required")
+	}
+	if bootstrap.HostID != operation.HostID || bootstrap.WorkspaceID != operation.WorkspaceID ||
+		bootstrap.EnrollmentRevision != operation.EnrollmentRevision {
+		return ExternalEnrollment{}, "", ErrOperationConflict
+	}
+	return s.replaceHostCredential(ctx, operation, &bootstrap)
+}
+
+func (s *Store) replaceHostCredential(ctx context.Context, operation ExternalOperation, bootstrap *ExternalEnrollment) (ExternalEnrollment, string, error) {
 	if operation.OperationID == "" {
 		return ExternalEnrollment{}, "", errors.New("store: operation id is required")
 	}
@@ -631,6 +665,11 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 		enrollment, loadErr := loadEnrollment(ctx, tx, operation.HostID)
 		if loadErr != nil {
 			return ExternalEnrollment{}, "", loadErr
+		}
+		if bootstrap != nil && enrollment.OperationID != bootstrap.OperationID {
+			// The committed recovery operation belongs to another enrollment
+			// generation or operation; never return an unrelated binding.
+			return ExternalEnrollment{}, "", ErrOperationConflict
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return ExternalEnrollment{}, "", fmt.Errorf("commit credential replay: %w", err)
@@ -662,29 +701,100 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 		return ExternalEnrollment{}, "", err
 	}
 	var enrollment ExternalEnrollment
-	err = scanEnrollment(tx.QueryRow(ctx, `
-		UPDATE external_enrollments
-		SET relay_credential_hash = ?2, current_credential_operation_id = ?3,
-		    credential_generation = credential_generation + 1
-		WHERE host_id = ?1 AND workspace_id = ?4 AND enrollment_revision = ?5
-		  AND disabled_at IS NULL AND state <> 'enrollment_disabled'
-		RETURNING `+enrollmentColumns,
-		operation.HostID, hashCredential(credential), admitted.OperationID,
-		admitted.WorkspaceID, admitted.EnrollmentRevision), &enrollment)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, loadErr := loadEnrollment(ctx, tx, operation.HostID); loadErr != nil {
-			return ExternalEnrollment{}, "", loadErr
+	if bootstrap != nil {
+		err = scanEnrollment(tx.QueryRow(ctx, `
+			INSERT INTO external_enrollments
+				(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
+				 host_pq_public_key, relay_credential_hash, operation_id, state,
+				 current_credential_operation_id, credential_generation)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'enrollment_pending', ?9, 1)
+			ON CONFLICT (host_id) DO NOTHING
+			RETURNING `+enrollmentColumns,
+			bootstrap.HostID, admitted.WorkspaceID, admitted.EnrollmentRevision,
+			revisionGeneration(admitted.EnrollmentRevision), bootstrap.HostSigningPublicKey,
+			bootstrap.HostPqPublicKey, hashCredential(credential), bootstrap.OperationID,
+			admitted.OperationID), &enrollment)
+		if errors.Is(err, pgx.ErrNoRows) {
+			existing, loadErr := loadEnrollment(ctx, tx, operation.HostID)
+			if loadErr != nil {
+				return ExternalEnrollment{}, "", loadErr
+			}
+			if existing.DisabledAt != nil || existing.State == "enrollment_disabled" {
+				if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "enrollment_disabled"); err != nil {
+					return ExternalEnrollment{}, "", err
+				}
+				if err := tx.Commit(ctx); err != nil {
+					return ExternalEnrollment{}, "", fmt.Errorf("commit bootstrap refusal: %w", err)
+				}
+				return ExternalEnrollment{}, "", ErrEnrollmentDisabled
+			}
+			if existing.WorkspaceID != admitted.WorkspaceID ||
+				existing.EnrollmentRevision != admitted.EnrollmentRevision ||
+				existing.OperationID != bootstrap.OperationID ||
+				!bytes.Equal(existing.HostSigningPublicKey, bootstrap.HostSigningPublicKey) ||
+				!bytes.Equal(existing.HostPqPublicKey, bootstrap.HostPqPublicKey) {
+				if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "revision_mismatch"); err != nil {
+					return ExternalEnrollment{}, "", err
+				}
+				if err := tx.Commit(ctx); err != nil {
+					return ExternalEnrollment{}, "", fmt.Errorf("commit bootstrap refusal: %w", err)
+				}
+				return ExternalEnrollment{}, "", ErrConflict
+			}
+			// Another recovery authorization for the same enrollment raced
+			// the bootstrap. The Host lock serializes the install, so this
+			// operation owns the newest credential generation.
+			err = scanEnrollment(tx.QueryRow(ctx, `
+				UPDATE external_enrollments
+				SET relay_credential_hash = ?2, current_credential_operation_id = ?3,
+				    credential_generation = credential_generation + 1
+				WHERE host_id = ?1 AND workspace_id = ?4 AND enrollment_revision = ?5
+				  AND operation_id = ?6 AND disabled_at IS NULL
+				  AND state <> 'enrollment_disabled'
+				RETURNING `+enrollmentColumns,
+				operation.HostID, hashCredential(credential), admitted.OperationID,
+				admitted.WorkspaceID, admitted.EnrollmentRevision, bootstrap.OperationID), &enrollment)
+			if errors.Is(err, pgx.ErrNoRows) {
+				if _, loadErr := loadEnrollment(ctx, tx, operation.HostID); loadErr != nil {
+					return ExternalEnrollment{}, "", loadErr
+				}
+				if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "revision_mismatch"); err != nil {
+					return ExternalEnrollment{}, "", err
+				}
+				if err := tx.Commit(ctx); err != nil {
+					return ExternalEnrollment{}, "", fmt.Errorf("commit bootstrap refusal: %w", err)
+				}
+				return ExternalEnrollment{}, "", ErrConflict
+			}
 		}
-		if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "revision_mismatch"); err != nil {
-			return ExternalEnrollment{}, "", err
+		if err != nil {
+			return ExternalEnrollment{}, "", fmt.Errorf("bootstrap host credential: %w", err)
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return ExternalEnrollment{}, "", fmt.Errorf("commit refusal: %w", err)
+	} else {
+		err = scanEnrollment(tx.QueryRow(ctx, `
+			UPDATE external_enrollments
+			SET relay_credential_hash = ?2, current_credential_operation_id = ?3,
+			    credential_generation = credential_generation + 1
+			WHERE host_id = ?1 AND workspace_id = ?4 AND enrollment_revision = ?5
+			  AND disabled_at IS NULL AND state <> 'enrollment_disabled'
+			RETURNING `+enrollmentColumns,
+			operation.HostID, hashCredential(credential), admitted.OperationID,
+			admitted.WorkspaceID, admitted.EnrollmentRevision), &enrollment)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if _, loadErr := loadEnrollment(ctx, tx, operation.HostID); loadErr != nil {
+				return ExternalEnrollment{}, "", loadErr
+			}
+			if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "revision_mismatch"); err != nil {
+				return ExternalEnrollment{}, "", err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return ExternalEnrollment{}, "", fmt.Errorf("commit refusal: %w", err)
+			}
+			return ExternalEnrollment{}, "", ErrConflict
 		}
-		return ExternalEnrollment{}, "", ErrConflict
-	}
-	if err != nil {
-		return ExternalEnrollment{}, "", fmt.Errorf("replace host credential: %w", err)
+		if err != nil {
+			return ExternalEnrollment{}, "", fmt.Errorf("replace host credential: %w", err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations

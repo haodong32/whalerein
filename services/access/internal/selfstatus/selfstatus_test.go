@@ -23,6 +23,26 @@ type fakePresence struct {
 
 func (f fakePresence) HostPresence(string) (bool, bool) { return f.online, f.known }
 
+// switchingPresence lets a test bring the Host online after a negative answer
+// from the same Access service.
+type switchingPresence struct {
+	mu     sync.Mutex
+	online bool
+	known  bool
+}
+
+func (p *switchingPresence) HostPresence(string) (bool, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.online, p.known
+}
+
+func (p *switchingPresence) set(online, known bool) {
+	p.mu.Lock()
+	p.online, p.known = online, known
+	p.mu.Unlock()
+}
+
 type fakePublisher struct {
 	mu        sync.Mutex
 	messages  []ws.ServerMessage
@@ -303,6 +323,49 @@ func TestSubmitReturnsPendingWhenTheHostIsOfflineOrPresenceIsUnreconciled(t *tes
 	}
 	if publisher.count() != 0 {
 		t.Fatal("an unavailable Host received a publish")
+	}
+}
+
+// A frame that never reached the Host must not consume its challenge: an
+// offline Host and an unreconciled presence view refuse (or make pending) the
+// exchange without publishing it. Retrying the same step once the Host is
+// reachable must therefore be admitted instead of refused as a replay.
+func TestSubmitDoesNotConsumeChallengeWhenTheFrameNeverReachedTheHost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		known  bool
+		online bool
+		want   error
+	}{
+		{"offline host", true, false, ErrHostOffline},
+		{"unreconciled presence", false, false, ErrHostUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := challenge(9)
+			publisher := &fakePublisher{}
+			presence := &switchingPresence{known: tc.known, online: tc.online}
+			service := newTestService(t, presence, publisher, nil)
+			input := Input{
+				DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1",
+				GrantID: "g1", Challenge: value,
+			}
+			if _, err := service.Submit(context.Background(), input); !errors.Is(err, tc.want) {
+				t.Fatalf("first submit = %v, want %v", err, tc.want)
+			}
+			if publisher.count() != 0 {
+				t.Fatal("an unreachable Host received a publish")
+			}
+			presence.set(true, true)
+			publisher.onPublish = func(message ws.ServerMessage) {
+				request := decodeRequest(t, message)
+				if !service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value)) {
+					t.Error("exact tuple did not settle the waiter")
+				}
+			}
+			if _, err := service.Submit(context.Background(), input); err != nil {
+				t.Fatalf("retry once the Host is reachable = %v, want success", err)
+			}
+		})
 	}
 }
 

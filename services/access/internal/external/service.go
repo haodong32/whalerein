@@ -24,6 +24,7 @@ type Store interface {
 	DisableEnrollmentWithTarget(ctx context.Context, hostID, removalOperationID string, expected *store.RemovalTarget, at time.Time) (store.DisabledEnrollment, error)
 	MarkRemovalEnforcedAt(ctx context.Context, removalOperationID string, applied *store.ConnectionRef, at time.Time) error
 	ReplaceHostCredential(ctx context.Context, operation store.ExternalOperation) (store.ExternalEnrollment, string, error)
+	BootstrapHostCredential(ctx context.Context, operation store.ExternalOperation, bootstrap store.ExternalEnrollment) (store.ExternalEnrollment, string, error)
 	ConsumeHostProofNonce(ctx context.Context, nonceHash []byte, purpose string, at time.Time) (bool, error)
 }
 
@@ -380,6 +381,13 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 		return nil, err
 	}
 	enrollment, err := s.store.Enrollment(ctx, hostID)
+	if errors.Is(err, store.ErrNotFound) {
+		// Multi-region idle migration lands on an Access node that has never
+		// seen this Host. The signed target-scoped recovery authorization and
+		// the Host proof are enough to bootstrap the enrollment without
+		// copying the old node's database.
+		return s.bootstrapTargetRecovery(ctx, hostID, auth, proof)
+	}
 	if err != nil {
 		return nil, mapStoreError(err)
 	}
@@ -399,26 +407,20 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 	if auth.GetAuthorizationId() == "" {
 		return nil, fmt.Errorf("%w: authorization id is required", ErrAuthorizationMismatch)
 	}
+	// A non-empty signed precondition marks a target-scoped recovery. Verify it
+	// against an existing enrollment before consuming the proof nonce or
+	// admitting the operation, so a differently bound local enrollment is
+	// refused instead of rotated. The bootstrap path and the store conflict
+	// guard cover a missing enrollment and an insert race respectively.
+	if err := verifyExistingTargetRecoveryBinding(auth, enrollment); err != nil {
+		return nil, err
+	}
 	if err := s.verifyHostOwnership(ctx, enrollment, proof, PurposeCredentialReplacement,
 		[]string{auth.GetAuthorizationId()}); err != nil {
 		return nil, err
 	}
 
-	operationID := operationIDFor(auth)
-	operation := store.ExternalOperation{
-		OperationID:                operationID,
-		AuthorizationID:            auth.GetAuthorizationId(),
-		Purpose:                    PurposeHostCredentialRecovery,
-		WorkspaceID:                auth.GetWorkspaceId(),
-		RegionID:                   auth.GetRegionId(),
-		HostID:                     hostID,
-		PayloadDigest:              HashBytes([]byte(CanonicalInput(auth))),
-		State:                      "operation_admitted",
-		EnrollmentRevision:         enrollment.EnrollmentRevision,
-		AuthorizationExpiresAt:     authorizationExpiresAt(auth),
-		ExpectedWorkspaceID:        auth.GetWorkspaceId(),
-		ExpectedEnrollmentRevision: enrollment.EnrollmentRevision,
-	}
+	operation := recoveryOperation(auth, hostID, enrollment.EnrollmentRevision)
 	recorded, admitted, err := s.store.AdmitOperation(ctx, operation)
 	if err != nil {
 		return nil, mapStoreError(err)
@@ -448,6 +450,12 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 	if err != nil {
 		return nil, mapStoreError(err)
 	}
+	return s.issuedCredentialReplacement(recording, credential, recorded.OperationID), nil
+}
+
+// issuedCredentialReplacement builds the one-time credential response from a
+// committed replacement or bootstrap.
+func (s *Service) issuedCredentialReplacement(recording store.ExternalEnrollment, credential, operationID string) *CredentialReplacement {
 	return &CredentialReplacement{
 		Credential: IssuedCredential{
 			HostID:             recording.HostID,
@@ -458,12 +466,12 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 			Incarnation:        s.incarnation,
 			AuthorityPublicKey: append([]byte(nil), s.authorityPublicKey...),
 		},
-		OperationID:          recorded.OperationID,
+		OperationID:          operationID,
 		CredentialGeneration: recording.CredentialGeneration,
 		CredentialIssued:     credential != "",
 		State:                recording.State,
 		Revision:             recording.EnrollmentRevision,
-	}, nil
+	}
 }
 
 // HandleHostReady advances one pending enrollment after a real HostReady. A

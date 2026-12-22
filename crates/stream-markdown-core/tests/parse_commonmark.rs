@@ -647,6 +647,115 @@ fn one_line_details_and_nested_details_parse() {
 }
 
 #[test]
+fn unclosed_summary_preserves_the_whole_details_body() {
+    let source = "<details><summary>Title\nBody text here\n</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "", "an unclosed <summary> is not a summary");
+    let body: String = children(&document, child_block_ids)
+        .iter()
+        .map(|block| text(inlines(block)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        body, "Title\nBody text here",
+        "an unclosed <summary> tag must not consume body bytes"
+    );
+}
+
+#[test]
+fn a_summary_prefixed_tag_is_not_treated_as_summary() {
+    let source = "<details><summaryfoo>Note</summaryfoo>Body</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "", "<summaryfoo> is not a summary tag");
+    let body: String = children(&document, child_block_ids)
+        .iter()
+        .map(|block| text(inlines(block)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        body, "<summaryfoo>Note</summaryfoo>Body",
+        "a summary-prefixed tag must stay in the body without losing text"
+    );
+}
+
+#[test]
+fn summary_tags_inside_inline_code_are_not_structure() {
+    let source = "<details>Use `<summary>foo</summary>` here</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(
+        text(summary),
+        "",
+        "a <summary> tag inside inline code is an example, not structure"
+    );
+    let blocks = children(&document, child_block_ids);
+    assert_eq!(blocks.len(), 1, "one body paragraph");
+    assert_eq!(text(inlines(blocks[0])), "Use <summary>foo</summary> here");
+    assert!(
+        inlines(blocks[0]).iter().any(
+            |span| matches!(&span.kind, InlineKind::Code { value } if value == "<summary>foo</summary>")
+        ),
+        "the inline code span must stay intact in the body"
+    );
+}
+
+#[test]
+fn summary_tags_inside_fenced_code_are_not_structure() {
+    let source = "<details>\n\n```html\n<summary>fake</summary>\n```\n\nBody\n\n</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(
+        text(summary),
+        "",
+        "a <summary> tag inside fenced code is not structure"
+    );
+    let blocks = children(&document, child_block_ids);
+    assert!(
+        blocks.iter().any(|block| matches!(
+            &block.kind,
+            MarkdownBlockKind::Code { content, .. } if content == "<summary>fake</summary>\n"
+        )),
+        "the fenced code block must stay intact in the body: {blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| matches!(&block.kind, MarkdownBlockKind::Paragraph { inlines } if text(inlines) == "Body")),
+        "the body paragraph must survive: {blocks:?}"
+    );
+}
+
+#[test]
 fn details_body_inline_code_tags_do_not_count_as_nesting() {
     let cases = [
         (
@@ -1358,4 +1467,183 @@ fn default_options_match_the_frozen_contract() {
     );
     assert_eq!(options.max_nesting_depth, 16);
     assert_eq!(options.max_highlight_bytes, 32_768);
+}
+
+#[test]
+fn text_before_summary_survives() {
+    let source = "<details>Intro text <summary>Title</summary>More text</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    let body: String = children(&document, child_block_ids)
+        .iter()
+        .map(|block| text(inlines(block)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text(summary), "Title");
+    assert_eq!(body, "Intro text\nMore text");
+}
+
+#[test]
+fn text_before_an_unclosed_summary_survives() {
+    let source = "<details>Intro text <summary>Title\nBody</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "", "an unclosed <summary> is not a summary");
+    let body: String = children(&document, child_block_ids)
+        .iter()
+        .map(|block| text(inlines(block)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(body, "Intro text\nTitle\nBody");
+}
+
+fn details_body_text(
+    document: &stream_markdown_core::MarkdownDocument,
+    child_block_ids: &[u32],
+) -> String {
+    children(document, child_block_ids)
+        .iter()
+        .map(|block| match &block.kind {
+            MarkdownBlockKind::Paragraph { inlines }
+            | MarkdownBlockKind::Heading { inlines, .. } => text(inlines),
+            MarkdownBlockKind::Code { content, .. } => content.clone(),
+            other => panic!("unexpected raw HTML body block: {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn details_body_starting_with_raw_text_html_is_extracted() {
+    for (source, expected_summary, expected_body) in [
+        ("<details><pre>code</pre></details>", "", "<pre>code</pre>"),
+        (
+            "<details><pre><summary>fake</summary></pre><summary>Real</summary>Body</details>",
+            "Real",
+            "<pre><summary>fake</summary></pre>\nBody",
+        ),
+        (
+            "<details><!-- <summary>fake</summary> --><summary>Real</summary>Body</details>",
+            "Real",
+            "<!-- <summary>fake</summary> -->\nBody",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!(
+                "expected details for {source:?}, got {:?}",
+                root(&document, 0).kind
+            );
+        };
+        assert_eq!(text(summary), expected_summary, "summary for {source:?}");
+        assert_eq!(
+            details_body_text(&document, child_block_ids),
+            expected_body,
+            "body for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn details_quoted_attribute_gt_is_not_body_text() {
+    let source = "<details data-note=\"a>b\"><summary>Title</summary>Body</details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "Title");
+    assert_eq!(details_body_text(&document, child_block_ids), "Body");
+
+    let nested = "<details><summary>Outer</summary><details data-note=\"a>b\"><summary>Inner</summary>X</details></details>";
+    let document = parse(nested);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected outer details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "Outer");
+    let children = children(&document, child_block_ids);
+    assert_eq!(
+        children.len(),
+        1,
+        "nested details must be the only body block"
+    );
+    let MarkdownBlockKind::Details {
+        summary: inner_summary,
+        child_block_ids: inner_children,
+    } = &children[0].kind
+    else {
+        panic!("expected nested details, got {:?}", children[0].kind);
+    };
+    assert_eq!(text(inner_summary), "Inner");
+    assert_eq!(details_body_text(&document, inner_children), "X");
+}
+
+#[test]
+fn summary_tag_inside_raw_html_attribute_is_not_structure() {
+    let source = "<details><div data-x=\"<summary>fake</summary>\">Body</div></details>";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(
+        text(summary),
+        "",
+        "a <summary> inside another tag's attribute is raw HTML, not structure"
+    );
+    assert_eq!(
+        details_body_text(&document, child_block_ids),
+        "<div data-x=\"<summary>fake</summary>\">Body</div>"
+    );
+
+    // A summary nested inside another raw HTML element is not the disclosure
+    // label either; the element and its text stay in the body.
+    let nested = "<details><div><summary>fake</summary></div>Body</details>";
+    let document = parse(nested);
+    assert_arena_integrity(&document);
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 0).kind
+    else {
+        panic!("expected details, got {:?}", root(&document, 0).kind);
+    };
+    assert_eq!(text(summary), "");
+    assert_eq!(
+        details_body_text(&document, child_block_ids),
+        "<div><summary>fake</summary></div>Body"
+    );
 }

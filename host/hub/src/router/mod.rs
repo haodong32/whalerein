@@ -565,6 +565,20 @@ impl NativeCallOutcome {
         }
     }
 
+    /// A read has no native side effect, so a response that cannot carry one
+    /// complete message is a definite `payload_too_large` rather than an
+    /// uncertain outcome the client should retry. This keeps the wire class the
+    /// history path already reports when the Host's own page budget is exceeded.
+    fn from_read_error(error: AdapterError) -> Self {
+        match error {
+            AdapterError::ResponseTooLarge
+            | AdapterError::Rejected(RejectCode::PayloadTooLarge) => {
+                Self::rejected(RejectCode::PayloadTooLarge, "")
+            }
+            other => Self::from_error(other),
+        }
+    }
+
     fn from_hub_error(error: &HubError) -> Self {
         match error {
             HubError::InvalidRequest(_) => Self::rejected(RejectCode::InvalidRequest, ""),

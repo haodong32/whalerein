@@ -901,6 +901,24 @@ impl Core {
         self.sync_service()?.load_sessions(host_id)
     }
 
+    /// Read the persisted Agent owning one cached session without a Host call.
+    ///
+    /// The mapping is materialized alongside cached session rows, so a cold
+    /// start or deep link can resolve a session's Agent even when the session
+    /// list has not been loaded and the Host is offline.
+    pub fn cached_session_agent(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Option<String>> {
+        if host_id.is_empty() || session_id.is_empty() {
+            return Ok(None);
+        }
+        self.cache()?
+            .cached_session_agent(host_id, session_id)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
+
     /// Return persisted local `seen_updated_at_unix_ms` watermarks for one Host.
     pub fn session_seen_marks(
         &self,

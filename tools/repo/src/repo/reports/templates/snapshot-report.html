@@ -893,11 +893,7 @@ $sections
   }
 
   function viewsFor(item) {
-    if ((item.status === 'changed' || item.status === 'failed') &&
-        (item.actual || item.diff)) {
-      return ['reference', 'actual', 'diff', 'slider'];
-    }
-    return ['single'];
+    return Array.isArray(item.views) && item.views.length > 0 ? item.views : ['single'];
   }
 
   var viewLabels = {
@@ -978,7 +974,7 @@ $sections
       return;
     }
     var source = view === 'single'
-      ? (current.actual || current.reference) : current[view];
+      ? (current.actual || current.reference || current.diff) : current[view];
     var label = view === 'single' ? 'Snapshot' : viewLabels[view];
     stage.appendChild(imageElement(source, label));
     updateDownload(source);
@@ -1109,8 +1105,7 @@ $sections
       window.setTimeout(function () { target.classList.remove('jump-highlight'); }, 2400);
     });
   });
-  [['copyIdButton'], ['copyReproduceButton'], ['copyLinkButton']].forEach(function (pair) {
-    var button = byId(pair[0]);
+  [copyIdButton, copyReproduceButton, copyLinkButton].forEach(function (button) {
     if (!button) return;
     button.addEventListener('click', function () {
       var text = button.getAttribute('data-copy') || '';

@@ -1456,9 +1456,10 @@ impl Core {
     /// batch ids are session-derived but opaque to Core, and a settled batch
     /// may no longer be readable), so a caller-supplied batch id cannot prove
     /// the session. A locally recorded answer for another session is refused
-    /// with `Conflict`; an answer with no local session binding (for example
-    /// one originated by another profile) is refused with `UnknownResult`
-    /// instead of being attributed by batch id alone.
+    /// with `Conflict`, a durable command that is not an answer is refused with
+    /// `Conflict`; an answer with no local session binding (for example one
+    /// originated by another profile) is refused with `UnknownResult` instead
+    /// of being attributed by batch id alone.
     pub async fn recover_answer_command(
         &self,
         key: &SessionKey,

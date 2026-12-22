@@ -173,6 +173,50 @@ func (f *fakeStore) ReplaceHostCredential(_ context.Context, operation store.Ext
 	return enrollment, f.credential + "-replacement", nil
 }
 
+func (f *fakeStore) BootstrapHostCredential(_ context.Context, operation store.ExternalOperation, bootstrap store.ExternalEnrollment) (store.ExternalEnrollment, string, error) {
+	if f.err != nil {
+		return store.ExternalEnrollment{}, "", f.err
+	}
+	if recorded, ok := f.operations[operation.OperationID]; ok && recorded.Outcome == "committed" {
+		existing, ok := f.enrollments[bootstrap.HostID]
+		if !ok || existing.OperationID != bootstrap.OperationID {
+			return store.ExternalEnrollment{}, "", store.ErrOperationConflict
+		}
+		return existing, "", nil
+	}
+	if existing, ok := f.enrollments[bootstrap.HostID]; ok {
+		if existing.DisabledAt != nil || existing.State == "enrollment_disabled" {
+			return store.ExternalEnrollment{}, "", store.ErrEnrollmentDisabled
+		}
+		if existing.WorkspaceID != operation.WorkspaceID ||
+			existing.EnrollmentRevision != operation.EnrollmentRevision ||
+			existing.OperationID != bootstrap.OperationID ||
+			string(existing.HostSigningPublicKey) != string(bootstrap.HostSigningPublicKey) ||
+			string(existing.HostPqPublicKey) != string(bootstrap.HostPqPublicKey) {
+			return store.ExternalEnrollment{}, "", store.ErrConflict
+		}
+		operation.Outcome = "committed"
+		operation.State = "operation_committed"
+		f.byPayload[operation.AuthorizationID] = operation
+		f.operations[operation.OperationID] = operation
+		f.commits++
+		existing.CurrentCredentialOperationID = operation.OperationID
+		existing.CredentialGeneration++
+		f.enrollments[bootstrap.HostID] = existing
+		return existing, f.credential + "-replacement", nil
+	}
+	operation.Outcome = "committed"
+	operation.State = "operation_committed"
+	f.byPayload[operation.AuthorizationID] = operation
+	f.operations[operation.OperationID] = operation
+	f.commits++
+	bootstrap.State = "enrollment_pending"
+	bootstrap.CurrentCredentialOperationID = operation.OperationID
+	bootstrap.CredentialGeneration = 1
+	f.enrollments[bootstrap.HostID] = bootstrap
+	return bootstrap, f.credential, nil
+}
+
 func (f *fakeStore) DisableEnrollmentWithTarget(_ context.Context, hostID, removalOperationID string, expected *store.RemovalTarget, at time.Time) (store.DisabledEnrollment, error) {
 	if removalOperationID == "" {
 		removalOperationID = "legacy:" + hostID
@@ -637,7 +681,11 @@ func recoveryAuthorization(signer issuer, hostID, workspace, revision, authoriza
 	auth.WorkspaceId = workspace
 	auth.EnrollmentRevision = revision
 	auth.HostId = hostID
-	auth.Precondition = "credential_recovery"
+	// A same-node recovery authorization carries no target binding metadata.
+	// Target-scoped recovery, which names the original enrollment operation in
+	// precondition and the approved Host key pair, is covered by
+	// migration_target_test.go.
+	auth.Precondition = ""
 	return auth
 }
 

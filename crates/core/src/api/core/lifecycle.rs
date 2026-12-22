@@ -611,6 +611,25 @@ impl Core {
             .put_model_catalog(host_id, agent_id, catalog)
             .map_err(|error| CoreError::Cache(error.to_string()))
     }
+
+    /// Persist one per-Agent model catalog only if the cached session row still
+    /// maps to that Agent. Returns `false` when the mapping has moved or is
+    /// unknown, which lets an in-flight reassignment skip a stale write.
+    pub fn save_model_catalog_for_session(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> CoreResult<bool> {
+        if host_id.is_empty() || session_id.is_empty() || agent_id.is_empty() {
+            return Ok(false);
+        }
+        let cache = self.cache()?;
+        cache
+            .put_model_catalog_for_session(host_id, session_id, agent_id, catalog)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
 }
 
 #[cfg(test)]

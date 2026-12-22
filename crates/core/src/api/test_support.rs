@@ -727,6 +727,8 @@ pub struct FakeHost {
     /// Answer the device directory with a 403 instead of a 401.
     pub forbid_hosts: bool,
     pub hosts_delay_ms: u64,
+    /// Number of device-directory reads served (including rejected ones).
+    pub hosts_queries: u64,
     /// Advisory pre-pair directory values served by the fake Access route.
     pub directory_display_name: String,
     pub directory_connected_clients: u32,
@@ -799,6 +801,8 @@ pub struct FakeHost {
     pub channel_capabilities: Option<whalerein_proto::CapabilitySet>,
     /// Receive advertisement the device supplied in `ChannelHello`.
     pub last_hello_receive: Option<whalerein_proto::ReceiveAdvertisement>,
+    /// Whether the device advertised `ChannelHello.catalog_changed_events`.
+    pub last_hello_catalog_changed_events: bool,
     /// Grant identity the device sent in the last authenticated `ChannelHello`.
     pub last_hello_grant_id: String,
     /// Forces a different grant echo in `ChannelReady`, for mismatch tests.
@@ -1195,6 +1199,7 @@ impl FakeHost {
             fail_hosts: false,
             forbid_hosts: false,
             hosts_delay_ms: 0,
+            hosts_queries: 0,
             directory_display_name: "Studio Mac".into(),
             directory_connected_clients: 0,
             directory_os_family: "macos".into(),
@@ -1270,6 +1275,7 @@ impl FakeHost {
             last_list_models_instance: None,
             last_select_model_instance: None,
             last_hello_receive: None,
+            last_hello_catalog_changed_events: false,
             last_hello_grant_id: String::new(),
             ready_grant_override: None,
             channel_receive: None,
@@ -1368,7 +1374,14 @@ impl FakeHost {
     }
 
     pub fn handle(&mut self, request: MockRequest) -> MockResponse {
-        let path = request.path.clone();
+        // Route on the path only; pagination queries (for example
+        // `/v1/hosts?offset=500`) belong to the handler's parameter handling.
+        let path = request
+            .path
+            .split('?')
+            .next()
+            .unwrap_or(&request.path)
+            .to_owned();
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (request.method.as_str(), segments.as_slice()) {
             ("GET", ["v1", "relay", "objects", object_id]) => {
@@ -1410,6 +1423,7 @@ impl FakeHost {
             }
             ("POST", ["v1", "pairing", "claims"]) => self.pairing_claim(&request.body),
             ("GET", ["v1", "hosts"]) => {
+                self.hosts_queries += 1;
                 if self.revoked {
                     return error_response(401, ErrorCode::Unauthorized, "unauthorized");
                 }
@@ -1995,6 +2009,7 @@ impl FakeHost {
         let hello =
             ChannelHello::decode(payload.as_slice()).map_err(|_| ErrorCode::InvalidArgument)?;
         self.last_hello_receive = hello.receive;
+        self.last_hello_catalog_changed_events = hello.catalog_changed_events;
         self.last_hello_grant_id = hello.grant_id.clone();
         self.last_hello_routing_version = hello.routing_version;
         if hello.protocol_version != PROTOCOL_VERSION {

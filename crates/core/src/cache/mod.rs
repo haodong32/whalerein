@@ -20,8 +20,11 @@ use crate::session::SessionKey;
 pub(crate) use conversation::HistoryView;
 
 pub const CACHE_NONCE_LEN: usize = 12;
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+const SESSION_AGENTS_BACKFILLED_KEY: &str = "session_agents_backfilled";
 const HISTORY_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// `(session_id, agent_id, sealed summary, updated_at_unix_ms)` for one row.
+type SealedSession = (String, String, Vec<u8>, i64);
 /// How long an unknown send keeps its idempotency record. It is deliberately
 /// longer than one command request lifetime so a retry after reconnecting can
 /// still recover instead of submitting duplicate user text.
@@ -305,6 +308,7 @@ impl Cache {
         };
         cache.initialize_schema()?;
         cache.verify_key()?;
+        cache.backfill_session_agents()?;
         #[cfg(any(unix, windows))]
         {
             cache.provenance = cache.capture_provenance(path);
@@ -324,6 +328,7 @@ impl Cache {
         };
         cache.initialize_schema()?;
         cache.verify_key()?;
+        cache.backfill_session_agents()?;
         Ok(cache)
     }
 
@@ -388,6 +393,77 @@ impl Cache {
         Ok(())
     }
 
+    /// Fill the readable `agent_id` projection for session rows written before
+    /// schema 5, exactly once.
+    ///
+    /// Summaries remain sealed; only rows whose mapping is not yet materialized
+    /// are decrypted, and rows whose summary has no Agent or cannot be read
+    /// stay unmapped. A `session_agents_backfilled` marker written in the same
+    /// transaction as the mappings makes this crash-safe and prevents corrupt
+    /// or intentionally empty rows from being retried on every open. Runs after
+    /// key verification so an unreadable legacy cache is rejected before any
+    /// payload is touched.
+    fn backfill_session_agents(&self) -> Result<(), CacheError> {
+        let mut conn = self.conn.lock().expect("cache mutex");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let already_backfilled: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                params![SESSION_AGENTS_BACKFILLED_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already_backfilled.is_some() {
+            return Ok(());
+        }
+        let mut updates = Vec::new();
+        {
+            let mut statement =
+                tx.prepare("SELECT host_id, session_id, summary FROM sessions WHERE agent_id=''")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (host_id, session_id, blob) = row?;
+                let key = SessionKey {
+                    host_id,
+                    session_id,
+                };
+                // An unreadable or corrupt legacy summary must not brick the
+                // whole cache during upgrade: leave its mapping empty and let
+                // it surface as corrupt only when that session is actually
+                // read. The marker still closes the one-time backfill.
+                let Ok(bytes) = self.open_blob(&session_aad(&key), &blob) else {
+                    continue;
+                };
+                let Ok(session) = serde_json::from_slice::<SessionSummary>(&bytes) else {
+                    continue;
+                };
+                if !session.instance_id.is_empty() {
+                    updates.push((session.instance_id, key.host_id, key.session_id));
+                }
+            }
+        }
+        for (agent_id, host_id, session_id) in updates {
+            tx.execute(
+                "UPDATE sessions SET agent_id=?1
+                  WHERE host_id=?2 AND session_id=?3 AND agent_id=''",
+                params![agent_id, host_id, session_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,'1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![SESSION_AGENTS_BACKFILLED_KEY],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn initialize_schema(&self) -> Result<(), CacheError> {
         {
             let conn = self.conn.lock().expect("cache mutex");
@@ -431,7 +507,11 @@ impl Cache {
                 // summaries from schema 2 and 3 cannot represent it, so they are
                 // discarded instead of surfacing as an unarchived Session.
                 "2" | "3" => conn.execute_batch("DROP TABLE IF EXISTS sessions;")?,
-                "4" => {}
+                // Schema 5 adds the readable `sessions.agent_id` mapping. Rows
+                // from schema 4 stay intact and are backfilled after the cache
+                // key is verified, so their sealed summaries are decrypted only
+                // once the database is proven to belong to this key.
+                "4" | "5" => {}
                 _ => return Err(CacheError::Corrupt),
             }
         }
@@ -454,6 +534,7 @@ impl Cache {
                  source TEXT NOT NULL,
                  updated_at_unix_ms INTEGER NOT NULL,
                  seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+                 agent_id TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY(host_id,session_id)
              );
              CREATE TABLE IF NOT EXISTS commands (
@@ -522,6 +603,11 @@ impl Cache {
         {
             conn.execute_batch(
                 "ALTER TABLE sessions ADD COLUMN seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !session_columns.iter().any(|name| name == "agent_id") {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT '';",
             )?;
         }
         conn.execute(
@@ -603,16 +689,26 @@ impl Cache {
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction()?;
         let now = crate::util::now_unix_ms();
-        for (id, body, session_updated_at) in sealed {
+        for (id, agent_id, body, session_updated_at) in sealed {
             tx.execute(
-                "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(host_id,session_id) DO UPDATE SET
                    summary=excluded.summary,
                    complete=excluded.complete,
                    source=excluded.source,
-                   updated_at_unix_ms=excluded.updated_at_unix_ms",
-                params![host_id, id, body, complete as i64, source, now, session_updated_at],
+                   updated_at_unix_ms=excluded.updated_at_unix_ms,
+                   agent_id=CASE WHEN excluded.agent_id <> '' THEN excluded.agent_id ELSE sessions.agent_id END",
+                params![
+                    host_id,
+                    id,
+                    body,
+                    complete as i64,
+                    source,
+                    now,
+                    session_updated_at,
+                    agent_id
+                ],
             )?;
         }
         tx.commit()?;
@@ -706,16 +802,25 @@ impl Cache {
             }
         }
         let now = crate::util::now_unix_ms();
-        for (id, body, session_updated_at) in sealed {
+        for (id, agent_id, body, session_updated_at) in sealed {
             let seen_at = previous_seen
                 .get(&id)
                 .copied()
                 .filter(|seen| *seen > 0)
                 .unwrap_or(session_updated_at);
             tx.execute(
-                "INSERT OR REPLACE INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![host_id, id, body, complete as i64, source, now, seen_at],
+                "INSERT OR REPLACE INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    host_id,
+                    id,
+                    body,
+                    complete as i64,
+                    source,
+                    now,
+                    seen_at,
+                    agent_id
+                ],
             )?;
         }
         tx.commit()?;
@@ -752,11 +857,81 @@ impl Cache {
         read_seen_marks(&conn, host_id)
     }
 
+    /// Read the persisted Agent owning one cached session.
+    ///
+    /// The mapping is an independent column on the session row, so the normal
+    /// path resolves cold-start/deep-link sessions without decrypting their
+    /// sealed summary. If a row exists with an empty mapping (for example one
+    /// inserted after the one-time backfill marker), decrypt its summary once,
+    /// fill `agent_id` when it names an Agent, and return it; corrupt or
+    /// Agent-less rows safely return `None`.
+    pub fn cached_session_agent(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>, CacheError> {
+        if host_id.is_empty() || session_id.is_empty() {
+            return Ok(None);
+        }
+        let agent_id: Option<String> = self
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE host_id=?1 AND session_id=?2",
+                params![host_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(agent_id) = agent_id else {
+            return Ok(None);
+        };
+        if !agent_id.is_empty() {
+            return Ok(Some(agent_id));
+        }
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT summary FROM sessions WHERE host_id=?1 AND session_id=?2",
+                params![host_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+
+        // Lazy repair for out-of-band rows written after the one-time backfill:
+        // decrypt only this row, fill the mapping when the summary carries one,
+        // and treat corrupt/unreadable rows as unmapped.
+        let key = SessionKey {
+            host_id: host_id.to_owned(),
+            session_id: session_id.to_owned(),
+        };
+        let Ok(bytes) = self.open_blob(&session_aad(&key), &blob) else {
+            return Ok(None);
+        };
+        let Ok(session) = serde_json::from_slice::<SessionSummary>(&bytes) else {
+            return Ok(None);
+        };
+        if session.instance_id.is_empty() {
+            return Ok(None);
+        }
+        self.conn.lock().expect("cache mutex").execute(
+            "UPDATE sessions SET agent_id=?1
+                  WHERE host_id=?2 AND session_id=?3 AND agent_id=''",
+            params![session.instance_id.as_str(), host_id, session_id],
+        )?;
+        Ok(Some(session.instance_id))
+    }
+
     fn sealed_sessions(
         &self,
         host_id: &str,
         sessions: &[SessionSummary],
-    ) -> Result<Vec<(String, Vec<u8>, i64)>, CacheError> {
+    ) -> Result<Vec<SealedSession>, CacheError> {
         sessions
             .iter()
             .map(|session| {
@@ -767,6 +942,7 @@ impl Cache {
                 let bytes = serde_json::to_vec(session).map_err(|_| CacheError::Corrupt)?;
                 Ok((
                     session.session_id.clone(),
+                    session.instance_id.clone(),
                     self.seal(&session_aad(&key), &bytes)?,
                     session.updated_at_unix_ms,
                 ))
@@ -1284,16 +1460,27 @@ impl Cache {
         Ok(())
     }
 
-    pub(crate) fn put_model_catalog(
+    fn model_catalog_aad(host_id: &str, agent_id: &str) -> String {
+        format!("model_catalog:{host_id}:{agent_id}")
+    }
+
+    fn sealed_model_catalog(
         &self,
         host_id: &str,
         agent_id: &str,
         catalog: &crate::api::ModelCatalog,
-    ) -> Result<(), CacheError> {
+    ) -> Result<Vec<u8>, CacheError> {
         let bytes = serde_json::to_vec(catalog).map_err(|_| CacheError::Corrupt)?;
-        let aad = format!("model_catalog:{host_id}:{agent_id}");
-        let sealed = self.seal(aad.as_bytes(), &bytes)?;
-        let conn = self.conn.lock().expect("cache mutex");
+        let aad = Self::model_catalog_aad(host_id, agent_id);
+        self.seal(aad.as_bytes(), &bytes)
+    }
+
+    fn write_model_catalog(
+        conn: &Connection,
+        host_id: &str,
+        agent_id: &str,
+        sealed: &[u8],
+    ) -> Result<(), CacheError> {
         conn.execute(
             "INSERT INTO model_catalogs(host_id, agent_id, catalog, updated_at_unix_ms)
              VALUES(?1, ?2, ?3, ?4)
@@ -1303,6 +1490,52 @@ impl Cache {
             params![host_id, agent_id, sealed, crate::util::now_unix_ms()],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn put_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> Result<(), CacheError> {
+        let sealed = self.sealed_model_catalog(host_id, agent_id, catalog)?;
+        let conn = self.conn.lock().expect("cache mutex");
+        Self::write_model_catalog(&conn, host_id, agent_id, &sealed)
+    }
+
+    /// Persist a per-Agent model catalog only while the cached session row
+    /// still maps that session to the same Agent.
+    ///
+    /// The mapping check and catalog write share one write transaction, so an
+    /// in-flight reassignment A→B can never let a late A load poison Agent A's
+    /// shared catalog. Returns `Ok(false)` when the mapping is absent or has
+    /// moved; callers treat that as a skipped write, not an error.
+    pub(crate) fn put_model_catalog_for_session(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> Result<bool, CacheError> {
+        if host_id.is_empty() || session_id.is_empty() || agent_id.is_empty() {
+            return Ok(false);
+        }
+        let sealed = self.sealed_model_catalog(host_id, agent_id, catalog)?;
+        let mut conn = self.conn.lock().expect("cache mutex");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE host_id=?1 AND session_id=?2",
+                params![host_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(agent_id) {
+            return Ok(false);
+        }
+        Self::write_model_catalog(&tx, host_id, agent_id, &sealed)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn get_model_catalog(
@@ -1323,7 +1556,7 @@ impl Cache {
         let Some(blob) = blob else {
             return Ok(None);
         };
-        let aad = format!("model_catalog:{host_id}:{agent_id}");
+        let aad = Self::model_catalog_aad(host_id, agent_id);
         let bytes = self.open_blob(aad.as_bytes(), &blob)?;
         serde_json::from_slice(&bytes)
             .map(Some)
@@ -1721,6 +1954,39 @@ mod session_list_tests {
         })
     }
 
+    fn agent_session(session_id: &str, updated_at_unix_ms: i64, agent_id: &str) -> SessionSummary {
+        let mut summary = session(session_id, updated_at_unix_ms);
+        summary.instance_id = agent_id.to_owned();
+        summary
+    }
+
+    fn model_catalog(provider: &str) -> crate::api::ModelCatalog {
+        crate::api::ModelCatalog {
+            default_selection: None,
+            groups: vec![crate::api::ModelProvider {
+                id: provider.to_owned(),
+                name: provider.to_owned(),
+                models: Vec::new(),
+            }],
+            failures: Vec::new(),
+            effect_scope: "session".into(),
+            complete: true,
+        }
+    }
+
+    fn backfill_marker(cache: &Cache) -> Option<String> {
+        cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT value FROM meta WHERE key='session_agents_backfilled'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
     #[test]
     fn a_complete_session_snapshot_replaces_removed_entries() {
         let cache = Cache::open_in_memory([7; 32]).unwrap();
@@ -1935,6 +2201,612 @@ mod session_list_tests {
             .unwrap();
         assert!(cache.load_sessions("host-1").unwrap().is_empty());
         assert_eq!(cache.load_sessions("host-2").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_agent_mapping_round_trips_and_partial_upserts_keep_known_agent() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        let known = agent_session("session-1", 1, "agent-a");
+        cache
+            .put_sessions("host-1", std::slice::from_ref(&known), "remote", true)
+            .unwrap();
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-1")
+                .unwrap()
+                .as_deref(),
+            Some("agent-a")
+        );
+        assert_eq!(
+            cache.cached_session_agent("host-1", "missing").unwrap(),
+            None
+        );
+        assert_eq!(
+            cache.cached_session_agent("missing", "session-1").unwrap(),
+            None
+        );
+        assert_eq!(cache.cached_session_agent("", "").unwrap(), None);
+
+        // A partial refresh whose summary omits the Agent must not clobber the
+        // known persisted mapping. The sealed summary itself is updated.
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-1", 2, "")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-1")
+                .unwrap()
+                .as_deref(),
+            Some("agent-a")
+        );
+        assert_eq!(
+            cache
+                .get_session(&SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: "session-1".into(),
+                })
+                .unwrap()
+                .unwrap()
+                .updated_at_unix_ms,
+            2
+        );
+
+        // A partial refresh that names a new Agent updates the mapping.
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-1", 3, "agent-b")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-1")
+                .unwrap()
+                .as_deref(),
+            Some("agent-b")
+        );
+
+        // An authoritative replacement may clear the mapping when the summary
+        // has no Agent, and may reassign it when the summary names another.
+        cache
+            .replace_sessions("host-1", &[session("session-1", 4)], "remote", true)
+            .unwrap();
+        assert_eq!(
+            cache.cached_session_agent("host-1", "session-1").unwrap(),
+            None
+        );
+        cache
+            .replace_sessions(
+                "host-1",
+                &[agent_session("session-1", 5, "agent-c")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-1")
+                .unwrap()
+                .as_deref(),
+            Some("agent-c")
+        );
+    }
+
+    #[test]
+    fn session_agent_mapping_is_deleted_with_replacement_and_clear() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-1", 1, "agent-a")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        cache
+            .put_sessions(
+                "host-2",
+                &[
+                    agent_session("session-2", 1, "agent-b"),
+                    agent_session("session-3", 2, "agent-c"),
+                ],
+                "remote",
+                true,
+            )
+            .unwrap();
+
+        cache
+            .replace_sessions("host-1", &[], "remote", true)
+            .unwrap();
+        assert_eq!(
+            cache.cached_session_agent("host-1", "session-1").unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-2", "session-2")
+                .unwrap()
+                .as_deref(),
+            Some("agent-b")
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-2", "session-3")
+                .unwrap()
+                .as_deref(),
+            Some("agent-c")
+        );
+
+        // A scoped Agent replacement only removes that Agent's rows; it must
+        // not leave a mapping behind for the deleted session or touch others.
+        cache
+            .replace_sessions_for("host-2", Some("agent-b"), &[], "remote", true)
+            .unwrap();
+        assert_eq!(
+            cache.cached_session_agent("host-2", "session-2").unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-2", "session-3")
+                .unwrap()
+                .as_deref(),
+            Some("agent-c")
+        );
+
+        cache.clear().unwrap();
+        assert_eq!(
+            cache.cached_session_agent("host-2", "session-2").unwrap(),
+            None
+        );
+        assert_eq!(
+            cache.cached_session_agent("host-2", "session-3").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn session_agent_mapping_migrates_and_backfills_legacy_summaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.sqlite3");
+        {
+            let cache = Cache::open(&path, [7; 32]).unwrap();
+            cache
+                .put_sessions(
+                    "host-1",
+                    &[
+                        agent_session("session-a", 1, "agent-a"),
+                        session("session-unknown", 2),
+                        agent_session("session-b", 3, "agent-b"),
+                    ],
+                    "remote",
+                    true,
+                )
+                .unwrap();
+        }
+        // Simulate a schema-4 cache written before agent_id existed: the
+        // encrypted summaries already carry instance_id, but the sessions table
+        // has no readable mapping column.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions_legacy (
+                     host_id TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     summary BLOB NOT NULL,
+                     complete INTEGER NOT NULL,
+                     source TEXT NOT NULL,
+                     updated_at_unix_ms INTEGER NOT NULL,
+                     seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY(host_id,session_id)
+                 );
+                 INSERT INTO sessions_legacy(host_id,session_id,summary,complete,source,updated_at_unix_ms,seen_updated_at_unix_ms)
+                   SELECT host_id,session_id,summary,complete,source,updated_at_unix_ms,seen_updated_at_unix_ms FROM sessions;
+                 DROP TABLE sessions;
+                 ALTER TABLE sessions_legacy RENAME TO sessions;
+                 UPDATE meta SET value='4' WHERE key='schema_version';
+                 DELETE FROM meta WHERE key='session_agents_backfilled';",
+            )
+            .unwrap();
+        }
+
+        let cache = Cache::open(&path, [7; 32]).unwrap();
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-a")
+                .unwrap()
+                .as_deref(),
+            Some("agent-a")
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-unknown")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-b")
+                .unwrap()
+                .as_deref(),
+            Some("agent-b")
+        );
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            let stored: String = conn
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-a'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, "agent-a");
+            let stored: String = conn
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-unknown'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, "");
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key='schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION.to_string());
+        }
+        assert_eq!(backfill_marker(&cache).as_deref(), Some("1"));
+        assert_eq!(cache.load_sessions("host-1").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn session_agent_backfill_skips_a_corrupt_legacy_summary() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.sqlite3");
+        {
+            let cache = Cache::open(&path, [7; 32]).unwrap();
+            cache
+                .put_sessions(
+                    "host-1",
+                    &[
+                        agent_session("session-ok", 1, "agent-a"),
+                        agent_session("session-corrupt", 2, "agent-b"),
+                        session("session-empty", 3),
+                    ],
+                    "remote",
+                    true,
+                )
+                .unwrap();
+        }
+        let valid_corrupt_blob: Vec<u8> = {
+            let conn = Connection::open(&path).unwrap();
+            let blob = conn
+                .query_row(
+                    "SELECT summary FROM sessions WHERE host_id='host-1' AND session_id='session-corrupt'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions_legacy (
+                     host_id TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     summary BLOB NOT NULL,
+                     complete INTEGER NOT NULL,
+                     source TEXT NOT NULL,
+                     updated_at_unix_ms INTEGER NOT NULL,
+                     seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY(host_id,session_id)
+                 );
+                 INSERT INTO sessions_legacy(host_id,session_id,summary,complete,source,updated_at_unix_ms,seen_updated_at_unix_ms)
+                   SELECT host_id,session_id,summary,complete,source,updated_at_unix_ms,seen_updated_at_unix_ms FROM sessions;
+                 DROP TABLE sessions;
+                 ALTER TABLE sessions_legacy RENAME TO sessions;
+                 UPDATE meta SET value='4' WHERE key='schema_version';
+                 DELETE FROM meta WHERE key='session_agents_backfilled';
+                 UPDATE sessions SET summary=X'000102' WHERE session_id='session-corrupt';",
+            )
+            .unwrap();
+            blob
+        };
+
+        // One unreadable legacy row must neither brick the upgrade/backfill nor
+        // hide the mappings for the rows that are still readable.
+        let cache = Cache::open(&path, [7; 32]).unwrap();
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-ok")
+                .unwrap()
+                .as_deref(),
+            Some("agent-a")
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-corrupt")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-empty")
+                .unwrap(),
+            None
+        );
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            let stored: String = conn
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-corrupt'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, "");
+        }
+        // The corrupt row still fails only when that session content is read.
+        assert!(cache
+            .get_session(&SessionKey {
+                host_id: "host-1".into(),
+                session_id: "session-corrupt".into(),
+            })
+            .is_err());
+
+        // The marker is committed with the mappings, so restoring a readable
+        // summary after the first upgrade must not trigger a second backfill.
+        assert_eq!(backfill_marker(&cache).as_deref(), Some("1"));
+        drop(cache);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE sessions SET summary=?1 WHERE host_id='host-1' AND session_id='session-corrupt'",
+                params![valid_corrupt_blob],
+            )
+            .unwrap();
+        }
+        let cache = Cache::open(&path, [7; 32]).unwrap();
+        assert_eq!(backfill_marker(&cache).as_deref(), Some("1"));
+        // The marker suppresses the reopen backfill: the raw mapping is still
+        // empty even though the restored summary is now readable.
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            let stored: String = conn
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-corrupt'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stored, "",
+                "the one-time marker must suppress a retry at open"
+            );
+        }
+        // A lazy lookup still repairs the now-readable row on demand.
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-corrupt")
+                .unwrap(),
+            Some("agent-b".to_owned())
+        );
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            let stored: String = conn
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-corrupt'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, "agent-b");
+        }
+        assert_eq!(
+            cache
+                .get_session(&SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: "session-corrupt".into(),
+                })
+                .unwrap()
+                .unwrap()
+                .instance_id,
+            "agent-b"
+        );
+    }
+
+    #[test]
+    fn session_agent_backfill_marker_is_stable_for_new_and_reopened_caches() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.sqlite3");
+        {
+            let cache = Cache::open(&path, [7; 32]).unwrap();
+            assert_eq!(
+                backfill_marker(&cache).as_deref(),
+                Some("1"),
+                "a new cache records completion even with no legacy rows"
+            );
+            cache
+                .put_sessions(
+                    "host-1",
+                    &[agent_session("session-1", 1, "agent-a")],
+                    "remote",
+                    true,
+                )
+                .unwrap();
+        }
+        let cache = Cache::open(&path, [7; 32]).unwrap();
+        assert_eq!(backfill_marker(&cache).as_deref(), Some("1"));
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-1")
+                .unwrap()
+                .as_deref(),
+            Some("agent-a")
+        );
+    }
+
+    #[test]
+    fn cached_session_agent_lazily_repairs_post_marker_rows_and_ignores_corruption() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        assert_eq!(
+            backfill_marker(&cache).as_deref(),
+            Some("1"),
+            "a new cache already ran the one-time backfill"
+        );
+        cache
+            .put_sessions(
+                "host-1",
+                &[
+                    agent_session("session-late", 1, "agent-c"),
+                    session("session-unmapped", 2),
+                ],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let sealed: Vec<(String, Vec<u8>)> = {
+            let conn = cache.conn.lock().expect("cache mutex");
+            let mut statement = conn
+                .prepare("SELECT session_id, summary FROM sessions WHERE host_id='host-1'")
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        // Insert rows after the one-time marker with an empty mapping, as an
+        // out-of-band legacy writer would.
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            conn.execute("DELETE FROM sessions WHERE host_id='host-1'", [])
+                .unwrap();
+            for (session_id, summary) in &sealed {
+                conn.execute(
+                    "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
+                     VALUES('host-1', ?1, ?2, 1, 'remote', 1, 1, '')",
+                    params![session_id, summary],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
+                 VALUES('host-1', 'session-corrupt', X'000102', 1, 'remote', 1, 1, '')",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-late")
+                .unwrap()
+                .as_deref(),
+            Some("agent-c")
+        );
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-unmapped")
+                .unwrap(),
+            None
+        );
+        let repaired: String = cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-late'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(repaired, "agent-c");
+        assert_eq!(
+            cache
+                .cached_session_agent("host-1", "session-corrupt")
+                .unwrap(),
+            None,
+            "a corrupt post-marker row must be safely unmapped"
+        );
+        assert!(cache
+            .get_session(&SessionKey {
+                host_id: "host-1".into(),
+                session_id: "session-corrupt".into(),
+            })
+            .is_err());
+        assert_eq!(
+            cache.cached_session_agent("host-1", "missing").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn conditional_model_catalog_write_does_not_poison_a_reassigned_agent() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-1", 1, "agent-a")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let catalog_a = model_catalog("provider-a");
+        let catalog_b = model_catalog("provider-b");
+
+        assert!(!cache
+            .put_model_catalog_for_session("host-1", "session-1", "agent-b", &catalog_b)
+            .unwrap());
+        assert_eq!(cache.get_model_catalog("host-1", "agent-b").unwrap(), None);
+        assert!(cache
+            .put_model_catalog_for_session("host-1", "session-1", "agent-a", &catalog_a)
+            .unwrap());
+        assert_eq!(
+            cache.get_model_catalog("host-1", "agent-a").unwrap(),
+            Some(catalog_a.clone())
+        );
+
+        // Reassign the session while a stale Agent-A write is still in flight.
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-1", 2, "agent-b")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        assert!(!cache
+            .put_model_catalog_for_session("host-1", "session-1", "agent-a", &catalog_b)
+            .unwrap());
+        assert_eq!(
+            cache.get_model_catalog("host-1", "agent-a").unwrap(),
+            Some(catalog_a.clone()),
+            "Agent A's shared catalog must not be poisoned by a late write"
+        );
+        assert!(cache
+            .put_model_catalog_for_session("host-1", "session-1", "agent-b", &catalog_b)
+            .unwrap());
+        assert_eq!(
+            cache.get_model_catalog("host-1", "agent-b").unwrap(),
+            Some(catalog_b.clone())
+        );
+        assert!(!cache
+            .put_model_catalog_for_session("host-1", "missing", "agent-a", &catalog_a)
+            .unwrap());
+
+        cache
+            .replace_sessions("host-1", &[], "remote", true)
+            .unwrap();
+        assert!(!cache
+            .put_model_catalog_for_session("host-1", "session-1", "agent-b", &catalog_b)
+            .unwrap());
     }
 }
 

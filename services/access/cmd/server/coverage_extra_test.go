@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,17 +218,42 @@ func (usageResolver) WorkspaceForDevice(context.Context, string, string) (string
 	return "workspace-1", nil
 }
 
-type usageReporter struct{ samples int }
+type usageReporter struct {
+	mu       sync.Mutex
+	interval time.Duration
+	in       uint64
+	out      uint64
+	batches  int
+}
 
 func (r *usageReporter) ReportUsage(_ context.Context, samples []meter.UsageSample) error {
-	r.samples += len(samples)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.batches++
+	for _, sample := range samples {
+		r.in += sample.BytesIn
+		r.out += sample.BytesOut
+	}
 	return nil
 }
 
-func (*usageReporter) ReportInterval() time.Duration { return time.Minute }
+func (r *usageReporter) ReportInterval() time.Duration {
+	if r.interval <= 0 {
+		return time.Minute
+	}
+	return r.interval
+}
 
-// TestRunUsageCollectionDrainsCumulativeCounters proves the usage loop converts
-// every transport sample into the meter and exits on cancellation.
+func (r *usageReporter) totals() (in, out uint64, batches int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.in, r.out, r.batches
+}
+
+// TestRunUsageCollectionDrainsCumulativeCounters proves the usage loop feeds
+// every cumulative transport drain into the meter, reports positive byte deltas
+// for a live connection, and includes the final closed-connection reading once
+// without charging it again on later ticks.
 func TestRunUsageCollectionDrainsCumulativeCounters(t *testing.T) {
 	server, err := ws.New(ws.Config{MaxFrame: ws.MaxFrameSize, PingInterval: time.Second, IdleTimeout: 5 * time.Second},
 		usageDeviceAuth{}, usageHostAuth{}, nil)
@@ -236,7 +262,7 @@ func TestRunUsageCollectionDrainsCumulativeCounters(t *testing.T) {
 	}
 	httpServer := httptest.NewServer(server.Handler())
 	defer httpServer.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	socket, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http")+"/v1/ws", &websocket.DialOptions{
 		Subprotocols: []string{ws.Subprotocol},
@@ -246,28 +272,101 @@ func TestRunUsageCollectionDrainsCumulativeCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer socket.CloseNow()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if hosts, devices := server.ServingCounts(); hosts+devices == 1 {
-			break
+	waitFor := func(what string, ready func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for !ready() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
+	waitFor("the admitted connection", func() bool {
+		hosts, devices := server.ServingCounts()
+		return hosts+devices == 1
+	})
+	// One acknowledged subscription first gives the connection nonzero inbound
+	// and outbound counters before the first drain.
+	subscribe := func(id uint64) {
+		t.Helper()
+		raw, encodeErr := ws.Encode(ws.Frame{
+			Type: ws.TypeSubscribe, MessageID: id, Channel: "presence/device/device-1",
+		})
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
+		defer writeCancel()
+		if err := socket.Write(writeCtx, websocket.MessageBinary, raw); err != nil {
+			t.Fatalf("write subscribe: %v", err)
+		}
+		readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+		defer readCancel()
+		_, reply, err := socket.Read(readCtx)
+		if err != nil {
+			t.Fatalf("read subscribe ack: %v", err)
+		}
+		frame, err := ws.Decode(reply, ws.MaxFrameSize)
+		if err != nil || frame.Type != ws.TypeAck {
+			t.Fatalf("subscribe reply = %+v %v, want an ACK", frame, err)
+		}
+	}
+	subscribe(1)
 
-	reporter := &usageReporter{}
+	reporter := &usageReporter{interval: 10 * time.Millisecond}
 	usage, err := meter.New(meter.Config{}, usageResolver{}, reporter, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	runCtx, stop := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- runUsageCollection(runCtx, server, usage) }()
-	// usageInterval is five seconds; wait past one tick so the sample path runs.
-	time.Sleep(5500 * time.Millisecond)
-	stop()
-	if err := <-done; err != nil {
-		t.Fatalf("usage collection: %v", err)
+	meterDone := make(chan error, 1)
+	collectionDone := make(chan error, 1)
+	go func() { meterDone <- usage.Run(runCtx) }()
+	go func() { collectionDone <- runUsageCollection(runCtx, server, usage, 200*time.Millisecond) }()
+	var shutdown sync.Once
+	finish := func() {
+		shutdown.Do(func() {
+			stop()
+			if err := <-collectionDone; err != nil {
+				t.Errorf("usage collection: %v", err)
+			}
+			if err := <-meterDone; err != nil {
+				t.Errorf("usage meter: %v", err)
+			}
+		})
 	}
+	t.Cleanup(finish)
+
+	// The first cumulative sample covers the subscription exchange.
+	waitFor("the first reported usage", func() bool {
+		in, out, _ := reporter.totals()
+		return in > 0 && out > 0
+	})
+	firstIn, firstOut, _ := reporter.totals()
+
+	// Generate more bytes, then close immediately. The next drain sees no live
+	// connection, so the final cumulative counters arrive only through the
+	// closed-connection sample and must still be charged.
+	subscribe(2)
+	_ = socket.CloseNow()
+	waitFor("the closed connection to leave the registry", func() bool {
+		hosts, devices := server.ServingCounts()
+		return hosts+devices == 0
+	})
+	waitFor("the closed-connection sample to be reported", func() bool {
+		in, out, _ := reporter.totals()
+		return in > firstIn && out > firstOut
+	})
+	settledIn, settledOut, _ := reporter.totals()
+
+	// Later drains with no new traffic must not charge the same final counters
+	// again.
+	time.Sleep(1300 * time.Millisecond)
+	if in, out, _ := reporter.totals(); in != settledIn || out != settledOut {
+		t.Fatalf("final sample charged more than once: totals = %d/%d, settled = %d/%d", in, out, settledIn, settledOut)
+	}
+	finish()
 }
 
 // TestRunServicesClosesMetricsWhenShutdownDeadlineExpires proves the metrics

@@ -87,7 +87,8 @@ target/debug/whalerein --config "$CLIENT_CONFIG" --json session list
 
 ## State contract
 
-All runtime state is under `.data/ios-stack/`, which is Git-ignored.
+All runtime state is under `.data/ios-stack/`, which is Git-ignored. The
+supervisor control socket alone lives in the user temp directory; see below.
 
 | Path | Contents |
 |---|---|
@@ -98,8 +99,16 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 | `current/access.yaml` | Generated per-run Access configuration, including the `ws` listener |
 | `current/logs` (`supervisor.log`, `access.log`, `dsh.log`, `plugin.log`) | Diagnostics, mode 0600; no secrets or payload contents |
 | `current/client.toml`, `current/client/` | Selected CLI config and private instance data |
-| `current/control.sock` | Supervisor control socket for the host CLI |
 | `current/run.marker` | `teardown_marker` file; gone after a verified `down` |
+
+The supervisor control socket is
+`<user temp directory>/whalerein-ios-<uid>-<sha256(resolved state directory)[:12]>.sock`,
+mode 0600. `up`, socket clients, `down`, and crash cleanup derive the same
+path from the resolved state directory, so they agree before `state.json`
+exists. It is unlinked on start, clean exit, and cleanup. Keeping it outside
+the state directory avoids the macOS 104-byte `AF_UNIX` path limit in long
+worktrees. If the derived path still exceeds 103 bytes, `up` fails fast with
+`control_socket_path_too_long` instead of waiting for readiness.
 
 `state.json` fields used by tests:
 
@@ -342,6 +351,8 @@ not apply, but the plaintext limitation still does.
   or owned process remains. It never removes unrelated Docker containers or
   images. A labelled legacy container with no matching recorded run identity is
   refused rather than guessed.
+- Cleanup also unlinks the derived temp control socket for the state directory,
+  including after a crash or an interrupted `up`.
 - `down` is safe to call repeatedly and after a crash (it falls back to the
   recorded state and command-line markers).
 
@@ -376,6 +387,9 @@ not apply, but the plaintext limitation still does.
 ## Troubleshooting
 
 - `status --json` reports process/container/fixture health and no secrets.
+- `control_socket_path_too_long` means the user temp directory plus the derived
+  socket filename exceeds the macOS `AF_UNIX` limit; set `TMPDIR` to a shorter
+  directory before starting the stack.
 - `current/supervisor.log` has bounded readiness and cleanup events;
   `access.log`, `plugin.log`, and `dsh.log` have component diagnostics.
 - `up` failure codes include `access_failed`, `host_failed`,

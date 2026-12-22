@@ -1833,14 +1833,6 @@ mod tests {
         .to_string()
     }
 
-    fn enrollment_authorization(
-        origin: &str,
-        host_id: &str,
-        identity: &HostIdentity,
-    ) -> serde_json::Value {
-        enrollment_authorization_for_region(origin, host_id, identity, "local")
-    }
-
     fn enrollment_authorization_for_region(
         origin: &str,
         host_id: &str,
@@ -1871,14 +1863,31 @@ mod tests {
         })
     }
 
-    fn enrollment_response(host_id: &str, ws_url: &str) -> String {
+    fn credential_recovery_authorization(
+        origin: &str,
+        host_id: &str,
+        identity: &HostIdentity,
+    ) -> serde_json::Value {
+        credential_recovery_authorization_for_region(origin, host_id, identity, "local")
+    }
+
+    fn credential_recovery_authorization_for_region(
+        origin: &str,
+        host_id: &str,
+        identity: &HostIdentity,
+        region: &str,
+    ) -> serde_json::Value {
+        // An idle Host already has an enrollment; Central migrates it with a
+        // credential-recovery authorization that the target Access node
+        // replaces through /v1/enrollments/hosts/{host}/credential.
+        let mut authorization =
+            enrollment_authorization_for_region(origin, host_id, identity, region);
+        authorization["authorization"]["purpose"] = serde_json::json!("host_credential_recovery");
+        authorization
+    }
+
+    fn credential_replacement_response(host_id: &str, ws_url: &str) -> String {
         serde_json::json!({
-            "status": {
-                "hostId": host_id,
-                "workspaceId": "ws",
-                "enrollmentRevision": "1",
-                "operationId": "op-1",
-            },
             "credential": {
                 "password": "secret",
                 "hostId": host_id,
@@ -1887,7 +1896,29 @@ mod tests {
                 "nodeId": "node-2",
                 "incarnation": "2",
                 "authorityPublicKey": "A".repeat(43),
-            }
+            },
+            "state": "enrollment_ready",
+            "revision": "1",
+        })
+        .to_string()
+    }
+
+    /// A replay of an already-committed recovery operation carries the revision
+    /// but no second credential. Hub must reject it and keep retrying instead
+    /// of applying an empty credential or treating the replay as success.
+    fn credential_free_replay_response() -> String {
+        serde_json::json!({
+            "credential": {
+                "password": "",
+                "hostId": "",
+                "wsUrl": "",
+                "username": "",
+                "nodeId": "",
+                "incarnation": "",
+                "authorityPublicKey": "",
+            },
+            "state": "enrollment_pending",
+            "revision": "1",
         })
         .to_string()
     }
@@ -1937,9 +1968,9 @@ mod tests {
             .await
             .expect("Cloud fixture listener");
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let authorization = credential_recovery_authorization(&origin, "runtime-test", &identity);
         let target_ws = format!("ws://{target_relay}");
-        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let enrolled = credential_replacement_response("runtime-test", &target_ws);
         let candidates = cloud_candidates(&origin);
         let target_origin = origin.clone();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1963,7 +1994,7 @@ mod tests {
                     })
                     .to_string(),
                 ),
-                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                (4, "/v1/enrollments/hosts/runtime-test/credential") => (200, enrolled.clone()),
                 _ => (404, "{}".to_string()),
             },
         ));
@@ -2008,7 +2039,179 @@ mod tests {
         assert!(seen
             .iter()
             .any(|(path, _)| path == "/api/v1/hub/route-check"));
-        assert!(seen.iter().any(|(path, _)| path == "/v1/enrollments/hosts"));
+        assert!(seen
+            .iter()
+            .any(|(path, _)| path == "/v1/enrollments/hosts/runtime-test/credential"));
+        assert!(
+            seen.iter().all(|(path, _)| path != "/v1/enrollments/hosts"),
+            "an idle migration replaces the credential, never fresh-enrolls"
+        );
+        let (_, credential_body) = seen
+            .iter()
+            .find(|(path, _)| path == "/v1/enrollments/hosts/runtime-test/credential")
+            .expect("credential replacement request");
+        let credential_body: serde_json::Value =
+            serde_json::from_slice(credential_body).expect("replacement body");
+        assert_eq!(
+            credential_body["authorization"]["purpose"], "host_credential_recovery",
+            "the target node must receive the recovery authorization"
+        );
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_retries_a_credential_free_replay_until_fresh_recovery() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let (target_relay, target_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = credential_recovery_authorization(&origin, "runtime-test", &identity);
+        let mut fresh = credential_recovery_authorization(&origin, "runtime-test", &identity);
+        fresh["authorization"]["authorizationId"] = serde_json::json!("authorization-2");
+        fresh["authorization"]["operationId"] = serde_json::json!("op-2");
+        let target_ws = format!("ws://{target_relay}");
+        let enrolled = credential_replacement_response("runtime-test", &target_ws);
+        let replay = credential_free_replay_response();
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let (first_replay, first_replay_rx) = tokio::sync::oneshot::channel();
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let proceed_server = Arc::clone(&proceed);
+        let counts = Arc::new(Mutex::new([0usize; 2]));
+        let counts_server = Arc::clone(&counts);
+        let server = tokio::spawn(async move {
+            let mut first_replay = Some(first_replay);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some((path, _body)) = read_test_http_request(&mut stream).await else {
+                    continue;
+                };
+                let (status, body) = match path.as_str() {
+                    "/api/v1/hub/candidates" => (200, candidates.clone()),
+                    "/healthz" => (200, "{\"status\":\"ok\"}".to_string()),
+                    "/api/v1/hub/route-check" => {
+                        let number = {
+                            let mut counts = counts_server.lock().unwrap();
+                            counts[0] += 1;
+                            counts[0]
+                        };
+                        let authorization = if number == 1 {
+                            &authorization
+                        } else {
+                            // A retry after the lost response needs a fresh
+                            // recovery authorization, which the test fixture
+                            // gates so the old route can be observed first.
+                            proceed_server.notified().await;
+                            &fresh
+                        };
+                        (
+                            200,
+                            serde_json::json!({
+                                "action": "switch",
+                                "reason": "better_node",
+                                "authorization": authorization["authorization"],
+                                "target": {
+                                    "accessOrigin": target_origin.clone(),
+                                    "region": "local",
+                                },
+                                "candidates": [],
+                            })
+                            .to_string(),
+                        )
+                    }
+                    "/v1/enrollments/hosts/runtime-test/credential" => {
+                        let number = {
+                            let mut counts = counts_server.lock().unwrap();
+                            counts[1] += 1;
+                            counts[1]
+                        };
+                        if number == 1 {
+                            if let Some(sender) = first_replay.take() {
+                                let _ = sender.send(());
+                            }
+                            (200, replay.clone())
+                        } else {
+                            (200, enrolled.clone())
+                        }
+                    }
+                    _ => (404, "{}".to_string()),
+                };
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Internal Server Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            Arc::clone(&router),
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            || true,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), first_replay_rx)
+            .await
+            .expect("the target credential attempt must be observed")
+            .expect("the fixture must signal the replay");
+        // A credential-free replay is not a successful migration: the old
+        // route keeps serving and no unusable credential is persisted.
+        assert!(
+            runtime
+                .router()
+                .is_ok_and(|live| Arc::ptr_eq(&live, &router)),
+            "a credential-free replay must not replace the live route"
+        );
+        assert!(
+            !state.path().join("relay-credential-local.json").exists(),
+            "a credential-free replay must not be persisted"
+        );
+
+        proceed.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the monitor completes after fresh recovery succeeds")
+            .expect("monitor task");
+        let saved_path = state.path().join("relay-credential-local.json");
+        let saved: RelayCredential = serde_json::from_slice(
+            &std::fs::read(&saved_path).expect("the fresh recovery credential must be persisted"),
+        )
+        .expect("persisted credential");
+        assert_eq!(saved.node_id, "node-2");
+        assert_eq!(saved.ws_url, target_ws);
+        assert_eq!(
+            *counts.lock().unwrap(),
+            [2, 2],
+            "one replay and one fresh recovery attempt must be observed"
+        );
 
         runtime.shutdown();
         server.abort();
@@ -2027,9 +2230,9 @@ mod tests {
             .await
             .expect("Cloud fixture listener");
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let authorization = credential_recovery_authorization(&origin, "runtime-test", &identity);
         let target_ws = format!("ws://{target_relay}");
-        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let enrolled = credential_replacement_response("runtime-test", &target_ws);
         let candidates = cloud_candidates(&origin);
         let target_origin = origin.clone();
         let (route_check_seen, route_check_wait) = tokio::sync::oneshot::channel();
@@ -2070,7 +2273,7 @@ mod tests {
                             .to_string(),
                         )
                     }
-                    "/v1/enrollments/hosts" => (200, enrolled.clone()),
+                    "/v1/enrollments/hosts/runtime-test/credential" => (200, enrolled.clone()),
                     _ => (404, "{}".to_string()),
                 };
                 let reason = if status == 200 { "OK" } else { "Not Found" };
@@ -2151,8 +2354,8 @@ mod tests {
             .await
             .expect("Cloud fixture listener");
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
-        let enrolled = enrollment_response("runtime-test", "ws://127.0.0.1:1");
+        let authorization = credential_recovery_authorization(&origin, "runtime-test", &identity);
+        let enrolled = credential_replacement_response("runtime-test", "ws://127.0.0.1:1");
         let candidates = cloud_candidates(&origin);
         let target_origin = origin.clone();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2176,7 +2379,7 @@ mod tests {
                     })
                     .to_string(),
                 ),
-                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                (4, "/v1/enrollments/hosts/runtime-test/credential") => (200, enrolled.clone()),
                 _ => (500, "{}".to_string()),
             },
         ));
@@ -2249,10 +2452,14 @@ mod tests {
             .await
             .expect("Cloud fixture listener");
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let authorization =
-            enrollment_authorization_for_region(&origin, "runtime-test", &identity, "other");
+        let authorization = credential_recovery_authorization_for_region(
+            &origin,
+            "runtime-test",
+            &identity,
+            "other",
+        );
         let target_ws = format!("ws://{target_relay}");
-        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let enrolled = credential_replacement_response("runtime-test", &target_ws);
         let candidates = cloud_candidates(&origin);
         let target_origin = origin.clone();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2315,7 +2522,7 @@ mod tests {
                         .to_string(),
                     )
                 }
-                "/v1/enrollments/hosts" => (200, enrolled.clone()),
+                "/v1/enrollments/hosts/runtime-test/credential" => (200, enrolled.clone()),
                 _ => (404, "{}".to_string()),
             },
         ));
@@ -2376,9 +2583,13 @@ mod tests {
         );
         assert!(
             seen.iter()
-                .filter(|(path, _)| path == "/v1/enrollments/hosts")
+                .filter(|(path, _)| path == "/v1/enrollments/hosts/runtime-test/credential")
                 .count()
                 >= 2
+        );
+        assert!(
+            seen.iter().all(|(path, _)| path != "/v1/enrollments/hosts"),
+            "a migrated Host must not take the fresh-enrollment route"
         );
 
         runtime.shutdown();

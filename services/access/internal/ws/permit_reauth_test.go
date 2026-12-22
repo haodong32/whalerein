@@ -56,6 +56,10 @@ func (permitDeps) ReplaceHostCredential(context.Context, store.ExternalOperation
 	return store.ExternalEnrollment{}, "", nil
 }
 
+func (permitDeps) BootstrapHostCredential(context.Context, store.ExternalOperation, store.ExternalEnrollment) (store.ExternalEnrollment, string, error) {
+	return store.ExternalEnrollment{}, "", nil
+}
+
 func (permitDeps) ConsumeHostProofNonce(context.Context, []byte, string, time.Time) (bool, error) {
 	return true, nil
 }

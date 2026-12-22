@@ -156,7 +156,11 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, ws.ReplyHint{})
 		case errors.Is(err, requests.ErrNotFound):
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound, ws.ReplyHint{})
-		case errors.Is(err, requests.ErrExpired), errors.Is(err, requests.ErrConflict):
+		case errors.Is(err, requests.ErrExpired), errors.Is(err, requests.ErrConflict),
+			errors.Is(err, requests.ErrDigestMismatch):
+			// A conflicting command identity or payload digest is a stable
+			// 409, not a retryable infrastructure failure: the caller must
+			// refresh state and submit a new command, never repeat this one.
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyConflict, ws.ReplyHint{})
 		case errors.Is(err, requests.ErrInvalidRequest):
 			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)

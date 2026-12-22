@@ -1318,8 +1318,16 @@ async fn question_answer_command_id_does_not_report_another_command_as_its_succe
             "55555555555555555555555555555555",
         ])
         .await;
-    assert_eq!(mismatched.exit, 7, "{mismatched:?}");
-    assert_eq!(mismatched.to_json()["error"]["code"], "unknown");
+    // The command id names a durable non-answer command. Core proves that from
+    // the Host journal and refuses it as a conflict with the requested answer
+    // operation; reporting `unknown` (exit 7) would imply the answer itself may
+    // have been applied.
+    assert_eq!(mismatched.exit, 8, "{mismatched:?}");
+    assert_eq!(mismatched.to_json()["error"]["code"], "conflict");
+    assert!(mismatched.to_json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not a question answer"));
     assert_eq!(f.access.host.lock().unwrap().commands_seen, 1);
 }
 

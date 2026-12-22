@@ -294,3 +294,79 @@ func TestPublishedCommandChannelRejectionStaysReceivedUntilSettled(t *testing.T)
 			settled.Status, settled.ResultBody)
 	}
 }
+
+// An ambiguous command already recorded as unknown must not be terminalized as
+// failed by a later pre-dispatch channel failure. That reply says nothing about
+// whether the original attempt executed, and WIRE requires the channel failure
+// to be treated as deferred/retry, never terminal; only a later authenticated
+// succeeded/failed journal result may settle the unknown row.
+func TestUnknownCommandChannelFailureDoesNotTerminalizeAsFailed(t *testing.T) {
+	ctx := context.Background()
+	data, _ := storetest.NewSQLite(t)
+	current := time.Now().UTC().Truncate(time.Millisecond)
+	grants := &fakeGrantAuthority{grants: map[string]store.AdmissionGrant{
+		"h1|d1": {
+			HostID: "h1", DeviceID: "d1", Active: true,
+			GrantGeneration: 7, RevocationGeneration: 3, DeviceRevocationGeneration: 2,
+		},
+	}}
+	relay := &fakeRelay{err: errors.New("ambiguous publish result")}
+	presence := &fakePresence{online: map[string]bool{"h1": true}}
+	service := newRealStoreRequestsService(t, data, relay, presence, grants, current)
+	service.now = func() time.Time { return current }
+
+	request := validRequest(current, "c1")
+	row, created, err := service.Submit(ctx, input(request))
+	if err != nil || !created {
+		t.Fatalf("submit: row=%+v created=%v err=%v", row, created, err)
+	}
+	if renewed, err := data.RenewClientLease(ctx, "d1", row.RequestID, time.Hour); err != nil || !renewed {
+		t.Fatalf("renew client lease: renewed=%v err=%v", renewed, err)
+	}
+	for attempt := 2; attempt <= 3; attempt++ {
+		current = current.Add(service.cfg.RetryInterval + time.Second)
+		if err := service.ForwardDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exhausted, err := data.GetRequest(ctx, row.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exhausted.Status != whalereinv1.OnlineStatus_unknown ||
+		exhausted.ErrorCode != whalereinv1.ErrorCode_unavailable ||
+		exhausted.ForwardAttempts != 3 {
+		t.Fatalf("exhausted ambiguous command = status:%v error:%v attempts:%d, want unknown/unavailable/3",
+			exhausted.Status, exhausted.ErrorCode, exhausted.ForwardAttempts)
+	}
+
+	// The replacement Host reports a post-dispatch channel failure for a
+	// replay. It must leave the unknown row uncertain, not terminal failed.
+	failure := channelRejectionResult(row.RequestID, "c1",
+		whalereinv1.OnlineStatus_failed, whalereinv1.ErrorCode_channel_replaced, "channel is not installed")
+	if err := service.HandleHostResult(ctx, "h1", failure); err != nil {
+		t.Fatal(err)
+	}
+	afterFailure, err := data.GetRequest(ctx, row.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFailure.Status != whalereinv1.OnlineStatus_unknown ||
+		afterFailure.ErrorCode != whalereinv1.ErrorCode_unavailable {
+		t.Fatalf("pre-dispatch channel failure terminalized the unknown row: status=%v error=%v",
+			afterFailure.Status, afterFailure.ErrorCode)
+	}
+
+	// A later authenticated journal result still settles the unknown row.
+	if err := service.HandleHostResult(ctx, "h1", succeededResult(row.RequestID, "c1")); err != nil {
+		t.Fatal(err)
+	}
+	settled, err := data.GetRequest(ctx, row.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled.Status != whalereinv1.OnlineStatus_succeeded || string(settled.ResultBody) != "answer" {
+		t.Fatalf("later result did not settle the unknown row: status=%v body=%q",
+			settled.Status, settled.ResultBody)
+	}
+}

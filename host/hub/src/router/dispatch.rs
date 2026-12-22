@@ -1520,7 +1520,7 @@ impl Hub {
                             );
                         }
                         Ok(Err(AdapterError::Unsupported)) => {}
-                        Ok(Err(error)) => return NativeCallOutcome::from_error(error),
+                        Ok(Err(error)) => return NativeCallOutcome::from_read_error(error),
                     }
                 }
                 let call = attached
@@ -1532,7 +1532,7 @@ impl Hub {
                         ReceiptState::Confirmed,
                         serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
                     ),
-                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                    Ok(Err(error)) => NativeCallOutcome::from_read_error(error),
                 }
             }
             OperationKind::ReadMessageReply => {

@@ -309,6 +309,11 @@ async fn handshake(
         receive: Some(device_receive),
         grant_id: grant_id.to_owned(),
         routing_version: super::ROUTING_VERSION,
+        // The Host only fans out `HostCatalogChanged` frames to channels that
+        // advertised this capability. Old clients omit it, so an upgraded
+        // Host never sends them a catalog-only `EventPayload` their reader
+        // cannot decode.
+        catalog_changed_events: true,
     };
     let (initiator, msg1) = Initiator::start(
         &prologue,
@@ -775,6 +780,39 @@ mod fake_host_tests {
         let installed = runtime.host_receive("host-1").unwrap();
         assert_eq!(installed, compact);
         assert_eq!(runtime.host_receive_generation("host-1"), Some(4));
+    }
+
+    #[tokio::test]
+    async fn handshake_advertises_catalog_changed_event_capability() {
+        // A new Host only fans out best-effort `HostCatalogChanged` frames to
+        // channels whose `ChannelHello` advertised the capability: an old
+        // Core client cannot decode a catalog-only `EventPayload` and would
+        // end its watch with a terminal security error.
+        let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let _channel = ensure_channel(
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            access
+                .host
+                .lock()
+                .unwrap()
+                .last_hello_catalog_changed_events,
+            "new Core must advertise that it can consume HostCatalogChanged frames"
+        );
     }
 
     #[tokio::test]

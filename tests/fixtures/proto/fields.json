@@ -1494,6 +1494,13 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "catalogChangedEvents",
+          "name": "catalog_changed_events",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },

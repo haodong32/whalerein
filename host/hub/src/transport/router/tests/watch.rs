@@ -595,10 +595,13 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     let now = crate::util::now_unix_ms();
     registry
         .install(
-            "channel-1",
-            PHONE,
-            "grant-1".into(),
-            Arc::clone(&channel),
+            crate::runtime::channel::ChannelInstall {
+                channel_id: "channel-1".into(),
+                device: PHONE.into(),
+                grant_id: "grant-1".into(),
+                secure: Arc::clone(&channel),
+                catalog_changed_events: false,
+            },
             now,
         )
         .unwrap();

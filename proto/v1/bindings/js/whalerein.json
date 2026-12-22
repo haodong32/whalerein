@@ -1478,6 +1478,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 7
+                },
+                "catalog_changed_events": {
+                  "type": "bool",
+                  "id": 9
                 }
               }
             },

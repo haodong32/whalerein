@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! WHALEREIN_DSH_HOME=/tmp/dsh-home \
-//!   cargo run -p whalerein-hub-dsh --example live -- /path/to/bundle
+//!   cargo run -p whalerein-hub-dsh --example live_dsh -- /path/to/bundle
 //! ```
 //!
 //! Discovers and attaches to the DSH App Server for an isolated DSH home.

@@ -117,6 +117,10 @@ struct TranscriptDisplayProjection: Equatable {
     /// True when older history was prepended above the first row, so the
     /// renderer must preserve the visible content offset.
     let isPrepend: Bool
+    /// True when the first previously visible row left from the head (for
+    /// example Core's resident-window cap dropped old rows) while the new head
+    /// was already visible, so the renderer must keep that anchor row in place.
+    let isHeadTrim: Bool
     /// True when the tail message changed or the working row must appear, which
     /// tells the scroll anchor that content grew at the bottom.
     let didAppendOrToggleWorking: Bool
@@ -214,7 +218,21 @@ struct TranscriptDisplayBuilder {
             timelineIsEmpty: timeline.isEmpty
         )
 
-        let entries = Self.displayEntries(timeline: timeline, isRunning: isRunning)
+        let entries = Self.displayEntries(
+            timeline: timeline,
+            isRunning: isRunning,
+            reasoningVisible: reasoningVisible
+        )
+        // Snapshot the previously first row's leading work before the loop
+        // below updates the fingerprints.
+        let previousFirstLeadingWork: [String]
+        if hasBuiltOnce,
+           let previousFirstId = lastFirstMessageId,
+           let previousFirst = messageFingerprints[previousFirstId] {
+            previousFirstLeadingWork = previousFirst.precedingWork.map(\.blockId)
+        } else {
+            previousFirstLeadingWork = []
+        }
 
         var rows: [TranscriptMessageRow] = []
         rows.reserveCapacity(entries.count)
@@ -311,10 +329,36 @@ struct TranscriptDisplayBuilder {
         let newFirstMessageId = messageIds.first
         let isPrepend: Bool
         if hasBuiltOnce, let previousFirstMessageId = lastFirstMessageId {
-            isPrepend = newFirstMessageId != previousFirstMessageId
-                && messageIds.contains(previousFirstMessageId)
+            if newFirstMessageId != previousFirstMessageId {
+                isPrepend = messageIds.contains(previousFirstMessageId)
+            } else {
+                // Older work-only items can fold into the previously first
+                // assistant row instead of adding a row id: the row's leading
+                // work grows above the previously visible message. Older work
+                // is prepended in front of the existing leading work, so the
+                // previous leading blocks remain a suffix of the new ones.
+                let newFirst = newFirstMessageId.flatMap { rowsById[$0] }
+                let currentLeadingWork = newFirst?.precedingWork.map(\.blockId) ?? []
+                isPrepend = currentLeadingWork.count > previousFirstLeadingWork.count
+                    && Array(currentLeadingWork.suffix(previousFirstLeadingWork.count))
+                        == previousFirstLeadingWork
+            }
         } else {
             isPrepend = false
+        }
+
+        let isHeadTrim: Bool
+        if hasBuiltOnce,
+           let previousFirstMessageId = lastFirstMessageId,
+           let newFirstMessageId,
+           newFirstMessageId != previousFirstMessageId,
+           !messageIds.contains(previousFirstMessageId) {
+            // The old head left while the new head was already visible: rows
+            // above the reader were dropped (window cap or a hidden leading
+            // work row), so the anchor row must stay fixed in the viewport.
+            isHeadTrim = lastMessageIds.contains(newFirstMessageId)
+        } else {
+            isHeadTrim = false
         }
 
         let didAppendOrToggleWorking = messageIds.last != lastMessageIds.last
@@ -344,6 +388,7 @@ struct TranscriptDisplayBuilder {
             rowIds: rowIds,
             changedRows: validChangedRows,
             isPrepend: isPrepend,
+            isHeadTrim: isHeadTrim,
             didAppendOrToggleWorking: didAppendOrToggleWorking
         )
     }
@@ -354,7 +399,11 @@ struct TranscriptDisplayBuilder {
     /// while a turn is actively running at the tail, every work-only step stays
     /// its own live row; once a final assistant reply arrives or the turn
     /// completes, the run collapses into one disclosure on a single row.
-    private static func displayEntries(timeline: [TimelineItem], isRunning: Bool) -> [DisplayEntry] {
+    private static func displayEntries(
+        timeline: [TimelineItem],
+        isRunning: Bool,
+        reasoningVisible: Bool
+    ) -> [DisplayEntry] {
         var entries: [DisplayEntry] = []
         entries.reserveCapacity(timeline.count)
         var idx = 0
@@ -399,7 +448,26 @@ struct TranscriptDisplayBuilder {
                 idx += 1
             }
         }
-        return entries
+        return entries.filter { shouldDisplay($0, reasoningVisible: reasoningVisible) }
+    }
+
+    /// A work-only row (or a work-only entry whose preceding work is hidden)
+    /// has nothing to render when Reasoning is off and no tool step is visible;
+    /// keeping it would reserve an empty transcript row.
+    private static func shouldDisplay(_ entry: DisplayEntry, reasoningVisible: Bool) -> Bool {
+        let hasVisibleWork = (entry.precedingWork + entry.item.blocks).contains { block in
+            switch block.payload {
+            case .tool:
+                true
+            case .reasoning(let text):
+                reasoningVisible && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            default:
+                false
+            }
+        }
+        if hasVisibleWork { return true }
+        // Non-work rows still own their content blocks and turn footer.
+        return !isWorkOnly(entry.item)
     }
 
     /// A work-only item carries nothing renderable on its own: a tool message,

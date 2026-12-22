@@ -175,7 +175,11 @@ impl Drop for Spooler {
     }
 }
 
-/// Read one byte range from an already-open spool handle.
+/// Read one uploaded part from a spooled attachment.
+///
+/// The clone shares the file offset with `file`, so callers must serialize
+/// their reads (or seek before each read); the multipart upload loop reads
+/// parts sequentially from one writer handle.
 pub fn read_part(file: &File, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
     let mut file = file.try_clone()?;
     file.seek(SeekFrom::Start(offset))?;

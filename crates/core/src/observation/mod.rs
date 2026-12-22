@@ -10,7 +10,7 @@
 pub mod bench;
 mod envelope;
 mod history;
-mod questions;
+pub(crate) mod questions;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

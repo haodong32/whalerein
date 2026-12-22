@@ -134,14 +134,36 @@ revoked Device. Client-key rotation emits `device_cleared` for each listed
 Host, removing that Host-scoped Device tombstone across all generations so the
 rotated installation can re-pair; a Host enrolled under another workspace is
 left untouched. Older Access nodes skip unknown kinds and retain the tombstone,
-so Access must be upgraded before relying on rotation re-pair. Access pulls a bounded overlap behind
-its durable cursor so a sequence assigned by a slow transaction cannot be
-skipped when a later sequence commits first; fence writes and kicks are
-idempotent, so replay is harmless. Freshness is seeded from the durable cursor
-at startup, which means a restart inside the freshness window admits new
-managed sessions until the first (immediate) poll completes. An unknown
-revocation kind is logged and skipped rather than wedging the cursor and
-expiring freshness fleet-wide.
+so Access must be upgraded before relying on rotation re-pair. Access pulls a
+bounded overlap behind its durable cursor so a sequence assigned by a slow
+transaction cannot be skipped when a later sequence commits first.
+Session-revocation fences and kicks are idempotent, but `host_removed`,
+`device_revoked` and `device_cleared` change durable target state and are not
+safe to replay after a Host re-add or re-pair: Access records each applied
+command sequence in a durable ledger after its mutation succeeds and before the
+cursor advances. Overlap re-reads skip recorded command sequences, while an
+unrecorded late-committing lower sequence is still applied once; entries below
+the overlap floor (`cursor - 100`) are pruned because the cursor only moves
+forward. A crash between a command's mutation and its ledger write replays the
+command rather than skipping it, and same-state replay remains idempotent. A
+compaction gap below the durable cursor still fails closed and advances neither
+the cursor nor the ledger floor. Freshness is seeded from the durable cursor at
+startup, which means a restart inside the freshness window admits new managed
+sessions until the first (immediate) poll completes. An unknown revocation kind
+is logged and skipped rather than wedging the cursor and expiring freshness
+fleet-wide.
+
+Known cross-repo limitation on client-key rotation: `device_cleared` carries
+only workspace, Host and Device ids. An old-key pairing intent whose HELLO
+captured its revocation generations before the clear can still commit its
+FINISH after the clear and write a stale-key grant when the authorizing Cloud
+session remains active; Access has no key-generation or fingerprint signal to
+distinguish the old key from the intended replacement. Rotation is therefore
+not a complete key-revocation fence until Cloud binds the pairing authorization
+or clear payload to key generation/fingerprint and Access persists a
+cleared-key fence that rejects the old key while admitting the new one. Overlap
+replay no longer accidentally revokes such a stale grant, so this Cloud-side
+signal is required for a complete rotation boundary.
 
 Object transport is fixed per deployment to `access-http` or `s3`, with no
 client selector and no runtime fallback. In `access-http` mode Access streams

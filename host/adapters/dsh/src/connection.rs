@@ -1906,6 +1906,10 @@ mod tests {
                 "read RPC code {rpc} must remain uncertain"
             );
         }
+        assert!(matches!(
+            AdapterError::from(RpcFailure::Remote(RpcError { code: -32015 })),
+            AdapterError::ResponseTooLarge
+        ));
     }
 
     #[test]

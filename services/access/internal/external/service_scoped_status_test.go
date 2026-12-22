@@ -639,14 +639,17 @@ func TestRecoverCredentialRejectsMismatchedScopes(t *testing.T) {
 		})
 	}
 
-	t.Run("unknown enrollment", func(t *testing.T) {
+	t.Run("unknown enrollment without Host identity keys", func(t *testing.T) {
+		// A target-node bootstrap requires the signed authorization to carry
+		// both Host identity keys; otherwise there is no approved key to verify
+		// the proof against and the request is a scope refusal, not a 404.
 		h := newHarness(t)
 		auth := recoveryAuthorization(h.signer, "host-missing", "ws-fixture-1", "1", "auth-recover-missing")
 		h.signer.authorize(t, auth)
 		proof := signedHostProof(t, h.data.signingKey, PurposeCredentialReplacement,
 			"host-missing", auth.GetAuthorizationId(), issued, "cmVjb3Zlci1taXNzaW5n")
-		if _, err := h.service.RecoverCredential(context.Background(), "host-missing", auth, proof); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("expected not found, got %v", err)
+		if _, err := h.service.RecoverCredential(context.Background(), "host-missing", auth, proof); !errors.Is(err, ErrAuthorizationMismatch) {
+			t.Fatalf("expected a targeted authorization mismatch, got %v", err)
 		}
 	})
 }

@@ -3,11 +3,19 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import uuid
 from contextlib import contextmanager
 
-from environment import ROOT, Process, Watcher, wait
+from environment import (
+    FIXTURE_PROBE_TIMEOUT,
+    FIXTURE_STARTUP_TIMEOUT,
+    ROOT,
+    Process,
+    Watcher,
+    wait,
+)
 
 
 @contextmanager
@@ -81,7 +89,7 @@ def isolated_keyring(tmp_path):
             lambda: reply(
                 "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames"
             ),
-            timeout=10,
+            timeout=FIXTURE_PROBE_TIMEOUT,
             process=bus,
         )
         keyring = Process(
@@ -92,7 +100,40 @@ def isolated_keyring(tmp_path):
         )
         keyring.child.stdin.write(uuid.uuid4().hex)
         keyring.child.stdin.close()
-        wait(unlocked_default_collection, timeout=30, process=keyring)
+        wait(unlocked_default_collection, timeout=FIXTURE_STARTUP_TIMEOUT, process=keyring)
+
+        # Name ownership and an unlocked collection are necessary but not
+        # sufficient: under host load the first Secret Service write can still
+        # race backend initialization and surface in pairing as
+        # `security_error: secret backend unavailable`. Exercise the same
+        # store/lookup/clear path the CLI will use before yielding the fixture.
+        secret_tool = shutil.which("secret-tool")
+
+        def secret_backend_ready():
+            if secret_tool is None:
+                return True
+            probe_env = {**os.environ, **env}
+            stored = subprocess.run(
+                [secret_tool, "store", "--label=whalerein-fixture-probe",
+                 "whalerein-fixture", "readiness"],
+                env=probe_env, input="probe\n", capture_output=True, text=True,
+                timeout=10, check=False,
+            )
+            if stored.returncode != 0:
+                return False
+            looked_up = subprocess.run(
+                [secret_tool, "lookup", "whalerein-fixture", "readiness"],
+                env=probe_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            if looked_up.returncode != 0 or looked_up.stdout.strip() != "probe":
+                return False
+            subprocess.run(
+                [secret_tool, "clear", "whalerein-fixture", "readiness"],
+                env=probe_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            return True
+
+        wait(secret_backend_ready, timeout=FIXTURE_STARTUP_TIMEOUT, process=keyring)
         yield env
     finally:
         if keyring is not None:

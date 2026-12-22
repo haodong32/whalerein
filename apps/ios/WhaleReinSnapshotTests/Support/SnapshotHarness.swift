@@ -21,12 +21,19 @@
 // the snapshot; it cannot draw glass/material layers and is not used by default.
 //
 // Record/verify semantics come from `swift-snapshot-testing`'s public
-// `verifySnapshot` API with `.image(precision: 0.999, perceptualPrecision: 0.98)`.
+// `verifySnapshot` API with `.image(precision: 0.999, perceptualPrecision: 1.0)`.
 // The 0.999 pixel budget is a documented deviation from the original 1.0: the
 // render-server capture path can move a handful of Liquid Glass edge pixels by
 // one channel value between runs (observed worst case 0.99972 match, 0.028% of
 // pixels, max delta 1). 0.1% absorbs that dither while still failing real
 // layout/color/text regressions, which move far more pixels.
+//
+// Perceptual comparison is deliberately disabled (1.0). The library's
+// CoreImage/Metal `CILabDeltaE` fast path amplifies tiny Display P3 dither into
+// synthetic mismatches (observed: one differing 16-bit channel reported as
+// 0.9867 pixel match / 0.917 perceptual precision) and flakes under load. With
+// perceptualPrecision 1.0 the library uses its deterministic sRGB byte-count
+// path at the same 0.999 pixel budget, so real regressions still fail.
 // The library writes `<testName>.<named>.png` into a per-snapshot staging
 // directory; the harness stages the committed reference there, calls
 // `verifySnapshot`, then renames the recorded file to the canonical contract
@@ -265,7 +272,10 @@ struct SnapshotHarnessPaths {
 enum SnapshotHarness {
     static let displayScale: CGFloat = 2.0
     static let precision: Float = 0.999
-    static let perceptualPrecision: Float = 0.98
+    /// Disabled: the library's CoreImage/Metal perceptual path misreports
+    /// sub-pixel Display P3 dither and flakes under load. The pixel-precision
+    /// byte comparison remains active at 0.999.
+    static let perceptualPrecision: Float = 1.0
 
     /// Fixed reference clock for all fixtures (2026-01-01T00:00:00Z).
     static let fixedNow = SnapshotFixtures.fixedNow
@@ -334,10 +344,10 @@ enum SnapshotHarness {
         }
 
         // `NSDecimalNumber` keeps the documented literals in run.json; plain
-        // Double/Float values widen 0.98 to 0.980000019… or 0.979999999….
+        // Double/Float values can widen them to inexact decimals.
         configuration["displayScale"] = NSDecimalNumber(string: "2.0")
         configuration["precision"] = NSDecimalNumber(string: "0.999")
-        configuration["perceptualPrecision"] = NSDecimalNumber(string: "0.98")
+        configuration["perceptualPrecision"] = NSDecimalNumber(string: "1.0")
         return configuration
     }
 

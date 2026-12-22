@@ -191,6 +191,24 @@ pub trait CoreBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, CoreResult<std::collections::HashMap<String, i64>>> {
         Box::pin(async { Ok(std::collections::HashMap::new()) })
     }
+    /// Read the persisted Agent owning one cached session, if known.
+    ///
+    /// The default keeps read-only, scenario and fake backends source-compatible:
+    /// callers fall back to their in-memory session→Agent memo.
+    fn cached_session_agent(
+        &self,
+        _host_id: &str,
+        _session_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Whether `cached_session_agent` is backed by an authoritative local
+    /// session cache, so `Ok(None)` means "no mapping" rather than "this
+    /// backend has no cache". Scenario/read-only backends keep the default
+    /// `false` and retain memo fallback.
+    fn has_authoritative_session_agents(&self) -> bool {
+        false
+    }
     /// Persist a monotonic local seen watermark for one session.
     fn mark_session_seen(
         &self,
@@ -220,6 +238,24 @@ pub trait CoreBackend: Send + Sync + 'static {
         _catalog: &ModelCatalog,
     ) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Persist a per-Agent model catalog only while the session still maps to
+    /// that Agent. The default keeps scenario/read-only backends compatible by
+    /// delegating and reporting `true`; the live backend performs the atomic
+    /// mapping check in the local cache.
+    fn save_model_catalog_for_session(
+        &self,
+        host_id: &str,
+        _session_id: &str,
+        agent_id: &str,
+        catalog: &ModelCatalog,
+    ) -> BoxFuture<'_, CoreResult<bool>> {
+        let saved = self.save_model_catalog(host_id, agent_id, catalog);
+        Box::pin(async move {
+            saved.await?;
+            Ok(true)
+        })
     }
     /// Read one Host-qualified session summary for the management screen.
     fn load_session_details(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionSummary>> {

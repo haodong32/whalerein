@@ -788,3 +788,223 @@ def test_snapshot_gallery_has_persisted_compact_ordered_layout_toggle(gallery):
     assert "Compact</strong> layout" in overview
     assert "Ordered</strong> layout" in overview
     assert "Display → Layout" in overview
+
+
+def _copy_button_targets(script):
+    """Resolve the DOM elements the lightbox copy handler attaches its listener to.
+
+    The wiring block iterates over button references and reads ``data-copy`` from
+    each one. A reference is either a literal DOM id or a variable assigned from
+    ``byId('<id>')`` earlier in the script.
+    """
+    handler = script.find("getAttribute('data-copy')")
+    assert handler != -1, "copy handler missing from the report script"
+    array_source = None
+    for line in reversed(script[:handler].splitlines()):
+        if "].forEach(function (" in line and "[" in line:
+            array_source = line[line.index("[") + 1 : line.index("].forEach(function (")]
+            break
+    assert array_source is not None, "copy-button wiring block missing from the report script"
+    targets = []
+    for token in (part.strip() for part in array_source.split(",")):
+        token = token.strip("[] ")
+        if not token:
+            continue
+        literal = re.fullmatch(r"['\"]([^'\"]+)['\"]", token)
+        if literal:
+            targets.append(literal.group(1))
+            continue
+        assignment = re.search(rf"\b{re.escape(token)}\s*=\s*byId\(['\"]([^'\"]+)['\"]\)", script)
+        assert assignment, f"{token} is neither a DOM id nor a byId() variable"
+        targets.append(assignment.group(1))
+    return targets
+
+
+def test_snapshot_gallery_lightbox_copy_buttons_are_wired_to_existing_elements(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    script = page.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+
+    targets = _copy_button_targets(script)
+    assert set(targets) == {"lb-copy-id", "lb-copy-reproduce", "lb-copy-link"}
+    for target in targets:
+        assert f'id="{target}"' in page
+
+
+def test_snapshot_gallery_bucket_component_count_matches_component_index(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+    records = [
+        _record(
+            "02-onboarding",
+            "screen",
+            "invitation",
+            "empty",
+            "iphone_light",
+            "matched",
+            reference=None,
+            actual=None,
+        ),
+        _record(
+            "02-onboarding",
+            "sheet",
+            "invitation",
+            "confirm",
+            "iphone_light",
+            "matched",
+            reference=None,
+            actual=None,
+        ),
+    ]
+    (artifacts / "results.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records)
+    )
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    overview = page.split('id="overview-dialog"', 1)[1]
+
+    # A component identity is (bucket, kind, component). "invitation" is both a
+    # screen and a sheet, so the component index lists two entries and the
+    # bucket summary and footer must count both.
+    assert overview.count('class="component-jump link"') == 2
+    assert outcome["components"] == 2
+    assert f"{outcome['components']} components" in page
+    assert re.search(
+        r'<td><a class="link" href="#bucket-02-onboarding">02-onboarding · '
+        r"Onboarding and pairing</a></td><td>2</td><td>2</td>",
+        overview,
+    )
+
+
+def test_snapshot_gallery_component_anchors_are_unique_across_variant_bands(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+    records = []
+    for variant in ("iphone_light", "iphone_dark"):
+        records.append(
+            _record(
+                "04-conversation",
+                "component",
+                "connection-status",
+                "online",
+                variant,
+                "matched",
+                reference=None,
+                actual=None,
+            )
+        )
+        records.append(
+            _record(
+                "01-root",
+                "screen",
+                "conversation-root-placeholder",
+                "restoring",
+                variant,
+                "matched",
+                reference=None,
+                actual=None,
+            )
+        )
+    (artifacts / "results.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records)
+    )
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    # A component rendered in more than one variant band is one index entry;
+    # its jump anchor must exist exactly once so links target a single element
+    # and the document does not repeat ids.
+    ids = re.findall(r'\bid="([^"]+)"', page)
+    duplicates = sorted({identifier for identifier in ids if ids.count(identifier) > 1})
+    assert not duplicates, f"duplicate element ids: {duplicates}"
+    for target in re.findall(r'data-jump="([^"]+)"', page):
+        assert ids.count(target) == 1, f"jump target {target} must be unique"
+    overview = page.split('id="overview-dialog"', 1)[1]
+    assert overview.count("component-jump") == outcome["components"] == 2
+
+
+def test_snapshot_gallery_skips_array_results_without_an_id(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHALEREIN_SNAPSHOT_ARTIFACT_ROOT", raising=False)
+    root = tmp_path / "worktree"
+    artifacts = root / ".local-docs/snapshots"
+    artifacts.mkdir(parents=True)
+    valid = _record(
+        "01-root",
+        "component",
+        "badge",
+        "on",
+        "iphone_light",
+        "matched",
+        reference=None,
+        actual=None,
+    )
+    (artifacts / "results.jsonl").write_text(
+        json.dumps([valid, {"status": "matched"}, {"id": "", "status": "new"}])
+    )
+
+    outcome = snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+
+    # The JSON-array fallback must apply the same id validation as the JSONL
+    # reader instead of crashing inside deduplication.
+    assert outcome["results"] == 1
+    assert 'data-id="ios/01-root/component/badge/on__iphone_light"' in page
+
+
+@pytest.mark.parametrize(
+    ("status", "sources", "expected"),
+    [
+        (
+            "changed",
+            ("reference", "actual", "diff"),
+            ["reference", "actual", "diff", "slider"],
+        ),
+        ("changed", ("reference", "actual"), ["reference", "actual", "slider"]),
+        ("changed", ("reference", "diff"), ["reference", "diff"]),
+        ("changed", ("actual", "diff"), ["actual", "diff"]),
+        ("failed", ("reference", "actual"), ["reference", "actual", "slider"]),
+        ("changed", ("actual",), ["single"]),
+        ("changed", ("reference",), ["single"]),
+        ("changed", (), ["single"]),
+        ("matched", ("reference", "actual", "diff"), ["single"]),
+    ],
+)
+def test_lightbox_views_only_include_available_images(status, sources, expected):
+    refs = {
+        name: (f"{name}.png" if name in sources else None)
+        for name in ("reference", "actual", "diff")
+    }
+    assert snapshot_html._available_views(status, refs) == expected
+
+
+def test_snapshot_gallery_embeds_available_lightbox_views(gallery):
+    root, artifacts = gallery
+    snapshot_html.render(root)
+    page = (artifacts / "index.html").read_text()
+    embedded = json.loads(page.split('id="snapshot-data">', 1)[1].split("</script>", 1)[0])
+    by_id = {item["id"]: item for item in embedded["items"]}
+
+    assert all("views" in item for item in embedded["items"])
+    for item in embedded["items"]:
+        for view in item["views"]:
+            if view in ("reference", "actual", "diff"):
+                assert item[view] is not None, f"{item['id']} offers {view} without an image"
+        if "slider" in item["views"]:
+            assert item["reference"] is not None and item["actual"] is not None
+
+    failed = by_id[
+        "ios/06-rich-content/component/markdown-code-block/python-basic__iphone_light_largefont"
+    ]
+    assert failed["actual"] is None and failed["diff"] is None
+    assert failed["views"] == ["single"]
+
+    assert "return Array.isArray(item.views)" in page
+    assert "item.views" in page
+    assert "current.actual || current.reference || current.diff" in page

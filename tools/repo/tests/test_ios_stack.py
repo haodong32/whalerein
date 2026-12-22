@@ -1,6 +1,7 @@
 """Failure handling for the disposable iOS loopback stack control tool."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -189,3 +190,66 @@ def test_down_uses_the_run_marker_after_an_interrupted_run(stack, tmp_path, monk
     )
     assert payload["remaining"] == ["pid:4242"]
     assert run.exists(), "a run with surviving processes keeps its directory"
+
+
+def test_control_socket_path_is_deterministic_short_and_outside_state(stack, tmp_path, monkeypatch):
+    temp = Path("/tmp")
+    monkeypatch.setattr(stack.tempfile, "gettempdir", lambda: str(temp))
+    first = tmp_path / "run one"
+    second = tmp_path / "run two"
+
+    path = stack.control_socket_path(first)
+    digest = hashlib.sha256(os.fsencode(str(first.resolve()))).hexdigest()[:12]
+
+    assert path == stack.control_socket_path(first), "the path must be deterministic"
+    assert path != stack.control_socket_path(second), "state directories must not share a socket"
+    assert path.parent == temp
+    assert path.name == f"whalerein-ios-{os.getuid()}-{digest}.sock"
+    assert len(os.fsencode(str(path))) <= stack.UNIX_SOCKET_PATH_MAX_BYTES <= 103
+    assert not str(path).startswith(str(first.resolve())), (
+        "the control socket must stay out of the state directory"
+    )
+    stack.ensure_control_socket_path(path)
+
+
+def test_control_socket_path_too_long_fails_fast_before_startup(
+    stack, tmp_path, monkeypatch, capsys
+):
+    long_temp = tmp_path / ("temp-" + "x" * 120)
+    monkeypatch.setattr(stack.tempfile, "gettempdir", lambda: str(long_temp))
+    monkeypatch.setattr(
+        stack,
+        "ensure_access_binary",
+        lambda: pytest.fail("up must reject the socket path before building"),
+    )
+    monkeypatch.setattr(
+        stack,
+        "ensure_dependencies",
+        lambda: pytest.fail("up must reject the socket path before building"),
+    )
+    run = tmp_path / "run"
+
+    result = stack.cmd_up(argparse.Namespace(state=str(run), fresh=False, env=False, timeout=1))
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "control_socket_path_too_long" in captured.err
+    assert "103" in captured.err
+    assert "Traceback" not in captured.err
+    assert not run.exists(), "nothing should be started for an unbindable socket path"
+
+
+def test_cleanup_removes_stale_control_socket(stack, tmp_path, monkeypatch):
+    temp = Path("/tmp")
+    monkeypatch.setattr(stack.tempfile, "gettempdir", lambda: str(temp))
+    run = tmp_path / "run"
+    run.mkdir()
+    socket_path = stack.control_socket_path(run)
+    socket_path.write_text("stale", encoding="utf-8")
+    socket_path.chmod(0o600)
+    monkeypatch.setattr(stack, "find_owned_pids", lambda directory, run_id: [])
+    monkeypatch.setattr(stack, "remove_owned_container", lambda name, run_id: False)
+
+    stack.cleanup_run(run, {"run_id": "run-1"})
+
+    assert not socket_path.exists(), "cleanup must remove a stale control socket"

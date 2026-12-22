@@ -111,10 +111,23 @@ func (d *sqliteDatabase) Begin(ctx context.Context) (pgx.Tx, error) {
 	return &sqliteTx{tx: tx, db: d.db}, nil
 }
 
+// BeginRead starts a read-only transaction without the write-path
+// session-authority cleanup. SQLite has no read-only transaction mode of its
+// own, so sqliteTx rejects Exec on this path; Commit and Rollback also skip
+// the write-transaction authority cleanup.
+func (d *sqliteDatabase) BeginRead(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, d.normalize(err)
+	}
+	return &sqliteTx{tx: tx, db: d.db, readOnly: true}, nil
+}
+
 type sqliteTx struct {
 	pgx.Tx
-	tx *sql.Tx
-	db *sql.DB
+	tx       *sql.Tx
+	db       *sql.DB
+	readOnly bool
 }
 
 func (t *sqliteTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
@@ -130,6 +143,9 @@ func (t *sqliteTx) QueryRow(ctx context.Context, query string, args ...any) pgx.
 }
 
 func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	if t.readOnly {
+		return pgconn.CommandTag{}, errors.New("store: write attempted in a read-only transaction")
+	}
 	result, err := t.tx.ExecContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
 		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", normalizeSQLiteError(err), query)
@@ -140,13 +156,17 @@ func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.
 
 func (t *sqliteTx) Commit(ctx context.Context) error {
 	err := t.tx.Commit()
-	t.clearAuthority()
+	if !t.readOnly {
+		t.clearAuthority()
+	}
 	return err
 }
 
 func (t *sqliteTx) Rollback(ctx context.Context) error {
 	err := t.tx.Rollback()
-	t.clearAuthority()
+	if !t.readOnly {
+		t.clearAuthority()
+	}
 	return err
 }
 

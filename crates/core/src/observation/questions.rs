@@ -17,6 +17,13 @@ use crate::api::{CoreResult, QuestionBatchInfo, QuestionPageInfo, QuestionStamp,
 /// envelope budget. This reuses the protocol's only content ceiling instead of
 /// introducing a second product-specific number.
 pub(crate) const QUESTION_COLLECTION_BYTES: usize = MESSAGE_BYTES;
+/// Upper bound on pages one collection drain may request. A compliant Host
+/// packs its 32 KiB page budget, so a complete one-envelope collection needs
+/// far fewer pages; this bound only stops a Host that emits tiny pages or
+/// never reaches a complete page. Both the continuous reconciler and the
+/// one-shot collection drain enforce it so the byte budget alone cannot allow
+/// hundreds of thousands of tiny page round trips.
+pub(crate) const QUESTION_COLLECTION_MAX_PAGES: usize = 1024;
 
 /// Boxed authoritative page read. The production implementation is
 /// `Core::read_questions`; tests supply controlled pages at the same seam.
@@ -69,17 +76,6 @@ pub(crate) enum Step {
     Reconcile,
 }
 
-#[derive(Debug)]
-struct Stage {
-    target: QuestionStamp,
-    cursor: String,
-    batches: Vec<QuestionBatchInfo>,
-    encoded_bytes: usize,
-    seen_cursors: HashSet<String>,
-    seen_batches: HashSet<String>,
-    first_page: bool,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PageStep {
     /// Read the same collection at this continuation cursor.
@@ -100,7 +96,7 @@ struct Accepted {
 pub(crate) struct QuestionReconciler {
     accepted: Option<Accepted>,
     descriptor: Option<DescriptorState>,
-    stage: Option<Stage>,
+    stage: Option<QuestionCollection>,
     /// Reconnect/queue loss requires an authoritative read even when the next
     /// descriptor carries the previously accepted stamp.
     force: bool,
@@ -193,82 +189,39 @@ impl QuestionReconciler {
         {
             return Ok(None);
         }
-        self.stage = Some(Stage {
-            target,
-            cursor: String::new(),
-            batches: Vec::new(),
-            encoded_bytes: 0,
-            seen_cursors: HashSet::new(),
-            seen_batches: HashSet::new(),
-            first_page: true,
-        });
+        self.stage = Some(QuestionCollection::for_target(target));
         Ok(Some(String::new()))
     }
 
     pub(crate) fn read_cursor(&self) -> Option<String> {
-        self.stage.as_ref().map(|stage| stage.cursor.clone())
+        self.stage
+            .as_ref()
+            .map(|collection| collection.next_cursor().to_owned())
     }
 
-    /// Validate one page against the staged target and the accepted view.
+    /// Validate one page against the staged target through the shared
+    /// collection owner and the accepted view.
     pub(crate) fn accept_page(&mut self, page: QuestionPageInfo) -> PageStep {
-        let Some(stage) = self.stage.as_mut() else {
+        let Some(collection) = self.stage.as_mut() else {
             return PageStep::Failed("question stage missing".into());
         };
-        let Some(stamp) = page.stamp else {
-            return PageStep::Failed("missing_question_stamp".into());
-        };
-        // Charge the encoded page, including its cursor/stamp overhead, before
-        // retaining any of its content. Repeated page overhead is counted
-        // conservatively; a complete collection must fit one envelope budget.
-        if stage.encoded_bytes.saturating_add(page.encoded_bytes) > QUESTION_COLLECTION_BYTES {
-            return PageStep::Failed("question_collection_too_large".into());
-        }
-        stage.encoded_bytes += page.encoded_bytes;
-        if stamp.observation_epoch != stage.target.observation_epoch {
-            // An opaque epoch is never ordered; a different epoch needs a
-            // current authoritative descriptor, not a lexical comparison.
-            return PageStep::Restart("question epoch changed");
-        }
-        if stage.first_page {
-            if stamp.revision < stage.target.revision {
-                return PageStep::Restart("older first page");
+        match collection.accept_page(page) {
+            Ok(CollectionStep::Read) => PageStep::Read,
+            Ok(CollectionStep::Restart(reason)) => PageStep::Restart(reason),
+            Ok(CollectionStep::Complete) => {
+                let collection = self.stage.take().expect("stage present");
+                let view = collection.into_view();
+                let stamp = view
+                    .stamp
+                    .clone()
+                    .expect("a complete collection carries a stamp");
+                let batches = view.batches.clone();
+                self.accepted = Some(Accepted { stamp, batches });
+                self.force = false;
+                PageStep::Installed(view)
             }
-            // A read may sample inventory newer than the descriptor. Its stamp
-            // becomes the target and every later page must match it exactly.
-            stage.target = stamp;
-        } else if stamp != stage.target {
-            return PageStep::Restart("mixed question stamps");
+            Err(reason) => PageStep::Failed(reason.into()),
         }
-        for batch in page.batches {
-            if !stage.seen_batches.insert(batch.batch_id.clone()) {
-                return PageStep::Failed("duplicate_question_batch".into());
-            }
-            stage.batches.push(batch);
-        }
-        stage.first_page = false;
-        if page.complete {
-            if !page.next_cursor.is_empty() {
-                return PageStep::Failed("complete_question_page_has_cursor".into());
-            }
-            let stage = self.stage.take().expect("stage present");
-            let stamp = stage.target.clone();
-            let view = QuestionView::current(stamp.clone(), stage.batches.clone());
-            self.accepted = Some(Accepted {
-                stamp,
-                batches: stage.batches,
-            });
-            self.force = false;
-            return PageStep::Installed(view);
-        }
-        if page.next_cursor.is_empty() {
-            return PageStep::Failed("incomplete_question_page_without_cursor".into());
-        }
-        if page.next_cursor == stage.cursor || !stage.seen_cursors.insert(page.next_cursor.clone())
-        {
-            return PageStep::Failed("non_progressing_question_cursor".into());
-        }
-        stage.cursor = page.next_cursor;
-        PageStep::Read
     }
 
     fn accepted_parts(&self) -> (Option<QuestionStamp>, Vec<QuestionBatchInfo>) {
@@ -276,6 +229,193 @@ impl QuestionReconciler {
             .as_ref()
             .map(|accepted| (Some(accepted.stamp.clone()), accepted.batches.clone()))
             .unwrap_or((None, Vec::new()))
+    }
+}
+
+/// How one collection interprets its first and later page stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectionMode {
+    /// One-shot read: the first page establishes the collection stamp and
+    /// every later page must match it.
+    FirstPage,
+    /// Continuous observation: pages are checked against the descriptor
+    /// target, including the first-page epoch/revision policy.
+    Target,
+}
+
+/// Result of feeding one page to the single collection owner.
+enum CollectionStep {
+    /// Read the same collection at this continuation cursor.
+    Read,
+    /// A complete same-stamp collection is ready.
+    Complete,
+    /// The stage belongs to another authoritative stamp and must restart.
+    Restart(&'static str),
+}
+
+/// Single owner of same-stamp question page accumulation and invariants.
+///
+/// Both modes share the page-count bound, missing-stamp check, envelope byte
+/// budget, duplicate-batch check, complete/incomplete cursor rules and cursor
+/// progress guard. [`QuestionCollection::new`] is the one-shot drain API: the
+/// first page establishes the stamp and a later mismatch is
+/// `mixed_question_stamps`. The continuous reconciler constructs the target
+/// mode through `for_target`, which adds the observation policy: the first page
+/// must stay in the target epoch, must not move the revision backwards, may
+/// adopt a newer revision, and later pages must match exactly (an epoch change
+/// or same-epoch mismatch restarts the stage).
+pub(crate) struct QuestionCollection {
+    mode: CollectionMode,
+    stamp: Option<QuestionStamp>,
+    first_page: bool,
+    cursor: String,
+    batches: Vec<QuestionBatchInfo>,
+    encoded_bytes: usize,
+    seen_cursors: HashSet<String>,
+    seen_batches: HashSet<String>,
+    pages: usize,
+}
+
+impl QuestionCollection {
+    pub(crate) fn new() -> Self {
+        Self {
+            mode: CollectionMode::FirstPage,
+            stamp: None,
+            first_page: true,
+            cursor: String::new(),
+            batches: Vec::new(),
+            encoded_bytes: 0,
+            seen_cursors: HashSet::new(),
+            seen_batches: HashSet::new(),
+            pages: 0,
+        }
+    }
+
+    /// Target mode used by the continuous reconciler; the first page may
+    /// advance the descriptor target's revision but not move it backwards.
+    fn for_target(target: QuestionStamp) -> Self {
+        Self {
+            stamp: Some(target),
+            mode: CollectionMode::Target,
+            ..Self::new()
+        }
+    }
+
+    fn next_cursor(&self) -> &str {
+        &self.cursor
+    }
+
+    /// Validate and retain one page.
+    ///
+    /// One-shot callers use [`QuestionCollection::accept`]; the reconciler
+    /// uses this richer step result to distinguish a same-epoch mismatch that
+    /// restarts the stage from a collection that cannot complete.
+    fn accept_page(&mut self, page: QuestionPageInfo) -> Result<CollectionStep, &'static str> {
+        self.pages += 1;
+        if self.pages > QUESTION_COLLECTION_MAX_PAGES {
+            return Err("question_collection_page_bound");
+        }
+        let QuestionPageInfo {
+            batches,
+            next_cursor,
+            stamp,
+            complete,
+            encoded_bytes,
+        } = page;
+        let Some(page_stamp) = stamp else {
+            return Err("missing_question_stamp");
+        };
+        // Keep the one-shot precedence: a mismatched later stamp is reported
+        // before the envelope budget is charged. Target mode charges the page
+        // first, matching the observation reducer's historical precedence
+        // before epoch/revision classification.
+        if self.mode == CollectionMode::FirstPage {
+            if let Some(expected) = self.stamp.as_ref() {
+                if expected != &page_stamp {
+                    return Err("mixed_question_stamps");
+                }
+            }
+        }
+        // Charge the encoded page, including its cursor/stamp overhead, before
+        // retaining any of its content. Repeated page overhead is counted
+        // conservatively; a complete collection must fit one envelope budget.
+        if self.encoded_bytes.saturating_add(encoded_bytes) > QUESTION_COLLECTION_BYTES {
+            return Err("question_collection_too_large");
+        }
+        self.encoded_bytes += encoded_bytes;
+        match self.mode {
+            CollectionMode::FirstPage => {
+                if self.first_page {
+                    self.stamp = Some(page_stamp);
+                }
+            }
+            CollectionMode::Target => {
+                let target = self.stamp.as_ref().expect("target mode has a target stamp");
+                if page_stamp.observation_epoch != target.observation_epoch {
+                    // An opaque epoch is never ordered; a different epoch needs
+                    // a current authoritative descriptor, not a lexical
+                    // comparison.
+                    return Ok(CollectionStep::Restart("question epoch changed"));
+                }
+                if self.first_page {
+                    if page_stamp.revision < target.revision {
+                        return Ok(CollectionStep::Restart("older first page"));
+                    }
+                    // A read may sample inventory newer than the descriptor.
+                    // Its stamp becomes the target and every later page must
+                    // match it exactly.
+                    self.stamp = Some(page_stamp);
+                } else if page_stamp != *target {
+                    return Ok(CollectionStep::Restart("mixed question stamps"));
+                }
+            }
+        }
+        self.first_page = false;
+        for batch in batches {
+            if !self.seen_batches.insert(batch.batch_id.clone()) {
+                return Err("duplicate_question_batch");
+            }
+            self.batches.push(batch);
+        }
+        if complete {
+            if !next_cursor.is_empty() {
+                return Err("complete_question_page_has_cursor");
+            }
+            return Ok(CollectionStep::Complete);
+        }
+        if next_cursor.is_empty() {
+            return Err("incomplete_question_page_without_cursor");
+        }
+        if next_cursor == self.cursor || !self.seen_cursors.insert(next_cursor.clone()) {
+            return Err("non_progressing_question_cursor");
+        }
+        self.cursor = next_cursor;
+        Ok(CollectionStep::Read)
+    }
+
+    /// Validate and retain one page for a one-shot drain.
+    ///
+    /// `Ok(Some(cursor))` requests the next page at that continuation;
+    /// `Ok(None)` means a complete same-stamp collection is ready. Any other
+    /// page sequence is rejected with a stable reason instead of being
+    /// installed partially or with inconsistent provenance.
+    pub(crate) fn accept(
+        &mut self,
+        page: QuestionPageInfo,
+    ) -> Result<Option<String>, &'static str> {
+        match self.accept_page(page)? {
+            CollectionStep::Read => Ok(Some(self.cursor.clone())),
+            CollectionStep::Complete => Ok(None),
+            CollectionStep::Restart(reason) => Err(reason),
+        }
+    }
+
+    pub(crate) fn into_view(self) -> QuestionView {
+        QuestionView::current(
+            self.stamp
+                .expect("a complete question collection carries a stamp"),
+            self.batches,
+        )
     }
 }
 

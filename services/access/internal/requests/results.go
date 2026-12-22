@@ -201,19 +201,21 @@ func (s *Service) HandleHostResult(ctx context.Context, channelHost string, resu
 	// or when the channel is replaced while a response is opened or sealed.
 	// Either reply says nothing about an earlier attempt that may already have
 	// executed the command, so it must never become a terminal negative
-	// outcome. Keep the row in its bounded retry lifecycle; an unpublished row
-	// exhausts to unknown, while a published row stays received until a later
-	// authenticated result settles it.
-	if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_COMMAND &&
-		!terminalStatus(row.Status) &&
-		hostChannelFailure(result) {
-		if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, s.now(), s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
-			return fmt.Errorf("defer command channel failure: %w", markErr)
+	// outcome. Keep a non-terminal row in its bounded retry lifecycle; an
+	// unpublished row exhausts to unknown, while a published row stays
+	// received. A row already recorded as unknown also stays unknown: the
+	// channel failure is not journal proof, and only a later authenticated
+	// succeeded or failed result may settle it.
+	if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_COMMAND && hostChannelFailure(result) {
+		if !terminalStatus(row.Status) {
+			if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, s.now(), s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+				return fmt.Errorf("defer command channel failure: %w", markErr)
+			}
+			s.logger.Info("host command channel failure deferred",
+				"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
+				"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID,
+				"code", result.GetErrorCode().String())
 		}
-		s.logger.Info("host command channel failure deferred",
-			"host", s.masker.Host(channelHost), "device", s.masker.Device(row.DeviceID),
-			"request", s.masker.Request(row.RequestID), "trace_id", row.TraceID,
-			"code", result.GetErrorCode().String())
 		return nil
 	}
 	// A result carries exactly one representation when a body exists. A

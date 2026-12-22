@@ -276,6 +276,60 @@ func TestStagerCheckPayloadRequiresTheParentRequestForAResult(t *testing.T) {
 	}
 }
 
+// A reference is only a lifecycle question for a caller whose identity, digest
+// and parent scope already match the stored object. payload.Check and the relay
+// object routes establish that binding before reporting expiry or not-ready,
+// and WIRE classifies foreign scope as 403 forbidden while a fixed expiry is
+// 410. CheckPayload must not reveal a foreign object's state or turn a foreign
+// still-uploading object into a retryable not-ready result.
+func TestStagerCheckPayloadRejectsForeignScopeBeforeLifecycle(t *testing.T) {
+	service, state, _ := stagerFixture(t)
+	ciphertext := []byte("sealed result")
+	digest := sha256.Sum256(ciphertext)
+	reference := &whalereinv1.PayloadReference{
+		ObjectId: "0123456789abcdef0123456789abcdef", OwnerNodeId: "node-1",
+		CiphertextBytes: uint64(len(ciphertext)), Sha256: digest[:],
+		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
+	}
+	grant, revocation, deviceRevocation := int64(7), int64(3), int64(2)
+	ready := store.PayloadObject{
+		ObjectID: reference.ObjectId, OwnerID: "node-1", HostID: "h1", DeviceID: "d1",
+		AppSession: "s1", ChannelID: "c1", RequestID: "r1",
+		Purpose: whalereinv1.PayloadPurpose_name[int32(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT)],
+		State:   store.PayloadReady, Length: int64(len(ciphertext)), Digest: digest[:],
+		ExpiresAt:       time.UnixMilli(1_700_000_100_000),
+		GrantGeneration: &grant, RevocationGeneration: &revocation, DeviceRevocationGeneration: &deviceRevocation,
+	}
+	scope := store.PayloadCheckScope{
+		HostID: "h1", DeviceID: "d1", AppSession: "s1", ChannelID: "c1", RequestID: "r1",
+		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
+	}
+	expired := ready
+	expired.ExpiresAt = time.UnixMilli(1_699_999_999_000)
+	stillUploading := ready
+	stillUploading.State = store.PayloadReserved
+	cases := []struct {
+		name   string
+		object store.PayloadObject
+		scope  func(*store.PayloadCheckScope)
+	}{
+		{"foreign host on expired object", expired, func(s *store.PayloadCheckScope) { s.HostID = "other-host" }},
+		{"foreign device on still-uploading object", stillUploading, func(s *store.PayloadCheckScope) { s.DeviceID = "other-device" }},
+		{"foreign request parent on expired object", expired, func(s *store.PayloadCheckScope) { s.RequestID = "other-request" }},
+		{"mismatched channel on expired object", expired, func(s *store.PayloadCheckScope) { s.ChannelID = "other" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state.object = tc.object
+			checkScope := scope
+			tc.scope(&checkScope)
+			if err := service.CheckPayload(context.Background(), reference, checkScope); !errors.Is(err, payload.ErrForbidden) {
+				t.Fatalf("CheckPayload = %v, want ErrForbidden", err)
+			}
+		})
+	}
+}
+
 func TestStagerSweepCancelsRevokedScopes(t *testing.T) {
 	service, state, payloads := stagerFixture(t)
 	state.stale = []store.PayloadObject{{
@@ -399,11 +453,17 @@ func TestStagerCheckRejectsInvalidReferencesAndExpiredObjects(t *testing.T) {
 		t.Fatalf("foreign owner = %v", err)
 	}
 	reference.OwnerNodeId = "node-1"
-	state.object = store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_700_000_100_000)}
+	state.object = store.PayloadObject{
+		State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_700_000_100_000),
+		Length: 1, Digest: make([]byte, 32), Purpose: "PAYLOAD_PURPOSE_RESULT",
+	}
 	if err := service.CheckPayload(context.Background(), reference, scope); !errors.Is(err, payload.ErrNotReady) {
 		t.Fatalf("reserved object = %v, want ErrNotReady", err)
 	}
-	state.object = store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_699_999_999_000)}
+	state.object = store.PayloadObject{
+		State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_699_999_999_000),
+		Length: 1, Digest: make([]byte, 32), Purpose: "PAYLOAD_PURPOSE_RESULT",
+	}
 	if err := service.CheckPayload(context.Background(), reference, scope); !errors.Is(err, payload.ErrExpired) {
 		t.Fatalf("expired reservation = %v, want ErrExpired", err)
 	}
@@ -442,11 +502,11 @@ func TestStagerCheckPayloadDistinguishesNotReadyReadyExpiredAndMissing(t *testin
 		store  error
 		want   error
 	}{
-		{"live reserved upload", store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_700_000_100_000)}, nil, payload.ErrNotReady},
-		{"reserved upload past retention", store.PayloadObject{State: store.PayloadReserved, ExpiresAt: time.UnixMilli(1_699_999_999_000)}, nil, payload.ErrExpired},
-		{"ready but elapsed", store.PayloadObject{State: store.PayloadReady, ExpiresAt: time.UnixMilli(1_699_999_999_000)}, nil, payload.ErrExpired},
-		{"expired state", store.PayloadObject{State: store.PayloadExpired}, nil, payload.ErrExpired},
-		{"deleted state", store.PayloadObject{State: store.PayloadDeleted}, nil, payload.ErrExpired},
+		{"live reserved upload", lifecycleObject(store.PayloadReserved, time.UnixMilli(1_700_000_100_000)), nil, payload.ErrNotReady},
+		{"reserved upload past retention", lifecycleObject(store.PayloadReserved, time.UnixMilli(1_699_999_999_000)), nil, payload.ErrExpired},
+		{"ready but elapsed", lifecycleObject(store.PayloadReady, time.UnixMilli(1_699_999_999_000)), nil, payload.ErrExpired},
+		{"expired state", lifecycleObject(store.PayloadExpired, time.Time{}), nil, payload.ErrExpired},
+		{"deleted state", lifecycleObject(store.PayloadDeleted, time.Time{}), nil, payload.ErrExpired},
 		{"missing object", store.PayloadObject{}, store.ErrNotFound, payload.ErrNotFound},
 	}
 	for _, tc := range cases {
@@ -457,6 +517,15 @@ func TestStagerCheckPayloadDistinguishesNotReadyReadyExpiredAndMissing(t *testin
 				t.Fatalf("check %s = %v, want %v", tc.name, err, tc.want)
 			}
 		})
+	}
+}
+
+// lifecycleObject builds the matching binding fields for one lifecycle fixture
+// so the test isolates state and expiry from the reference binding checks.
+func lifecycleObject(state string, expiresAt time.Time) store.PayloadObject {
+	return store.PayloadObject{
+		State: state, ExpiresAt: expiresAt,
+		Length: 1, Digest: make([]byte, 32), Purpose: "PAYLOAD_PURPOSE_RESULT",
 	}
 }
 

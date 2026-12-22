@@ -2,6 +2,35 @@
 
 use super::*;
 
+/// Keeps one shared materialization and its gauge alive until every caller
+/// leaves, including callers dropped by cancellation.
+struct AttachmentFlightGuard<'a> {
+    flights: &'a Mutex<HashMap<String, AttachmentFlightEntry>>,
+    metrics: &'a AttachmentMetrics,
+    key: String,
+    flight: Arc<AttachmentFlight>,
+}
+
+impl Drop for AttachmentFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = flights.get_mut(&self.key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.flight, &self.flight) {
+            return;
+        }
+        entry.waiters = entry.waiters.saturating_sub(1);
+        if entry.waiters == 0 {
+            flights.remove(&self.key);
+            self.metrics.flight_finished();
+        }
+    }
+}
+
 impl HostRouter {
     pub(super) async fn attachment_open(
         &self,
@@ -120,15 +149,30 @@ impl HostRouter {
                 .attachment_flights
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match flights.get(&flight_key) {
-                Some(existing) => Arc::clone(existing),
+            match flights.get_mut(&flight_key) {
+                Some(existing) => {
+                    existing.waiters += 1;
+                    Arc::clone(&existing.flight)
+                }
                 None => {
                     let flight = Arc::new(AttachmentFlight::new());
-                    flights.insert(flight_key.clone(), Arc::clone(&flight));
+                    flights.insert(
+                        flight_key.clone(),
+                        AttachmentFlightEntry {
+                            flight: Arc::clone(&flight),
+                            waiters: 1,
+                        },
+                    );
                     self.metrics.flight_started();
                     flight
                 }
             }
+        };
+        let _flight = AttachmentFlightGuard {
+            flights: &self.attachment_flights,
+            metrics: &self.metrics,
+            key: flight_key,
+            flight: Arc::clone(&flight),
         };
         let result = flight
             .get_or_init(|| async {
@@ -146,19 +190,6 @@ impl HostRouter {
             })
             .await
             .clone();
-        {
-            let mut flights = self
-                .attachment_flights
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if flights
-                .get(&flight_key)
-                .is_some_and(|current| Arc::ptr_eq(current, &flight))
-            {
-                flights.remove(&flight_key);
-                self.metrics.flight_finished();
-            }
-        }
         let mut metadata = result?;
         metadata.session = Some(session);
         metadata.attachment_ref = open.attachment_ref;

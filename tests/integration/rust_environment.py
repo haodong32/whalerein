@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from access_environment import AccessEnvironment
-from environment import ROOT, Device, Process, wait
+from environment import FIXTURE_STARTUP_TIMEOUT, ROOT, Device, Process, wait
 from native_fixture_control import OwnerControl
 
 
@@ -120,7 +120,7 @@ class RustScenario(AccessEnvironment):
         self.processes.append(self.plugin)
         wait(
             lambda: "RELAY_READY=1" in Path(self.plugin.output.name).read_text(),
-            timeout=45,
+            timeout=FIXTURE_STARTUP_TIMEOUT,
             process=self.plugin,
         )
 
@@ -166,7 +166,7 @@ class RustScenario(AccessEnvironment):
         with ThreadPoolExecutor(max_workers=1) as executor:
             paired = executor.submit(device.pair, invitation)
             self.approve_pending_pairing(paired)
-            paired.result(timeout=20)
+            paired.result(timeout=FIXTURE_STARTUP_TIMEOUT)
         return device
 
     def approve_pending_pairing(self, paired):
@@ -177,15 +177,15 @@ class RustScenario(AccessEnvironment):
                 raise AssertionError("Pairing completed before the fixture owner decided")
             return self.owner("snapshot")["pairing_requests"]
 
-        wait(pending, timeout=20, process=self.plugin)
+        wait(pending, timeout=FIXTURE_STARTUP_TIMEOUT, process=self.plugin)
         requests = self.owner("snapshot")["pairing_requests"]
         if len(requests) != 1:
             raise AssertionError("Expected one claim for the isolated pairing")
         self.owner("decide", claim_id=requests[0]["claim_id"], approve=True)
 
     def active_grant(self, device_id):
-        from contextlib import closing
         import sqlite3
+        from contextlib import closing
 
         with closing(sqlite3.connect(self.hub_database)) as connection:
             row = connection.execute(

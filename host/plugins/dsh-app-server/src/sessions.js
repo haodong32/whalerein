@@ -54,7 +54,7 @@ function contentParts(value, attachments = [], { textOnly = false } = {}) {
   return content
 }
 
-function boundedItems(items, { fromEnd = false } = {}) {
+function boundedItems(items, { fromEnd = false, tooLargeCode = ERROR.LIMIT_EXCEEDED } = {}) {
   let bytes = 0
   let index = 0
   while (index < items.length) {
@@ -64,7 +64,7 @@ function boundedItems(items, { fromEnd = false } = {}) {
     index += 1
   }
   if (index === 0 && items.length > 0) {
-    throw rpcError(ERROR.LIMIT_EXCEEDED, 'one page item exceeds the frame limit')
+    throw rpcError(tooLargeCode, 'one page item exceeds the frame limit')
   }
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
@@ -282,7 +282,10 @@ export function createSessions(ctx, {
       const scanEnd = afterSeq + Math.min(maxMessages, head - afterSeq)
       const page = await controller.events({ address, throughSeq: scanEnd, maxMessages }, client.signal)
       const events = page.records.map(record => record.event).filter(event => event.seq > afterSeq)
-      const bounded = boundedItems(events)
+      // A history item that cannot fit a page is a response-size failure, not
+      // an inventory limit: the Host maps it to payload_too_large so the client
+      // knows the read cannot progress instead of retrying an uncertain page.
+      const bounded = boundedItems(events, { tooLargeCode: ERROR.RESPONSE_TOO_LARGE })
       const end = bounded.length === events.length ? scanEnd : bounded.at(-1).seq
       return {
         events: bounded,
@@ -311,7 +314,10 @@ export function createSessions(ctx, {
     }
     const page = await controller.events({ address, throughSeq, beforeSeq, maxMessages }, client.signal)
     const allEvents = page.records.map(record => record.event)
-    const events = boundedItems(allEvents, { fromEnd: true })
+    const events = boundedItems(allEvents, {
+      fromEnd: true,
+      tooLargeCode: ERROR.RESPONSE_TOO_LARGE,
+    })
     const hasMore = page.hasMore || events.length < allEvents.length
     if (hasMore && events.length === 0) {
       throw rpcError(ERROR.UNAVAILABLE, 'native history could not advance the page')

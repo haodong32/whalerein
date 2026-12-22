@@ -130,6 +130,8 @@ pub struct SyntheticInstanceSpec {
     pub attachment_open_error: Option<fn() -> AdapterError>,
     #[cfg(test)]
     pub attachment_pull_error_fn: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub read_history_error: Option<fn() -> AdapterError>,
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
@@ -176,6 +178,8 @@ impl SyntheticInstanceSpec {
             attachment_open_error: None,
             #[cfg(test)]
             attachment_pull_error_fn: None,
+            #[cfg(test)]
+            read_history_error: None,
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
@@ -337,6 +341,12 @@ impl SyntheticInstanceSpec {
     #[cfg(test)]
     pub fn with_attachment_pull_error_fn(mut self, error: fn() -> AdapterError) -> Self {
         self.attachment_pull_error_fn = Some(error);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_read_history_error(mut self, error: fn() -> AdapterError) -> Self {
+        self.read_history_error = Some(error);
         self
     }
 
@@ -812,6 +822,10 @@ impl AgentConnection for SyntheticConnection {
         _cursor: Option<HistoryCursor>,
         _limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = self.runtime.spec.read_history_error {
+            return Err(error());
+        }
         if let Some(delay) = self.runtime.spec.read_delay {
             tokio::time::sleep(delay).await;
         }
@@ -836,6 +850,10 @@ impl AgentConnection for SyntheticConnection {
         _session: &NativeSessionId,
         message_id: &str,
     ) -> Result<Option<HistoryMessage>, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = self.runtime.spec.read_history_error {
+            return Err(error());
+        }
         Ok(self
             .history
             .lock()

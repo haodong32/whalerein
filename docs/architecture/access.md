@@ -64,6 +64,19 @@ cleans up evicted enrollments and disconnects their stale WebSocket connections.
 Central stops new placement for a draining node while established routes stay
 served.
 
+An enrollment that is still `enrollment_pending` and whose current credential is
+owned by a later operation (a target-node migration bootstrap, or a recovery
+that has not completed `HostReady`) is omitted from the heartbeat snapshot,
+together with any device-grant or revocation-fence rows for that Host. Otherwise
+a periodic heartbeat between the bootstrap and the target `HostReady` would
+report the Host while Central still routes it to the old node, and Central's
+stale-route check would evict the migration. `HostReady` runs the route attach
+before advancing the enrollment, and its immediate heartbeat trigger then
+reports the ready Host. This closes the pre-`HostReady` window; if the route
+attach itself fails, readiness is still recorded and a later periodic heartbeat
+can report the ready Host while Central still routes it to the old node, which
+would need Central-side pending-migration tolerance to close as well.
+
 ## Client address
 
 The public TLS ingress establishes the client address once and writes the
@@ -540,6 +553,29 @@ workspace is left untouched and a repeat clear is an idempotent no-op. A store
 failure stalls the cursor rather than reporting a fence cleared; older Access
 nodes skip the unknown kind and retain the tombstone, so upgrade Access nodes
 before relying on rotation re-pair.
+
+The revocation client re-reads a bounded 100-entry overlap behind its durable
+cursor so a lower sequence committed after a higher one is not missed.
+`host_removed`, `device_revoked` and `device_cleared` are state-changing
+commands and are not replay-safe once the target state advances: a Host can be
+re-added and a rotated installation can re-pair inside that window. Access
+therefore records each applied command sequence in a durable ledger after its
+mutation succeeds and before the cursor advances. Overlap re-reads skip
+recorded sequences, while an unrecorded late-committing lower sequence is
+still applied once; sequences below the overlap floor (`cursor - 100`) are
+pruned on the next sync because the cursor only moves forward and they can
+never be re-read. A crash between a command's mutation and its ledger write
+replays the command rather than skipping it; same-state command replay stays
+idempotent. A compaction gap below the durable cursor still fails closed and
+advances neither the cursor nor the ledger floor.
+
+Idle-Hub migration bootstraps an enrollment on a target node that has never
+held the Host. A targeted `host_credential_recovery` authorization must carry
+the original approved enrollment operation id in its signed `precondition`;
+Access fails closed otherwise, verifies the signed scope and Host proof, and
+creates the target enrollment with `operation_id` from `precondition` while the
+fresh recovery operation owns the credential generation. The full flow and its
+refusals are in `external-account-protocol.md`.
 
 Global device revocation removes all device credential hashes and commits all
 affected grants, disconnects the device,

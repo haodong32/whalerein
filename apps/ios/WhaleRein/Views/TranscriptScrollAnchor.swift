@@ -151,7 +151,13 @@ struct TranscriptScrollAnchor: Equatable {
                     return .none
                 }
                 return .convergeImmediately
-            case .jumpingToBottom, .readingHistory:
+            case .jumpingToBottom:
+                return .none
+            case .readingHistory:
+                // A reflowed row can change the reported distance without a
+                // tail id change; refresh the near-bottom report so the
+                // control reflects where the reader actually is.
+                refreshReports(metrics)
                 return .none
             }
 
@@ -179,6 +185,7 @@ struct TranscriptScrollAnchor: Equatable {
                 }
                 return .none
             case .readingHistory:
+                refreshReports(metrics)
                 return .none
             }
 
@@ -192,6 +199,7 @@ struct TranscriptScrollAnchor: Equatable {
                 return .none
             case .readingHistory:
                 hasUnreadBelow = true
+                refreshReports(metrics)
                 return .none
             }
 
@@ -423,6 +431,30 @@ enum TranscriptBottomConvergence {
         guard host.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold else { return false }
         host.setOffsetY(host.bottomOffsetY, animated: true)
         return true
+    }
+}
+
+/// Offset choice for a snapshot that changed the rows above the reader while
+/// keeping a row that was already on screen.
+enum TranscriptOffsetPreservation {
+    /// Keeps the anchor row at its previous viewport position when both
+    /// per-row heights are available; otherwise falls back to the total content
+    /// delta. The result is clamped to the scrollable range.
+    static func offset(
+        oldOffset: CGFloat,
+        contentDelta: CGFloat,
+        anchorInViewport: CGFloat?,
+        newAnchorMinY: CGFloat?,
+        minOffset: CGFloat,
+        maxOffset: CGFloat
+    ) -> CGFloat {
+        let candidate: CGFloat
+        if let anchorInViewport, let newAnchorMinY {
+            candidate = newAnchorMinY - anchorInViewport
+        } else {
+            candidate = oldOffset + contentDelta
+        }
+        return min(maxOffset, max(minOffset, candidate))
     }
 }
 

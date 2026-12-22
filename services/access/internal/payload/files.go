@@ -377,6 +377,8 @@ func (s *Service) Open(ctx context.Context, ref Ref) (io.ReadCloser, Object, err
 		switch {
 		case errors.Is(err, store.ErrPayloadScopeMismatch):
 			return nil, Object{}, ErrForbidden
+		case errors.Is(err, store.ErrPayloadReaderLimit):
+			return nil, Object{}, fmt.Errorf("%w: too many readers", ErrCapacity)
 		case errors.Is(err, store.ErrNotFound):
 			return nil, Object{}, s.classifyUnavailable(ctx, ref.ObjectID, now)
 		default:

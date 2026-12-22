@@ -2077,9 +2077,13 @@ where
                 return Err(CoreError::UnknownResult);
             }
             let Some(receipt) = &handle.question_receipt else {
-                // A recovered durable command that is not a question answer must
-                // not be reported as this answer's success.
-                return Err(CoreError::UnknownResult);
+                // Defensive parity with Core's refusal: a recovered durable
+                // command that is not a question answer is a conflict with the
+                // requested answer operation, never its success or an ambiguous
+                // answer outcome.
+                return Err(CoreError::Conflict(
+                    "recovered command is not a question answer".into(),
+                ));
             };
             if receipt.batch_id != batch.as_str() {
                 return Err(CoreError::Conflict(

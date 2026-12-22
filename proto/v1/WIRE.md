@@ -79,7 +79,7 @@ diagnostic id.
 | `command_id` | client | Idempotency key for control commands. Empty for handshakes, queries and pairing. |
 | `payload_digest` | client | `SHA-256` of the complete command body. For a referenced body it equals `body_reference.sha256`. Empty otherwise. |
 | `channel_id` | client | Random secure-channel id, new for every handshake. |
-| `trace_id` | client | Diagnostic correlation only. Never business, never idempotency. |
+| `trace_id` | client | Diagnostic correlation only. Never business, never idempotency. The single reserved exception is `catalog` on Host-authored `catalog_changed` Control events (see Typed conversations). |
 | `object_id` | Access | Opaque temporary ciphertext identity, exactly 32 lowercase hexadecimal characters. Never authority. |
 | `owner_node_id` | Access | Opaque identity of the Access node that owns one ciphertext object. |
 | `part_id` | Host/client | Attachment occurrence or part identity bound at reservation. Empty for non-part purposes. |
@@ -955,6 +955,24 @@ the same authorization with the same payload returns the recorded status and
 commits the enrollment, and the enrollment stays `enrollment_pending` until an
 authenticated connection is observed.
 
+`POST /v1/enrollments/hosts/{host_id}/credential` delivers a replacement
+credential after the Host proves possession with a `credential_replacement`
+proof whose subject is the authorization id. A target node that has never held
+the Host (idle-Hub cross-node migration) bootstraps the enrollment from a
+target-scoped `host_credential_recovery` authorization: `precondition` carries
+the original approved enrollment operation id and `operation_id` is the fresh
+recovery operation. Access refuses an empty or invalid `precondition`, verifies
+issuer, audience, region, purpose, workspace, host id, revision, both approved
+Host identity keys and the proof, and creates the enrollment with `operation_id`
+from `precondition` and `current_credential_operation_id` from the recovery
+`operation_id`, starting at credential generation 1. The recovery operation row
+and replay fencing use the fresh operation id; the same authorization returns a
+credential-free receipt and never a second credential. A disabled or differently
+bound local enrollment is refused instead of overwritten. Same-node recovery
+keeps its existing enrollment; an empty `precondition` is ignored, while a
+non-empty one that names another original operation or Host key pair is refused
+as a differently bound target recovery.
+
 `GET /v1/operations/{operation_id}` reports state, bindings and revisions. It
 never returns a credential.
 
@@ -963,6 +981,12 @@ control-plane heartbeat (`POST /api/v1/nodes/heartbeat`), which reports
 connection-derived `online`/`offline` state from the in-process WebSocket
 registry. It is not derived from a Device Will, and a device-only network loss
 does not change the Host directory presence.
+
+A pending enrollment whose current credential belongs to a later recovery
+operation (a target migration bootstrap, or recovery before `HostReady`) and
+its device-grant/revocation-fence rows are omitted from the heartbeat snapshot
+until `HostReady` advances the enrollment. This prevents Central's stale-route
+eviction from deleting a target bootstrap before the Host's route attach.
 
 Host directory summaries (`HostReady`) carry `agent_count` and
 `connected_clients` counts signed by the Host; full per-client identities stay
@@ -1039,6 +1063,29 @@ GET    /healthz
 GET    /readyz
 GET    /metrics
 ```
+
+`GET /v1/hosts` is paginated for the calling Device bearer so a large
+directory is never returned as one unbounded body. The response body remains a
+`HostList` with no page fields; page metadata travels in headers. Optional
+query parameters are `limit` (1–500, default 500) and `offset` (0–1,000,000,
+default 0). Entries are ordered by `host_id` ascending, and these four headers
+are set on every successful listing:
+
+| Header | Value |
+|---|---|
+| `X-Whalerein-Hosts-Limit` | effective `limit` |
+| `X-Whalerein-Hosts-Offset` | requested `offset` |
+| `X-Whalerein-Hosts-Returned` | number of entries in `HostList.hosts` |
+| `X-Whalerein-Hosts-Truncated` | `true` when at least one authorized Host follows this page |
+
+A client that sees `X-Whalerein-Hosts-Truncated: true` continues with
+`offset` advanced by `X-Whalerein-Hosts-Returned` until it receives `false`;
+it must not treat a single page as the complete directory. A truncated page
+with `X-Whalerein-Hosts-Returned: 0` cannot advance and leaves the listing
+incomplete. Because `offset` is capped at 1,000,000, a client that cannot
+reach `Truncated: false` within the cap reports the listing as incomplete
+rather than assuming every Host was seen. A malformed or out-of-range `limit`
+or `offset` is `400 invalid_argument`.
 
 ### Temporary ciphertext directory
 
@@ -1312,10 +1359,26 @@ tokens. There is no normal raw-native JSON output mode.
 
 ## Typed conversations, watches and synchronization
 
-SessionKey is the Host/session pair. EventPayload contains only SessionUpdate:
-a watch-scoped HistoryBatch, LiveFrame, SessionState, HistoryReset or an
-independent QuestionDescriptor. There are no native type strings, data_json
-payloads or public integer event sequences.
+SessionKey is the Host/session pair. EventPayload contains a watch-scoped
+SessionUpdate: a HistoryBatch, LiveFrame, SessionState, HistoryReset or an
+independent QuestionDescriptor; it may instead carry `watch_closed` or an
+optional best-effort `HostCatalogChanged` (`version`) that asks the client to
+reconcile its session list when the version advances. A Host sends
+`catalog_changed` only on encrypted channels whose
+`ChannelHello.catalog_changed_events` is true; an absent or false value means
+the client does not accept that event and preserves older clients that require
+a watch-scoped payload. There are no native type strings, data_json payloads or
+public integer event sequences.
+
+Transport compatibility: the current Host encoding carries a `catalog_changed`
+Control envelope with the exact `trace_id` `catalog` and no watch-scoped
+payload, and clients route a Control envelope with that exact trace id to the
+catalog broadcast rather than the ordinary fan-out path. `catalog` is therefore
+reserved for Host-authored `catalog_changed` events only; it is not diagnostic
+correlation and must not appear on other frames. Clients that advertise
+`ChannelHello.catalog_changed_events` must accept this reserved trace id. A
+future explicit envelope field may replace the convention, but the reserved
+value remains accepted for compatibility with existing Hosts.
 
 `WatchSession.interests` is required and selects conversation, questions or
 both. An absent or empty selection is `invalid_argument`; there is no implicit
@@ -2205,6 +2268,13 @@ digest/snapshot repair.
   fails the page so the cursor does not advance. Access nodes that predate
   `device_cleared` skip unknown kinds and retain the tombstone, so upgrade
   Access nodes before relying on rotation to re-pair previously paired Hosts.
+  Access re-reads a bounded overlap behind its durable cursor. Because
+  `host_removed`, `device_revoked` and `device_cleared` change durable target
+  state, Access records each applied command sequence durably after the
+  mutation succeeds and before the cursor advances: overlap re-reads skip
+  recorded sequences, an unrecorded late-committing lower sequence is applied
+  once, and entries below the overlap floor are pruned. A crash before the
+  ledger write replays the command rather than skipping it.
   Each page carries `entries`, the next cursor as `next`, and the additive
   `compactedThrough` int64 watermark: the highest sequence a purge has
   permanently deleted. A node whose durable cursor is below

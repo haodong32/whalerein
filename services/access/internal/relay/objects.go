@@ -196,6 +196,16 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
 			s.metrics.RelayVerifyOutcome(verifyOutcome(err))
 		}
 	}()
+	// WIRE classifies verify as a Host-only provider check. A Device bearer
+	// may fetch or delete its own object, but must not consume the Host verify
+	// budget or probe provider state through this route.
+	if strings.TrimSpace(req.BearerToken) != "" {
+		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeError))
+		}
+		return ErrForbidden
+	}
 	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
 		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
 			RelayVersion:   req.RelayVersion,

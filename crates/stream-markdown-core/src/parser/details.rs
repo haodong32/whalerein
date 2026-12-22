@@ -106,7 +106,7 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
     {
         return None;
     }
-    let opening_end = start + rest.find('>')? + 1;
+    let opening_end = start + tag_end(rest)?;
     let body = &source[opening_end..];
     let protected = protected_ranges(body);
     let mut depth = 1usize;
@@ -134,15 +134,24 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
         }
     };
     let inner = &source[opening_end..close_start];
-    let (summary, body_source) = match find_ci(inner, "<summary") {
-        Some(summary_open) => {
-            let tag_end = summary_open + inner[summary_open..].find('>')? + 1;
-            let summary_close = find_ci(&inner[tag_end..], "</summary>")
-                .map(|offset| tag_end + offset)
-                .unwrap_or(tag_end);
-            let summary = inner[tag_end..summary_close].trim().to_string();
-            let body_start = (summary_close + "</summary>".len()).min(inner.len());
-            (summary, inner[body_start..].trim().to_string())
+    let (summary, body_source) = match find_summary_open(inner, &protected) {
+        Some((summary_open, summary_tag_end)) => {
+            let leading = inner[..summary_open].trim();
+            match find_summary_close(&inner[summary_tag_end..], summary_tag_end, &protected) {
+                Some((offset, close_len)) => {
+                    let summary_close = summary_tag_end + offset;
+                    let body_start = summary_close + close_len;
+                    let summary = inner[summary_tag_end..summary_close].trim().to_string();
+                    (summary, join_body(leading, inner[body_start..].trim()))
+                }
+                // An unclosed `<summary>` is not a summary. Keep everything
+                // after the opening tag as body instead of skipping the
+                // length of a closing tag that does not exist.
+                None => (
+                    String::new(),
+                    join_body(leading, inner[summary_tag_end..].trim()),
+                ),
+            }
         }
         None => (String::new(), inner.trim().to_string()),
     };
@@ -153,6 +162,192 @@ pub(crate) fn extract(source: &str, start: usize) -> Option<(usize, DetailFragme
             body: body_source,
         },
     ))
+}
+
+/// Body text that precedes a `<summary>` tag is kept ahead of the text after
+/// it; a summary is a label, not a license to drop earlier content.
+fn join_body(leading: &str, trailing: &str) -> String {
+    match (leading.is_empty(), trailing.is_empty()) {
+        (true, _) => trailing.to_string(),
+        (false, true) => leading.to_string(),
+        (false, false) => format!("{leading}\n\n{trailing}"),
+    }
+}
+
+/// Byte offset one past the unquoted `>` that ends the tag starting at
+/// `text[0]`. Quoted attribute values may contain `>`, so the first `>` in the
+/// slice is not necessarily the end of the tag.
+fn tag_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (index, &byte) in bytes.iter().enumerate().skip(1) {
+        match quote {
+            Some(expected) if byte == expected => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(index + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// One HTML tag found outside protected code ranges.
+struct ScannedTag<'a> {
+    start: usize,
+    end: usize,
+    name: &'a str,
+    closing: bool,
+    self_closing: bool,
+}
+
+/// Next HTML tag at or after `from` that is not inside protected code.
+///
+/// Comments, CDATA sections, declarations and processing instructions are
+/// skipped as opaque spans; tag attributes are skipped through their closing
+/// `>`, so a `<summary>` that only exists inside another tag's attribute is
+/// never mistaken for structure.
+fn next_html_tag<'a>(
+    text: &'a str,
+    from: usize,
+    base: usize,
+    protected: &[Range<usize>],
+) -> Option<ScannedTag<'a>> {
+    let bytes = text.as_bytes();
+    let mut cursor = from;
+    while cursor < bytes.len() {
+        let offset = find_ci(&text[cursor..], "<")?;
+        let start = cursor + offset;
+        // Skip a candidate that sits inside fenced/indented/inline code or a
+        // raw-text HTML block.
+        let absolute = base + start;
+        let index = protected.partition_point(|range| range.end <= absolute);
+        if let Some(range) = protected.get(index) {
+            if range.start <= absolute {
+                cursor = range
+                    .end
+                    .saturating_sub(base)
+                    .max(start + 1)
+                    .min(bytes.len());
+                continue;
+            }
+        }
+        let after = start + 1;
+        let first = *bytes.get(after)?;
+        if first == b'!' {
+            if text[after..].starts_with("!--") {
+                let close = find_ci(&text[after + 3..], "-->")?;
+                cursor = after + 3 + close + 3;
+                continue;
+            }
+            if text[after..].starts_with("![CDATA[") {
+                let close = find_ci(&text[after + 8..], "]]>")?;
+                cursor = after + 8 + close + 3;
+                continue;
+            }
+            let end = tag_end(&text[start..])?;
+            cursor = start + end;
+            continue;
+        }
+        if first == b'?' {
+            let close = find_ci(&text[after + 1..], "?>")?;
+            cursor = after + 1 + close + 2;
+            continue;
+        }
+        let closing = first == b'/';
+        let name_start = if closing { after + 1 } else { after };
+        let name_first = *bytes.get(name_start)?;
+        if !name_first.is_ascii_alphabetic() {
+            cursor = start + 1;
+            continue;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || bytes[name_end] == b'-'
+                || bytes[name_end] == b':')
+        {
+            name_end += 1;
+        }
+        let boundary = name_end == bytes.len()
+            || matches!(
+                bytes[name_end],
+                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c
+            );
+        if !boundary {
+            cursor = start + 1;
+            continue;
+        }
+        let end = tag_end(&text[start..])?;
+        let mut slash = start + end - 1;
+        while slash > start && bytes[slash - 1].is_ascii_whitespace() {
+            slash -= 1;
+        }
+        let self_closing = slash > start && bytes[slash - 1] == b'/';
+        return Some(ScannedTag {
+            start,
+            end: start + end,
+            name: &text[name_start..name_end],
+            closing,
+            self_closing,
+        });
+    }
+    None
+}
+
+fn is_void_html_element(name: &str) -> bool {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    VOID.iter()
+        .any(|element| name.eq_ignore_ascii_case(element))
+}
+
+/// First direct-child `<summary` opening tag in `inner`, with the offset past
+/// its closing `>`.
+///
+/// A summary nested inside another raw HTML element is not a disclosure label;
+/// only the direct child found at element depth zero counts. A longer tag name
+/// such as `<summaryfoo>` is not a tag, and tags inside attributes, comments or
+/// protected code are not structure.
+fn find_summary_open(inner: &str, protected: &[Range<usize>]) -> Option<(usize, usize)> {
+    let mut from = 0usize;
+    let mut open_elements: Vec<&str> = Vec::new();
+    while let Some(tag) = next_html_tag(inner, from, 0, protected) {
+        from = tag.end;
+        if !tag.closing && tag.name.eq_ignore_ascii_case("summary") && open_elements.is_empty() {
+            return Some((tag.start, tag.end));
+        }
+        if tag.closing {
+            if let Some(position) = open_elements
+                .iter()
+                .rposition(|open| open.eq_ignore_ascii_case(tag.name))
+            {
+                open_elements.truncate(position);
+            }
+        } else if !tag.self_closing && !is_void_html_element(tag.name) {
+            open_elements.push(tag.name);
+        }
+    }
+    None
+}
+
+/// Offset and byte length of the first real `</summary>` end tag after the
+/// summary opening tag, skipping attributes, comments and protected code.
+fn find_summary_close(
+    rest: &str,
+    base: usize,
+    protected: &[Range<usize>],
+) -> Option<(usize, usize)> {
+    let mut from = 0usize;
+    while let Some(tag) = next_html_tag(rest, from, base, protected) {
+        if tag.closing && tag.name.eq_ignore_ascii_case("summary") {
+            return Some((tag.start, tag.end - tag.start));
+        }
+        from = tag.end;
+    }
+    None
 }
 
 /// Byte ranges that cannot contain structural `<details>` tags: fenced,
@@ -184,6 +379,22 @@ fn protected_ranges(body: &str) -> Vec<Range<usize>> {
     if let Some(start) = code_start {
         code_ranges.push(start..body.len());
     }
+    // Raw-text HTML blocks (`<pre>`, comments, declarations, ...) often share
+    // a line with the block's own closing `</details>` (a one-line folded
+    // block, or `<details><pre>...</pre></details>`). The shared scanner marks
+    // the whole line protected; trim the range at the raw-text end marker so
+    // tags after it remain visible as structure.
+    for range in &mut code_ranges {
+        if let Some(marker) = raw_text_html_marker(&body[range.start..range.end]) {
+            if let Some(offset) = find_ci(&body[range.start..range.end], marker) {
+                let end = range.start + offset + marker.len();
+                if end < range.end {
+                    range.end = end;
+                }
+            }
+        }
+    }
+    code_ranges.retain(|range| range.start < range.end);
     let mut protected = code_ranges.clone();
     let mut prose_start = 0usize;
     for range in &code_ranges {
@@ -192,6 +403,57 @@ fn protected_ranges(body: &str) -> Vec<Range<usize>> {
     }
     push_inline_code_spans(body, prose_start, body.len(), &mut protected);
     merge_ranges(protected)
+}
+
+/// HTML block end marker when `text` starts with a raw-text HTML block
+/// (type 1–5 in CommonMark): `<pre>`, `<script>`, `<style>`, `<textarea>`,
+/// comments, processing instructions, declarations and CDATA.
+fn raw_text_html_marker(text: &str) -> Option<&'static str> {
+    let line = text.split('\n').next().unwrap_or(text);
+    let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let after_lt = line[indent..].strip_prefix('<')?;
+    for (tag, marker) in [
+        ("pre", "</pre>"),
+        ("style", "</style>"),
+        ("script", "</script>"),
+        ("textarea", "</textarea>"),
+    ] {
+        let Some(prefix) = after_lt.get(..tag.len()) else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case(tag) {
+            let tail = &after_lt[tag.len()..];
+            if tail.is_empty()
+                || tail.starts_with('>')
+                || tail
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_whitespace())
+            {
+                return Some(marker);
+            }
+        }
+    }
+    if after_lt.starts_with("!--") {
+        return Some("-->");
+    }
+    if after_lt.starts_with('?') {
+        return Some("?>");
+    }
+    if after_lt.starts_with("![CDATA[") {
+        return Some("]]>");
+    }
+    if after_lt
+        .strip_prefix('!')
+        .and_then(|rest| rest.bytes().next())
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+    {
+        return Some(">");
+    }
+    None
 }
 
 fn push_inline_code_spans(body: &str, start: usize, end: usize, protected: &mut Vec<Range<usize>>) {
@@ -242,11 +504,11 @@ fn next_structural_tag(
             search = position + 1;
             continue;
         }
-        let Some(gt) = body[position + needle.len()..].find('>') else {
+        let Some(tag_len) = tag_end(&body[position..]) else {
             search = position + needle.len();
             continue;
         };
-        let tag_end = position + needle.len() + gt + 1;
+        let tag_end = position + tag_len;
         while protected_index < protected.len() && protected[protected_index].end <= position {
             protected_index += 1;
         }

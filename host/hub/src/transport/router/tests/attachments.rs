@@ -1846,6 +1846,45 @@ async fn attachment_metrics_track_hits_misses_verify_and_flights() {
 }
 
 #[tokio::test]
+async fn a_cancelled_attachment_open_releases_its_flight_and_gauge() {
+    let fixture = attachment_fixture().await;
+    let (access, _counter, server) =
+        serve_counting_attachment_access(Duration::from_millis(200)).await;
+    fixture.router.set_access(access);
+    // Cancel the caller while the upload is still in flight. The abandoned
+    // future must not leave a permanent flight entry or a stuck gauge.
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), fixture.open()).await;
+    assert!(
+        cancelled.is_err(),
+        "the open must still be in flight when the caller is cancelled"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = fixture.router.metrics_snapshot();
+        if text.contains("whalerein_hub_attachment_flights 0") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a cancelled open must release its flight gauge:\n{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while fixture.adapter.attachment_close_count("reg-a") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a cancelled open must still close the native handle it opened"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
+    server.abort();
+}
+
+#[tokio::test]
 async fn repeated_cache_hits_do_not_reverify_within_the_positive_ttl() {
     let fixture = attachment_fixture().await;
     let (access, requests, server) = serve_owned_attachment_access(204).await;
@@ -2953,6 +2992,53 @@ async fn a_spool_write_failure_closes_the_native_handle_and_caches_nothing() {
         .unwrap();
     assert_eq!(rows, 0, "a failed spool never persists a cache row");
     server.abort();
+}
+
+#[tokio::test]
+async fn an_attachment_insert_failure_closes_the_native_handle() {
+    let fixture = attachment_fixture().await;
+    // Fail the registration insert after the adapter has opened the native
+    // handle. The Hub owns the handle from the moment `open_attachment`
+    // returns, so a failed registration must release it instead of leaking it
+    // until adapter restart or TTL reaping.
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_attachment_insert
+             BEFORE INSERT ON attachments
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected attachment insert failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let native = crate::NativeAttachmentRef {
+        attachment_id: "att-1".into(),
+        media_type: "text/plain".into(),
+        width: None,
+        height: None,
+        bytes: None,
+        name: None,
+    };
+    let error = fixture
+        .hub
+        .attachment_open(&fixture.device_id, &fixture.session_id, &native)
+        .await
+        .expect_err("the injected registration failure must fail the open");
+    assert!(
+        error
+            .to_string()
+            .contains("injected attachment insert failure"),
+        "the store failure must be surfaced: {error}"
+    );
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        1,
+        "a failed registration must close the native handle exactly once"
+    );
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
 }
 
 #[tokio::test]

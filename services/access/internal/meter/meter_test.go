@@ -228,6 +228,67 @@ func TestDuplicateConnectionSequenceIsIdempotent(t *testing.T) {
 	}
 }
 
+// The WebSocket transport reports one cumulative counter reading per
+// connection reference on each usage drain and keeps ConnSeq at 1 for the
+// life of that reference: a new connection starts a new reference whose
+// sequence begins at 1. Two successive drains of the same live connection
+// therefore carry the same sequence with larger cumulative byte counters.
+// Both intervals belong to the windows, and the final reading after close must
+// charge the last interval exactly once.
+func TestCumulativeReadingsWithConstantConnSeqChargeEveryDelta(t *testing.T) {
+	resolver := &fakeResolver{devices: map[string]string{"device-1": "workspace"}}
+	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	reference := "0123456789abcdef:7"
+	reading := func(in, out uint64) []Sample {
+		return []Sample{{
+			Kind: KindDevice, HostID: "host-1", DeviceID: "device-1", Epoch: "0123456789abcdef",
+			ConnID: 7, InBytes: in, OutBytes: out, ConnSeq: 1, Reference: reference,
+		}}
+	}
+
+	m.handle(context.Background(), reading(100, 200))
+	window := m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 100 || window.out != 200 {
+		t.Fatalf("first drain window = %+v", window)
+	}
+	// A repeated drain with the same cumulative counters is idempotent: it must
+	// not charge the same bytes twice.
+	m.handle(context.Background(), reading(100, 200))
+	window = m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 100 || window.out != 200 {
+		t.Fatalf("unchanged duplicate drain window = %+v", window)
+	}
+	// Equal-sequence growth in only one direction still charges that direction.
+	m.handle(context.Background(), reading(140, 200))
+	window = m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 140 || window.out != 200 {
+		t.Fatalf("inbound-only growth window = %+v", window)
+	}
+	// A second drain of the same connection reports larger cumulative counters
+	// with the same per-reference sequence.
+	m.handle(context.Background(), reading(150, 260))
+	window = m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 150 || window.out != 260 {
+		t.Fatalf("second drain window = %+v", window)
+	}
+	// Outbound-only growth is charged without counting the unchanged inbound
+	// counter again.
+	m.handle(context.Background(), reading(150, 300))
+	window = m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 150 || window.out != 300 {
+		t.Fatalf("outbound-only growth window = %+v", window)
+	}
+	// The final closed-connection reading is the same sequence again and must
+	// charge the remaining interval.
+	m.handle(context.Background(), reading(180, 300))
+	window = m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 180 || window.out != 300 {
+		t.Fatalf("closed reading window = %+v", window)
+	}
+}
+
 func TestDecreasedCounterStartsANewBaseline(t *testing.T) {
 	resolver := &fakeResolver{hosts: map[string]string{"host-1": "workspace"}}
 	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})

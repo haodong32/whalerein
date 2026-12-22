@@ -199,17 +199,13 @@ struct MessageRowView: View {
         }.joined(separator: "\n")
     }
 
-    private var combinedWorkBlocks: [TimelineBlock] {
-        (precedingWorkBlocks + item.blocks).filter { block in
-            switch block.payload {
-            case .reasoning(let text):
-                reasoningVisible && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .tool:
-                true
-            default:
-                false
-            }
-        }
+    private var workSteps: [WorkStep] {
+        WorkStepProjection.steps(
+            itemId: item.itemId,
+            precedingWork: precedingWorkBlocks,
+            blocks: item.blocks,
+            reasoningVisible: reasoningVisible
+        )
     }
 
     private var contentBlocks: [TimelineBlock] {
@@ -223,13 +219,13 @@ struct MessageRowView: View {
 
     private var assistantBody: some View {
         let durationText = isTurnEnd ? MessageTimestampFormatter.durationLabel(durationMs: item.turnDurationMs) : nil
+        let steps = workSteps
         return VStack(alignment: .leading, spacing: 8) {
-            if !combinedWorkBlocks.isEmpty {
+            if !steps.isEmpty {
                 if isActiveWorkStep {
                     ActiveWorkStepRows(
-                        itemId: item.itemId,
+                        steps: steps,
                         bridge: bridge,
-                        blocks: combinedWorkBlocks,
                         expandedBlockIds: expandedBlockIds,
                         onToggleExpand: onToggleExpand
                     )
@@ -237,7 +233,7 @@ struct MessageRowView: View {
                     TurnWorkDisclosure(
                         itemId: item.itemId,
                         bridge: bridge,
-                        blocks: combinedWorkBlocks,
+                        steps: steps,
                         durationText: durationText,
                         expandedBlockIds: expandedBlockIds,
                         onToggleExpand: onToggleExpand

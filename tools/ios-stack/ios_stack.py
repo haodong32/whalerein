@@ -36,6 +36,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -80,6 +81,8 @@ READY_TIMEOUT = 90.0
 ACCESS_READY_TIMEOUT = 60.0
 PLUGIN_READY_TIMEOUT = 45.0
 CONTROL_TIMEOUT = 15.0
+# macOS `sockaddr_un.sun_path` is 104 bytes including the terminating NUL.
+UNIX_SOCKET_PATH_MAX_BYTES = 103
 
 
 class StackError(Exception):
@@ -937,17 +940,78 @@ log:
 # ---- supervisor socket and entry point --------------------------------
 
 
+def control_socket_path(directory: Path) -> Path:
+    """Return the deterministic, short control-socket path for a state directory.
+
+    macOS limits `AF_UNIX` `sun_path` to 104 bytes including the trailing NUL,
+    which `.data/ios-stack/current/control.sock` can exceed in a long worktree.
+    The supervisor, socket client, `down`, and crash cleanup all derive the same
+    per-user, per-state-directory path under the user temp directory before
+    `state.json` exists. Only the socket moves; the state directory layout is
+    unchanged.
+    """
+    resolved = os.fsencode(str(directory.resolve()))
+    digest = hashlib.sha256(resolved).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"whalerein-ios-{os.getuid()}-{digest}.sock"
+
+
+def ensure_control_socket_path(path: Path) -> None:
+    """Fail fast when an `AF_UNIX` control socket path cannot be bound."""
+    size = len(os.fsencode(str(path)))
+    if size > UNIX_SOCKET_PATH_MAX_BYTES:
+        raise StackError(
+            "control_socket_path_too_long",
+            f"control socket path {path} is {size} bytes; the macOS AF_UNIX "
+            f"limit is {UNIX_SOCKET_PATH_MAX_BYTES} bytes. Set TMPDIR to a "
+            "shorter directory or use a shorter worktree path.",
+        )
+
+
+def remove_control_socket(directory: Path) -> None:
+    """Best-effort removal of a stale control socket for a state directory."""
+    try:
+        path = control_socket_path(directory)
+        ensure_control_socket_path(path)
+        path.unlink()
+    except (FileNotFoundError, StackError, OSError):
+        pass
+
+
+def _record_control_failure(directory: Path, error: BaseException) -> None:
+    code = error.code if isinstance(error, StackError) else "control_socket_failed"
+    message = error.message if isinstance(error, StackError) else str(error)
+    atomic_write_json(
+        directory / "error.json",
+        {"schema": SCHEMA, "code": code, "message": message},
+        0o600,
+    )
+    log_line(directory, f"control socket failed: {code}")
+
+
 def _control_server(supervisor: Supervisor) -> None:
-    path = supervisor.directory / "control.sock"
+    path = control_socket_path(supervisor.directory)
+    try:
+        ensure_control_socket_path(path)
+    except StackError as error:
+        _record_control_failure(supervisor.directory, error)
+        return
     try:
         path.unlink()
     except FileNotFoundError:
         pass
+    except OSError as error:
+        _record_control_failure(supervisor.directory, error)
+        return
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    os.chmod(path, 0o600)
-    server.listen(8)
-    server.settimeout(0.5)
+    try:
+        server.bind(str(path))
+        os.chmod(path, 0o600)
+        server.listen(8)
+        server.settimeout(0.5)
+    except OSError as error:
+        server.close()
+        _record_control_failure(supervisor.directory, error)
+        return
 
     def handle(connection: socket.socket) -> None:
         try:
@@ -978,7 +1042,7 @@ def _control_server(supervisor: Supervisor) -> None:
     server.close()
     try:
         path.unlink()
-    except FileNotFoundError:
+    except OSError:
         pass
 
 
@@ -1026,6 +1090,11 @@ def _dispatch(supervisor: Supervisor, request: dict) -> dict:
 
 def supervise(directory: Path) -> int:
     supervisor = Supervisor(directory.resolve())
+    try:
+        ensure_control_socket_path(control_socket_path(supervisor.directory))
+    except StackError as error:
+        _record_control_failure(supervisor.directory, error)
+        return 1
 
     def request_stop(_signum, _frame):
         supervisor.stopping.set()
@@ -1061,7 +1130,8 @@ def supervise(directory: Path) -> int:
 
 
 def socket_request(directory: Path, request: dict, timeout: float = 20.0) -> dict:
-    path = directory / "control.sock"
+    path = control_socket_path(directory)
+    ensure_control_socket_path(path)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(timeout)
@@ -1222,6 +1292,7 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
                 removed.append(name)
         except StackError as error:
             errors.append(error.message)
+    remove_control_socket(directory)
     return {"removed_containers": removed, "errors": errors}
 
 
@@ -1291,6 +1362,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     directory, _state_path = resolve_state(args.state)
     handle = None
     try:
+        ensure_control_socket_path(control_socket_path(directory))
         handle = lock_stack()
         if not args.fresh:
             existing = healthy_state(directory)
@@ -1453,7 +1525,8 @@ def cmd_down(args: argparse.Namespace) -> int:
     try:
         state = read_json(state_path)
         pids = read_json(directory / "pids.json") or {}
-        if (directory / "control.sock").exists():
+        socket_path = control_socket_path(directory)
+        if socket_path.exists():
             try:
                 socket_request(directory, {"command": "shutdown"}, timeout=10)
             except StackError:

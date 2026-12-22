@@ -267,4 +267,64 @@ struct StreamMarkdownBlockTests {
         }
         #expect(offenders.isEmpty, "blocks exceeded \(Int(maxWidth))pt: \(offenders.joined(separator: "; "))")
     }
+
+    /// Rasterizes a rendered SwiftUI view and counts pixels close to pure red.
+    @MainActor
+    private func redPixelCount(in image: UIImage) -> Int {
+        guard let cgImage = image.cgImage else { return 0 }
+        let width = cgImage.width
+        let height = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return 0
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var count = 0
+        for offset in stride(from: 0, to: pixels.count, by: 4) {
+            let red = Int(pixels[offset])
+            let green = Int(pixels[offset + 1])
+            let blue = Int(pixels[offset + 2])
+            let alpha = Int(pixels[offset + 3])
+            if alpha > 200, red > 180, green < 100, blue < 100 {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    @MainActor
+    @Test("details summary inline code draws the same pill background as body inline code")
+    func detailsSummaryInlineCodeDrawsPillBackground() throws {
+        let document = parse("<details><summary>Use `code` here</summary>\n\nBody\n\n</details>")
+        var theme = StreamMarkdownTheme()
+        // A saturated test colour makes the pill background unambiguous against
+        // black text and a white page, independent of the system palette.
+        theme.inlineCodeBackground = Color(red: 1, green: 0, blue: 0)
+        theme.label = .black
+        theme.secondaryLabel = .black
+
+        let view = StreamMarkdownView(document: document, theme: theme)
+            .frame(width: 320, height: 120)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        renderer.isOpaque = true
+        let image = try #require(renderer.uiImage, "ImageRenderer produced no image")
+
+        let pixels = redPixelCount(in: image)
+        #expect(
+            pixels > 100,
+            "summary inline code must paint its pill background; found \(pixels) red pixels"
+        )
+    }
 }
