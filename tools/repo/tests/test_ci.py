@@ -302,14 +302,14 @@ def test_ios_matrix_pins_one_image_xcode_and_runtime_per_lane():
     )
 
 
-def test_ios_pull_requests_split_the_app_plan_from_the_bindings_build():
-    """Only app-owned inputs can introduce a Release-only Swift break."""
+def test_ios_pull_requests_skip_heavy_macos_builds_by_default():
+    """Ordinary PR pushes stay on fast Linux checks; full CI runs on label/merge/main."""
     app_path = "apps/ios/WhaleRein/App/WhaleReinApp.swift"
     assert ci.ios_light("pull_request", "synchronize", "") is True
     assert ci.ios_light("pull_request", "labeled", "run-full-ci") is False
     assert ci.ios_light("push", "", "") is False
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", [app_path]) == (
-        True,
+        False,
         False,
         False,
     )
@@ -325,11 +325,17 @@ def test_ios_pull_requests_split_the_app_plan_from_the_bindings_build():
         ROOT, "pull_request", "synchronize", "", "", ["crates/core/src/api.rs"]
     ) == (
         False,
-        True,
+        False,
         False,
     )
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", ["docs/testing.md"]) == (
         False,
+        False,
+        False,
+    )
+    assert ci.ios_changes(ROOT, "merge_group", "", "", "", [app_path]) == (True, False, False)
+    assert ci.ios_changes(ROOT, "merge_group", "", "", "", ["crates/core/src/api.rs"]) == (
+        True,
         False,
         False,
     )
@@ -338,39 +344,36 @@ def test_ios_pull_requests_split_the_app_plan_from_the_bindings_build():
 def test_ios_plan_pins_the_release_scan_gate_in_the_emitted_matrix(monkeypatch, capsys):
     """The workflow gates Release-only verification on matrix.release_scan.
 
-    A test-only PR skips the scan, while an app PR and every full matrix keep
-    it. Pin the emitted matrix key, not only the selector helper, because
-    .github/workflows/ios.yml reads matrix.release_scan and treats a missing
-    key as false, which would silently disable both Release-only steps.
+    Full matrices (merge_group, run-full-ci, main, dispatch) keep release_scan
+    enabled on the unit lane; ordinary PR pushes emit an empty matrix.
     """
-    for paths, expected in [
-        (["apps/ios/WhaleReinTests/AppRuntimeTests.swift"], False),
-        (["apps/ios/WhaleRein/App/WhaleReinApp.swift"], True),
-    ]:
-        monkeypatch.setattr(ci, "changed_paths", lambda *args, _paths=paths: _paths)
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "ci",
-                "ios-plan",
-                "--event",
-                "pull_request",
-                "--action",
-                "synchronize",
-                "--base",
-                "base",
-                "--head",
-                "head",
-            ],
-        )
-        ci.main()
-        output = capsys.readouterr().out.splitlines()
-        assert output[:3] == ["build=true", "bindings=false", "integration=false"], output
-        matrix = json.loads(output[3].removeprefix("matrix="))
-        assert len(matrix["include"]) == 1, matrix
-        unit = matrix["include"][0]
-        assert unit["target"] == "ios-unit" and unit["release_scan"] is expected, (paths, unit)
+    monkeypatch.setattr(
+        ci, "changed_paths", lambda *args: ["apps/ios/WhaleRein/App/WhaleReinApp.swift"]
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ci",
+            "ios-plan",
+            "--event",
+            "pull_request",
+            "--action",
+            "labeled",
+            "--label",
+            "run-full-ci",
+            "--base",
+            "base",
+            "--head",
+            "head",
+        ],
+    )
+    ci.main()
+    output = capsys.readouterr().out.splitlines()
+    assert output[:3] == ["build=true", "bindings=false", "integration=false"], output
+    matrix = json.loads(output[3].removeprefix("matrix="))
+    unit = next(job for job in matrix["include"] if job["name"] == "unit")
+    assert unit["target"] == "ios-unit" and unit["release_scan"] is True, unit
 
     for suite in ("", "unit", "smoke", "full"):
         for job in ci.ios_matrix(suite)["include"]:
@@ -443,9 +446,8 @@ def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
     )
     ci.main()
     output = capsys.readouterr().out.splitlines()
-    # An ordinary PR that only touches shared inputs rebuilds the bindings and
-    # leaves the app plan to the full matrix.
-    assert output[:3] == ["build=false", "bindings=true", "integration=false"]
+    # An ordinary PR skips heavy macOS jobs and leaves them to run-full-ci / merge_group / main.
+    assert output[:3] == ["build=false", "bindings=false", "integration=false"]
     assert json.loads(output[3].removeprefix("matrix=")) == {"include": []}
 
 

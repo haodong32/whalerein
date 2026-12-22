@@ -57,7 +57,7 @@ GATE = {
 }
 
 
-def test_ios_pull_request_builds_the_unit_plan_for_ios_changes(tmp_path):
+def test_ios_pull_request_skips_heavy_native_for_ios_changes(tmp_path):
     git = tmp_path / "git"
     git.write_text("#!/bin/sh\nprintf 'apps/ios/WhaleRein/App/WhaleReinApp.swift\\n'\n")
     git.chmod(0o755)
@@ -73,10 +73,12 @@ def test_ios_pull_request_builds_the_unit_plan_for_ios_changes(tmp_path):
         PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
     )
     assert code == 0
-    assert outputs["build"] == "true"
-    assert outputs["bindings"] == "false"
-    assert outputs["integration"] == "false"
-    assert [job["target"] for job in json.loads(outputs["matrix"])["include"]] == ["ios-unit"]
+    assert outputs == {
+        "build": "false",
+        "bindings": "false",
+        "integration": "false",
+        "matrix": '{"include":[]}',
+    }
 
 
 @pytest.mark.parametrize("action,label", [("synchronize", ""), ("labeled", "other")])
@@ -104,8 +106,8 @@ def test_ios_pull_request_skips_native_for_unrelated_changes(tmp_path, action, l
     }
 
 
-def test_ios_pull_request_rebuilds_bindings_for_shared_inputs(tmp_path):
-    """A Rust or dependency change proves the XCFramework still builds."""
+def test_ios_pull_request_skips_bindings_for_shared_inputs_by_default(tmp_path):
+    """Ordinary PR pushes skip macOS bindings builds; run-full-ci / merge_group cover them."""
     git = tmp_path / "git"
     git.write_text("#!/bin/sh\nprintf 'crates/core/src/lib.rs\\n'\n")
     git.chmod(0o755)
@@ -123,7 +125,7 @@ def test_ios_pull_request_rebuilds_bindings_for_shared_inputs(tmp_path):
     assert code == 0
     assert outputs == {
         "build": "false",
-        "bindings": "true",
+        "bindings": "false",
         "integration": "false",
         "matrix": '{"include":[]}',
     }
