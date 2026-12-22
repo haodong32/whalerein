@@ -245,6 +245,19 @@ pub(crate) enum RawHtmlConstruct {
 }
 
 impl RawHtmlConstruct {
+    /// Byte length of the opening delimiter after `<`, so closing-marker
+    /// searches never self-match the opening delimiter (for example `<!-->` or
+    /// `<?>`).
+    pub(crate) fn opening_len(self) -> usize {
+        match self {
+            Self::RawText(element) => element.name.len(),
+            Self::Comment => 3,               // !--
+            Self::ProcessingInstruction => 1, // ?
+            Self::CData => 8,                 // ![CDATA[
+            Self::Declaration => 1,           // !
+        }
+    }
+
     /// Text that ends this construct (case-insensitive search).
     pub(crate) fn end_marker(self) -> &'static str {
         match self {
@@ -320,11 +333,28 @@ fn raw_text_element(name: &str) -> Option<RawTextElement> {
         .find(|element| element.name.eq_ignore_ascii_case(name))
 }
 
-/// Byte offset just past the closing marker for a raw-text element opened
-/// before `from`, or `None` when it is never closed.
+/// Byte offset just past the closing tag for a raw-text element opened before
+/// `from`, or `None` when it is never closed.
+///
+/// Accepts optional ASCII whitespace before `>` (such as `</pre >`) while
+/// rejecting longer tag names such as `</prefix>`.
 fn raw_text_element_end(text: &str, from: usize, element: RawTextElement) -> Option<usize> {
-    let offset = find_ci(&text[from..], element.closing)?;
-    Some(from + offset + element.closing.len())
+    let bytes = text.as_bytes();
+    let prefix = element.closing.strip_suffix('>').unwrap_or(element.closing);
+    let mut cursor = from;
+    while let Some(offset) = find_ci(&text[cursor..], prefix) {
+        let start = cursor + offset;
+        let after = start + prefix.len();
+        let boundary = bytes
+            .get(after)
+            .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace());
+        if boundary {
+            let end = tag_end(&text[start..])?;
+            return Some(start + end);
+        }
+        cursor = start + 1;
+    }
+    None
 }
 
 /// Next HTML tag at or after `from` that is not inside protected code.
@@ -364,18 +394,16 @@ fn next_html_tag<'a>(
         if first == b'!' || first == b'?' {
             if let Some(construct) = raw_html_construct_after_lt(&text[after..]) {
                 let marker = construct.end_marker();
-                let close = find_ci(&text[after..], marker)?;
-                cursor = after + close + marker.len();
+                let content_start = after + construct.opening_len();
+                let close = find_ci(&text[content_start..], marker)?;
+                cursor = content_start + close + marker.len();
                 continue;
             }
-            if first == b'!' {
-                let end = tag_end(&text[start..])?;
-                cursor = start + end;
-                continue;
-            }
-            // An unterminated processing instruction is opaque to the end; no
-            // later tag can be structural.
-            return None;
+            // Unknown `<!...` markup (not comment, CDATA or declaration): skip
+            // to its closing `>`.
+            let end = tag_end(&text[start..])?;
+            cursor = start + end;
+            continue;
         }
         let closing = first == b'/';
         let name_start = if closing { after + 1 } else { after };
@@ -798,6 +826,30 @@ mod tests {
             fragment.body,
             "<pre><summary>fake</summary></details></pre>\n\nBody"
         );
+    }
+
+    #[test]
+    fn degenerate_comment_pi_and_spaced_raw_text_end_tags_do_not_misclose() {
+        for (source, expected_body) in [
+            (
+                "<details><summary>S</summary><!--> </details> --></details>",
+                "<!--> </details> -->",
+            ),
+            (
+                "<details><summary>S</summary><?> </details> ?></details>",
+                "<?> </details> ?>",
+            ),
+            (
+                "<details><summary>S</summary><pre></details></pre >after</details>",
+                "<pre></details></pre >after",
+            ),
+        ] {
+            let (end, fragment) =
+                extract(source, 0).unwrap_or_else(|| panic!("expected details for {source:?}"));
+            assert_eq!(end, source.len(), "region end for {source:?}");
+            assert_eq!(fragment.summary, "S", "summary for {source:?}");
+            assert_eq!(fragment.body, expected_body, "body for {source:?}");
+        }
     }
 
     #[test]
