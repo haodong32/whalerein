@@ -201,12 +201,139 @@ struct ScannedTag<'a> {
     self_closing: bool,
 }
 
+/// One raw-text HTML element: its name and the marker that ends its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawTextElement {
+    pub(crate) name: &'static str,
+    pub(crate) closing: &'static str,
+}
+
+/// The raw-text elements recognized as opaque HTML content.
+///
+/// This table is the single source of truth for raw-text element names and
+/// closing markers. Comment/CDATA/processing-instruction/declaration rules
+/// live in [`raw_html_construct_after_lt`] right beside it; adding a construct
+/// there keeps block classification, protected ranges and structural scanning
+/// in sync.
+pub(crate) const RAW_TEXT_ELEMENTS: &[RawTextElement] = &[
+    RawTextElement {
+        name: "pre",
+        closing: "</pre>",
+    },
+    RawTextElement {
+        name: "style",
+        closing: "</style>",
+    },
+    RawTextElement {
+        name: "script",
+        closing: "</script>",
+    },
+    RawTextElement {
+        name: "textarea",
+        closing: "</textarea>",
+    },
+];
+
+/// A raw HTML construct that starts immediately after `<`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawHtmlConstruct {
+    RawText(RawTextElement),
+    Comment,
+    ProcessingInstruction,
+    CData,
+    Declaration,
+}
+
+impl RawHtmlConstruct {
+    /// Text that ends this construct (case-insensitive search).
+    pub(crate) fn end_marker(self) -> &'static str {
+        match self {
+            Self::RawText(element) => element.closing,
+            Self::Comment => "-->",
+            Self::ProcessingInstruction => "?>",
+            Self::CData => "]]>",
+            Self::Declaration => ">",
+        }
+    }
+}
+
+/// The one shared raw-HTML rule set used by details block classification,
+/// protected-range trimming and structural tag scanning.
+///
+/// `after_lt` is the text immediately after the opening `<`. The construct is
+/// one of:
+/// - a raw-text element from [`RAW_TEXT_ELEMENTS`] whose name is followed by
+///   end-of-input, whitespace or `>`, ending at its case-insensitive closing
+///   tag;
+/// - a comment `<!-- ... -->`;
+/// - a processing instruction `<? ... ?>`;
+/// - a CDATA section `<![CDATA[ ... ]]>`; or
+/// - a declaration `<!` followed by an ASCII letter, ending at `>`.
+///
+/// These are CommonMark raw HTML blocks types 1–5. Raw-text elements are
+/// opaque to the structural scanner (so a `<summary>`/`</details>` inside
+/// `<pre>`, `<script>`, `<style>` or `<textarea>` is never structure); the
+/// other constructs are opaque once their end marker is found.
+pub(crate) fn raw_html_construct_after_lt(after_lt: &str) -> Option<RawHtmlConstruct> {
+    for element in RAW_TEXT_ELEMENTS {
+        let Some(prefix) = after_lt.get(..element.name.len()) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(element.name) {
+            continue;
+        }
+        let tail = &after_lt[element.name.len()..];
+        if tail.is_empty()
+            || tail.starts_with('>')
+            || tail
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            return Some(RawHtmlConstruct::RawText(*element));
+        }
+    }
+    if after_lt.starts_with("!--") {
+        return Some(RawHtmlConstruct::Comment);
+    }
+    if after_lt.starts_with('?') {
+        return Some(RawHtmlConstruct::ProcessingInstruction);
+    }
+    if after_lt.starts_with("![CDATA[") {
+        return Some(RawHtmlConstruct::CData);
+    }
+    if after_lt
+        .strip_prefix('!')
+        .and_then(|rest| rest.bytes().next())
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+    {
+        return Some(RawHtmlConstruct::Declaration);
+    }
+    None
+}
+
+/// Looks up a parsed tag name in the shared raw-text element table.
+fn raw_text_element(name: &str) -> Option<RawTextElement> {
+    RAW_TEXT_ELEMENTS
+        .iter()
+        .copied()
+        .find(|element| element.name.eq_ignore_ascii_case(name))
+}
+
+/// Byte offset just past the closing marker for a raw-text element opened
+/// before `from`, or `None` when it is never closed.
+fn raw_text_element_end(text: &str, from: usize, element: RawTextElement) -> Option<usize> {
+    let offset = find_ci(&text[from..], element.closing)?;
+    Some(from + offset + element.closing.len())
+}
+
 /// Next HTML tag at or after `from` that is not inside protected code.
 ///
 /// Comments, CDATA sections, declarations and processing instructions are
-/// skipped as opaque spans; tag attributes are skipped through their closing
-/// `>`, so a `<summary>` that only exists inside another tag's attribute is
-/// never mistaken for structure.
+/// skipped as opaque spans using [`raw_html_construct_after_lt`]; raw-text
+/// elements are skipped through their shared closing marker. Tag attributes
+/// are skipped through their closing `>`, so a `<summary>` that only exists
+/// inside another tag's attribute is never mistaken for structure.
 fn next_html_tag<'a>(
     text: &'a str,
     from: usize,
@@ -234,25 +361,21 @@ fn next_html_tag<'a>(
         }
         let after = start + 1;
         let first = *bytes.get(after)?;
-        if first == b'!' {
-            if text[after..].starts_with("!--") {
-                let close = find_ci(&text[after + 3..], "-->")?;
-                cursor = after + 3 + close + 3;
+        if first == b'!' || first == b'?' {
+            if let Some(construct) = raw_html_construct_after_lt(&text[after..]) {
+                let marker = construct.end_marker();
+                let close = find_ci(&text[after..], marker)?;
+                cursor = after + close + marker.len();
                 continue;
             }
-            if text[after..].starts_with("![CDATA[") {
-                let close = find_ci(&text[after + 8..], "]]>")?;
-                cursor = after + 8 + close + 3;
+            if first == b'!' {
+                let end = tag_end(&text[start..])?;
+                cursor = start + end;
                 continue;
             }
-            let end = tag_end(&text[start..])?;
-            cursor = start + end;
-            continue;
-        }
-        if first == b'?' {
-            let close = find_ci(&text[after + 1..], "?>")?;
-            cursor = after + 1 + close + 2;
-            continue;
+            // An unterminated processing instruction is opaque to the end; no
+            // later tag can be structural.
+            return None;
         }
         let closing = first == b'/';
         let name_start = if closing { after + 1 } else { after };
@@ -285,14 +408,16 @@ fn next_html_tag<'a>(
         }
         let self_closing = slash > start && bytes[slash - 1] == b'/';
         let name = &text[name_start..name_end];
-        if !closing && !self_closing && is_raw_text_html_element(name) {
-            if let Some(raw_end) = raw_text_element_end(text, start + end, name) {
-                cursor = raw_end;
-                continue;
+        if !closing && !self_closing {
+            if let Some(element) = raw_text_element(name) {
+                if let Some(raw_end) = raw_text_element_end(text, start + end, element) {
+                    cursor = raw_end;
+                    continue;
+                }
+                // An unclosed raw-text element runs to the end of the input;
+                // no later tag can be structural.
+                return None;
             }
-            // An unclosed raw-text element runs to the end of the input; no
-            // later tag can be structural.
-            return None;
         }
         return Some(ScannedTag {
             start,
@@ -312,37 +437,6 @@ fn is_void_html_element(name: &str) -> bool {
     ];
     VOID.iter()
         .any(|element| name.eq_ignore_ascii_case(element))
-}
-
-/// Raw-text HTML elements whose content is text, never nested markup. Same-line
-/// `<details>`, `<summary>` or comment/raw text after a `<summary>` must not be
-/// mistaken for structure even though the line did not start with the raw tag.
-fn is_raw_text_html_element(name: &str) -> bool {
-    ["pre", "script", "style", "textarea"]
-        .iter()
-        .any(|element| name.eq_ignore_ascii_case(element))
-}
-
-/// Byte offset just past the closing tag for a raw-text element opened before
-/// `from`, or `None` when it is never closed.
-fn raw_text_element_end(text: &str, from: usize, name: &str) -> Option<usize> {
-    let closing = format!("</{name}");
-    let bytes = text.as_bytes();
-    let mut cursor = from;
-    while cursor < text.len() {
-        let offset = find_ci(&text[cursor..], &closing)?;
-        let position = cursor + offset;
-        let after = bytes.get(position + closing.len()).copied();
-        let boundary =
-            after.is_none_or(|byte| byte == b'>' || byte == b'/' || byte.is_ascii_whitespace());
-        if boundary {
-            if let Some(length) = tag_end(&text[position..]) {
-                return Some(position + length);
-            }
-        }
-        cursor = position + 1;
-    }
-    None
 }
 
 /// First direct-child `<summary` opening tag in `inner`, with the offset past
@@ -447,8 +541,9 @@ fn protected_ranges(body: &str) -> Vec<Range<usize>> {
 }
 
 /// HTML block end marker when `text` starts with a raw-text HTML block
-/// (type 1–5 in CommonMark): `<pre>`, `<script>`, `<style>`, `<textarea>`,
-/// comments, processing instructions, declarations and CDATA.
+/// (CommonMark types 1–5). The construct rules come from
+/// [`raw_html_construct_after_lt`]; this wrapper only handles the up-to-three
+/// leading spaces that are still part of a top-level HTML block opener.
 fn raw_text_html_marker(text: &str) -> Option<&'static str> {
     let line = text.split('\n').next().unwrap_or(text);
     let indent = line.bytes().take_while(|byte| *byte == b' ').count();
@@ -456,45 +551,7 @@ fn raw_text_html_marker(text: &str) -> Option<&'static str> {
         return None;
     }
     let after_lt = line[indent..].strip_prefix('<')?;
-    for (tag, marker) in [
-        ("pre", "</pre>"),
-        ("style", "</style>"),
-        ("script", "</script>"),
-        ("textarea", "</textarea>"),
-    ] {
-        let Some(prefix) = after_lt.get(..tag.len()) else {
-            continue;
-        };
-        if prefix.eq_ignore_ascii_case(tag) {
-            let tail = &after_lt[tag.len()..];
-            if tail.is_empty()
-                || tail.starts_with('>')
-                || tail
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_whitespace())
-            {
-                return Some(marker);
-            }
-        }
-    }
-    if after_lt.starts_with("!--") {
-        return Some("-->");
-    }
-    if after_lt.starts_with('?') {
-        return Some("?>");
-    }
-    if after_lt.starts_with("![CDATA[") {
-        return Some("]]>");
-    }
-    if after_lt
-        .strip_prefix('!')
-        .and_then(|rest| rest.bytes().next())
-        .is_some_and(|byte| byte.is_ascii_alphabetic())
-    {
-        return Some(">");
-    }
-    None
+    raw_html_construct_after_lt(after_lt).map(RawHtmlConstruct::end_marker)
 }
 
 fn push_inline_code_spans(body: &str, start: usize, end: usize, protected: &mut Vec<Range<usize>>) {

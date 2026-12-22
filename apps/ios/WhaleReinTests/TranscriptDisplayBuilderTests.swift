@@ -598,7 +598,7 @@ struct TranscriptDisplayBuilderTests {
         #expect(!fullyTrimmed.isPrepend)
     }
 
-    @Test("dropping a trailing reasoning-only row is a tail removal, not an append")
+    @Test("dropping a trailing reasoning-only row or the working row is not an append")
     func trailingReasoningRemovalIsNotAppend() {
         var builder = TranscriptDisplayBuilder()
         let answer = assistant("answer", "all done")
@@ -617,7 +617,6 @@ struct TranscriptDisplayBuilderTests {
             currentRowIds: visible.rowIds
         )
         #expect(hidden.rowIds == [.message("answer")])
-        #expect(hidden.didRemoveTail)
         #expect(!hidden.didAppendOrToggleWorking)
 
         // Removing the working row while keeping the last message is also a
@@ -636,7 +635,6 @@ struct TranscriptDisplayBuilderTests {
             currentRowIds: withWorking.rowIds
         )
         #expect(withoutWorking.rowIds == [.message("answer")])
-        #expect(withoutWorking.didRemoveTail)
         #expect(!withoutWorking.didAppendOrToggleWorking)
     }
 

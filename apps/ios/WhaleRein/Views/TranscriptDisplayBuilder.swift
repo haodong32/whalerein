@@ -124,10 +124,6 @@ struct TranscriptDisplayProjection: Equatable {
     /// True when the tail message changed or the working row must appear, which
     /// tells the scroll anchor that content grew at the bottom.
     let didAppendOrToggleWorking: Bool
-    /// True when rows left the tail without a new tail row replacing them (for
-    /// example a trailing reasoning-only work row was hidden), so the renderer
-    /// must not report bottom growth or mark unread content.
-    let didRemoveTail: Bool
 
     var isEmpty: Bool { rowIds.isEmpty }
 }
@@ -390,10 +386,9 @@ struct TranscriptDisplayBuilder {
 
         let lastMessageChanged = messageIds.last != lastMessageIds.last
         let lastMessageIsNew = messageIds.last.map { !lastMessageIds.contains($0) } ?? false
-        let didRemoveTail = hasBuiltOnce && (
-            (lastMessageChanged && !lastMessageIsNew)
-                || (currentRowIds.contains(.working) && !showsWorking)
-        )
+        // A change to an already-known (or absent) tail is a removal, not
+        // growth: only a brand-new tail message or a newly appearing working
+        // row may report a bottom append / unread marker.
         let didAppendOrToggleWorking = (lastMessageChanged && lastMessageIsNew)
             || (showsWorking && !currentRowIds.contains(.working))
 
@@ -422,8 +417,7 @@ struct TranscriptDisplayBuilder {
             changedRows: validChangedRows,
             isPrepend: isPrepend,
             isHeadTrim: isHeadTrim,
-            didAppendOrToggleWorking: didAppendOrToggleWorking,
-            didRemoveTail: didRemoveTail
+            didAppendOrToggleWorking: didAppendOrToggleWorking
         )
     }
 

@@ -1292,47 +1292,8 @@ fn html_block_start(content: &str, paragraph_open: bool) -> Option<HtmlBlockEnd>
 }
 
 fn html_block_type_1_to_5(after_lt: &str) -> Option<HtmlBlockEnd> {
-    for (tag, close) in [
-        ("pre", "</pre>"),
-        ("style", "</style>"),
-        ("script", "</script>"),
-        ("textarea", "</textarea>"),
-    ] {
-        let Some(prefix) = after_lt.get(..tag.len()) else {
-            continue;
-        };
-        if prefix.eq_ignore_ascii_case(tag) {
-            let tail = &after_lt[tag.len()..];
-            if tail.is_empty()
-                || tail.starts_with('>')
-                || tail
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_whitespace())
-            {
-                return Some(HtmlBlockEnd::Contains(close));
-            }
-        }
-    }
-    if after_lt.starts_with("!--") {
-        return Some(HtmlBlockEnd::Contains("-->"));
-    }
-    if after_lt.starts_with('?') {
-        return Some(HtmlBlockEnd::Contains("?>"));
-    }
-    if after_lt.starts_with("![CDATA[") {
-        return Some(HtmlBlockEnd::Contains("]]>"));
-    }
-    if let Some(rest) = after_lt.strip_prefix('!') {
-        if rest
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphabetic())
-        {
-            return Some(HtmlBlockEnd::Contains(">"));
-        }
-    }
-    None
+    details::raw_html_construct_after_lt(after_lt)
+        .map(|construct| HtmlBlockEnd::Contains(construct.end_marker()))
 }
 
 fn starts_html_block_type_6(after_lt: &str) -> bool {
