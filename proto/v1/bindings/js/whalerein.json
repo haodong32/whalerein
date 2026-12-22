@@ -949,6 +949,10 @@
                 "payload_reference": {
                   "type": "PayloadReference",
                   "id": 9
+                },
+                "catalog_changed": {
+                  "type": "bool",
+                  "id": 10
                 }
               }
             },

@@ -2483,8 +2483,18 @@ type EventEnvelope struct {
 	// `payload_reference` is set; the reference resolves to the same ciphertext
 	// under the same event identity and `nonce`.
 	PayloadReference *PayloadReference `protobuf:"bytes,9,opt,name=payload_reference,json=payloadReference,proto3" json:"payload_reference,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// True only on Host-authored `catalog_changed` Control events. Current
+	// readers route a Control event with this marker to catalog invalidation and
+	// must not inspect `trace_id` for routing. `trace_id` stays diagnostic-only;
+	// Hosts retain the stable value `catalog` for pre-marker clients that still
+	// special-case it. A pre-marker Host omits this field; readers tolerate the
+	// absence and treat the event as ordinary Control, never as catalog changed.
+	// Like `trace_id`, this is routing metadata outside the ciphertext seal and
+	// grants no authority; relays preserve it opaquely. Additive field: old
+	// readers ignore it.
+	CatalogChanged bool `protobuf:"varint,10,opt,name=catalog_changed,json=catalogChanged,proto3" json:"catalog_changed,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *EventEnvelope) Reset() {
@@ -2578,6 +2588,13 @@ func (x *EventEnvelope) GetPayloadReference() *PayloadReference {
 		return x.PayloadReference
 	}
 	return nil
+}
+
+func (x *EventEnvelope) GetCatalogChanged() bool {
+	if x != nil {
+		return x.CatalogChanged
+	}
+	return false
 }
 
 // Single canonical WebSocket transport envelope shared by Access, Core, Hub,
@@ -2925,7 +2942,7 @@ const file_envelope_proto_rawDesc = "" +
 	"\x1bsummary_observed_at_unix_ms\x18\b \x01(\x03R\x17summaryObservedAtUnixMs\x12#\n" +
 	"\rsummary_stale\x18\t \x01(\bR\fsummaryStale\"8\n" +
 	"\bHostList\x12,\n" +
-	"\x05hosts\x18\x01 \x03(\v2\x16.whalerein.v1.HostInfoR\x05hosts\"\xd4\x02\n" +
+	"\x05hosts\x18\x01 \x03(\v2\x16.whalerein.v1.HostInfoR\x05hosts\"\xfd\x02\n" +
 	"\rEventEnvelope\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x1b\n" +
 	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12\x1d\n" +
@@ -2938,7 +2955,9 @@ const file_envelope_proto_rawDesc = "" +
 	"\x12created_at_unix_ms\x18\x06 \x01(\x03R\x0fcreatedAtUnixMs\x12\x19\n" +
 	"\btrace_id\x18\a \x01(\tR\atraceId\x12#\n" +
 	"\rrelay_version\x18\b \x01(\rR\frelayVersion\x12K\n" +
-	"\x11payload_reference\x18\t \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x10payloadReference\"\xdd\x02\n" +
+	"\x11payload_reference\x18\t \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x10payloadReference\x12'\n" +
+	"\x0fcatalog_changed\x18\n" +
+	" \x01(\bR\x0ecatalogChanged\"\xdd\x02\n" +
 	"\aWsFrame\x12-\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x19.whalerein.v1.WsFrameTypeR\x04type\x12\x14\n" +
 	"\x05flags\x18\x02 \x01(\rR\x05flags\x12\x1d\n" +

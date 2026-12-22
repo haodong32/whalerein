@@ -903,9 +903,12 @@ async fn run_catalog_broadcaster(
                 nonce: frame.nonce,
                 ciphertext: frame.ciphertext,
                 created_at_unix_ms: created_at,
+                // Stable diagnostic value for pre-marker clients that still
+                // special-case it; current readers route by `catalog_changed`.
                 trace_id: "catalog".to_owned(),
                 relay_version: relay_version(),
                 payload_reference: None,
+                catalog_changed: true,
             };
             // The hint is a reliable event: a full outbox must recycle the
             // connection (so clients resynchronize) instead of silently

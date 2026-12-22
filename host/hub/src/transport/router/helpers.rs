@@ -761,6 +761,7 @@ pub(crate) async fn run_watch(
             trace_id: String::new(),
             relay_version: relay_version(),
             payload_reference: None,
+            catalog_changed: false,
         };
         let outbound = if live {
             Outbound::Live {

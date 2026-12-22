@@ -56,7 +56,9 @@ async fn collect_catalog(
         let wait = (deadline - now).min(Duration::from_millis(50));
         if let Ok(Some(outbound)) = tokio::time::timeout(wait, receiver.recv()).await {
             let envelope = take_envelope(outbound);
-            if envelope.trace_id == "catalog" {
+            // The explicit envelope marker is the only catalog selector;
+            // trace_id is diagnostic and is never inspected for routing.
+            if envelope.catalog_changed {
                 frames.push(envelope);
             }
         }
@@ -121,6 +123,14 @@ async fn catalog_change_reaches_capable_channels_only() {
     assert!(payload.update.is_none());
     let changed = payload.catalog_changed.expect("catalog payload variant");
     assert!(changed.version > 0, "version must advance");
+    assert!(
+        frames.iter().all(|envelope| envelope.catalog_changed),
+        "every catalog invalidation must carry the explicit marker: {frames:?}"
+    );
+    assert!(
+        frames.iter().all(|envelope| envelope.trace_id == "catalog"),
+        "Hosts keep the stable diagnostic trace for pre-marker clients: {frames:?}"
+    );
 }
 
 #[tokio::test]

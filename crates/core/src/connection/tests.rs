@@ -331,6 +331,91 @@ async fn observation_queue_reports_pressure_without_blocking_the_live_lane() {
 }
 
 #[tokio::test]
+async fn catalog_marker_routes_control_events_and_trace_id_is_diagnostic_only() {
+    use crate::security::channel::ChannelKeys;
+    use crate::security::{EventAad, SecureChannel};
+
+    let runtime = Arc::new(Runtime::new());
+    let channel = SecureChannel::from_keys(
+        ChannelKeys::from_split(([7u8; 32], [9u8; 32])),
+        "chan-1",
+        "host",
+        "device",
+    )
+    .expect("channel");
+    runtime.set_channel("host", channel.clone());
+    let (global, _) = broadcast::channel(8);
+    let (catalog_tx, mut catalog_rx) = broadcast::channel(8);
+    let connection =
+        HostConnection::start_with_catalog(input(Arc::clone(&runtime)), global, catalog_tx);
+    let (mut subscriber, _guard) = connection.subscribe();
+    let sealed = |marker: bool, trace_id: &str, version: u64, created_at: i64| {
+        let payload = whalerein_proto::EventPayload {
+            update: None,
+            watch_closed: None,
+            catalog_changed: Some(whalerein_proto::HostCatalogChanged { version }),
+        };
+        let aad = EventAad {
+            host_id: "host",
+            device_id: "device",
+            channel_id: channel.channel_id(),
+            created_at_unix_ms: created_at,
+        };
+        let frame = channel
+            .seal_event(&aad, &payload.encode_to_vec())
+            .expect("seal");
+        EventEnvelope {
+            host_id: "host".into(),
+            device_id: "device".into(),
+            channel_id: frame.channel_id,
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            created_at_unix_ms: created_at,
+            trace_id: trace_id.into(),
+            relay_version: crate::access::transport::RELAY_EPOCH_V6,
+            payload_reference: None,
+            catalog_changed: marker,
+        }
+    };
+
+    // The explicit marker classifies the event even when trace_id is an opaque
+    // diagnostic value; a catalog event never enters ordinary fan-out.
+    let marked = sealed(true, "trace-diagnostic-1", 7, 11);
+    connection.fan_out(DeliveryClass::Control, &marked);
+    assert_eq!(
+        catalog_rx
+            .try_recv()
+            .expect("marked Control event is catalog changed"),
+        ("host".to_owned(), 7)
+    );
+    assert!(subscriber.control.try_recv().is_err());
+
+    // A pre-marker Host event carrying the old trace_id magic is ordinary
+    // Control, not catalog changed: trace_id is never inspected for routing.
+    let legacy = sealed(false, "catalog", 8, 12);
+    connection.fan_out(DeliveryClass::Control, &legacy);
+    assert!(
+        catalog_rx.try_recv().is_err(),
+        "trace_id must not classify a catalog event"
+    );
+    let queued = subscriber
+        .control
+        .try_recv()
+        .expect("an unmarked Control event fans out normally");
+    assert_eq!(queued.envelope, legacy);
+
+    // The marker only classifies the Control delivery class. A live event that
+    // carries it remains live and never reaches catalog invalidation.
+    let live = sealed(true, "catalog", 9, 13);
+    connection.fan_out(DeliveryClass::Live, &live);
+    assert!(catalog_rx.try_recv().is_err());
+    assert_eq!(
+        subscriber.live.try_recv().expect("live event").envelope,
+        live
+    );
+}
+
+#[tokio::test]
 async fn a_route_hook_stop_still_clears_the_running_handle() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

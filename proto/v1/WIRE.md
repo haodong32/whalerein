@@ -79,7 +79,7 @@ diagnostic id.
 | `command_id` | client | Idempotency key for control commands. Empty for handshakes, queries and pairing. |
 | `payload_digest` | client | `SHA-256` of the complete command body. For a referenced body it equals `body_reference.sha256`. Empty otherwise. |
 | `channel_id` | client | Random secure-channel id, new for every handshake. |
-| `trace_id` | client | Diagnostic correlation only. Never business, never idempotency. The single reserved exception is `catalog` on Host-authored `catalog_changed` Control events (see Typed conversations). |
+| `trace_id` | client / Host | Diagnostic correlation only. Never business, never idempotency, never routing. Hosts use the stable value `catalog` on Host-authored `catalog_changed` Control events only as a pre-marker diagnostic value; current clients classify by `EventEnvelope.catalog_changed` (see Typed conversations). |
 | `object_id` | Access | Opaque temporary ciphertext identity, exactly 32 lowercase hexadecimal characters. Never authority. |
 | `owner_node_id` | Access | Opaque identity of the Access node that owns one ciphertext object. |
 | `part_id` | Host/client | Attachment occurrence or part identity bound at reservation. Empty for non-part purposes. |
@@ -1371,14 +1371,26 @@ a watch-scoped payload. There are no native type strings, data_json payloads or
 public integer event sequences.
 
 Transport compatibility: the current Host encoding carries a `catalog_changed`
-Control envelope with the exact `trace_id` `catalog` and no watch-scoped
-payload, and clients route a Control envelope with that exact trace id to the
-catalog broadcast rather than the ordinary fan-out path. `catalog` is therefore
-reserved for Host-authored `catalog_changed` events only; it is not diagnostic
-correlation and must not appear on other frames. Clients that advertise
-`ChannelHello.catalog_changed_events` must accept this reserved trace id. A
-future explicit envelope field may replace the convention, but the reserved
-value remains accepted for compatibility with existing Hosts.
+Control `EventEnvelope` with the explicit additive marker
+`EventEnvelope.catalog_changed=true` and no watch-scoped payload. Clients route
+`DeliveryClass::Control` plus that marker to the catalog broadcast rather than
+the ordinary fan-out path; they must not inspect `trace_id` for routing. The
+`HostCatalogChanged` payload inside the ciphertext still carries the `version`.
+`trace_id` is diagnostic correlation only (see Identifiers). Hosts retain the
+stable diagnostic value `trace_id="catalog"` on Host-authored `catalog_changed`
+events so pre-marker clients that still special-case it continue to receive
+catalog invalidations; an old client ignores the unknown additive field. A
+pre-marker Host omits the marker: a current client tolerates the absence and
+treats the event as ordinary Control, not catalog changed, and never falls back
+to `trace_id`. `ChannelHello.catalog_changed_events` still gates whether a Host
+sends catalog events at all; a client that advertises it must understand the
+marker and tolerate its absence. No `trace_id` value is reserved for routing;
+`catalog` on Host catalog events is a stable diagnostic value only. Like
+`trace_id`, the marker sits outside the ciphertext seal and grants no authority:
+Access relays it opaquely, Core uses it only for classification, and the
+catalog broadcast carries the `version` from the authenticated, decrypted
+`HostCatalogChanged` payload. A marked event whose sealed payload is not
+`catalog_changed` is dropped.
 
 `WatchSession.interests` is required and selects conversation, questions or
 both. An absent or empty selection is `invalid_argument`; there is no implicit

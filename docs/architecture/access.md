@@ -731,6 +731,18 @@ them.
 
 Conversation payloads remain opaque to Access. The typed v1 Harness contract changes Host/Core domain handling, not grant ownership or server session authority. Bulk data-plane admission waits within bounded count/byte/context limits; controls bypass bulk admission.
 
+Catalog invalidation follows the same opacity rule. A Host marks a
+`catalog_changed` Control `EventEnvelope` with `catalog_changed=true`, and Access
+relays that envelope byte-for-byte without interpreting the marker. Core
+classifies `DeliveryClass::Control` plus the marker and never inspects
+`trace_id` for routing. Hosts keep the stable diagnostic `trace_id="catalog"`
+on those events so pre-marker clients that still special-case it keep working;
+old readers ignore the additive field. A pre-marker Host omits the marker and a
+current client tolerates its absence as ordinary Control, not catalog changed.
+The wire contract owns the full compatibility row; Access still gates delivery
+on `ChannelHello.catalog_changed_events`, so an old or uninterested channel
+receives no catalog event at all.
+
 A valid epoch-6 HostReady re-establishes transport capability after an Access
 restart even when the Host stayed connected. Access answers it with one
 `REQUEST_KIND_ACCESS_READY` request carrying Access's own receive advertisement
