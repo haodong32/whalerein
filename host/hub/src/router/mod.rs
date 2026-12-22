@@ -2176,4 +2176,59 @@ mod answer_validation_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn applied_cold_first_page_computes_availability_once() {
+        use crate::synthetic::{session, InventoryMode, SyntheticInstanceSpec};
+        use crate::types::StoreKind;
+        use crate::SyntheticAdapter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        let authority = crate::AuthorityId::parse("cloud:acct:ws").unwrap();
+        hub.set_authority(authority.clone(), ServiceMode::Cloud)
+            .unwrap();
+        let idle = session("native-1", "One", true, true, None);
+        let mut spec =
+            SyntheticInstanceSpec::new("dsh-a", "DSH · web", "fp-a", StoreKind::Isolated)
+                .with_session(idle);
+        spec.inventory_mode = InventoryMode::Partial;
+        let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
+        hub.register_adapter(adapter.clone()).unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let attached = hub.attach(&source).await.unwrap();
+        hub.set_checked(&attached.public_id, true).unwrap();
+
+        let before_generation = hub.store().catalog_generation(authority.as_str()).unwrap();
+        let before = hub
+            .store()
+            .instance_by_public(authority.as_str(), &attached.public_id)
+            .unwrap()
+            .expect("attached row");
+        assert_eq!(before.availability, Availability::Online);
+        assert!(!hub.inventory_present(&attached.public_id).unwrap());
+
+        let refresh = hub
+            .refresh_inventory_first_page(&attached.public_id)
+            .await
+            .unwrap();
+        assert_eq!(refresh.reason, "partial");
+        assert!(!refresh.replaced_membership);
+        assert!(!refresh.complete);
+
+        let after = hub
+            .store()
+            .instance_by_public(authority.as_str(), &attached.public_id)
+            .unwrap()
+            .expect("row after refresh");
+        assert_eq!(after.availability, Availability::Online);
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        assert_eq!(visible.availability, Availability::Online);
+        assert_eq!(visible.sessions.len(), 1);
+        assert_eq!(
+            hub.store().catalog_generation(authority.as_str()).unwrap(),
+            before_generation,
+            "an already-online row must be written Online once, not Stale then Online"
+        );
+    }
 }

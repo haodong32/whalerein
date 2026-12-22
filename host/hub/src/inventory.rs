@@ -50,6 +50,22 @@ impl InventoryApply {
             reason,
         }
     }
+
+    /// Availability that this apply outcome proves for the instance.
+    ///
+    /// A complete replacement always proves reachability. A cold first page
+    /// proves it only when the page was actually applied: keeping that row
+    /// `Stale` would hide running/confirmation state from the active-first page
+    /// while backfill runs. Every other outcome, including rejected pages
+    /// (`stale-generation`, `unshared`), leaves the row `Stale` and must never
+    /// promote it.
+    pub fn observed_availability(self, cold_first_page: bool) -> Availability {
+        if self.replaced || (cold_first_page && self.applied) {
+            Availability::Online
+        } else {
+            Availability::Stale
+        }
+    }
 }
 
 /// Per-instance inventory service.
@@ -338,8 +354,11 @@ mod tests {
         let apply = inventory
             .apply_page(AUTHORITY, &instance, generation, &partial)
             .expect("apply");
+        assert!(apply.applied);
         assert!(!apply.replaced);
         assert_eq!(apply.reason, "partial");
+        assert_eq!(apply.observed_availability(false), Availability::Stale);
+        assert_eq!(apply.observed_availability(true), Availability::Online);
         let rows = inventory
             .visible_sessions(AUTHORITY, &instance)
             .expect("rows");
@@ -457,7 +476,9 @@ mod tests {
         let apply = inventory
             .apply_page(AUTHORITY, &unchecked, generation, &page)
             .expect("apply");
+        assert!(!apply.applied);
         assert_eq!(apply.reason, "unshared");
+        assert_eq!(apply.observed_availability(true), Availability::Stale);
         assert!(inventory
             .visible_sessions(AUTHORITY, &unchecked)
             .expect("rows")
@@ -480,8 +501,10 @@ mod tests {
                 &page,
             )
             .expect("apply");
+        assert!(!apply.applied);
         assert!(!apply.replaced);
         assert_eq!(apply.reason, "stale-generation");
+        assert_eq!(apply.observed_availability(true), Availability::Stale);
         assert!(inventory
             .visible_sessions(AUTHORITY, &instance)
             .expect("rows")

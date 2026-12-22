@@ -1186,28 +1186,14 @@ impl Hub {
             self.inventory
                 .apply_page(binding.authority.as_str(), &row, generation, &page)?
         };
-        let observed = if apply.replaced {
-            Availability::Online
-        } else {
-            Availability::Stale
-        };
+        // Compute availability once and write it once. A complete replacement,
+        // or an actually-applied cold first page, proves Online; a rejected
+        // page stays Stale and must never promote. The store write still fences
+        // on the applied generation, incarnation and checked=1, so an uncheck
+        // or recheck in flight cannot be promoted from a stale page.
+        let observed = apply.observed_availability(insert_first_page && !complete);
         self.store
             .set_inventory_state(binding.authority.as_str(), &row, observed)?;
-        if insert_first_page && !complete && apply.applied {
-            // One live page proves the Agent is reachable even though its
-            // membership is not complete yet. Keeping it `Stale` would hide
-            // running/confirmation state from the cold page while the backfill
-            // runs, contradicting the active-first page we just served. Only an
-            // actually-applied page at this row's generation may promote: a
-            // page rejected as stale-generation or unshared must not promote a
-            // concurrently re-checked row. `set_inventory_state` fences on the
-            // applied generation, incarnation and `checked=1`.
-            self.store.set_inventory_state(
-                binding.authority.as_str(),
-                &row,
-                Availability::Online,
-            )?;
-        }
         let visible_changed = before != self.session_list_for(&binding, instance).ok();
         if notify_catalog && visible_changed {
             self.notify_catalog_changed();
