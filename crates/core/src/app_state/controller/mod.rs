@@ -904,6 +904,11 @@ impl AppController {
             }
             AppAction::CloudRevokeAllSessions => self.cloud_revoke_session(None).await,
             AppAction::CloudDirectory => self.cloud_directory().await,
+            AppAction::CloudDevices => self.cloud_devices().await,
+            AppAction::CloudRevokeDevice { client_id } => {
+                self.cloud_revoke_device(&client_id).await
+            }
+            AppAction::CloudRemoveHost { host_id } => self.cloud_remove_host(&host_id).await,
             AppAction::ConnectCloud { host_id } => self.connect_cloud(&host_id).await,
             AppAction::LoadSessions { host_id } => self.load_sessions(&host_id).await,
             AppAction::LoadMoreSessions { host_id } => self.load_more_sessions(&host_id).await,

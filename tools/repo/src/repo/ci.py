@@ -287,19 +287,13 @@ def ios_changes(
 ) -> tuple[bool, bool, bool]:
     """Return ``(build, bindings, integration)`` for the iOS workflow event.
 
-    A pull request that touches the application or its CI lane runs the unit
-    plan. One that only touches the XCFramework inputs rebuilds the simulator
-    bindings: that is enough to catch a Rust, protocol or dependency break
-    without waiting for the full app plan. ``main``, the merge queue, nightly
-    and dispatch still ask for the whole matrix, which keeps the heavier plan
-    authoritative for every shared input.
+    Ordinary pull-request pushes skip heavy macOS native/bindings builds so
+    default PR CI stays fast on Linux (with the iOS architecture gate still
+    enforced). Heavy native verification runs on ``run-full-ci``, the merge
+    queue, ``main``, nightly, or manual dispatch.
     """
     if ios_light(event, action, label):
-        # Debug-only Swift cannot reach a Release configuration that does not
-        # compile, but only app-owned inputs can introduce that break.
-        if ios_build_selected(root, paths):
-            return True, False, False
-        return False, ios_bindings_selected(root, paths), False
+        return False, False, False
     if event in ("pull_request", "merge_group"):
         build = ios_build_selected(root, paths) or ios_bindings_selected(root, paths)
     elif event in ("workflow_dispatch", "schedule", "push"):

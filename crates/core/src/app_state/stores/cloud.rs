@@ -6,8 +6,8 @@
 
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
-    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot,
+    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
+    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -18,6 +18,7 @@ pub(crate) const SCOPE_SIGNOUT: &str = "signout";
 pub(crate) const SCOPE_SESSIONS: &str = "sessions";
 pub(crate) const SCOPE_REVOKE: &str = "revoke";
 pub(crate) const SCOPE_DIRECTORY: &str = "directory";
+pub(crate) const SCOPE_DEVICES: &str = "devices";
 pub(crate) const SCOPE_CONNECT: &str = "connect";
 
 /// Per-account Cloud reads that can never exist when signed out.
@@ -26,6 +27,9 @@ struct SignedInCloud {
     current_session_id: Option<String>,
     sessions: Vec<CloudAccountSessionInfo>,
     directory: Vec<CloudDirectoryHostEntry>,
+    devices: Vec<CloudClientDeviceInfo>,
+    device_limit: u32,
+    active_device_count: u32,
     connecting_host_id: Option<String>,
     last_connect: Option<CloudConnectOutcome>,
     last_revocation_state: Option<String>,
@@ -38,6 +42,9 @@ impl SignedInCloud {
             current_session_id: None,
             sessions: Vec::new(),
             directory: Vec::new(),
+            devices: Vec::new(),
+            device_limit: 0,
+            active_device_count: 0,
             connecting_host_id: None,
             last_connect: None,
             last_revocation_state: None,
@@ -128,6 +135,9 @@ impl CloudStore {
                 out.current_session_id = active.current_session_id.clone();
                 out.sessions = active.sessions.clone();
                 out.directory = active.directory.clone();
+                out.devices = active.devices.clone();
+                out.device_limit = active.device_limit;
+                out.active_device_count = active.active_device_count;
                 out.connecting_host_id = active.connecting_host_id.clone();
                 out.last_connect = active.last_connect.clone();
                 out.last_revocation_state = active.last_revocation_state.clone();
@@ -174,6 +184,9 @@ impl CloudStore {
                 current_session_id: snapshot.current_session_id,
                 sessions: snapshot.sessions,
                 directory: snapshot.directory,
+                devices: snapshot.devices,
+                device_limit: snapshot.device_limit,
+                active_device_count: snapshot.active_device_count,
                 connecting_host_id: snapshot.connecting_host_id,
                 last_connect: snapshot.last_connect,
                 last_revocation_state: snapshot.last_revocation_state,
@@ -467,6 +480,22 @@ impl CloudStore {
             // A confirmed sign-out has no account to read from. Ignore a
             // response that was already in flight when the account ended.
             CloudIdentity::SignedOut => {}
+        }
+    }
+
+    pub(crate) fn devices(
+        &mut self,
+        devices: Vec<CloudClientDeviceInfo>,
+        limit: u32,
+        active_count: u32,
+    ) {
+        self.loading = false;
+        self.error = None;
+        self.error_scope.clear();
+        if let CloudIdentity::SignedIn(active) = &mut self.identity {
+            active.devices = devices;
+            active.device_limit = limit;
+            active.active_device_count = active_count;
         }
     }
 

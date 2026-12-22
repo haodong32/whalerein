@@ -71,7 +71,9 @@ pub use crate::security::{MemorySecretStore, SecretError, SecretStore};
 pub use crate::session::SessionKey;
 #[cfg(test)]
 pub use config::default_data_dir;
-pub use core::cloud_pairing::{CloudRevocationOutcome, CloudRevocationState};
+pub use core::cloud_pairing::{
+    CloudClientDevice, CloudClientDirectory, CloudRevocationOutcome, CloudRevocationState,
+};
 #[cfg(test)]
 pub use core::CoreOptions;
 pub use core::{

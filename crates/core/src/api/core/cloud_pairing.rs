@@ -46,6 +46,38 @@ struct AuthorizePairing<'a> {
     operation_id: &'a str,
     device_id: &'a str,
     device_identity_key: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    device_name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    platform: &'a str,
+}
+
+fn default_client_platform() -> &'static str {
+    if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "cli"
+    }
+}
+
+fn default_client_device_name() -> String {
+    if cfg!(target_os = "ios") {
+        return "iPhone".to_owned();
+    }
+    if cfg!(target_os = "android") {
+        return "Android".to_owned();
+    }
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    "CLI".to_owned()
 }
 
 #[derive(Deserialize)]
@@ -76,6 +108,35 @@ pub enum CloudRevocationState {
 pub struct CloudRevocationOutcome {
     pub operation_id: String,
     pub state: CloudRevocationState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudClientDevice {
+    pub client_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+    #[serde(default)]
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudClientDirectory {
+    #[serde(default)]
+    pub clients: Vec<CloudClientDevice>,
+    #[serde(default)]
+    pub limit: u32,
+    #[serde(default)]
+    pub active_count: u32,
 }
 
 impl Core {
@@ -433,6 +494,97 @@ impl Core {
         Ok(outcome)
     }
 
+    /// List registered client devices in the signed-in Cloud workspace.
+    pub async fn cloud_devices(&self) -> CoreResult<CloudClientDirectory> {
+        self.require_cloud_account()?;
+        let client = self.account_client(false).await?;
+        let mut directory: CloudClientDirectory = client.get_scoped(&["clients"]).await?;
+        let current_device_id = self.current_local_device_id();
+        for device in &mut directory.clients {
+            device.is_current = current_device_id.as_deref() == Some(device.client_id.as_str());
+        }
+        Ok(directory)
+    }
+
+    /// Revoke one client device in the signed-in Cloud workspace to free its quota slot.
+    pub async fn revoke_cloud_device(&self, client_id: &str) -> CoreResult<CloudRevocationOutcome> {
+        if validate_id(IdKind::Device, client_id).is_err() {
+            return Err(CoreError::InvalidInput(
+                "Device identity is not routable".into(),
+            ));
+        }
+        self.require_cloud_account()?;
+        let client = self.account_client(false).await?;
+        self.revoke_cloud_device_with(&client, client_id).await
+    }
+
+    pub(super) async fn revoke_cloud_device_with(
+        &self,
+        client: &AccountClient,
+        client_id: &str,
+    ) -> CoreResult<CloudRevocationOutcome> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Revoke<'a> {
+            operation_id: &'a str,
+        }
+        let operation_id = Self::new_command_id();
+        let outcome: CloudRevocationOutcome = client
+            .post_scoped(
+                &["clients", client_id, "revoke"],
+                &Revoke {
+                    operation_id: &operation_id,
+                },
+            )
+            .await?;
+        if self.current_local_device_id().as_deref() == Some(client_id) {
+            let _ = self.forget_local_device();
+        }
+        Ok(outcome)
+    }
+
+    /// Request removal of a computer from the signed-in Cloud workspace.
+    pub async fn remove_cloud_host(&self, host_id: &str) -> CoreResult<String> {
+        if validate_id(IdKind::Host, host_id).is_err() {
+            return Err(CoreError::InvalidInput(
+                "Host identity is not routable".into(),
+            ));
+        }
+        self.require_cloud_account()?;
+        let client = self.account_client(false).await?;
+        #[derive(Serialize)]
+        struct Empty {}
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RemovalResponse {
+            state: String,
+        }
+        let response: RemovalResponse = client
+            .post_scoped(&["hosts", host_id, "removal"], &Empty {})
+            .await?;
+        let _ = self
+            .runtime
+            .set_state(host_id, ConnectionState::Disconnected);
+        Ok(response.state)
+    }
+
+    pub(super) fn current_local_device_id(&self) -> Option<String> {
+        if let Some(identity) = self.identity.lock().expect("identity mutex").as_ref() {
+            return Some(identity.device_id.clone());
+        }
+        if let Some(config) = self.current_config() {
+            if !config.device_id.is_empty() {
+                return Some(config.device_id);
+            }
+        }
+        crate::security::device::load_existing_device_id(
+            &self.options.secrets,
+            &self.options.data_dir,
+        )
+        .ok()
+        .flatten()
+    }
+
     pub(super) fn local_cloud_revocation_state(&self) -> CoreResult<Option<&'static str>> {
         if self
             .instance
@@ -642,6 +794,7 @@ impl Core {
         if operation.session_id.as_deref() != Some(region.id.as_str()) {
             return Err(CoreError::AuthenticationRequired);
         }
+        let device_name = default_client_device_name();
         let authorization: AuthorizedPairing = match client
             .post_scoped_for_session(
                 &["hosts", &operation.host, "pairing"],
@@ -649,6 +802,8 @@ impl Core {
                     operation_id: &operation.id,
                     device_id: &operation.device,
                     device_identity_key: URL_SAFE_NO_PAD.encode(&operation.device_public_key),
+                    device_name: &device_name,
+                    platform: default_client_platform(),
                 },
                 operation.session_id.as_deref(),
             )
@@ -666,6 +821,7 @@ impl Core {
                                 | CoreError::NotFound(_)
                                 | CoreError::InvalidInput(_)
                                 | CoreError::Conflict(_)
+                                | CoreError::DeviceQuotaExceeded
                         )
                 {
                     // An explicit denial before any regional request cannot have

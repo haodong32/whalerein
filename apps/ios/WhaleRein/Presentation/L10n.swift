@@ -179,6 +179,12 @@ enum L10nKey: String, CaseIterable, Sendable {
     case cloudSignedInAs = "cloud.signedInAs"
     case cloudAccountLabel = "cloud.accountLabel"
     case cloudRefresh = "cloud.refresh"
+    case cloudManageDevices = "cloud.manageDevices"
+    case cloudDevicesTitle = "cloud.devices.title"
+    case cloudDevicesCurrent = "cloud.devices.current"
+    case cloudDevicesEmpty = "cloud.devices.empty"
+    case cloudDeviceRemove = "cloud.devices.remove"
+    case cloudHostRemove = "cloud.hostRemove"
     case cloudSettingsTitle = "cloud.settingsTitle"
     case cloudSignedOut = "cloud.signedOut"
     case settingsTitle = "settings.title"
@@ -221,6 +227,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case errorUnauthorized = "error.unauthorized"
     case errorHostOffline = "error.hostOffline"
     case errorQuotaExhausted = "error.quotaExhausted"
+    case errorDeviceQuotaExceeded = "error.deviceQuotaExceeded"
     case errorUnavailable = "error.unavailable"
     case errorConflict = "error.conflict"
     case errorTimeout = "error.timeout"
@@ -676,6 +683,12 @@ enum L10n {
     static let cloudSignedInAs = L10nKey.cloudSignedInAs
     static let cloudAccountLabel = L10nKey.cloudAccountLabel
     static let cloudRefresh = L10nKey.cloudRefresh
+    static let cloudManageDevices = L10nKey.cloudManageDevices
+    static let cloudDevicesTitle = L10nKey.cloudDevicesTitle
+    static let cloudDevicesCurrent = L10nKey.cloudDevicesCurrent
+    static let cloudDevicesEmpty = L10nKey.cloudDevicesEmpty
+    static let cloudDeviceRemove = L10nKey.cloudDeviceRemove
+    static let cloudHostRemove = L10nKey.cloudHostRemove
     static let cloudSettingsTitle = L10nKey.cloudSettingsTitle
     static let cloudSignedOut = L10nKey.cloudSignedOut
     static let settingsTitle = L10nKey.settingsTitle
@@ -692,6 +705,7 @@ enum L10n {
     static let errorRevoked = L10nKey.errorRevoked
     static let errorHostOffline = L10nKey.errorHostOffline
     static let errorQuotaExhausted = L10nKey.errorQuotaExhausted
+    static let errorDeviceQuotaExceeded = L10nKey.errorDeviceQuotaExceeded
     static let errorUnavailable = L10nKey.errorUnavailable
     static let errorConflict = L10nKey.errorConflict
     static let errorTimeout = L10nKey.errorTimeout

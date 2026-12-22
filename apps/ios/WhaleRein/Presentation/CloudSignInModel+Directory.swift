@@ -152,6 +152,108 @@ extension CloudSignInModel {
                 endAuthorizedSession()
             } else {
                 apply(.connectFailed(code))
+                if code == .deviceQuotaExceeded {
+                    pendingConnectHostAfterDeviceRemoval = host
+                    isPresentingDevicesSheet = true
+                    Task { await loadDevices() }
+                }
+            }
+        }
+    }
+
+    func resetDeviceManagementState() {
+        devices = []
+        deviceLimit = 0
+        activeDeviceCount = 0
+        isLoadingDevices = false
+        revokingDeviceId = nil
+        devicesErrorCode = nil
+        isPresentingDevicesSheet = false
+        pendingConnectHostAfterDeviceRemoval = nil
+        removingHostId = nil
+    }
+
+    func openDevicesSheet() {
+        guard case .signedIn = phase, !isSigningOut else { return }
+        isPresentingDevicesSheet = true
+        Task { await loadDevices() }
+    }
+
+    func loadDevices() async {
+        guard case .signedIn(let account) = phase, !isSigningOut else { return }
+        let epoch = connectionEpoch
+        isLoadingDevices = true
+        devicesErrorCode = nil
+        defer { isLoadingDevices = false }
+        do {
+            let directory = try await service.cloudDevices()
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            devices = directory.devices
+            deviceLimit = directory.limit
+            activeDeviceCount = directory.activeCount
+        } catch {
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            let code = Self.code(for: error)
+            if Self.isAuthorizationFailure(code) {
+                isPresentingDevicesSheet = false
+                endAuthorizedSession()
+            } else {
+                devicesErrorCode = code
+            }
+        }
+    }
+
+    func revokeDevice(_ device: CloudClientDevice) async {
+        guard case .signedIn(let account) = phase, !isSigningOut else { return }
+        guard revokingDeviceId == nil else { return }
+        let epoch = connectionEpoch
+        revokingDeviceId = device.clientId
+        devicesErrorCode = nil
+        defer { revokingDeviceId = nil }
+        do {
+            try await service.revokeCloudDevice(clientId: device.clientId)
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            let directory = try await service.cloudDevices()
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            devices = directory.devices
+            deviceLimit = directory.limit
+            activeDeviceCount = directory.activeCount
+            if let pendingHost = pendingConnectHostAfterDeviceRemoval,
+               deviceLimit == 0 || activeDeviceCount < deviceLimit
+            {
+                pendingConnectHostAfterDeviceRemoval = nil
+                isPresentingDevicesSheet = false
+                await connect(pendingHost)
+            }
+        } catch {
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            let code = Self.code(for: error)
+            if Self.isAuthorizationFailure(code) {
+                isPresentingDevicesSheet = false
+                endAuthorizedSession()
+            } else {
+                devicesErrorCode = code
+            }
+        }
+    }
+
+    func removeHost(_ host: CloudDirectoryHost) async {
+        guard case .signedIn(let account) = phase, !isSigningOut else { return }
+        guard removingHostId == nil else { return }
+        let epoch = connectionEpoch
+        removingHostId = host.hostId
+        defer { removingHostId = nil }
+        do {
+            try await service.removeCloudHost(hostId: host.hostId)
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            await loadDirectory(allowAutoRoute: false)
+        } catch {
+            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            let code = Self.code(for: error)
+            if Self.isAuthorizationFailure(code) {
+                endAuthorizedSession()
+            } else {
+                apply(.errorRaised(code))
             }
         }
     }

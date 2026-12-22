@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -136,5 +137,66 @@ func TestLocalRemovalTombstoneFencesBootstrapAfterEviction(t *testing.T) {
 	}
 	if _, err := s.Enrollment(ctx, host); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delayed bootstrap recreated evicted enrollment: %v", err)
+	}
+}
+
+func TestDisableEnrollmentWithTargetDeletesOrphanedDeviceCredentialsInSQLite(t *testing.T) {
+	s, db := storetest.NewSQLite(t)
+	pool, err := sql.Open("sqlite", db.SQLitePath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const host, otherHost, orphanDevice, sharedDevice = "host-remove-sql", "host-other-sql", "dev-orphan", "dev-shared"
+
+	enroll := bootstrapRecoveryOperation("op-remove-sql-enroll", "auth-remove-sql", host, "1")
+	if _, admitted, err := s.AdmitOperation(ctx, enroll); err != nil || !admitted {
+		t.Fatalf("admit enroll = admitted=%v err=%v", admitted, err)
+	}
+	if _, _, err := s.BootstrapHostCredential(ctx, enroll,
+		bootstrapEnrollment(host, "op-remove-sql-orig", "1", 9)); err != nil {
+		t.Fatalf("bootstrap host: %v", err)
+	}
+
+	if _, err := pool.ExecContext(ctx, `INSERT INTO hosts(host_id, created_at) VALUES (?1, ?2)`, otherHost, now); err != nil {
+		t.Fatalf("insert other host: %v", err)
+	}
+	for _, dev := range []string{orphanDevice, sharedDevice} {
+		if _, err := pool.ExecContext(ctx, `INSERT INTO devices(device_id, public_key_fingerprint, created_at) VALUES (?1, ?2, ?3)`, dev, "fp-"+dev, now); err != nil {
+			t.Fatalf("insert device %s: %v", dev, err)
+		}
+		if _, err := pool.ExecContext(ctx, `INSERT INTO device_credentials(auth_hash, device_id, created_at) VALUES (?1, ?2, ?3)`, []byte("hash-"+dev), dev, now); err != nil {
+			t.Fatalf("insert credential %s: %v", dev, err)
+		}
+		if _, err := pool.ExecContext(ctx, `INSERT INTO grants(host_id, device_id, created_at) VALUES (?1, ?2, ?3)`, host, dev, now); err != nil {
+			t.Fatalf("insert grant %s: %v", dev, err)
+		}
+	}
+	if _, err := pool.ExecContext(ctx, `INSERT INTO grants(host_id, device_id, created_at) VALUES (?1, ?2, ?3)`, otherHost, sharedDevice, now); err != nil {
+		t.Fatalf("insert other grant: %v", err)
+	}
+
+	target := &store.RemovalTarget{
+		WorkspaceID: "workspace", EnrollmentOperationID: "op-remove-sql-orig", EnrollmentRevision: "1",
+	}
+	disabled, err := s.DisableEnrollmentWithTarget(ctx, host, "rm-op-sql", target, now)
+	if err != nil {
+		t.Fatalf("DisableEnrollmentWithTarget failed in SQLite: %v", err)
+	}
+	if len(disabled.Revocations) != 2 {
+		t.Fatalf("revocations = %v, want 2 devices", disabled.Revocations)
+	}
+
+	var orphanCount, sharedCount int
+	if err := pool.QueryRowContext(ctx, `SELECT count(*) FROM device_credentials WHERE device_id = ?1`, orphanDevice).Scan(&orphanCount); err != nil {
+		t.Fatalf("count orphan credential: %v", err)
+	}
+	if err := pool.QueryRowContext(ctx, `SELECT count(*) FROM device_credentials WHERE device_id = ?1`, sharedDevice).Scan(&sharedCount); err != nil {
+		t.Fatalf("count shared credential: %v", err)
+	}
+	if orphanCount != 0 || sharedCount != 1 {
+		t.Fatalf("credentials after removal: orphan=%d shared=%d, want 0 and 1", orphanCount, sharedCount)
 	}
 }

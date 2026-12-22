@@ -7,6 +7,7 @@ struct CloudDirectoryHostRow: View {
     let cloud: CloudSignInModel
     let host: CloudDirectoryHost
     let hostIdLabel: String
+    var showDisambiguator: Bool = false
     let appState: AppStateBridge?
     @State private var showsHostID = false
 
@@ -27,6 +28,14 @@ struct CloudDirectoryHostRow: View {
                 showsHostID = true
             } label: {
                 Label(L10n.cloudHostID.key, systemImage: "info.circle")
+            }
+            if !isOnline {
+                Button(role: .destructive) {
+                    Task { await cloud.removeHost(host) }
+                } label: {
+                    Label(L10n.cloudHostRemove.key, systemImage: "trash")
+                }
+                .disabled(cloud.removingHostId != nil)
             }
         }
         .accessibilityElement(children: .contain)
@@ -69,6 +78,12 @@ struct CloudDirectoryHostRow: View {
                     Text(stateKey.key)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if showDisambiguator && !host.displayName.isEmpty {
+                        Text(verbatim: "· \(hostIdLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 }
             }
             Spacer(minLength: 8)

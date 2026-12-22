@@ -20,6 +20,8 @@ extension L10nKey {
             return .errorHostOffline
         case .quotaExhausted:
             return .errorQuotaExhausted
+        case .deviceQuotaExceeded:
+            return .errorDeviceQuotaExceeded
         case .unavailable:
             return .errorUnavailable
         case .conflict, .staleApproval:

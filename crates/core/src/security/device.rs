@@ -46,6 +46,23 @@ pub(crate) fn existing_device_id(
     }
 }
 
+/// Read the persisted device identifier for this profile without creating one.
+pub fn load_existing_device_id(
+    secrets: &Arc<dyn SecretStore>,
+    profile: &Path,
+) -> Result<Option<String>, SecurityError> {
+    let slot = storage_key(profile)?;
+    let Some(bytes) = secrets.load(&slot)? else {
+        return Ok(None);
+    };
+    let stored: StoredIdentity =
+        serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| SecurityError::InvalidKey)?;
+    if stored.device_id.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(stored.device_id.clone()))
+}
+
 pub fn load_or_create(
     secrets: &Arc<dyn SecretStore>,
     profile: &Path,

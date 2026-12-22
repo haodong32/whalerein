@@ -76,6 +76,17 @@ final class CloudSignInModel {
         signOutErrorCode.map { L10nKey.errorKey(for: $0) }
     }
 
+    /// Registered client devices in the signed-in Cloud workspace.
+    var devices: [CloudClientDevice] = []
+    var deviceLimit: UInt32 = 0
+    var activeDeviceCount: UInt32 = 0
+    var isLoadingDevices = false
+    var revokingDeviceId: String?
+    var devicesErrorCode: AppErrorCode?
+    var isPresentingDevicesSheet = false
+    var pendingConnectHostAfterDeviceRemoval: CloudDirectoryHost?
+    var removingHostId: String?
+
     init(
         service: any CloudAccountService,
         fence: CloudSignInFence,
@@ -191,6 +202,7 @@ final class CloudSignInModel {
         hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
         activeCallbackState = nil
+        resetDeviceManagementState()
         beginConnectionEpoch()
         let epoch = connectionEpoch
         apply(.signInStarted)
@@ -343,6 +355,7 @@ final class CloudSignInModel {
         hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
         activeCallbackState = nil
+        resetDeviceManagementState()
         beginConnectionEpoch()
         apply(.signedOutLocally(pending: pending))
     }
@@ -366,6 +379,7 @@ final class CloudSignInModel {
             else { return }
             hasAttemptedAutoRoute = false
             autoConnectingHostName = nil
+            resetDeviceManagementState()
             apply(.signedOut(pending: !complete))
             signOutErrorCode = nil
             onSignedOut?()

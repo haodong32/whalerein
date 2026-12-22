@@ -907,6 +907,102 @@ impl AppController {
         Ok(())
     }
 
+    pub(super) async fn cloud_devices(&self) -> AppResult<()> {
+        let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
+            if state.shell.cloud_account_key().is_none() {
+                return Err(AppError::new(ErrorCode::Unauthorized));
+            }
+            Ok(state.scope(AccountScope::SignedIn))
+        })?;
+        match self.shared.backend.cloud_devices().await {
+            Ok((devices, limit, active_count)) => {
+                self.shared.commit(&token, |state| {
+                    state.mutate_cloud(|cloud| cloud.devices(devices, limit, active_count));
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.commit(&token, |state| {
+                    state.mutate_cloud(|cloud| {
+                        cloud.fail(
+                            crate::app_state::stores::cloud::SCOPE_DEVICES,
+                            error.clone(),
+                        )
+                    });
+                });
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_revoke_device(&self, client_id: &str) -> AppResult<()> {
+        if whalerein_proto::validate_id(whalerein_proto::IdKind::Device, client_id).is_err() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
+            if state.shell.cloud_account_key().is_none() {
+                return Err(AppError::new(ErrorCode::Unauthorized));
+            }
+            Ok(state.scope(AccountScope::SignedIn))
+        })?;
+        if let Err(error) = self.shared.backend.revoke_cloud_device(client_id).await {
+            let error = AppError::from(error);
+            self.shared.commit(&token, |state| {
+                state.mutate_cloud(|cloud| {
+                    cloud.fail(
+                        crate::app_state::stores::cloud::SCOPE_DEVICES,
+                        error.clone(),
+                    )
+                });
+            });
+            return Err(error);
+        }
+        if let Ok((devices, limit, active_count)) = self.shared.backend.cloud_devices().await {
+            self.shared.commit(&token, |state| {
+                state.mutate_cloud(|cloud| cloud.devices(devices, limit, active_count));
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cloud_remove_host(&self, host_id: &str) -> AppResult<()> {
+        if whalerein_proto::validate_id(whalerein_proto::IdKind::Host, host_id).is_err() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let token = self.shared.mutate_mut(|state| -> AppResult<ScopeToken> {
+            if state.shell.cloud_account_key().is_none() {
+                return Err(AppError::new(ErrorCode::Unauthorized));
+            }
+            Ok(state.scope(AccountScope::SignedIn))
+        })?;
+        if let Err(error) = self.shared.backend.remove_cloud_host(host_id).await {
+            let error = AppError::from(error);
+            self.shared.commit(&token, |state| {
+                state.mutate_cloud(|cloud| {
+                    cloud.fail(
+                        crate::app_state::stores::cloud::SCOPE_DIRECTORY,
+                        error.clone(),
+                    )
+                });
+            });
+            return Err(error);
+        }
+        let read_token = self
+            .shared
+            .mutate_mut(|state| state.mutate_cloud(|cloud| cloud.fence_directory_read()));
+        if let Ok(hosts) = self.shared.backend.cloud_directory().await {
+            self.shared.commit(&token, |state| {
+                state.mutate_cloud(|cloud| {
+                    if cloud.directory_read_applies(read_token) {
+                        cloud.directory(hosts);
+                    }
+                });
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_cloud_failure(&self, scope: &str, error: AppError) {
         self.shared.update(|state| {
             state.mutate_cloud(|cloud| cloud.fail(scope, error));

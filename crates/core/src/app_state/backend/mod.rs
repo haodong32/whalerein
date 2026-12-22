@@ -22,8 +22,8 @@ use crate::history::HistoryPage;
 
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
-    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
+    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
+    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
 };
 
 mod live;
@@ -558,6 +558,18 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// The account's Cloud computer directory.
     fn cloud_directory(&self) -> BoxFuture<'_, CoreResult<Vec<CloudDirectoryHostEntry>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Registered client devices in the signed-in Cloud workspace.
+    fn cloud_devices(&self) -> BoxFuture<'_, CoreResult<(Vec<CloudClientDeviceInfo>, u32, u32)>> {
+        Box::pin(async { Ok((Vec::new(), 0, 0)) })
+    }
+    /// Revoke one registered client device in the signed-in Cloud workspace.
+    fn revoke_cloud_device(&self, _client_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+        Box::pin(async { Ok("revoked".to_owned()) })
+    }
+    /// Request removal of a computer from the signed-in Cloud workspace.
+    fn remove_cloud_host(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+        Box::pin(async { Ok("removing".to_owned()) })
     }
     /// Connect one explicitly selected eligible Cloud computer.
     fn connect_cloud(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {

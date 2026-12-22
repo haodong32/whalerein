@@ -71,7 +71,7 @@ async fn scoped_device_rejections_keep_stable_client_outcomes() {
         ("authorization_expired", "authorization_expired"),
         ("intent_conflict", "conflict"),
         ("host_ineligible", "conflict"),
-        ("device_quota_exceeded", "conflict"),
+        ("device_quota_exceeded", "device_quota_exceeded"),
         ("missing", "not_found"),
         ("invalid", "invalid_argument"),
         ("forbidden", "unauthorized"),

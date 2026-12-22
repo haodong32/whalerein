@@ -180,6 +180,38 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         )
     }
 
+    func cloudDevices() async throws -> CloudDeviceDirectory {
+        try await dispatchMapped(.cloudDevices)
+        refresh(.shell)
+        let cloud = shell?.cloud
+        let devices = (cloud?.devices ?? []).map { entry in
+            CloudClientDevice(
+                clientId: entry.clientId,
+                deviceName: entry.deviceName,
+                platform: entry.platform,
+                state: entry.state,
+                createdAt: entry.createdAt,
+                lastSeenAt: entry.lastSeenAt,
+                isCurrent: entry.isCurrent
+            )
+        }
+        return CloudDeviceDirectory(
+            devices: devices,
+            limit: cloud?.deviceLimit ?? 0,
+            activeCount: cloud?.activeDeviceCount ?? 0
+        )
+    }
+
+    func revokeCloudDevice(clientId: String) async throws {
+        try await dispatchMapped(.cloudRevokeDevice(clientId: clientId))
+        refresh(.shell)
+    }
+
+    func removeCloudHost(hostId: String) async throws {
+        try await dispatchMapped(.cloudRemoveHost(hostId: hostId))
+        refresh(.shell)
+    }
+
     // MARK: - Helpers
 
     private func dispatchMapped(_ action: AppAction) async throws {

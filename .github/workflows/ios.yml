@@ -1,10 +1,9 @@
 name: iOS
 
-# Every PR revision reports the required iOS gate. A PR that touches iOS
-# sources runs the unit plan, which also compiles the Release configuration for
-# the surface scan; one that only touches the XCFramework inputs rebuilds the
-# simulator bindings instead. The UI shards and the iOS 18 unit job run on the
-# run-full-ci label event, main, merge queue, nightly or dispatch.
+# Every PR revision reports the required iOS gate via the fast Linux
+# architecture check. Heavy macOS native verification (unit, UI shards,
+# Release surface scan) runs on the run-full-ci label event, main, merge queue,
+# nightly or dispatch so ordinary PR pushes stay under ~3 minutes.
 #
 # `tools/repo` pins the image, Xcode and simulator runtime of the native
 # matrix. The bindings job mirrors the primary lane, and a test keeps the two in

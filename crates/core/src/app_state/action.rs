@@ -78,6 +78,12 @@ pub enum AppAction {
     CloudRevokeAllSessions,
     /// Read the account's Cloud computer directory.
     CloudDirectory,
+    /// List registered client devices in the signed-in Cloud workspace.
+    CloudDevices,
+    /// Revoke one registered client device in the signed-in Cloud workspace.
+    CloudRevokeDevice { client_id: String },
+    /// Request removal of a computer from the signed-in Cloud workspace.
+    CloudRemoveHost { host_id: String },
     /// Connect one explicitly selected eligible Cloud computer.
     ConnectCloud { host_id: String },
 

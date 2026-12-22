@@ -43,10 +43,17 @@ impl Core {
     }
 
     /// End this App session. A false result means remote sign-out is pending.
+    ///
+    /// When online, also revokes this Cloud installation's `cloud_clients` slot
+    /// and clears its local device identity so signing out and back in never
+    /// leaks workspace device quota.
     pub async fn logout(&self) -> CoreResult<bool> {
         let expected = self.cloud_session_id().ok().flatten();
         match self.account_client(false).await {
             Ok(client) => {
+                if let Some(device_id) = self.current_local_device_id() {
+                    let _ = self.revoke_cloud_device_with(&client, &device_id).await;
+                }
                 let complete = client.logout().await?;
                 self.node_probe.reset();
                 self.runtime
