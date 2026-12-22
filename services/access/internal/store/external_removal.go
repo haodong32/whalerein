@@ -161,11 +161,11 @@ func (s *Store) DisableEnrollmentWithTarget(
 			// A device with no live grant must not keep a usable transport
 			// credential, matching the ordinary revoke path.
 			if _, err := tx.Exec(ctx, `
-				DELETE FROM device_credentials dc
-				WHERE dc.device_id IN (SELECT value FROM json_each(?1))
+				DELETE FROM device_credentials
+				WHERE device_id IN (SELECT value FROM json_each(?1))
 				  AND NOT EXISTS (
 					SELECT 1 FROM grants g
-					WHERE g.device_id = dc.device_id AND g.revoked_at IS NULL)`, jsonList(deviceIDs)); err != nil {
+					WHERE g.device_id = device_credentials.device_id AND g.revoked_at IS NULL)`, jsonList(deviceIDs)); err != nil {
 				return DisabledEnrollment{}, fmt.Errorf("delete disabled host credentials: %w", err)
 			}
 		}

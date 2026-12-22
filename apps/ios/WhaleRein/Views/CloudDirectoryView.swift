@@ -30,6 +30,12 @@ struct CloudDirectoryView: View {
                     Menu {
                         Text(verbatim: account.email)
                         Divider()
+                        Button {
+                            cloud.openDevicesSheet()
+                        } label: {
+                            Label(L10n.cloudManageDevices.key, systemImage: "iphone.and.arrow.forward")
+                        }
+                        .accessibilityIdentifier("cloud.manageDevices")
                         Button(role: .destructive) {
                             Task { await cloud.signOut() }
                         } label: {
@@ -42,6 +48,19 @@ struct CloudDirectoryView: View {
                     .accessibilityLabel(Text(account.email))
                     .accessibilityIdentifier("cloud.account")
                 }
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { cloud.isPresentingDevicesSheet },
+                    set: { presented in
+                        cloud.isPresentingDevicesSheet = presented
+                        if !presented {
+                            cloud.pendingConnectHostAfterDeviceRemoval = nil
+                        }
+                    }
+                )
+            ) {
+                CloudDevicesSheet(cloud: cloud)
             }
     }
 
@@ -131,6 +150,13 @@ struct CloudDirectoryView: View {
         let shortIdCounts = hosts.reduce(into: [String: Int]()) { counts, host in
             counts[host.shortHostId, default: 0] += 1
         }
+        let duplicateNames = Set(
+            hosts.reduce(into: [String: Int]()) { counts, host in
+                counts[host.displayName, default: 0] += 1
+            }
+            .filter { $0.value > 1 }
+            .keys
+        )
         let onlineHosts = hosts.filter(CloudSignInModel.isHostOnline)
         let offlineHosts = hosts.filter { !CloudSignInModel.isHostOnline($0) }
 
@@ -146,10 +172,19 @@ struct CloudDirectoryView: View {
 
             if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
                 Section {
-                    Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("cloud.error")
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("cloud.error")
+                        if cloud.errorCode == .deviceQuotaExceeded {
+                            Button(L10n.cloudManageDevices.key) {
+                                cloud.openDevicesSheet()
+                            }
+                            .font(.footnote.weight(.medium))
+                            .accessibilityIdentifier("cloud.error.manageDevices")
+                        }
+                    }
                 }
             }
 
@@ -161,6 +196,7 @@ struct CloudDirectoryView: View {
                             cloud: cloud,
                             host: host,
                             hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
+                            showDisambiguator: duplicateNames.contains(host.displayName),
                             appState: appState
                         )
                     }
@@ -174,8 +210,17 @@ struct CloudDirectoryView: View {
                             cloud: cloud,
                             host: host,
                             hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
+                            showDisambiguator: duplicateNames.contains(host.displayName),
                             appState: appState
                         )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                Task { await cloud.removeHost(host) }
+                            } label: {
+                                Label(L10n.cloudHostRemove.key, systemImage: "trash")
+                            }
+                            .disabled(cloud.removingHostId != nil)
+                        }
                     }
                 }
             }

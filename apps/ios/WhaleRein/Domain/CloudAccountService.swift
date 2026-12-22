@@ -90,6 +90,40 @@ struct CloudConnectResult: Equatable, Sendable {
     let fingerprint: String
 }
 
+/// One registered client device in the signed-in Cloud workspace.
+struct CloudClientDevice: Identifiable, Equatable, Sendable {
+    let clientId: String
+    let deviceName: String
+    let platform: String
+    let state: String
+    let createdAt: String
+    let lastSeenAt: String
+    let isCurrent: Bool
+
+    var id: String { clientId }
+
+    var isActive: Bool { state == "active" }
+
+    var displayLabel: String {
+        if !deviceName.isEmpty {
+            return deviceName
+        }
+        switch platform {
+        case "ios": return "iOS"
+        case "android": return "Android"
+        case "cli": return "CLI"
+        default: return String(clientId.suffix(8))
+        }
+    }
+}
+
+/// Snapshot of registered client devices and quota usage for the workspace.
+struct CloudDeviceDirectory: Equatable, Sendable {
+    let devices: [CloudClientDevice]
+    let limit: UInt32
+    let activeCount: UInt32
+}
+
 /// Cloud account operations, implemented by `AppStateBridge` over Rust Core.
 @MainActor
 protocol CloudAccountService: AnyObject {
@@ -103,4 +137,18 @@ protocol CloudAccountService: AnyObject {
 
     func cloudHosts() async throws -> [CloudDirectoryHost]
     func connectCloud(hostId: String) async throws -> CloudConnectResult
+
+    func cloudDevices() async throws -> CloudDeviceDirectory
+    func revokeCloudDevice(clientId: String) async throws
+    func removeCloudHost(hostId: String) async throws
+}
+
+extension CloudAccountService {
+    func cloudDevices() async throws -> CloudDeviceDirectory {
+        CloudDeviceDirectory(devices: [], limit: 0, activeCount: 0)
+    }
+
+    func revokeCloudDevice(clientId: String) async throws {}
+
+    func removeCloudHost(hostId: String) async throws {}
 }

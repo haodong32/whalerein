@@ -87,6 +87,19 @@ pub struct CloudDirectoryHostEntry {
     pub device_access: String,
 }
 
+/// One registered client device in the signed-in Cloud workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct CloudClientDeviceInfo {
+    pub client_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub state: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub is_current: bool,
+}
+
 /// The result of connecting one eligible Cloud computer. The access URL and
 /// any device token remain inside Core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +138,12 @@ pub struct CloudSnapshot {
     pub sessions: Vec<CloudAccountSessionInfo>,
     /// The account's Cloud computer directory.
     pub directory: Vec<CloudDirectoryHostEntry>,
+    /// Registered client devices in the signed-in Cloud workspace.
+    pub devices: Vec<CloudClientDeviceInfo>,
+    /// Maximum active client devices allowed in this workspace (0 if unknown).
+    pub device_limit: u32,
+    /// Number of currently active client devices in this workspace.
+    pub active_device_count: u32,
     /// Computer currently being connected through Core.
     pub connecting_host_id: Option<String>,
     /// Result of the last confirmed Cloud computer connection.

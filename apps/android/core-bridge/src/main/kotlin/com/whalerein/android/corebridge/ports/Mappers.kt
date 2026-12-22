@@ -80,6 +80,8 @@ private fun ErrorCode.failureMessage(): String = when (this) {
     ErrorCode.HOST_OFFLINE -> "The Host is offline."
     ErrorCode.QUOTA_EXHAUSTED ->
         "The traffic allowance for this workspace is used up. Access returns after the current cycle resets."
+    ErrorCode.DEVICE_QUOTA_EXCEEDED ->
+        "Device limit reached for this workspace. Remove an unused device and try again."
     ErrorCode.TIMEOUT, ErrorCode.UNKNOWN_RESULT -> "The operation timed out."
     ErrorCode.CANCELLED -> "The operation was cancelled."
     ErrorCode.UNSUPPORTED -> "The Host lacks a required capability."
@@ -138,6 +140,7 @@ internal fun ErrorCode.wireName(): String = when (this) {
     ErrorCode.AUTHORIZATION_EXPIRED -> "authorization_expired"
     ErrorCode.REVOKED -> "revoked"
     ErrorCode.QUOTA_EXHAUSTED -> "quota_exhausted"
+    ErrorCode.DEVICE_QUOTA_EXCEEDED -> "device_quota_exceeded"
     ErrorCode.HOST_OFFLINE -> "host_offline"
     ErrorCode.HOST_REJECTED -> "rejected"
     ErrorCode.TIMEOUT -> "timeout"

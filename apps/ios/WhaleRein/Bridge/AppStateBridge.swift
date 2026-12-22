@@ -407,6 +407,7 @@ final class AppStateBridge {
         case .revoked: return .revoked
         case .hostOffline: return .hostOffline
         case .quotaExhausted: return .quotaExhausted
+        case .deviceQuotaExceeded: return .deviceQuotaExceeded
         case .timeout: return .timeout
         case .cancelled: return .cancelled
         case .conflict, .staleCatalog: return .conflict

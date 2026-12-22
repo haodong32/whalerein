@@ -39,6 +39,9 @@ pub enum CoreError {
         /// Server backoff hint in milliseconds from a WebSocket quota status.
         retry_after_ms: Option<u32>,
     },
+    /// The workspace has reached its maximum number of active client devices.
+    #[error("workspace device quota is exhausted")]
+    DeviceQuotaExceeded,
     #[error(
         "device is revoked; unable to verify whether unconfirmed command or pairing identities were retained"
     )]
@@ -144,6 +147,7 @@ impl CoreError {
             Self::Revoked | Self::RevokedRetentionUnverified => "revoked",
             Self::AuthorityClosed(_) => "authority_closed",
             Self::QuotaExhausted { .. } => "quota_exhausted",
+            Self::DeviceQuotaExceeded => "device_quota_exceeded",
             Self::HostOffline => "host_offline",
             Self::HostRejected => "rejected",
             Self::Timeout => "timeout",
@@ -197,7 +201,9 @@ impl CoreError {
             Self::SelectionRequired { .. }
             | Self::InstanceUnavailable { .. }
             | Self::ApprovalDigestMismatch => "core",
-            Self::AuthenticationRequired | Self::AuthorizationExpired => "cloud",
+            Self::AuthenticationRequired
+            | Self::AuthorizationExpired
+            | Self::DeviceQuotaExceeded => "cloud",
             Self::Revoked | Self::RevokedRetentionUnverified => "access",
             Self::QuotaExhausted { .. } => "access",
             _ => "core",
@@ -225,7 +231,7 @@ impl CoreError {
             | Self::RevokedRetentionUnverified
             | Self::AuthorityClosed(_)
             | Self::NotPaired => 4,
-            Self::QuotaExhausted { .. } => 8,
+            Self::QuotaExhausted { .. } | Self::DeviceQuotaExceeded => 8,
             Self::HostOffline | Self::Unavailable(_) => 5,
             Self::HostRejected => 6,
             Self::Timeout | Self::UnknownResult => 7,
@@ -275,6 +281,7 @@ impl CoreError {
             | Self::AuthorityClosed(_)
             | Self::NotPaired => "reauth",
             Self::QuotaExhausted { .. } => "retry",
+            Self::DeviceQuotaExceeded => "manage_devices",
             Self::HostOffline | Self::Unavailable(_) => "retry",
             Self::HostRejected => "refresh",
             Self::Timeout | Self::UnknownResult => "retry",

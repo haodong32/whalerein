@@ -63,6 +63,7 @@ enum AppErrorCode: String, CaseIterable, Codable, Sendable {
     case revoked
     case hostOffline
     case quotaExhausted
+    case deviceQuotaExceeded
     case unavailable
     case conflict
     case timeout

@@ -27,6 +27,8 @@ pub enum ErrorCode {
     Revoked,
     /// A workspace traffic quota is used up.
     QuotaExhausted,
+    /// The workspace has reached its maximum number of active client devices.
+    DeviceQuotaExceeded,
     /// The Host is not reachable.
     HostOffline,
     /// The Host rejected the request.
@@ -83,6 +85,7 @@ impl ErrorCode {
             Self::AuthorizationExpired => "authorization_expired",
             Self::Revoked => "revoked",
             Self::QuotaExhausted => "quota_exhausted",
+            Self::DeviceQuotaExceeded => "device_quota_exceeded",
             Self::HostOffline => "host_offline",
             Self::HostRejected => "rejected",
             Self::Timeout => "timeout",
@@ -134,6 +137,7 @@ impl ErrorCode {
             "authorization_expired" => Self::AuthorizationExpired,
             "revoked" => Self::Revoked,
             "quota_exhausted" => Self::QuotaExhausted,
+            "device_quota_exceeded" => Self::DeviceQuotaExceeded,
             "host_offline" | "observation_interrupted" => Self::HostOffline,
             "rejected" => Self::HostRejected,
             "timeout" => Self::Timeout,
@@ -276,6 +280,7 @@ mod tests {
             | ErrorCode::AuthorizationExpired => "security",
             ErrorCode::Revoked => "revoked",
             ErrorCode::QuotaExhausted => "quotaExhausted",
+            ErrorCode::DeviceQuotaExceeded => "deviceQuotaExceeded",
             ErrorCode::HostOffline => "hostOffline",
             ErrorCode::HostRejected | ErrorCode::Internal | ErrorCode::Other => "internalError",
             ErrorCode::Timeout | ErrorCode::UnknownResult => "timeout",

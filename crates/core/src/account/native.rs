@@ -1049,6 +1049,27 @@ impl AccountClient {
         Ok(probes.len())
     }
 
+    pub(crate) async fn get_scoped<T: DeserializeOwned>(&self, segments: &[&str]) -> CoreResult<T> {
+        let mut target = self
+            .api
+            .join("api/v1/client/")
+            .map_err(|_| CoreError::ProtocolIncompatible)?;
+        target
+            .path_segments_mut()
+            .map_err(|_| CoreError::ProtocolIncompatible)?
+            .pop_if_empty()
+            .extend(segments.iter().copied());
+        let credential = self.active_credential(None).await?;
+        let response = self
+            .http
+            .get(target)
+            .bearer_auth(&credential)
+            .send()
+            .await
+            .map_err(request_error)?;
+        decode_scoped(self.check_active(response, &credential).await?).await
+    }
+
     pub(crate) async fn post_scoped<T: DeserializeOwned>(
         &self,
         segments: &[&str],
@@ -1819,9 +1840,7 @@ async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T>
             CoreError::Conflict("the operation belongs to a different pairing intent".into())
         }
         Some("host_ineligible") => CoreError::Conflict("Host is not eligible for pairing".into()),
-        Some("device_quota_exceeded") => {
-            CoreError::Conflict("workspace Device quota is exhausted".into())
-        }
+        Some("device_quota_exceeded") => CoreError::DeviceQuotaExceeded,
         _ if status == StatusCode::NOT_FOUND => {
             CoreError::NotFound("Host or Device identity".into())
         }

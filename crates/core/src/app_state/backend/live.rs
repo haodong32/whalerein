@@ -24,8 +24,8 @@ use super::{
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
 use crate::app_state::snapshot::{
-    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
+    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
+    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
 };
 
 fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
@@ -919,6 +919,43 @@ impl CoreBackend for LiveCoreBackend {
             });
             Ok(hosts.into_iter().map(cloud_directory_host).collect())
         })
+    }
+
+    fn cloud_devices(&self) -> BoxFuture<'_, CoreResult<(Vec<CloudClientDeviceInfo>, u32, u32)>> {
+        Box::pin(async move {
+            let directory = self.core.cloud_devices().await?;
+            let devices = directory
+                .clients
+                .into_iter()
+                .map(|client| CloudClientDeviceInfo {
+                    client_id: client.client_id,
+                    device_name: client.device_name,
+                    platform: client.platform,
+                    state: client.state,
+                    created_at: client.created_at,
+                    last_seen_at: client.last_seen_at,
+                    is_current: client.is_current,
+                })
+                .collect();
+            Ok((devices, directory.limit, directory.active_count))
+        })
+    }
+
+    fn revoke_cloud_device(&self, client_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+        let client_id = client_id.to_owned();
+        Box::pin(async move {
+            let outcome = self.core.revoke_cloud_device(&client_id).await?;
+            let state = match outcome.state {
+                crate::api::CloudRevocationState::Revoked => "revoked",
+                crate::api::CloudRevocationState::RevocationPending => "revocation_pending",
+            };
+            Ok(state.to_owned())
+        })
+    }
+
+    fn remove_cloud_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.remove_cloud_host(&host_id).await })
     }
 
     fn connect_cloud(&self, host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {

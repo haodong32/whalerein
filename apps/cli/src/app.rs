@@ -604,6 +604,7 @@ fn exit_code(code: ErrorCode) -> u8 {
         ErrorCode::Timeout | ErrorCode::UnknownResult => 7,
         ErrorCode::Conflict
         | ErrorCode::QuotaExhausted
+        | ErrorCode::DeviceQuotaExceeded
         | ErrorCode::InstanceUnavailable
         | ErrorCode::ApprovalDigestMismatch
         | ErrorCode::ChannelMismatch
