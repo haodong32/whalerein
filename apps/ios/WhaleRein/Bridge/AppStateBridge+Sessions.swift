@@ -577,7 +577,7 @@ extension AppStateBridge {
         return snapshot.displayState
     }
 
-    /// Multi-Agent chips: `[All] [Agent…]` with online dots and amber attention.
+    /// Multi-Agent chips: `[All] [Agent…]` with offline indicators and amber attention.
     nonisolated static func agentChips(
         agents: [SessionListAgentSummary],
         agentFilter: String?,

@@ -82,30 +82,14 @@ extension SessionListView {
             if let host {
                 ToolbarSpacer(.flexible, placement: .bottomBar)
                 ToolbarItem(placement: .bottomBar) {
-                    Button {
-                        openCreateSheet(for: host)
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .disabled(!hostIsOnline || !bridge.canCreateSession(hostId: host.hostId))
-                    .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                    .accessibilityIdentifier("sessions.create")
+                    composeButton(for: host)
                 }
             }
-        } else {
-            if let host {
-                ToolbarItem(placement: .bottomBar) {
-                    HStack {
-                        Spacer()
-                        Button {
-                            openCreateSheet(for: host)
-                        } label: {
-                            Image(systemName: "square.and.pencil")
-                        }
-                        .disabled(!hostIsOnline || !bridge.canCreateSession(hostId: host.hostId))
-                        .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                        .accessibilityIdentifier("sessions.create")
-                    }
+        } else if let host {
+            ToolbarItem(placement: .bottomBar) {
+                HStack {
+                    Spacer()
+                    composeButton(for: host)
                 }
             }
         }
@@ -114,17 +98,21 @@ extension SessionListView {
             ToolbarItem(placement: .bottomBar) {
                 HStack {
                     Spacer()
-                    Button {
-                        openCreateSheet(for: host)
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .disabled(!hostIsOnline || !bridge.canCreateSession(hostId: host.hostId))
-                    .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                    .accessibilityIdentifier("sessions.create")
+                    composeButton(for: host)
                 }
             }
         }
         #endif
+    }
+
+    private func composeButton(for host: HostRow) -> some View {
+        Button {
+            openCreateSheet(for: host)
+        } label: {
+            Image(systemName: "square.and.pencil")
+        }
+        .disabled(!hostIsOnline || !bridge.canCreateSession(hostId: host.hostId))
+        .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+        .accessibilityIdentifier("sessions.create")
     }
 }

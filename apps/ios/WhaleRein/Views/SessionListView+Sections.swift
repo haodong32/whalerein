@@ -17,7 +17,7 @@ extension SessionListView {
         return bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
     }
 
-    /// Host status row: every list state renders it, empty or not.
+    /// Host status row rendered whenever a Host is selected.
     var hostStatusStrip: some View {
         HStack(spacing: 8) {
             ConnectionStatusIndicator(presentation: hostPresentation, style: .full)
