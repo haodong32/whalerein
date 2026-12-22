@@ -3,22 +3,64 @@
 use super::*;
 
 impl AppController {
+    async fn hydrate_cached_model_catalog(
+        &self,
+        token: &ScopeToken,
+        host_id: &str,
+        agent_id: &str,
+    ) {
+        if let Ok(Some(cached)) = self
+            .shared
+            .backend
+            .cached_model_catalog(host_id, agent_id)
+            .await
+        {
+            self.shared.commit(token, |state| {
+                state
+                    .session_management
+                    .seed_agent_catalog(host_id, agent_id, cached);
+            });
+        }
+    }
+
+    async fn persist_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        catalog: &crate::api::ModelCatalog,
+    ) {
+        if let Some(agent_id) = agent_id {
+            let _ = self
+                .shared
+                .backend
+                .save_model_catalog(host_id, agent_id, catalog)
+                .await;
+        }
+    }
+
     pub(super) async fn load_model_catalog(&self) -> AppResult<()> {
         let session = self.session()?;
-        let Some((token, catalog_generation, model_generation)) = self.shared.mutate_mut(|state| {
-            if !state.session_management.is_active_session(&session) {
-                return None;
-            }
-            let token = state.identity_scope();
-            let catalog_generation = state.session_management.begin_catalog();
-            let model_generation = state.session_management.prepare_session_model_read();
-            Some((token, catalog_generation, model_generation))
-        }) else {
+        let Some((token, catalog_generation, model_generation, agent_id)) =
+            self.shared.mutate_mut(|state| {
+                if !state.session_management.is_active_session(&session) {
+                    return None;
+                }
+                let token = state.identity_scope();
+                let catalog_generation = state.session_management.begin_catalog();
+                let model_generation = state.session_management.prepare_session_model_read();
+                let agent_id = state
+                    .session_management
+                    .agent_id_for(&session.host_id, &session.session_id);
+                Some((token, catalog_generation, model_generation, agent_id))
+            })
+        else {
             return Ok(());
         };
         let key = session.key();
         match self.shared.backend.load_model_catalog(&key).await {
             Ok(catalog) => {
+                self.persist_model_catalog(&session.host_id, agent_id.as_deref(), &catalog)
+                    .await;
                 self.shared.commit(&token, |state| {
                     state
                         .session_management
@@ -51,7 +93,7 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model(&self, session: &SessionRef) -> AppResult<()> {
-        let (token, generation, active) = self.shared.mutate_mut(|state| {
+        let (token, generation, active, hydrate_agent) = self.shared.mutate_mut(|state| {
             let token = state.identity_scope();
             let active = state.session_management.is_active_session(session);
             let generation = if active {
@@ -61,8 +103,22 @@ impl AppController {
                     .session_management
                     .begin_inspection_session_model(session)
             };
-            (token, generation, active)
+            let hydrate_agent = if state
+                .session_management
+                .has_catalog_for(&session.host_id, &session.session_id)
+            {
+                None
+            } else {
+                state
+                    .session_management
+                    .agent_id_for(&session.host_id, &session.session_id)
+            };
+            (token, generation, active, hydrate_agent)
         });
+        if let Some(agent_id) = hydrate_agent.as_deref() {
+            self.hydrate_cached_model_catalog(&token, &session.host_id, agent_id)
+                .await;
+        }
         match self.shared.backend.read_session_model(&session.key()).await {
             Ok(model) => {
                 self.shared.commit(&token, |state| {
@@ -257,16 +313,29 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model_catalog(&self, session: &SessionRef) -> AppResult<()> {
-        let (token, generation, active) = self.shared.mutate_mut(|state| {
-            let token = state.identity_scope();
-            let active = state.session_management.is_active_session(session);
-            let generation = if active {
-                state.session_management.begin_catalog()
-            } else {
-                state.session_management.begin_inspection_catalog(session)
-            };
-            (token, generation, active)
-        });
+        let (token, generation, active, agent_id, needs_hydrate) =
+            self.shared.mutate_mut(|state| {
+                let token = state.identity_scope();
+                let active = state.session_management.is_active_session(session);
+                let generation = if active {
+                    state.session_management.begin_catalog()
+                } else {
+                    state.session_management.begin_inspection_catalog(session)
+                };
+                let agent_id = state
+                    .session_management
+                    .agent_id_for(&session.host_id, &session.session_id);
+                let needs_hydrate = !state
+                    .session_management
+                    .has_catalog_for(&session.host_id, &session.session_id);
+                (token, generation, active, agent_id, needs_hydrate)
+            });
+        if needs_hydrate {
+            if let Some(agent_id) = agent_id.as_deref() {
+                self.hydrate_cached_model_catalog(&token, &session.host_id, agent_id)
+                    .await;
+            }
+        }
         match self
             .shared
             .backend
@@ -274,6 +343,8 @@ impl AppController {
             .await
         {
             Ok(catalog) => {
+                self.persist_model_catalog(&session.host_id, agent_id.as_deref(), &catalog)
+                    .await;
                 self.shared.commit(&token, |state| {
                     if active {
                         state.session_management.apply_catalog(generation, catalog)

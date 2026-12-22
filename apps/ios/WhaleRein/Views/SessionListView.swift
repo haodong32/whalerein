@@ -125,7 +125,6 @@ struct SessionListView: View {
         sessionListContent
             .navigationTitle(hostDisplayTitle)
             .largeNavigationTitle()
-            .toolbarTitleMenu { hostSwitcherMenuContent }
             .toolbar { toolbar }
             .task(id: bridge.selectedHostId) { await prepare() }
             .sheet(item: $createContext) { context in
@@ -225,7 +224,7 @@ struct SessionListView: View {
     func sessionNavigationRow(_ session: SessionRow) -> some View {
         SessionNavigationRow(
             row: session,
-            multiAgent: bridge.isMultiAgent,
+            multiAgent: bridge.isMultiAgent && bridge.agentFilter == nil,
             onSelect: onSelect,
             onDetails: onDetails,
             onFork: onFork

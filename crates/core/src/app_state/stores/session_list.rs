@@ -222,6 +222,26 @@ impl SessionListStore {
         if !self.load.accepts(token) || self.host_id != host_id {
             return;
         }
+        // Background reconciles (such as HostCatalogChanged) reload the same
+        // Host while live rows are already displayed; never regress visible
+        // rows or flip `showing_cached` back to true, while still indexing any
+        // hidden/archived cached entries into `inventory` for deep-link title
+        // resolution.
+        if !self.rows.is_empty() && !self.showing_cached {
+            self.absorb_seen(persisted_seen);
+            for summary in cached {
+                self.inventory
+                    .entry(summary.session_id.clone())
+                    .or_insert_with(|| {
+                        let seen_at = *self
+                            .seen_at
+                            .entry(summary.session_id.clone())
+                            .or_insert(summary.updated_at_unix_ms);
+                        SessionRow::from_summary(host_id, summary, seen_at)
+                    });
+            }
+            return;
+        }
         self.absorb_seen(persisted_seen);
         if !agents.is_empty() {
             self.agents = agents.to_vec();
@@ -825,6 +845,38 @@ mod tests {
         assert!(!snapshot.has_more);
         assert_eq!(snapshot.archived_count, 0);
         assert_eq!(snapshot.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn reloading_live_host_ignores_cached_overlay() {
+        let mut store = SessionListStore::default();
+        let first = store.begin_load("host");
+        store.apply_page(
+            first,
+            "host",
+            &list(vec![summary("live-1", "/w", 10, false)], "remote", true),
+            &HashMap::new(),
+            &[agent("agent", "DSH", true)],
+            false,
+        );
+        assert!(!store.snapshot().showing_cached);
+
+        // Background reconcile (e.g. HostCatalogChanged) starts a fresh load
+        // on the same Host; applying stale cached rows must not replace live
+        // rows or flip `showing_cached` back to true.
+        let reload = store.begin_load("host");
+        store.apply_cached(
+            reload,
+            "host",
+            &[summary("stale-1", "/w", 1, false)],
+            &HashMap::new(),
+            &[],
+        );
+        let mid = store.snapshot();
+        assert!(!mid.showing_cached);
+        assert_eq!(mid.rows.len(), 1);
+        assert_eq!(mid.rows[0].session_id, "live-1");
+        assert_eq!(mid.agents.len(), 1);
     }
 
     #[test]

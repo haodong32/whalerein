@@ -759,6 +759,7 @@ impl CodexConnection {
             running: matches!(thread.status, crate::protocol::ThreadStatus::Active { .. }),
             queued_prompts: 0,
             archived: false,
+            needs_confirmation: false,
         }
     }
 
@@ -2277,6 +2278,7 @@ mod tests {
             running: false,
             queued_prompts: 0,
             archived: false,
+            needs_confirmation: false,
         }
     }
 

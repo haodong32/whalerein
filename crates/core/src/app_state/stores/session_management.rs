@@ -102,6 +102,8 @@ pub(crate) struct SessionManagementStore {
     create_supported_known: bool,
     create_supported_error: Option<AppError>,
     cached_catalogs: HashMap<(String, String), ModelCatalog>,
+    cached_agent_catalogs: HashMap<(String, String), ModelCatalog>,
+    session_agents: HashMap<(String, String), String>,
     cached_session_models: HashMap<(String, String), SessionModel>,
 }
 
@@ -112,6 +114,97 @@ impl SessionManagementStore {
 
     fn bump(&mut self) {
         self.revision += 1;
+    }
+
+    pub(crate) fn record_session_agent(&mut self, host_id: &str, session_id: &str, agent_id: &str) {
+        if host_id.is_empty() || session_id.is_empty() || agent_id.is_empty() {
+            return;
+        }
+        self.session_agents.insert(
+            (host_id.to_owned(), session_id.to_owned()),
+            agent_id.to_owned(),
+        );
+    }
+
+    pub(crate) fn agent_id_for(&self, host_id: &str, session_id: &str) -> Option<String> {
+        self.session_agents
+            .get(&(host_id.to_owned(), session_id.to_owned()))
+            .cloned()
+    }
+
+    pub(crate) fn has_catalog_for(&self, host_id: &str, session_id: &str) -> bool {
+        self.lookup_cached_catalog(host_id, session_id).is_some()
+    }
+
+    fn lookup_cached_catalog(&self, host_id: &str, session_id: &str) -> Option<ModelCatalog> {
+        let session_key = (host_id.to_owned(), session_id.to_owned());
+        if let Some(catalog) = self.cached_catalogs.get(&session_key) {
+            return Some(catalog.clone());
+        }
+        self.session_agents
+            .get(&session_key)
+            .and_then(|agent_id| {
+                self.cached_agent_catalogs
+                    .get(&(host_id.to_owned(), agent_id.clone()))
+            })
+            .cloned()
+    }
+
+    fn cache_catalog_for(&mut self, host_id: &str, session_id: &str, catalog: &ModelCatalog) {
+        let session_key = (host_id.to_owned(), session_id.to_owned());
+        self.cached_catalogs
+            .insert(session_key.clone(), catalog.clone());
+        if let Some(agent_id) = self.session_agents.get(&session_key).cloned() {
+            self.cached_agent_catalogs
+                .insert((host_id.to_owned(), agent_id), catalog.clone());
+        }
+    }
+
+    /// Hydrate an Agent-scoped catalog from persistent cache without
+    /// overwriting an already-loaded live catalog.
+    pub(crate) fn seed_agent_catalog(
+        &mut self,
+        host_id: &str,
+        agent_id: &str,
+        catalog: ModelCatalog,
+    ) {
+        if host_id.is_empty() || agent_id.is_empty() {
+            return;
+        }
+        let key = (host_id.to_owned(), agent_id.to_owned());
+        self.cached_agent_catalogs
+            .entry(key)
+            .or_insert_with(|| catalog.clone());
+        let mut changed = false;
+        if self.catalog.is_none()
+            && self.scope.host_id == host_id
+            && self
+                .agent_id_for(host_id, &self.scope.session_id)
+                .as_deref()
+                == Some(agent_id)
+        {
+            self.catalog = Some(catalog.clone());
+            if self.catalog_status == LoadStatus::Idle {
+                self.catalog_status = LoadStatus::Ready;
+            }
+            changed = true;
+        }
+        if self.inspection_catalog.is_none() {
+            if let Some(target) = &self.inspection_target {
+                if target.host_id == host_id
+                    && self.agent_id_for(host_id, &target.session_id).as_deref() == Some(agent_id)
+                {
+                    self.inspection_catalog = Some(catalog);
+                    if self.inspection_catalog_status == LoadStatus::Idle {
+                        self.inspection_catalog_status = LoadStatus::Ready;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     /// Drop every identity-scoped projection and invalidate all in-flight
@@ -163,6 +256,8 @@ impl SessionManagementStore {
         self.create_supported_known = false;
         self.create_supported_error = None;
         self.cached_catalogs.clear();
+        self.cached_agent_catalogs.clear();
+        self.session_agents.clear();
         self.cached_session_models.clear();
         self.bump();
     }
@@ -178,6 +273,18 @@ impl SessionManagementStore {
         self.cached_catalogs
             .retain(|(host_id, _), _| !removed_hosts.iter().any(|host| host == host_id));
         if self.cached_catalogs.len() != catalogs_before {
+            changed = true;
+        }
+        let agent_catalogs_before = self.cached_agent_catalogs.len();
+        self.cached_agent_catalogs
+            .retain(|(host_id, _), _| !removed_hosts.iter().any(|host| host == host_id));
+        if self.cached_agent_catalogs.len() != agent_catalogs_before {
+            changed = true;
+        }
+        let session_agents_before = self.session_agents.len();
+        self.session_agents
+            .retain(|(host_id, _), _| !removed_hosts.iter().any(|host| host == host_id));
+        if self.session_agents.len() != session_agents_before {
             changed = true;
         }
         let models_before = self.cached_session_models.len();
@@ -431,7 +538,7 @@ impl SessionManagementStore {
             };
             self.catalog = cache_key
                 .as_ref()
-                .and_then(|key| self.cached_catalogs.get(key).cloned());
+                .and_then(|key| self.lookup_cached_catalog(&key.0, &key.1));
             self.catalog_fence.invalidate();
             self.catalog_status = if self.catalog.is_some() {
                 LoadStatus::Ready
@@ -496,10 +603,9 @@ impl SessionManagementStore {
             return;
         }
         if !self.scope.host_id.is_empty() && !self.scope.session_id.is_empty() {
-            self.cached_catalogs.insert(
-                (self.scope.host_id.clone(), self.scope.session_id.clone()),
-                catalog.clone(),
-            );
+            let host_id = self.scope.host_id.clone();
+            let session_id = self.scope.session_id.clone();
+            self.cache_catalog_for(&host_id, &session_id, &catalog);
         }
         self.catalog = Some(catalog);
         self.catalog_status = LoadStatus::Ready;
@@ -592,7 +698,7 @@ impl SessionManagementStore {
         };
         self.inspection_catalog = cache_key
             .as_ref()
-            .and_then(|key| self.cached_catalogs.get(key).cloned());
+            .and_then(|key| self.lookup_cached_catalog(&key.0, &key.1));
         self.inspection_catalog_fence.invalidate();
         self.inspection_catalog_status = if self.inspection_catalog.is_some() {
             LoadStatus::Ready
@@ -666,10 +772,9 @@ impl SessionManagementStore {
         }
         if let Some(target) = &self.inspection_target {
             if !target.host_id.is_empty() && !target.session_id.is_empty() {
-                self.cached_catalogs.insert(
-                    (target.host_id.clone(), target.session_id.clone()),
-                    catalog.clone(),
-                );
+                let host_id = target.host_id.clone();
+                let session_id = target.session_id.clone();
+                self.cache_catalog_for(&host_id, &session_id, &catalog);
             }
         }
         self.inspection_catalog = Some(catalog);
@@ -2409,5 +2514,35 @@ mod tests {
                 .map(|view| view.model_name.as_str()),
             Some("GPT")
         );
+    }
+
+    #[test]
+    fn catalog_cache_is_shared_across_sessions_of_same_agent() {
+        let mut store = SessionManagementStore::default();
+        store.record_session_agent("host", "s1", "agent-dsh");
+        store.record_session_agent("host", "s2", "agent-dsh");
+        store.record_session_agent("host", "s3", "agent-codex");
+
+        store.set_scope("host", Some("s1"));
+        let cat_token = store.begin_catalog();
+        store.apply_catalog(cat_token, catalog());
+
+        // Switching to another session on the same Agent reuses the catalog immediately.
+        store.set_scope("host", Some("s2"));
+        let s2 = store.snapshot();
+        assert_eq!(s2.catalog_status, LoadStatus::Ready);
+        assert!(s2.catalog.is_some());
+
+        // Switching to a session on a different Agent does not borrow the wrong catalog.
+        store.set_scope("host", Some("s3"));
+        let s3 = store.snapshot();
+        assert_eq!(s3.catalog_status, LoadStatus::Idle);
+        assert!(s3.catalog.is_none());
+
+        // Hydrating from persistent cache populates the active Agent's catalog.
+        store.seed_agent_catalog("host", "agent-codex", catalog());
+        let s3_hydrated = store.snapshot();
+        assert_eq!(s3_hydrated.catalog_status, LoadStatus::Ready);
+        assert!(s3_hydrated.catalog.is_some());
     }
 }

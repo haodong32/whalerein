@@ -57,33 +57,62 @@ extension SessionListView {
         }
     }
 
+    @ToolbarContentBuilder
     var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            if bridge.hosts.count > 1 || !eligibleCloudHosts.isEmpty {
+        ToolbarItem(placement: .topBarTrailing) {
+            HStack(spacing: 14) {
                 Menu {
                     hostSwitcherMenuContent
                 } label: {
                     Image(systemName: "desktopcomputer")
                 }
-                .accessibilityLabel(Text(L10n.hostsPicker.key))
-                .accessibilityIdentifier("sessions.hostSwitcher")
-            }
+                .accessibilityLabel(Text(L10n.hostsTitle.key))
+                .accessibilityIdentifier("sessions.hostMenu")
 
-            if let host, bridge.canCreateSession(hostId: host.hostId) {
-                Button {
-                    openCreateSheet(for: host)
-                } label: {
-                    Image(systemName: "square.and.pencil")
+                Button(action: onSettings) {
+                    Image(systemName: "gearshape")
                 }
-                .disabled(!hostIsOnline)
-                .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                .accessibilityIdentifier("sessions.create")
+                .accessibilityLabel(Text(L10n.hostsSettings.key))
+                .accessibilityIdentifier("sessions.settings")
             }
-            Button(action: onSettings) {
-                Image(systemName: "gearshape")
-            }
-            .accessibilityLabel(Text(L10n.hostsSettings.key))
-            .accessibilityIdentifier("sessions.settings")
         }
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            if let host {
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+                ToolbarItem(placement: .bottomBar) {
+                    composeButton(for: host)
+                }
+            }
+        } else if let host {
+            ToolbarItem(placement: .bottomBar) {
+                HStack {
+                    Spacer()
+                    composeButton(for: host)
+                }
+            }
+        }
+        #else
+        if let host {
+            ToolbarItem(placement: .bottomBar) {
+                HStack {
+                    Spacer()
+                    composeButton(for: host)
+                }
+            }
+        }
+        #endif
+    }
+
+    private func composeButton(for host: HostRow) -> some View {
+        Button {
+            openCreateSheet(for: host)
+        } label: {
+            Image(systemName: "square.and.pencil")
+        }
+        .disabled(!hostIsOnline || !bridge.canCreateSession(hostId: host.hostId))
+        .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+        .accessibilityIdentifier("sessions.create")
     }
 }

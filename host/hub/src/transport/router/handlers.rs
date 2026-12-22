@@ -593,6 +593,16 @@ impl HostRouter {
             run_catalog_broadcaster(hub_for_catalog, channels, outbox, catalog_version, host_id)
                 .await;
         });
+        let hub_for_reconcile = Arc::downgrade(&self.hub);
+        let channels_for_reconcile = Arc::clone(&self.channel_registry);
+        runtime.spawn(async move {
+            run_catalog_reconciler(
+                hub_for_reconcile,
+                channels_for_reconcile,
+                CATALOG_RECONCILE_INTERVAL,
+            )
+            .await;
+        });
     }
 
     /// Install the route proof. This is provisioning, not connectivity: it

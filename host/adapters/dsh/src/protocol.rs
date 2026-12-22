@@ -147,6 +147,8 @@ pub struct WireSessionSummary {
     pub queued_prompts: u32,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, alias = "needsConfirmation")]
+    pub needs_confirmation: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

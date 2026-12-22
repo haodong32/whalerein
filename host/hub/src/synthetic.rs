@@ -1368,6 +1368,7 @@ pub fn session(
         running: false,
         queued_prompts: 0,
         archived: false,
+        needs_confirmation: false,
     }
 }
 

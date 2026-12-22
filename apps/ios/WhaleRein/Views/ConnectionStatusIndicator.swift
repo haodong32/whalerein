@@ -115,6 +115,12 @@ struct ConnectionStatusIndicator: View {
                 .tint(.secondary)
                 .frame(width: 12, height: 12)
                 .accessibilityHidden(true)
+        } else if case .hostOffline = shown {
+            Image(systemName: "wifi.slash")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 12, height: 12)
+                .accessibilityHidden(true)
         } else {
             ZStack {
                 if showsHalo {
@@ -126,7 +132,7 @@ struct ConnectionStatusIndicator: View {
                     .fill(dotColor)
                     .frame(width: 6, height: 6)
             }
-            .frame(width: 12, height: 12)
+            .frame(width: showsHalo ? 12 : 8, height: 12)
             .accessibilityHidden(true)
         }
     }
@@ -137,9 +143,9 @@ struct ConnectionStatusIndicator: View {
 
     private var showsHalo: Bool {
         switch shown {
-        case .healthy, .degraded, .terminal:
+        case .degraded, .terminal:
             return true
-        case .connecting, .reconnecting, .hostOffline, .agentOffline:
+        case .healthy, .connecting, .reconnecting, .hostOffline, .agentOffline:
             return false
         }
     }

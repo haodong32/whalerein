@@ -136,7 +136,8 @@ final class SessionsListSnapshots: XCTestCase {
             bucket: .sessions,
             kind: .screen,
             component: "session-list",
-            state: "failed"
+            state: "failed",
+            settle: .async(seconds: 0.25)
         )
     }
 
@@ -148,7 +149,8 @@ final class SessionsListSnapshots: XCTestCase {
             bucket: .sessions,
             kind: .screen,
             component: "session-list",
-            state: "empty"
+            state: "empty",
+            settle: .async(seconds: 0.25)
         )
     }
 
@@ -166,7 +168,8 @@ final class SessionsListSnapshots: XCTestCase {
             bucket: .sessions,
             kind: .screen,
             component: "session-list",
-            state: "filtered-empty"
+            state: "filtered-empty",
+            settle: .async(seconds: 0.25)
         )
     }
 
@@ -183,7 +186,8 @@ final class SessionsListSnapshots: XCTestCase {
             bucket: .sessions,
             kind: .screen,
             component: "session-list",
-            state: "search-empty"
+            state: "search-empty",
+            settle: .async(seconds: 0.25)
         )
     }
 
@@ -200,7 +204,8 @@ final class SessionsListSnapshots: XCTestCase {
             bucket: .sessions,
             kind: .screen,
             component: "session-list",
-            state: "archived-only"
+            state: "archived-only",
+            settle: .async(seconds: 0.25)
         )
     }
 }

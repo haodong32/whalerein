@@ -27,7 +27,11 @@ export function apply(ctx, config = {}) {
     const identity = await createIdentity(ctx.get('profileContext'))
     if (closed) return
     previewTrace = createPreviewTrace()
-    sessions = createSessions(ctx, { pendingQueueEnabled: config.pendingQueueEnabled, previewTrace })
+    sessions = createSessions(ctx, {
+      pendingQueueEnabled: config.pendingQueueEnabled,
+      previewTrace,
+      hasPendingApproval: approval ? sessionId => approval.hasPending(sessionId) : () => false,
+    })
     const attachments = createAttachments(ctx.get('attachments'))
     const methods = { ...sessions.methods, ...attachments }
     const capabilities = new Set([...sessions.capabilities, ...Object.keys(methods)])

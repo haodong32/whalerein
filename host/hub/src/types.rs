@@ -387,6 +387,10 @@ pub struct SessionSummary {
     /// in the inventory so the client can offer an archived view.
     #[serde(default)]
     pub archived: bool,
+    /// True when the source reports an open user question or pending approval
+    /// on this session even before any client has attached a live watch.
+    #[serde(default)]
+    pub needs_confirmation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

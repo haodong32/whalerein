@@ -2026,4 +2026,72 @@ mod answer_validation_tests {
         assert!(debug.starts_with("Hub"));
         assert!(debug.contains("closed: false"));
     }
+
+    #[tokio::test]
+    async fn reconcile_live_catalog_emits_only_when_session_state_changes() {
+        use crate::synthetic::{session, SyntheticInstanceSpec};
+        use crate::types::StoreKind;
+        use crate::SyntheticAdapter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::parse("cloud:acct:ws").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        let idle = session("native-1", "One", true, true, None);
+        let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "dsh-a",
+            "DSH · web",
+            "fp-a",
+            StoreKind::Isolated,
+        )
+        .with_session(idle.clone())]));
+        hub.register_adapter(adapter.clone()).unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let attached = hub.attach(&source).await.unwrap();
+        hub.set_checked(&attached.public_id, true).unwrap();
+        hub.refresh_inventory(&attached.public_id).await.unwrap();
+
+        let mut catalog_rx = hub.subscribe_catalog_changes();
+
+        // Unchanged poll emits no notification.
+        assert!(!hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_err());
+
+        // External start (e.g. DSH Web) flips `running` to true -> notifies.
+        let mut running = idle.clone();
+        running.running = true;
+        adapter.set_inventory("dsh-a", vec![running]);
+        assert!(hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_ok());
+
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        assert!(visible.sessions[0].running);
+
+        // Steady running poll does not spam notifications.
+        assert!(!hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_err());
+
+        // Source reports an open question/approval -> `needs_confirmation` flips to true.
+        let mut waiting = idle.clone();
+        waiting.running = true;
+        waiting.needs_confirmation = true;
+        adapter.set_inventory("dsh-a", vec![waiting]);
+        assert!(hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_ok());
+
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        assert!(visible.sessions[0].needs_confirmation);
+
+        // Turn completes -> `running` and `needs_confirmation` flip back to false -> notifies again.
+        adapter.set_inventory("dsh-a", vec![idle]);
+        assert!(hub.reconcile_live_catalog().await);
+        assert!(catalog_rx.try_recv().is_ok());
+
+        let visible = hub.owner_sessions(&attached.public_id).unwrap();
+        assert!(!visible.sessions[0].running);
+        assert!(!visible.sessions[0].needs_confirmation);
+    }
 }

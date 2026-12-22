@@ -151,8 +151,16 @@ export function createArbiter({ ttlMs = 300_000 } = {}) {
     for (const [id, subscription] of subscriptions) unsubscribe({ subscription_id: id }, subscription.client)
   }
 
+  function hasPending(sessionId) {
+    const target = String(sessionId)
+    for (const entry of pending.values()) {
+      if (entry.item.session_id === target) return true
+    }
+    return false
+  }
+
   return {
-    requestApproval, close,
+    requestApproval, hasPending, close,
     methods: {
       'approval.list': list, 'approval.subscribe': subscribe,
       'approval.unsubscribe': unsubscribe, 'approval.decide': decide,

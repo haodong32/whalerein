@@ -469,6 +469,13 @@ impl Cache {
                  sealed_text BLOB NOT NULL,
                  updated_at_unix_ms INTEGER NOT NULL,
                  PRIMARY KEY(host_id,session_id)
+             );
+             CREATE TABLE IF NOT EXISTS model_catalogs (
+                 host_id TEXT NOT NULL,
+                 agent_id TEXT NOT NULL,
+                 catalog BLOB NOT NULL,
+                 updated_at_unix_ms INTEGER NOT NULL,
+                 PRIMARY KEY(host_id,agent_id)
              );",
         )?;
         #[cfg(test)]
@@ -1277,6 +1284,52 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn put_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> Result<(), CacheError> {
+        let bytes = serde_json::to_vec(catalog).map_err(|_| CacheError::Corrupt)?;
+        let aad = format!("model_catalog:{host_id}:{agent_id}");
+        let sealed = self.seal(aad.as_bytes(), &bytes)?;
+        let conn = self.conn.lock().expect("cache mutex");
+        conn.execute(
+            "INSERT INTO model_catalogs(host_id, agent_id, catalog, updated_at_unix_ms)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id,agent_id) DO UPDATE SET
+                 catalog = excluded.catalog,
+                 updated_at_unix_ms = excluded.updated_at_unix_ms",
+            params![host_id, agent_id, sealed, crate::util::now_unix_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn get_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<crate::api::ModelCatalog>, CacheError> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT catalog FROM model_catalogs WHERE host_id=?1 AND agent_id=?2",
+                params![host_id, agent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let aad = format!("model_catalog:{host_id}:{agent_id}");
+        let bytes = self.open_blob(aad.as_bytes(), &blob)?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| CacheError::Corrupt)
+    }
+
     #[cfg(any(not(unix), test))]
     pub fn clear(&self) -> Result<(), CacheError> {
         #[cfg(windows)]
@@ -1285,7 +1338,7 @@ impl Cache {
         }
         let conn = self.conn.lock().expect("cache mutex");
         conn.execute_batch(
-            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts;
+            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM model_catalogs;
              UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='cache_generation';",
         )?;
         #[cfg(test)]
@@ -2056,5 +2109,36 @@ mod storage_error_tests {
             cache.session_seen_marks("host-1").unwrap().get("s-1"),
             Some(&1_500)
         );
+    }
+
+    #[test]
+    fn model_catalog_round_trips_encrypted_per_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache.sqlite3"), [7u8; 32]).unwrap();
+        assert_eq!(cache.get_model_catalog("h1", "agent-a").unwrap(), None);
+        let catalog = crate::api::ModelCatalog {
+            default_selection: None,
+            groups: vec![crate::api::ModelProvider {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                models: vec![crate::api::ModelEntry {
+                    id: "v4".into(),
+                    name: "DeepSeek-V4".into(),
+                    efforts: vec![],
+                    default_effort: String::new(),
+                }],
+            }],
+            failures: vec![],
+            effect_scope: "session".into(),
+            complete: true,
+        };
+        cache.put_model_catalog("h1", "agent-a", &catalog).unwrap();
+        assert_eq!(
+            cache.get_model_catalog("h1", "agent-a").unwrap(),
+            Some(catalog)
+        );
+        assert_eq!(cache.get_model_catalog("h1", "agent-b").unwrap(), None);
+        cache.clear().unwrap();
+        assert_eq!(cache.get_model_catalog("h1", "agent-a").unwrap(), None);
     }
 }

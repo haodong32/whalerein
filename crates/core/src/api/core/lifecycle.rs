@@ -580,6 +580,37 @@ impl Core {
         let cache = self.cache()?;
         crate::drafts::clear_host(&cache, host_id)
     }
+
+    /// Load a persisted per-Agent model catalog from the local encrypted cache.
+    pub fn cached_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> CoreResult<Option<crate::api::ModelCatalog>> {
+        if host_id.is_empty() || agent_id.is_empty() {
+            return Ok(None);
+        }
+        let cache = self.cache()?;
+        cache
+            .get_model_catalog(host_id, agent_id)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
+
+    /// Persist one per-Agent model catalog in the local encrypted cache.
+    pub fn save_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> CoreResult<()> {
+        if host_id.is_empty() || agent_id.is_empty() {
+            return Ok(());
+        }
+        let cache = self.cache()?;
+        cache
+            .put_model_catalog(host_id, agent_id, catalog)
+            .map_err(|error| CoreError::Cache(error.to_string()))
+    }
 }
 
 #[cfg(test)]

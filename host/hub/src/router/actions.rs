@@ -901,7 +901,9 @@ impl Hub {
                 verified_target: session.verified_target,
                 running: online && session.running,
                 queued_prompts: if online { session.queued_prompts } else { 0 },
-                needs_confirmation: needing_confirmation.contains(&session.public_id),
+                needs_confirmation: online
+                    && (session.needs_confirmation
+                        || needing_confirmation.contains(&session.public_id)),
                 archived: session.archived,
             });
         }
@@ -963,6 +965,64 @@ impl Hub {
             )?;
         }
         Ok(refresh)
+    }
+
+    /// Reconcile first-page inventory for all checked live instances and emit
+    /// `HostCatalogChanged` when any visible session's catalog state (membership,
+    /// running phase, queued prompts, archive state, title, updated_at, or
+    /// confirmation state) changed.
+    ///
+    /// Called only while at least one Device channel is connected so idle Hosts
+    /// incur zero local polling overhead and unchanged polls emit zero traffic.
+    pub async fn reconcile_live_catalog(&self) -> bool {
+        if self.ensure_open().is_err() {
+            return false;
+        }
+        let Ok(binding) = self.authority.require() else {
+            return false;
+        };
+        let authority = binding.authority.as_str();
+        let Ok(instances) = self.store.instances(authority) else {
+            return false;
+        };
+        let before_confirm = self
+            .store
+            .sessions_needing_confirmation(authority)
+            .unwrap_or_default();
+        let mut changed = false;
+        for row in instances {
+            if !row.checked {
+                continue;
+            }
+            let Ok(Some(attached)) = self.registry.live(&binding.authority, &row.public_id) else {
+                continue;
+            };
+            if !attached.connection.supports(&OperationKind::ListSessions) {
+                continue;
+            }
+            let before = session_catalog_digest(&self.store, authority, &row.registration);
+            if self
+                .refresh_inventory_first_page(&row.public_id)
+                .await
+                .is_ok()
+            {
+                let after = session_catalog_digest(&self.store, authority, &row.registration);
+                if before != after {
+                    changed = true;
+                }
+            }
+        }
+        let after_confirm = self
+            .store
+            .sessions_needing_confirmation(authority)
+            .unwrap_or_default();
+        if before_confirm != after_confirm {
+            changed = true;
+        }
+        if changed {
+            self.notify_catalog_changed();
+        }
+        changed
     }
 
     async fn refresh_inventory_pages(
@@ -1512,4 +1572,33 @@ impl Hub {
             .filter(|row| crate::types::durable_result_kind(&row.kind))
             .map(receipt_from_journal))
     }
+}
+
+/// Deterministic digest of one instance's visible session catalog state so the
+/// active-client reconciler only broadcasts `HostCatalogChanged` on real deltas.
+fn session_catalog_digest(store: &Store, authority: &str, registration: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut rows = store
+        .sessions_for_instance(authority, registration)
+        .unwrap_or_default();
+    rows.sort_by(|a, b| a.public_id.cmp(&b.public_id));
+    let mut hasher = sha2::Sha256::new();
+    for row in rows {
+        if !row.active {
+            continue;
+        }
+        hasher.update(row.public_id.as_bytes());
+        hasher.update([0]);
+        hasher.update([
+            row.stale as u8,
+            row.running as u8,
+            row.archived as u8,
+            row.needs_confirmation as u8,
+        ]);
+        hasher.update(row.queued_prompts.to_le_bytes());
+        hasher.update(row.updated_at_unix_ms.to_le_bytes());
+        hasher.update(row.title.as_bytes());
+        hasher.update([0xff]);
+    }
+    hasher.finalize().into()
 }

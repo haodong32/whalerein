@@ -94,10 +94,10 @@ test('advertises capabilities from callable native services', async () => {
 test('inventories sessions with a change-checked cursor and a bounded page', async () => {
   const { call, rows } = makeFixture()
   const first = await call('session.list', { limit: 1 })
-  assert.deepEqual(first.items, rows.slice(0, 1).map(row => ({ ...row, archived: false })))
+  assert.deepEqual(first.items, rows.slice(0, 1).map(row => ({ ...row, archived: false, needs_confirmation: false })))
   assert.equal(first.complete, true)
   const second = await call('session.list', { limit: 1, cursor: first.next_cursor })
-  assert.deepEqual(second.items, rows.slice(1).map(row => ({ ...row, archived: false })))
+  assert.deepEqual(second.items, rows.slice(1).map(row => ({ ...row, archived: false, needs_confirmation: false })))
   assert.equal(second.next_cursor, undefined)
   await assert.rejects(call('session.list', { limit: 0 }), { code: ERROR.INVALID_PARAMS })
   await assert.rejects(call('session.list', { cursor: 'invalid' }), { code: ERROR.INVALID_PARAMS })
@@ -111,6 +111,7 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   assert.equal(summary.items[0].sessionId, rows[0].sessionId)
   assert.equal(summary.items[0].running, true)
   assert.equal(summary.items[0].queued_prompts, 1)
+  assert.equal(summary.items[0].needs_confirmation, false)
   assert.ok(summary.next_cursor)
 })
 

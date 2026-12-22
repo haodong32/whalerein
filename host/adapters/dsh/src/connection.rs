@@ -1462,6 +1462,7 @@ impl DshConnection {
             running: row.running,
             queued_prompts: row.queued_prompts,
             archived: row.archived,
+            needs_confirmation: row.needs_confirmation,
         }
     }
 }

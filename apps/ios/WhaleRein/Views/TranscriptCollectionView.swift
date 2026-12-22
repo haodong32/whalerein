@@ -12,6 +12,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
     let hostId: String
     let sessionId: String
     let scrollToBottomTrigger: Int
+    var bottomContentInset: CGFloat = 0
     @Binding var isNearBottom: Bool
     @Binding var hasUnreadBelow: Bool
 
@@ -34,7 +35,13 @@ struct TranscriptCollectionView: UIViewRepresentable {
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .interactive
-        collectionView.contentInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
+        collectionView.contentInset = UIEdgeInsets(
+            top: 4,
+            left: 0,
+            bottom: TranscriptUIKitCollectionView.baseBottomContentInset,
+            right: 0
+        )
+        collectionView.applyBottomContentInset(bottomContentInset)
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             collectionView.topEdgeEffect.style = .soft
@@ -50,6 +57,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
     }
 
     func updateUIView(_ collectionView: TranscriptUIKitCollectionView, context: Context) {
+        collectionView.applyBottomContentInset(bottomContentInset)
         context.coordinator.update(
             bridge: bridge,
             reasoningVisible: reasoningVisible,
@@ -71,11 +79,25 @@ struct TranscriptCollectionView: UIViewRepresentable {
 ///   grows (draft / approval / question bar) or the keyboard moves, which can
 ///   change `bounds.size` not at all.
 final class TranscriptUIKitCollectionView: UICollectionView {
+    static let baseBottomContentInset: CGFloat = 8
+
     var onLayoutGeometryChanged: (() -> Void)?
     private var geometrySampler = TranscriptGeometrySampler()
     /// True while the host runs its own layout pass; convergence then must not
     /// request a nested layout.
     private(set) var isInsideLayoutPass = false
+
+    /// Keeps the transcript and its scroll indicator clear of the floating
+    /// composer while the collection view extends edge-to-edge behind it.
+    func applyBottomContentInset(_ extraBottomInset: CGFloat) {
+        let target = Self.baseBottomContentInset + max(0, extraBottomInset)
+        guard abs(contentInset.bottom - target) > 0.5
+            || abs(verticalScrollIndicatorInsets.bottom - target) > 0.5
+        else { return }
+        contentInset.bottom = target
+        verticalScrollIndicatorInsets.bottom = target
+        sampleLayoutGeometry()
+    }
 
     override func layoutSubviews() {
         // Stay inside the flag while sampling: convergence triggered by the

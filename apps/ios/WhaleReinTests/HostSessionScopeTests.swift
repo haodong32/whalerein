@@ -100,6 +100,103 @@ struct HostSessionScopeTests {
         }
     }
 
+    @Test("cached session list while syncing shows connecting instead of Online · 0 Agents")
+    func cachedSessionListWhileSyncingShowsConnecting() {
+        let cachedLoading = makeSessionListSnapshot(
+            displayState: .content,
+            showingCached: true,
+            agents: []
+        )
+
+        // Cloud directory reports host.online == true before monitor handshake completes.
+        #expect(
+            AppStateBridge.sessionConnectionPresentation(
+                hasHostSnapshot: false,
+                rawStatus: .connected,
+                snapshot: cachedLoading
+            ) == .connecting
+        )
+
+        // Monitor connected, but live session/agent inventory is still loading over cached rows.
+        #expect(
+            AppStateBridge.sessionConnectionPresentation(
+                hasHostSnapshot: true,
+                rawStatus: .connected,
+                snapshot: cachedLoading
+            ) == .connecting
+        )
+
+        // Confirmed offline with cached rows keeps the offline-cached banner.
+        #expect(
+            AppStateBridge.sessionConnectionPresentation(
+                hasHostSnapshot: true,
+                rawStatus: .offline,
+                snapshot: cachedLoading
+            ) == .hostOffline(cached: true)
+        )
+
+        // Failed live refresh over cached rows never claims 0 Agents or gets stuck connecting.
+        let cachedFailed = makeSessionListSnapshot(
+            displayState: .content,
+            error: AppError(code: .unavailable, retryable: true),
+            showingCached: true,
+            agents: []
+        )
+        #expect(
+            AppStateBridge.sessionConnectionPresentation(
+                hasHostSnapshot: false,
+                rawStatus: .connected,
+                snapshot: cachedFailed
+            ) == .healthy(agentCount: nil)
+        )
+
+        // Once live inventory arrives, report the real online Agent count.
+        let liveReady = makeSessionListSnapshot(
+            displayState: .content,
+            showingCached: false,
+            agents: [
+                summary(agentId: "a1", name: "Codex", isOnline: true),
+                summary(agentId: "a2", name: "DSH", isOnline: true),
+            ]
+        )
+        #expect(
+            AppStateBridge.sessionConnectionPresentation(
+                hasHostSnapshot: true,
+                rawStatus: .connected,
+                snapshot: liveReady
+            ) == .healthy(agentCount: 2)
+        )
+    }
+
+    private func makeSessionListSnapshot(
+        displayState: SessionListDisplayState,
+        error: AppError? = nil,
+        showingCached: Bool,
+        agents: [SessionListAgentSummary]
+    ) -> SessionListSnapshot {
+        SessionListSnapshot(
+            revision: 1,
+            hostId: "host-1",
+            displayState: displayState,
+            error: error,
+            rows: [],
+            workspaces: [],
+            agents: agents,
+            isMultiAgent: agents.count > 1,
+            agentFilter: nil,
+            cwdFilter: nil,
+            showingCached: showingCached,
+            complete: !showingCached,
+            hasMore: false,
+            loadingMore: false,
+            query: "",
+            showsArchived: false,
+            archivedCount: 0,
+            emptyReason: nil,
+            suggestedCreateCwd: ""
+        )
+    }
+
     private func summary(
         agentId: String,
         name: String,

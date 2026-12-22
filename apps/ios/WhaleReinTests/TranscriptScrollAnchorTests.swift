@@ -513,6 +513,36 @@ struct TranscriptGeometrySamplerTests {
         collectionView.adjustedContentInsetDidChange()
         #expect(changes > afterViewport)
     }
+
+    @Test("collection view applies composer bottom inset and notifies anchor")
+    func collectionViewAppliesComposerBottomInset() {
+        var config = UICollectionLayoutListConfiguration(appearance: .plain)
+        config.showsSeparators = false
+        let layout = UICollectionViewCompositionalLayout.list(using: config)
+        let collectionView = TranscriptUIKitCollectionView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            collectionViewLayout: layout
+        )
+        var changes = 0
+        collectionView.onLayoutGeometryChanged = { changes += 1 }
+
+        collectionView.applyBottomContentInset(-12)
+        #expect(collectionView.contentInset.bottom == TranscriptUIKitCollectionView.baseBottomContentInset)
+        #expect(collectionView.verticalScrollIndicatorInsets.bottom == TranscriptUIKitCollectionView.baseBottomContentInset)
+        let afterBase = changes
+        #expect(afterBase >= 1)
+
+        // Sub-pixel jitter does not re-trigger geometry convergence.
+        collectionView.applyBottomContentInset(0.2)
+        #expect(changes == afterBase)
+
+        // Mounting the composer (input bar + model picker) grows both insets
+        // and notifies the anchor so a pinned transcript stays above the bar.
+        collectionView.applyBottomContentInset(98)
+        #expect(collectionView.contentInset.bottom == TranscriptUIKitCollectionView.baseBottomContentInset + 98)
+        #expect(collectionView.verticalScrollIndicatorInsets.bottom == TranscriptUIKitCollectionView.baseBottomContentInset + 98)
+        #expect(changes > afterBase)
+    }
 }
 
 // MARK: - Coordinator wiring

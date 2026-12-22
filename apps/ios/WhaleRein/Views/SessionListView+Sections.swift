@@ -17,7 +17,7 @@ extension SessionListView {
         return bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
     }
 
-    /// Host status row: every list state renders it, empty or not.
+    /// Host status row rendered whenever a Host is selected.
     var hostStatusStrip: some View {
         HStack(spacing: 8) {
             ConnectionStatusIndicator(presentation: hostPresentation, style: .full)
@@ -32,20 +32,23 @@ extension SessionListView {
     /// Single compact header section inside the List so the Host status, optional
     /// Agent chips, and mode picker stay tight under the large navigation title
     /// without stacking empty inset-grouped section gaps.
+    @ViewBuilder
     var workbenchHeaderSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 10) {
-                hostStatusStrip
-                if bridge.isMultiAgent, effectiveDisplayState == .content, !isSearching {
-                    agentChipsBar
+        if host != nil {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    hostStatusStrip
+                    if bridge.isMultiAgent, effectiveDisplayState == .content, !isSearching {
+                        agentChipsBar
+                    }
+                    if !isSearching, effectiveDisplayState == .content {
+                        modePicker
+                    }
                 }
-                if !isSearching, effectiveDisplayState == .content {
-                    modePicker
-                }
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
-            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 6, trailing: 0))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
         }
     }
 
@@ -78,10 +81,12 @@ extension SessionListView {
             Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) }
         } label: {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(chip.isOnline ? Color.green : Color(.tertiaryLabel))
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
+                if !chip.isAll, !chip.isOnline {
+                    Circle()
+                        .fill(chip.isSelected ? Color.white.opacity(0.65) : Color(.tertiaryLabel))
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
                 Text(verbatim: chip.title)
                     .font(.subheadline.weight(chip.isSelected ? .semibold : .regular))
                     .lineLimit(1)
@@ -94,7 +99,11 @@ extension SessionListView {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .foregroundStyle(chip.isSelected ? Color.white : Color.primary)
+            .foregroundStyle(
+                chip.isSelected
+                    ? Color.white
+                    : (chip.isAll || chip.isOnline ? Color.primary : Color.secondary)
+            )
             .background(
                 chip.isSelected ? Color.accentColor : Color(.secondarySystemFill),
                 in: Capsule()
@@ -424,10 +433,12 @@ struct ProjectSectionsView: View {
                 } header: {
                     if let agent = section.agent {
                         HStack(spacing: 7) {
-                            Circle()
-                                .fill(agent.isOnline ? Color.green : Color(.tertiaryLabel))
-                                .frame(width: 7, height: 7)
-                                .accessibilityHidden(true)
+                            if !agent.isOnline {
+                                Circle()
+                                    .fill(Color(.tertiaryLabel))
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                            }
                             Text(verbatim: agent.name)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(agent.isOnline ? Color(.label) : .secondary)

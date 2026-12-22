@@ -1262,6 +1262,15 @@ async fn finish_load_sessions_shared(
             let mut seen_marks = seen_marks;
             absorb_open_session_seen_shared(shared, host_id, &list, &mut seen_marks).await;
             shared.commit(&scope, |state| {
+                for summary in &list.sessions {
+                    if !summary.instance_id.is_empty() {
+                        state.session_management.record_session_agent(
+                            host_id,
+                            &summary.session_id,
+                            &summary.instance_id,
+                        );
+                    }
+                }
                 state.session_list.apply_page(
                     page_token,
                     host_id,

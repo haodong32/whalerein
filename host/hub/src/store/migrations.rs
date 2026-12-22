@@ -9,7 +9,7 @@ use super::{presence, Store, StoreError, StoreResult};
 use crate::state_acl::secure_state_file;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 pub(super) const SCHEMA_V1: &str = r#"
 CREATE TABLE meta (
@@ -420,6 +420,19 @@ impl Store {
                     &sql,
                     rusqlite::params_from_iter(crate::types::DURABLE_RESULT_KINDS.iter().copied()),
                 )?;
+            }
+            if found < 15 {
+                let mut stmt = tx.prepare("PRAGMA table_info(sessions)")?;
+                let columns: Vec<String> = stmt
+                    .query_map([], |row| row.get(1))?
+                    .collect::<Result<_, _>>()?;
+                drop(stmt);
+                if !columns.iter().any(|name| name == "needs_confirmation") {
+                    tx.execute(
+                        "ALTER TABLE sessions ADD COLUMN needs_confirmation INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
