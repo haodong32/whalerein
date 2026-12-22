@@ -901,11 +901,15 @@ impl Core {
         self.sync_service()?.load_sessions(host_id)
     }
 
-    /// Read the persisted Agent owning one cached session without a Host call.
+    /// Read the Agent owning one cached session for cache-first resolution.
     ///
-    /// The mapping is materialized alongside cached session rows, so a cold
-    /// start or deep link can resolve a session's Agent even when the session
-    /// list has not been loaded and the Host is offline.
+    /// The sealed session summary is the authenticated attribution; the
+    /// readable index is derived from it and repaired when they differ. When
+    /// the sealed summary names no Agent, the row is unmapped for attribution
+    /// (the readable index may still serve this cache-first lookup). This works
+    /// without a Host call, so a cold start or deep link can resolve a session's
+    /// Agent even when the session list has not been loaded and the Host is
+    /// offline.
     pub fn cached_session_agent(
         &self,
         host_id: &str,

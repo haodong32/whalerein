@@ -702,6 +702,48 @@ impl SessionManagementStore {
         token
     }
 
+    /// Explicitly validate a captured catalog load before its result may apply.
+    ///
+    /// Catalog persistence used to rely on `resolve_session_agent`'s incidental
+    /// `record_session_agent`/`forget_session_agent` side effects to invalidate
+    /// the fence when the mapping moved. This predicate makes the apply gate
+    /// independent of those side effects: it requires the same active or
+    /// inspection target, the captured generation, and the Agent resolved for
+    /// the load. If the target/fence is ours but attribution has drifted without
+    /// an intervening invalidation, it closes this generation and clears the
+    /// projection so a late catalog cannot render.
+    pub(crate) fn catalog_generation_is_current(
+        &mut self,
+        session: &SessionRef,
+        active: bool,
+        generation: OpToken,
+        expected_agent: Option<&str>,
+    ) -> bool {
+        let target_current = if active {
+            self.is_active_session(session)
+        } else {
+            self.inspection_target.as_ref() == Some(session)
+        };
+        let fence_current = if active {
+            self.catalog_fence.accepts(generation)
+        } else {
+            self.inspection_catalog_fence.accepts(generation)
+        };
+        if !target_current || !fence_current {
+            return false;
+        }
+        if self
+            .agent_id_for(&session.host_id, &session.session_id)
+            .as_deref()
+            != expected_agent
+        {
+            self.refresh_agent_bound_projections(&session.host_id, &session.session_id, None);
+            self.bump();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn apply_catalog(&mut self, token: OpToken, catalog: ModelCatalog) {
         if !self.catalog_fence.accepts(token) {
             return;
@@ -1898,6 +1940,56 @@ mod tests {
         assert_eq!(snapshot.catalog_status, LoadStatus::Ready);
         assert!(snapshot.catalog_error.is_none());
         assert!(snapshot.picker.is_some());
+    }
+
+    #[test]
+    fn explicit_catalog_validation_closes_unfenced_agent_drift() {
+        let mut store = SessionManagementStore::default();
+        let session = SessionRef::new("host", "s1");
+        store.set_scope("host", Some("s1"));
+        let generation = store.begin_catalog();
+        // The resolver may record a mapping without invalidating the fence
+        // (None -> A does not look like a reassignment). The explicit apply
+        // gate still sees expected `None` versus current `agent-a`.
+        store.record_session_agent("host", "s1", "agent-a");
+        assert!(!store.catalog_generation_is_current(&session, true, generation, None));
+        store.apply_catalog(generation, catalog());
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+
+        // A new generation that explicitly expects the current Agent passes.
+        let generation = store.begin_catalog();
+        assert!(store.catalog_generation_is_current(&session, true, generation, Some("agent-a")));
+        store.apply_catalog(generation, catalog());
+        assert!(store.snapshot().catalog.is_some());
+
+        // A mismatch on our own current target closes the generation and
+        // clears the projection instead of letting a late catalog render.
+        let generation = store.begin_catalog();
+        assert!(!store.catalog_generation_is_current(&session, true, generation, Some("agent-b")));
+        store.apply_catalog(generation, catalog());
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+    }
+
+    #[test]
+    fn explicit_catalog_validation_for_an_older_target_keeps_the_newer_fence() {
+        let mut store = SessionManagementStore::default();
+        let older = SessionRef::new("host", "older");
+        let newer = SessionRef::new("host", "newer");
+        let older_generation = store.begin_inspection_catalog(&older);
+        let newer_generation = store.begin_inspection_catalog(&newer);
+        assert!(!store.catalog_generation_is_current(&older, false, older_generation, None));
+        assert!(store.catalog_generation_is_current(&newer, false, newer_generation, None));
+        store.apply_inspection_catalog(newer_generation, catalog());
+        assert!(store
+            .snapshot()
+            .inspection
+            .expect("inspection")
+            .catalog
+            .is_some());
     }
 
     #[test]

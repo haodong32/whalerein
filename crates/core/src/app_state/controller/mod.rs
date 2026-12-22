@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app_state::action::AppAction;
-use crate::app_state::backend::{AttachmentRequest, CoreBackend, SendFollowResult};
+use crate::app_state::backend::{
+    AttachmentRequest, CachedAgentLookup, CoreBackend, SendFollowResult,
+};
 use crate::app_state::delta::LiveDelta;
 use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::observer::{

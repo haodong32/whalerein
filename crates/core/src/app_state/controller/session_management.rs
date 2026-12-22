@@ -1,17 +1,19 @@
 //! Model catalog, model selection, session details, create and fork intents.
 
+use crate::app_state::stores::op_fence::OpToken;
+
 use super::*;
 
 impl AppController {
     /// Resolve the authoritative persisted `(host, session) -> Agent` mapping.
     ///
-    /// Live-like backends advertise an authoritative cache: `Ok(None)` then
-    /// means the session is unmapped/deleted, so a stale memo must not win. We
-    /// still try `load_session_details` (GetSession) before pruning, which also
-    /// covers a cold deep link with no cached row; a successful details read
-    /// writes through to the cache and memo. Scenario/read-only backends keep
-    /// the memo fallback because their lookup is not authoritative; if neither
-    /// cache nor memo resolves, they too may use the details fallback.
+    /// The backend reports an explicit [`CachedAgentLookup`]: `Found` is an
+    /// authoritative mapping, `Absent` is an authoritative miss (the session is
+    /// unmapped/deleted, so a stale memo must not win), and `Unsupported` keeps
+    /// the memo fallback for read-only, scenario and fake backends. A cache
+    /// error also falls back to the memo without pruning. When neither cache
+    /// nor memo resolves, `load_session_details` (GetSession) is tried before
+    /// pruning; a successful details read writes through to the cache and memo.
     async fn resolve_session_agent(
         &self,
         token: &ScopeToken,
@@ -21,7 +23,6 @@ impl AppController {
         if host_id.is_empty() || session_id.is_empty() {
             return None;
         }
-        let authoritative = self.shared.backend.has_authoritative_session_agents();
         let mut authoritative_absent = false;
         match self
             .shared
@@ -29,7 +30,7 @@ impl AppController {
             .cached_session_agent(host_id, session_id)
             .await
         {
-            Ok(Some(agent_id)) if !agent_id.is_empty() => {
+            Ok(CachedAgentLookup::Found(agent_id)) if !agent_id.is_empty() => {
                 let recorded = self.shared.commit(token, |state| {
                     state
                         .session_management
@@ -38,12 +39,12 @@ impl AppController {
                 recorded?;
                 return Some(agent_id);
             }
-            Ok(None) | Ok(Some(_)) if !authoritative => {
+            Ok(CachedAgentLookup::Unsupported) => {
                 if let Some(agent_id) = self.memo_session_agent(host_id, session_id) {
                     return Some(agent_id);
                 }
             }
-            Ok(None) | Ok(Some(_)) => {
+            Ok(CachedAgentLookup::Absent) | Ok(CachedAgentLookup::Found(_)) => {
                 // Authoritative absence: do not trust a stale memo, but let the
                 // details fallback below recover a live mapping if one exists.
                 authoritative_absent = true;
@@ -114,40 +115,81 @@ impl AppController {
         }
     }
 
+    /// Persist the live catalog and explicitly decide whether the captured
+    /// catalog generation may still apply.
+    ///
+    /// Mapping refreshes happen before and after the conditional write so the
+    /// memo and local cache stay aligned, but their incidental fence
+    /// invalidation is not the apply gate. `catalog_generation_is_current`
+    /// explicitly checks the target, captured generation and resolved Agent;
+    /// only `true` lets the caller apply. A false result for an older target or
+    /// generation leaves any newer projection untouched.
     async fn persist_model_catalog(
         &self,
         token: &ScopeToken,
-        host_id: &str,
-        session_id: &str,
+        session: &SessionRef,
         agent_id: Option<&str>,
         catalog: &crate::api::ModelCatalog,
-    ) {
+        generation: OpToken,
+        active: bool,
+    ) -> bool {
+        let host_id = session.host_id.as_str();
+        let session_id = session.session_id.as_str();
         let Some(agent_id) = agent_id else {
-            return;
+            return self
+                .catalog_generation_current(token, session, active, generation, None)
+                .await;
         };
         // The session may have been reassigned while the live read was in
-        // flight. Re-resolve before writing: a changed mapping invalidates the
-        // old projection and must not persist the returned catalog under the
-        // old Agent. The backend then re-checks the mapping atomically with
-        // the cache write, closing the window between check and write.
+        // flight. Refresh the mapping before writing so the old projection is
+        // invalidated and the returned catalog is not persisted under the old
+        // Agent. The backend then re-checks the mapping atomically with the
+        // cache write, closing the window between check and write.
         if self
             .resolve_session_agent(token, host_id, session_id)
             .await
             .as_deref()
             != Some(agent_id)
         {
-            return;
+            // Explicitly close the captured generation even if the refresh did
+            // not happen to invalidate it as a side effect.
+            let _ = self
+                .catalog_generation_current(token, session, active, generation, Some(agent_id))
+                .await;
+            return false;
         }
         let _ = self
             .shared
             .backend
             .save_model_catalog_for_session(host_id, session_id, agent_id, catalog)
             .await;
-        // Re-resolve on both outcomes: a rejected write means the mapping moved
-        // before the atomic check, while a successful write can still be
-        // followed by a reassignment before the UI apply. Either way the memo
-        // and any still-valid catalog fence must reflect the current Agent.
+        // Refresh on both outcomes so the memo reflects any mapping that moved
+        // before/after the atomic write. The explicit validation below decides
+        // whether this catalog may still apply; it does not rely on the refresh
+        // having invalidated the fence incidentally.
         let _ = self.resolve_session_agent(token, host_id, session_id).await;
+        self.catalog_generation_current(token, session, active, generation, Some(agent_id))
+            .await
+    }
+
+    async fn catalog_generation_current(
+        &self,
+        token: &ScopeToken,
+        session: &SessionRef,
+        active: bool,
+        generation: OpToken,
+        expected_agent: Option<&str>,
+    ) -> bool {
+        self.shared
+            .commit(token, |state| {
+                state.session_management.catalog_generation_is_current(
+                    session,
+                    active,
+                    generation,
+                    expected_agent,
+                )
+            })
+            .unwrap_or(false)
     }
 
     pub(super) async fn load_model_catalog(&self) -> AppResult<()> {
@@ -173,19 +215,23 @@ impl AppController {
         let key = session.key();
         match self.shared.backend.load_model_catalog(&key).await {
             Ok(catalog) => {
-                self.persist_model_catalog(
-                    &token,
-                    &session.host_id,
-                    &session.session_id,
-                    agent_id.as_deref(),
-                    &catalog,
-                )
-                .await;
-                self.shared.commit(&token, |state| {
-                    state
-                        .session_management
-                        .apply_catalog(catalog_generation, catalog)
-                });
+                let apply = self
+                    .persist_model_catalog(
+                        &token,
+                        &session,
+                        agent_id.as_deref(),
+                        &catalog,
+                        catalog_generation,
+                        true,
+                    )
+                    .await;
+                if apply {
+                    self.shared.commit(&token, |state| {
+                        state
+                            .session_management
+                            .apply_catalog(catalog_generation, catalog)
+                    });
+                }
             }
             Err(error) => {
                 let error = AppError::from(error);
@@ -496,23 +542,27 @@ impl AppController {
             .await
         {
             Ok(catalog) => {
-                self.persist_model_catalog(
-                    &token,
-                    &session.host_id,
-                    &session.session_id,
-                    agent_id.as_deref(),
-                    &catalog,
-                )
-                .await;
-                self.shared.commit(&token, |state| {
-                    if active {
-                        state.session_management.apply_catalog(generation, catalog)
-                    } else {
-                        state
-                            .session_management
-                            .apply_inspection_catalog(generation, catalog)
-                    }
-                });
+                let apply = self
+                    .persist_model_catalog(
+                        &token,
+                        session,
+                        agent_id.as_deref(),
+                        &catalog,
+                        generation,
+                        active,
+                    )
+                    .await;
+                if apply {
+                    self.shared.commit(&token, |state| {
+                        if active {
+                            state.session_management.apply_catalog(generation, catalog)
+                        } else {
+                            state
+                                .session_management
+                                .apply_inspection_catalog(generation, catalog)
+                        }
+                    });
+                }
                 Ok(())
             }
             Err(error) => {

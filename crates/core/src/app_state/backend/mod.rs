@@ -33,6 +33,20 @@ pub use live::{live_backend, LiveCoreBackend};
 /// Boxed future used by the object-safe backend trait.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Result of a cache-first session→Agent lookup.
+///
+/// The three states are explicit so callers do not infer "no mapping" from a
+/// backend that simply has no local session cache. Only `Found` authorizes an
+/// attribution; `Absent` is an authoritative local-cache miss (the session may
+/// be unmapped or deleted), while `Unsupported` keeps the in-memory memo
+/// fallback for read-only, scenario and fake backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedAgentLookup {
+    Found(String),
+    Absent,
+    Unsupported,
+}
+
 /// One authorized Host plus the shell-level recovery and instance facts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShellStatus {
@@ -191,23 +205,17 @@ pub trait CoreBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, CoreResult<std::collections::HashMap<String, i64>>> {
         Box::pin(async { Ok(std::collections::HashMap::new()) })
     }
-    /// Read the persisted Agent owning one cached session, if known.
+    /// Read the persisted Agent owning one cached session for cache-first
+    /// resolution.
     ///
-    /// The default keeps read-only, scenario and fake backends source-compatible:
-    /// callers fall back to their in-memory session→Agent memo.
+    /// The default `Unsupported` keeps read-only, scenario and fake backends
+    /// source-compatible: callers retain their in-memory session→Agent memo.
     fn cached_session_agent(
         &self,
         _host_id: &str,
         _session_id: &str,
-    ) -> BoxFuture<'_, CoreResult<Option<String>>> {
-        Box::pin(async { Ok(None) })
-    }
-    /// Whether `cached_session_agent` is backed by an authoritative local
-    /// session cache, so `Ok(None)` means "no mapping" rather than "this
-    /// backend has no cache". Scenario/read-only backends keep the default
-    /// `false` and retain memo fallback.
-    fn has_authoritative_session_agents(&self) -> bool {
-        false
+    ) -> BoxFuture<'_, CoreResult<CachedAgentLookup>> {
+        Box::pin(async { Ok(CachedAgentLookup::Unsupported) })
     }
     /// Persist a monotonic local seen watermark for one session.
     fn mark_session_seen(

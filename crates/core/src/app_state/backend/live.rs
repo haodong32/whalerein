@@ -17,8 +17,9 @@ use crate::history::{HistoryPage, HistoryPageRequest};
 use tokio::sync::mpsc;
 
 use super::{
-    AttachmentDescriptor, AttachmentRequest, BoxFuture, CoreBackend, HostMonitorSubscription,
-    RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellStatus,
+    AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CoreBackend,
+    HostMonitorSubscription, RetainedOperation, RetainedOperations, SendFollowResult,
+    SessionSubscription, ShellStatus,
 };
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
@@ -328,14 +329,17 @@ impl CoreBackend for LiveCoreBackend {
         &self,
         host_id: &str,
         session_id: &str,
-    ) -> BoxFuture<'_, CoreResult<Option<String>>> {
+    ) -> BoxFuture<'_, CoreResult<CachedAgentLookup>> {
         let host_id = host_id.to_owned();
         let session_id = session_id.to_owned();
-        Box::pin(async move { self.core.cached_session_agent(&host_id, &session_id) })
-    }
-
-    fn has_authoritative_session_agents(&self) -> bool {
-        true
+        Box::pin(async move {
+            self.core
+                .cached_session_agent(&host_id, &session_id)
+                .map(|lookup| match lookup {
+                    Some(agent_id) if !agent_id.is_empty() => CachedAgentLookup::Found(agent_id),
+                    Some(_) | None => CachedAgentLookup::Absent,
+                })
+        })
     }
 
     fn mark_session_seen(

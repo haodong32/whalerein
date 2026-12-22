@@ -5187,9 +5187,9 @@ struct BarrierBackend {
     save_catalog_after_release: Option<Arc<tokio::sync::Notify>>,
     /// Persisted `(host, session) -> Agent` cache mappings.
     cached_session_agents: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
-    /// Whether the fake cache lookup is authoritative (live-like) or
-    /// scenario-like (memo fallback on `None`).
-    authoritative_session_agents: bool,
+    /// Whether a missing fake mapping reports `Absent` (live-like) or
+    /// `Unsupported` (scenario-like memo fallback).
+    cached_agent_lookup_authoritative: bool,
     /// Persisted per-Agent model catalogs.
     cached_model_catalogs:
         std::sync::Mutex<std::collections::HashMap<(String, String), crate::api::ModelCatalog>>,
@@ -5310,7 +5310,7 @@ impl BarrierBackend {
             save_catalog_after_entered: None,
             save_catalog_after_release: None,
             cached_session_agents: std::sync::Mutex::new(std::collections::HashMap::new()),
-            authoritative_session_agents: false,
+            cached_agent_lookup_authoritative: false,
             cached_model_catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
             saved_model_catalogs: std::sync::Mutex::new(Vec::new()),
             session_details: None,
@@ -5488,17 +5488,26 @@ impl CoreBackend for BarrierBackend {
         &self,
         host_id: &str,
         session_id: &str,
-    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<Option<String>>> {
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::CachedAgentLookup>,
+    > {
         let agent = self
             .cached_session_agents
             .lock()
             .expect("cached session agents")
             .get(&(host_id.to_owned(), session_id.to_owned()))
             .cloned();
-        Box::pin(async move { Ok(agent) })
-    }
-    fn has_authoritative_session_agents(&self) -> bool {
-        self.authoritative_session_agents
+        let authoritative = self.cached_agent_lookup_authoritative;
+        Box::pin(async move {
+            Ok(match agent {
+                Some(agent) if !agent.is_empty() => {
+                    crate::app_state::backend::CachedAgentLookup::Found(agent)
+                }
+                _ if authoritative => crate::app_state::backend::CachedAgentLookup::Absent,
+                _ => crate::app_state::backend::CachedAgentLookup::Unsupported,
+            })
+        })
     }
     fn stop_host_monitor(
         &self,
@@ -9057,7 +9066,7 @@ async fn conditional_write_rejection_reresolves_agent_and_invalidates_fence() {
 #[tokio::test]
 async fn authoritative_cache_deletion_prunes_memo_catalog_and_fence() {
     let mut backend = BarrierBackend::new();
-    backend.authoritative_session_agents = true;
+    backend.cached_agent_lookup_authoritative = true;
     backend.catalog_offline = true;
     seed_backend_agent_mapping(&backend, "host-1", "session-pruned", "agent-a");
     seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-provider");
@@ -9162,13 +9171,18 @@ async fn scenario_backend_keeps_memo_fallback_when_cache_is_not_authoritative() 
         }),
         Some("agent-1".to_owned())
     );
-    assert!(!backend.has_authoritative_session_agents());
+    assert!(matches!(
+        backend
+            .cached_session_agent("host-local", "session-idle")
+            .await,
+        Ok(crate::app_state::backend::CachedAgentLookup::Unsupported)
+    ));
 }
 
 #[tokio::test]
 async fn deep_link_without_cached_mapping_uses_details_to_hydrate_and_persist() {
     let mut backend = BarrierBackend::new();
-    backend.authoritative_session_agents = true;
+    backend.cached_agent_lookup_authoritative = true;
     backend.session_details = Some(cached_session_summary("session-no-cache", "agent-b"));
     seed_backend_model_catalog(&backend, "host-1", "agent-b", "cached-provider");
     let backend = Arc::new(backend);
@@ -9292,7 +9306,7 @@ async fn slow_agent_resolve_does_not_steal_inspection_from_another_session() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut backend = BarrierBackend::new();
-    backend.authoritative_session_agents = true;
+    backend.cached_agent_lookup_authoritative = true;
     backend
         .session_details_by_key
         .lock()
@@ -9401,7 +9415,7 @@ async fn slow_agent_resolve_does_not_steal_inspection_session_model_from_another
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut backend = BarrierBackend::new();
-    backend.authoritative_session_agents = true;
+    backend.cached_agent_lookup_authoritative = true;
     backend
         .session_details_by_key
         .lock()
@@ -9503,7 +9517,7 @@ async fn slow_agent_resolve_cannot_recreate_inspection_for_removed_host() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut backend = BarrierBackend::new();
-    backend.authoritative_session_agents = true;
+    backend.cached_agent_lookup_authoritative = true;
     backend
         .session_details_by_key
         .lock()
