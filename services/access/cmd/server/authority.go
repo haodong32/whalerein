@@ -99,7 +99,22 @@ func processHostReady(ctx context.Context, hostID string, ready *whalereinv1.Hos
 	}
 	revocationErr := replayRevocations(ctx, hostID)
 	routeErr := routes.Attach(ctx, hostID, ready)
-	enrollmentErr := handleEnrollment(ctx, hostID)
+	routeReady := routeErr == nil
+	if routeErr != nil && !errors.Is(routeErr, route.ErrRouteAttachRefused) {
+		// A duplicate HostReady can race a transient control failure after its
+		// route already opened. That exact generation is ready even though the
+		// redundant attach push is queued for retry; a terminal refusal or an
+		// unopened route must not advance enrollment.
+		if current, open := routes.Route(hostID); open &&
+			current.GetGeneration() == ready.GetRouteGeneration() {
+			routeReady = true
+			routeErr = nil
+		}
+	}
+	var enrollmentErr error
+	if routeReady && handleEnrollment != nil {
+		enrollmentErr = handleEnrollment(ctx, hostID)
+	}
 	return errors.Join(revocationErr, enrollmentErr, routeErr)
 }
 

@@ -56,7 +56,9 @@ type database interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	Begin(context.Context) (pgx.Tx, error)
 	// BeginRead starts a read-only transaction that must not run write-path
-	// session-authority cleanup or accept writes.
+	// session-authority cleanup or accept writes. SQLite enforces this with
+	// PRAGMA query_only for the transaction duration; the wrapper resets it
+	// on Commit/Rollback.
 	BeginRead(context.Context) (pgx.Tx, error)
 }
 

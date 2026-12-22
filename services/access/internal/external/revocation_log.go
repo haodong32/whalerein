@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 // revocationRemovalTarget matches Central's hosts.RemovalTarget JSON encoding
@@ -22,11 +24,13 @@ type revocationRemovalTarget struct {
 //
 // Because revocation_log is environment-scoped, every Access node in the
 // environment observes every host_removed entry. A node that does not hold
-// this Host treats the entry as a no-op so the environment-wide cursor does not
-// stall on every other node's Hosts. An idempotent replay of the same removal is
-// handled by the store, which returns the frozen row; a target mismatch or an
-// operation conflict is a real divergence and must fail closed instead of
-// being reported as applied and never retried.
+// this Host persists a foreign removal tombstone (host, removal operation and
+// removal target) and otherwise returns nil so the environment-wide cursor does
+// not stall on every other node's Hosts; the tombstone fences a delayed target
+// migration bootstrap for the removed enrollment. An idempotent replay of the
+// same removal is handled by the store, which returns the frozen row; a target
+// mismatch or an operation conflict is a real divergence and must fail closed
+// instead of being reported as applied and never retried.
 func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error {
 	if s == nil {
 		return errors.New("external: service is required")
@@ -51,11 +55,33 @@ func (s *Service) RemoveHostFromLog(ctx context.Context, hostID, operationID str
 	if operationID == "" {
 		return errors.New("external: host_removed entry requires operation id")
 	}
-	_, err := s.RemoveHost(ctx, hostID, RemovalRequest{
+	request := RemovalRequest{
 		RemovalOperationID: operationID,
 		Target:             target,
-	})
+	}
+	_, err := s.RemoveHost(ctx, hostID, request)
 	if errors.Is(err, ErrNotFound) {
+		// The Host is served by another Access node. Persist its removal target
+		// so a delayed target-scoped recovery authorization cannot later
+		// recreate the removed enrollment when the Host migrates here. A store
+		// failure stalls the revocation cursor instead of silently skipping the
+		// fence.
+		type foreignHostRemovalStore interface {
+			RecordForeignHostRemoval(ctx context.Context, hostID, removalOperationID string, target *store.RemovalTarget, at time.Time) error
+		}
+		if fs, ok := s.store.(foreignHostRemovalStore); ok {
+			if recErr := fs.RecordForeignHostRemoval(ctx, hostID, operationID,
+				(*store.RemovalTarget)(target), s.now()); recErr != nil {
+				return fmt.Errorf("external: record foreign host removal: %w", recErr)
+			}
+		}
+		// A bootstrap may have committed between RemoveHost's ErrNotFound and
+		// the tombstone write. Re-run the same removal once now that the
+		// tombstone is durable: if a local enrollment appeared, disable it; if
+		// not, the tombstone fences any later target bootstrap.
+		if _, retryErr := s.RemoveHost(ctx, hostID, request); retryErr != nil && !errors.Is(retryErr, ErrNotFound) {
+			return fmt.Errorf("external: enforce host_removed entry: %w", retryErr)
+		}
 		return nil
 	}
 	if err != nil {

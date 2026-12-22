@@ -23,6 +23,10 @@ use crate::types::{Completeness, SessionPage, StoreKind};
 /// Outcome of applying one inventory page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InventoryApply {
+    /// True when the page was applied to this instance at the requested
+    /// generation. A rejected page (`stale-generation`, `unshared`) must never
+    /// promote availability or expose rows.
+    pub applied: bool,
     /// True when the page replaced membership.
     pub replaced: bool,
     /// Stable reason for diagnostics: `complete`, `partial`, `stale-generation`
@@ -31,8 +35,17 @@ pub struct InventoryApply {
 }
 
 impl InventoryApply {
-    fn unchanged(reason: &'static str) -> Self {
+    fn applied_partial() -> Self {
         Self {
+            applied: true,
+            replaced: false,
+            reason: "partial",
+        }
+    }
+
+    fn rejected(reason: &'static str) -> Self {
+        Self {
+            applied: false,
             replaced: false,
             reason,
         }
@@ -68,30 +81,33 @@ impl Inventory {
         generation: u64,
         page: &SessionPage,
     ) -> HubResult<InventoryApply> {
-        let replaced = match page.completeness {
-            Completeness::Complete => self.store.replace_instance_inventory(
-                authority,
-                &instance.registration,
-                generation,
-                &instance.incarnation,
-                &page.sessions,
-            )?,
-            Completeness::Partial => {
-                self.store.apply_partial_inventory(
+        match page.completeness {
+            Completeness::Complete => {
+                if self.store.replace_instance_inventory(
                     authority,
                     &instance.registration,
                     generation,
                     &instance.incarnation,
                     &page.sessions,
-                )?;
-                false
+                )? {
+                    return Ok(InventoryApply {
+                        applied: true,
+                        replaced: true,
+                        reason: "complete",
+                    });
+                }
             }
-        };
-        if replaced {
-            return Ok(InventoryApply {
-                replaced: true,
-                reason: "complete",
-            });
+            Completeness::Partial => {
+                if self.store.apply_partial_inventory(
+                    authority,
+                    &instance.registration,
+                    generation,
+                    &instance.incarnation,
+                    &page.sessions,
+                )? {
+                    return Ok(InventoryApply::applied_partial());
+                }
+            }
         }
         let current = self
             .store
@@ -101,7 +117,7 @@ impl Inventory {
             Some(row) if row.visibility_generation != generation => "stale-generation",
             _ => "partial",
         };
-        Ok(InventoryApply::unchanged(reason))
+        Ok(InventoryApply::rejected(reason))
     }
 
     /// Apply one cold first page without complete membership.
@@ -123,7 +139,7 @@ impl Inventory {
             &page.sessions,
         )?;
         if applied {
-            return Ok(InventoryApply::unchanged("partial"));
+            return Ok(InventoryApply::applied_partial());
         }
         let current = self
             .store
@@ -133,7 +149,7 @@ impl Inventory {
             Some(row) if row.visibility_generation != generation => "stale-generation",
             _ => "partial",
         };
-        Ok(InventoryApply::unchanged(reason))
+        Ok(InventoryApply::rejected(reason))
     }
 
     /// Authorized rows for one instance at its current generation.

@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
+use whalerein_hub::observe::Diagnostics;
 use whalerein_hub::runtime::CloudState;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::router::HostRouter;
@@ -69,19 +70,30 @@ async fn one_failed_connect_records_exactly_one_disconnect() {
 
 #[tokio::test]
 async fn a_clean_relay_close_records_a_disconnect_and_degrades_the_link() {
-    assert_close_records_disconnect(Some(CloseFrame {
+    assert_relay_loss_records_disconnect(RelayLoss::Close(Some(CloseFrame {
         code: CloseCode::Normal,
         reason: "relay restart".into(),
-    }))
+    })))
     .await;
 }
 
 #[tokio::test]
 async fn a_relay_stream_end_without_a_close_frame_records_a_disconnect() {
-    assert_close_records_disconnect(None).await;
+    assert_relay_loss_records_disconnect(RelayLoss::Close(None)).await;
 }
 
-async fn assert_close_records_disconnect(close: Option<CloseFrame>) {
+#[tokio::test]
+async fn a_malformed_relay_frame_records_a_disconnect_and_degrades_the_link() {
+    assert_relay_loss_records_disconnect(RelayLoss::MalformedFrame).await;
+}
+
+enum RelayLoss {
+    Close(Option<CloseFrame>),
+    MalformedFrame,
+}
+
+async fn assert_relay_loss_records_disconnect(loss: RelayLoss) {
+    let malformed = matches!(&loss, RelayLoss::MalformedFrame);
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
     hub.set_authority(
@@ -94,6 +106,8 @@ async fn assert_close_records_disconnect(close: Option<CloseFrame>) {
         "host-1",
         HostIdentity::generate(),
     ));
+    let diagnostics = Arc::new(Diagnostics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -119,6 +133,24 @@ async fn assert_close_records_disconnect(close: Option<CloseFrame>) {
                 _ => break,
             }
         }
+        if malformed {
+            // Keep the first socket open: the malformed frame alone must be
+            // accounted for as the loss, before any EOF/close could do so.
+            let _ = socket.send(Message::Binary(vec![0u8; 10].into())).await;
+            let _ = socket.flush().await;
+            closed_tx.send(()).await.unwrap();
+            let _ = release_rx.recv().await;
+            let (stream, _request) = listener.accept().await.expect("second accept");
+            let mut second = accept(stream).await;
+            reconnected_tx.send(()).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), second.next()).await;
+            drop(socket);
+            return;
+        }
+        let close = match loss {
+            RelayLoss::Close(close) => close,
+            RelayLoss::MalformedFrame => unreachable!("handled above"),
+        };
         if let Some(frame) = close {
             let _ = socket.send(Message::Close(Some(frame))).await;
             let _ = socket.flush().await;
@@ -166,6 +198,21 @@ async fn assert_close_records_disconnect(close: Option<CloseFrame>) {
         CloudState::Degraded,
         "the link must be degraded while the Host reconnects"
     );
+    let recent = diagnostics.recent();
+    assert!(
+        recent
+            .iter()
+            .any(|error| error.code == "transport_connection_failed"),
+        "the lost connection must stay in diagnostics: {recent:?}"
+    );
+    if malformed {
+        assert!(
+            recent
+                .iter()
+                .any(|error| error.code == "transport_frame_malformed"),
+            "the malformed frame must have its own protocol diagnostic: {recent:?}"
+        );
+    }
 
     release_tx.send(()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), reconnected_rx.recv())

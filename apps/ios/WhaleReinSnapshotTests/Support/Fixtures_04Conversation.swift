@@ -268,7 +268,7 @@ enum ConversationFixtures {
 
     /// Work-step block ids used by `TurnWorkDisclosure` / `CollapsibleReasoningStep`.
     static func workExpansionIds(itemId: String = "item-assistant-work") -> [String] {
-        [itemId, "\(itemId):r:0", "\(itemId):t:1"]
+        [itemId, "\(itemId):r:\(itemId)-reasoning", "\(itemId):t:\(itemId)-tool-1"]
     }
 
     static func toolItem(

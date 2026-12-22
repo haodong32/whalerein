@@ -1241,7 +1241,7 @@ mod tests {
         ]);
         let result = backend.refresh_questions(&key).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(CoreError::Security(_))),
             "a repeated question cursor must not become a current collection: {result:?}"
         );
         assert_eq!(
@@ -1260,7 +1260,7 @@ mod tests {
         ]);
         let result = backend.refresh_questions(&key).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(CoreError::Security(_))),
             "pages with different stamps must not become one current collection: {result:?}"
         );
     }
@@ -1272,7 +1272,7 @@ mod tests {
             std::collections::VecDeque::from([question_page("epoch-1", 1, "batch-1", "", false)]);
         let result = backend.refresh_questions(&key).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(CoreError::Security(_))),
             "an incomplete question page without a continuation is not a complete collection: {result:?}"
         );
     }
@@ -1285,7 +1285,7 @@ mod tests {
         access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([page]);
         let result = backend.refresh_questions(&key).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(CoreError::Security(_))),
             "a question page without a source stamp cannot become a current collection: {result:?}"
         );
     }
@@ -1299,7 +1299,7 @@ mod tests {
         ]);
         let result = backend.refresh_questions(&key).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(CoreError::Security(_))),
             "a duplicate question batch across pages must not be installed twice: {result:?}"
         );
     }
@@ -1338,7 +1338,7 @@ mod tests {
         backend.revoke_device().await.expect("revoke device");
         let result = backend.load_session_agents("host-1").await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(CoreError::NotPaired | CoreError::Revoked)),
             "a revoked device must not be served the cached Host catalog: {result:?}"
         );
     }
@@ -1740,8 +1740,20 @@ mod observe_replacement_tests {
         (dir, backend, key, access)
     }
 
-    fn seal(core: &Core, update: SessionUpdate) -> EventEnvelope {
-        let channel = core.runtime.channel("host-1").unwrap();
+    async fn seal(core: &Core, update: SessionUpdate) -> EventEnvelope {
+        // A reconnect/rotation during setup can briefly clear the runtime
+        // channel. Wait (bounded) for the current channel instead of racing it;
+        // the events must be sealed under whichever channel is current.
+        let channel = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(channel) = core.runtime.channel("host-1") {
+                    return channel;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("runtime channel must be available for event sealing");
         let aad = crate::security::EventAad {
             host_id: channel.host_id(),
             device_id: channel.device_id(),
@@ -1767,7 +1779,7 @@ mod observe_replacement_tests {
         }
     }
 
-    fn state_event(core: &Core, revision: u64) -> EventEnvelope {
+    async fn state_event(core: &Core, revision: u64) -> EventEnvelope {
         seal(
             core,
             SessionUpdate {
@@ -1792,6 +1804,7 @@ mod observe_replacement_tests {
                 )),
             },
         )
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1823,7 +1836,9 @@ mod observe_replacement_tests {
                 break;
             }
             seq += 1;
-            access.ws.publish_event(&state_event(&core, 10_000 + seq));
+            access
+                .ws
+                .publish_event(&state_event(&core, 10_000 + seq).await);
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         // Fill the old subscription's 256-event buffer without reading from it.
@@ -1842,7 +1857,9 @@ mod observe_replacement_tests {
         // task is parked in `sender.send` when the replacement begins.
         for _ in 0..30 {
             seq += 1;
-            access.ws.publish_event(&state_event(&core, 10_000 + seq));
+            access
+                .ws
+                .publish_event(&state_event(&core, 10_000 + seq).await);
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

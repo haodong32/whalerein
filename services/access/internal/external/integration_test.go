@@ -162,6 +162,8 @@ type harness struct {
 	prepared     map[string]*whalereinv1.HostEnrollmentRequest
 	signingKeys  map[string]ed25519.PrivateKey
 	authorityKey ed25519.PublicKey
+	data         *store.Store
+	service      *external.Service
 }
 
 func newHarness(t *testing.T) harness {
@@ -199,6 +201,8 @@ func newHarnessWithProvider(t *testing.T, provider accountProvider) harness {
 		prepared:     map[string]*whalereinv1.HostEnrollmentRequest{},
 		signingKeys:  map[string]ed25519.PrivateKey{},
 		authorityKey: authorityKey,
+		data:         data,
+		service:      service,
 	}
 }
 

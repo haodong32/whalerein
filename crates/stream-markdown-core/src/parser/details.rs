@@ -284,10 +284,20 @@ fn next_html_tag<'a>(
             slash -= 1;
         }
         let self_closing = slash > start && bytes[slash - 1] == b'/';
+        let name = &text[name_start..name_end];
+        if !closing && !self_closing && is_raw_text_html_element(name) {
+            if let Some(raw_end) = raw_text_element_end(text, start + end, name) {
+                cursor = raw_end;
+                continue;
+            }
+            // An unclosed raw-text element runs to the end of the input; no
+            // later tag can be structural.
+            return None;
+        }
         return Some(ScannedTag {
             start,
             end: start + end,
-            name: &text[name_start..name_end],
+            name,
             closing,
             self_closing,
         });
@@ -302,6 +312,37 @@ fn is_void_html_element(name: &str) -> bool {
     ];
     VOID.iter()
         .any(|element| name.eq_ignore_ascii_case(element))
+}
+
+/// Raw-text HTML elements whose content is text, never nested markup. Same-line
+/// `<details>`, `<summary>` or comment/raw text after a `<summary>` must not be
+/// mistaken for structure even though the line did not start with the raw tag.
+fn is_raw_text_html_element(name: &str) -> bool {
+    ["pre", "script", "style", "textarea"]
+        .iter()
+        .any(|element| name.eq_ignore_ascii_case(element))
+}
+
+/// Byte offset just past the closing tag for a raw-text element opened before
+/// `from`, or `None` when it is never closed.
+fn raw_text_element_end(text: &str, from: usize, name: &str) -> Option<usize> {
+    let closing = format!("</{name}");
+    let bytes = text.as_bytes();
+    let mut cursor = from;
+    while cursor < text.len() {
+        let offset = find_ci(&text[cursor..], &closing)?;
+        let position = cursor + offset;
+        let after = bytes.get(position + closing.len()).copied();
+        let boundary =
+            after.is_none_or(|byte| byte == b'>' || byte == b'/' || byte.is_ascii_whitespace());
+        if boundary {
+            if let Some(length) = tag_end(&text[position..]) {
+                return Some(position + length);
+            }
+        }
+        cursor = position + 1;
+    }
+    None
 }
 
 /// First direct-child `<summary` opening tag in `inner`, with the offset past
@@ -492,34 +533,19 @@ fn next_structural_tag(
     needle: &str,
     protected: &[Range<usize>],
 ) -> Option<(usize, usize)> {
-    let mut search = from;
-    let mut protected_index = protected.partition_point(|range| range.end <= from);
-    loop {
-        let offset = find_ci(&body[search..], needle)?;
-        let position = search + offset;
-        let after = body.as_bytes().get(position + needle.len()).copied();
-        let boundary =
-            after.is_none_or(|byte| byte == b'>' || byte == b'/' || byte.is_ascii_whitespace());
-        if !boundary {
-            search = position + 1;
-            continue;
+    // Use the attribute/comment/raw-text-aware scanner instead of a raw
+    // substring search so `</details>` inside a comment, `<pre>`, `<script>`,
+    // CDATA, declaration or processing instruction on the same line as
+    // `<summary>` cannot close the region early.
+    let closing = needle.starts_with("</");
+    let mut cursor = from;
+    while let Some(tag) = next_html_tag(body, cursor, 0, protected) {
+        if tag.closing == closing && tag.name.eq_ignore_ascii_case("details") {
+            return Some((tag.start, tag.end));
         }
-        let Some(tag_len) = tag_end(&body[position..]) else {
-            search = position + needle.len();
-            continue;
-        };
-        let tag_end = position + tag_len;
-        while protected_index < protected.len() && protected[protected_index].end <= position {
-            protected_index += 1;
-        }
-        if let Some(range) = protected.get(protected_index) {
-            if range.start <= position {
-                search = range.end.max(position + 1);
-                continue;
-            }
-        }
-        return Some((position, tag_end));
+        cursor = tag.end;
     }
+    None
 }
 
 #[cfg(test)]
@@ -663,6 +689,58 @@ mod tests {
             assert_eq!(fragment.summary, "S", "summary for {source:?}");
             assert_eq!(fragment.body, expected_body, "body for {source:?}");
         }
+    }
+
+    #[test]
+    fn same_line_raw_comment_and_pre_after_summary_are_not_details_structure() {
+        for (source, expected_body) in [
+            (
+                "<details><summary>S</summary><pre></details></pre></details>",
+                "<pre></details></pre>",
+            ),
+            (
+                "<details><summary>S</summary><script>const markup = \"</details>\";</script></details>",
+                "<script>const markup = \"</details>\";</script>",
+            ),
+            (
+                "<details><summary>S</summary><style>/* </details> */</style></details>",
+                "<style>/* </details> */</style>",
+            ),
+            (
+                "<details><summary>S</summary><textarea></details></textarea></details>",
+                "<textarea></details></textarea>",
+            ),
+            (
+                "<details><summary>S</summary><!-- </details> --></details>",
+                "<!-- </details> -->",
+            ),
+            (
+                "<details><summary>S</summary><![CDATA[ </details> ]]></details>",
+                "<![CDATA[ </details> ]]>",
+            ),
+            (
+                "<details><summary>S</summary><?xml version=\"1.0\" </details> ?></details>",
+                "<?xml version=\"1.0\" </details> ?>",
+            ),
+        ] {
+            let (end, fragment) =
+                extract(source, 0).unwrap_or_else(|| panic!("expected details for {source:?}"));
+            assert_eq!(end, source.len(), "region end for {source:?}");
+            assert_eq!(fragment.summary, "S", "summary for {source:?}");
+            assert_eq!(fragment.body, expected_body, "body for {source:?}");
+        }
+    }
+
+    #[test]
+    fn raw_text_markup_cannot_supply_a_fake_summary_or_early_close() {
+        let source = "<details><pre><summary>fake</summary></details></pre><summary>Real</summary>Body</details>";
+        let (end, fragment) = extract(source, 0).expect("details");
+        assert_eq!(end, source.len());
+        assert_eq!(fragment.summary, "Real");
+        assert_eq!(
+            fragment.body,
+            "<pre><summary>fake</summary></details></pre>\n\nBody"
+        );
     }
 
     #[test]

@@ -112,12 +112,18 @@ func (d *sqliteDatabase) Begin(ctx context.Context) (pgx.Tx, error) {
 }
 
 // BeginRead starts a read-only transaction without the write-path
-// session-authority cleanup. SQLite has no read-only transaction mode of its
-// own, so sqliteTx rejects Exec on this path; Commit and Rollback also skip
-// the write-transaction authority cleanup.
+// session-authority cleanup. modernc.org/sqlite ignores sql.TxOptions.ReadOnly,
+// so the transaction sets PRAGMA query_only=ON on its sole connection and
+// resets it on Commit/Rollback; Exec is also rejected before reaching SQLite.
+// Commit and Rollback skip the write-transaction authority cleanup.
 func (d *sqliteDatabase) BeginRead(ctx context.Context) (pgx.Tx, error) {
 	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
+		return nil, d.normalize(err)
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA query_only = ON`); err != nil {
+		_ = tx.Rollback()
+		_, _ = d.db.ExecContext(context.Background(), `PRAGMA query_only = OFF`)
 		return nil, d.normalize(err)
 	}
 	return &sqliteTx{tx: tx, db: d.db, readOnly: true}, nil
@@ -155,19 +161,54 @@ func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.
 }
 
 func (t *sqliteTx) Commit(ctx context.Context) error {
-	err := t.tx.Commit()
-	if !t.readOnly {
-		t.clearAuthority()
+	if t.readOnly {
+		// Reset while the transaction still owns the sole pooled connection:
+		// a writer waiting for the connection must not inherit query_only=ON.
+		if err := t.resetQueryOnly(); err != nil {
+			_ = t.tx.Rollback()
+			return err
+		}
+		return t.tx.Commit()
 	}
+	err := t.tx.Commit()
+	t.clearAuthority()
 	return err
 }
 
 func (t *sqliteTx) Rollback(ctx context.Context) error {
-	err := t.tx.Rollback()
-	if !t.readOnly {
-		t.clearAuthority()
+	if t.readOnly {
+		resetErr := t.resetQueryOnly()
+		rollbackErr := t.tx.Rollback()
+		if resetErr != nil {
+			return errors.Join(resetErr, rollbackErr)
+		}
+		return rollbackErr
 	}
+	err := t.tx.Rollback()
+	t.clearAuthority()
 	return err
+}
+
+// resetQueryOnly clears the connection-scoped read-only pragma after the read
+// transaction's reads and before it returns the connection to the pool. The
+// reset uses a bounded background context so a canceled caller context cannot
+// strand the only pooled connection in query_only mode.
+func (t *sqliteTx) resetQueryOnly() error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := t.tx.ExecContext(ctx, `PRAGMA query_only = OFF`); err != nil {
+		// The transaction may already have ended because its context was
+		// canceled. Clear the pooled connection as a best effort so later
+		// writers do not inherit the read-only mode.
+		if t.db != nil {
+			if _, resetErr := t.db.ExecContext(ctx, `PRAGMA query_only = OFF`); resetErr != nil {
+				return fmt.Errorf("reset read-only transaction: %w (transaction: %v)", resetErr, err)
+			}
+			return nil
+		}
+		return fmt.Errorf("reset read-only transaction: %w", err)
+	}
+	return nil
 }
 
 func (t *sqliteTx) clearAuthority() {

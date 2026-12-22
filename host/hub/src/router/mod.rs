@@ -2108,4 +2108,72 @@ mod answer_validation_tests {
         assert!(!visible.sessions[0].running);
         assert!(!visible.sessions[0].needs_confirmation);
     }
+
+    #[tokio::test]
+    async fn rejected_cold_first_page_never_promotes_an_unchecked_or_rechecked_instance() {
+        use crate::synthetic::{session, InventoryMode, SyntheticInstanceSpec};
+        use crate::types::StoreKind;
+        use crate::SyntheticAdapter;
+
+        for (name, recheck) in [("unchecked", false), ("rechecked", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+            let authority = crate::AuthorityId::parse("cloud:acct:ws").unwrap();
+            hub.set_authority(authority.clone(), ServiceMode::Cloud)
+                .unwrap();
+            let idle = session("native-1", "One", true, true, None);
+            let mut spec =
+                SyntheticInstanceSpec::new("dsh-a", "DSH · web", "fp-a", StoreKind::Isolated)
+                    .with_session(idle);
+            spec.inventory_mode = InventoryMode::Partial;
+            let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
+            hub.register_adapter(adapter.clone()).unwrap();
+            let source = hub.discover().await.unwrap().remove(0);
+            let attached = hub.attach(&source).await.unwrap();
+            hub.set_checked(&attached.public_id, true).unwrap();
+            let row = hub
+                .store()
+                .instance_by_public(authority.as_str(), &attached.public_id)
+                .unwrap()
+                .expect("attached row");
+            hub.store()
+                .set_inventory_state(authority.as_str(), &row, Availability::Stale)
+                .unwrap();
+
+            let gate = crate::Gate::new();
+            adapter.set_list_gate("dsh-a", Some(gate.clone()));
+            let refresh = {
+                let hub = hub.clone();
+                let instance = attached.public_id.clone();
+                tokio::spawn(async move { hub.refresh_inventory_first_page(&instance).await })
+            };
+            gate.wait_entered().await;
+            hub.set_checked(&attached.public_id, false).unwrap();
+            if recheck {
+                hub.set_checked(&attached.public_id, true).unwrap();
+            }
+            gate.release();
+            let result = refresh.await.unwrap().unwrap();
+            assert_eq!(
+                result.reason,
+                if recheck {
+                    "stale-generation"
+                } else {
+                    "unshared"
+                },
+                "{name}: the gated first page must be rejected"
+            );
+            let row = hub
+                .store()
+                .instance_by_public(authority.as_str(), &attached.public_id)
+                .unwrap()
+                .expect("row after refresh");
+            assert_eq!(row.checked, recheck, "{name}: checked state");
+            assert_eq!(
+                row.availability,
+                Availability::Stale,
+                "{name}: a rejected first page must not promote the row to Online"
+            );
+        }
+    }
 }

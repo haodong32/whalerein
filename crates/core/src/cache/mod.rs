@@ -685,9 +685,51 @@ impl Cache {
         source: &str,
         complete: bool,
     ) -> Result<(), CacheError> {
-        let sealed = self.sealed_sessions(host_id, sessions)?;
         let mut conn = self.conn.lock().expect("cache mutex");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A partial upsert preserves a known mapping when the incoming summary
+        // omits the Agent. Hydrate the sealed summary from that mapping in the
+        // same transaction so readers never see a summary that contradicts it.
+        let mut normalized = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let mut session = session.clone();
+            if session.instance_id.is_empty() {
+                let existing: Option<(String, Vec<u8>)> = tx
+                    .query_row(
+                        "SELECT agent_id, summary FROM sessions WHERE host_id=?1 AND session_id=?2",
+                        params![host_id, session.session_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let mut known_agent = existing
+                    .as_ref()
+                    .map(|(agent_id, _)| agent_id.clone())
+                    .filter(|agent_id| !agent_id.is_empty());
+                if known_agent.is_none() {
+                    // An out-of-band row may still carry its Agent only in the
+                    // sealed summary (empty mapping column); recover it so a
+                    // partial refresh cannot erase the last known mapping.
+                    if let Some((_, blob)) = &existing {
+                        let key = SessionKey {
+                            host_id: host_id.to_owned(),
+                            session_id: session.session_id.clone(),
+                        };
+                        if let Ok(bytes) = self.open_blob(&session_aad(&key), blob) {
+                            if let Ok(previous) = serde_json::from_slice::<SessionSummary>(&bytes) {
+                                if !previous.instance_id.is_empty() {
+                                    known_agent = Some(previous.instance_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(agent_id) = known_agent {
+                    session.instance_id = agent_id;
+                }
+            }
+            normalized.push(session);
+        }
+        let sealed = self.sealed_sessions(host_id, &normalized)?;
         let now = crate::util::now_unix_ms();
         for (id, agent_id, body, session_updated_at) in sealed {
             tx.execute(
@@ -889,23 +931,26 @@ impl Cache {
         if !agent_id.is_empty() {
             return Ok(Some(agent_id));
         }
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .lock()
-            .expect("cache mutex")
+        // Lazy repair for out-of-band rows written after the one-time backfill:
+        // re-read the row and fill the mapping inside one Immediate transaction,
+        // so a concurrent mapping write/delete cannot interleave between the
+        // read that found it empty and the conditional update. Corrupt or
+        // Agent-less rows safely return None.
+        let mut conn = self.conn.lock().expect("cache mutex");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored: Option<(String, Vec<u8>)> = tx
             .query_row(
-                "SELECT summary FROM sessions WHERE host_id=?1 AND session_id=?2",
+                "SELECT agent_id, summary FROM sessions WHERE host_id=?1 AND session_id=?2",
                 params![host_id, session_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(blob) = blob else {
+        let Some((agent_id, blob)) = stored else {
             return Ok(None);
         };
-
-        // Lazy repair for out-of-band rows written after the one-time backfill:
-        // decrypt only this row, fill the mapping when the summary carries one,
-        // and treat corrupt/unreadable rows as unmapped.
+        if !agent_id.is_empty() {
+            return Ok(Some(agent_id));
+        }
         let key = SessionKey {
             host_id: host_id.to_owned(),
             session_id: session_id.to_owned(),
@@ -919,11 +964,12 @@ impl Cache {
         if session.instance_id.is_empty() {
             return Ok(None);
         }
-        self.conn.lock().expect("cache mutex").execute(
+        tx.execute(
             "UPDATE sessions SET agent_id=?1
                   WHERE host_id=?2 AND session_id=?3 AND agent_id=''",
             params![session.instance_id.as_str(), host_id, session_id],
         )?;
+        tx.commit()?;
         Ok(Some(session.instance_id))
     }
 
@@ -961,40 +1007,57 @@ impl Cache {
         host_id: &str,
     ) -> Result<Vec<SessionSummary>, CacheError> {
         let mut statement = conn.prepare(
-            "SELECT session_id,summary FROM sessions WHERE host_id=?1 ORDER BY session_id",
+            "SELECT session_id,summary,agent_id FROM sessions WHERE host_id=?1 ORDER BY session_id",
         )?;
         let rows = statement.query_map(params![host_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
         let mut sessions = Vec::new();
         for row in rows {
-            let (id, body) = row?;
+            let (id, body, agent_id) = row?;
             let key = SessionKey {
                 host_id: host_id.into(),
                 session_id: id,
             };
             let bytes = self.open_blob(&session_aad(&key), &body)?;
-            sessions.push(serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)?);
+            let mut session: SessionSummary =
+                serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)?;
+            // The mapping column is authoritative when present; a legacy or
+            // partially written summary may disagree with it.
+            if !agent_id.is_empty() {
+                session.instance_id = agent_id;
+            }
+            sessions.push(session);
         }
         sort_sessions(&mut sessions);
         Ok(sessions)
     }
     pub fn get_session(&self, key: &SessionKey) -> Result<Option<SessionSummary>, CacheError> {
-        let body: Option<Vec<u8>> = self
+        let stored: Option<(Vec<u8>, String)> = self
             .conn
             .lock()
             .expect("cache mutex")
             .query_row(
-                "SELECT summary FROM sessions WHERE host_id=?1 AND session_id=?2",
+                "SELECT summary, agent_id FROM sessions WHERE host_id=?1 AND session_id=?2",
                 params![key.host_id, key.session_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        body.map(|blob| {
-            let bytes = self.open_blob(&session_aad(key), &blob)?;
-            serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)
-        })
-        .transpose()
+        stored
+            .map(|(blob, agent_id)| {
+                let bytes = self.open_blob(&session_aad(key), &blob)?;
+                let mut session: SessionSummary =
+                    serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)?;
+                if !agent_id.is_empty() {
+                    session.instance_id = agent_id;
+                }
+                Ok(session)
+            })
+            .transpose()
     }
 
     #[cfg(test)]
@@ -2300,6 +2363,171 @@ mod session_list_tests {
     }
 
     #[test]
+    fn partial_upsert_hydrates_the_summary_from_the_preserved_mapping() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-1", 1, "agent-a")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let mut partial = session("session-1", 2);
+        partial.title = "Renamed".into();
+        assert!(partial.instance_id.is_empty());
+        cache
+            .put_sessions("host-1", &[partial], "remote", true)
+            .unwrap();
+
+        let stored: String = cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "agent-a");
+        let single = cache
+            .get_session(&SessionKey {
+                host_id: "host-1".into(),
+                session_id: "session-1".into(),
+            })
+            .unwrap()
+            .expect("session");
+        assert_eq!(single.instance_id, "agent-a");
+        assert_eq!(single.title, "Renamed");
+        assert_eq!(single.updated_at_unix_ms, 2);
+        let listed = cache.load_sessions("host-1").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].instance_id, "agent-a");
+        assert_eq!(listed[0].title, "Renamed");
+
+        // Out-of-band row: the mapping column is empty but the sealed summary
+        // still names Agent A. A partial refresh with no Agent must recover it
+        // from the summary and materialize the mapping again.
+        cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .execute(
+                "UPDATE sessions SET agent_id='' WHERE host_id='host-1' AND session_id='session-1'",
+                [],
+            )
+            .unwrap();
+        let partial = session("session-1", 3);
+        assert!(partial.instance_id.is_empty());
+        cache
+            .put_sessions("host-1", &[partial], "remote", true)
+            .unwrap();
+        let stored: String = cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "agent-a");
+        let single = cache
+            .get_session(&SessionKey {
+                host_id: "host-1".into(),
+                session_id: "session-1".into(),
+            })
+            .unwrap()
+            .expect("session");
+        assert_eq!(single.instance_id, "agent-a");
+        assert_eq!(single.updated_at_unix_ms, 3);
+    }
+
+    #[test]
+    fn mapping_column_scopes_replacement_when_the_summary_agent_differs() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        cache
+            .put_sessions(
+                "host-1",
+                &[
+                    agent_session("row-a", 1, "agent-a"),
+                    agent_session("row-b", 2, "agent-b"),
+                ],
+                "remote",
+                true,
+            )
+            .unwrap();
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            conn.execute(
+                "UPDATE sessions SET agent_id='agent-b' WHERE host_id='host-1' AND session_id='row-a'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET agent_id='agent-a' WHERE host_id='host-1' AND session_id='row-b'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let listed = cache.load_sessions("host-1").unwrap();
+        let agent_of = |id: &str| {
+            listed
+                .iter()
+                .find(|session| session.session_id == id)
+                .map(|session| session.instance_id.as_str())
+        };
+        assert_eq!(agent_of("row-a"), Some("agent-b"));
+        assert_eq!(agent_of("row-b"), Some("agent-a"));
+        assert_eq!(
+            cache
+                .get_session(&SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: "row-a".into(),
+                })
+                .unwrap()
+                .unwrap()
+                .instance_id,
+            "agent-b"
+        );
+
+        // Scoped replacement follows the mapping column, not the stale sealed
+        // summary: row-a (column B) stays, row-b (column A) is removed.
+        cache
+            .replace_sessions_for(
+                "host-1",
+                Some("agent-a"),
+                &[agent_session("new-a", 3, "agent-a")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let after = cache.load_sessions("host-1").unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .find(|session| session.session_id == "row-a")
+                .map(|session| session.instance_id.as_str()),
+            Some("agent-b"),
+            "a scoped Agent-A replacement must retain the row mapped to Agent B"
+        );
+        assert!(
+            after.iter().all(|session| session.session_id != "row-b"),
+            "a scoped Agent-A replacement must remove the row mapped to Agent A"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|session| session.session_id == "new-a")
+                .map(|session| session.instance_id.as_str()),
+            Some("agent-a")
+        );
+    }
+
+    #[test]
     fn session_agent_mapping_is_deleted_with_replacement_and_clear() {
         let cache = Cache::open_in_memory([7; 32]).unwrap();
         cache
@@ -2745,6 +2973,70 @@ mod session_list_tests {
             cache.cached_session_agent("host-1", "missing").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn concurrent_lazy_repairs_commit_one_mapping_without_tearing() {
+        let cache = std::sync::Arc::new(Cache::open_in_memory([7; 32]).unwrap());
+        cache
+            .put_sessions(
+                "host-1",
+                &[agent_session("session-race", 1, "agent-c")],
+                "remote",
+                true,
+            )
+            .unwrap();
+        let blob: Vec<u8> = cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT summary FROM sessions WHERE host_id='host-1' AND session_id='session-race'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        {
+            let conn = cache.conn.lock().expect("cache mutex");
+            conn.execute(
+                "DELETE FROM sessions WHERE host_id='host-1' AND session_id='session-race'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms, agent_id)
+                 VALUES('host-1', 'session-race', ?1, 1, 'remote', 1, 1, '')",
+                params![blob],
+            )
+            .unwrap();
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let cache = std::sync::Arc::clone(&cache);
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache
+                    .cached_session_agent("host-1", "session-race")
+                    .unwrap()
+            }));
+        }
+        barrier.wait();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().as_deref(), Some("agent-c"));
+        }
+        let stored: String = cache
+            .conn
+            .lock()
+            .expect("cache mutex")
+            .query_row(
+                "SELECT agent_id FROM sessions WHERE host_id='host-1' AND session_id='session-race'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "agent-c");
     }
 
     #[test]

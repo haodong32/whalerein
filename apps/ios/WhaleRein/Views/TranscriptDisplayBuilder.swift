@@ -117,13 +117,17 @@ struct TranscriptDisplayProjection: Equatable {
     /// True when older history was prepended above the first row, so the
     /// renderer must preserve the visible content offset.
     let isPrepend: Bool
-    /// True when the first previously visible row left from the head (for
-    /// example Core's resident-window cap dropped old rows) while the new head
-    /// was already visible, so the renderer must keep that anchor row in place.
+    /// True when rows or folded leading work left from the head (for example
+    /// Core's resident-window cap dropped old rows/work while the new head was
+    /// already visible), so the renderer must keep its anchor in place.
     let isHeadTrim: Bool
     /// True when the tail message changed or the working row must appear, which
     /// tells the scroll anchor that content grew at the bottom.
     let didAppendOrToggleWorking: Bool
+    /// True when rows left the tail without a new tail row replacing them (for
+    /// example a trailing reasoning-only work row was hidden), so the renderer
+    /// must not report bottom growth or mark unread content.
+    let didRemoveTail: Bool
 
     var isEmpty: Bool { rowIds.isEmpty }
 }
@@ -327,6 +331,15 @@ struct TranscriptDisplayBuilder {
         if showsWorking { rowIds.append(.working) }
 
         let newFirstMessageId = messageIds.first
+        let currentFirstLeadingWork: [String]
+        if hasBuiltOnce,
+           let previousFirstMessageId = lastFirstMessageId,
+           previousFirstMessageId == newFirstMessageId,
+           let newFirst = newFirstMessageId.flatMap({ rowsById[$0] }) {
+            currentFirstLeadingWork = newFirst.precedingWork.map(\.blockId)
+        } else {
+            currentFirstLeadingWork = []
+        }
         let isPrepend: Bool
         if hasBuiltOnce, let previousFirstMessageId = lastFirstMessageId {
             if newFirstMessageId != previousFirstMessageId {
@@ -337,18 +350,32 @@ struct TranscriptDisplayBuilder {
                 // work grows above the previously visible message. Older work
                 // is prepended in front of the existing leading work, so the
                 // previous leading blocks remain a suffix of the new ones.
-                let newFirst = newFirstMessageId.flatMap { rowsById[$0] }
-                let currentLeadingWork = newFirst?.precedingWork.map(\.blockId) ?? []
-                isPrepend = currentLeadingWork.count > previousFirstLeadingWork.count
-                    && Array(currentLeadingWork.suffix(previousFirstLeadingWork.count))
+                isPrepend = currentFirstLeadingWork.count > previousFirstLeadingWork.count
+                    && Array(currentFirstLeadingWork.suffix(previousFirstLeadingWork.count))
                         == previousFirstLeadingWork
             }
         } else {
             isPrepend = false
         }
 
+        // The resident-window cap can drain oldest work-only items without
+        // changing the first surviving message id: the folded leading work on
+        // that row shrinks. That removes height above the reader just like a
+        // row-level head trim, so it must take the same anchor-preserving path.
+        let leadingWorkShrank: Bool = {
+            guard hasBuiltOnce,
+                  let previousFirstMessageId = lastFirstMessageId,
+                  previousFirstMessageId == newFirstMessageId,
+                  currentFirstLeadingWork.count < previousFirstLeadingWork.count
+            else { return false }
+            return Array(previousFirstLeadingWork.suffix(currentFirstLeadingWork.count))
+                == currentFirstLeadingWork
+        }()
+
         let isHeadTrim: Bool
-        if hasBuiltOnce,
+        if leadingWorkShrank {
+            isHeadTrim = true
+        } else if hasBuiltOnce,
            let previousFirstMessageId = lastFirstMessageId,
            let newFirstMessageId,
            newFirstMessageId != previousFirstMessageId,
@@ -361,7 +388,13 @@ struct TranscriptDisplayBuilder {
             isHeadTrim = false
         }
 
-        let didAppendOrToggleWorking = messageIds.last != lastMessageIds.last
+        let lastMessageChanged = messageIds.last != lastMessageIds.last
+        let lastMessageIsNew = messageIds.last.map { !lastMessageIds.contains($0) } ?? false
+        let didRemoveTail = hasBuiltOnce && (
+            (lastMessageChanged && !lastMessageIsNew)
+                || (currentRowIds.contains(.working) && !showsWorking)
+        )
+        let didAppendOrToggleWorking = (lastMessageChanged && lastMessageIsNew)
             || (showsWorking && !currentRowIds.contains(.working))
 
         // A changed row that is brand new is created by the snapshot apply and
@@ -389,7 +422,8 @@ struct TranscriptDisplayBuilder {
             changedRows: validChangedRows,
             isPrepend: isPrepend,
             isHeadTrim: isHeadTrim,
-            didAppendOrToggleWorking: didAppendOrToggleWorking
+            didAppendOrToggleWorking: didAppendOrToggleWorking,
+            didRemoveTail: didRemoveTail
         )
     }
 
@@ -473,7 +507,9 @@ struct TranscriptDisplayBuilder {
     /// A work-only item carries nothing renderable on its own: a tool message,
     /// or an assistant message whose blocks are all reasoning/tool steps.
     private static func isWorkOnly(_ item: TimelineItem) -> Bool {
-        if item.role == .tool { return !item.blocks.isEmpty }
+        // A tool item with no blocks is still a work item, not a visible
+        // message row; `shouldDisplay` drops it because it has no visible work.
+        if item.role == .tool { return true }
         guard item.role == .assistant, !item.blocks.isEmpty else { return false }
         return item.blocks.allSatisfy(isWorkBlock)
     }

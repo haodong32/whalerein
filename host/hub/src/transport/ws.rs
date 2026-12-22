@@ -662,6 +662,22 @@ pub async fn run(
                         Message::Binary(bytes) => {
                             last_activity = tokio::time::Instant::now();
                             let Ok(frame) = Frame::decode(bytes.as_ref()) else {
+                                logging::warn(
+                                    LogFields::new("transport", "frame_malformed")
+                                        .with_error_code("transport_frame_malformed"),
+                                    "the relay sent a malformed or unknown frame; recycling the connection",
+                                );
+                                router.record_transport_error(
+                                    "transport_frame_malformed",
+                                    "the relay sent a malformed or unknown frame; recycling the connection",
+                                );
+                                // A malformed frame ends this serving connection
+                                // just like a close or EOF: count the disconnect
+                                // and let the idle monitor see the degraded link.
+                                log_connection_failure(
+                                    &router,
+                                    &mut reported_connection_failure,
+                                );
                                 break;
                             };
                             match frame.kind {

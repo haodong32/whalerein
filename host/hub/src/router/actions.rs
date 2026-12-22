@@ -1193,15 +1193,18 @@ impl Hub {
         };
         self.store
             .set_inventory_state(binding.authority.as_str(), &row, observed)?;
-        if insert_first_page && !complete {
+        if insert_first_page && !complete && apply.applied {
             // One live page proves the Agent is reachable even though its
             // membership is not complete yet. Keeping it `Stale` would hide
             // running/confirmation state from the cold page while the backfill
-            // runs, contradicting the active-first page we just served.
-            let current = self.registry.instance_row(&binding.authority, instance)?;
+            // runs, contradicting the active-first page we just served. Only an
+            // actually-applied page at this row's generation may promote: a
+            // page rejected as stale-generation or unshared must not promote a
+            // concurrently re-checked row. `set_inventory_state` fences on the
+            // applied generation, incarnation and `checked=1`.
             self.store.set_inventory_state(
                 binding.authority.as_str(),
-                &current,
+                &row,
                 Availability::Online,
             )?;
         }

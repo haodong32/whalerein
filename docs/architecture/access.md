@@ -70,12 +70,17 @@ that has not completed `HostReady`) is omitted from the heartbeat snapshot,
 together with any device-grant or revocation-fence rows for that Host. Otherwise
 a periodic heartbeat between the bootstrap and the target `HostReady` would
 report the Host while Central still routes it to the old node, and Central's
-stale-route check would evict the migration. `HostReady` runs the route attach
-before advancing the enrollment, and its immediate heartbeat trigger then
-reports the ready Host. This closes the pre-`HostReady` window; if the route
-attach itself fails, readiness is still recorded and a later periodic heartbeat
-can report the ready Host while Central still routes it to the old node, which
-would need Central-side pending-migration tolerance to close as well.
+stale-route check would evict the migration. `HostReady` marks the enrollment
+ready and triggers the immediate heartbeat only after a successful attach
+(including an idempotent attach for an already-open route) or a transient
+duplicate push for the exact generation already open locally. A terminal attach
+refusal or a queued attach leaves the enrollment pending; if the queued attach
+later succeeds in `Reconcile`,
+`route.Service.OnAttached` marks readiness and triggers the heartbeat, and a
+callback failure keeps the queued attach retryable. Accepted residual: while a
+target bootstrap is hidden, Central has no pending-migration representation and
+can observe the Host as awaiting enrollment/missing; closing that window needs
+Cloud-side pending-migration state.
 
 ## Client address
 
@@ -120,6 +125,7 @@ There is no silent fallback from system verification to custom roots.
 | `hosts` | Host identity, protocol metadata, pinned authorization public key. |
 | `external_enrollments` | Current generation, keys, transport credential hash, operation and disabled state. |
 | `external_removals` | Generation-scoped removal target, frozen revocations and enforcement receipt. |
+| `external_foreign_host_removals` | `host_removed` targets observed while the Host was served by another node: removal operation, host/workspace, original enrollment operation and revision. Fences a delayed target bootstrap and is retained for audit. |
 | `external_device_revocations` | Generation-scoped client revocation fences (and `generation = 0` foreign tombstones for unenrolled Hosts); never cleared by a re-add, only by an explicit `device_cleared` rotation entry for the listed Host. |
 | `device_sessions` | Verified Cloud App-session permits bound to `(workspace, device, session)`; in external mode, workspace authorization checks `device_sessions` and revocation fences directly without per-Host `grants` rows. |
 | `devices` | Pinned device identity; credentials have a single authority in `device_credentials`. |
@@ -168,6 +174,15 @@ same Host keys. Old credentials, grants and device revocation fences remain
 bound to the removed generation. A grant records its enrollment generation and
 the authority view refuses a grant whose generation is not the current ready
 one. Standalone grants use generation zero.
+
+`HeartbeatSnapshot` reads enrollments and the same Host's device-grant and
+revocation-fence rows in one read-only transaction. SQLite ignores
+`TxOptions.ReadOnly`, so `BeginRead` sets `PRAGMA query_only=ON` for the
+transaction and resets it before returning the sole pooled connection; `Exec`
+is also rejected, so read paths cannot write or clear the session-authority
+row. Resetting before finalization prevents a waiting writer from inheriting
+query-only mode; a context cancellation that ends the transaction early is
+cleared best-effort on the pooled connection.
 
 Pairing operation receipts are durable. Transient transport correlation, presence
 caches and signature replay windows remain in memory. A still-valid host signature
@@ -569,13 +584,33 @@ replays the command rather than skipping it; same-state command replay stays
 idempotent. A compaction gap below the durable cursor still fails closed and
 advances neither the cursor nor the ledger floor.
 
+A `host_removed` entry for a Host not enrolled on this node persists a foreign
+removal tombstone in `external_foreign_host_removals`, keyed by removal
+operation with the host/workspace and the removed enrollment operation and
+revision. Target bootstrap refuses a delayed recovery authorization whose
+original enrollment operation matches the tombstone or whose numeric revision
+is equal or lower; a provably newer re-add (a different original operation and
+a higher numeric revision) is allowed without deleting the tombstone. Coverage
+also checks local `external_removals`, so a Host removed locally and later
+evicted remains fenced. After writing the tombstone the removal handler runs
+the removal once more, closing the race where a bootstrap commits between the
+initial not-found result and the tombstone write. Legacy bodyless or
+unparseable-revision tombstones fence target bootstrap for that Host until a
+normal enrollment/re-add path; tombstone rows are retained (no cleanup job).
+
 Idle-Hub migration bootstraps an enrollment on a target node that has never
 held the Host. A targeted `host_credential_recovery` authorization must carry
-the original approved enrollment operation id in its signed `precondition`;
-Access fails closed otherwise, verifies the signed scope and Host proof, and
-creates the target enrollment with `operation_id` from `precondition` while the
-fresh recovery operation owns the credential generation. The full flow and its
-refusals are in `external-account-protocol.md`.
+the original approved enrollment operation id in its signed `precondition`
+(non-empty and distinct from the fresh recovery operation id); Access fails
+closed otherwise, verifies the signed scope and Host proof, refuses a
+tombstone-covered bootstrap before consuming proof or admitting the operation,
+and creates the target enrollment with `operation_id` from `precondition` while
+the fresh recovery operation owns the credential generation. The
+`BootstrapHostCredential` write transaction re-checks removal coverage and
+records a raced refusal as `refused`/`host_removed`. Same-node recovery ignores
+an empty precondition but requires a non-empty precondition to match the local
+enrollment operation and keys; older Access nodes ignore precondition. The full
+flow and its refusals are in `external-account-protocol.md`.
 
 Global device revocation removes all device credential hashes and commits all
 affected grants, disconnects the device,

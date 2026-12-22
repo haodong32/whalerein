@@ -513,10 +513,13 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
         .cancel_question_answer(&key("host-1", "session-1"), "command-1")
         .await
         .unwrap());
-    assert!(core
-        .cancel_question_answer(&key("host-1", "session-1"), "")
-        .await
-        .is_err());
+    assert_eq!(
+        core.cancel_question_answer(&key("host-1", "session-1"), "")
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
     assert_eq!(page.batches.len(), 1);
     let batch = core
         .get_question(&key("host-1", "session-1"), "batch-1")
@@ -526,10 +529,13 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
         batch.questions[0].options[0].description.as_deref(),
         Some("Option")
     );
-    assert!(core
-        .get_question(&key("host-1", "session-1"), "other")
-        .await
-        .is_err());
+    assert_eq!(
+        core.get_question(&key("host-1", "session-1"), "other")
+            .await
+            .unwrap_err()
+            .code(),
+        "not_found"
+    );
     let answer = crate::api::QuestionAnswer {
         id: "q".into(),
         selected: vec!["A".into()],
@@ -564,16 +570,22 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
     assert_eq!(access.host.lock().unwrap().commands_seen, before_commands);
     invalid = batch.clone();
     invalid.source_epoch.clear();
-    assert!(core
-        .answer_question(&key("host-1", "session-1"), &invalid, vec![answer.clone()])
-        .await
-        .is_err());
+    assert_eq!(
+        core.answer_question(&key("host-1", "session-1"), &invalid, vec![answer.clone()])
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
     invalid = batch.clone();
     invalid.phase = "QUESTION_SETTLED".into();
-    assert!(core
-        .answer_question(&key("host-1", "session-1"), &invalid, vec![answer])
-        .await
-        .is_err());
+    assert_eq!(
+        core.answer_question(&key("host-1", "session-1"), &invalid, vec![answer])
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
 }
 
 #[tokio::test]

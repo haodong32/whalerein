@@ -174,7 +174,9 @@ extension TranscriptCollectionView {
             let liveLength = bridge.live.text.count
                 + bridge.live.reasoning.count
                 + bridge.live.tools.count
-            let liveGrew = liveLength != lastLiveLength && liveLength > 0
+            // Only real growth is a bottom append. Trimmed/cleared live
+            // reasoning is a removal, not unread content below the reader.
+            let liveGrew = liveLength > lastLiveLength
             lastLiveLength = liveLength
 
             // O(1) fast path during high-frequency live streaming: when Core's
@@ -212,6 +214,7 @@ extension TranscriptCollectionView {
             )
             rowsById = projection.rowsById
             rowIds = projection.rowIds
+            let tailGrew = projection.didAppendOrToggleWorking || liveGrew
 
             // A reasoning toggle can remove a middle work-only row or shrink
             // folded work in a row above the reader without changing the head
@@ -235,7 +238,11 @@ extension TranscriptCollectionView {
                 } else if projection.isPrepend {
                     applyPrependPreservingOffset(snapshot: snapshot, dataSource: dataSource)
                 } else if projection.isHeadTrim {
-                    applyHeadTrimPreservingOffset(snapshot: snapshot, dataSource: dataSource)
+                    applyHeadTrimPreservingOffset(
+                        snapshot: snapshot,
+                        dataSource: dataSource,
+                        hasTailAppend: tailGrew
+                    )
                 } else {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
@@ -268,14 +275,14 @@ extension TranscriptCollectionView {
                     // Like a prepend, shifting the offset cancels the in-flight
                     // jump; reconcile instead of waiting for its callback.
                     request(.animationEnded)
-                } else if projection.didAppendOrToggleWorking || liveGrew {
+                } else if tailGrew {
                     request(.contentAppended)
                 } else {
                     // rowsReady re-pins a pinned anchor, refreshes a reading
                     // anchor's distance, and finishes an initial layout.
                     request(.rowsReady)
                 }
-            } else if projection.didAppendOrToggleWorking || liveGrew {
+            } else if tailGrew {
                 request(.contentAppended)
             } else {
                 request(.rowsReady)
@@ -542,34 +549,117 @@ extension TranscriptCollectionView {
             isApplyingOffsetPreserving = false
         }
 
-        /// Applies a snapshot whose oldest rows left while keeping the first
-        /// surviving message row at its previous viewport position. This
-        /// selects the head-trim anchor; `applyAnchorPreservingOffset` owns
-        /// the shared apply/layout/offset policy.
+        /// Applies a snapshot whose oldest rows or folded leading work left.
+        ///
+        /// The anchor is the first surviving row visible at the old offset,
+        /// reusing the reader-anchor selector; only when none is visible does
+        /// it fall back to the first surviving message row. When that fallback
+        /// also has no layout geometry and the tail grew in the same update,
+        /// the two phases are applied separately so the fallback offset absorbs
+        /// only the head trim and never the appended height.
         func applyHeadTrimPreservingOffset(
             snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
-            dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>
+            dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>,
+            hasTailAppend: Bool = false
         ) {
             guard let scrollHost else { return }
             let oldOffsetY = scrollHost.contentOffsetY
-            let oldIds = Set(dataSource.snapshot().itemIdentifiers)
-            let anchorRowId = snapshot.itemIdentifiers.first { rowId in
-                guard case .message = rowId else { return false }
-                return oldIds.contains(rowId)
-            }
-            let anchorInViewport: CGFloat? = anchorRowId.flatMap { rowId in
+            let oldRowIds = dataSource.snapshot().itemIdentifiers
+            let oldIds = Set(oldRowIds)
+            let newRowIds = snapshot.itemIdentifiers
+            let oldFrame: (TranscriptRowID) -> CGRect? = { rowId in
                 dataSource.indexPath(for: rowId).flatMap { indexPath in
-                    collectionView?
-                        .layoutAttributesForItem(at: indexPath)
-                        .map { $0.frame.minY - oldOffsetY }
+                    self.collectionView?.layoutAttributesForItem(at: indexPath)?.frame
+                }
+            }
+            let anchor = TranscriptHeadTrimAnchor.select(
+                oldRowIds: oldRowIds,
+                newRowIds: newRowIds,
+                oldOffsetY: oldOffsetY,
+                frame: oldFrame
+            )
+            if hasTailAppend, anchor?.inViewport == nil {
+                let appendedTailIds = trailingNewRowIds(in: newRowIds, oldIds: oldIds)
+                if !appendedTailIds.isEmpty {
+                    applyHeadTrimWithSeparateTail(
+                        snapshot: snapshot,
+                        dataSource: dataSource,
+                        appendedTailIds: appendedTailIds
+                    )
+                    return
                 }
             }
             applyAnchorPreservingOffset(
                 snapshot: snapshot,
                 dataSource: dataSource,
-                anchorRowId: anchorRowId,
-                anchorInViewport: anchorInViewport
+                anchorRowId: anchor?.rowId,
+                anchorInViewport: anchor?.inViewport,
+                fallbackDelta: hasTailAppend ? 0 : nil
             )
+        }
+
+        /// Row ids appended at the tail of `newRowIds` that did not exist in
+        /// the old snapshot; used to isolate head growth from tail growth.
+        private func trailingNewRowIds(
+            in newRowIds: [TranscriptRowID],
+            oldIds: Set<TranscriptRowID>
+        ) -> Set<TranscriptRowID> {
+            var appended: Set<TranscriptRowID> = []
+            for rowId in newRowIds.reversed() {
+                if oldIds.contains(rowId) { break }
+                appended.insert(rowId)
+            }
+            return appended
+        }
+
+        /// Fallback for a head trim whose anchor row has no layout geometry
+        /// and whose tail also appended rows. Applying the head-only snapshot
+        /// first measures the trim shift without the tail height; the full
+        /// snapshot then adds the tail below the preserved reader offset.
+        private func applyHeadTrimWithSeparateTail(
+            snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
+            dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>,
+            appendedTailIds: Set<TranscriptRowID>
+        ) {
+            guard let scrollHost else { return }
+            let oldHeight = scrollHost.contentHeight
+            let oldOffsetY = scrollHost.contentOffsetY
+            let headOnly = headOnlySnapshot(snapshot, removing: appendedTailIds)
+            isApplyingOffsetPreserving = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dataSource.apply(headOnly, animatingDifferences: false)
+            scrollHost.layoutNow()
+            let headOnlyDelta = scrollHost.contentHeight - oldHeight
+            dataSource.apply(snapshot, animatingDifferences: false)
+            scrollHost.layoutNow()
+            let minOffset = -scrollHost.adjustedTopInset
+            let maxOffset = max(
+                minOffset,
+                scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset
+            )
+            let desiredOffset = min(maxOffset, max(minOffset, oldOffsetY + headOnlyDelta))
+            if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
+                scrollHost.setOffsetY(desiredOffset, animated: false)
+            }
+            CATransaction.commit()
+            isApplyingOffsetPreserving = false
+        }
+
+        private func headOnlySnapshot(
+            _ snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
+            removing appendedTailIds: Set<TranscriptRowID>
+        ) -> NSDiffableDataSourceSnapshot<Int, TranscriptRowID> {
+            var headOnly = NSDiffableDataSourceSnapshot<Int, TranscriptRowID>()
+            headOnly.appendSections([0])
+            let kept = snapshot.itemIdentifiers.filter { !appendedTailIds.contains($0) }
+            headOnly.appendItems(kept, toSection: 0)
+            let keptIds = Set(kept)
+            let reconfigure = snapshot.reconfiguredItemIdentifiers.filter { keptIds.contains($0) }
+            if !reconfigure.isEmpty {
+                headOnly.reconfigureItems(reconfigure)
+            }
+            return headOnly
         }
 
         /// Applies a snapshot whose rows above the reader changed while
@@ -586,22 +676,20 @@ extension TranscriptCollectionView {
             let oldOffsetY = scrollHost.contentOffsetY
             let newIds = Set(snapshot.itemIdentifiers)
             let oldIds = dataSource.snapshot().itemIdentifiers
-            var anchorRowId: TranscriptRowID?
-            var anchorInViewport: CGFloat?
-            for rowId in oldIds where newIds.contains(rowId) {
-                guard let indexPath = dataSource.indexPath(for: rowId),
-                      let attributes = collectionView?.layoutAttributesForItem(at: indexPath),
-                      attributes.frame.maxY > oldOffsetY + 0.5
-                else { continue }
-                anchorRowId = rowId
-                anchorInViewport = attributes.frame.minY - oldOffsetY
-                break
+            let anchor = TranscriptVisibleRowAnchor.select(
+                oldRowIds: oldIds,
+                survivingRowIds: newIds,
+                oldOffsetY: oldOffsetY
+            ) { rowId in
+                dataSource.indexPath(for: rowId).flatMap { indexPath in
+                    self.collectionView?.layoutAttributesForItem(at: indexPath)?.frame
+                }
             }
             applyAnchorPreservingOffset(
                 snapshot: snapshot,
                 dataSource: dataSource,
-                anchorRowId: anchorRowId,
-                anchorInViewport: anchorInViewport
+                anchorRowId: anchor?.rowId,
+                anchorInViewport: anchor?.inViewport
             )
         }
 
@@ -613,7 +701,8 @@ extension TranscriptCollectionView {
             snapshot: NSDiffableDataSourceSnapshot<Int, TranscriptRowID>,
             dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>,
             anchorRowId: TranscriptRowID?,
-            anchorInViewport: CGFloat?
+            anchorInViewport: CGFloat?,
+            fallbackDelta: CGFloat? = nil
         ) {
             guard let scrollHost else { return }
             let oldHeight = scrollHost.contentHeight
@@ -641,7 +730,8 @@ extension TranscriptCollectionView {
                 anchorInViewport: anchorInViewport,
                 newAnchorMinY: newAnchorMinY,
                 minOffset: minOffset,
-                maxOffset: maxOffset
+                maxOffset: maxOffset,
+                fallbackDelta: fallbackDelta
             )
             if abs(desiredOffset - scrollHost.contentOffsetY) > 0.5 {
                 scrollHost.setOffsetY(desiredOffset, animated: false)

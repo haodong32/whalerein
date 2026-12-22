@@ -1308,6 +1308,16 @@ async fn a_stale_page_cursor_restarts_the_traversal_without_duplicates() {
         4,
         "one failed page and one full restart"
     );
+    assert_eq!(
+        access.host.lock().unwrap().list_sessions_cursors,
+        vec![
+            None,
+            Some("page-1".to_owned()),
+            None,
+            Some("page-1".to_owned())
+        ],
+        "the client must restart at page one and re-request the stale cursor"
+    );
 }
 
 // SESS-22
@@ -1331,6 +1341,15 @@ async fn a_repeating_page_cursor_is_refused_instead_of_looping() {
         access.host.lock().unwrap().list_sessions_calls,
         3,
         "the second repeat is refused before serving more pages"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().list_sessions_cursors,
+        vec![
+            None,
+            Some("page-cycle-a".to_owned()),
+            Some("page-cycle-b".to_owned())
+        ],
+        "the traversal must follow each opaque cursor until it repeats"
     );
 }
 
@@ -1359,5 +1378,17 @@ async fn a_persistently_stale_page_cursor_is_surfaced_after_bounded_attempts() {
         access.host.lock().unwrap().list_sessions_calls,
         6,
         "three bounded traversals of two page reads"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().list_sessions_cursors,
+        vec![
+            None,
+            Some("page-1".to_owned()),
+            None,
+            Some("page-1".to_owned()),
+            None,
+            Some("page-1".to_owned())
+        ],
+        "each retry must start again at page one and request the stale cursor"
     );
 }

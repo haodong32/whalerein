@@ -556,6 +556,114 @@ struct TranscriptDisplayBuilderTests {
         #expect(!prepended.isHeadTrim)
     }
 
+    @Test("shrinking folded leading work is a head trim even when the first message survives")
+    func leadingWorkShrinkIsHeadTrim() {
+        var builder = TranscriptDisplayBuilder()
+        let answer = assistant("answer", "all done")
+        let initial = project(
+            [toolItem("work1"), toolItem("work2"), answer],
+            with: &builder,
+            reasoningVisible: false
+        )
+        #expect(initial.rowIds == [.message("answer")])
+        #expect(
+            initial.rowsById["answer"]?.precedingWork.map(\.blockId)
+                == ["work1-tool", "work2-tool"]
+        )
+
+        // The resident window drops the oldest work-only items. The first
+        // message row id does not change, but the disclosure above its visible
+        // content shrinks, so the renderer must preserve the reader's anchor.
+        let trimmed = project(
+            [toolItem("work2"), answer],
+            with: &builder,
+            reasoningVisible: false,
+            currentRowIds: initial.rowIds
+        )
+        #expect(trimmed.rowIds == [.message("answer")])
+        #expect(trimmed.rowsById["answer"]?.precedingWork.map(\.blockId) == ["work2-tool"])
+        #expect(trimmed.isHeadTrim)
+        #expect(!trimmed.isPrepend)
+        #expect(!trimmed.didAppendOrToggleWorking)
+
+        let fullyTrimmed = project(
+            [answer],
+            with: &builder,
+            reasoningVisible: false,
+            currentRowIds: trimmed.rowIds
+        )
+        #expect(fullyTrimmed.rowIds == [.message("answer")])
+        #expect(fullyTrimmed.rowsById["answer"]?.precedingWork.isEmpty == true)
+        #expect(fullyTrimmed.isHeadTrim)
+        #expect(!fullyTrimmed.isPrepend)
+    }
+
+    @Test("dropping a trailing reasoning-only row is a tail removal, not an append")
+    func trailingReasoningRemovalIsNotAppend() {
+        var builder = TranscriptDisplayBuilder()
+        let answer = assistant("answer", "all done")
+        let tailReasoning = reasoningItem("tail-reasoning", "thinking")
+        let visible = project(
+            [answer, tailReasoning],
+            with: &builder,
+            reasoningVisible: true
+        )
+        #expect(visible.rowIds == [.message("answer"), .message("tail-reasoning")])
+
+        let hidden = project(
+            [answer, tailReasoning],
+            with: &builder,
+            reasoningVisible: false,
+            currentRowIds: visible.rowIds
+        )
+        #expect(hidden.rowIds == [.message("answer")])
+        #expect(hidden.didRemoveTail)
+        #expect(!hidden.didAppendOrToggleWorking)
+
+        // Removing the working row while keeping the last message is also a
+        // tail removal, not bottom growth.
+        var workingBuilder = TranscriptDisplayBuilder()
+        let withWorking = project(
+            [answer],
+            with: &workingBuilder,
+            showsWorking: true
+        )
+        #expect(withWorking.rowIds == [.message("answer"), .working])
+        let withoutWorking = project(
+            [answer],
+            with: &workingBuilder,
+            showsWorking: false,
+            currentRowIds: withWorking.rowIds
+        )
+        #expect(withoutWorking.rowIds == [.message("answer")])
+        #expect(withoutWorking.didRemoveTail)
+        #expect(!withoutWorking.didAppendOrToggleWorking)
+    }
+
+    @Test("an empty tool item does not render an empty row")
+    func emptyToolItemIsNotDisplayed() {
+        var builder = TranscriptDisplayBuilder()
+        let emptyTool = item("empty-tool", role: .tool, blocks: [])
+        let answer = assistant("answer", "done")
+
+        let alone = project([emptyTool], with: &builder, reasoningVisible: true)
+        #expect(alone.rowIds.isEmpty)
+
+        let beforeAnswer = project(
+            [emptyTool, answer],
+            with: &builder,
+            reasoningVisible: false
+        )
+        #expect(beforeAnswer.rowIds == [.message("answer")])
+
+        let afterAnswer = project(
+            [answer, emptyTool],
+            with: &builder,
+            reasoningVisible: false
+        )
+        #expect(afterAnswer.rowIds == [.message("answer")])
+    }
+
     @Test("reset drops prepend and change history")
     func resetClearsHistory() {
         var builder = TranscriptDisplayBuilder()
@@ -642,19 +750,35 @@ struct TranscriptDisplayBuilderTests {
         )
 
         #expect(
-            visible.map(\.stepId) == ["answer:r:0", "answer:t:1", "answer:r:2", "answer:t:3"],
-            "visible numbering follows the original work order"
+            visible.map(\.stepId) == [
+                "answer:r:r0-reasoning",
+                "answer:t:t0-tool",
+                "answer:r:r1-reasoning",
+                "answer:t:t1-tool",
+            ],
+            "visible keys follow the stable block ids"
         )
         #expect(
-            hidden.map(\.stepId) == ["answer:t:1", "answer:t:3"],
-            "hiding reasoning must not renumber the tool rows"
+            hidden.map(\.stepId) == ["answer:t:t0-tool", "answer:t:t1-tool"],
+            "hiding reasoning must not rekey the tool rows"
         )
 
         // A tool opened while Reasoning was visible keeps its key when Reasoning
         // is hidden; both modes resolve the stored key to the same tool block.
-        let expanded: Set<String> = ["answer:t:1"]
+        let expanded: Set<String> = ["answer:t:t0-tool"]
         #expect(visible.first { expanded.contains($0.stepId) }?.block == tool0)
         #expect(hidden.first { expanded.contains($0.stepId) }?.block == tool0)
+
+        // Work prepended by an older page must not shift the existing steps'
+        // keys: they are derived from block ids, not positions.
+        let older = reasoningItem("older", "older plan").blocks[0]
+        let prepended = WorkStepProjection.steps(
+            itemId: "answer",
+            precedingWork: [older] + work,
+            blocks: [],
+            reasoningVisible: true
+        )
+        #expect(Array(prepended.dropFirst().map(\.stepId)) == visible.map(\.stepId))
 
         // The active tail row uses the same rule over its own blocks.
         let activeVisible = WorkStepProjection.steps(
@@ -669,8 +793,8 @@ struct TranscriptDisplayBuilderTests {
             blocks: [reasoning0, tool0],
             reasoningVisible: false
         )
-        #expect(activeVisible.map(\.stepId) == ["active:r:0", "active:t:1"])
-        #expect(activeHidden.map(\.stepId) == ["active:t:1"])
+        #expect(activeVisible.map(\.stepId) == ["active:r:r0-reasoning", "active:t:t0-tool"])
+        #expect(activeHidden.map(\.stepId) == ["active:t:t0-tool"])
     }
 
     @Test("work summary formatter avoids duplicating Worked and pluralizes tool count")

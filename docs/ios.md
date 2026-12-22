@@ -232,14 +232,20 @@ attached to the app's `UIWindowScene`, made key and rendered with
 `drawHierarchy(afterScreenUpdates:)` after time-based Core Animation is frozen,
 so Liquid Glass, material surfaces and SF Symbols composite as on screen; the
 CPU `CALayer.render` path is a documented lossy fallback. Comparison uses
-`precision: 0.999, perceptualPrecision: 1.0`: the render-server capture path can
-move a handful of glass-edge pixels by one channel value between runs (worst
-observed 0.99972 match, 0.028% of pixels, max delta 1), so the 0.1% pixel budget
-absorbs that antialias dither while still catching layout, color, and text
-regressions. Perceptual comparison is disabled because the library's
+`precision: 0.999, perceptualPrecision: 1.0`: with perceptual comparison
+disabled, the library compares sRGB 8-bit premultiplied RGBA bytes, so
+`precision: 0.999` is a **0.1% byte budget**, not a 0.1% pixel budget. For a
+786×1704 screenshot (5,357,376 RGBA bytes) it permits 5,357 differing bytes —
+up to 0.4% of pixels differing in one channel, or ~0.133% differing in all
+three RGB channels. The render-server capture path can move a handful of
+glass-edge pixels by one channel value between runs; that byte budget absorbs
+the antialias dither while still catching layout, color, and text regressions.
+`SnapshotComparatorContractTests` brackets the 5,357-byte budget (4,716
+differing bytes pass, 7,074 fail) and verifies a 1pt text shift fails.
+Perceptual comparison is disabled because the library's
 CoreImage/Metal `CILabDeltaE` fast path amplifies tiny Display P3 dither into
 synthetic mismatch metrics and flakes under load; the deterministic sRGB
-byte-count pixel path is used instead. Baseline
+byte-count path is used instead. Baseline
 PNGs are tracked by Git LFS (`*.png`), so a CI checkout that runs the Snapshot
 plan must set `lfs: true`. The plan is not yet a required CI gate. The harness
 API and directory ownership are fixed by

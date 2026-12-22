@@ -164,6 +164,16 @@ Host; a delayed response from an older visibility generation never rolls the
 cached view back. The catalog is presentation and routing data only: fetching it
 grants no mutation, approval or history right.
 
+Agent-scoped model catalogs are cached per `(host_id, agent_id)` in the sealed
+local cache and hydrated before a live read. A terminal catalog read failure
+keeps the last cached catalog and picker available while setting
+`catalog_status` to Failed and populating `catalog_error`; a later successful
+read clears the failure. This is an accepted offline-display tradeoff: cached
+models remain visible/selectable without the network, but shells must surface
+the error alongside the picker rather than treating a present picker as a
+successful refresh. A scope with no cached catalog keeps an empty picker and a
+Failed status.
+
 `CreateSession`, `ListSessions`, `ListModels` and `SelectSessionModel` accept an
 optional public instance id. Core resolves the selector before dispatch:
 
@@ -499,6 +509,20 @@ including offline reads, until a complete replacement installs the active
 projection. A cache with no installation for a session returns a finite empty
 cache page; a continuation that refers to a replaced or evicted installation
 fails with `snapshot_required`.
+
+Cache schema version 4 adds the additive `model_catalogs` table, storing one
+sealed model catalog per `(host_id, agent_id)` with associated data binding the
+Host and Agent identities. Schema version 5 adds the readable
+`sessions.agent_id` mapping column beside the sealed summary. Upgrading from
+schema 4 is additive: existing session rows stay in place, then a one-time
+crash-safe backfill decrypts each readable summary and fills its mapping in the
+same Immediate transaction as the `session_agents_backfilled` marker. Corrupt
+legacy summaries are skipped rather than bricking the cache, and post-marker
+rows with an empty mapping are repaired lazily on lookup. The mapping column is
+authoritative over a divergent sealed summary for scoping, replacement and
+read/view hydration; partial upserts preserve a known mapping (from the column
+or a readable summary) and hydrate both sides from it. Schema 5 is one-way:
+older binaries cannot open an upgraded cache.
 
 Conversation message/staging payloads have a 128 MiB logical cache budget. Cache
 writes evict the oldest stored complete views with their cursors and receipts,

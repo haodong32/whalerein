@@ -36,6 +36,23 @@ func (s *Service) bootstrapTargetRecovery(
 	if err != nil {
 		return nil, err
 	}
+	// A host_removed entry observed while this node had no local enrollment
+	// leaves a durable tombstone. A delayed recovery authorization for the
+	// removed enrollment must not recreate it; only a provably newer re-add
+	// (different original operation and higher numeric revision) may bootstrap.
+	type targetBootstrapRemovalStore interface {
+		TargetBootstrapRemovalCover(ctx context.Context, hostID, enrollmentOperationID, enrollmentRevision string) (bool, error)
+	}
+	if removalStore, ok := s.store.(targetBootstrapRemovalStore); ok {
+		covered, coverErr := removalStore.TargetBootstrapRemovalCover(ctx, hostID,
+			enrollment.OperationID, enrollment.EnrollmentRevision)
+		if coverErr != nil {
+			return nil, mapStoreError(coverErr)
+		}
+		if covered {
+			return nil, fmt.Errorf("%w: host was removed; delayed target bootstrap refused", ErrEnrollmentDisabled)
+		}
+	}
 	if err := s.verifyHostOwnership(ctx, enrollment, proof, PurposeCredentialReplacement,
 		[]string{auth.GetAuthorizationId()}); err != nil {
 		return nil, err
@@ -118,6 +135,13 @@ func targetRecoveryEnrollment(auth *whalereinv1.ExternalAuthorization, hostID st
 		return store.ExternalEnrollment{}, fmt.Errorf("%w: targeted recovery authorization does not carry the original enrollment operation id", ErrAuthorizationMismatch)
 	} else if !identifier.ValidOpaqueID(enrollmentOperationID, identifier.MaxOpaqueIDBytes) {
 		return store.ExternalEnrollment{}, fmt.Errorf("%w: targeted recovery precondition is not an enrollment operation id", ErrAuthorizationMismatch)
+	} else if enrollmentOperationID == operationID {
+		// The precondition must name the original approved enrollment; reusing
+		// the fresh recovery operation here would make the enrollment's
+		// operation equal its credential operation, silently disabling the
+		// pending-bootstrap heartbeat hide and breaking Cloud's original
+		// BindingByEnrollment continuity.
+		return store.ExternalEnrollment{}, fmt.Errorf("%w: targeted recovery precondition must be the original enrollment operation, not the recovery operation", ErrAuthorizationMismatch)
 	}
 
 	return store.ExternalEnrollment{

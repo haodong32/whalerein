@@ -1626,6 +1626,15 @@ async fn a_snapshot_required_load_more_reloads_page_one() {
         3,
         "the transparent reload must request page one again after the stale cursor"
     );
+    assert_eq!(
+        calls
+            .session_page_cursors
+            .lock()
+            .expect("session page cursors")
+            .as_slice(),
+        [None, Some("cursor-1".to_owned()), None],
+        "load-more must try the cursor, then reload page one without the stale cursor"
+    );
 }
 
 #[tokio::test]
@@ -2087,18 +2096,19 @@ async fn catalog_invalidation_reconciles_only_when_the_version_advances() {
         .load(std::sync::atomic::Ordering::SeqCst);
     calls.push_catalog_change("host", 5);
     calls.push_catalog_change("host", 4);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The advancing version is queued after the repeated/regressed hints. The
+    // monitor drains its catalog channel in order, so completion of version 6
+    // proves 5/4 did not schedule an extra reconcile (no fixed sleep needed).
+    calls.push_catalog_change("host", 6);
+    wait_until(&controller, session_list_is_content_with_rows).await;
     assert_eq!(
         calls
             .session_page_calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        pages,
-        "a catalog version that did not advance must not reload the list"
+        pages + 1,
+        "only the advancing catalog version may reload the list"
     );
-    assert!(session_list_is_failed(&controller));
-
-    calls.push_catalog_change("host", 6);
-    wait_until(&controller, session_list_is_content_with_rows).await;
+    assert!(!session_list_is_failed(&controller));
 
     controller
         .dispatch(AppAction::StopHostMonitor)
@@ -2150,6 +2160,44 @@ async fn restarting_the_host_monitor_does_not_strand_an_in_flight_session_list_r
         .dispatch(AppAction::StopHostMonitor)
         .await
         .expect("stop monitor");
+}
+
+#[tokio::test]
+async fn stopping_the_host_monitor_does_not_strand_an_in_flight_session_list_reconcile() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(single_session_list());
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    fail_session_list_for_catalog(&controller, "host");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host".into()],
+        })
+        .await
+        .expect("monitor");
+    calls.push_catalog_change("host", 1);
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("catalog reconcile did not issue its page request");
+    assert_eq!(
+        all(&controller).session_list.display_state,
+        crate::app_state::snapshot::SessionListDisplayState::Loading
+    );
+
+    // Stopping the connection monitor must not abort the already-started
+    // single-flight list reconcile: that would strand the store in Loading.
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+    release.notify_one();
+    wait_until(&controller, session_list_is_content_with_rows).await;
+    assert!(session_list_is_content_with_rows(&controller));
 }
 
 #[tokio::test]
@@ -5052,6 +5100,8 @@ struct BarrierBackend {
     /// every page request.
     session_page_hold_cursor: Option<String>,
     session_page_calls: std::sync::atomic::AtomicUsize,
+    /// Cursor received by each page request, in call order.
+    session_page_cursors: std::sync::Mutex<Vec<Option<String>>>,
     describe_entered: Option<Arc<tokio::sync::Notify>>,
     describe_release: Option<Arc<tokio::sync::Notify>>,
     describe: Option<crate::app_state::backend::AttachmentDescriptor>,
@@ -5148,6 +5198,13 @@ struct BarrierBackend {
     /// Details returned by `load_session_details`; the fake models the live
     /// GetSession write-through by recording `instance_id` as the mapping.
     session_details: Option<crate::api::SessionSummary>,
+    /// Per-session details for barrier tests that need more than one session.
+    session_details_by_key:
+        std::sync::Mutex<std::collections::HashMap<(String, String), crate::api::SessionSummary>>,
+    details_entered: Option<Arc<tokio::sync::Notify>>,
+    details_release: Option<Arc<tokio::sync::Notify>>,
+    details_block_session: Option<String>,
+    details_block_once: std::sync::atomic::AtomicBool,
     details_calls: std::sync::atomic::AtomicUsize,
     /// Number of per-Agent cached-catalog reads the controller requested.
     cached_catalog_reads: std::sync::atomic::AtomicUsize,
@@ -5182,6 +5239,7 @@ impl BarrierBackend {
             session_page_snapshot_required: false,
             session_page_hold_cursor: None,
             session_page_calls: std::sync::atomic::AtomicUsize::new(0),
+            session_page_cursors: std::sync::Mutex::new(Vec::new()),
             describe_entered: None,
             describe_release: None,
             describe: None,
@@ -5256,6 +5314,11 @@ impl BarrierBackend {
             cached_model_catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
             saved_model_catalogs: std::sync::Mutex::new(Vec::new()),
             session_details: None,
+            session_details_by_key: std::sync::Mutex::new(std::collections::HashMap::new()),
+            details_entered: None,
+            details_release: None,
+            details_block_session: None,
+            details_block_once: std::sync::atomic::AtomicBool::new(false),
             details_calls: std::sync::atomic::AtomicUsize::new(0),
             cached_catalog_reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -5373,6 +5436,10 @@ impl CoreBackend for BarrierBackend {
         _request: &crate::api::SessionListRequest,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionList>>
     {
+        self.session_page_cursors
+            .lock()
+            .expect("session page cursors")
+            .push(_request.cursor.clone());
         let list = self.sessions.clone();
         let offline = self.session_page_offline;
         let page_error =
@@ -5602,12 +5669,34 @@ impl CoreBackend for BarrierBackend {
         key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionSummary>>
     {
-        let details = self.session_details.clone();
-        self.details_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let host_id = key.host_id.clone();
         let session_id = key.session_id.clone();
+        let details = self
+            .session_details_by_key
+            .lock()
+            .expect("session details")
+            .get(&(host_id.clone(), session_id.clone()))
+            .cloned()
+            .or_else(|| self.session_details.clone());
+        let entered = self.details_entered.clone();
+        let release = self.details_release.clone();
+        let block_session = self.details_block_session.clone();
+        let block_once = self
+            .details_block_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.details_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if block_once
+                && block_session
+                    .as_deref()
+                    .is_none_or(|blocked| blocked == session_id)
+            {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
             let details = details.ok_or(crate::api::CoreError::Unsupported)?;
             // Model the live GetSession write-through: a successful details
             // read materializes the readable session→Agent mapping.
@@ -9196,4 +9285,275 @@ async fn successful_write_followed_by_reassignment_invalidates_late_apply() {
         }),
         Some("agent-b".to_owned())
     );
+}
+
+#[tokio::test]
+async fn slow_agent_resolve_does_not_steal_inspection_from_another_session() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.authoritative_session_agents = true;
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-x".to_owned()),
+            cached_session_summary("session-x", "agent-x"),
+        );
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-z".to_owned()),
+            cached_session_summary("session-z", "agent-z"),
+        );
+    backend.details_entered = Some(Arc::clone(&entered));
+    backend.details_release = Some(Arc::clone(&release));
+    backend.details_block_session = Some("session-x".to_owned());
+    backend
+        .details_block_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // X needs the slow details fallback; Z resolves from its cached mapping.
+    seed_backend_agent_mapping(&backend, "host-1", "session-z", "agent-z");
+    seed_backend_model_catalog(&backend, "host-1", "agent-z", "cached-z");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let x = SessionRef::new("host-1", "session-x");
+    let z = SessionRef::new("host-1", "session-z");
+
+    let load_x = {
+        let controller = controller.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessionModelCatalog { session: x })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("X must reach its slow GetSession resolver");
+
+    // While X is stuck resolving, Z takes over inspection with its details and
+    // catalog. The old pre-fix code bound X's target only after the resolver, so
+    // X's late continuation would overwrite Z's inspection state.
+    controller
+        .dispatch(AppAction::LoadSessionDetails { session: z.clone() })
+        .await
+        .expect("Z details");
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog { session: z.clone() })
+        .await
+        .expect("Z catalog");
+    let before = all(&controller).session_management;
+    let inspection = before.inspection.clone().expect("Z inspection");
+    assert_eq!(inspection.session, z);
+    assert_eq!(
+        inspection
+            .details
+            .as_ref()
+            .map(|details| details.session_id.as_str()),
+        Some("session-z")
+    );
+    assert_eq!(
+        inspection
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("openai")
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), load_x)
+        .await
+        .expect("X load must finish after release")
+        .expect("X load task")
+        .expect("X catalog load still completes");
+
+    let after = all(&controller).session_management;
+    let inspection = after.inspection.expect("inspection remains bound to Z");
+    assert_eq!(
+        inspection.session, z,
+        "a late X resolve must not move inspection away from Z"
+    );
+    assert_eq!(
+        inspection
+            .details
+            .as_ref()
+            .map(|details| details.session_id.as_str()),
+        Some("session-z"),
+        "Z details must survive X's resolver continuation"
+    );
+    assert_eq!(
+        inspection
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("openai"),
+        "Z catalog must survive X's resolver continuation"
+    );
+}
+
+#[tokio::test]
+async fn slow_agent_resolve_does_not_steal_inspection_session_model_from_another_session() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.authoritative_session_agents = true;
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-x".to_owned()),
+            cached_session_summary("session-x", "agent-x"),
+        );
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-z".to_owned()),
+            cached_session_summary("session-z", "agent-z"),
+        );
+    backend.details_entered = Some(Arc::clone(&entered));
+    backend.details_release = Some(Arc::clone(&release));
+    backend.details_block_session = Some("session-x".to_owned());
+    backend
+        .details_block_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend
+        .session_models
+        .lock()
+        .expect("session models")
+        .push_back(Ok(crate::api::SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: None,
+            default_is_fallback: false,
+            next: None,
+            pending_known: true,
+        }));
+    seed_backend_agent_mapping(&backend, "host-1", "session-z", "agent-z");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+    let x = SessionRef::new("host-1", "session-x");
+    let z = SessionRef::new("host-1", "session-z");
+
+    let load_x = {
+        let controller = controller.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessionModel { session: x })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("X must reach its slow GetSession resolver");
+
+    controller
+        .dispatch(AppAction::LoadSessionDetails { session: z.clone() })
+        .await
+        .expect("Z details");
+    controller
+        .dispatch(AppAction::LoadSessionModel { session: z.clone() })
+        .await
+        .expect("Z session model");
+    let before = all(&controller)
+        .session_management
+        .inspection
+        .clone()
+        .expect("Z inspection");
+    assert_eq!(before.session, z);
+    assert!(before.session_model.is_some());
+
+    release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(5), load_x)
+        .await
+        .expect("X load must finish after release")
+        .expect("X load task");
+
+    let inspection = all(&controller)
+        .session_management
+        .inspection
+        .expect("inspection remains bound to Z");
+    assert_eq!(
+        inspection.session, z,
+        "a late X model resolve must not move inspection away from Z"
+    );
+    assert_eq!(
+        inspection
+            .details
+            .as_ref()
+            .map(|details| details.session_id.as_str()),
+        Some("session-z")
+    );
+    assert!(
+        inspection.session_model.is_some(),
+        "Z's session model must survive X's resolver continuation"
+    );
+}
+
+#[tokio::test]
+async fn slow_agent_resolve_cannot_recreate_inspection_for_removed_host() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.authoritative_session_agents = true;
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-x".to_owned()),
+            cached_session_summary("session-x", "agent-x"),
+        );
+    backend.details_entered = Some(Arc::clone(&entered));
+    backend.details_release = Some(Arc::clone(&release));
+    backend.details_block_session = Some("session-x".to_owned());
+    backend
+        .details_block_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let x = SessionRef::new("host-1", "session-x");
+
+    let load_x = {
+        let controller = controller.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessionModelCatalog { session: x })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("X must reach its slow GetSession resolver");
+
+    // An account refresh removed this Cloud-only Host while X was resolving;
+    // the identity token is unchanged, so only the bound fence/target protects
+    // the cleared inspection from being recreated after the await.
+    controller
+        .shared
+        .update(|state| state.clear_hosts_from_stores(&["host-1".to_owned()]));
+    assert!(all(&controller).session_management.inspection.is_none());
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), load_x)
+        .await
+        .expect("X load must finish after release")
+        .expect("X load task")
+        .expect("X catalog load still completes");
+
+    let management = all(&controller).session_management;
+    assert!(
+        management.inspection.is_none(),
+        "a late X resolver continuation must not recreate inspection for a removed Host"
+    );
+    assert!(management.details.is_none());
 }

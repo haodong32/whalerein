@@ -22,18 +22,23 @@
 //
 // Record/verify semantics come from `swift-snapshot-testing`'s public
 // `verifySnapshot` API with `.image(precision: 0.999, perceptualPrecision: 1.0)`.
-// The 0.999 pixel budget is a documented deviation from the original 1.0: the
-// render-server capture path can move a handful of Liquid Glass edge pixels by
-// one channel value between runs (observed worst case 0.99972 match, 0.028% of
-// pixels, max delta 1). 0.1% absorbs that dither while still failing real
-// layout/color/text regressions, which move far more pixels.
+// With perceptualPrecision 1.0 the library compares the two images as sRGB
+// 8-bit premultiplied RGBA bytes. `precision: 0.999` is therefore a **byte**
+// budget, not a pixel budget: at most 0.1% of bytes may differ. For a 786×1704
+// screenshot (5,357,376 RGBA bytes) that is 5,357 differing bytes — up to 0.4%
+// of pixels differing in one channel, or ~0.133% differing in all three RGB
+// channels (alpha is opaque and constant). It absorbs the render-server's
+// small Liquid Glass edge dither while real layout/color/text regressions move
+// far more bytes. `SnapshotComparatorContractTests` brackets the 5,357-byte
+// budget (4,716 differing bytes pass, 7,074 fail) and verifies that a 1pt text
+// shift fails.
 //
 // Perceptual comparison is deliberately disabled (1.0). The library's
 // CoreImage/Metal `CILabDeltaE` fast path amplifies tiny Display P3 dither into
 // synthetic mismatches (observed: one differing 16-bit channel reported as
 // 0.9867 pixel match / 0.917 perceptual precision) and flakes under load. With
 // perceptualPrecision 1.0 the library uses its deterministic sRGB byte-count
-// path at the same 0.999 pixel budget, so real regressions still fail.
+// path, so real regressions still fail without the false glass-dither alarms.
 // The library writes `<testName>.<named>.png` into a per-snapshot staging
 // directory; the harness stages the committed reference there, calls
 // `verifySnapshot`, then renames the recorded file to the canonical contract
@@ -271,10 +276,12 @@ struct SnapshotHarnessPaths {
 
 enum SnapshotHarness {
     static let displayScale: CGFloat = 2.0
+    /// 0.999 allows 0.1% of sRGB RGBA bytes to differ (5,357 bytes on a
+    /// 786×1704 screenshot), which is a byte budget, not 0.1% of pixels.
     static let precision: Float = 0.999
     /// Disabled: the library's CoreImage/Metal perceptual path misreports
     /// sub-pixel Display P3 dither and flakes under load. The pixel-precision
-    /// byte comparison remains active at 0.999.
+    /// sRGB byte comparison remains active at the 0.999 byte budget.
     static let perceptualPrecision: Float = 1.0
 
     /// Fixed reference clock for all fixtures (2026-01-01T00:00:00Z).
@@ -345,9 +352,13 @@ enum SnapshotHarness {
 
         // `NSDecimalNumber` keeps the documented literals in run.json; plain
         // Double/Float values can widen them to inexact decimals.
+        // precision 0.999 is a 0.1% sRGB RGBA *byte* budget (5,357 bytes at
+        // 786×1704); perceptualPrecision 1.0 disables the perceptual path.
         configuration["displayScale"] = NSDecimalNumber(string: "2.0")
         configuration["precision"] = NSDecimalNumber(string: "0.999")
         configuration["perceptualPrecision"] = NSDecimalNumber(string: "1.0")
+        configuration["toleranceUnit"] = "sRGB premultiplied RGBA bytes"
+        configuration["precisionBudget"] = "0.1% of RGBA bytes (5,357 bytes at 786x1704)"
         return configuration
     }
 

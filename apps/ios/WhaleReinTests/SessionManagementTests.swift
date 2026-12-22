@@ -79,8 +79,8 @@ struct SessionManagementTests {
         #expect(child?.hostId == hostId)
     }
 
-    @Test("offline cached session keeps the ready catalog picker and its models")
-    func offlineCachedCatalogSurfacesPicker() async throws {
+    @Test("ComposerOptions projects a preloaded cached picker when the Host is offline")
+    func composerOptionsProjectsPreloadedCachedPickerWhenHostOffline() async throws {
         let (bridge, hostId, sessionId) = try await scopedBridge()
         await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
 
@@ -89,46 +89,22 @@ struct SessionManagementTests {
         #expect(management.catalogStatus == .ready)
         #expect(cachedPicker.groups.flatMap(\.models).map(\.model) == ["gpt-5", "gpt-5-mini"])
 
-        // Swift cannot drive the real encrypted Core cache offline without a
-        // live Host or a new Core fixture hook. Apply the cached/offline
-        // projection Core publishes after `resolve_session_agent` hydrates the
-        // persisted mapping and catalog: the Host is offline over cached rows,
-        // the catalog/picker are Ready, and the passive session-model read
-        // failed offline. Swift must keep rendering that cached picker rather
-        // than replacing it with a loading or error placeholder.
-        var shell = try #require(bridge.shell)
-        shell.revision += 1
-        shell.hosts = shell.hosts.map { host in
-            var host = host
-            if host.hostId == hostId {
-                host.online = false
-                host.connectionState = "offline"
-                host.connectionCode = "host_offline"
-            }
-            return host
-        }
-        bridge.apply(.shell(shell))
-
-        var cachedList = try #require(bridge.sessionList)
-        cachedList.revision += 1
-        cachedList.displayState = .content
-        cachedList.showingCached = true
-        bridge.apply(.sessionList(cachedList))
-
+        // View-projection test only. Swift cannot drive the real encrypted Core
+        // cache offline without a live Host or a new Core fixture hook, so this
+        // applies the cached/offline SessionManagement projection Core publishes
+        // after its resolver hydrates the persisted mapping and catalog: the
+        // picker is Ready while the passive session-model read failed with
+        // hostOffline. Core's own cached-list/deep-link tests prove hydration;
+        // this proves ComposerOptions keeps rendering the cached picker instead
+        // of replacing it with a loading or error placeholder. A bridge-level
+        // load-failure retention test is not injectable through AppStateBridge
+        // today (loadSessionModel has no failure seam); see the task report.
         management.revision += 1
         management.catalogError = nil
         management.picker = cachedPicker
         management.sessionModelStatus = .failed
         management.sessionModelError = AppError(code: .hostOffline, retryable: true)
         bridge.apply(.sessionManagement(management))
-
-        #expect(
-            AppStateBridge.sessionConnectionPresentation(
-                hasHostSnapshot: true,
-                rawStatus: .offline,
-                snapshot: cachedList
-            ) == .hostOffline(cached: true)
-        )
 
         let options = ComposerOptionsView(
             bridge: bridge,

@@ -214,10 +214,12 @@ impl AppController {
 
     pub(super) async fn load_session_model(&self, session: &SessionRef) -> AppResult<()> {
         let token = self.shared.identity_scope();
-        let agent_id = self
-            .resolve_session_agent(&token, &session.host_id, &session.session_id)
-            .await;
-        let Some((generation, active, hydrate_agent)) = self.shared.mutate_mut(|state| {
+        // Bind the active/inspection target and its fence before the Agent
+        // resolver (which may await a slow GetSession). A later load for another
+        // session can then take ownership of the inspection projection and
+        // invalidate this generation without this stalled read moving the
+        // target back after it resumes.
+        let Some((generation, active)) = self.shared.mutate_mut(|state| {
             if !state.scope_accepts(&token) {
                 return None;
             }
@@ -229,12 +231,24 @@ impl AppController {
                     .session_management
                     .begin_inspection_session_model(session)
             };
-            let hydrate_agent = state
-                .session_management
-                .needs_catalog_seed(&session.host_id, &session.session_id)
-                .then(|| agent_id.clone())
-                .flatten();
-            Some((generation, active, hydrate_agent))
+            Some((generation, active))
+        }) else {
+            return Ok(());
+        };
+        let agent_id = self
+            .resolve_session_agent(&token, &session.host_id, &session.session_id)
+            .await;
+        let Some(hydrate_agent) = self.shared.mutate_mut(|state| {
+            if !state.scope_accepts(&token) {
+                return None;
+            }
+            Some(
+                state
+                    .session_management
+                    .needs_catalog_seed(&session.host_id, &session.session_id)
+                    .then(|| agent_id.clone())
+                    .flatten(),
+            )
         }) else {
             return Ok(());
         };
@@ -437,10 +451,10 @@ impl AppController {
 
     pub(super) async fn load_session_model_catalog(&self, session: &SessionRef) -> AppResult<()> {
         let token = self.shared.identity_scope();
-        let agent_id = self
-            .resolve_session_agent(&token, &session.host_id, &session.session_id)
-            .await;
-        let Some((generation, active, needs_hydrate)) = self.shared.mutate_mut(|state| {
+        // Bind target/fence before resolving the Agent for the same reason as
+        // load_session_model: a slow GetSession for X must not replay a target
+        // switch over a newer inspection for Z.
+        let Some((generation, active)) = self.shared.mutate_mut(|state| {
             if !state.scope_accepts(&token) {
                 return None;
             }
@@ -450,10 +464,22 @@ impl AppController {
             } else {
                 state.session_management.begin_inspection_catalog(session)
             };
-            let needs_hydrate = state
-                .session_management
-                .needs_catalog_seed(&session.host_id, &session.session_id);
-            Some((generation, active, needs_hydrate))
+            Some((generation, active))
+        }) else {
+            return Ok(());
+        };
+        let agent_id = self
+            .resolve_session_agent(&token, &session.host_id, &session.session_id)
+            .await;
+        let Some(needs_hydrate) = self.shared.mutate_mut(|state| {
+            if !state.scope_accepts(&token) {
+                return None;
+            }
+            Some(
+                state
+                    .session_management
+                    .needs_catalog_seed(&session.host_id, &session.session_id),
+            )
         }) else {
             return Ok(());
         };

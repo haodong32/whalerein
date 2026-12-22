@@ -492,7 +492,8 @@ impl Store {
             "UPDATE agents SET state = ?5,
                  last_seen_at = CASE WHEN ?5 = 'ready' THEN ?6 ELSE last_seen_at END
              WHERE authority_id = ?1 AND agent_id = ?2 AND visibility_generation = ?3
-                 AND current_instance_id = ?4 AND state IN ('ready', 'stale')",
+                 AND current_instance_id = ?4 AND checked = 1
+                 AND state IN ('ready', 'stale')",
             params![
                 authority,
                 agent.public_id,

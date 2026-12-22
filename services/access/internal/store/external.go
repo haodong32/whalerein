@@ -695,6 +695,27 @@ func (s *Store) replaceHostCredential(ctx context.Context, operation ExternalOpe
 		}
 		return ExternalEnrollment{}, "", ErrAuthorizationExpired
 	}
+	if bootstrap != nil {
+		// Close the race between the service's pre-check and the bootstrap
+		// insert: a host_removed entry may have been persisted for a foreign
+		// Host while this recovery authorization was in flight. Re-check the
+		// durable removal history inside the same write transaction that would
+		// create the enrollment.
+		covered, err := targetBootstrapRemovalCovered(ctx, tx, operation.HostID,
+			bootstrap.OperationID, admitted.EnrollmentRevision)
+		if err != nil {
+			return ExternalEnrollment{}, "", err
+		}
+		if covered {
+			if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "host_removed"); err != nil {
+				return ExternalEnrollment{}, "", err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return ExternalEnrollment{}, "", fmt.Errorf("commit bootstrap refusal: %w", err)
+			}
+			return ExternalEnrollment{}, "", ErrEnrollmentDisabled
+		}
+	}
 
 	credential, err := newCredential()
 	if err != nil {

@@ -15,10 +15,11 @@ struct WorkStep: Identifiable, Equatable {
 
 /// Projects the visible work steps of a message row.
 ///
-/// The view used to number its filtered blocks inline, so hiding Reasoning
-/// renumbered the remaining tool rows and an expanded key could point at a
-/// different tool after the toggle. Keeping the projection pure makes the
-/// numbering rule directly testable.
+/// The view used to number its filtered blocks inline, so hiding Reasoning or
+/// prepending older work renumbered the remaining rows and an expanded key
+/// could point at a different block. Keys are derived from the stable
+/// `blockId` instead; keeping the projection pure makes the rule directly
+/// testable.
 enum WorkStepProjection {
     static func steps(
         itemId: String,
@@ -26,15 +27,15 @@ enum WorkStepProjection {
         blocks: [TimelineBlock],
         reasoningVisible: Bool
     ) -> [WorkStep] {
-        (precedingWork + blocks).enumerated().compactMap { index, block in
+        (precedingWork + blocks).compactMap { block in
             switch block.payload {
             case .reasoning(let text):
                 guard reasoningVisible,
                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 else { return nil }
-                return WorkStep(block: block, stepId: "\(itemId):r:\(index)")
+                return WorkStep(block: block, stepId: "\(itemId):r:\(block.blockId)")
             case .tool:
-                return WorkStep(block: block, stepId: "\(itemId):t:\(index)")
+                return WorkStep(block: block, stepId: "\(itemId):t:\(block.blockId)")
             default:
                 return nil
             }

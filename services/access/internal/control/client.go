@@ -408,6 +408,15 @@ func (c *Client) populateState(ctx context.Context, req *HeartbeatRequest) error
 	// sets from one read-only transaction and guarantees every grant Host is
 	// present in Enrollments; control relies on that invariant and does not
 	// cross-filter the sets.
+	//
+	// Accepted residual: Central has no pending-migration representation, so
+	// during this pre-route window the Host is absent from node_enrollments and
+	// Central can observe it as awaiting enrollment/missing rather than
+	// "pending on target". Reporting it early would make the stale-route check
+	// evict the migrating Host. Closing this fully requires a Cloud-side
+	// pending-migration state; Access keeps the hide until HostReady advances
+	// readiness after a successful attach or an already-open route for the same
+	// generation.
 	hiddenHosts := make(map[string]bool)
 	for _, enrollment := range enrollments {
 		if heartbeatHidesPendingBootstrap(enrollment) {

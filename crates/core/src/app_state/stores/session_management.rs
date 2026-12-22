@@ -1868,6 +1868,39 @@ mod tests {
     }
 
     #[test]
+    fn catalog_failure_after_a_cached_load_keeps_the_picker_but_surfaces_the_error() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        let generation = store.begin_catalog();
+        store.apply_catalog(generation, catalog());
+        assert!(store.snapshot().picker.is_some());
+
+        let generation = store.begin_catalog();
+        store.fail_catalog(generation, AppError::from_code("unsupported_capability"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.catalog_status, LoadStatus::Failed);
+        assert_eq!(
+            snapshot.catalog_error.as_ref().map(|error| error.code),
+            Some(crate::app_state::error::ErrorCode::Unsupported)
+        );
+        assert!(
+            snapshot.catalog.is_some(),
+            "offline display keeps the last cached catalog"
+        );
+        let picker = snapshot.picker.expect("cached picker remains available");
+        assert!(!picker.stale);
+        assert!(!picker.groups.is_empty());
+
+        // A later successful live read clears the terminal failure.
+        let generation = store.begin_catalog();
+        store.apply_catalog(generation, catalog());
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.catalog_status, LoadStatus::Ready);
+        assert!(snapshot.catalog_error.is_none());
+        assert!(snapshot.picker.is_some());
+    }
+
+    #[test]
     fn selection_requires_a_contained_choice() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));

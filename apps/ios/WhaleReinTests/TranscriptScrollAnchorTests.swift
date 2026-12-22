@@ -517,6 +517,19 @@ struct TranscriptScrollAnchorTests {
                 maxOffset: 2_000
             ) == 200
         )
+        // When the tail also grew, the caller isolates the head-trim delta so
+        // a nil-geometry fallback never absorbs appended height.
+        #expect(
+            TranscriptOffsetPreservation.offset(
+                oldOffset: 600,
+                contentDelta: -100,
+                anchorInViewport: nil,
+                newAnchorMinY: nil,
+                minOffset: 0,
+                maxOffset: 2_000,
+                fallbackDelta: -400
+            ) == 200
+        )
         // Both the anchors and the legs are clamped to the scrollable range.
         #expect(
             TranscriptOffsetPreservation.offset(
@@ -538,6 +551,81 @@ struct TranscriptScrollAnchorTests {
                 maxOffset: 2_000
             ) == -40
         )
+    }
+
+    @Test("head-trim anchors the first visible surviving row and only then a message fallback")
+    func headTrimAnchorUsesVisibleRowThenMessageFallback() {
+        let oldRowIds: [TranscriptRowID] = [.message("m1"), .message("m2"), .message("m3")]
+        let frames: [TranscriptRowID: CGRect] = [
+            .message("m1"): CGRect(x: 0, y: 0, width: 100, height: 400),
+            .message("m2"): CGRect(x: 0, y: 400, width: 100, height: 300),
+            .message("m3"): CGRect(x: 0, y: 700, width: 100, height: 200),
+        ]
+        let reader = TranscriptVisibleRowAnchor.select(
+            oldRowIds: oldRowIds,
+            survivingRowIds: [.message("m2"), .message("m3")],
+            oldOffsetY: 600,
+            frame: { frames[$0] }
+        )
+        #expect(reader == .init(rowId: .message("m2"), inViewport: -200))
+
+        // The offscreen m1 is gone; the first visible surviving row is m2, not
+        // an arbitrary first message.
+        let visible = TranscriptHeadTrimAnchor.select(
+            oldRowIds: oldRowIds,
+            newRowIds: [.message("m2"), .message("m3")],
+            oldOffsetY: 600,
+            frame: { frames[$0] }
+        )
+        #expect(visible == reader)
+
+        // No surviving row is visible at offset 900: fall back to the first
+        // surviving message and retain its geometry when present.
+        let fallback = TranscriptHeadTrimAnchor.select(
+            oldRowIds: oldRowIds,
+            newRowIds: [.message("m2"), .message("m3")],
+            oldOffsetY: 900,
+            frame: { frames[$0] }
+        )
+        #expect(fallback?.rowId == .message("m2"))
+        #expect(fallback?.inViewport == -500)
+
+        // Without layout attributes the fallback stays a message row with no
+        // viewport geometry, so the coordinator can use its trim-only delta.
+        let noGeometry = TranscriptHeadTrimAnchor.select(
+            oldRowIds: oldRowIds,
+            newRowIds: [.message("m2"), .message("m3")],
+            oldOffsetY: 600,
+            frame: { _ in nil }
+        )
+        #expect(noGeometry?.rowId == .message("m2"))
+        #expect(noGeometry?.inViewport == nil)
+
+        // A visible history header survives and is preferred over the first
+        // message, matching the reader-anchor selector.
+        let withHeader = TranscriptHeadTrimAnchor.select(
+            oldRowIds: [.historyHeader, .message("m1"), .message("m2")],
+            newRowIds: [.historyHeader, .message("m2")],
+            oldOffsetY: 0,
+            frame: { rowId in
+                switch rowId {
+                case .historyHeader: CGRect(x: 0, y: 0, width: 100, height: 40)
+                case .message("m2"): CGRect(x: 0, y: 60, width: 100, height: 200)
+                default: nil
+                }
+            }
+        )
+        #expect(withHeader?.rowId == .historyHeader)
+        #expect(withHeader?.inViewport == 0)
+
+        // No surviving message means no head-trim anchor at all.
+        let none = TranscriptHeadTrimAnchor.select(
+            oldRowIds: [.message("m1")],
+            newRowIds: [.message("m9")],
+            oldOffsetY: 0,
+            frame: { _ in nil }
+        )
+        #expect(none == nil)
     }
 }
 
@@ -1041,9 +1129,9 @@ struct TranscriptCoordinatorAnchoringTests {
         coordinator.toggleBlockExpansion(
             rowId: .message("answer"),
             itemId: "answer",
-            key: "answer:t:1"
+            key: "answer:t:answer-tool"
         )
-        #expect(bridge.expandedBlockIds.contains("answer:t:1"))
+        #expect(bridge.expandedBlockIds.contains("answer:t:answer-tool"))
         #expect(coordinator.anchor.state == .readingHistory)
         #expect(host.contentOffsetY == 356)
         #expect(dataSource.snapshot().itemIdentifiers == [.message("answer")])
@@ -1322,6 +1410,219 @@ struct TranscriptCoordinatorAnchoringTests {
             "shrinking folded leading work above the reader must not move the viewport"
         )
         #expect(coordinator.anchor.state == .readingHistory)
+    }
+
+    @Test("head trim with a tail append isolates the trim shift when geometry is unavailable")
+    func headTrimWithTailAppendDoesNotAbsorbAppendDelta() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var snapshot = try #require(bridge.conversation)
+        snapshot.timeline = [
+            textItem("m1", "first", at: 1_000),
+            textItem("m2", "second", at: 2_000),
+            textItem("m3", "third", at: 3_000),
+        ]
+        snapshot.revision += 1
+        bridge.apply(.conversation(snapshot))
+
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        update(coordinator, bridge)
+        coordinator.handleLayoutGeometryChanged()
+        let dataSource = try #require(coordinator.dataSource)
+
+        host.isUserInteracting = true
+        host.contentOffsetY = 600
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        // The oldest 400pt row is dropped and a 300pt tail row is appended in
+        // the same update. With no layout geometry for the fallback anchor,
+        // the offset must absorb only the -400 trim, not the -400 + 300 total.
+        var layouts = 0
+        host.onLayoutNow = { host in
+            layouts += 1
+            if layouts == 1 {
+                host.contentHeight -= 400
+            } else {
+                host.contentHeight += 300
+            }
+        }
+        defer { host.onLayoutNow = nil }
+        snapshot.timeline = [
+            textItem("m2", "second", at: 2_000),
+            textItem("m3", "third", at: 3_000),
+            textItem("m4", "fourth", at: 4_000),
+        ]
+        snapshot.revision += 1
+        bridge.apply(.conversation(snapshot))
+        update(coordinator, bridge)
+
+        #expect(layouts == 2, "the fallback applies the head-only snapshot before the full one")
+        #expect(dataSource.snapshot().itemIdentifiers == [.message("m2"), .message("m3"), .message("m4")])
+        #expect(
+            host.contentOffsetY == 200,
+            "the fallback must absorb the trim (-400), not the appended height (+300)"
+        )
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(coordinator.anchor.hasUnreadBelow)
+    }
+
+    @Test("draining folded leading work with a tail append preserves the reader anchor")
+    func leadingWorkShrinkWithTailAppendPreservesReaderOffset() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var snapshot = try #require(bridge.conversation)
+        let thinking1 = reasoningItem("w1", "first thought", at: 1_000)
+        let thinking2 = reasoningItem("w2", "second thought", at: 2_000)
+        let answer = textItem("answer", "all done", role: .assistant, at: 3_000)
+        snapshot.timeline = [thinking1, thinking2, answer]
+        snapshot.revision += 1
+        bridge.apply(.conversation(snapshot))
+
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        update(coordinator, bridge, reasoningVisible: true)
+        coordinator.handleLayoutGeometryChanged()
+        let dataSource = try #require(coordinator.dataSource)
+        #expect(dataSource.snapshot().itemIdentifiers == [.message("answer")])
+
+        host.isUserInteracting = true
+        host.contentOffsetY = 600
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        // The window cap drains both folded work items (-300 above the
+        // reader) while a new tail message arrives (+200). The first message
+        // id stays "answer", so only leading-work shrinkage identifies the trim.
+        var layouts = 0
+        host.onLayoutNow = { host in
+            layouts += 1
+            if layouts == 1 {
+                host.contentHeight -= 300
+            } else {
+                host.contentHeight += 200
+            }
+        }
+        defer { host.onLayoutNow = nil }
+        snapshot.timeline = [answer, textItem("m4", "next", at: 4_000)]
+        snapshot.revision += 1
+        bridge.apply(.conversation(snapshot))
+        update(coordinator, bridge, reasoningVisible: true)
+
+        #expect(dataSource.snapshot().itemIdentifiers == [.message("answer"), .message("m4")])
+        #expect(host.contentOffsetY == 300)
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(coordinator.anchor.hasUnreadBelow, "the new tail row is unread below the reader")
+    }
+
+    @Test("hiding a trailing reasoning-only row is not reported as unread content")
+    func trailingReasoningRemovalDoesNotMarkUnread() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        var snapshot = try #require(bridge.conversation)
+        snapshot.timeline = [
+            textItem("m1", "first", at: 1_000),
+            textItem("m2", "last", at: 2_000),
+            reasoningItem("tail", "checking", at: 3_000),
+        ]
+        snapshot.revision += 1
+        bridge.apply(.conversation(snapshot))
+
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        update(coordinator, bridge, reasoningVisible: true)
+        coordinator.handleLayoutGeometryChanged()
+        let dataSource = try #require(coordinator.dataSource)
+        #expect(
+            dataSource.snapshot().itemIdentifiers
+                == [.message("m1"), .message("m2"), .message("tail")]
+        )
+
+        host.isUserInteracting = true
+        host.contentOffsetY = 600
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        host.onLayoutNow = { $0.contentHeight -= 200 }
+        defer { host.onLayoutNow = nil }
+        update(coordinator, bridge, reasoningVisible: false)
+
+        #expect(dataSource.snapshot().itemIdentifiers == [.message("m1"), .message("m2")])
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(
+            !coordinator.anchor.hasUnreadBelow,
+            "removing a tail work row is not a bottom append"
+        )
+    }
+
+    @Test("shrinking live reasoning while text remains does not mark unread below")
+    func liveReasoningShrinkIsNotAppend() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        let session = SessionRef(hostId: "host-local", sessionId: "session-idle")
+        bridge.apply(
+            LiveDelta.textDelta(
+                session: session,
+                attemptId: "a1",
+                blockId: "answer-text",
+                chunk: "streaming answer",
+                replace: true,
+                incomplete: false
+            )
+        )
+        bridge.apply(
+            LiveDelta.reasoningDelta(
+                session: session,
+                attemptId: "a1",
+                blockId: "answer-reasoning",
+                chunk: "weighing options",
+                replace: true,
+                incomplete: false
+            )
+        )
+        update(coordinator, bridge)
+        coordinator.handleLayoutGeometryChanged()
+        let dataSource = try #require(coordinator.dataSource)
+        let rowsBefore = dataSource.snapshot().itemIdentifiers
+
+        host.isUserInteracting = true
+        host.contentOffsetY = 600
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(!coordinator.anchor.hasUnreadBelow)
+
+        // The reasoning block is cleared while streamed text remains: the live
+        // content shrinks. It must not take the contentAppended fast path.
+        bridge.apply(
+            LiveDelta.reasoningDelta(
+                session: session,
+                attemptId: "a1",
+                blockId: "answer-reasoning",
+                chunk: "",
+                replace: true,
+                incomplete: false
+            )
+        )
+        update(coordinator, bridge)
+
+        #expect(dataSource.snapshot().itemIdentifiers == rowsBefore)
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(!coordinator.anchor.hasUnreadBelow)
     }
 }
 

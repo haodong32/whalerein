@@ -571,6 +571,64 @@ func TestAttachQueuesAndRetriesAfterCentralRecovery(t *testing.T) {
 	}
 }
 
+func TestReconcileAttachedCallbackRetriesUntilReadinessIsRecorded(t *testing.T) {
+	_, private, noise, enrollment := fixture(t)
+	now := time.Now().UTC()
+	failAttach := true
+	client := &fakeControl{
+		onAttach: func(*whalereinv1.HostRouteAttach) error {
+			if failAttach {
+				return errors.New("unavailable")
+			}
+			return nil
+		},
+	}
+	callbacks := 0
+	var callbackErr error
+	service := &Service{
+		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
+		NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now },
+		OnAttached: func(_ context.Context, hostID string) error {
+			if hostID != "host" {
+				t.Fatalf("attached callback host = %q", hostID)
+			}
+			callbacks++
+			return callbackErr
+		},
+	}
+	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err == nil {
+		t.Fatal("attach unexpectedly succeeded")
+	}
+	if callbacks != 0 {
+		t.Fatalf("attached callback ran before the queued attach succeeded: %d", callbacks)
+	}
+
+	// A readiness-write failure must keep the queued attach so the idempotent
+	// attach and the readiness callback are retried together.
+	failAttach = false
+	callbackErr = errors.New("mark enrollment ready failed")
+	if err := service.Reconcile(context.Background()); err == nil {
+		t.Fatal("reconcile hid a readiness callback failure")
+	}
+	if callbacks != 1 || service.PendingCount() != 1 {
+		t.Fatalf("after callback failure: callbacks=%d pending=%d, want 1/1", callbacks, service.PendingCount())
+	}
+
+	callbackErr = nil
+	if err := service.Reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile after readiness recovers: %v", err)
+	}
+	if callbacks != 2 || service.PendingCount() != 0 {
+		t.Fatalf("after callback recovery: callbacks=%d pending=%d, want 2/0", callbacks, service.PendingCount())
+	}
+	if err := service.Reconcile(context.Background()); err != nil {
+		t.Fatalf("idle reconcile: %v", err)
+	}
+	if callbacks != 2 {
+		t.Fatalf("idle reconcile repeated the attached callback: %d", callbacks)
+	}
+}
+
 type pendingFake struct {
 	routes  []store.PendingRoute
 	deleted []uint64

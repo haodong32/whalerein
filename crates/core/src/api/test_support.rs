@@ -838,6 +838,10 @@ pub struct FakeHost {
     /// When non-empty, `ListSessions` serves these pages in order using
     /// `page-{index}` cursors. Used to exercise multi-page listings.
     pub session_pages: Vec<Vec<whalerein_proto::SessionSummary>>,
+    /// Cursor received by each `ListSessions` query, in call order (`None`
+    /// when the client requested page one). Tests use this to prove the exact
+    /// traversal/restart sequence rather than only a page-call count.
+    pub list_sessions_cursors: Vec<Option<String>>,
     /// Instance selector received by the latest `ListModels`.
     pub last_list_models_instance: Option<String>,
     /// Instance selector received by the latest `SelectSessionModel`.
@@ -1272,6 +1276,7 @@ impl FakeHost {
             session_cursor_error_once: None,
             session_page_cursor_cycle: false,
             session_pages: Vec::new(),
+            list_sessions_cursors: Vec::new(),
             last_list_models_instance: None,
             last_select_model_instance: None,
             last_hello_receive: None,
@@ -2101,6 +2106,7 @@ impl FakeHost {
                 self.list_sessions_calls += 1;
                 self.last_list_sessions_limit = list.limit;
                 self.last_list_sessions_instance = list.instance_id.clone();
+                self.list_sessions_cursors.push(list.cursor.clone());
                 let has_cursor = list
                     .cursor
                     .as_deref()

@@ -43,6 +43,15 @@ func readTxTotalChanges(t *testing.T, s *Store) int64 {
 	return changes
 }
 
+func readTxQueryOnly(t *testing.T, s *Store) int {
+	t.Helper()
+	var mode int
+	if err := s.db.QueryRow(context.Background(), `PRAGMA query_only`).Scan(&mode); err != nil {
+		t.Fatalf("read query_only: %v", err)
+	}
+	return mode
+}
+
 // The heartbeat snapshot is a read path: it must not run the write-path
 // session-authority cleanup or modify any row.
 func TestHeartbeatSnapshotLeavesSessionAuthorityUntouched(t *testing.T) {
@@ -121,14 +130,96 @@ func TestReadTransactionRejectsWritesWithoutChangingState(t *testing.T) {
 		_ = tx.Rollback(ctx)
 		t.Fatal("read-only transaction accepted a write")
 	}
+	var mode int
+	if err := tx.QueryRow(ctx, `PRAGMA query_only`).Scan(&mode); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("read query_only inside transaction: %v", err)
+	}
+	if mode != 1 {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("read transaction query_only = %d, want 1", mode)
+	}
+	// The engine-level pragma must also fence writes issued through Query and
+	// QueryRow, not only the wrapper's Exec guard.
+	if rows, err := tx.Query(ctx, `INSERT INTO app_settings(key,value) VALUES (?1,?2) RETURNING key`,
+		"query-write", "written-via-query"); err == nil {
+		for rows.Next() {
+			_ = tx.Rollback(ctx)
+			t.Fatal("read-only Query accepted a write")
+		}
+		if rows.Err() == nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal("read-only Query write reported no error")
+		}
+		rows.Close()
+	}
+	var returned string
+	if err := tx.QueryRow(ctx, `INSERT INTO app_settings(key,value) VALUES (?1,?2) RETURNING key`,
+		"query-row-write", "written-via-query-row").Scan(&returned); err == nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal("read-only QueryRow accepted a write")
+	}
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatalf("rollback read transaction: %v", err)
+	}
+	if mode := readTxQueryOnly(t, s); mode != 0 {
+		t.Fatalf("query_only after rollback = %d, want 0", mode)
 	}
 	if got, ok := readTxAuthority(t, s); !ok || got != "revision-read" {
 		t.Fatalf("failed read write changed session authority: value=%q present=%v", got, ok)
 	}
 	if after := readTxTotalChanges(t, s); after != before {
 		t.Fatalf("read transaction modified rows: total_changes %d -> %d", before, after)
+	}
+}
+
+func TestReadTransactionResetsQueryOnlyAfterCommitRollbackAndWriteError(t *testing.T) {
+	ctx := context.Background()
+	for _, finish := range []struct {
+		name   string
+		commit bool
+	}{
+		{name: "commit", commit: true},
+		{name: "rollback", commit: false},
+	} {
+		t.Run(finish.name, func(t *testing.T) {
+			s := openTestStore(t)
+			tx, err := s.poolReadBegin(ctx)
+			if err != nil {
+				t.Fatalf("begin read: %v", err)
+			}
+			var mode int
+			if err := tx.QueryRow(ctx, `PRAGMA query_only`).Scan(&mode); err != nil {
+				_ = tx.Rollback(ctx)
+				t.Fatalf("read query_only inside transaction: %v", err)
+			}
+			if mode != 1 {
+				_ = tx.Rollback(ctx)
+				t.Fatalf("query_only inside read transaction = %d, want 1", mode)
+			}
+			// A rejected Exec must not poison the connection once the caller
+			// finishes the transaction.
+			if _, err := tx.Exec(ctx, `INSERT INTO app_settings(key,value) VALUES ('blocked','1')`); err == nil {
+				_ = tx.Rollback(ctx)
+				t.Fatal("read-only Exec accepted a write")
+			}
+			if finish.commit {
+				err = tx.Commit(ctx)
+			} else {
+				err = tx.Rollback(ctx)
+			}
+			if err != nil {
+				t.Fatalf("%s read transaction: %v", finish.name, err)
+			}
+			if mode := readTxQueryOnly(t, s); mode != 0 {
+				t.Fatalf("query_only after %s = %d, want 0", finish.name, mode)
+			}
+			// The sole pooled connection must be writable again.
+			if _, err := s.db.Exec(ctx, `INSERT INTO app_settings(key,value) VALUES (?1,?2)`,
+				"after-read", finish.name); err != nil {
+				t.Fatalf("write after read %s: %v", finish.name, err)
+			}
+		})
 	}
 }
 

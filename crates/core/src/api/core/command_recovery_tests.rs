@@ -958,6 +958,45 @@ async fn recover_answer_command_refuses_a_durable_non_answer_command() {
 }
 
 #[tokio::test]
+async fn recover_answer_command_locally_refuses_a_pending_non_answer_kind() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // No Host outcome exists yet (the command is logically pending); the local
+    // record's non-empty lifecycle kind already proves it cannot be an answer.
+    let access_url = access.url();
+    core.cache()
+        .unwrap()
+        .record_typed_command_intent(crate::cache::CommandIntent {
+            request_id: "pending-create-request",
+            command_id: "pending-create",
+            host_id: "host-1",
+            device_id: "device-1",
+            access_url: access_url.as_str(),
+            host_fingerprint: "",
+            command_kind: "create",
+            command_parent_session_id: "",
+        })
+        .unwrap();
+    let before_commands = access.host.lock().unwrap().commands_seen;
+    let recovered = core
+        .recover_answer_command(&key("host-1", "session-1"), "pending-create")
+        .await;
+    assert!(
+        matches!(&recovered, Err(CoreError::Conflict(message)) if message.contains("not a question answer")),
+        "a locally recorded create/fork command must be refused as an answer even before Host recovery: {recovered:?}"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().commands_seen,
+        before_commands,
+        "the local kind refusal must happen before Host I/O"
+    );
+}
+
+#[tokio::test]
 async fn accepted_command_recovery_handshake_failure_remains_unknown_and_keeps_identity() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
