@@ -604,11 +604,19 @@ Capture goes through a zero-safe-area window attached to the app's
 after freezing time-based Core Animation, so iOS 26/27 Liquid Glass, material
 surfaces and SF Symbols composite as they do on screen; `CALayer.render` remains
 a documented lossy fallback for hosts without a window scene. The comparison
-tolerance is `precision: 0.999, perceptualPrecision: 0.98`: the render-server
-capture path can move a handful of glass-edge pixels by one channel value
-between runs (worst observed 0.99972 match, 0.028% of pixels), so the 0.1% pixel
-budget absorbs that dither while still failing real layout/color/text
-regressions.
+tolerance is `precision: 0.999, perceptualPrecision: 1.0`. With perceptual
+comparison disabled, the library compares sRGB 8-bit premultiplied RGBA bytes;
+`precision: 0.999` is therefore a **0.1% byte budget**, not a 0.1% pixel budget.
+For a 786×1704 screenshot (5,357,376 RGBA bytes) that permits 5,357 differing
+bytes: up to 0.4% of pixels differing in one channel, or ~0.133% differing in
+all three RGB channels. The render-server capture path can move a handful of
+glass-edge pixels by one channel value between runs; that budget absorbs the
+dither while still failing real layout/color/text regressions.
+`SnapshotComparatorContractTests` brackets the 5,357-byte budget (4,716
+differing bytes pass, 7,074 fail) and verifies a 1pt text shift fails.
+Perceptual comparison is disabled because the library's
+CoreImage/Metal `CILabDeltaE` path amplified sub-pixel Display P3 dither into
+synthetic mismatches and flaked under load.
 Bucket suites live in `WhaleReinSnapshotTests/Suites/`, shared fixtures in
 `Support/SnapshotFixtures.swift`, bucket fixtures in
 `Support/Fixtures_<bucket>.swift`; the harness API is frozen by

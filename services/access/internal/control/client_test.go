@@ -27,16 +27,17 @@ type fakeSnapshotStore struct {
 	grants      []store.CloudDeviceGrantSnapshot
 	revCounts   map[string]int
 	sequence    *atomic.Uint64
+	calls       *atomic.Uint64
 }
 
-func (f fakeSnapshotStore) ListEnrollments(context.Context) ([]store.ExternalEnrollment, error) {
-	return f.enrollments, nil
+func (f fakeSnapshotStore) HeartbeatSnapshot(context.Context) (store.HeartbeatSnapshot, error) {
+	if f.calls != nil {
+		f.calls.Add(1)
+	}
+	return store.HeartbeatSnapshot{Enrollments: f.enrollments, DeviceGrants: f.grants}, nil
 }
 func (f fakeSnapshotStore) EnrollmentRevocationCount(_ context.Context, hostID string) (int, error) {
 	return f.revCounts[hostID], nil
-}
-func (f fakeSnapshotStore) ListCloudDeviceGrantSnapshots(context.Context) ([]store.CloudDeviceGrantSnapshot, error) {
-	return f.grants, nil
 }
 func (f fakeSnapshotStore) NextNodeSequenceAt(_ context.Context, at time.Time) (uint64, error) {
 	if f.sequence == nil {

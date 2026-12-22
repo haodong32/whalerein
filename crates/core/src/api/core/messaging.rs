@@ -1456,9 +1456,12 @@ impl Core {
     /// batch ids are session-derived but opaque to Core, and a settled batch
     /// may no longer be readable), so a caller-supplied batch id cannot prove
     /// the session. A locally recorded answer for another session is refused
-    /// with `Conflict`; an answer with no local session binding (for example
-    /// one originated by another profile) is refused with `UnknownResult`
-    /// instead of being attributed by batch id alone.
+    /// with `Conflict`, as is a locally recorded non-answer lifecycle command
+    /// even while its Host row is pending, and a Host-proven durable non-answer
+    /// outcome. A pending command with neither local proof nor a Host-proven
+    /// outcome, or an answer with no local session binding (for example one
+    /// originated by another profile), returns `UnknownResult` instead of being
+    /// attributed by batch id alone.
     pub async fn recover_answer_command(
         &self,
         key: &SessionKey,
@@ -1485,6 +1488,18 @@ impl Core {
         let local_session = local_identity.as_ref().and_then(|(kind, session)| {
             (kind.is_empty() && !session.is_empty()).then_some(session.as_str())
         });
+        // A command this profile recorded as a non-answer lifecycle operation
+        // (create/fork) can never be recovered through the answer entry point,
+        // even while its Host journal row is pending and recovery cannot yet
+        // classify the durable outcome. Refuse locally before any Host I/O.
+        if local_identity
+            .as_ref()
+            .is_some_and(|(kind, _)| !kind.is_empty())
+        {
+            return Err(CoreError::Conflict(
+                "recovered command is not a question answer".into(),
+            ));
+        }
         // A command this profile recorded as an answer for a different session
         // must never be recovered through this session's key, even when the
         // caller passes a matching batch id. Refuse before any Host I/O.

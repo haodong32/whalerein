@@ -34,8 +34,10 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -80,6 +82,8 @@ READY_TIMEOUT = 90.0
 ACCESS_READY_TIMEOUT = 60.0
 PLUGIN_READY_TIMEOUT = 45.0
 CONTROL_TIMEOUT = 15.0
+# macOS `sockaddr_un.sun_path` is 104 bytes including the terminating NUL.
+UNIX_SOCKET_PATH_MAX_BYTES = 103
 
 
 class StackError(Exception):
@@ -327,8 +331,13 @@ class Child:
 class Supervisor:
     """Owns one Access process, its local SQLite file and the fixture Host."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, control_socket: Path | None = None):
         self.directory = directory
+        self.control_socket = (
+            control_socket
+            if control_socket is not None
+            else control_socket_path(directory)
+        )
         self.run_id = uuid.uuid4().hex
         self.secrets: dict[str, str] = {}
         self.ports: dict[str, int] = {}
@@ -712,6 +721,7 @@ log:
         pids["starts"] = {
             str(pid): _process_start(pid) for pid in pids.values() if pid is not None
         }
+        pids["control_socket"] = str(self.control_socket)
         atomic_write_json(self.directory / "pids.json", pids, 0o600)
 
     # ---- lifecycle ------------------------------------------------------
@@ -937,17 +947,170 @@ log:
 # ---- supervisor socket and entry point --------------------------------
 
 
+def _control_socket_basename(directory: Path) -> str:
+    resolved = os.fsencode(str(directory.resolve()))
+    digest = hashlib.sha256(resolved).hexdigest()[:12]
+    return f"whalerein-ios-{os.getuid()}-{digest}.sock"
+
+
+def control_socket_path(
+    directory: Path, temp_base: str | os.PathLike[str] | None = None
+) -> Path:
+    """Return the deterministic, short control-socket path for a state directory.
+
+    macOS limits `AF_UNIX` `sun_path` to 104 bytes including the trailing NUL,
+    which `.data/ios-stack/current/control.sock` can exceed in a long worktree.
+    The supervisor, socket client, `down`, and crash cleanup all derive the same
+    per-user, per-state-directory path under the user temp directory before
+    `state.json` exists. `temp_base` optionally overrides the caller's current
+    `$TMPDIR` with the directory recorded at `up` time. Only the socket moves;
+    the state directory layout is unchanged.
+    """
+    base = Path(temp_base) if temp_base is not None else Path(tempfile.gettempdir())
+    return base / _control_socket_basename(directory)
+
+
+def ensure_control_socket_path(path: Path) -> None:
+    """Fail fast when an `AF_UNIX` control socket path cannot be bound."""
+    size = len(os.fsencode(str(path)))
+    if size > UNIX_SOCKET_PATH_MAX_BYTES:
+        raise StackError(
+            "control_socket_path_too_long",
+            f"control socket path {path} is {size} bytes; the macOS AF_UNIX "
+            f"limit is {UNIX_SOCKET_PATH_MAX_BYTES} bytes. Set TMPDIR to a "
+            "shorter directory or use a shorter worktree path.",
+        )
+
+
+def validate_control_socket_path(directory: Path, path: Path) -> Path:
+    """Validate a recorded or explicitly supplied control-socket location."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise StackError(
+            "control_socket_path_invalid",
+            f"control socket path {path} must be absolute",
+        )
+    expected = _control_socket_basename(directory)
+    if path.name != expected:
+        raise StackError(
+            "control_socket_path_invalid",
+            f"control socket path {path} must end with {expected}",
+        )
+    resolved = path.resolve(strict=False)
+    state_directory = directory.resolve()
+    if resolved == state_directory or state_directory in resolved.parents:
+        raise StackError(
+            "control_socket_path_invalid",
+            "the control socket must stay out of the state directory",
+        )
+    ensure_control_socket_path(path)
+    return path
+
+
+def read_control_socket_record(directory: Path) -> Path | None:
+    """Return the validated socket path recorded by `up`, if one is present."""
+    pids = read_json(directory / "pids.json")
+    if not isinstance(pids, dict):
+        return None
+    recorded = pids.get("control_socket")
+    if not isinstance(recorded, str) or not recorded:
+        return None
+    try:
+        return validate_control_socket_path(directory, Path(recorded))
+    except StackError:
+        return None
+
+
+def resolve_control_socket(directory: Path) -> Path:
+    """Resolve the control socket from the run record, or derive it pre-run.
+
+    The socket may live under a different temp directory than the caller's
+    current `$TMPDIR` (for example when `up` ran with a short `TMPDIR` and a
+    later `status`/`down` does not). A recorded path is used only when it has
+    the expected per-state-directory name, stays outside the state directory,
+    and fits the platform `AF_UNIX` limit; otherwise the pre-run derivation is
+    used.
+    """
+    recorded = read_control_socket_record(directory)
+    if recorded is not None:
+        return recorded
+    path = control_socket_path(directory)
+    ensure_control_socket_path(path)
+    return path
+
+
+def validate_control_socket_file(path: Path) -> None:
+    """Refuse to connect to a missing, foreign or group/world-accessible socket."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise StackError("not_running", "the ios-stack supervisor is not running") from error
+    except OSError as error:
+        raise StackError(
+            "control_socket_unsafe",
+            f"cannot inspect the control socket: {error}",
+        ) from error
+    if not stat.S_ISSOCK(info.st_mode):
+        raise StackError(
+            "control_socket_unsafe",
+            f"control socket path {path} is not a Unix socket",
+        )
+    if info.st_uid != os.getuid():
+        raise StackError(
+            "control_socket_unsafe",
+            f"control socket {path} is owned by another user",
+        )
+    if info.st_mode & 0o077:
+        raise StackError(
+            "control_socket_unsafe",
+            f"control socket {path} is group/world accessible",
+        )
+
+
+def remove_control_socket(directory: Path) -> None:
+    """Best-effort removal of a stale control socket for a state directory."""
+    try:
+        path = resolve_control_socket(directory)
+        path.unlink()
+    except (FileNotFoundError, StackError, OSError):
+        pass
+
+
+def _record_control_failure(directory: Path, error: BaseException) -> None:
+    code = error.code if isinstance(error, StackError) else "control_socket_failed"
+    message = error.message if isinstance(error, StackError) else str(error)
+    atomic_write_json(
+        directory / "error.json",
+        {"schema": SCHEMA, "code": code, "message": message},
+        0o600,
+    )
+    log_line(directory, f"control socket failed: {code}")
+
+
 def _control_server(supervisor: Supervisor) -> None:
-    path = supervisor.directory / "control.sock"
+    path = supervisor.control_socket
+    try:
+        ensure_control_socket_path(path)
+    except StackError as error:
+        _record_control_failure(supervisor.directory, error)
+        return
     try:
         path.unlink()
     except FileNotFoundError:
         pass
+    except OSError as error:
+        _record_control_failure(supervisor.directory, error)
+        return
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    os.chmod(path, 0o600)
-    server.listen(8)
-    server.settimeout(0.5)
+    try:
+        server.bind(str(path))
+        os.chmod(path, 0o600)
+        server.listen(8)
+        server.settimeout(0.5)
+    except OSError as error:
+        server.close()
+        _record_control_failure(supervisor.directory, error)
+        return
 
     def handle(connection: socket.socket) -> None:
         try:
@@ -978,7 +1141,7 @@ def _control_server(supervisor: Supervisor) -> None:
     server.close()
     try:
         path.unlink()
-    except FileNotFoundError:
+    except OSError:
         pass
 
 
@@ -1024,8 +1187,19 @@ def _dispatch(supervisor: Supervisor, request: dict) -> dict:
         return {"ok": False, "error": {"code": "internal", "message": str(error)}}
 
 
-def supervise(directory: Path) -> int:
-    supervisor = Supervisor(directory.resolve())
+def supervise(directory: Path, control_socket: Path | None = None) -> int:
+    directory = directory.resolve()
+    try:
+        chosen = (
+            validate_control_socket_path(directory, control_socket)
+            if control_socket is not None
+            else control_socket_path(directory)
+        )
+        ensure_control_socket_path(chosen)
+    except StackError as error:
+        _record_control_failure(directory, error)
+        return 1
+    supervisor = Supervisor(directory, chosen)
 
     def request_stop(_signum, _frame):
         supervisor.stopping.set()
@@ -1061,7 +1235,8 @@ def supervise(directory: Path) -> int:
 
 
 def socket_request(directory: Path, request: dict, timeout: float = 20.0) -> dict:
-    path = directory / "control.sock"
+    path = resolve_control_socket(directory)
+    validate_control_socket_file(path)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(timeout)
@@ -1222,6 +1397,7 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
                 removed.append(name)
         except StackError as error:
             errors.append(error.message)
+    remove_control_socket(directory)
     return {"removed_containers": removed, "errors": errors}
 
 
@@ -1291,6 +1467,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     directory, _state_path = resolve_state(args.state)
     handle = None
     try:
+        socket_path = resolve_control_socket(directory)
         handle = lock_stack()
         if not args.fresh:
             existing = healthy_state(directory)
@@ -1316,7 +1493,15 @@ def cmd_up(args: argparse.Namespace) -> int:
         fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
         stream = os.fdopen(fd, "a", encoding="utf-8")
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "_supervise", "--dir", str(directory)],
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "_supervise",
+                "--dir",
+                str(directory),
+                "--control-socket",
+                str(socket_path),
+            ],
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
             stdout=stream,
@@ -1329,6 +1514,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             atomic_write_json(directory / "pids.json", {
                 "supervisor": process.pid,
                 "starts": {str(process.pid): _process_start(process.pid)},
+                "control_socket": str(socket_path),
             })
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:
@@ -1453,7 +1639,12 @@ def cmd_down(args: argparse.Namespace) -> int:
     try:
         state = read_json(state_path)
         pids = read_json(directory / "pids.json") or {}
-        if (directory / "control.sock").exists():
+        socket_path = None
+        try:
+            socket_path = resolve_control_socket(directory)
+        except StackError:
+            pass
+        if socket_path is not None and socket_path.exists():
             try:
                 socket_request(directory, {"command": "shutdown"}, timeout=10)
             except StackError:
@@ -1554,7 +1745,13 @@ def build_parser() -> argparse.ArgumentParser:
     supervise_parser = subparsers.add_parser("_supervise")
     add_state(supervise_parser)
     supervise_parser.add_argument("--dir", required=True)
-    supervise_parser.set_defaults(handler=lambda args: supervise(Path(args.dir)))
+    supervise_parser.add_argument("--control-socket", default=None)
+    supervise_parser.set_defaults(
+        handler=lambda args: supervise(
+            Path(args.dir),
+            Path(args.control_socket) if args.control_socket else None,
+        )
+    )
     return parser
 
 

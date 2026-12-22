@@ -4023,6 +4023,38 @@ mod tests {
     }
 
     #[test]
+    fn auto_reconnect_skips_live_and_terminal_states() {
+        let mut store = opened();
+        assert!(!store.needs_auto_reconnect("host"));
+        assert!(!store.needs_auto_reconnect("other-host"));
+
+        // A Host/Agent outage is recoverable once the connection or catalog
+        // says the source is back.
+        store.open_failed(AppError::from_code("host_offline"));
+        assert!(store.needs_auto_reconnect("host"));
+        assert!(!store.needs_auto_reconnect("other-host"));
+
+        // Authority, scope and missing-object failures are authoritative and
+        // must not be retried just because the Host connection recovered.
+        for terminal in [
+            "revoked",
+            "unauthorized",
+            "authentication_required",
+            "authorization_expired",
+            "not_found",
+            "protocol_version_incompatible",
+            "unsupported_capability",
+        ] {
+            let mut store = opened();
+            store.open_failed(AppError::from_code(terminal));
+            assert!(
+                !store.needs_auto_reconnect("host"),
+                "{terminal} must not auto-reconnect"
+            );
+        }
+    }
+
+    #[test]
     fn events_for_another_session_are_ignored_by_the_store() {
         let mut store = opened();
         let other = SessionEvent {

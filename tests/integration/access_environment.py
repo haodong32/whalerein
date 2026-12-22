@@ -4,7 +4,17 @@ import time
 import uuid
 from pathlib import Path
 
-from environment import ACCESS_WS_PORT, ACCESS_WS_URL, ROOT, Process, RelayDirectory, http, owns_listener, wait
+from environment import (
+    ACCESS_WS_PORT,
+    ACCESS_WS_URL,
+    FIXTURE_STARTUP_TIMEOUT,
+    ROOT,
+    Process,
+    RelayDirectory,
+    http,
+    owns_listener,
+    wait,
+)
 
 DATABASE_BY_SCHEMA = {}
 
@@ -203,6 +213,7 @@ log:
             lambda: executable.samefile(binary)
             and owns_listener(self.access, listener_port, wildcard=wildcard)
             and http("/readyz"),
+            timeout=FIXTURE_STARTUP_TIMEOUT,
             process=self.access,
         )
 

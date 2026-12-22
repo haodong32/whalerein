@@ -96,7 +96,14 @@ type CloudDeviceGrantSnapshot struct {
 // ListCloudDeviceGrantSnapshots returns every scoped Cloud device grant or
 // explicit revocation fence currently stored on this node.
 func (s *Store) ListCloudDeviceGrantSnapshots(ctx context.Context) ([]CloudDeviceGrantSnapshot, error) {
-	rows, err := s.poolQuery(ctx, `
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: no database pool")
+	}
+	return listCloudDeviceGrantSnapshots(ctx, s.db)
+}
+
+func listCloudDeviceGrantSnapshots(ctx context.Context, q rowQuerier) ([]CloudDeviceGrantSnapshot, error) {
+	rows, err := q.Query(ctx, `
 		WITH pairs AS (
 			SELECT e.workspace_id, e.host_id, e.enrollment_revision, e.generation, e.state AS enrollment_state, e.disabled_at, g.device_id
 			FROM external_enrollments e

@@ -78,4 +78,48 @@ struct SessionManagementTests {
         #expect(child != nil, "Core must insert the forked child into the session list")
         #expect(child?.hostId == hostId)
     }
+
+    @Test("ComposerOptions projects a preloaded cached picker when the Host is offline")
+    func composerOptionsProjectsPreloadedCachedPickerWhenHostOffline() async throws {
+        let (bridge, hostId, sessionId) = try await scopedBridge()
+        await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
+
+        var management = try #require(bridge.sessionManagement)
+        let cachedPicker = try #require(management.picker)
+        #expect(management.catalogStatus == .ready)
+        #expect(cachedPicker.groups.flatMap(\.models).map(\.model) == ["gpt-5", "gpt-5-mini"])
+
+        // View-projection test only. Swift cannot drive the real encrypted Core
+        // cache offline without a live Host or a new Core fixture hook, so this
+        // applies the cached/offline SessionManagement projection Core publishes
+        // after its resolver hydrates the persisted mapping and catalog: the
+        // picker is Ready while the passive session-model read failed with
+        // hostOffline. Core's own cached-list/deep-link tests prove hydration;
+        // this proves ComposerOptions keeps rendering the cached picker instead
+        // of replacing it with a loading or error placeholder. A bridge-level
+        // load-failure retention test is not injectable through AppStateBridge
+        // today (loadSessionModel has no failure seam); see the task report.
+        management.revision += 1
+        management.catalogError = nil
+        management.picker = cachedPicker
+        management.sessionModelStatus = .failed
+        management.sessionModelError = AppError(code: .hostOffline, retryable: true)
+        bridge.apply(.sessionManagement(management))
+
+        let options = ComposerOptionsView(
+            bridge: bridge,
+            hostId: hostId,
+            sessionId: sessionId,
+            source: .active
+        )
+        let picker = try #require(options.picker)
+        #expect(options.isModelLoading == false)
+        #expect(options.management?.catalogStatus == .ready)
+        #expect(options.management?.catalogError == nil)
+        #expect(picker == cachedPicker)
+        #expect(picker.stale == false)
+        #expect(picker.groups.flatMap(\.models).map(\.model) == ["gpt-5", "gpt-5-mini"])
+        #expect(picker.effective?.provider == "openai")
+        #expect(picker.effective?.model == "gpt-5")
+    }
 }

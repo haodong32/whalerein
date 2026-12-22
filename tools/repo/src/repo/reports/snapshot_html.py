@@ -107,7 +107,13 @@ def _read_results(path):
             return []
         if not isinstance(document, list):
             return []
-        return [item for item in document if isinstance(item, dict)]
+        # Match the JSONL reader: a record without a string id cannot be
+        # deduplicated or linked and is skipped instead of crashing the report.
+        return [
+            item
+            for item in document
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+        ]
     entries = []
     for line in text.splitlines():
         line = line.strip()
@@ -141,6 +147,22 @@ def _dedupe(entries):
 def _status(item):
     status = _text(item.get("status"))
     return status if status in STATUS_TITLES else "failed"
+
+
+def _available_views(status, refs):
+    """Comparison tabs whose image actually exists; a lone image needs no tabs."""
+    if status not in {"changed", "failed"}:
+        return ["single"]
+    views = []
+    if refs.get("reference"):
+        views.append("reference")
+    if refs.get("actual"):
+        views.append("actual")
+    if refs.get("diff"):
+        views.append("diff")
+    if refs.get("reference") and refs.get("actual"):
+        views.append("slider")
+    return views if len(views) > 1 else ["single"]
 
 
 def _variant_fields(variant):
@@ -441,11 +463,12 @@ def _card_thumb(record):
     )
 
 
-def _component_card(component, records, ordinal, anchor):
+def _component_card(component, records, ordinal, anchor=None):
     kind = records[0]["kind"]
     body = "".join(_card_thumb(record) for record in records)
+    identity = f' id="{_esc(anchor)}"' if anchor else ""
     return (
-        f'<article class="component-card" id="{_esc(anchor)}" '
+        f'<article class="component-card"{identity} '
         f'data-component="{_esc(component)}" data-kind="{_esc(kind)}" '
         f'data-ordinal="{ordinal:02d}">'
         '<header class="component-card-head">'
@@ -476,6 +499,10 @@ def _kind_section(kind, records):
     ordered = sorted(
         bands.values(), key=lambda entry: entry["band"]["order"] + (entry["band"]["key"],)
     )
+    # A component appears in every band it has snapshots for, but the component
+    # index has one jump target. Anchor only the first band occurrence so the
+    # page never repeats an element id.
+    anchored = set()
     band_blocks = []
     for entry in ordered:
         band = entry["band"]
@@ -486,7 +513,10 @@ def _kind_section(kind, records):
             container = "screen-filmstrip" if kind == "screen" else "sheet-filmstrip"
             tiles = []
             for position, (component, items) in enumerate(groups, start=1):
-                anchor = _component_anchor(rows[0]["bucket"], kind, component)
+                anchor = None
+                if component not in anchored:
+                    anchor = _component_anchor(rows[0]["bucket"], kind, component)
+                    anchored.add(component)
                 for index, record in enumerate(items):
                     tiles.append(
                         _filmstrip_tile(
@@ -500,7 +530,10 @@ def _kind_section(kind, records):
         else:
             cards = []
             for position, (component, items) in enumerate(groups, start=1):
-                anchor = _component_anchor(rows[0]["bucket"], kind, component)
+                anchor = None
+                if component not in anchored:
+                    anchor = _component_anchor(rows[0]["bucket"], kind, component)
+                    anchored.add(component)
                 cards.append(_component_card(component, items, position, anchor))
             body = f'<div class="component-masonry">{"".join(cards)}</div>'
         band_blocks.append(
@@ -648,7 +681,12 @@ def _run_configuration(run):
 
 def _bucket_row(bucket, records):
     statuses = Counter(record["status"] for record in records)
-    components = len({record["item"].get("component") for record in records})
+    # A component is identified by (kind, component): the same name may be both
+    # a screen and a sheet (for example "invitation"), and the component index
+    # lists both. Counting plain names would undercount this bucket.
+    components = len(
+        {(record["kind"], _text(record["item"].get("component"))) for record in records}
+    )
     changed = statuses.get("changed", 0) + statuses.get("failed", 0)
     return (
         f'<tr><td><a class="link" href="#bucket-{_esc(bucket)}">'
@@ -768,12 +806,6 @@ def render(
     )
 
     status_counts = Counter(record["status"] for record in records)
-    components = len(
-        {
-            (record["platform"], record["bucket"], record["kind"], record["item"].get("component"))
-            for record in records
-        }
-    )
     changed = status_counts.get("changed", 0) + status_counts.get("failed", 0)
     attention_items = [record for record in records if record["status"] in ATTENTION]
     attention_items.sort(key=lambda record: (STATUS_PRIORITY[record["status"]], order(record)))
@@ -856,6 +888,9 @@ def render(
         entry = component_index.setdefault(key, {"states": 0, "bands": {}})
         entry["states"] += 1
         entry["bands"][record["band"]["key"]] = record["band"]
+    # One component per component-index row, so the footer, the bucket summary
+    # and the index always agree on the same identity.
+    components = len(component_index)
 
     def index_rank(key):
         bucket, kind, component = key
@@ -923,6 +958,7 @@ def render(
             ],
             "test": _text(record["item"].get("test")),
             "reproduce": _reproduce(record["item"]),
+            "views": _available_views(record["status"], record["refs"]),
             **record["refs"],
         }
         for record in records

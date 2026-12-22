@@ -17,13 +17,14 @@ import (
 // models what PostgreSQL would return (rows, tags or errors); tests assert
 // domain behavior rather than SQL text.
 type fakeDB struct {
-	t          *testing.T
-	queryFn    func(context.Context, string, ...any) (pgx.Rows, error)
-	queryRowFn func(context.Context, string, ...any) pgx.Row
-	execFn     func(context.Context, string, ...any) (pgconn.CommandTag, error)
-	beginFn    func(context.Context) (pgx.Tx, error)
-	pingErr    error
-	closed     int
+	t           *testing.T
+	queryFn     func(context.Context, string, ...any) (pgx.Rows, error)
+	queryRowFn  func(context.Context, string, ...any) pgx.Row
+	execFn      func(context.Context, string, ...any) (pgconn.CommandTag, error)
+	beginFn     func(context.Context) (pgx.Tx, error)
+	beginReadFn func(context.Context) (pgx.Tx, error)
+	pingErr     error
+	closed      int
 }
 
 func (db *fakeDB) Ping(context.Context) error { return db.pingErr }
@@ -51,6 +52,12 @@ func (db *fakeDB) Begin(ctx context.Context) (pgx.Tx, error) {
 		db.t.Fatal("unexpected begin")
 	}
 	return db.beginFn(ctx)
+}
+func (db *fakeDB) BeginRead(ctx context.Context) (pgx.Tx, error) {
+	if db.beginReadFn == nil {
+		db.t.Fatal("unexpected read begin")
+	}
+	return db.beginReadFn(ctx)
 }
 
 // fakeRowSet models a pgx.Rows cursor without a database.

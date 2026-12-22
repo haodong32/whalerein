@@ -64,6 +64,31 @@ cleans up evicted enrollments and disconnects their stale WebSocket connections.
 Central stops new placement for a draining node while established routes stay
 served.
 
+An enrollment that is still `enrollment_pending` and whose current credential is
+owned by a later operation (a target-node migration bootstrap, or a recovery
+that has not completed `HostReady`) is omitted from the heartbeat snapshot,
+together with any device-grant or revocation-fence rows for that Host. Otherwise
+a periodic heartbeat between the bootstrap and the target `HostReady` would
+report the Host while Central still routes it to the old node, and Central's
+stale-route check would evict the migration. `HostReady` marks the enrollment
+ready and triggers the immediate heartbeat only after a successful attach
+(including an idempotent attach for an already-open route) or a transient
+duplicate push for the exact generation already open locally. A terminal attach
+refusal or a queued attach leaves the enrollment pending; if the queued attach
+later succeeds in `Reconcile`,
+`route.Service.OnAttached` marks readiness and triggers the heartbeat, and a
+callback failure keeps the queued attach retryable.
+
+**Pending-migration design note.** Hiding is currently inferred from a field
+combination: `state = enrollment_pending`, a non-empty original `operation_id`
+and a different non-empty `current_credential_operation_id`. Cloud has no
+explicit `pending_migration` state, so while a target bootstrap is hidden it
+can observe the Host as awaiting enrollment/missing. The inference suffices
+for the current single-target handoff but couples the contract to enrollment
+internals; if multi-node migration or concurrent handoff evolves, Cloud should
+expose an explicit pending-migration state/flag and Access should report it
+directly instead of deriving it from those fields.
+
 ## Client address
 
 The public TLS ingress establishes the client address once and writes the
@@ -107,6 +132,7 @@ There is no silent fallback from system verification to custom roots.
 | `hosts` | Host identity, protocol metadata, pinned authorization public key. |
 | `external_enrollments` | Current generation, keys, transport credential hash, operation and disabled state. |
 | `external_removals` | Generation-scoped removal target, frozen revocations and enforcement receipt. |
+| `external_foreign_host_removals` | `host_removed` targets observed while the Host was served by another node: removal operation, host/workspace, original enrollment operation and revision. Fences a delayed target bootstrap and is retained for audit. |
 | `external_device_revocations` | Generation-scoped client revocation fences (and `generation = 0` foreign tombstones for unenrolled Hosts); never cleared by a re-add, only by an explicit `device_cleared` rotation entry for the listed Host. |
 | `device_sessions` | Verified Cloud App-session permits bound to `(workspace, device, session)`; in external mode, workspace authorization checks `device_sessions` and revocation fences directly without per-Host `grants` rows. |
 | `devices` | Pinned device identity; credentials have a single authority in `device_credentials`. |
@@ -155,6 +181,15 @@ same Host keys. Old credentials, grants and device revocation fences remain
 bound to the removed generation. A grant records its enrollment generation and
 the authority view refuses a grant whose generation is not the current ready
 one. Standalone grants use generation zero.
+
+`HeartbeatSnapshot` reads enrollments and the same Host's device-grant and
+revocation-fence rows in one read-only transaction. SQLite ignores
+`TxOptions.ReadOnly`, so `BeginRead` sets `PRAGMA query_only=ON` for the
+transaction and resets it before returning the sole pooled connection; `Exec`
+is also rejected, so read paths cannot write or clear the session-authority
+row. Resetting before finalization prevents a waiting writer from inheriting
+query-only mode; a context cancellation that ends the transaction early is
+cleared best-effort on the pooled connection.
 
 Pairing operation receipts are durable. Transient transport correlation, presence
 caches and signature replay windows remain in memory. A still-valid host signature
@@ -541,6 +576,52 @@ failure stalls the cursor rather than reporting a fence cleared; older Access
 nodes skip the unknown kind and retain the tombstone, so upgrade Access nodes
 before relying on rotation re-pair.
 
+The revocation client re-reads a bounded 100-entry overlap behind its durable
+cursor so a lower sequence committed after a higher one is not missed.
+`host_removed`, `device_revoked` and `device_cleared` are state-changing
+commands and are not replay-safe once the target state advances: a Host can be
+re-added and a rotated installation can re-pair inside that window. Access
+therefore records each applied command sequence in a durable ledger after its
+mutation succeeds and before the cursor advances. Overlap re-reads skip
+recorded sequences, while an unrecorded late-committing lower sequence is
+still applied once; sequences below the overlap floor (`cursor - 100`) are
+pruned on the next sync because the cursor only moves forward and they can
+never be re-read. A crash between a command's mutation and its ledger write
+replays the command rather than skipping it; same-state command replay stays
+idempotent. A compaction gap below the durable cursor still fails closed and
+advances neither the cursor nor the ledger floor.
+
+A `host_removed` entry for a Host not enrolled on this node persists a foreign
+removal tombstone in `external_foreign_host_removals`, keyed by removal
+operation with the host/workspace and the removed enrollment operation and
+revision. Target bootstrap refuses a delayed recovery authorization whose
+original enrollment operation matches the tombstone or whose numeric revision
+is equal or lower; a provably newer re-add (a different original operation and
+a higher numeric revision) is allowed without deleting the tombstone. Coverage
+also checks local `external_removals`, so a Host removed locally and later
+evicted remains fenced. After writing the tombstone the removal handler runs
+the removal once more, closing the race where a bootstrap commits between the
+initial not-found result and the tombstone write. Legacy bodyless or
+unparseable-revision tombstones fence target bootstrap for that Host until a
+normal enrollment/re-add path; tombstone rows are retained (no cleanup job).
+The foreign-removal and coverage calls are required `external.Store` methods,
+not optional capabilities, so a store that omits either fails to compile rather
+than silently skipping the fence.
+
+Idle-Hub migration bootstraps an enrollment on a target node that has never
+held the Host. A targeted `host_credential_recovery` authorization must carry
+the original approved enrollment operation id in its signed `precondition`
+(non-empty and distinct from the fresh recovery operation id); Access fails
+closed otherwise, verifies the signed scope and Host proof, refuses a
+tombstone-covered bootstrap before consuming proof or admitting the operation,
+and creates the target enrollment with `operation_id` from `precondition` while
+the fresh recovery operation owns the credential generation. The
+`BootstrapHostCredential` write transaction re-checks removal coverage and
+records a raced refusal as `refused`/`host_removed`. Same-node recovery ignores
+an empty precondition but requires a non-empty precondition to match the local
+enrollment operation and keys; older Access nodes ignore precondition. The full
+flow and its refusals are in `external-account-protocol.md`.
+
 Global device revocation removes all device credential hashes and commits all
 affected grants, disconnects the device,
 and sends host notices. ACK sets `replayed_at`; pending notices replay on
@@ -659,6 +740,18 @@ another receiver's budget; a grant or App-session revocation fences all of
 them.
 
 Conversation payloads remain opaque to Access. The typed v1 Harness contract changes Host/Core domain handling, not grant ownership or server session authority. Bulk data-plane admission waits within bounded count/byte/context limits; controls bypass bulk admission.
+
+Catalog invalidation follows the same opacity rule. A Host marks a
+`catalog_changed` Control `EventEnvelope` with `catalog_changed=true`, and Access
+relays that envelope byte-for-byte without interpreting the marker. Core
+classifies `DeliveryClass::Control` plus the marker and never inspects
+`trace_id` for routing. Hosts keep the stable diagnostic `trace_id="catalog"`
+on those events so pre-marker clients that still special-case it keep working;
+old readers ignore the additive field. A pre-marker Host omits the marker and a
+current client tolerates its absence as ordinary Control, not catalog changed.
+The wire contract owns the full compatibility row; Access still gates delivery
+on `ChannelHello.catalog_changed_events`, so an old or uninterested channel
+receives no catalog event at all.
 
 A valid epoch-6 HostReady re-establishes transport capability after an Access
 restart even when the Host stayed connected. Access answers it with one

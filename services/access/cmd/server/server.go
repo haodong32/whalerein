@@ -525,6 +525,18 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Observe: func(operation string, ok bool) { observeRoute(metrics, operation, ok) },
 		Pending: db, Summary: db.SetHostSummary,
+		OnAttached: func(ctx context.Context, hostID string) error {
+			if externalService == nil {
+				return nil
+			}
+			if err := externalService.HandleHostReady(ctx, hostID); err != nil {
+				return err
+			}
+			if controlClient != nil {
+				controlClient.Trigger()
+			}
+			return nil
+		},
 	}
 	if cfg.Mode == "standalone" {
 		routeService.StandaloneKey = db.HostAuthorizationKey
@@ -694,7 +706,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 	var usageWorker func(context.Context) error
 	if usageMeter != nil {
-		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
+		usageWorker = func(runCtx context.Context) error {
+			return runUsageCollection(runCtx, wsServer, usageMeter, usageInterval)
+		}
 	}
 	relayWorker := func(runCtx context.Context) error {
 		<-runCtx.Done()

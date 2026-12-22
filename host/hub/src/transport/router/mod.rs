@@ -56,7 +56,7 @@ use crate::observe::health::{HealthProbe, HealthServer};
 use crate::observe::logging::{self, LogFields};
 use crate::observe::metrics::{HubMetrics, OperationOutcome};
 use crate::observe::Diagnostics;
-use crate::runtime::channel::{ChannelRegistry, RegistryError};
+use crate::runtime::channel::{ChannelInstall, ChannelRegistry, RegistryError};
 use crate::runtime::{
     channel_counts_by_source, host_source_status, source_state, watch_counts_by_source, BuildInfo,
     CloudState, CloudStatus, ErrorLayer, RecentError, RuntimeSnapshot, SourceStatus,
@@ -203,6 +203,9 @@ struct Pending {
     handshake: Responder,
     expires_at_unix_ms: i64,
     offline_epoch: u64,
+    /// `ChannelHello.catalog_changed_events` captured at hello time and
+    /// installed on the channel at finish.
+    catalog_changed_events: bool,
 }
 
 struct PairingPending {
@@ -634,10 +637,18 @@ fn attachment_flight_key(
 }
 
 /// One in-flight materialization of an attachment object. Waiters observe the
-/// same `Ok` or `Err` result; the entry is removed once the flight settles so a
-/// failed flight is never cached.
+/// same `Ok` or `Err` result; the entry is removed once the last caller leaves
+/// (including cancellation), so a failed or abandoned flight is never cached.
 type AttachmentFlight =
     tokio::sync::OnceCell<Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)>>;
+
+/// One shared flight and the number of callers still waiting on it. The map
+/// entry and its `flights` gauge live until the last caller leaves, so a
+/// cancelled leader cannot strand the entry.
+struct AttachmentFlightEntry {
+    flight: Arc<AttachmentFlight>,
+    waiters: usize,
+}
 
 /// Owns one opened native attachment handle until it is closed exactly once.
 ///
@@ -823,7 +834,10 @@ async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>, metrics: Arc<Atta
 
 /// Coalesces Host-level catalog invalidations (Agent presence or Session
 /// lifecycle changes) and broadcasts a lightweight encrypted
-/// `HostCatalogChanged` frame to every connected Device channel.
+/// `HostCatalogChanged` frame to each connected Device channel whose
+/// `ChannelHello.catalog_changed_events` advertised support. Older clients
+/// reject a payload with no known variant, so a channel that did not opt in
+/// receives nothing.
 async fn run_catalog_broadcaster(
     hub: std::sync::Weak<Hub>,
     channels: Arc<ChannelRegistry>,
@@ -858,7 +872,7 @@ async fn run_catalog_broadcaster(
         else {
             continue;
         };
-        let targets = channels.latest_device_channels();
+        let targets = channels.catalog_event_channels();
         if targets.is_empty() {
             continue;
         }
@@ -889,11 +903,17 @@ async fn run_catalog_broadcaster(
                 nonce: frame.nonce,
                 ciphertext: frame.ciphertext,
                 created_at_unix_ms: created_at,
+                // Stable diagnostic value for pre-marker clients that still
+                // special-case it; current readers route by `catalog_changed`.
                 trace_id: "catalog".to_owned(),
                 relay_version: relay_version(),
                 payload_reference: None,
+                catalog_changed: true,
             };
-            let _ = active_outbox.sender.try_send(Outbound::Event {
+            // The hint is a reliable event: a full outbox must recycle the
+            // connection (so clients resynchronize) instead of silently
+            // dropping the invalidation while the socket is backpressured.
+            let _ = active_outbox.send(Outbound::Event {
                 device_id,
                 envelope,
             });
@@ -916,7 +936,7 @@ async fn run_catalog_reconciler(
         let Some(hub) = hub.upgrade() else {
             return;
         };
-        if channels.latest_device_channels().is_empty() {
+        if !channels.has_connected_device_channel() {
             continue;
         }
         let _ = hub.reconcile_live_catalog().await;
@@ -978,7 +998,7 @@ pub struct HostRouter {
     #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
     preview_trace: std::sync::OnceLock<Arc<preview_trace::Capture>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
-    attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
+    attachment_flights: Mutex<HashMap<String, AttachmentFlightEntry>>,
     spool_dir: std::path::PathBuf,
     attachment_ttl_ms: i64,
     attachment_min_remaining_ms: i64,

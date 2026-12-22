@@ -65,13 +65,45 @@ function detectDshVersion(installAnchor) {
   }
 }
 
-export function assertDshVersion(version) {
+function parseDshVersion(version) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version)
-  const numbers = match?.slice(1, 4).map(Number)
-  const comparison = numbers?.[0] || (numbers?.[1] - 2) || (numbers?.[2] - 2)
-  const prerelease = match?.[4]
-  if (!match || comparison < 0 || (comparison === 0 && prerelease && !/^rc\.[1-9]\d*(?:\.|$)/.test(prerelease))) {
-    throw new Error(`DSH app server requires DSH ${MIN_DSH_VERSION} or later`)
+  if (!match) return null
+  const core = match.slice(1, 4).map(Number)
+  if (core.some(value => !Number.isSafeInteger(value))) return null
+  const prerelease = match[4] === undefined ? [] : match[4].split('.')
+  if (prerelease.some(identifier => !identifier)) return null
+  return { core, prerelease }
+}
+
+// Semver precedence: numeric core, then a release outranks its prereleases,
+// then identifier-by-identifier (numeric < alphanumeric; shorter prefix lower).
+function compareDshVersions(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left.core[index] !== right.core[index]) return left.core[index] - right.core[index]
+  }
+  if (!left.prerelease.length || !right.prerelease.length) {
+    return right.prerelease.length - left.prerelease.length
+  }
+  for (let index = 0; index < Math.min(left.prerelease.length, right.prerelease.length); index += 1) {
+    const a = left.prerelease[index]
+    const b = right.prerelease[index]
+    if (a === b) continue
+    const aNumeric = /^\d+$/.test(a)
+    const bNumeric = /^\d+$/.test(b)
+    if (aNumeric && bNumeric) return Number(a) - Number(b)
+    if (aNumeric) return -1
+    if (bNumeric) return 1
+    return a < b ? -1 : 1
+  }
+  return left.prerelease.length - right.prerelease.length
+}
+
+export function assertDshVersion(version, minimum = MIN_DSH_VERSION) {
+  const parsed = parseDshVersion(version)
+  const target = parseDshVersion(minimum)
+  if (!target) throw new Error(`DSH app server minimum version ${minimum} is invalid`)
+  if (!parsed || compareDshVersions(parsed, target) < 0) {
+    throw new Error(`DSH app server requires DSH ${minimum} or later`)
   }
 }
 

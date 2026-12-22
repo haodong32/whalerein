@@ -319,7 +319,14 @@ fn spawn_peer(
 }
 
 async fn next_event(observation: &mut SessionObservation) -> SessionEvent {
-    tokio::time::timeout(Duration::from_secs(5), observation.next_event())
+    next_event_within(observation, Duration::from_secs(5)).await
+}
+
+async fn next_event_within(
+    observation: &mut SessionObservation,
+    deadline: Duration,
+) -> SessionEvent {
+    tokio::time::timeout(deadline, observation.next_event())
         .await
         .expect("observation produced no event")
         .expect("observation ended")
@@ -329,8 +336,16 @@ async fn wait_question(
     observation: &mut SessionObservation,
     want: impl Fn(&QuestionView) -> bool,
 ) -> QuestionView {
+    wait_question_within(observation, Duration::from_secs(5), want).await
+}
+
+async fn wait_question_within(
+    observation: &mut SessionObservation,
+    deadline: Duration,
+    want: impl Fn(&QuestionView) -> bool,
+) -> QuestionView {
     for _ in 0..20 {
-        let event = next_event(observation).await;
+        let event = next_event_within(observation, deadline).await;
         if let SessionEventPayload::Questions(view) = event.payload {
             if want(&view) {
                 return view;
@@ -478,6 +493,90 @@ async fn session_observation_ac_02_questions_only_never_reads_history() {
         "questions-only observation must not read history"
     );
     assert!(access.host.lock().unwrap().question_reads >= 1);
+    observation.close().await;
+    peer.abort();
+}
+
+#[tokio::test]
+async fn question_reconciliation_installs_a_valid_multi_page_collection() {
+    let (_dir, core, access, listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([
+        proto_page(1, "cursor-1", false, vec![proto_batch("session-1", "b1")]),
+        proto_page(1, "cursor-2", false, vec![proto_batch("session-1", "b2")]),
+        proto_page(1, "", true, vec![proto_batch("session-1", "b3")]),
+    ]);
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        // Outlive the lease tick; the page sequence is the subject here.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    });
+    let mut observation = core
+        .observe_session(&key, ObservationInterests::questions(), Cancellation::new())
+        .await
+        .unwrap();
+    let view = wait_question(&mut observation, |view| {
+        view.freshness == QuestionFreshness::Current
+    })
+    .await;
+    assert_eq!(view.stamp.unwrap().revision, 1);
+    assert_eq!(
+        view.batches
+            .iter()
+            .map(|batch| batch.batch_id.as_str())
+            .collect::<Vec<_>>(),
+        ["b1", "b2", "b3"]
+    );
+    assert_eq!(access.host.lock().unwrap().question_reads, 3);
+    observation.close().await;
+    peer.abort();
+}
+
+#[tokio::test]
+async fn question_reconciliation_stops_at_the_collection_page_bound() {
+    // A Host that keeps emitting tiny same-stamp empty pages with fresh
+    // cursors must not keep one observation draining forever. The collection
+    // byte budget alone allows hundreds of thousands of such pages, so the
+    // reconciler needs the same page-count bound as the one-shot collection.
+    let (_dir, core, access, listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    access.host.lock().unwrap().question_pages = (0..1030)
+        .map(|index| proto_page(1, &format!("c{index}"), false, Vec::new()))
+        .collect();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        // If the bound is missing, the observation reads all 1030 pages and
+        // then FakeHost's default complete page; it never gets here otherwise.
+        // Outlive the relaxed page-bound wait below so a slow 1025-page drain
+        // is reported as the page-bound failure, not as peer transport loss.
+        tokio::time::sleep(Duration::from_secs(45)).await;
+    });
+    let mut observation = core
+        .observe_session(&key, ObservationInterests::questions(), Cancellation::new())
+        .await
+        .unwrap();
+    // This test drains 1,025 sequential pages over the fake transport; under
+    // host load that can exceed the default 5s event deadline used elsewhere.
+    // Allow 20s for this wait while keeping the 1,025-page assertion intact.
+    let view = wait_question_within(&mut observation, Duration::from_secs(20), |view| {
+        view.freshness != QuestionFreshness::Loading
+    })
+    .await;
+    assert_eq!(
+        view.freshness,
+        QuestionFreshness::Unavailable,
+        "the page-bound failure must not install a collection: {view:?}"
+    );
+    assert_eq!(
+        view.error.as_deref(),
+        Some("question_collection_page_bound"),
+        "{view:?}"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().question_reads,
+        1025,
+        "the reconciler must stop on the 1025th page, leaving the rest unread"
+    );
     observation.close().await;
     peer.abort();
 }

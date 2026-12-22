@@ -457,6 +457,16 @@ message EventEnvelope {
   // `payload_reference` is set; the reference resolves to the same ciphertext
   // under the same event identity and `nonce`.
   PayloadReference payload_reference = 9;
+  // True only on Host-authored `catalog_changed` Control events. Current
+  // readers route a Control event with this marker to catalog invalidation and
+  // must not inspect `trace_id` for routing. `trace_id` stays diagnostic-only;
+  // Hosts retain the stable value `catalog` for pre-marker clients that still
+  // special-case it. A pre-marker Host omits this field; readers tolerate the
+  // absence and treat the event as ordinary Control, never as catalog changed.
+  // Like `trace_id`, this is routing metadata outside the ciphertext seal and
+  // grants no authority; relays preserve it opaquely. Additive field: old
+  // readers ignore it.
+  bool catalog_changed = 10;
 }
 
 // ---------------------------------------------------------------------------

@@ -47,6 +47,23 @@ struct HostSessionScopeTests {
                 status: .connected, agents: [offline], showingCached: false
             ) == .agentOffline(name: "Codex")
         )
+        // Session lists arrive before the Agent roster; a missing agents list
+        // reports the Host alone instead of "0 Agents" or agent-offline.
+        #expect(
+            AppStateBridge.connectionPresentation(
+                status: .connected, agents: nil, showingCached: false
+            ) == .healthy(agentCount: nil)
+        )
+        #expect(
+            AppStateBridge.connectionPresentation(
+                status: .degraded, agents: nil, showingCached: true
+            ) == .degraded(agentCount: nil)
+        )
+        #expect(
+            AppStateBridge.connectionPresentation(
+                status: .disconnected, agents: nil, showingCached: true
+            ) == .hostOffline(cached: true)
+        )
     }
 
     @Test("a concurrent Host refresh waits for the in-flight load")

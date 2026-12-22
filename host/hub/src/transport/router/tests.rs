@@ -28,6 +28,7 @@ use crate::transport::crypto::{
 use crate::{AuthorityId, DeviceId, Hub, HubConfig, Rights, ServiceMode};
 
 mod attachments;
+mod catalog;
 mod pairing;
 mod revocations;
 mod watch;
@@ -113,6 +114,8 @@ struct Device {
     keys: Option<ChannelKeys>,
     send: u64,
     ready: Option<whalerein_proto::ChannelReady>,
+    /// Whether this fixture client advertises `ChannelHello.catalog_changed_events`.
+    catalog_changed_events: bool,
     /// Grant generation Access stamps on requests for this device.
     grant_generation: u64,
 }
@@ -136,6 +139,7 @@ impl Device {
             send: 0,
             ready: None,
             grant_id: String::new(),
+            catalog_changed_events: false,
             grant_generation: 0,
         }
     }
@@ -167,6 +171,7 @@ impl Device {
             receive: None,
             routing_version,
             grant_id: self.grant_id.clone(),
+            catalog_changed_events: self.catalog_changed_events,
         };
         let mut message = vec![0u8; 12288];
         let len = self
@@ -11163,6 +11168,23 @@ async fn cloud_disconnect_history_records_urgent_and_stable_windows() {
 }
 
 #[tokio::test]
+async fn urgent_disconnect_wakeup_is_retained_while_the_route_check_is_busy() {
+    let (_hub, router, _device) = fixture().await;
+    router.note_cloud_ready();
+    router.note_cloud_lost();
+    router.note_cloud_lost();
+    let notifier = router.disconnect_notifier();
+    // The idle monitor is inside a route check and not awaiting the notifier
+    // when the third disconnect in the window crosses the urgent threshold.
+    // That wakeup must be remembered so the next wait does not sleep for the
+    // full check interval.
+    router.note_cloud_lost();
+    tokio::time::timeout(Duration::from_millis(250), notifier.notified())
+        .await
+        .expect("the urgent disconnect wakeup must be retained when no waiter is registered");
+}
+
+#[tokio::test]
 async fn a_rejected_publish_ack_is_recorded_as_a_transport_diagnostic() {
     use crate::observe::Diagnostics;
 
@@ -11184,4 +11206,91 @@ async fn a_rejected_publish_ack_is_recorded_as_a_transport_diagnostic() {
         "the rejection must be visible, not only logged"
     );
     assert_eq!(recent[0].code, "transport_publish_rejected");
+}
+
+#[tokio::test]
+async fn history_read_size_failure_is_payload_too_large() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_read_history_error(|| crate::AdapterError::ResponseTooLarge)
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-history-size-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(instance.public_id.clone()),
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    // A single complete message that cannot be fetched in a page must keep the
+    // explicit payload_too_large class. Reporting an uncertain/unavailable
+    // source failure tells the client to retry a read that cannot progress.
+    let page = query_host(
+        &router,
+        &mut device,
+        "q-history-size",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: session.clone(),
+                    max_messages: 10,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        page.error_code,
+        whalerein_proto::ErrorCode::PayloadTooLarge as i32,
+        "an adapter response-size failure must stay payload_too_large: {page:?}"
+    );
+    assert_eq!(page.error_message, "payload_too_large");
+    let exact = query_host(
+        &router,
+        &mut device,
+        "q-history-size-exact",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: session,
+                    max_messages: 10,
+                    exact: Some(whalerein_proto::CommittedMessageRef {
+                        message_id: "m1".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        exact.error_code,
+        whalerein_proto::ErrorCode::PayloadTooLarge as i32,
+        "an exact read size failure must keep payload_too_large: {exact:?}"
+    );
 }

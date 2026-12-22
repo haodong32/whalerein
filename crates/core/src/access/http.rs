@@ -32,6 +32,11 @@ pub use relay_objects::RelayObjectStreamError;
 use relay_objects::{apply_signed_header, RELAY_OBJECT_PART_BYTES};
 
 const SESSION_PROOF_PREFIX: &str = "whalerein/v1/session-proof";
+/// Access caps one Host directory page at 500 entries and its offset at
+/// 1,000,000 (`X-Whalerein-Hosts-Truncated` + `offset` contract). Keep the
+/// page loop bounded so a misbehaving server cannot spin forever.
+const HOST_LIST_MAX_OFFSET: usize = 1_000_000;
+const HOST_LIST_MAX_PAGES: usize = HOST_LIST_MAX_OFFSET / 500 + 2;
 
 fn session_proof_input(
     session_id: &str,
@@ -668,28 +673,67 @@ impl AccessClient {
     }
 
     pub async fn list_hosts(&self) -> Result<Vec<HostInfo>, AccessError> {
-        let url = self.endpoint(&["v1", "hosts"])?;
-        let list: HostList = self
-            .send(self.request(reqwest::Method::GET, url, None))
-            .await?;
-        Ok(list.hosts)
+        let (hosts, complete) = self.inspect_hosts().await?;
+        if !complete {
+            // Callers use this as the whole authorized directory, so a
+            // silently partial listing could hide a pinned Host or grant.
+            return Err(AccessError::transport("the Host directory is incomplete"));
+        }
+        Ok(hosts)
     }
 
+    /// Read the authorized Host directory, following Access pagination.
+    ///
+    /// Access reports `X-Whalerein-Hosts-Truncated: true` and expects the
+    /// client to continue with `offset`; a single request silently omits every
+    /// Host past the 500-entry page. A truncated page that adds no new Host
+    /// (or no Host at all) cannot advance safely and is reported incomplete.
     pub(crate) async fn inspect_hosts(&self) -> Result<(Vec<HostInfo>, bool), AccessError> {
-        let url = self.endpoint(&["v1", "hosts"])?;
-        let mut complete = true;
-        let list: HostList = self
-            .send_observing(
-                self.request(reqwest::Method::GET, url, None),
-                true,
-                |headers| {
-                    if let Some(truncated) = headers.get("X-Whalerein-Hosts-Truncated") {
-                        complete = truncated == "false";
-                    }
-                },
-            )
-            .await?;
-        Ok((list.hosts, complete))
+        let mut hosts: Vec<HostInfo> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut offset = 0usize;
+        for _ in 0..HOST_LIST_MAX_PAGES {
+            let mut url = self.endpoint(&["v1", "hosts"])?;
+            if offset > 0 {
+                url.query_pairs_mut()
+                    .append_pair("offset", &offset.to_string());
+            }
+            // Absent keeps the historical complete reading: Access has sent
+            // this header since Host-listing pagination, and a pre-pagination
+            // Access returned the whole directory. Explicit "false" completes;
+            // "true" or a malformed value must be paginated, not trusted.
+            let mut truncated = false;
+            let list: HostList = self
+                .send_observing(
+                    self.request(reqwest::Method::GET, url, None),
+                    true,
+                    |headers| {
+                        if let Some(value) = headers.get("X-Whalerein-Hosts-Truncated") {
+                            truncated = value != "false";
+                        }
+                    },
+                )
+                .await?;
+            let returned = list.hosts.len();
+            let mut progressed = false;
+            for host in list.hosts {
+                if seen.insert(host.host_id.clone()) {
+                    hosts.push(host);
+                    progressed = true;
+                }
+            }
+            if !truncated {
+                return Ok((hosts, true));
+            }
+            if returned == 0 || !progressed {
+                return Ok((hosts, false));
+            }
+            offset = offset.saturating_add(returned);
+            if offset > HOST_LIST_MAX_OFFSET {
+                return Ok((hosts, false));
+            }
+        }
+        Ok((hosts, false))
     }
 
     /// Relay a Cloud-issued scoped authority to the Host through Access.

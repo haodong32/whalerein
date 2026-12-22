@@ -164,6 +164,25 @@ Host; a delayed response from an older visibility generation never rolls the
 cached view back. The catalog is presentation and routing data only: fetching it
 grants no mutation, approval or history right.
 
+Agent-scoped model catalogs are cached per `(host_id, agent_id)` in the sealed
+local cache and hydrated before a live read. A terminal catalog read failure
+keeps the last cached catalog and picker available while setting
+`catalog_status` to Failed and populating `catalog_error`; a later successful
+read clears the failure. This is an accepted offline-display tradeoff: cached
+models remain visible/selectable without the network, but shells must surface
+the error alongside the picker rather than treating a present picker as a
+successful refresh. A scope with no cached catalog keeps an empty picker and a
+Failed status.
+
+Cache-first session→Agent lookup is explicit: `Found` is an authoritative local
+mapping, `Absent` is an authoritative miss that lets a stale in-memory memo be
+pruned after the details fallback, and `Unsupported` retains memo fallback for
+scenario/read-only backends. A catalog load binds its active/inspection target
+and fence at dispatch, resolves the Agent only for hydration/persistence, and
+explicitly validates the captured target, generation and Agent before applying
+a live catalog; it does not depend on incidental resolver invalidation to reject
+a late result after reassignment.
+
 `CreateSession`, `ListSessions`, `ListModels` and `SelectSessionModel` accept an
 optional public instance id. Core resolves the selector before dispatch:
 
@@ -499,6 +518,30 @@ including offline reads, until a complete replacement installs the active
 projection. A cache with no installation for a session returns a finite empty
 cache page; a continuation that refers to a replaced or evicted installation
 fails with `snapshot_required`.
+
+Cache schema version 4 adds the additive `model_catalogs` table, storing one
+sealed model catalog per `(host_id, agent_id)` with associated data binding the
+Host and Agent identities. Schema version 5 adds the readable
+`sessions.agent_id` index beside the sealed summary. The index is derived and
+unauthenticated; the sealed `instance_id` remains the authenticated attribution.
+Read paths never rewrite attribution from the index: `read_sessions` and
+`get_session` return the decrypted summary attribution and repair a divergent
+index from the ciphertext. When the sealed summary names no Agent the row stays
+unmapped for attribution, though a non-empty index may still serve cache-first
+resolution only. Conditional catalog writes honor the same authority: a sealed
+Agent mismatch rejects the write and repairs the index, corrupt ciphertext is
+rejected rather than read through the index, and only an Agent-less summary
+leaves the index as a cache-first resolution hint. Scoping, replacement and
+retention likewise follow the sealed summary, not the index.
+
+Upgrading from schema 4 is additive: existing session rows stay in place, then
+a one-time crash-safe backfill copies the index from each readable summary in
+the same Immediate transaction as the `session_agents_backfilled` marker.
+Corrupt legacy summaries are skipped rather than bricking the cache, and
+post-marker rows with an empty or divergent index are repaired lazily from the
+ciphertext. Partial upserts preserve only an authenticated mapping from the
+existing sealed summary and never promote the index into attribution. Schema 5
+is one-way: older binaries cannot open an upgraded cache.
 
 Conversation message/staging payloads have a 128 MiB logical cache budget. Cache
 writes evict the oldest stored complete views with their cursors and receipts,

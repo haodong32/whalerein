@@ -154,9 +154,17 @@ proto3 JSON over HTTPS and binary protobuf over WebSocket. The
 |---|---|
 | `request_id` | Request/result correlation. |
 | `command_id` + `payload_digest` | Control idempotency; a changed digest is rejected. |
-| `trace_id` | Diagnostic correlation only. |
+| `trace_id` | Diagnostic correlation only; never inspected for routing. |
+| `EventEnvelope.catalog_changed` | Explicit Host-authored catalog-invalidation marker on Control events; additive, old readers ignore it. |
 | History cursor | Opaque Source-owned committed position. |
 | Attempt reference | Live epoch plus generation identity; separate from committed Messages. |
+
+Catalog invalidation is classified by `DeliveryClass::Control` plus
+`EventEnvelope.catalog_changed`, never by `trace_id`. Hosts keep the stable
+diagnostic value `trace_id="catalog"` on those events for pre-marker clients
+that still special-case it; a pre-marker Host omits the marker and a current
+client tolerates its absence as ordinary Control, not catalog changed. See the
+[wire contract](../proto/v1/WIRE.md#typed-conversations-watches-and-synchronization).
 
 ```text
 received      -> host_offline | rejected | host_accepted | succeeded | failed | unknown

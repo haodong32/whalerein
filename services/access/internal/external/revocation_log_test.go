@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -23,7 +24,7 @@ func TestRevocationRemovalTargetParsesCentralSnakeCaseJSON(t *testing.T) {
 
 func TestRemoveHostFromLogAndRevokeDeviceFromLogIgnoreForeignNodes(t *testing.T) {
 	ctx := context.Background()
-	service, _, _ := newService(t)
+	service, data, _ := newService(t)
 
 	// Host enrolled on another Access node (not present in this node's SQLite):
 	// RemoveHostFromLog must return nil so the revocation cursor advances.
@@ -31,11 +32,38 @@ func TestRemoveHostFromLogAndRevokeDeviceFromLogIgnoreForeignNodes(t *testing.T)
 	if err := service.RemoveHostFromLog(ctx, "host-other", "rm-op-other", target); err != nil {
 		t.Fatalf("RemoveHostFromLog on foreign host returned error: %v", err)
 	}
+	// The required tombstone write must have fenced the removed generation; a
+	// newer re-add (different original operation, higher revision) stays open.
+	if covered, err := data.TargetBootstrapRemovalCover(ctx, "host-other", "op-other", "1"); err != nil || !covered {
+		t.Fatalf("foreign tombstone coverage = %v, %v; want true", covered, err)
+	}
+	if covered, err := data.TargetBootstrapRemovalCover(ctx, "host-other", "op-readd", "2"); err != nil || covered {
+		t.Fatalf("newer re-add coverage = %v, %v; want false", covered, err)
+	}
 
 	// Device on a Host not present on this Access node:
 	// RevokeDeviceFromLog must return nil so the revocation cursor advances.
 	if err := service.RevokeDeviceFromLog(ctx, "ws-other", "host-other", "dev-other"); err != nil {
 		t.Fatalf("RevokeDeviceFromLog on foreign host returned error: %v", err)
+	}
+}
+
+// The tombstone write is now a required Store call: a failure must stall the
+// revocation cursor instead of being skipped as it was when the store method
+// was an optional interface.
+func TestRemoveHostFromLogSurfacesForeignTombstoneWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	h.service.store = &hookStore{fakeStore: h.data,
+		recordForeignHook: func(context.Context, string, string, *store.RemovalTarget, time.Time) error {
+			return errors.New("foreign tombstone store unavailable")
+		}}
+	target := json.RawMessage(`{"workspace_id":"ws-other","host_id":"host-other","enrollment_operation_id":"op-other","enrollment_revision":"1"}`)
+	if err := h.service.RemoveHostFromLog(ctx, "host-other", "rm-op-other", target); err == nil {
+		t.Fatal("foreign tombstone write failure was skipped")
+	}
+	if covered, err := h.data.TargetBootstrapRemovalCover(ctx, "host-other", "op-other", "1"); err != nil || covered {
+		t.Fatalf("failed tombstone write still fenced bootstrap: coverage=%v err=%v", covered, err)
 	}
 }
 

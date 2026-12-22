@@ -15,6 +15,28 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
 )
 
+// The relay verify route is Host-only (WIRE route table): a Device bearer may
+// fetch or delete its own object but must not invoke the Host provider-backed
+// existence/length check or consume the Host verify budget.
+func TestVerifyRejectsDeviceBearer(t *testing.T) {
+	backend := &fakeBackend{statFound: true, statLength: 4, statDigest: digestOf([]byte("body"))}
+	service, authority, metadata := newBackendService(t, backend)
+	object := testObject()
+	metadata.grant = testGrant()
+	metadata.objects[object.ObjectID] = object
+	authority.identity = auth.Identity{DeviceID: object.DeviceID, SessionID: object.AppSession}
+
+	err := service.Verify(context.Background(), ObjectRequest{
+		ObjectID: object.ObjectID, RelayVersion: Epoch, BearerToken: "device-token",
+	})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("device-bearer verify = %v, want ErrForbidden", err)
+	}
+	if backend.statCalls != 0 {
+		t.Fatalf("device-bearer verify reached the provider (%d stat calls)", backend.statCalls)
+	}
+}
+
 func verifyRequest(object store.PayloadObject) ObjectRequest {
 	return ObjectRequest{
 		ObjectID:       object.ObjectID,

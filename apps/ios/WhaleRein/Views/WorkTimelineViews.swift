@@ -5,19 +5,56 @@
 import SwiftUI
 import WhaleReinMobile
 
+/// One visible work step plus the expansion key that identifies it.
+struct WorkStep: Identifiable, Equatable {
+    let block: TimelineBlock
+    let stepId: String
+
+    var id: String { stepId }
+}
+
+/// Projects the visible work steps of a message row.
+///
+/// The view used to number its filtered blocks inline, so hiding Reasoning or
+/// prepending older work renumbered the remaining rows and an expanded key
+/// could point at a different block. Keys are derived from the stable
+/// `blockId` instead; keeping the projection pure makes the rule directly
+/// testable.
+enum WorkStepProjection {
+    static func steps(
+        itemId: String,
+        precedingWork: [TimelineBlock],
+        blocks: [TimelineBlock],
+        reasoningVisible: Bool
+    ) -> [WorkStep] {
+        (precedingWork + blocks).compactMap { block in
+            switch block.payload {
+            case .reasoning(let text):
+                guard reasoningVisible,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { return nil }
+                return WorkStep(block: block, stepId: "\(itemId):r:\(block.blockId)")
+            case .tool:
+                return WorkStep(block: block, stepId: "\(itemId):t:\(block.blockId)")
+            default:
+                return nil
+            }
+        }
+    }
+}
+
 struct ActiveWorkStepRows: View {
-    let itemId: String
+    let steps: [WorkStep]
     let bridge: AppStateBridge
-    let blocks: [TimelineBlock]
     var expandedBlockIds: Set<String>? = nil
     var onToggleExpand: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                switch block.payload {
+            ForEach(steps) { step in
+                switch step.block.payload {
                 case .tool(let callId, let name, let summary, let state, _, _, let output, let questions):
-                    let stepId = "\(itemId):t:\(index)"
+                    let stepId = step.stepId
                     ToolLine(
                         callId: callId,
                         name: name,
@@ -49,7 +86,7 @@ struct ActiveWorkStepRows: View {
 struct TurnWorkDisclosure: View {
     let itemId: String
     let bridge: AppStateBridge
-    let blocks: [TimelineBlock]
+    let steps: [WorkStep]
     var durationText: String? = nil
     var expandedBlockIds: Set<String>? = nil
     var onToggleExpand: ((String) -> Void)? = nil
@@ -62,7 +99,7 @@ struct TurnWorkDisclosure: View {
     }
 
     private var toolCount: Int {
-        blocks.filter { if case .tool = $0.payload { return true }; return false }.count
+        steps.filter { if case .tool = $0.block.payload { return true }; return false }.count
     }
 
     private var labelText: String {
@@ -95,10 +132,10 @@ struct TurnWorkDisclosure: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                        switch block.payload {
+                    ForEach(steps) { step in
+                        switch step.block.payload {
                         case .reasoning(let text):
-                            let stepId = "\(itemId):r:\(index)"
+                            let stepId = step.stepId
                             ReasoningStepRow(
                                 text: text,
                                 stepId: stepId,
@@ -107,7 +144,7 @@ struct TurnWorkDisclosure: View {
                                 onToggleExpand: onToggleExpand.map { toggle in { toggle(stepId) } }
                             )
                         case .tool(let callId, let name, let summary, let state, _, _, let output, let questions):
-                            let stepId = "\(itemId):t:\(index)"
+                            let stepId = step.stepId
                             ToolLine(
                                 callId: callId,
                                 name: name,

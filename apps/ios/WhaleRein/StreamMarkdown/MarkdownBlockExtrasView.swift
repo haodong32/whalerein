@@ -175,12 +175,28 @@ struct StreamMarkdownDetailsBlockView: View {
             configuration: context.configuration,
             baseFontSize: context.bodyFontSize
         )
+        let hasInlineCode = summary.contains { span in
+            if case .code = span.kind { return true }
+            return false
+        }
         return Group {
             if let accessible = content.accessibilityText {
-                content.text.accessibilityLabel(Text(verbatim: accessible))
+                summaryText(content.text, hasInlineCode: hasInlineCode)
+                    .accessibilityLabel(Text(verbatim: accessible))
             } else {
-                content.text
+                summaryText(content.text, hasInlineCode: hasInlineCode)
             }
+        }
+    }
+
+    /// Only styled summaries take the custom renderer; plain labels keep the
+    /// default text rasterisation that existing goldens were recorded with.
+    @ViewBuilder
+    private func summaryText(_ text: Text, hasInlineCode: Bool) -> some View {
+        if hasInlineCode {
+            text.textRenderer(InlineCodeTextRenderer(background: theme.inlineCodeBackground))
+        } else {
+            text
         }
     }
 }

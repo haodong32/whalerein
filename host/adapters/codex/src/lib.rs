@@ -803,11 +803,12 @@ async fn read_account(
 fn user_agent_version(user_agent: &str) -> Option<String> {
     let first = user_agent.split_whitespace().next()?;
     let (_, version) = first.split_once('/')?;
-    let digits = version
-        .chars()
-        .take_while(|character| character.is_ascii_digit() || *character == '.')
-        .collect::<String>();
-    (!digits.is_empty()).then_some(digits)
+    // Keep the whole release token. Truncating at the first non-digit would
+    // turn a prerelease or build suffix (0.130.0-alpha, 0.130.0+local) into the
+    // pinned release and let the exact-pin gate accept an unverified build.
+    let version = version.trim_end_matches([')', ',', ';']);
+    (!version.is_empty() && version.chars().any(|character| character.is_ascii_digit()))
+        .then(|| version.to_string())
 }
 
 #[cfg(unix)]
@@ -941,6 +942,28 @@ mod tests {
             user_agent_version("whalerein-hub/0.130.0 (Mac; arm64)"),
             Some("0.130.0".into())
         );
+    }
+
+    #[test]
+    fn version_gate_rejects_release_suffixes_in_the_reported_user_agent() {
+        let adapter = CodexAdapter::new(CodexAdapterConfig::default());
+        assert!(
+            adapter
+                .verify_server_version(&init("codex-app-server/0.130.0 (Mac OS; arm64)"), None)
+                .is_ok(),
+            "the exact pinned release in a normal user agent must pass"
+        );
+        for agent in [
+            "codex-app-server/0.130.0-alpha",
+            "codex-app-server/0.130.0.1",
+            "codex-app-server/0.130.0+local",
+            "codex-app-server/0.130.0beta",
+        ] {
+            assert!(
+                adapter.verify_server_version(&init(agent), None).is_err(),
+                "the exact pin gate must not truncate {agent:?} to 0.130.0"
+            );
+        }
     }
 
     fn init(user_agent: &str) -> InitializeResult {

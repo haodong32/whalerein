@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,8 @@ type fakeFence struct {
 	progress    []int64
 	invalidated int
 	failWith    error
+	commands    map[int64]bool
+	failMark    error
 }
 
 func (f *fakeFence) RevocationCursor(context.Context) (int64, time.Time, error) {
@@ -75,6 +78,40 @@ func (f *fakeFence) InvalidateRevocationFreshness(context.Context) error {
 	}
 	f.syncedAt = time.Time{}
 	f.invalidated++
+	return nil
+}
+
+func (f *fakeFence) AppliedCommandSequences(_ context.Context, keepFrom int64) ([]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	out := make([]int64, 0, len(f.commands))
+	for seq := range f.commands {
+		if seq < keepFrom {
+			delete(f.commands, seq)
+			continue
+		}
+		out = append(out, seq)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+func (f *fakeFence) MarkCommandSequence(_ context.Context, seq int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return f.failWith
+	}
+	if f.failMark != nil {
+		return f.failMark
+	}
+	if f.commands == nil {
+		f.commands = map[int64]bool{}
+	}
+	f.commands[seq] = true
 	return nil
 }
 
@@ -856,4 +893,158 @@ func TestFreshAndRunAreSafeOnNilAndCancelledState(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	client.Run(ctx)
+}
+
+// A lower sequence that commits after the durable cursor already passed it
+// must still be applied once. Once its command is recorded, the next overlap
+// re-read must skip it instead of replaying a state-changing command after a
+// Host re-add or credential re-pair.
+func TestSyncAppliesLateLowerCommandOnceThenSkipsOverlapReplay(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	server := gapPageHandler(t, map[string]any{
+		"entries": []map[string]any{
+			{
+				"seq": 1, "kind": "host_removed", "targetId": "host-1",
+				"payload": map[string]any{"operationId": "rm-op-1"},
+			},
+			{
+				"seq": 2, "kind": "device_revoked", "targetId": "device-1",
+				"payload": map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "device-1"},
+			},
+		},
+		"next": 2,
+	})
+	// The durable cursor is already at 2, but the ledger is empty: these are
+	// late-committing lower sequences that were never applied.
+	fence := &fakeFence{seq: 2, syncedAt: now}
+	commands := &fakeCommandApplier{}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCommandApplier(commands, nil)
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if len(commands.events) != 2 || commands.events[0] != "removed:host-1" || commands.events[1] != "revoked:device-1" {
+		t.Fatalf("first sync commands = %v, want both late lower commands applied", commands.events)
+	}
+
+	// A fresh client models a restart; the durable ledger must still suppress
+	// the overlap replay.
+	restarted, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.SetCommandApplier(commands, nil)
+	if err := restarted.Sync(context.Background()); err != nil {
+		t.Fatalf("overlap sync after restart: %v", err)
+	}
+	if len(commands.events) != 2 {
+		t.Fatalf("overlap sync replayed applied commands: events = %v", commands.events)
+	}
+	fence.mu.Lock()
+	seen := map[int64]bool{}
+	for seq := range fence.commands {
+		seen[seq] = true
+	}
+	fence.mu.Unlock()
+	if !seen[1] || !seen[2] {
+		t.Fatalf("applied command ledger = %v, want sequences 1 and 2", seen)
+	}
+}
+
+// The ledger is written after the command's mutation succeeds and before the
+// cursor advances. If recording fails, the cursor must not advance and a
+// retry must replay the command rather than skip it as applied.
+func TestSyncReplaysRatherThanSkipsWhenCommandLedgerWriteFails(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	server := gapPageHandler(t, map[string]any{
+		"entries": []map[string]any{
+			{
+				"seq": 5, "kind": "host_removed", "targetId": "host-1",
+				"payload": map[string]any{"operationId": "rm-op-1"},
+			},
+		},
+		"next": 5,
+	})
+	fence := &fakeFence{failMark: errors.New("ledger full")}
+	commands := &fakeCommandApplier{}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCommandApplier(commands, nil)
+	if err := client.Sync(context.Background()); err == nil {
+		t.Fatal("a failed command-ledger write reported success")
+	}
+	fence.mu.Lock()
+	seq, recorded := fence.seq, fence.commands[5]
+	fence.mu.Unlock()
+	if seq != 0 || recorded {
+		t.Fatalf("failed ledger write advanced cursor=%d or recorded seq=%v", seq, recorded)
+	}
+	if len(commands.removed) != 1 {
+		t.Fatalf("command was not applied before the ledger write failed: %v", commands.removed)
+	}
+
+	// Once the ledger is writable, the retry applies the command again (never
+	// skips it), records the sequence, and advances the cursor.
+	fence.mu.Lock()
+	fence.failMark = nil
+	fence.mu.Unlock()
+	retry, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry.SetCommandApplier(commands, nil)
+	if err := retry.Sync(context.Background()); err != nil {
+		t.Fatalf("retry sync: %v", err)
+	}
+	fence.mu.Lock()
+	seq, recorded = fence.seq, fence.commands[5]
+	fence.mu.Unlock()
+	if seq != 5 || !recorded {
+		t.Fatalf("retry did not record/advance: seq=%d recorded=%v", seq, recorded)
+	}
+	if len(commands.removed) != 2 {
+		t.Fatalf("retry skipped the unrecorded command: %v", commands.removed)
+	}
+}
+
+// The client prunes applied command sequences below the current overlap floor.
+func TestSyncPrunesAppliedCommandsBelowTheOverlapFloor(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	server := gapPageHandler(t, map[string]any{"entries": []map[string]any{}, "next": 250})
+	fence := &fakeFence{seq: 250, syncedAt: now, commands: map[int64]bool{1: true, 2: true, 200: true}}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+		Now: func() time.Time { return now }, HTTP: server.Client(),
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	fence.mu.Lock()
+	defer fence.mu.Unlock()
+	if fence.commands[1] || fence.commands[2] {
+		t.Fatalf("commands below the overlap floor were not pruned: %v", fence.commands)
+	}
+	if !fence.commands[200] {
+		t.Fatalf("command inside the overlap window was pruned: %v", fence.commands)
+	}
 }

@@ -120,16 +120,120 @@ impl SessionManagementStore {
         if host_id.is_empty() || session_id.is_empty() || agent_id.is_empty() {
             return;
         }
-        self.session_agents.insert(
-            (host_id.to_owned(), session_id.to_owned()),
-            agent_id.to_owned(),
-        );
+        let key = (host_id.to_owned(), session_id.to_owned());
+        match self.session_agents.insert(key, agent_id.to_owned()) {
+            Some(previous) if previous != agent_id => {
+                self.invalidate_agent_change(host_id, session_id, agent_id);
+                self.bump();
+            }
+            _ => {}
+        }
+    }
+
+    /// A session's Agent changed: drop per-session catalog/model entries and
+    /// any projection bound to the old Agent, then restore the new Agent's
+    /// shared catalog when it is already cached. The shared Agent catalog is
+    /// kept so other sessions of the old Agent continue to reuse it.
+    fn invalidate_agent_change(&mut self, host_id: &str, session_id: &str, agent_id: &str) {
+        let key = (host_id.to_owned(), session_id.to_owned());
+        self.cached_catalogs.remove(&key);
+        self.cached_session_models.remove(&key);
+        let replacement = self
+            .cached_agent_catalogs
+            .get(&(host_id.to_owned(), agent_id.to_owned()))
+            .cloned();
+        self.refresh_agent_bound_projections(host_id, session_id, replacement);
+    }
+
+    /// Forget a session's Agent mapping after an authoritative cache lookup
+    /// reports it unmapped/deleted. Drops per-session catalog/model entries and
+    /// invalidates any matching active/inspection projections so a late result
+    /// from the old mapping cannot render or apply.
+    pub(crate) fn forget_session_agent(&mut self, host_id: &str, session_id: &str) -> bool {
+        if host_id.is_empty() || session_id.is_empty() {
+            return false;
+        }
+        let key = (host_id.to_owned(), session_id.to_owned());
+        let mut changed = self.session_agents.remove(&key).is_some();
+        changed |= self.cached_catalogs.remove(&key).is_some();
+        changed |= self.cached_session_models.remove(&key).is_some();
+        changed |= self.refresh_agent_bound_projections(host_id, session_id, None);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    fn refresh_agent_bound_projections(
+        &mut self,
+        host_id: &str,
+        session_id: &str,
+        replacement: Option<ModelCatalog>,
+    ) -> bool {
+        let mut changed = false;
+        if self.scope.matches(host_id, session_id) {
+            self.catalog_fence.invalidate();
+            self.catalog = replacement.clone();
+            self.catalog_status = if self.catalog.is_some() {
+                LoadStatus::Ready
+            } else {
+                LoadStatus::Idle
+            };
+            self.catalog_error = None;
+            self.stale = false;
+            self.session_model_fence.invalidate();
+            self.session_model = None;
+            self.session_model_status = LoadStatus::Idle;
+            self.session_model_error = None;
+            self.selection_fence.invalidate();
+            self.selection = ModelSelectionView::default();
+            changed = true;
+        }
+        if self
+            .inspection_target
+            .as_ref()
+            .is_some_and(|target| target.host_id == host_id && target.session_id == session_id)
+        {
+            self.inspection_catalog_fence.invalidate();
+            self.inspection_catalog = replacement;
+            self.inspection_catalog_status = if self.inspection_catalog.is_some() {
+                LoadStatus::Ready
+            } else {
+                LoadStatus::Idle
+            };
+            self.inspection_catalog_error = None;
+            self.inspection_stale = false;
+            self.inspection_model_fence.invalidate();
+            self.inspection_model = None;
+            self.inspection_model_status = LoadStatus::Idle;
+            self.inspection_model_error = None;
+            self.inspection_selection_fence.invalidate();
+            self.inspection_selection = ModelSelectionView::default();
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn agent_id_for(&self, host_id: &str, session_id: &str) -> Option<String> {
         self.session_agents
             .get(&(host_id.to_owned(), session_id.to_owned()))
             .cloned()
+    }
+
+    /// Whether the active/inspection projection for this session still needs
+    /// its Agent-scoped cached catalog, even when another session already
+    /// hydrated the same Agent's shared catalog.
+    pub(crate) fn needs_catalog_seed(&self, host_id: &str, session_id: &str) -> bool {
+        if !self.has_catalog_for(host_id, session_id) {
+            return true;
+        }
+        if self.scope.matches(host_id, session_id) {
+            return self.catalog.is_none();
+        }
+        self.inspection_target
+            .as_ref()
+            .is_some_and(|target| target.host_id == host_id && target.session_id == session_id)
+            && self.inspection_catalog.is_none()
     }
 
     pub(crate) fn has_catalog_for(&self, host_id: &str, session_id: &str) -> bool {
@@ -596,6 +700,48 @@ impl SessionManagementStore {
         self.catalog_error = None;
         self.bump();
         token
+    }
+
+    /// Explicitly validate a captured catalog load before its result may apply.
+    ///
+    /// Catalog persistence used to rely on `resolve_session_agent`'s incidental
+    /// `record_session_agent`/`forget_session_agent` side effects to invalidate
+    /// the fence when the mapping moved. This predicate makes the apply gate
+    /// independent of those side effects: it requires the same active or
+    /// inspection target, the captured generation, and the Agent resolved for
+    /// the load. If the target/fence is ours but attribution has drifted without
+    /// an intervening invalidation, it closes this generation and clears the
+    /// projection so a late catalog cannot render.
+    pub(crate) fn catalog_generation_is_current(
+        &mut self,
+        session: &SessionRef,
+        active: bool,
+        generation: OpToken,
+        expected_agent: Option<&str>,
+    ) -> bool {
+        let target_current = if active {
+            self.is_active_session(session)
+        } else {
+            self.inspection_target.as_ref() == Some(session)
+        };
+        let fence_current = if active {
+            self.catalog_fence.accepts(generation)
+        } else {
+            self.inspection_catalog_fence.accepts(generation)
+        };
+        if !target_current || !fence_current {
+            return false;
+        }
+        if self
+            .agent_id_for(&session.host_id, &session.session_id)
+            .as_deref()
+            != expected_agent
+        {
+            self.refresh_agent_bound_projections(&session.host_id, &session.session_id, None);
+            self.bump();
+            return false;
+        }
+        true
     }
 
     pub(crate) fn apply_catalog(&mut self, token: OpToken, catalog: ModelCatalog) {
@@ -1764,6 +1910,89 @@ mod tests {
     }
 
     #[test]
+    fn catalog_failure_after_a_cached_load_keeps_the_picker_but_surfaces_the_error() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        let generation = store.begin_catalog();
+        store.apply_catalog(generation, catalog());
+        assert!(store.snapshot().picker.is_some());
+
+        let generation = store.begin_catalog();
+        store.fail_catalog(generation, AppError::from_code("unsupported_capability"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.catalog_status, LoadStatus::Failed);
+        assert_eq!(
+            snapshot.catalog_error.as_ref().map(|error| error.code),
+            Some(crate::app_state::error::ErrorCode::Unsupported)
+        );
+        assert!(
+            snapshot.catalog.is_some(),
+            "offline display keeps the last cached catalog"
+        );
+        let picker = snapshot.picker.expect("cached picker remains available");
+        assert!(!picker.stale);
+        assert!(!picker.groups.is_empty());
+
+        // A later successful live read clears the terminal failure.
+        let generation = store.begin_catalog();
+        store.apply_catalog(generation, catalog());
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.catalog_status, LoadStatus::Ready);
+        assert!(snapshot.catalog_error.is_none());
+        assert!(snapshot.picker.is_some());
+    }
+
+    #[test]
+    fn explicit_catalog_validation_closes_unfenced_agent_drift() {
+        let mut store = SessionManagementStore::default();
+        let session = SessionRef::new("host", "s1");
+        store.set_scope("host", Some("s1"));
+        let generation = store.begin_catalog();
+        // The resolver may record a mapping without invalidating the fence
+        // (None -> A does not look like a reassignment). The explicit apply
+        // gate still sees expected `None` versus current `agent-a`.
+        store.record_session_agent("host", "s1", "agent-a");
+        assert!(!store.catalog_generation_is_current(&session, true, generation, None));
+        store.apply_catalog(generation, catalog());
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+
+        // A new generation that explicitly expects the current Agent passes.
+        let generation = store.begin_catalog();
+        assert!(store.catalog_generation_is_current(&session, true, generation, Some("agent-a")));
+        store.apply_catalog(generation, catalog());
+        assert!(store.snapshot().catalog.is_some());
+
+        // A mismatch on our own current target closes the generation and
+        // clears the projection instead of letting a late catalog render.
+        let generation = store.begin_catalog();
+        assert!(!store.catalog_generation_is_current(&session, true, generation, Some("agent-b")));
+        store.apply_catalog(generation, catalog());
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+    }
+
+    #[test]
+    fn explicit_catalog_validation_for_an_older_target_keeps_the_newer_fence() {
+        let mut store = SessionManagementStore::default();
+        let older = SessionRef::new("host", "older");
+        let newer = SessionRef::new("host", "newer");
+        let older_generation = store.begin_inspection_catalog(&older);
+        let newer_generation = store.begin_inspection_catalog(&newer);
+        assert!(!store.catalog_generation_is_current(&older, false, older_generation, None));
+        assert!(store.catalog_generation_is_current(&newer, false, newer_generation, None));
+        store.apply_inspection_catalog(newer_generation, catalog());
+        assert!(store
+            .snapshot()
+            .inspection
+            .expect("inspection")
+            .catalog
+            .is_some());
+    }
+
+    #[test]
     fn selection_requires_a_contained_choice() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));
@@ -2544,5 +2773,269 @@ mod tests {
         let s3_hydrated = store.snapshot();
         assert_eq!(s3_hydrated.catalog_status, LoadStatus::Ready);
         assert!(s3_hydrated.catalog.is_some());
+    }
+
+    #[test]
+    fn agent_reassignment_drops_stale_session_projection_and_restores_new_shared_catalog() {
+        let catalog_a = catalog();
+        let mut catalog_b = catalog();
+        catalog_b.groups[0].id = "deepseek".into();
+        catalog_b.groups[0].name = "DeepSeek".into();
+
+        let mut store = SessionManagementStore::default();
+        store.record_session_agent("host", "s1", "agent-a");
+        store.record_session_agent("host", "s2", "agent-a");
+        store.record_session_agent("host", "s3", "agent-b");
+
+        // Cache Agent A's and session s1's live catalog/model.
+        store.set_scope("host", Some("s1"));
+        let cat_token = store.begin_catalog();
+        store.apply_catalog(cat_token, catalog_a.clone());
+        let model_token = store.begin_session_model();
+        store.apply_session_model(model_token, session_model(choice()));
+
+        // A same-Agent mapping update must not throw away the live projection.
+        store.record_session_agent("host", "s1", "agent-a");
+        let s1 = store.snapshot();
+        assert_eq!(
+            s1.catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("openai")
+        );
+        assert_eq!(s1.catalog_status, LoadStatus::Ready);
+        assert!(s1.session_model.is_some());
+
+        // Cache Agent B's shared catalog through another B session, then
+        // switch back to s1 so its per-session A catalog is restored.
+        store.set_scope("host", Some("s3"));
+        store.seed_agent_catalog("host", "agent-b", catalog_b.clone());
+        let s3 = store.snapshot();
+        assert_eq!(
+            s3.catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("deepseek")
+        );
+        store.set_scope("host", Some("s1"));
+        assert_eq!(
+            store
+                .snapshot()
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("openai")
+        );
+
+        // Start in-flight loads before the mapping changes; their tokens must
+        // be invalidated so a late A result cannot overwrite the new Agent.
+        let stale_catalog = store.begin_catalog();
+        let stale_model = store.begin_session_model();
+
+        // Reassign s1 from Agent A to Agent B: stale s1 catalog/model and
+        // fences are dropped and B's already-shared catalog is restored.
+        store.record_session_agent("host", "s1", "agent-b");
+        assert_eq!(store.agent_id_for("host", "s1").as_deref(), Some("agent-b"));
+        let s1 = store.snapshot();
+        assert_eq!(
+            s1.catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("deepseek")
+        );
+        assert_eq!(s1.catalog_status, LoadStatus::Ready);
+        assert!(s1.session_model.is_none());
+        assert_eq!(s1.session_model_status, LoadStatus::Idle);
+        assert!(s1.selection.status == MutationStatus::Idle);
+        // The old per-session A entry must not come back on scope switching.
+        store.set_scope("host", Some("s2"));
+        assert_eq!(
+            store
+                .snapshot()
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("openai"),
+            "Agent A's shared catalog still serves its other session"
+        );
+        store.set_scope("host", Some("s1"));
+        assert_eq!(
+            store
+                .snapshot()
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("deepseek")
+        );
+
+        // A late result from the invalidated A load is ignored.
+        store.apply_catalog(stale_catalog, catalog_a.clone());
+        store.apply_session_model(stale_model, session_model(choice()));
+        let s1 = store.snapshot();
+        assert_eq!(
+            s1.catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("deepseek")
+        );
+        assert!(s1.session_model.is_none());
+    }
+
+    #[test]
+    fn agent_reassignment_invalidates_matching_inspection_projection() {
+        let catalog_a = catalog();
+        let mut catalog_b = catalog();
+        catalog_b.groups[0].id = "deepseek".into();
+        catalog_b.groups[0].name = "DeepSeek".into();
+
+        let mut store = SessionManagementStore::default();
+        store.record_session_agent("host", "s1", "agent-a");
+        store.record_session_agent("host", "s2", "agent-b");
+        // Cache B's shared catalog on the active s2 scope.
+        store.set_scope("host", Some("s2"));
+        let cat_token = store.begin_catalog();
+        store.apply_catalog(cat_token, catalog_b.clone());
+
+        // Inspect s1, currently Agent A, with its own catalog and model.
+        let inspected = SessionRef::new("host", "s1");
+        let inspect_cat = store.begin_inspection_catalog(&inspected);
+        store.apply_inspection_catalog(inspect_cat, catalog_a.clone());
+        let inspect_model = store.begin_inspection_session_model(&inspected);
+        store.apply_inspection_session_model(inspect_model, session_model(choice()));
+        let before = store.snapshot().inspection.expect("inspection");
+        assert_eq!(
+            before
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("openai")
+        );
+        assert!(before.session_model.is_some());
+        let stale_catalog = store.begin_inspection_catalog(&inspected);
+        let stale_model = store.begin_inspection_session_model(&inspected);
+
+        store.record_session_agent("host", "s1", "agent-b");
+        assert_eq!(store.agent_id_for("host", "s1").as_deref(), Some("agent-b"));
+        let after = store.snapshot().inspection.expect("inspection");
+        assert_eq!(
+            after
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("deepseek")
+        );
+        assert_eq!(after.catalog_status, LoadStatus::Ready);
+        assert!(after.session_model.is_none());
+        assert_eq!(after.session_model_status, LoadStatus::Idle);
+        assert!(after.selection.status == MutationStatus::Idle);
+        store.apply_inspection_catalog(stale_catalog, catalog_a.clone());
+        store.apply_inspection_session_model(stale_model, session_model(choice()));
+        let after = store.snapshot().inspection.expect("inspection");
+        assert_eq!(
+            after
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.providers[0].id.as_str()),
+            Some("deepseek")
+        );
+        assert!(after.session_model.is_none());
+    }
+
+    #[test]
+    fn removing_a_host_drops_its_agent_mapping_and_shared_catalogs() {
+        let mut store = SessionManagementStore::default();
+        store.record_session_agent("host-a", "s1", "agent-a");
+        store.record_session_agent("host-b", "s2", "agent-b");
+        store.set_scope("host-a", Some("s1"));
+        let token = store.begin_catalog();
+        store.apply_catalog(token, catalog());
+        store.set_scope("host-b", Some("s2"));
+        let token = store.begin_catalog();
+        store.apply_catalog(token, catalog());
+
+        store.clear_hosts(&["host-a".to_owned()]);
+        assert!(store.agent_id_for("host-a", "s1").is_none());
+        assert_eq!(
+            store.agent_id_for("host-b", "s2").as_deref(),
+            Some("agent-b")
+        );
+        assert!(store.snapshot().catalog.is_some());
+
+        store.set_scope("host-a", Some("s1"));
+        assert!(
+            store.snapshot().catalog.is_none(),
+            "a removed host must not restore a cached per-session catalog"
+        );
+    }
+
+    #[test]
+    fn forgetting_an_unmapped_session_clears_projection_and_fences() {
+        let mut store = SessionManagementStore::default();
+        store.record_session_agent("host", "s1", "agent-a");
+        store.record_session_agent("host", "s2", "agent-a");
+        store.set_scope("host", Some("s1"));
+        let token = store.begin_catalog();
+        store.apply_catalog(token, catalog());
+        let token = store.begin_session_model();
+        store.apply_session_model(token, session_model(choice()));
+        let stale_catalog = store.begin_catalog();
+        let stale_model = store.begin_session_model();
+
+        assert!(store.forget_session_agent("host", "s1"));
+        assert!(store.agent_id_for("host", "s1").is_none());
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+        assert!(snapshot.session_model.is_none());
+        assert_eq!(snapshot.session_model_status, LoadStatus::Idle);
+        assert!(snapshot.selection.status == MutationStatus::Idle);
+
+        store.apply_catalog(stale_catalog, catalog());
+        store.apply_session_model(stale_model, session_model(choice()));
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert!(snapshot.session_model.is_none());
+
+        store.set_scope("host", Some("s2"));
+        assert!(
+            store.snapshot().catalog.is_some(),
+            "Agent A's shared catalog still serves another A session"
+        );
+        store.set_scope("host", Some("s1"));
+        assert!(
+            store.snapshot().catalog.is_none(),
+            "the forgotten per-session catalog must not return on scope switch"
+        );
+    }
+
+    #[test]
+    fn forgetting_an_unmapped_inspection_session_clears_projection_and_fences() {
+        let mut store = SessionManagementStore::default();
+        store.record_session_agent("host", "s1", "agent-a");
+        store.record_session_agent("host", "s2", "agent-a");
+        store.set_scope("host", Some("s2"));
+        let token = store.begin_catalog();
+        store.apply_catalog(token, catalog());
+        let inspected = SessionRef::new("host", "s1");
+        let token = store.begin_inspection_catalog(&inspected);
+        store.apply_inspection_catalog(token, catalog());
+        let token = store.begin_inspection_session_model(&inspected);
+        store.apply_inspection_session_model(token, session_model(choice()));
+        let stale_catalog = store.begin_inspection_catalog(&inspected);
+        let stale_model = store.begin_inspection_session_model(&inspected);
+
+        assert!(store.forget_session_agent("host", "s1"));
+        let inspection = store.snapshot().inspection.expect("inspection");
+        assert!(inspection.catalog.is_none());
+        assert_eq!(inspection.catalog_status, LoadStatus::Idle);
+        assert!(inspection.session_model.is_none());
+        assert_eq!(inspection.session_model_status, LoadStatus::Idle);
+        assert!(inspection.selection.status == MutationStatus::Idle);
+
+        store.apply_inspection_catalog(stale_catalog, catalog());
+        store.apply_inspection_session_model(stale_model, session_model(choice()));
+        let inspection = store.snapshot().inspection.expect("inspection");
+        assert!(inspection.catalog.is_none());
+        assert!(inspection.session_model.is_none());
     }
 }

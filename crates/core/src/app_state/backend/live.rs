@@ -17,8 +17,9 @@ use crate::history::{HistoryPage, HistoryPageRequest};
 use tokio::sync::mpsc;
 
 use super::{
-    AttachmentDescriptor, AttachmentRequest, BoxFuture, CoreBackend, HostMonitorSubscription,
-    RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellStatus,
+    AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CoreBackend,
+    HostMonitorSubscription, RetainedOperation, RetainedOperations, SendFollowResult,
+    SessionSubscription, ShellStatus,
 };
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
@@ -324,6 +325,23 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.session_seen_marks(&host_id) })
     }
 
+    fn cached_session_agent(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> BoxFuture<'_, CoreResult<CachedAgentLookup>> {
+        let host_id = host_id.to_owned();
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            self.core
+                .cached_session_agent(&host_id, &session_id)
+                .map(|lookup| match lookup {
+                    Some(agent_id) if !agent_id.is_empty() => CachedAgentLookup::Found(agent_id),
+                    Some(_) | None => CachedAgentLookup::Absent,
+                })
+        })
+    }
+
     fn mark_session_seen(
         &self,
         key: &SessionKey,
@@ -368,6 +386,23 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.save_model_catalog(&host_id, &agent_id, &catalog) })
     }
 
+    fn save_model_catalog_for_session(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        catalog: &ModelCatalog,
+    ) -> BoxFuture<'_, CoreResult<bool>> {
+        let host_id = host_id.to_owned();
+        let session_id = session_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let catalog = catalog.clone();
+        Box::pin(async move {
+            self.core
+                .save_model_catalog_for_session(&host_id, &session_id, &agent_id, &catalog)
+        })
+    }
+
     fn load_session_details(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionSummary>> {
         let key = key.clone();
         Box::pin(async move { self.core.get_session(&key).await })
@@ -380,12 +415,19 @@ impl CoreBackend for LiveCoreBackend {
                 Ok(catalog) => Ok(catalog.instances),
                 // An offline Host still has the in-process checked catalog that
                 // resolved these Agent names; use it instead of dropping display
-                // metadata from the cached rows.
-                Err(error) => self
-                    .core
-                    .cached_sources(&host_id)
-                    .map(|catalog| catalog.instances)
-                    .ok_or(error),
+                // metadata from the cached rows. A terminal answer (revocation,
+                // authority closure, security or protocol mismatch) must surface
+                // instead of being masked by a stale cached catalog.
+                Err(error)
+                    if error.is_retryable_transport()
+                        || matches!(error, CoreError::HostOffline) =>
+                {
+                    self.core
+                        .cached_sources(&host_id)
+                        .map(|catalog| catalog.instances)
+                        .ok_or(error)
+                }
+                Err(error) => Err(error),
             }
         })
     }
@@ -675,22 +717,17 @@ impl CoreBackend for LiveCoreBackend {
     ) -> BoxFuture<'_, CoreResult<crate::api::QuestionView>> {
         let key = key.clone();
         Box::pin(async move {
-            let mut batches = Vec::new();
+            let mut collection = crate::observation::questions::QuestionCollection::new();
             let mut cursor = String::new();
-            let stamp;
             loop {
                 let page = self.core.read_questions(&key, &cursor).await?;
-                batches.extend(page.batches);
-                if page.complete || page.next_cursor.is_empty() {
-                    stamp = page.stamp;
-                    break;
+                match collection.accept(page).map_err(|reason| {
+                    CoreError::Security(format!("invalid question collection: {reason}"))
+                })? {
+                    Some(next) => cursor = next,
+                    None => return Ok(collection.into_view()),
                 }
-                cursor = page.next_cursor;
             }
-            Ok(match stamp {
-                Some(stamp) => crate::api::QuestionView::current(stamp, batches),
-                None => crate::api::QuestionView::loading(),
-            })
         })
     }
 
@@ -721,6 +758,7 @@ impl CoreBackend for LiveCoreBackend {
                 let _ = previous.task.await;
             }
             let cancel = Cancellation::new();
+            let forwarding_cancel = cancel.clone();
             let mut observation = core
                 .observe_session(&key, interests, cancel.clone())
                 .await?;
@@ -732,8 +770,18 @@ impl CoreBackend for LiveCoreBackend {
                         _ = sender.closed() => break,
                         event = observation.next_event() => {
                             let Some(event) = event else { break; };
-                            if sender.send(event).await.is_err() {
-                                break;
+                            // A new observe cancels this task while the old
+                            // receiver may still be alive but undrained. Do not
+                            // let a full subscription buffer pin the
+                            // replacement task behind `sender.send`.
+                            tokio::select! {
+                                biased;
+                                _ = forwarding_cancel.cancelled() => break,
+                                sent = sender.send(event) => {
+                                    if sent.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1136,6 +1184,189 @@ mod tests {
         (dir, LiveCoreBackend::new(Arc::new(core)), key)
     }
 
+    fn question_page(
+        epoch: &str,
+        revision: u64,
+        batch_id: &str,
+        next_cursor: &str,
+        complete: bool,
+    ) -> whalerein_proto::QuestionPage {
+        whalerein_proto::QuestionPage {
+            batches: vec![whalerein_proto::QuestionBatch {
+                session_id: "session-1".into(),
+                batch_id: batch_id.into(),
+                source_epoch: epoch.into(),
+                version: 1,
+                digest: vec![7; 32],
+                phase: whalerein_proto::QuestionPhase::QuestionOpen as i32,
+                questions: vec![whalerein_proto::QuestionItem {
+                    id: "q".into(),
+                    question: format!("Question {batch_id}"),
+                    ..Default::default()
+                }],
+                answerable: true,
+                content_unavailable: false,
+            }],
+            next_cursor: next_cursor.into(),
+            stamp: Some(whalerein_proto::QuestionStamp {
+                observation_epoch: epoch.into(),
+                revision,
+            }),
+            complete,
+        }
+    }
+
+    async fn paired_backend() -> (
+        tempfile::TempDir,
+        LiveCoreBackend,
+        SessionKey,
+        crate::api::test_support::FakeAccess,
+    ) {
+        use crate::api::test_support::FakeAccess;
+        use crate::api::PairingDecision;
+
+        let access = FakeAccess::start().await;
+        let (dir, backend, key) = fixture();
+        backend
+            .core()
+            .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+            .await
+            .expect("pair fake Host");
+        (dir, backend, key, access)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_questions_rejects_a_non_progressing_cursor() {
+        let (_dir, backend, key, access) = paired_backend().await;
+        access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([
+            question_page("epoch-1", 1, "batch-1", "cursor-1", false),
+            question_page("epoch-1", 1, "batch-2", "cursor-1", false),
+            question_page("epoch-1", 1, "batch-3", "", true),
+        ]);
+        let result = backend.refresh_questions(&key).await;
+        assert!(
+            matches!(result, Err(CoreError::Security(_))),
+            "a repeated question cursor must not become a current collection: {result:?}"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().question_reads,
+            2,
+            "the repeated continuation is refused without reading the next page"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_questions_rejects_mixed_question_stamps() {
+        let (_dir, backend, key, access) = paired_backend().await;
+        access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([
+            question_page("epoch-1", 1, "batch-1", "cursor-1", false),
+            question_page("epoch-1", 2, "batch-2", "", true),
+        ]);
+        let result = backend.refresh_questions(&key).await;
+        assert!(
+            matches!(result, Err(CoreError::Security(_))),
+            "pages with different stamps must not become one current collection: {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_questions_rejects_an_incomplete_page_without_a_cursor() {
+        let (_dir, backend, key, access) = paired_backend().await;
+        access.host.lock().unwrap().question_pages =
+            std::collections::VecDeque::from([question_page("epoch-1", 1, "batch-1", "", false)]);
+        let result = backend.refresh_questions(&key).await;
+        assert!(
+            matches!(result, Err(CoreError::Security(_))),
+            "an incomplete question page without a continuation is not a complete collection: {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_questions_rejects_a_missing_stamp() {
+        let (_dir, backend, key, access) = paired_backend().await;
+        let mut page = question_page("epoch-1", 1, "batch-1", "", true);
+        page.stamp = None;
+        access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([page]);
+        let result = backend.refresh_questions(&key).await;
+        assert!(
+            matches!(result, Err(CoreError::Security(_))),
+            "a question page without a source stamp cannot become a current collection: {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_questions_rejects_duplicate_batches_across_pages() {
+        let (_dir, backend, key, access) = paired_backend().await;
+        access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([
+            question_page("epoch-1", 1, "batch-1", "cursor-1", false),
+            question_page("epoch-1", 1, "batch-1", "", true),
+        ]);
+        let result = backend.refresh_questions(&key).await;
+        assert!(
+            matches!(result, Err(CoreError::Security(_))),
+            "a duplicate question batch across pages must not be installed twice: {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_questions_installs_a_complete_same_stamp_collection() {
+        let (_dir, backend, key, access) = paired_backend().await;
+        access.host.lock().unwrap().question_pages = std::collections::VecDeque::from([
+            question_page("epoch-1", 1, "batch-1", "cursor-1", false),
+            question_page("epoch-1", 1, "batch-2", "", true),
+        ]);
+        let view = backend
+            .refresh_questions(&key)
+            .await
+            .expect("a complete same-stamp collection");
+        assert_eq!(view.freshness, crate::api::QuestionFreshness::Current);
+        assert_eq!(view.stamp.as_ref().map(|stamp| stamp.revision), Some(1));
+        assert_eq!(
+            view.batches
+                .iter()
+                .map(|batch| batch.batch_id.as_str())
+                .collect::<Vec<_>>(),
+            ["batch-1", "batch-2"]
+        );
+        assert_eq!(access.host.lock().unwrap().question_reads, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_session_agents_does_not_mask_revocation_with_cached_agents() {
+        let (_dir, backend, _key, _access) = paired_backend().await;
+        let before = backend
+            .load_session_agents("host-1")
+            .await
+            .expect("initial agent catalog");
+        assert!(!before.is_empty(), "fixture Host has visible Agents");
+        backend.revoke_device().await.expect("revoke device");
+        let result = backend.load_session_agents("host-1").await;
+        assert!(
+            matches!(result, Err(CoreError::NotPaired | CoreError::Revoked)),
+            "a revoked device must not be served the cached Host catalog: {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_session_agents_uses_the_cached_catalog_only_while_offline() {
+        let (_dir, backend, _key, access) = paired_backend().await;
+        let before = backend
+            .load_session_agents("host-1")
+            .await
+            .expect("initial agent catalog");
+        assert!(!before.is_empty());
+        access.host.lock().unwrap().host_online = false;
+        let offline = backend
+            .load_session_agents("host-1")
+            .await
+            .expect("offline Host falls back to the cached catalog");
+        assert_eq!(
+            offline.len(),
+            before.len(),
+            "offline fallback keeps the last verified catalog"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pairing_prompt_and_decision_cross_the_live_backend() {
         use crate::api::test_support::FakeAccess;
@@ -1478,5 +1709,175 @@ mod tests {
             .stop_host_monitor()
             .await
             .expect("stop empty monitor");
+    }
+}
+
+#[cfg(test)]
+mod observe_replacement_tests {
+    use super::*;
+    use crate::api::test_support::FakeAccess;
+    use crate::api::{
+        CoreOptions, MemorySecretStore, ObservationInterests, PairingDecision, SessionKey,
+    };
+    use prost::Message as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use whalerein_proto::{
+        session_update, EventEnvelope, EventPayload, SessionKey as WireSessionKey, SessionUpdate,
+    };
+
+    async fn setup() -> (tempfile::TempDir, LiveCoreBackend, SessionKey, FakeAccess) {
+        let access = FakeAccess::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(CoreOptions {
+            data_dir: dir.path().to_path_buf(),
+            secrets: Arc::new(MemorySecretStore::new()),
+        })
+        .unwrap();
+        core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+            .await
+            .unwrap();
+        core.sessions("host-1").await.unwrap();
+        let key = SessionKey::new("host-1", "session-1").unwrap();
+        core.sync_session(&key).await.unwrap();
+        let backend = LiveCoreBackend::new(Arc::new(core));
+        (dir, backend, key, access)
+    }
+
+    async fn seal(core: &Core, update: SessionUpdate) -> EventEnvelope {
+        // A reconnect/rotation during setup can briefly clear the runtime
+        // channel. Wait (bounded) for the current channel instead of racing it;
+        // the events must be sealed under whichever channel is current.
+        let channel = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(channel) = core.runtime.channel("host-1") {
+                    return channel;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("runtime channel must be available for event sealing");
+        let aad = crate::security::EventAad {
+            host_id: channel.host_id(),
+            device_id: channel.device_id(),
+            channel_id: channel.channel_id(),
+            created_at_unix_ms: 1,
+        };
+        let bytes = EventPayload {
+            watch_closed: None,
+            update: Some(update),
+            catalog_changed: None,
+        }
+        .encode_to_vec();
+        let frame = channel.seal_event(&aad, &bytes).unwrap();
+        EventEnvelope {
+            host_id: channel.host_id().into(),
+            device_id: channel.device_id().into(),
+            channel_id: channel.channel_id().into(),
+            created_at_unix_ms: 1,
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            relay_version: 6,
+            ..Default::default()
+        }
+    }
+
+    async fn state_event(core: &Core, revision: u64) -> EventEnvelope {
+        seal(
+            core,
+            SessionUpdate {
+                watch_id: "watch-1".into(),
+                session: Some(WireSessionKey {
+                    host_id: "host-1".into(),
+                    session_id: "session-1".into(),
+                }),
+                payload: Some(session_update::Payload::State(
+                    whalerein_proto::SessionState {
+                        session: Some(WireSessionKey {
+                            host_id: "host-1".into(),
+                            session_id: "session-1".into(),
+                        }),
+                        live_epoch: "epoch".into(),
+                        revision,
+                        history_head: "bookmark:committed".into(),
+                        run_phase: whalerein_proto::RunPhase::Idle as i32,
+                        questions: None,
+                        projection_id: "projection-1".into(),
+                    },
+                )),
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn second_observe_replaces_an_undrained_subscription() {
+        let (_dir, backend, key, access) = setup().await;
+        let core = backend.core().clone();
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.observe(&key, ObservationInterests::both()),
+        )
+        .await
+        .expect("first observe timed out")
+        .expect("first observe");
+        // Wait deterministically for the observation to attach. The fake
+        // Access WebSocket may already be connected from setup, so connection
+        // readiness alone is not enough: wait until the observation has emitted
+        // its attach baseline without reading from the undrained receiver.
+        access.ws.wait_ready().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.events.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("observation baseline must arrive before live events are published");
+        let mut seq = 0u64;
+        for _ in 0..1200 {
+            if first.events.len() >= 256 {
+                break;
+            }
+            seq += 1;
+            access
+                .ws
+                .publish_event(&state_event(&core, 10_000 + seq).await);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Fill the old subscription's 256-event buffer without reading from it.
+        for _ in 0..250 {
+            if first.events.len() >= 256 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            first.events.len(),
+            256,
+            "the first subscription buffer must be full before replacement"
+        );
+        // Keep producing events after the buffer is full so the forwarding
+        // task is parked in `sender.send` when the replacement begins.
+        for _ in 0..30 {
+            seq += 1;
+            access
+                .ws
+                .publish_event(&state_event(&core, 10_000 + seq).await);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The old receiver is still alive and undrained. Replacing the
+        // observation must not wait for the blocked forwarding send.
+        let replacement = tokio::time::timeout(
+            Duration::from_secs(2),
+            backend.observe(&key, ObservationInterests::both()),
+        )
+        .await
+        .expect("a second observe hung on the undrained previous subscription")
+        .expect("second observe");
+        drop(replacement);
+        drop(first);
     }
 }

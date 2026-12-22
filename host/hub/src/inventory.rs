@@ -23,6 +23,10 @@ use crate::types::{Completeness, SessionPage, StoreKind};
 /// Outcome of applying one inventory page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InventoryApply {
+    /// True when the page was applied to this instance at the requested
+    /// generation. A rejected page (`stale-generation`, `unshared`) must never
+    /// promote availability or expose rows.
+    pub applied: bool,
     /// True when the page replaced membership.
     pub replaced: bool,
     /// Stable reason for diagnostics: `complete`, `partial`, `stale-generation`
@@ -31,10 +35,35 @@ pub struct InventoryApply {
 }
 
 impl InventoryApply {
-    fn unchanged(reason: &'static str) -> Self {
+    fn applied_partial() -> Self {
         Self {
+            applied: true,
+            replaced: false,
+            reason: "partial",
+        }
+    }
+
+    fn rejected(reason: &'static str) -> Self {
+        Self {
+            applied: false,
             replaced: false,
             reason,
+        }
+    }
+
+    /// Availability that this apply outcome proves for the instance.
+    ///
+    /// A complete replacement always proves reachability. A cold first page
+    /// proves it only when the page was actually applied: keeping that row
+    /// `Stale` would hide running/confirmation state from the active-first page
+    /// while backfill runs. Every other outcome, including rejected pages
+    /// (`stale-generation`, `unshared`), leaves the row `Stale` and must never
+    /// promote it.
+    pub fn observed_availability(self, cold_first_page: bool) -> Availability {
+        if self.replaced || (cold_first_page && self.applied) {
+            Availability::Online
+        } else {
+            Availability::Stale
         }
     }
 }
@@ -68,30 +97,33 @@ impl Inventory {
         generation: u64,
         page: &SessionPage,
     ) -> HubResult<InventoryApply> {
-        let replaced = match page.completeness {
-            Completeness::Complete => self.store.replace_instance_inventory(
-                authority,
-                &instance.registration,
-                generation,
-                &instance.incarnation,
-                &page.sessions,
-            )?,
-            Completeness::Partial => {
-                self.store.apply_partial_inventory(
+        match page.completeness {
+            Completeness::Complete => {
+                if self.store.replace_instance_inventory(
                     authority,
                     &instance.registration,
                     generation,
                     &instance.incarnation,
                     &page.sessions,
-                )?;
-                false
+                )? {
+                    return Ok(InventoryApply {
+                        applied: true,
+                        replaced: true,
+                        reason: "complete",
+                    });
+                }
             }
-        };
-        if replaced {
-            return Ok(InventoryApply {
-                replaced: true,
-                reason: "complete",
-            });
+            Completeness::Partial => {
+                if self.store.apply_partial_inventory(
+                    authority,
+                    &instance.registration,
+                    generation,
+                    &instance.incarnation,
+                    &page.sessions,
+                )? {
+                    return Ok(InventoryApply::applied_partial());
+                }
+            }
         }
         let current = self
             .store
@@ -101,7 +133,7 @@ impl Inventory {
             Some(row) if row.visibility_generation != generation => "stale-generation",
             _ => "partial",
         };
-        Ok(InventoryApply::unchanged(reason))
+        Ok(InventoryApply::rejected(reason))
     }
 
     /// Apply one cold first page without complete membership.
@@ -123,7 +155,7 @@ impl Inventory {
             &page.sessions,
         )?;
         if applied {
-            return Ok(InventoryApply::unchanged("partial"));
+            return Ok(InventoryApply::applied_partial());
         }
         let current = self
             .store
@@ -133,7 +165,7 @@ impl Inventory {
             Some(row) if row.visibility_generation != generation => "stale-generation",
             _ => "partial",
         };
-        Ok(InventoryApply::unchanged(reason))
+        Ok(InventoryApply::rejected(reason))
     }
 
     /// Authorized rows for one instance at its current generation.
@@ -322,8 +354,11 @@ mod tests {
         let apply = inventory
             .apply_page(AUTHORITY, &instance, generation, &partial)
             .expect("apply");
+        assert!(apply.applied);
         assert!(!apply.replaced);
         assert_eq!(apply.reason, "partial");
+        assert_eq!(apply.observed_availability(false), Availability::Stale);
+        assert_eq!(apply.observed_availability(true), Availability::Online);
         let rows = inventory
             .visible_sessions(AUTHORITY, &instance)
             .expect("rows");
@@ -441,7 +476,9 @@ mod tests {
         let apply = inventory
             .apply_page(AUTHORITY, &unchecked, generation, &page)
             .expect("apply");
+        assert!(!apply.applied);
         assert_eq!(apply.reason, "unshared");
+        assert_eq!(apply.observed_availability(true), Availability::Stale);
         assert!(inventory
             .visible_sessions(AUTHORITY, &unchecked)
             .expect("rows")
@@ -464,8 +501,10 @@ mod tests {
                 &page,
             )
             .expect("apply");
+        assert!(!apply.applied);
         assert!(!apply.replaced);
         assert_eq!(apply.reason, "stale-generation");
+        assert_eq!(apply.observed_availability(true), Availability::Stale);
         assert!(inventory
             .visible_sessions(AUTHORITY, &instance)
             .expect("rows")

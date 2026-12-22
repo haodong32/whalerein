@@ -325,9 +325,11 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	}
 	online, known := s.presence.HostPresence(input.HostID)
 	if !known {
+		s.releaseChallenge(key, caller)
 		return unavailable(ErrHostUnavailable)
 	}
 	if !online {
+		s.releaseChallenge(key, caller)
 		return unavailable(ErrHostOffline)
 	}
 
@@ -345,6 +347,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	}
 	payload, err := proto.Marshal(request)
 	if err != nil || len(payload) > s.cfg.MaxFrameBytes+256 {
+		s.releaseChallenge(key, caller)
 		return nil, ErrInvalid
 	}
 	if err := s.publisher.PublishMessage(exchangeCtx, ws.ServerMessage{
@@ -445,6 +448,25 @@ func (s *Service) removeWaiter(w *waiter) {
 		s.releaseLocked(w)
 	}
 	s.mu.Unlock()
+}
+
+// releaseChallenge makes one reserved replay challenge usable again after a
+// refusal that provably did not publish the exchange to the Host (offline or
+// unreconciled presence, or a frame that could not be encoded). A challenge
+// that may have reached the Host stays consumed; retrying it is a replay.
+func (s *Service) releaseChallenge(key replayKey, caller string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.challenges[key]
+	if !ok || record.caller != caller {
+		return
+	}
+	delete(s.challenges, key)
+	if s.replayByCaller[caller] > 1 {
+		s.replayByCaller[caller]--
+	} else {
+		delete(s.replayByCaller, caller)
+	}
 }
 
 func (s *Service) releaseLocked(w *waiter) {

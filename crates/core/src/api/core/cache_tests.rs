@@ -38,6 +38,12 @@ async fn returns_runtime_state_and_populates_host_session_and_event_cache() {
     assert_eq!(sessions.sessions.len(), 1);
     assert!(!core.runtime().metrics().is_empty());
     assert_eq!(core.cached_sessions("host-1").unwrap().len(), 1);
+    assert_eq!(
+        core.cached_session_agent("host-1", "session-1")
+            .unwrap()
+            .as_deref(),
+        Some("test-agent")
+    );
     let emitted = core
         .sync_session(&key("host-1", "session-1"))
         .await
@@ -78,6 +84,31 @@ async fn sessions_fall_back_to_the_cache_when_the_host_is_offline() {
     assert_eq!(sessions.source, "cache");
     assert!(!sessions.complete);
     assert_eq!(sessions.sessions[0].session_id, "session-1");
+}
+
+#[tokio::test]
+async fn cold_session_details_read_writes_through_the_agent_mapping() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let key = key("host-1", "session-1");
+    assert_eq!(
+        core.cached_session_agent("host-1", "session-1").unwrap(),
+        None
+    );
+
+    let summary = core.get_session(&key).await.unwrap();
+    assert_eq!(summary.instance_id, "test-agent");
+    assert_eq!(
+        core.cached_session_agent("host-1", "session-1")
+            .unwrap()
+            .as_deref(),
+        Some("test-agent"),
+        "GetSession must write the session→Agent mapping through the cache"
+    );
 }
 
 #[tokio::test]

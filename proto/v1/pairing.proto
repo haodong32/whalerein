@@ -210,6 +210,11 @@ message ChannelHello {
   // channel only if that same tuple is still active at finish. The grant
   // is required and must equal the snapshot.
   string grant_id = 7;
+  // The client can decode best-effort HostCatalogChanged events on this
+  // channel. The Host sends them only to channels that advertised this
+  // capability; absent/false keeps older clients that require a watch-scoped
+  // EventPayload untouched.
+  bool catalog_changed_events = 9;
 }
 
 // SIGMA-I payload for handshake message 2 (responder -> initiator).

@@ -224,9 +224,13 @@ const usageInterval = 5 * time.Second
 
 // runUsageCollection drains cumulative WebSocket byte counters into the usage
 // meter. Counters are per connection reference, so a repeated drain is
-// idempotent and a reconnect starts a new reference.
-func runUsageCollection(ctx context.Context, server *ws.Server, usage *meter.Meter) error {
-	ticker := time.NewTicker(usageInterval)
+// idempotent and a reconnect starts a new reference. interval <= 0 selects the
+// production cadence; tests inject a shorter one.
+func runUsageCollection(ctx context.Context, server *ws.Server, usage *meter.Meter, interval time.Duration) error {
+	if interval <= 0 {
+		interval = usageInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {

@@ -797,7 +797,11 @@ impl HostConnection {
     /// observer; the transport keeps running. In trace mode the accepted or
     /// rejected local enqueue is stamped with the subscriber's queue pressure.
     fn fan_out(&self, class: DeliveryClass, envelope: &EventEnvelope) {
-        if class == DeliveryClass::Control && envelope.trace_id == "catalog" {
+        // Catalog invalidation is classified by the explicit Control-envelope
+        // marker. `trace_id` is diagnostic correlation and is never inspected
+        // for routing; a pre-marker event without the marker is ordinary
+        // control traffic, not catalog changed.
+        if class == DeliveryClass::Control && envelope.catalog_changed {
             if let Some(channel) = self.runtime.channel(&self.host_id) {
                 if let Ok(crate::sync::OpenedEvent::CatalogChanged(changed)) =
                     crate::sync::open_event(&channel, envelope)

@@ -63,7 +63,13 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             route_challenge: crate::util::random_hex(16),
             outbox: Arc::new(Mutex::new(None)),
-            catalog_version: Arc::new(AtomicU64::new(0)),
+            // Seed from wall-clock milliseconds so a restarted Host publishes
+            // versions higher than the previous process's last broadcast; the
+            // client dedupes with `version > seen` across reconnects and Host
+            // restarts. Coalescing caps growth well below the clock rate.
+            catalog_version: Arc::new(AtomicU64::new(
+                u64::try_from(crate::util::now_unix_ms()).unwrap_or(0),
+            )),
             #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
             preview_trace: std::sync::OnceLock::new(),
             access: Arc::new(Mutex::new(None)),
@@ -242,7 +248,11 @@ impl HostRouter {
             guard.len()
         };
         if count >= URGENT_THRESHOLD {
-            self.disconnect_notify.notify_waiters();
+            // Keep one permit if the idle monitor is currently busy in a route
+            // check. `notify_waiters` only wakes already-registered waiters, so
+            // a threshold crossed between waits would otherwise be forgotten
+            // and the next urgent check delayed by the full idle interval.
+            self.disconnect_notify.notify_one();
         }
         let previous = self.relay_link.load(Ordering::SeqCst);
         if previous != LINK_READY {

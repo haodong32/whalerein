@@ -120,10 +120,11 @@ type HeartbeatResponse struct {
 }
 
 // SnapshotStore reads the local enrollment and grant state reported in each
-// heartbeat.
+// heartbeat as one consistent snapshot from a read-only store transaction.
+// Every DeviceGrants Host must be present in Enrollments; control trusts this
+// invariant and does not cross-filter the two sets.
 type SnapshotStore interface {
-	ListEnrollments(ctx context.Context) ([]store.ExternalEnrollment, error)
-	ListCloudDeviceGrantSnapshots(ctx context.Context) ([]store.CloudDeviceGrantSnapshot, error)
+	HeartbeatSnapshot(ctx context.Context) (store.HeartbeatSnapshot, error)
 }
 
 // nodeSequenceStore is the durable Central report sequence capability.
@@ -392,13 +393,35 @@ func (c *Client) populateState(ctx context.Context, req *HeartbeatRequest) error
 	if c.cfg.Store == nil {
 		return nil
 	}
-	enrollments, err := c.cfg.Store.ListEnrollments(ctx)
+	snapshot, err := c.cfg.Store.HeartbeatSnapshot(ctx)
 	if err != nil {
-		return fmt.Errorf("control: list enrollments: %w", err)
+		return fmt.Errorf("control: heartbeat snapshot: %w", err)
 	}
-	grants, err := c.cfg.Store.ListCloudDeviceGrantSnapshots(ctx)
-	if err != nil {
-		return fmt.Errorf("control: list device grants: %w", err)
+	enrollments, grants := snapshot.Enrollments, snapshot.DeviceGrants
+	// A target node that bootstrapped an idle-Hub migration owns a pending
+	// enrollment whose current credential belongs to the recovery operation.
+	// Report it only after HostReady, which runs after the route attach, so a
+	// periodic heartbeat cannot make Central's stale-route check evict the
+	// migrating Host from the target. Foreign device-revocation fences for the
+	// same Host become visible once the enrollment exists; hide them too
+	// because Central treats grant hosts as reported. The store supplies both
+	// sets from one read-only transaction and guarantees every grant Host is
+	// present in Enrollments; control relies on that invariant and does not
+	// cross-filter the sets.
+	//
+	// Accepted residual: Central has no pending-migration representation, so
+	// during this pre-route window the Host is absent from node_enrollments and
+	// Central can observe it as awaiting enrollment/missing rather than
+	// "pending on target". Reporting it early would make the stale-route check
+	// evict the migrating Host. Closing this fully requires a Cloud-side
+	// pending-migration state; Access keeps the hide until HostReady advances
+	// readiness after a successful attach or an already-open route for the same
+	// generation.
+	hiddenHosts := make(map[string]bool)
+	for _, enrollment := range enrollments {
+		if heartbeatHidesPendingBootstrap(enrollment) {
+			hiddenHosts[enrollment.HostID] = true
+		}
 	}
 	var connectedDevices map[string]bool
 	if c.cfg.Presence != nil {
@@ -407,6 +430,9 @@ func (c *Client) populateState(ctx context.Context, req *HeartbeatRequest) error
 	confirmedByHost := map[string][]string{}
 	req.DeviceGrants = make([]DeviceGrantSnapshot, 0, len(grants))
 	for _, g := range grants {
+		if hiddenHosts[g.HostID] {
+			continue
+		}
 		req.DeviceGrants = append(req.DeviceGrants, DeviceGrantSnapshot{
 			WorkspaceID:        g.WorkspaceID,
 			HostID:             g.HostID,
@@ -421,6 +447,9 @@ func (c *Client) populateState(ctx context.Context, req *HeartbeatRequest) error
 	}
 	req.Enrollments = make([]EnrollmentSnapshot, 0, len(enrollments))
 	for _, e := range enrollments {
+		if hiddenHosts[e.HostID] {
+			continue
+		}
 		presence := "unknown"
 		if c.cfg.Presence != nil {
 			if online, known := c.cfg.Presence.HostPresence(e.HostID); known {
@@ -454,6 +483,17 @@ func (c *Client) populateState(ctx context.Context, req *HeartbeatRequest) error
 		})
 	}
 	return nil
+}
+
+// heartbeatHidesPendingBootstrap reports whether a pending enrollment owns a
+// credential issued by a different, later operation (a target migration
+// bootstrap or a recovery that has not completed HostReady). Legacy pending
+// rows without a recorded credential operation stay visible.
+func heartbeatHidesPendingBootstrap(e store.ExternalEnrollment) bool {
+	return e.State == "enrollment_pending" &&
+		e.OperationID != "" &&
+		e.CurrentCredentialOperationID != "" &&
+		e.CurrentCredentialOperationID != e.OperationID
 }
 
 // Attach implements route.ControlClient.

@@ -8,7 +8,13 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from environment import ROOT, Process, wait
+from environment import (
+    FIXTURE_PROBE_TIMEOUT,
+    FIXTURE_STARTUP_TIMEOUT,
+    ROOT,
+    Process,
+    wait,
+)
 from native_model import Model
 
 DSH = "/opt/native/node_modules/.bin/dsh"
@@ -137,11 +143,11 @@ def app_server(
             cwd=tmp_path,
             env=env,
             capture_output=True,
-            timeout=60,
+            timeout=FIXTURE_STARTUP_TIMEOUT,
         )
         assert installed.returncode == 0, "Could not install the local App Server bundle"
 
-        def probe(*args, check, input_data=None, timeout=25):
+        def probe(*args, check, input_data=None, timeout=FIXTURE_PROBE_TIMEOUT):
             return subprocess.run(
                 ["node", str(PROBE), "web", *args],
                 cwd=tmp_path,
@@ -192,7 +198,7 @@ def app_server(
                     and (approval_probe is None or (tmp_path / "approval-facts").is_file())
                     and any(Path(runtime).glob("*.sock"))
                     and probe("1", check=False).returncode == 0,
-                    timeout=30,
+                    timeout=FIXTURE_STARTUP_TIMEOUT,
                     process=process,
                 )
                 process.web_port = port
@@ -209,7 +215,7 @@ def app_server(
                 "request",
                 check=True,
                 input_data=json.dumps({"method": method, "params": params}),
-                timeout=900 if method == "fixture.source-turns" else 25,
+                timeout=900 if method == "fixture.source-turns" else FIXTURE_PROBE_TIMEOUT,
             )
             return json.loads(result.stdout)
 

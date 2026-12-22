@@ -1626,6 +1626,15 @@ async fn a_snapshot_required_load_more_reloads_page_one() {
         3,
         "the transparent reload must request page one again after the stale cursor"
     );
+    assert_eq!(
+        calls
+            .session_page_cursors
+            .lock()
+            .expect("session page cursors")
+            .as_slice(),
+        [None, Some("cursor-1".to_owned()), None],
+        "load-more must try the cursor, then reload page one without the stale cursor"
+    );
 }
 
 #[tokio::test]
@@ -2001,6 +2010,243 @@ async fn host_monitor_reconnect_auto_recovers_failed_conversation() {
             == crate::app_state::snapshot::ConversationAvailability::Live
     })
     .await;
+
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+}
+
+fn single_session_list() -> crate::api::SessionList {
+    crate::api::SessionList {
+        sessions: vec![crate::api::SessionSummary {
+            session_id: "session-1".into(),
+            title: "Session one".into(),
+            cwd: "/work".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: false,
+            parent_session_id: String::new(),
+            origin: String::new(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: "agent".into(),
+            needs_confirmation: false,
+        }],
+        source: "remote".into(),
+        complete: true,
+        next_cursor: None,
+        archived_count: 0,
+        workspaces: Vec::new(),
+    }
+}
+
+/// Leave the active Host's list failed with no rows, so a later reconcile is
+/// observable as a transition back to content.
+fn fail_session_list_for_catalog(controller: &AppController, host_id: &str) {
+    controller.shared.update(|state| {
+        state.session_list.clear_hosts(&[host_id.to_owned()]);
+        let token = state.session_list.begin_load(host_id);
+        state
+            .session_list
+            .fail(token, AppError::new(ErrorCode::Timeout));
+    });
+}
+
+fn session_list_is_content_with_rows(controller: &AppController) -> bool {
+    let list = all(controller).session_list;
+    list.display_state == crate::app_state::snapshot::SessionListDisplayState::Content
+        && list.error.is_none()
+        && !list.rows.is_empty()
+}
+
+fn session_list_is_failed(controller: &AppController) -> bool {
+    all(controller).session_list.display_state
+        == crate::app_state::snapshot::SessionListDisplayState::Failed
+}
+
+#[tokio::test]
+async fn catalog_invalidation_reconciles_only_when_the_version_advances() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(single_session_list());
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    fail_session_list_for_catalog(&controller, "host");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host".into()],
+        })
+        .await
+        .expect("monitor");
+
+    calls.push_catalog_change("host", 5);
+    wait_until(&controller, session_list_is_content_with_rows).await;
+
+    // A repeated or regressed version is not an advance: the Host contract
+    // asks clients to reconcile only when `version` advances, so the list
+    // must stay untouched (and no page request may be issued).
+    fail_session_list_for_catalog(&controller, "host");
+    let pages = calls
+        .session_page_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    calls.push_catalog_change("host", 5);
+    calls.push_catalog_change("host", 4);
+    // The advancing version is queued after the repeated/regressed hints. The
+    // monitor drains its catalog channel in order, so completion of version 6
+    // proves 5/4 did not schedule an extra reconcile (no fixed sleep needed).
+    calls.push_catalog_change("host", 6);
+    wait_until(&controller, session_list_is_content_with_rows).await;
+    assert_eq!(
+        calls
+            .session_page_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        pages + 1,
+        "only the advancing catalog version may reload the list"
+    );
+    assert!(!session_list_is_failed(&controller));
+
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+}
+
+#[tokio::test]
+async fn restarting_the_host_monitor_does_not_strand_an_in_flight_session_list_reconcile() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(single_session_list());
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    fail_session_list_for_catalog(&controller, "host");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host".into()],
+        })
+        .await
+        .expect("monitor");
+    calls.push_catalog_change("host", 1);
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("catalog reconcile did not issue its page request");
+    assert_eq!(
+        all(&controller).session_list.display_state,
+        crate::app_state::snapshot::SessionListDisplayState::Loading
+    );
+
+    // Shells restart the probe on foreground resume and network-path changes
+    // while a catalog-triggered reconcile may already be loading its page.
+    // That restart owns the connection probe, not the independent list load;
+    // aborting the load would strand the store in `Loading`.
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host".into()],
+        })
+        .await
+        .expect("restart monitor");
+    release.notify_one();
+
+    wait_until(&controller, session_list_is_content_with_rows).await;
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+}
+
+#[tokio::test]
+async fn stopping_the_host_monitor_does_not_strand_an_in_flight_session_list_reconcile() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(single_session_list());
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    fail_session_list_for_catalog(&controller, "host");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host".into()],
+        })
+        .await
+        .expect("monitor");
+    calls.push_catalog_change("host", 1);
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("catalog reconcile did not issue its page request");
+    assert_eq!(
+        all(&controller).session_list.display_state,
+        crate::app_state::snapshot::SessionListDisplayState::Loading
+    );
+
+    // Stopping the connection monitor must not abort the already-started
+    // single-flight list reconcile: that would strand the store in Loading.
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+    release.notify_one();
+    wait_until(&controller, session_list_is_content_with_rows).await;
+    assert!(session_list_is_content_with_rows(&controller));
+}
+
+#[tokio::test]
+async fn host_monitor_reconnect_transition_reconciles_an_otherwise_healthy_list() {
+    // The existing "reconnect" tests only observe the monitor's first
+    // snapshot; this one drives an actual Reconnecting -> Connected transition
+    // and proves it, not a degraded list state, schedules the reconcile.
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_host_shell("host"));
+    backend.sessions = Some(single_session_list());
+    let backend = Arc::new(backend);
+    let calls = Arc::clone(&backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host".into(),
+        })
+        .await
+        .expect("page one");
+    assert!(session_list_is_content_with_rows(&controller));
+    let pages = calls
+        .session_page_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host".into()],
+        })
+        .await
+        .expect("monitor");
+    calls.push_connection_state("host", crate::api::ConnectionState::Reconnecting);
+    wait_until(&controller, |controller| {
+        shell(controller).hosts[0].connection_state.as_deref() == Some("reconnecting")
+    })
+    .await;
+    calls.push_connection_state("host", crate::api::ConnectionState::Connected);
+    wait_until(&controller, |controller| {
+        shell(controller).hosts[0].connection_state.as_deref() == Some("connected")
+            && calls
+                .session_page_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > pages
+    })
+    .await;
+    assert!(session_list_is_content_with_rows(&controller));
 
     controller
         .dispatch(AppAction::StopHostMonitor)
@@ -4828,6 +5074,13 @@ enum SendFailure {
     AuthenticationRequired,
 }
 
+/// Host-monitor channels injected by the catalog tests. The connection sender
+/// stays alive so the monitor task does not observe its stream closing.
+struct HostMonitorChannels {
+    connections: tokio::sync::mpsc::Sender<crate::api::ConnectionSnapshot>,
+    catalog: tokio::sync::mpsc::Sender<(String, u64)>,
+}
+
 struct BarrierBackend {
     service: crate::api::ClientService,
     shell_entered: Option<Arc<tokio::sync::Notify>>,
@@ -4847,6 +5100,8 @@ struct BarrierBackend {
     /// every page request.
     session_page_hold_cursor: Option<String>,
     session_page_calls: std::sync::atomic::AtomicUsize,
+    /// Cursor received by each page request, in call order.
+    session_page_cursors: std::sync::Mutex<Vec<Option<String>>>,
     describe_entered: Option<Arc<tokio::sync::Notify>>,
     describe_release: Option<Arc<tokio::sync::Notify>>,
     describe: Option<crate::app_state::backend::AttachmentDescriptor>,
@@ -4918,6 +5173,41 @@ struct BarrierBackend {
     last_session_entered: Option<Arc<tokio::sync::Notify>>,
     last_session_release: Option<Arc<tokio::sync::Notify>>,
     observe_calls: std::sync::atomic::AtomicUsize,
+    host_monitor: std::sync::Mutex<Option<HostMonitorChannels>>,
+    /// Cached session rows returned without a Host call.
+    cached_session_rows: Option<Vec<crate::api::SessionSummary>>,
+    /// Make session-page and catalog/model reads behave like an offline Host.
+    session_page_offline: bool,
+    catalog_offline: bool,
+    catalog_entered: Option<Arc<tokio::sync::Notify>>,
+    catalog_release: Option<Arc<tokio::sync::Notify>>,
+    save_catalog_entered: Option<Arc<tokio::sync::Notify>>,
+    save_catalog_release: Option<Arc<tokio::sync::Notify>>,
+    save_catalog_after_entered: Option<Arc<tokio::sync::Notify>>,
+    save_catalog_after_release: Option<Arc<tokio::sync::Notify>>,
+    /// Persisted `(host, session) -> Agent` cache mappings.
+    cached_session_agents: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+    /// Whether a missing fake mapping reports `Absent` (live-like) or
+    /// `Unsupported` (scenario-like memo fallback).
+    cached_agent_lookup_authoritative: bool,
+    /// Persisted per-Agent model catalogs.
+    cached_model_catalogs:
+        std::sync::Mutex<std::collections::HashMap<(String, String), crate::api::ModelCatalog>>,
+    /// Every `save_model_catalog` write, in call order.
+    saved_model_catalogs: std::sync::Mutex<Vec<(String, String, crate::api::ModelCatalog)>>,
+    /// Details returned by `load_session_details`; the fake models the live
+    /// GetSession write-through by recording `instance_id` as the mapping.
+    session_details: Option<crate::api::SessionSummary>,
+    /// Per-session details for barrier tests that need more than one session.
+    session_details_by_key:
+        std::sync::Mutex<std::collections::HashMap<(String, String), crate::api::SessionSummary>>,
+    details_entered: Option<Arc<tokio::sync::Notify>>,
+    details_release: Option<Arc<tokio::sync::Notify>>,
+    details_block_session: Option<String>,
+    details_block_once: std::sync::atomic::AtomicBool,
+    details_calls: std::sync::atomic::AtomicUsize,
+    /// Number of per-Agent cached-catalog reads the controller requested.
+    cached_catalog_reads: std::sync::atomic::AtomicUsize,
 }
 
 fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
@@ -4949,6 +5239,7 @@ impl BarrierBackend {
             session_page_snapshot_required: false,
             session_page_hold_cursor: None,
             session_page_calls: std::sync::atomic::AtomicUsize::new(0),
+            session_page_cursors: std::sync::Mutex::new(Vec::new()),
             describe_entered: None,
             describe_release: None,
             describe: None,
@@ -5008,7 +5299,64 @@ impl BarrierBackend {
             last_session_entered: None,
             last_session_release: None,
             observe_calls: std::sync::atomic::AtomicUsize::new(0),
+            host_monitor: std::sync::Mutex::new(None),
+            cached_session_rows: None,
+            session_page_offline: false,
+            catalog_offline: false,
+            catalog_entered: None,
+            catalog_release: None,
+            save_catalog_entered: None,
+            save_catalog_release: None,
+            save_catalog_after_entered: None,
+            save_catalog_after_release: None,
+            cached_session_agents: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cached_agent_lookup_authoritative: false,
+            cached_model_catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            saved_model_catalogs: std::sync::Mutex::new(Vec::new()),
+            session_details: None,
+            session_details_by_key: std::sync::Mutex::new(std::collections::HashMap::new()),
+            details_entered: None,
+            details_release: None,
+            details_block_session: None,
+            details_block_once: std::sync::atomic::AtomicBool::new(false),
+            details_calls: std::sync::atomic::AtomicUsize::new(0),
+            cached_catalog_reads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Inject one `HostCatalogChanged` hint for the running monitor.
+    fn push_catalog_change(&self, host_id: &str, version: u64) {
+        let sender = self
+            .host_monitor
+            .lock()
+            .expect("host monitor channels")
+            .as_ref()
+            .expect("Host monitor is not running")
+            .catalog
+            .clone();
+        sender
+            .try_send((host_id.to_owned(), version))
+            .expect("catalog injection queue");
+    }
+
+    /// Inject one connection transition for the running monitor.
+    fn push_connection_state(&self, host_id: &str, state: crate::api::ConnectionState) {
+        let sender = self
+            .host_monitor
+            .lock()
+            .expect("host monitor channels")
+            .as_ref()
+            .expect("Host monitor is not running")
+            .connections
+            .clone();
+        sender
+            .try_send(crate::api::ConnectionSnapshot {
+                host_id: host_id.to_owned(),
+                state,
+                code: None,
+                since_unix_ms: 0,
+            })
+            .expect("connection injection queue");
     }
 }
 
@@ -5061,12 +5409,39 @@ impl CoreBackend for BarrierBackend {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }
     fn disconnect_host(&self, _host_id: &str) {}
+
+    fn start_host_monitor(
+        &self,
+        _host_ids: Vec<String>,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::HostMonitorSubscription>,
+    > {
+        let (connections, changes) = tokio::sync::mpsc::channel(16);
+        let (catalog, catalog_changes) = tokio::sync::mpsc::channel(16);
+        *self.host_monitor.lock().expect("host monitor channels") = Some(HostMonitorChannels {
+            connections,
+            catalog,
+        });
+        Box::pin(async move {
+            Ok(crate::app_state::backend::HostMonitorSubscription {
+                changes,
+                catalog_changes: Some(catalog_changes),
+            })
+        })
+    }
+
     fn load_session_page(
         &self,
         _request: &crate::api::SessionListRequest,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionList>>
     {
+        self.session_page_cursors
+            .lock()
+            .expect("session page cursors")
+            .push(_request.cursor.clone());
         let list = self.sessions.clone();
+        let offline = self.session_page_offline;
         let page_error =
             (self.session_page_snapshot_required && _request.cursor.is_some()).then(|| {
                 crate::api::CoreError::Api {
@@ -5081,6 +5456,9 @@ impl CoreBackend for BarrierBackend {
         self.session_page_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if offline {
+                return Err(crate::api::CoreError::HostOffline);
+            }
             if hold {
                 if let (Some(entered), Some(release)) =
                     (&self.sessions_entered, &self.sessions_release)
@@ -5096,11 +5474,47 @@ impl CoreBackend for BarrierBackend {
                 .unwrap_or_else(|| Err(crate::api::CoreError::Unsupported))
         })
     }
+    fn cached_sessions(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::api::SessionSummary>>,
+    > {
+        let rows = self.cached_session_rows.clone().unwrap_or_default();
+        Box::pin(async move { Ok(rows) })
+    }
+    fn cached_session_agent(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::CachedAgentLookup>,
+    > {
+        let agent = self
+            .cached_session_agents
+            .lock()
+            .expect("cached session agents")
+            .get(&(host_id.to_owned(), session_id.to_owned()))
+            .cloned();
+        let authoritative = self.cached_agent_lookup_authoritative;
+        Box::pin(async move {
+            Ok(match agent {
+                Some(agent) if !agent.is_empty() => {
+                    crate::app_state::backend::CachedAgentLookup::Found(agent)
+                }
+                _ if authoritative => crate::app_state::backend::CachedAgentLookup::Absent,
+                _ => crate::app_state::backend::CachedAgentLookup::Unsupported,
+            })
+        })
+    }
     fn stop_host_monitor(
         &self,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
         self.stop_host_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.host_monitor.lock().expect("host monitor channels") = None;
         Box::pin(async { Ok(()) })
     }
     fn describe_attachment(
@@ -5259,12 +5673,67 @@ impl CoreBackend for BarrierBackend {
     > {
         Box::pin(async { Ok(None) })
     }
+    fn load_session_details(
+        &self,
+        key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionSummary>>
+    {
+        let host_id = key.host_id.clone();
+        let session_id = key.session_id.clone();
+        let details = self
+            .session_details_by_key
+            .lock()
+            .expect("session details")
+            .get(&(host_id.clone(), session_id.clone()))
+            .cloned()
+            .or_else(|| self.session_details.clone());
+        let entered = self.details_entered.clone();
+        let release = self.details_release.clone();
+        let block_session = self.details_block_session.clone();
+        let block_once = self
+            .details_block_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.details_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if block_once
+                && block_session
+                    .as_deref()
+                    .is_none_or(|blocked| blocked == session_id)
+            {
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            let details = details.ok_or(crate::api::CoreError::Unsupported)?;
+            // Model the live GetSession write-through: a successful details
+            // read materializes the readable session→Agent mapping.
+            if !details.instance_id.is_empty() {
+                self.cached_session_agents
+                    .lock()
+                    .expect("cached session agents")
+                    .insert((host_id, session_id), details.instance_id.clone());
+            }
+            Ok(details)
+        })
+    }
     fn load_model_catalog(
         &self,
         _key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ModelCatalog>>
     {
-        Box::pin(async {
+        let offline = self.catalog_offline;
+        let entered = self.catalog_entered.clone();
+        let release = self.catalog_release.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if offline {
+                return Err(crate::api::CoreError::HostOffline);
+            }
             Ok(crate::api::ModelCatalog {
                 default_selection: Some(crate::api::ModelChoice {
                     provider: "openai".into(),
@@ -5290,6 +5759,85 @@ impl CoreBackend for BarrierBackend {
             })
         })
     }
+    fn cached_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Option<crate::api::ModelCatalog>>,
+    > {
+        self.cached_catalog_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let catalog = self
+            .cached_model_catalogs
+            .lock()
+            .expect("cached model catalogs")
+            .get(&(host_id.to_owned(), agent_id.to_owned()))
+            .cloned();
+        Box::pin(async move { Ok(catalog) })
+    }
+    fn save_model_catalog(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let key = (host_id.to_owned(), agent_id.to_owned());
+        self.cached_model_catalogs
+            .lock()
+            .expect("cached model catalogs")
+            .insert(key, catalog.clone());
+        self.saved_model_catalogs
+            .lock()
+            .expect("saved model catalogs")
+            .push((host_id.to_owned(), agent_id.to_owned(), catalog.clone()));
+        Box::pin(async { Ok(()) })
+    }
+    fn save_model_catalog_for_session(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        catalog: &crate::api::ModelCatalog,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<bool>> {
+        let entered = self.save_catalog_entered.clone();
+        let release = self.save_catalog_release.clone();
+        let after_entered = self.save_catalog_after_entered.clone();
+        let after_release = self.save_catalog_after_release.clone();
+        let host_id = host_id.to_owned();
+        let session_id = session_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let catalog = catalog.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let current = self
+                .cached_session_agents
+                .lock()
+                .expect("cached session agents")
+                .get(&(host_id.clone(), session_id.clone()))
+                .cloned();
+            if current.as_deref() != Some(agent_id.as_str()) {
+                return Ok(false);
+            }
+            self.cached_model_catalogs
+                .lock()
+                .expect("cached model catalogs")
+                .insert((host_id.clone(), agent_id.clone()), catalog.clone());
+            self.saved_model_catalogs
+                .lock()
+                .expect("saved model catalogs")
+                .push((host_id, agent_id, catalog));
+            if let (Some(entered), Some(release)) = (after_entered, after_release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(true)
+        })
+    }
     fn read_session_model(
         &self,
         _key: &crate::api::SessionKey,
@@ -5300,6 +5848,7 @@ impl CoreBackend for BarrierBackend {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let entered = self.read_model_entered.clone();
         let release = self.read_model_release.clone();
+        let offline = self.catalog_offline;
         let result = self
             .session_models
             .lock()
@@ -5307,6 +5856,9 @@ impl CoreBackend for BarrierBackend {
             .pop_front()
             .unwrap_or(Err(crate::api::CoreError::Unsupported));
         Box::pin(async move {
+            if offline {
+                return Err(crate::api::CoreError::HostOffline);
+            }
             // Hold only the first read so a test can order an in-flight passive
             // read against the selection's read-back.
             if call == 0 {
@@ -8141,4 +8693,881 @@ async fn a_late_cloud_directory_cannot_cross_into_another_accounts_pending_sign_
         cloud.directory.is_empty(),
         "a directory read from account A must not populate account B's pending sign-out review"
     );
+}
+
+fn cached_session_summary(session_id: &str, agent_id: &str) -> crate::api::SessionSummary {
+    let mut summary = crate::api::SessionSummary::from(whalerein_proto::SessionSummary {
+        session_id: session_id.to_owned(),
+        title: session_id.to_owned(),
+        ..Default::default()
+    });
+    summary.instance_id = agent_id.to_owned();
+    summary
+}
+
+fn cached_provider_catalog(provider: &str) -> crate::api::ModelCatalog {
+    crate::api::ModelCatalog {
+        default_selection: None,
+        groups: vec![crate::api::ModelProvider {
+            id: provider.to_owned(),
+            name: provider.to_owned(),
+            models: Vec::new(),
+        }],
+        failures: Vec::new(),
+        effect_scope: "session".into(),
+        complete: true,
+    }
+}
+
+fn seed_backend_agent_mapping(
+    backend: &BarrierBackend,
+    host_id: &str,
+    session_id: &str,
+    agent_id: &str,
+) {
+    backend
+        .cached_session_agents
+        .lock()
+        .expect("cached session agents")
+        .insert(
+            (host_id.to_owned(), session_id.to_owned()),
+            agent_id.to_owned(),
+        );
+}
+
+fn seed_backend_model_catalog(
+    backend: &BarrierBackend,
+    host_id: &str,
+    agent_id: &str,
+    provider: &str,
+) {
+    backend
+        .cached_model_catalogs
+        .lock()
+        .expect("cached model catalogs")
+        .insert(
+            (host_id.to_owned(), agent_id.to_owned()),
+            cached_provider_catalog(provider),
+        );
+}
+
+fn open_active_session(controller: &AppController, session: &SessionRef) {
+    controller.shared.update(|state| {
+        state.conversation.open(session);
+        state
+            .session_management
+            .set_scope(&session.host_id, Some(&session.session_id));
+    });
+}
+
+#[tokio::test]
+async fn offline_cached_list_open_hydrates_cached_catalog_without_live_host() {
+    let mut backend = BarrierBackend::new();
+    backend.cached_session_rows = Some(vec![cached_session_summary("session-cached", "agent-a")]);
+    backend.session_page_offline = true;
+    backend.catalog_offline = true;
+    seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-provider");
+    // Deliberately leave cached_session_agents empty: the memo must be fed
+    // from the cached session-list rows, as a read-only/scenario backend would.
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+
+    let error = controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-1".into(),
+        })
+        .await
+        .expect_err("offline page load must fail after painting cached rows");
+    assert_eq!(error.code, ErrorCode::HostOffline);
+    assert!(all(&controller)
+        .session_list
+        .rows
+        .iter()
+        .any(|row| row.session_id == "session-cached"));
+
+    let session = SessionRef::new("host-1", "session-cached");
+    open_active_session(&controller, &session);
+    assert!(all(&controller).session_management.catalog.is_none());
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await;
+
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-provider"),
+        "the cached-list Agent memo must let seed_agent_catalog apply to the active scope"
+    );
+    assert_eq!(management.catalog_status, LoadStatus::Ready);
+}
+
+#[tokio::test]
+async fn deep_link_cold_start_hydrates_cached_catalog_from_persisted_agent_mapping() {
+    let mut backend = BarrierBackend::new();
+    backend.catalog_offline = true;
+    seed_backend_agent_mapping(&backend, "host-1", "session-deep", "agent-a");
+    seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-provider");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+    let session = SessionRef::new("host-1", "session-deep");
+    open_active_session(&controller, &session);
+    assert!(
+        all(&controller).session_management.catalog.is_none(),
+        "a cold deep link has no session list to populate the memo"
+    );
+
+    // The live Host is unavailable; the authoritative persisted mapping must
+    // still resolve the Agent so the per-Agent cached catalog is seeded.
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: session.clone(),
+        })
+        .await;
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-provider")
+    );
+}
+
+#[tokio::test]
+async fn agent_reassignment_uses_new_mapping_and_does_not_serve_old_catalog() {
+    let mut backend = BarrierBackend::new();
+    backend.catalog_offline = true;
+    seed_backend_agent_mapping(&backend, "host-1", "session-reassigned", "agent-a");
+    seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-a");
+    seed_backend_model_catalog(&backend, "host-1", "agent-b", "cached-b");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-reassigned");
+    open_active_session(&controller, &session);
+
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await;
+    assert_eq!(
+        all(&controller)
+            .session_management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-a")
+    );
+
+    // The session is reassigned to Agent B while the in-memory memo still says
+    // A. The persisted cache mapping must win and the stale A catalog dropped.
+    seed_backend_agent_mapping(&backend, "host-1", "session-reassigned", "agent-b");
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await;
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-b"),
+        "the new Agent mapping must replace the stale session catalog"
+    );
+    assert_eq!(management.catalog_status, LoadStatus::Ready);
+}
+
+#[tokio::test]
+async fn same_agent_sessions_share_the_cached_catalog() {
+    let mut backend = BarrierBackend::new();
+    backend.catalog_offline = true;
+    seed_backend_agent_mapping(&backend, "host-1", "session-one", "agent-a");
+    seed_backend_agent_mapping(&backend, "host-1", "session-two", "agent-a");
+    seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-provider");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+    let one = SessionRef::new("host-1", "session-one");
+    open_active_session(&controller, &one);
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: one.clone(),
+        })
+        .await;
+    assert_eq!(
+        all(&controller)
+            .session_management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-provider")
+    );
+
+    // A second session of the same Agent resolves through its memo and reuses
+    // the same per-Agent catalog rather than inventing a per-session identity.
+    let two = SessionRef::new("host-1", "session-two");
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: two.clone(),
+        })
+        .await;
+    let inspection = all(&controller)
+        .session_management
+        .inspection
+        .expect("inspection for the second session");
+    assert_eq!(
+        inspection
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-provider")
+    );
+    assert_eq!(inspection.catalog_status, LoadStatus::Ready);
+}
+
+#[tokio::test]
+async fn active_load_model_catalog_resolves_agent_for_persistence_without_hydrating() {
+    let backend = BarrierBackend::new();
+    seed_backend_agent_mapping(&backend, "host-1", "session-active", "agent-a");
+    seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-only-provider");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-active");
+    open_active_session(&controller, &session);
+
+    controller
+        .dispatch(AppAction::LoadModelCatalog)
+        .await
+        .expect("active catalog load");
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("openai"),
+        "load_model_catalog keeps its live-only hydration semantics"
+    );
+    let saved = backend
+        .saved_model_catalogs
+        .lock()
+        .expect("saved model catalogs");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, "host-1");
+    assert_eq!(
+        saved[0].1, "agent-a",
+        "the persisted catalog must use the resolved authoritative Agent"
+    );
+    assert_eq!(saved[0].2.groups[0].id, "openai");
+}
+
+#[tokio::test]
+async fn in_flight_agent_reassignment_does_not_poison_the_old_agent_cache() {
+    let mut backend = BarrierBackend::new();
+    seed_backend_agent_mapping(&backend, "host-1", "session-in-flight", "agent-a");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.catalog_entered = Some(Arc::clone(&entered));
+    backend.catalog_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-in-flight");
+    open_active_session(&controller, &session);
+
+    let load = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::LoadModelCatalog).await })
+    };
+    entered.notified().await;
+    // The session is reassigned while the live catalog read is in flight.
+    seed_backend_agent_mapping(&backend, "host-1", "session-in-flight", "agent-b");
+    release.notify_one();
+    load.await
+        .expect("load task")
+        .expect("the live catalog read still completes");
+
+    let saved = backend
+        .saved_model_catalogs
+        .lock()
+        .expect("saved model catalogs");
+    assert!(
+        saved.is_empty(),
+        "a reassignment during the live read must skip persistence under old Agent A"
+    );
+    assert!(backend
+        .cached_model_catalogs
+        .lock()
+        .expect("cached model catalogs")
+        .get(&("host-1".to_owned(), "agent-a".to_owned()))
+        .is_none());
+    let management = all(&controller).session_management;
+    assert!(
+        management.catalog.is_none(),
+        "the invalidated catalog fence must reject the late A result"
+    );
+    assert_eq!(management.catalog_status, LoadStatus::Idle);
+}
+
+#[tokio::test]
+async fn conditional_write_rejection_reresolves_agent_and_invalidates_fence() {
+    let mut backend = BarrierBackend::new();
+    seed_backend_agent_mapping(&backend, "host-1", "session-post-recheck", "agent-a");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.save_catalog_entered = Some(Arc::clone(&entered));
+    backend.save_catalog_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-post-recheck");
+    open_active_session(&controller, &session);
+
+    let load = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::LoadModelCatalog).await })
+    };
+    // The pre-write re-check passed under Agent A; now the atomic save pauses
+    // before checking the mapping itself.
+    entered.notified().await;
+    seed_backend_agent_mapping(&backend, "host-1", "session-post-recheck", "agent-b");
+    release.notify_one();
+    load.await
+        .expect("load task")
+        .expect("the live catalog read still completes");
+
+    assert!(backend
+        .saved_model_catalogs
+        .lock()
+        .expect("saved model catalogs")
+        .is_empty());
+    let management = all(&controller).session_management;
+    assert!(
+        management.catalog.is_none(),
+        "the post-rejection re-resolve must invalidate the old catalog fence"
+    );
+    assert_eq!(management.catalog_status, LoadStatus::Idle);
+    let memo = controller.shared.update(|state| {
+        state
+            .session_management
+            .agent_id_for("host-1", "session-post-recheck")
+    });
+    assert_eq!(
+        memo.as_deref(),
+        Some("agent-b"),
+        "the controller must re-resolve the persisted mapping after the write rejects"
+    );
+}
+
+#[tokio::test]
+async fn authoritative_cache_deletion_prunes_memo_catalog_and_fence() {
+    let mut backend = BarrierBackend::new();
+    backend.cached_agent_lookup_authoritative = true;
+    backend.catalog_offline = true;
+    seed_backend_agent_mapping(&backend, "host-1", "session-pruned", "agent-a");
+    seed_backend_model_catalog(&backend, "host-1", "agent-a", "cached-provider");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-pruned");
+    open_active_session(&controller, &session);
+
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await;
+    assert_eq!(
+        all(&controller)
+            .session_management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("cached-provider")
+    );
+    assert_eq!(
+        controller.shared.update(|state| {
+            state
+                .session_management
+                .agent_id_for("host-1", "session-pruned")
+        }),
+        Some("agent-a".to_owned())
+    );
+
+    // The authoritative cache row/mapping is deleted; details are unavailable
+    // (BarrierBackend's default Unsupported path), so the stale memo must be
+    // pruned instead of keeping the old Agent's mapping and catalog.
+    backend
+        .cached_session_agents
+        .lock()
+        .expect("cached session agents")
+        .remove(&("host-1".to_owned(), "session-pruned".to_owned()));
+    let _ = controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await;
+    let management = all(&controller).session_management;
+    assert!(management.catalog.is_none());
+    assert_eq!(management.catalog_status, LoadStatus::Idle);
+    assert_eq!(
+        controller.shared.update(|state| {
+            state
+                .session_management
+                .agent_id_for("host-1", "session-pruned")
+        }),
+        None
+    );
+    assert_eq!(
+        backend
+            .details_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "an authoritative miss must try GetSession before pruning"
+    );
+    assert!(backend
+        .saved_model_catalogs
+        .lock()
+        .expect("saved model catalogs")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn scenario_backend_keeps_memo_fallback_when_cache_is_not_authoritative() {
+    let (controller, backend) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await
+        .expect("scenario session model");
+    // Scenario has no authoritative cache; the details fallback materialized
+    // the memo, and a second resolution must keep memo/catalog rather than prune.
+    assert_eq!(
+        controller.shared.update(|state| {
+            state
+                .session_management
+                .agent_id_for("host-local", "session-idle")
+        }),
+        Some("agent-1".to_owned())
+    );
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await
+        .expect("scenario session model again");
+    let management = all(&controller).session_management;
+    assert!(management.catalog.is_some());
+    assert_eq!(
+        controller.shared.update(|state| {
+            state
+                .session_management
+                .agent_id_for("host-local", "session-idle")
+        }),
+        Some("agent-1".to_owned())
+    );
+    assert!(matches!(
+        backend
+            .cached_session_agent("host-local", "session-idle")
+            .await,
+        Ok(crate::app_state::backend::CachedAgentLookup::Unsupported)
+    ));
+}
+
+#[tokio::test]
+async fn deep_link_without_cached_mapping_uses_details_to_hydrate_and_persist() {
+    let mut backend = BarrierBackend::new();
+    backend.cached_agent_lookup_authoritative = true;
+    backend.session_details = Some(cached_session_summary("session-no-cache", "agent-b"));
+    seed_backend_model_catalog(&backend, "host-1", "agent-b", "cached-provider");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-no-cache");
+    open_active_session(&controller, &session);
+    assert!(all(&controller).session_management.catalog.is_none());
+
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: session.clone(),
+        })
+        .await
+        .expect("catalog from details fallback");
+
+    let management = all(&controller).session_management;
+    assert_eq!(
+        management
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("openai")
+    );
+    assert_eq!(
+        controller.shared.update(|state| {
+            state
+                .session_management
+                .agent_id_for("host-1", "session-no-cache")
+        }),
+        Some("agent-b".to_owned())
+    );
+    assert_eq!(
+        backend
+            .details_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(
+        backend
+            .cached_catalog_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1,
+        "the per-Agent cached catalog must be hydrated before the live read"
+    );
+    let saved = backend
+        .saved_model_catalogs
+        .lock()
+        .expect("saved model catalogs");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, "host-1");
+    assert_eq!(
+        saved[0].1, "agent-b",
+        "details fallback must persist the catalog under the discovered Agent"
+    );
+    assert_eq!(
+        backend
+            .cached_session_agents
+            .lock()
+            .expect("cached session agents")
+            .get(&("host-1".to_owned(), "session-no-cache".to_owned()))
+            .map(String::as_str),
+        Some("agent-b"),
+        "a details read writes the session→Agent mapping through"
+    );
+}
+
+#[tokio::test]
+async fn successful_write_followed_by_reassignment_invalidates_late_apply() {
+    let mut backend = BarrierBackend::new();
+    seed_backend_agent_mapping(&backend, "host-1", "session-post-write", "agent-a");
+    let after_entered = Arc::new(tokio::sync::Notify::new());
+    let after_release = Arc::new(tokio::sync::Notify::new());
+    backend.save_catalog_after_entered = Some(Arc::clone(&after_entered));
+    backend.save_catalog_after_release = Some(Arc::clone(&after_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host-1", "session-post-write");
+    open_active_session(&controller, &session);
+
+    let load = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::LoadModelCatalog).await })
+    };
+    // The conditional write completed under Agent A and is now paused before
+    // returning to the controller.
+    after_entered.notified().await;
+    seed_backend_agent_mapping(&backend, "host-1", "session-post-write", "agent-b");
+    after_release.notify_one();
+    load.await
+        .expect("load task")
+        .expect("the live catalog read still completes");
+
+    let saved = backend
+        .saved_model_catalogs
+        .lock()
+        .expect("saved model catalogs");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].1, "agent-a",
+        "the atomic write succeeded while Agent A was still mapped"
+    );
+    drop(saved);
+    let management = all(&controller).session_management;
+    assert!(
+        management.catalog.is_none(),
+        "the post-save re-resolve must invalidate the fence after a reassignment"
+    );
+    assert_eq!(management.catalog_status, LoadStatus::Idle);
+    assert_eq!(
+        controller.shared.update(|state| {
+            state
+                .session_management
+                .agent_id_for("host-1", "session-post-write")
+        }),
+        Some("agent-b".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn slow_agent_resolve_does_not_steal_inspection_from_another_session() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cached_agent_lookup_authoritative = true;
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-x".to_owned()),
+            cached_session_summary("session-x", "agent-x"),
+        );
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-z".to_owned()),
+            cached_session_summary("session-z", "agent-z"),
+        );
+    backend.details_entered = Some(Arc::clone(&entered));
+    backend.details_release = Some(Arc::clone(&release));
+    backend.details_block_session = Some("session-x".to_owned());
+    backend
+        .details_block_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // X needs the slow details fallback; Z resolves from its cached mapping.
+    seed_backend_agent_mapping(&backend, "host-1", "session-z", "agent-z");
+    seed_backend_model_catalog(&backend, "host-1", "agent-z", "cached-z");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let x = SessionRef::new("host-1", "session-x");
+    let z = SessionRef::new("host-1", "session-z");
+
+    let load_x = {
+        let controller = controller.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessionModelCatalog { session: x })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("X must reach its slow GetSession resolver");
+
+    // While X is stuck resolving, Z takes over inspection with its details and
+    // catalog. The old pre-fix code bound X's target only after the resolver, so
+    // X's late continuation would overwrite Z's inspection state.
+    controller
+        .dispatch(AppAction::LoadSessionDetails { session: z.clone() })
+        .await
+        .expect("Z details");
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog { session: z.clone() })
+        .await
+        .expect("Z catalog");
+    let before = all(&controller).session_management;
+    let inspection = before.inspection.clone().expect("Z inspection");
+    assert_eq!(inspection.session, z);
+    assert_eq!(
+        inspection
+            .details
+            .as_ref()
+            .map(|details| details.session_id.as_str()),
+        Some("session-z")
+    );
+    assert_eq!(
+        inspection
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("openai")
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), load_x)
+        .await
+        .expect("X load must finish after release")
+        .expect("X load task")
+        .expect("X catalog load still completes");
+
+    let after = all(&controller).session_management;
+    let inspection = after.inspection.expect("inspection remains bound to Z");
+    assert_eq!(
+        inspection.session, z,
+        "a late X resolve must not move inspection away from Z"
+    );
+    assert_eq!(
+        inspection
+            .details
+            .as_ref()
+            .map(|details| details.session_id.as_str()),
+        Some("session-z"),
+        "Z details must survive X's resolver continuation"
+    );
+    assert_eq!(
+        inspection
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.providers[0].id.as_str()),
+        Some("openai"),
+        "Z catalog must survive X's resolver continuation"
+    );
+}
+
+#[tokio::test]
+async fn slow_agent_resolve_does_not_steal_inspection_session_model_from_another_session() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cached_agent_lookup_authoritative = true;
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-x".to_owned()),
+            cached_session_summary("session-x", "agent-x"),
+        );
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-z".to_owned()),
+            cached_session_summary("session-z", "agent-z"),
+        );
+    backend.details_entered = Some(Arc::clone(&entered));
+    backend.details_release = Some(Arc::clone(&release));
+    backend.details_block_session = Some("session-x".to_owned());
+    backend
+        .details_block_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend
+        .session_models
+        .lock()
+        .expect("session models")
+        .push_back(Ok(crate::api::SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: None,
+            default_is_fallback: false,
+            next: None,
+            pending_known: true,
+        }));
+    seed_backend_agent_mapping(&backend, "host-1", "session-z", "agent-z");
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+    let x = SessionRef::new("host-1", "session-x");
+    let z = SessionRef::new("host-1", "session-z");
+
+    let load_x = {
+        let controller = controller.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessionModel { session: x })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("X must reach its slow GetSession resolver");
+
+    controller
+        .dispatch(AppAction::LoadSessionDetails { session: z.clone() })
+        .await
+        .expect("Z details");
+    controller
+        .dispatch(AppAction::LoadSessionModel { session: z.clone() })
+        .await
+        .expect("Z session model");
+    let before = all(&controller)
+        .session_management
+        .inspection
+        .clone()
+        .expect("Z inspection");
+    assert_eq!(before.session, z);
+    assert!(before.session_model.is_some());
+
+    release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(5), load_x)
+        .await
+        .expect("X load must finish after release")
+        .expect("X load task");
+
+    let inspection = all(&controller)
+        .session_management
+        .inspection
+        .expect("inspection remains bound to Z");
+    assert_eq!(
+        inspection.session, z,
+        "a late X model resolve must not move inspection away from Z"
+    );
+    assert_eq!(
+        inspection
+            .details
+            .as_ref()
+            .map(|details| details.session_id.as_str()),
+        Some("session-z")
+    );
+    assert!(
+        inspection.session_model.is_some(),
+        "Z's session model must survive X's resolver continuation"
+    );
+}
+
+#[tokio::test]
+async fn slow_agent_resolve_cannot_recreate_inspection_for_removed_host() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cached_agent_lookup_authoritative = true;
+    backend
+        .session_details_by_key
+        .lock()
+        .expect("session details")
+        .insert(
+            ("host-1".to_owned(), "session-x".to_owned()),
+            cached_session_summary("session-x", "agent-x"),
+        );
+    backend.details_entered = Some(Arc::clone(&entered));
+    backend.details_release = Some(Arc::clone(&release));
+    backend.details_block_session = Some("session-x".to_owned());
+    backend
+        .details_block_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    let x = SessionRef::new("host-1", "session-x");
+
+    let load_x = {
+        let controller = controller.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessionModelCatalog { session: x })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("X must reach its slow GetSession resolver");
+
+    // An account refresh removed this Cloud-only Host while X was resolving;
+    // the identity token is unchanged, so only the bound fence/target protects
+    // the cleared inspection from being recreated after the await.
+    controller
+        .shared
+        .update(|state| state.clear_hosts_from_stores(&["host-1".to_owned()]));
+    assert!(all(&controller).session_management.inspection.is_none());
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), load_x)
+        .await
+        .expect("X load must finish after release")
+        .expect("X load task")
+        .expect("X catalog load still completes");
+
+    let management = all(&controller).session_management;
+    assert!(
+        management.inspection.is_none(),
+        "a late X resolver continuation must not recreate inspection for a removed Host"
+    );
+    assert!(management.details.is_none());
 }

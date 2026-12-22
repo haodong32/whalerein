@@ -1,5 +1,24 @@
 use super::*;
 
+/// Device-visible catalog state for one Agent, compared before and after a
+/// mutation to decide whether connected clients need a `HostCatalogChanged`.
+///
+/// `last_seen_unix_ms` is deliberately excluded: an inventory refresh moves it
+/// even when nothing else changes, and emitting on that would turn a client's
+/// list-reconcile into a refresh loop.
+#[derive(Debug, PartialEq, Eq)]
+struct CatalogAgentFingerprint {
+    checked: bool,
+    availability: Availability,
+    incarnation: String,
+    label: String,
+    profile: String,
+    store: StoreKind,
+    capabilities: Vec<String>,
+    connected: bool,
+    sessions: Option<SessionList>,
+}
+
 /// Map one adapter attach failure to the Hub error that keeps its definite
 /// class. `Unsupported` and adapter protocol mismatch carry no source detail
 /// and are actionable by the desktop caller; all other attach diagnostics stay
@@ -150,6 +169,51 @@ impl Hub {
         let _ = self.catalog_changes.send(());
     }
 
+    /// Capture the device-visible catalog state for one Agent.
+    ///
+    /// Best-effort by design: the invalidation is a hint, so a failed snapshot
+    /// must never fail an otherwise successful mutation (or turn a completed
+    /// write into an error reply). An unavailable snapshot compares as `None`;
+    /// a failure on only one side still emits the hint.
+    fn catalog_agent_fingerprint(
+        &self,
+        binding: &AuthorityBinding,
+        agent_id: &str,
+    ) -> Option<CatalogAgentFingerprint> {
+        let Ok(row) = self.registry.instance_row(&binding.authority, agent_id) else {
+            return None;
+        };
+        let live = self
+            .registry
+            .live_for_row(&binding.authority, &row)
+            .ok()
+            .flatten();
+        let mut capabilities = row
+            .capabilities
+            .iter()
+            .map(|kind| kind.wire_code().to_string())
+            .collect::<Vec<_>>();
+        if let Some(attached) = live.as_ref() {
+            capabilities.extend(attached.features.names().into_iter().map(str::to_string));
+        }
+        let sessions = if row.checked {
+            self.session_list_for(binding, agent_id).ok()
+        } else {
+            None
+        };
+        Some(CatalogAgentFingerprint {
+            checked: row.checked,
+            availability: row.availability,
+            incarnation: row.incarnation,
+            label: row.label,
+            profile: row.profile,
+            store: row.store,
+            capabilities,
+            connected: live.is_some(),
+            sessions,
+        })
+    }
+
     /// The active authority, if configured.
     pub fn authority(&self) -> Option<AuthorityBinding> {
         self.authority.current()
@@ -297,9 +361,17 @@ impl Hub {
         if self.authority.require()?.authority != binding.authority {
             return Err(HubError::StaleTarget);
         }
-        let previous = self
-            .agent_for_source(source)
-            .and_then(|agent| self.attach_state(&agent));
+        let previous_agent = self.agent_for_source(source);
+        let previous = previous_agent
+            .as_deref()
+            .and_then(|agent| self.attach_state(agent));
+        // Compare the whole device-visible identity, not only availability: a
+        // fresh incarnation replacing a live one keeps `Online` while its
+        // public instance id and session set change.
+        let previous_catalog = match previous_agent.as_deref() {
+            Some(agent) => self.catalog_agent_fingerprint(&binding, agent),
+            None => None,
+        };
         let registered = self
             .registry
             .register(
@@ -315,7 +387,7 @@ impl Hub {
         {
             let _ = self.agent_changes.send(registered.public_id.clone());
         }
-        if previous != Some(registered.availability) {
+        if previous_catalog != self.catalog_agent_fingerprint(&binding, &registered.public_id) {
             self.notify_catalog_changed();
         }
         Ok(registered)
@@ -352,9 +424,14 @@ impl Hub {
     pub async fn resolve_agent_conflict(&self, agent_id: &str) -> HubResult<()> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
+        let before = self.catalog_agent_fingerprint(&binding, agent_id);
         self.registry
             .resolve_conflict(&binding.authority, agent_id)
-            .await
+            .await?;
+        if before != self.catalog_agent_fingerprint(&binding, agent_id) {
+            self.notify_catalog_changed();
+        }
+        Ok(())
     }
 
     pub fn has_source_incarnation(&self, agent_id: &str, source: &DiscoveredSource) -> bool {
@@ -425,8 +502,16 @@ impl Hub {
     pub fn set_checked(&self, instance: &str, checked: bool) -> HubResult<VisibilityGeneration> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
-        self.registry
-            .set_checked(&binding.authority, instance, checked)
+        let before = self.catalog_agent_fingerprint(&binding, instance);
+        let generation = self
+            .registry
+            .set_checked(&binding.authority, instance, checked)?;
+        // Sharing changes catalog membership and, when disabled, retires every
+        // active session immediately; devices must learn both.
+        if before != self.catalog_agent_fingerprint(&binding, instance) {
+            self.notify_catalog_changed();
+        }
+        Ok(generation)
     }
 
     /// Grant or withdraw wider-store consent for this authority.
@@ -723,7 +808,7 @@ impl Hub {
             .await
             .map_err(attachment_read_error)?;
         let handle = random_hex(16);
-        self.store.insert_attachment(
+        if let Err(error) = self.store.insert_attachment(
             binding.authority.as_str(),
             &handle,
             &grant.grant_id,
@@ -732,7 +817,16 @@ impl Hub {
             &session.public_id,
             &opened.native_handle,
             instance.visibility_generation,
-        )?;
+        ) {
+            // The adapter handle is already open. A failed registration leaves
+            // no row the reaper or the caller could close, so release the
+            // native handle here instead of leaking it until adapter restart.
+            let _ = attached
+                .connection
+                .close_attachment(&opened.native_handle, true)
+                .await;
+            return Err(error.into());
+        }
         Ok(AttachmentOpen {
             handle,
             media_type: opened.media_type,
@@ -937,8 +1031,9 @@ impl Hub {
     /// captured before an uncheck or recheck is ignored.
     pub async fn refresh_inventory(&self, instance: &str) -> HubResult<InventoryRefresh> {
         let max_pages = self.isolation.config().max_inventory_pages;
-        self.refresh_inventory_pages(instance, max_pages, false)
+        self.refresh_inventory_pages(instance, max_pages, false, true)
             .await
+            .map(|(refresh, _)| refresh)
     }
 
     /// Fetch only the first inventory page of one checked instance.
@@ -950,21 +1045,9 @@ impl Hub {
         &self,
         instance: &str,
     ) -> HubResult<InventoryRefresh> {
-        let refresh = self.refresh_inventory_pages(instance, 1, true).await?;
-        if refresh.reason == "partial" {
-            // One live page proves the Agent is reachable even though its
-            // membership is not complete yet. Keeping it `Stale` would hide
-            // running/confirmation state from the cold page while the backfill
-            // runs, contradicting the active-first page we just served.
-            let binding = self.authority.require()?;
-            let row = self.registry.instance_row(&binding.authority, instance)?;
-            self.store.set_inventory_state(
-                binding.authority.as_str(),
-                &row,
-                Availability::Online,
-            )?;
-        }
-        Ok(refresh)
+        self.refresh_inventory_pages(instance, 1, true, true)
+            .await
+            .map(|(refresh, _)| refresh)
     }
 
     /// Reconcile first-page inventory for all checked live instances and emit
@@ -1001,11 +1084,19 @@ impl Hub {
                 continue;
             }
             let before = session_catalog_digest(&self.store, authority, &row.registration);
-            if self
-                .refresh_inventory_first_page(&row.public_id)
+            // The outer detector owns the single catalog notification for this
+            // reconciliation tick. Suppress the refresh path's own P-14
+            // invalidation and OR its broader device-visible delta into the
+            // result, so one state change cannot enqueue two notifications and
+            // fields the session digest does not cover (for example cwd or
+            // visibility changes) are still reconciled.
+            if let Ok((_, visible_changed)) = self
+                .refresh_inventory_pages(&row.public_id, 1, true, false)
                 .await
-                .is_ok()
             {
+                if visible_changed {
+                    changed = true;
+                }
                 let after = session_catalog_digest(&self.store, authority, &row.registration);
                 if before != after {
                     changed = true;
@@ -1030,7 +1121,8 @@ impl Hub {
         instance: &str,
         max_pages: usize,
         insert_first_page: bool,
-    ) -> HubResult<InventoryRefresh> {
+        notify_catalog: bool,
+    ) -> HubResult<(InventoryRefresh, bool)> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let row = self.registry.instance_row(&binding.authority, instance)?;
@@ -1080,6 +1172,13 @@ impl Hub {
                 crate::types::Completeness::Partial
             },
         };
+        // Compare the device-visible projection before and after, not the raw
+        // page result: a steady-state refresh re-applies the same membership
+        // and timestamp, and emitting on that would make a client's reconcile
+        // drive another refresh forever. A quiet reconciler refresh still
+        // returns this delta for the outer detector to use, but does not notify
+        // on its own.
+        let before = self.session_list_for(&binding, instance).ok();
         let apply = if insert_first_page && !complete {
             self.inventory
                 .apply_first_page(binding.authority.as_str(), &row, generation, &page)?
@@ -1087,20 +1186,28 @@ impl Hub {
             self.inventory
                 .apply_page(binding.authority.as_str(), &row, generation, &page)?
         };
-        let observed = if apply.replaced {
-            Availability::Online
-        } else {
-            Availability::Stale
-        };
+        // Compute availability once and write it once. A complete replacement,
+        // or an actually-applied cold first page, proves Online; a rejected
+        // page stays Stale and must never promote. The store write still fences
+        // on the applied generation, incarnation and checked=1, so an uncheck
+        // or recheck in flight cannot be promoted from a stale page.
+        let observed = apply.observed_availability(insert_first_page && !complete);
         self.store
             .set_inventory_state(binding.authority.as_str(), &row, observed)?;
-        Ok(InventoryRefresh {
-            instance: instance.to_string(),
-            replaced_membership: apply.replaced,
-            complete: complete && apply.replaced,
-            pages,
-            reason: apply.reason.to_string(),
-        })
+        let visible_changed = before != self.session_list_for(&binding, instance).ok();
+        if notify_catalog && visible_changed {
+            self.notify_catalog_changed();
+        }
+        Ok((
+            InventoryRefresh {
+                instance: instance.to_string(),
+                replaced_membership: apply.replaced,
+                complete: complete && apply.replaced,
+                pages,
+                reason: apply.reason.to_string(),
+            },
+            visible_changed,
+        ))
     }
 
     /// Schedule one debounced background inventory refresh per instance.

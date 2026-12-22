@@ -46,11 +46,26 @@ struct Channel {
     device: String,
     grant_id: String,
     secure: Arc<SecureChannel>,
+    /// The client advertised `ChannelHello.catalog_changed_events`, so it can
+    /// decode the additive `HostCatalogChanged` payload. Older clients reject
+    /// an event whose payload carries only that field, so they must never
+    /// receive one.
+    catalog_changed_events: bool,
     opened_at_unix_ms: i64,
     last_used_unix_ms: i64,
     last_activity_unix_ms: i64,
     state: ChannelState,
     session: Option<(String, String)>,
+}
+
+/// One channel installation request: the authenticated identity bound at
+/// `FINISH` plus the client capabilities captured from `ChannelHello`.
+pub(crate) struct ChannelInstall {
+    pub channel_id: String,
+    pub device: String,
+    pub grant_id: String,
+    pub secure: Arc<SecureChannel>,
+    pub catalog_changed_events: bool,
 }
 
 struct Watch {
@@ -106,25 +121,33 @@ impl ChannelRegistry {
         Self::default()
     }
 
-    /// Return the most recently active Noise channel for each connected Device.
-    pub(crate) fn latest_device_channels(&self) -> Vec<(String, Arc<SecureChannel>)> {
+    /// Return every catalog-capable Noise channel currently connected.
+    ///
+    /// Multiple channels for one Device can coexist (for example an active
+    /// watch channel and a separate command connection), and each connection
+    /// only observes frames sealed for its own channel, so the broadcast goes
+    /// to all of them. A Device that did not advertise
+    /// `catalog_changed_events` in its `ChannelHello` is omitted; the Hub must
+    /// not send it a payload variant its reader treats as a fatal malformed
+    /// event.
+    pub(crate) fn catalog_event_channels(&self) -> Vec<(String, Arc<SecureChannel>)> {
         let state = self.lock();
-        let mut latest: HashMap<&str, (i64, Arc<SecureChannel>)> = HashMap::new();
-        for channel in state.channels.values() {
-            let replace = latest
-                .get(channel.device.as_str())
-                .is_none_or(|(ts, _)| channel.last_activity_unix_ms >= *ts);
-            if replace {
-                latest.insert(
-                    channel.device.as_str(),
-                    (channel.last_activity_unix_ms, Arc::clone(&channel.secure)),
-                );
-            }
-        }
-        latest
-            .into_iter()
-            .map(|(device, (_, secure))| (device.to_owned(), secure))
+        state
+            .channels
+            .values()
+            .filter(|channel| channel.catalog_changed_events)
+            .map(|channel| (channel.device.clone(), Arc::clone(&channel.secure)))
             .collect()
+    }
+
+    /// Whether at least one authenticated Device channel is currently connected.
+    ///
+    /// The catalog reconciler uses this liveness gate so an idle Host performs
+    /// no local polling, while still reconciling for older clients that did not
+    /// advertise catalog events. Catalog notification fan-out remains gated
+    /// separately by [`Self::catalog_event_channels`].
+    pub(crate) fn has_connected_device_channel(&self) -> bool {
+        !self.lock().channels.is_empty()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -139,15 +162,8 @@ impl ChannelRegistry {
     /// same Device are reclaimed only while idle: a sibling with a live watch
     /// keeps its own connection, so a send and an observation can coexist.
     #[cfg(test)]
-    pub(crate) fn install(
-        &self,
-        channel_id: &str,
-        device: &str,
-        grant_id: String,
-        secure: Arc<SecureChannel>,
-        now: i64,
-    ) -> Result<(), RegistryError> {
-        self.install_inner(channel_id, device, grant_id, secure, now, None)
+    pub(crate) fn install(&self, install: ChannelInstall, now: i64) -> Result<(), RegistryError> {
+        self.install_inner(install, now, None)
     }
 
     /// Install only if the Device has not gone offline since the handshake
@@ -155,32 +171,28 @@ impl ChannelRegistry {
     /// transition cannot slide between the check and the insert.
     pub(crate) fn install_fenced(
         &self,
-        channel_id: &str,
-        device: &str,
-        grant_id: String,
-        secure: Arc<SecureChannel>,
+        install: ChannelInstall,
         now: i64,
         offline_epoch: u64,
     ) -> Result<(), RegistryError> {
-        self.install_inner(
-            channel_id,
-            device,
-            grant_id,
-            secure,
-            now,
-            Some(offline_epoch),
-        )
+        self.install_inner(install, now, Some(offline_epoch))
     }
 
     fn install_inner(
         &self,
-        channel_id: &str,
-        device: &str,
-        grant_id: String,
-        secure: Arc<SecureChannel>,
+        install: ChannelInstall,
         now: i64,
         expected_offline_epoch: Option<u64>,
     ) -> Result<(), RegistryError> {
+        let ChannelInstall {
+            channel_id,
+            device,
+            grant_id,
+            secure,
+            catalog_changed_events,
+        } = install;
+        let channel_id = channel_id.as_str();
+        let device = device.as_str();
         let mut state = self.lock();
         if expected_offline_epoch.is_some_and(|expected| {
             state.offline_epochs.get(device).copied().unwrap_or(0) != expected
@@ -218,6 +230,7 @@ impl ChannelRegistry {
                 device: device.to_string(),
                 grant_id,
                 secure,
+                catalog_changed_events,
                 opened_at_unix_ms: now,
                 last_used_unix_ms: now,
                 last_activity_unix_ms: now,
@@ -826,7 +839,16 @@ mod tests {
 
     fn install(registry: &ChannelRegistry, id: &str, device: &str, now: i64) {
         registry
-            .install(id, device, format!("grant-{id}"), channel(id), now)
+            .install(
+                ChannelInstall {
+                    channel_id: id.to_string(),
+                    device: device.to_string(),
+                    grant_id: format!("grant-{id}"),
+                    secure: channel(id),
+                    catalog_changed_events: true,
+                },
+                now,
+            )
             .unwrap();
     }
 
@@ -864,6 +886,16 @@ mod tests {
         assert!(registry.has_channel("a"));
         assert!(registry.has_channel("b"));
         assert_eq!(registry.channel_count(), 2);
+    }
+
+    #[test]
+    fn connected_device_channel_predicate_tracks_any_channel() {
+        let registry = ChannelRegistry::new();
+        assert!(!registry.has_connected_device_channel());
+        install(&registry, "a", "phone", 1);
+        assert!(registry.has_connected_device_channel());
+        install(&registry, "b", "tablet", 1);
+        assert!(registry.has_connected_device_channel());
     }
 
     #[test]

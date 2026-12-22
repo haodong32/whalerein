@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"log/slog"
@@ -27,6 +29,8 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
+	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
 )
 
 func freePort(t *testing.T) int {
@@ -470,5 +474,122 @@ func TestAuthorityPublicKeyAcceptsEmptyAndConfiguredTrust(t *testing.T) {
 	key := make([]byte, 32)
 	if got := authorityPublicKey(external.Trust{Keys: []external.VerificationKey{{PublicKey: key}}}); len(got) != 32 {
 		t.Fatalf("configured trust key = %x", got)
+	}
+}
+
+type processReadyControl struct {
+	err   error
+	calls int
+}
+
+func (c *processReadyControl) Attach(context.Context, *whalereinv1.HostRouteAttach) error {
+	c.calls++
+	return c.err
+}
+func (c *processReadyControl) Close(context.Context, *whalereinv1.HostRouteClose) error { return nil }
+func (c *processReadyControl) Inventory(context.Context, string, string, []*whalereinv1.HostRoute) (*whalereinv1.NodeInventoryAck, error) {
+	return &whalereinv1.NodeInventoryAck{}, nil
+}
+func (c *processReadyControl) Register(context.Context) error { return nil }
+
+type processReadyEnrollment struct {
+	enrollment store.ExternalEnrollment
+}
+
+func (e processReadyEnrollment) Enrollment(context.Context, string) (store.ExternalEnrollment, error) {
+	return e.enrollment, nil
+}
+
+// managedReadyProof builds a real signed HostReady for a managed Host enrolled
+// on node-a/inc-1 so processHostReady exercises the real route attach gate.
+func managedReadyProof(t *testing.T, hostID string, now time.Time) (*whalereinv1.HostReady, store.ExternalEnrollment) {
+	t.Helper()
+	signing, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noise := testfixture.PQKey(signing)
+	const service, environment, challenge = "svc", "env", "challenge"
+	const generation = uint64(3)
+	summary := routeproof.Summary{
+		AuthorityID: "authority", DisplayName: "Process ready test",
+		AgentCount: 1, ConnectedClients: 0, AtUnixMs: now.UnixMilli(),
+	}
+	message := []byte(routeproof.Canonical(service, environment, hostID, "node-a", "inc-1",
+		challenge, generation, noise, now, summary))
+	signature := testfixture.Sign(private, message)
+	ready := &whalereinv1.HostReady{
+		AuthorityId: summary.AuthorityID, DisplayName: summary.DisplayName,
+		AgentCount: summary.AgentCount, ConnectedClients: summary.ConnectedClients,
+		SummaryAtUnixMs: summary.AtUnixMs, HostId: hostID,
+		RouteGeneration: generation, RouteChallenge: challenge,
+		RouteSignedAtUnixMs: now.UnixMilli(),
+		RouteSignature:      signature[:ed25519.SignatureSize],
+		RoutePqSignature:    signature[ed25519.SignatureSize:],
+		RouteService:        service, RouteEnvironment: environment,
+		IdentityEd25519PublicKey: signing,
+		IdentityPqPublicKey:      noise,
+	}
+	enrollment := store.ExternalEnrollment{
+		HostID: hostID, WorkspaceID: "workspace", State: "enrollment_ready",
+		HostSigningPublicKey: signing, HostPqPublicKey: noise,
+	}
+	return ready, enrollment
+}
+
+func TestProcessHostReadyFailedAttachDoesNotAdvanceEnrollment(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	ready, enrollment := managedReadyProof(t, "host-process-ready", now)
+	control := &processReadyControl{err: route.ErrRouteAttachRefused}
+	routes := &route.Service{
+		Enrollments: processReadyEnrollment{enrollment: enrollment},
+		Control:     control, NodeID: "node-a", Incarnation: "inc-1",
+		Now: func() time.Time { return now },
+	}
+	replay := func(context.Context, string) error { return nil }
+	enrolled := false
+	handleEnrollment := func(context.Context, string) error {
+		enrolled = true
+		return nil
+	}
+
+	// A terminal refusal must return the route error without advancing the
+	// enrollment (or queueing a retry).
+	err := processHostReady(ctx, "host-process-ready", ready, routes, nil, replay, handleEnrollment, nil)
+	if !errors.Is(err, route.ErrRouteAttachRefused) || enrolled || routes.PendingCount() != 0 {
+		t.Fatalf("terminal refusal = err=%v enrolled=%v pending=%d", err, enrolled, routes.PendingCount())
+	}
+
+	// A queued transient failure also must not advance enrollment; the retry
+	// success path (Reconcile + OnAttached) owns deferred readiness.
+	control.err = errors.New("route control unavailable")
+	err = processHostReady(ctx, "host-process-ready", ready, routes, nil, replay, handleEnrollment, nil)
+	if err == nil || enrolled || routes.PendingCount() != 1 {
+		t.Fatalf("queued attach = err=%v enrolled=%v pending=%d", err, enrolled, routes.PendingCount())
+	}
+
+	// The next real attach succeeds and advances readiness.
+	control.err = nil
+	if err := processHostReady(ctx, "host-process-ready", ready, routes, nil, replay, handleEnrollment, nil); err != nil || !enrolled || routes.PendingCount() != 0 {
+		t.Fatalf("successful attach = err=%v enrolled=%v pending=%d", err, enrolled, routes.PendingCount())
+	}
+
+	// A duplicate attach refused for the already-open route still must not
+	// advance a pending enrollment; terminal refusal wins.
+	enrolled = false
+	control.err = route.ErrRouteAttachRefused
+	err = processHostReady(ctx, "host-process-ready", ready, routes, nil, replay, handleEnrollment, nil)
+	if !errors.Is(err, route.ErrRouteAttachRefused) || enrolled {
+		t.Fatalf("refusal after open route = err=%v enrolled=%v", err, enrolled)
+	}
+
+	// A transient duplicate push for an exact route generation that is already
+	// open satisfies readiness (the queued retry still reconciles the push).
+	enrolled = false
+	control.err = errors.New("route control unavailable")
+	err = processHostReady(ctx, "host-process-ready", ready, routes, nil, replay, handleEnrollment, nil)
+	if err != nil || !enrolled {
+		t.Fatalf("already-open route = err=%v enrolled=%v", err, enrolled)
 	}
 }

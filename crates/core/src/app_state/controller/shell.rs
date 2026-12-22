@@ -165,9 +165,7 @@ impl AppController {
                             catalog_rx = None;
                             continue;
                         };
-                        let seen = last_catalog_version.entry(host_id.clone()).or_insert(0);
-                        if version > *seen {
-                            *seen = version;
+                        if note_catalog_version(&mut last_catalog_version, &host_id, version) {
                             let is_active_host = {
                                 let state = shared.state.lock().expect("app state");
                                 state.session_list.host_id() == host_id
@@ -913,5 +911,46 @@ impl AppController {
         self.shared.update(|state| {
             state.mutate_cloud(|cloud| cloud.fail(scope, error));
         });
+    }
+}
+
+/// Apply the Host catalog-version contract: a reconcile is scheduled only when
+/// the version advances past the last seen value for that Host. Repeated or
+/// regressed versions are ignored.
+fn note_catalog_version(
+    seen: &mut std::collections::HashMap<String, u64>,
+    host_id: &str,
+    version: u64,
+) -> bool {
+    let last = seen.entry(host_id.to_owned()).or_insert(0);
+    if version > *last {
+        *last = version;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note_catalog_version;
+
+    #[test]
+    fn catalog_versions_only_advance() {
+        let mut seen = std::collections::HashMap::new();
+        assert!(note_catalog_version(&mut seen, "host", 5));
+        assert!(
+            !note_catalog_version(&mut seen, "host", 5),
+            "repeated version"
+        );
+        assert!(
+            !note_catalog_version(&mut seen, "host", 4),
+            "regressed version"
+        );
+        assert!(note_catalog_version(&mut seen, "host", 6));
+        assert!(
+            note_catalog_version(&mut seen, "other", 1),
+            "versions are tracked per Host"
+        );
     }
 }

@@ -335,9 +335,15 @@ func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 			connSeq: sample.ConnSeq, seenAt: now,
 		}
 		m.refs[sample.Reference] = state
-	} else if sample.ConnSeq <= state.connSeq {
-		// A repeated flush is idempotent; a lower sequence is a producer-side
-		// reset and starts a new baseline without charging a negative delta.
+	} else if sample.ConnSeq < state.connSeq ||
+		(sample.ConnSeq == state.connSeq && sample.InBytes <= state.in && sample.OutBytes <= state.out) {
+		// A lower sequence is a producer-side reset. A constant sequence is
+		// the WebSocket transport's contract: one reference names one
+		// connection and every drain of that connection carries the same
+		// sequence, so an equal-sequence reading whose counters did not grow is
+		// a repeated flush (or a reset) and starts a new baseline without
+		// charging a negative delta. An equal sequence with growing cumulative
+		// counters is normal progress and falls through to the delta below.
 		state.connSeq = sample.ConnSeq
 		state.in = sample.InBytes
 		state.out = sample.OutBytes

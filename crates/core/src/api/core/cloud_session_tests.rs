@@ -277,7 +277,7 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         Arc::new(move |request| {
             if header_flag.load(std::sync::atomic::Ordering::Relaxed)
                 && request.method == "GET"
-                && request.path == "/v1/hosts"
+                && (request.path == "/v1/hosts" || request.path.starts_with("/v1/hosts?"))
             {
                 vec![("X-Whalerein-Hosts-Truncated".to_owned(), "true".to_owned())]
             } else {
@@ -885,7 +885,7 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
         Arc::new(move |request| {
             if header_flag.load(std::sync::atomic::Ordering::Relaxed)
                 && request.method == "GET"
-                && request.path == "/v1/hosts"
+                && (request.path == "/v1/hosts" || request.path.starts_with("/v1/hosts?"))
             {
                 vec![("X-Whalerein-Hosts-Truncated".to_owned(), "true".to_owned())]
             } else {

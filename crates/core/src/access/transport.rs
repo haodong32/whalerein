@@ -210,6 +210,9 @@ impl TransportBudget {
             receive: Some(self.advertisement(1)?),
             grant_id: String::new(),
             routing_version: crate::runtime::ROUTING_VERSION,
+            // Validate the budget against the real new-client hello, which
+            // advertises the catalog event capability.
+            catalog_changed_events: true,
         };
         let ready = ChannelReady {
             host_id: "host".into(),

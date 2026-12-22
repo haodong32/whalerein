@@ -3,8 +3,9 @@
 //! The Host opens one ordered connection and no listener. Access delivers
 //! `HostRequest` frames on `host/{host}/request`; this loop routes them and
 //! publishes `HostResult` / `HostEvent` frames on the result and event
-//! channels. Connection loss is retried with backoff; channel state is cleared
-//! so a replacement connection can never revive an old observation.
+//! channels. Connection loss is retried with bounded exponential backoff;
+//! channel state is cleared so a replacement connection can never revive an
+//! old observation.
 //!
 //! The wire format is shared with Access (`services/access/internal/ws`). This
 //! module owns the Host half of that envelope and never inspects an encrypted
@@ -39,8 +40,16 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// RFC 6455 Ping cadence and idle timeout for half-open TCP detection.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Outbound reliable publishes are retried this many times before the
-/// connection is recycled (Access re-publishes rows without a result).
+/// First reconnect delay and the cap for exponential backoff (matching the
+/// Access close-code requirement to reconnect with backoff for 429/4408/4410).
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// A connection that stayed up this long is healthy, so a later loss restarts
+/// backoff at the initial delay instead of inheriting flapping delays.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// An unacknowledged reliable publish waits the initial ACK interval plus this
+/// many retry intervals before the connection is recycled (Access re-publishes
+/// rows without a result).
 const MAX_PUBLISH_ATTEMPTS: u32 = 5;
 /// The only defined frame flag: a reliable delivery.
 const FLAG_RELIABLE: u16 = 1;
@@ -50,11 +59,10 @@ const TYPE_PUBLISH: u8 = 3;
 const TYPE_DELIVER: u8 = 4;
 const TYPE_ACK: u8 = 5;
 
-/// Application close codes shared with Access.
-const CLOSE_PERMIT_EXPIRED: u16 = 4401;
-const CLOSE_REAUTH_FAILED: u16 = 4402;
+/// Application close code shared with Access: the Host credential was revoked,
+/// so retrying is futile. Other Access closes (permit expiry, reauth failure,
+/// slow consumer) are transient and reconnect like any other connection loss.
 const CLOSE_REVOKED: u16 = 4403;
-const CLOSE_SLOW_CONSUMER: u16 = 4408;
 
 /// Hard bound on unacknowledged outbound payload bytes. Exceeding it resets
 /// the connection instead of growing memory without limit.
@@ -433,6 +441,7 @@ pub async fn run(
     let permits = Arc::new(Semaphore::new(request_concurrency()));
     let channels = Channels::new(router.host_id());
     let mut reconnecting = false;
+    let mut reconnect_delay = RECONNECT_DELAY;
     // One outage produces one diagnostic, not one per retry attempt.
     let mut reported_connection_failure = false;
     loop {
@@ -446,13 +455,17 @@ pub async fn run(
             router.reset_connection();
         }
         reconnecting = true;
-        let socket = match connect(&config).await {
-            Some(Ok(socket)) => socket,
+        let (socket, connected_at) = match connect(&config).await {
+            Some(Ok(socket)) => (socket, std::time::Instant::now()),
             Some(Err(error)) => return Err(error),
             None => {
-                router.note_cloud_lost();
+                // `log_connection_failure` records the disconnect once; the
+                // previous explicit `note_cloud_lost` here double-counted every
+                // failed reconnect attempt toward the urgent-migration window.
                 log_connection_failure(&router, &mut reported_connection_failure);
-                if shutdown_requested(&mut shutdown).await {
+                let wait = reconnect_delay;
+                reconnect_delay = next_reconnect_delay(reconnect_delay, false);
+                if wait_for_shutdown(&mut shutdown, wait).await {
                     return Ok(());
                 }
                 continue;
@@ -563,6 +576,9 @@ pub async fn run(
                     let mut timed_out = 0usize;
                     pending.retain(|_, entry| {
                         entry.checks += 1;
+                        // `checks` counts completed ACK-wait intervals. Removing
+                        // at `>` leaves the initial interval plus the documented
+                        // retry count before recycling the connection.
                         if entry.checks > MAX_PUBLISH_ATTEMPTS {
                             pending_bytes = pending_bytes.saturating_sub(entry.bytes);
                             timed_out += 1;
@@ -636,11 +652,32 @@ pub async fn run(
                     break;
                 }
                 message = source.next() => {
-                    let Some(Ok(message)) = message else { break };
+                    let Some(Ok(message)) = message else {
+                        // An EOF or socket error is a lost connection even
+                        // without a Close frame; record it before reconnecting.
+                        log_connection_failure(&router, &mut reported_connection_failure);
+                        break;
+                    };
                     match message {
                         Message::Binary(bytes) => {
                             last_activity = tokio::time::Instant::now();
                             let Ok(frame) = Frame::decode(bytes.as_ref()) else {
+                                logging::warn(
+                                    LogFields::new("transport", "frame_malformed")
+                                        .with_error_code("transport_frame_malformed"),
+                                    "the relay sent a malformed or unknown frame; recycling the connection",
+                                );
+                                router.record_transport_error(
+                                    "transport_frame_malformed",
+                                    "the relay sent a malformed or unknown frame; recycling the connection",
+                                );
+                                // A malformed frame ends this serving connection
+                                // just like a close or EOF: count the disconnect
+                                // and let the idle monitor see the degraded link.
+                                log_connection_failure(
+                                    &router,
+                                    &mut reported_connection_failure,
+                                );
                                 break;
                             };
                             match frame.kind {
@@ -728,20 +765,16 @@ pub async fn run(
                             }
                         }
                         Message::Close(close) => {
-                            if let Some(close) = close {
-                                match u16::from(close.code) {
-                                    CLOSE_REVOKED => return Err(WsError::CredentialRejected),
-                                    CLOSE_PERMIT_EXPIRED | CLOSE_REAUTH_FAILED => {
-                                        log_connection_failure(&router, &mut reported_connection_failure);
-                                        break;
-                                    }
-                                    CLOSE_SLOW_CONSUMER => {
-                                        log_connection_failure(&router, &mut reported_connection_failure);
-                                        break;
-                                    }
-                                    _ => break,
-                                }
+                            if close
+                                .as_ref()
+                                .is_some_and(|close| u16::from(close.code) == CLOSE_REVOKED)
+                            {
+                                return Err(WsError::CredentialRejected);
                             }
+                            // A normal or unspecified close is still a loss of
+                            // the serving connection: degrade and record it so
+                            // urgent idle route checks can react to flapping.
+                            log_connection_failure(&router, &mut reported_connection_failure);
                             break;
                         }
                         Message::Ping(payload) => {
@@ -774,7 +807,16 @@ pub async fn run(
         if graceful_shutdown {
             return Ok(());
         }
-        if shutdown_requested(&mut shutdown).await {
+        // A long-lived connection resets backoff; a flapping or slow-consumer
+        // peer keeps doubling the wait up to the cap.
+        let healthy = connected_at.elapsed() >= STABLE_CONNECTION;
+        let wait = if healthy {
+            RECONNECT_DELAY
+        } else {
+            reconnect_delay
+        };
+        reconnect_delay = next_reconnect_delay(reconnect_delay, healthy);
+        if wait_for_shutdown(&mut shutdown, wait).await {
             return Ok(());
         }
     }
@@ -896,13 +938,21 @@ fn log_ready_publish_failure(router: &HostRouter) {
     );
 }
 
-async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) -> bool {
+fn next_reconnect_delay(current: Duration, healthy: bool) -> Duration {
+    if healthy {
+        RECONNECT_DELAY
+    } else {
+        current.saturating_mul(2).min(MAX_RECONNECT_DELAY)
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
     if *shutdown.borrow() {
         return true;
     }
     tokio::select! {
         changed = shutdown.changed() => changed.is_ok() && *shutdown.borrow(),
-        _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+        _ = tokio::time::sleep(delay) => false,
     }
 }
 
@@ -1304,5 +1354,24 @@ mod config_tests {
                 "accepted {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_to_the_cap_and_resets_for_a_stable_connection() {
+        let mut delay = RECONNECT_DELAY;
+        for expected_secs in [2, 4, 8, 16, 30, 30] {
+            delay = next_reconnect_delay(delay, false);
+            assert_eq!(delay, Duration::from_secs(expected_secs));
+        }
+        assert_eq!(
+            next_reconnect_delay(delay, true),
+            RECONNECT_DELAY,
+            "a long-lived connection must reset backoff"
+        );
+        assert_eq!(
+            next_reconnect_delay(Duration::from_millis(500), false),
+            Duration::from_secs(1),
+            "the first retry must not be shorter than the initial delay"
+        );
     }
 }

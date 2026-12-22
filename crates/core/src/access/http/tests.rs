@@ -26,6 +26,152 @@ async fn regional_host_list_never_treats_explicit_truncation_as_complete() {
     }
 }
 
+fn host_page(host_id: &str) -> whalerein_proto::HostList {
+    whalerein_proto::HostList {
+        hosts: vec![whalerein_proto::HostInfo {
+            host_id: host_id.into(),
+            online: true,
+            protocol_version: 1,
+            fingerprint: "f".into(),
+            ..Default::default()
+        }],
+    }
+}
+
+#[tokio::test]
+async fn host_directory_follows_access_truncation_pages() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let server = MockServer::start_with_headers(
+        Arc::new(move |request| {
+            observed.lock().unwrap().push(request.path.clone());
+            let host_id = if request.path.contains("offset=1") {
+                "host-2"
+            } else {
+                "host-1"
+            };
+            MockResponse::json(200, &host_page(host_id))
+        }),
+        Arc::new(|request| {
+            let truncated = !request.path.contains("offset=1");
+            vec![(
+                "X-Whalerein-Hosts-Truncated".to_owned(),
+                if truncated { "true" } else { "false" }.to_owned(),
+            )]
+        }),
+    )
+    .await;
+    let client = AccessClient::new(server.url(), None).unwrap();
+    let (hosts, complete) = client.inspect_hosts().await.unwrap();
+    assert!(complete, "the second page reported the directory complete");
+    assert_eq!(
+        hosts
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        ["host-1", "host-2"]
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0], "/v1/hosts");
+    assert_eq!(seen[1], "/v1/hosts?offset=1");
+}
+
+#[tokio::test]
+async fn host_directory_refuses_a_truncated_page_that_adds_no_hosts() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let server = MockServer::start_with_headers(
+        Arc::new(move |_request| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            MockResponse::json(200, &host_page("host-1"))
+        }),
+        Arc::new(|_| vec![("X-Whalerein-Hosts-Truncated".to_owned(), "true".to_owned())]),
+    )
+    .await;
+    let client = AccessClient::new(server.url(), None).unwrap();
+    let (hosts, complete) = client.inspect_hosts().await.unwrap();
+    assert!(
+        !complete,
+        "a page repeating only Hosts already seen proves nothing complete"
+    );
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the duplicate page is fetched once and then reported incomplete"
+    );
+
+    let error = client
+        .list_hosts()
+        .await
+        .expect_err("callers must not receive a silently truncated Host directory");
+    assert_eq!(error.kind, AccessErrorKind::Transport);
+}
+
+#[tokio::test]
+async fn host_directory_absent_truncation_header_remains_complete() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let server = MockServer::start(Arc::new(move |_request| {
+        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MockResponse::json(200, &host_page("host-1"))
+    }))
+    .await;
+    let client = AccessClient::new(server.url(), None).unwrap();
+    let (hosts, complete) = client.inspect_hosts().await.unwrap();
+    assert!(
+        complete,
+        "a pre-pagination Access listed the whole directory without the header"
+    );
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the legacy complete listing needs one request"
+    );
+}
+
+#[tokio::test]
+async fn host_directory_malformed_truncation_header_is_paginated() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let server = MockServer::start_with_headers(
+        Arc::new(move |request| {
+            observed.lock().unwrap().push(request.path.clone());
+            let host_id = if request.path.contains("offset=1") {
+                "host-2"
+            } else {
+                "host-1"
+            };
+            MockResponse::json(200, &host_page(host_id))
+        }),
+        Arc::new(|request| {
+            let value = if request.path.contains("offset=1") {
+                "false"
+            } else {
+                "unexpected"
+            };
+            vec![("X-Whalerein-Hosts-Truncated".to_owned(), value.to_owned())]
+        }),
+    )
+    .await;
+    let client = AccessClient::new(server.url(), None).unwrap();
+    let (hosts, complete) = client.inspect_hosts().await.unwrap();
+    assert!(complete, "the second page explicitly completed the listing");
+    assert_eq!(
+        hosts
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        ["host-1", "host-2"]
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "a malformed truncation value must not be trusted as complete"
+    );
+}
+
 #[test]
 fn rejects_invalid_base_urls() {
     for value in [

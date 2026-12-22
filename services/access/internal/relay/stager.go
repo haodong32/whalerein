@@ -355,27 +355,12 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 	if objectMode(object.Backend) != s.mode {
 		return payload.ErrForbidden
 	}
-	// Report the same lifecycle meanings as payload.Check and the relay
-	// object paths: a reservation whose upload is still in flight is not
-	// ready (a retryable conflict), while any object past its expiry has a
-	// permanently ended lifetime and must not be retried as "not ready".
-	// A reserved object that outlived its retention can never be finished, so
-	// it reports the same expired outcome as a ready object that elapsed.
-	switch object.State {
-	case store.PayloadReady:
-		if !object.ExpiresAt.After(s.now()) {
-			return payload.ErrExpired
-		}
-	case store.PayloadReserved:
-		if !object.ExpiresAt.After(s.now()) {
-			return payload.ErrExpired
-		}
-		return payload.ErrNotReady
-	case store.PayloadExpired, store.PayloadDeleted:
-		return payload.ErrExpired
-	default:
-		return payload.ErrNotFound
-	}
+	// A reference is only a lifecycle question for a caller whose identity,
+	// digest and parent scope already match the stored object, so the binding
+	// checks precede the state/expiry decision. payload.Check and the relay
+	// object routes establish scope before reporting expiry or not-ready, and
+	// WIRE classifies a foreign scope as forbidden rather than exposing the
+	// object's lifecycle.
 	if object.Length != int64(reference.GetCiphertextBytes()) ||
 		!bytes.Equal(object.Digest, reference.GetSha256()) ||
 		object.Purpose != purposeName(scope.Purpose) || reference.GetPurpose() != scope.Purpose {
@@ -396,6 +381,27 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 	// RequestID) must not satisfy a request-scoped result reference check.
 	if scope.RequestID != "" && scope.RequestID != object.RequestID {
 		return payload.ErrForbidden
+	}
+	// Report the same lifecycle meanings as payload.Check and the relay
+	// object paths: a reservation whose upload is still in flight is not
+	// ready (a retryable conflict), while any object past its expiry has a
+	// permanently ended lifetime and must not be retried as "not ready".
+	// A reserved object that outlived its retention can never be finished, so
+	// it reports the same expired outcome as a ready object that elapsed.
+	switch object.State {
+	case store.PayloadReady:
+		if !object.ExpiresAt.After(s.now()) {
+			return payload.ErrExpired
+		}
+	case store.PayloadReserved:
+		if !object.ExpiresAt.After(s.now()) {
+			return payload.ErrExpired
+		}
+		return payload.ErrNotReady
+	case store.PayloadExpired, store.PayloadDeleted:
+		return payload.ErrExpired
+	default:
+		return payload.ErrNotFound
 	}
 	if object.GrantGeneration == nil || object.RevocationGeneration == nil || object.DeviceRevocationGeneration == nil {
 		return payload.ErrForbidden

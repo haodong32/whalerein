@@ -421,8 +421,14 @@ fn comparable_websocket_endpoint(value: &str) -> Option<Url> {
 
 /// Join literal path segments onto an already validated origin.
 ///
-/// Every byte outside RFC 3986's unreserved set is percent-encoded so a routing
-/// identifier cannot truncate the request path or decode into a different id.
+/// Every byte outside RFC 3986's unreserved set is percent-encoded so a
+/// separator, `?`, `#` or other special byte inside an identifier cannot
+/// truncate the path or introduce a query/fragment.
+///
+/// Callers must still pass identifiers that are path-safe: a segment that is
+/// exactly `.` or `..` is left as a dot segment and URL resolution removes or
+/// rewrites it. The shared routing rules (`proto/v1/WIRE.md`: `PathSafe`)
+/// reject both values before they reach this helper.
 pub fn encoded_endpoint(base: &str, segments: &[&str]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut endpoint = base.trim_end_matches('/').to_string();

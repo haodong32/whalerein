@@ -160,6 +160,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn completes_out_of_order_and_ignores_unknown_or_duplicate_responses() {
+        let requests = PendingRequests::new(4);
+        let (first_guard, mut first) = requests.register(1u64).unwrap();
+        let (second_guard, mut second) = requests.register(2u64).unwrap();
+
+        // A later response may arrive first; the earlier request stays pending.
+        requests.complete(&2, "second");
+        requests.complete(&99, "unknown");
+        requests.complete(&2, "duplicate");
+        assert_eq!(second.try_recv(), Ok("second"));
+        assert_eq!(
+            first.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+
+        requests.complete(&1, "first");
+        assert_eq!(first.try_recv(), Ok("first"));
+        drop((first_guard, second_guard));
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn a_completed_request_keeps_its_slot_until_the_guard_drops() {
+        let requests = PendingRequests::new(1);
+        let (guard, mut reply) = requests.register(10u64).unwrap();
+        requests.complete(&10, "done");
+        assert_eq!(
+            requests.register(11).err(),
+            Some(RegisterError::Busy),
+            "a delivered response must not release the slot early"
+        );
+        // A duplicate completion after the first one is ignored, even while the
+        // response is still buffered for the caller.
+        requests.complete(&10, "again");
+        drop(guard);
+        assert_eq!(reply.try_recv(), Ok("done"));
+        let (next_guard, mut next) = requests.register(11).unwrap();
+        requests.complete(&11, "next");
+        assert_eq!(next.try_recv(), Ok("next"));
+        drop(next_guard);
+        assert!(requests.is_empty());
+    }
+
     #[tokio::test]
     async fn retains_line_boundaries_and_accepts_exact_limits() {
         let mut bytes = &b"{}\n[]\n"[..];

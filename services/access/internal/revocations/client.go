@@ -76,6 +76,16 @@ type Fence interface {
 	// InvalidateRevocationFreshness clears the proven-current marker without
 	// changing the cursor, so a compaction gap fails closed immediately.
 	InvalidateRevocationFreshness(ctx context.Context) error
+	// AppliedCommandSequences returns the durable command-entry sequences
+	// already applied that remain inside the overlap window starting at
+	// keepFrom. Entries below keepFrom can no longer be re-read and may be
+	// pruned by the implementation.
+	AppliedCommandSequences(ctx context.Context, keepFrom int64) ([]int64, error)
+	// MarkCommandSequence durably records one command entry sequence after its
+	// mutation succeeded and before the cursor advances past it. A crash before
+	// this call replays the command (never skips it); a crash after it skips
+	// only work that already committed.
+	MarkCommandSequence(ctx context.Context, seq int64) error
 }
 
 // Applier closes the live connections of one fenced session. It runs only after
@@ -213,6 +223,19 @@ func (c *Client) Sync(ctx context.Context) error {
 	if readFrom < 0 {
 		readFrom = 0
 	}
+	// Command entries are not safe to replay after the target state advances
+	// (a Host can be re-added and a rotated installation can re-pair inside the
+	// overlap window). Load the durable ledger of command sequences already
+	// applied; re-reads skip those entries, while a late-committing lower
+	// sequence not yet in the ledger is still applied and recorded.
+	appliedCommands := make(map[int64]bool)
+	appliedSequences, err := c.fence.AppliedCommandSequences(ctx, readFrom)
+	if err != nil {
+		return fmt.Errorf("revocations: load applied command sequences: %w", err)
+	}
+	for _, seq := range appliedSequences {
+		appliedCommands[seq] = true
+	}
 	const maxPagesPerSync = 16
 	appliedNew := false
 	for attempt := 0; attempt < maxPagesPerSync; attempt++ {
@@ -257,6 +280,12 @@ func (c *Client) Sync(ctx context.Context) error {
 					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
 						ErrUnavailable, entry.Kind, entry.Seq)
 				}
+				if appliedCommands[entry.Seq] {
+					if entry.Seq > since {
+						appliedNew = true
+					}
+					continue
+				}
 				var payload struct {
 					OperationID string          `json:"operationId"`
 					Target      json.RawMessage `json:"target"`
@@ -267,6 +296,10 @@ func (c *Client) Sync(ctx context.Context) error {
 				if err := c.commandApplier.RemoveHostFromLog(ctx, entry.TargetID, payload.OperationID, payload.Target); err != nil {
 					return fmt.Errorf("revocations: remove host: %w", err)
 				}
+				if err := c.fence.MarkCommandSequence(ctx, entry.Seq); err != nil {
+					return fmt.Errorf("revocations: record applied host_removed at seq %d: %w", entry.Seq, err)
+				}
+				appliedCommands[entry.Seq] = true
 				if entry.Seq > since {
 					appliedNew = true
 				}
@@ -274,6 +307,12 @@ func (c *Client) Sync(ctx context.Context) error {
 				if c.commandApplier == nil {
 					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
 						ErrUnavailable, entry.Kind, entry.Seq)
+				}
+				if appliedCommands[entry.Seq] {
+					if entry.Seq > since {
+						appliedNew = true
+					}
+					continue
 				}
 				var payload struct {
 					WorkspaceID string `json:"workspaceId"`
@@ -286,6 +325,10 @@ func (c *Client) Sync(ctx context.Context) error {
 				if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
 					return fmt.Errorf("revocations: revoke device: %w", err)
 				}
+				if err := c.fence.MarkCommandSequence(ctx, entry.Seq); err != nil {
+					return fmt.Errorf("revocations: record applied device_revoked at seq %d: %w", entry.Seq, err)
+				}
+				appliedCommands[entry.Seq] = true
 				if entry.Seq > since {
 					appliedNew = true
 				}
@@ -293,6 +336,12 @@ func (c *Client) Sync(ctx context.Context) error {
 				if c.commandApplier == nil {
 					return fmt.Errorf("%w: %s entry at seq %d has no command applier",
 						ErrUnavailable, entry.Kind, entry.Seq)
+				}
+				if appliedCommands[entry.Seq] {
+					if entry.Seq > since {
+						appliedNew = true
+					}
+					continue
 				}
 				var payload struct {
 					WorkspaceID string `json:"workspaceId"`
@@ -305,6 +354,10 @@ func (c *Client) Sync(ctx context.Context) error {
 				if err := c.commandApplier.ClearDeviceRevocationFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
 					return fmt.Errorf("revocations: clear device revocation: %w", err)
 				}
+				if err := c.fence.MarkCommandSequence(ctx, entry.Seq); err != nil {
+					return fmt.Errorf("revocations: record applied device_cleared at seq %d: %w", entry.Seq, err)
+				}
+				appliedCommands[entry.Seq] = true
 				if entry.Seq > since {
 					appliedNew = true
 				}

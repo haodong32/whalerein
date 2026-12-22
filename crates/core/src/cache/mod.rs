@@ -5,7 +5,11 @@
 //! before storage. Sensitive payload columns are encrypted with a random cache
 //! key held by `SecretStore`; the key never enters the database.
 
+mod catalogs;
 mod conversation;
+mod sessions;
+#[cfg(test)]
+mod test_support;
 #[cfg(windows)]
 mod windows;
 
@@ -18,9 +22,10 @@ use crate::api::{HostInfo, OnlineStatus, PendingCommand, SessionSummary};
 use crate::session::SessionKey;
 
 pub(crate) use conversation::HistoryView;
+pub(crate) use sessions::{sort_sessions, workspace_summaries};
 
 pub const CACHE_NONCE_LEN: usize = 12;
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 const HISTORY_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 /// How long an unknown send keeps its idempotency record. It is deliberately
 /// longer than one command request lifetime so a retry after reconnecting can
@@ -305,6 +310,7 @@ impl Cache {
         };
         cache.initialize_schema()?;
         cache.verify_key()?;
+        cache.backfill_session_agents()?;
         #[cfg(any(unix, windows))]
         {
             cache.provenance = cache.capture_provenance(path);
@@ -324,6 +330,7 @@ impl Cache {
         };
         cache.initialize_schema()?;
         cache.verify_key()?;
+        cache.backfill_session_agents()?;
         Ok(cache)
     }
 
@@ -431,7 +438,12 @@ impl Cache {
                 // summaries from schema 2 and 3 cannot represent it, so they are
                 // discarded instead of surfacing as an unarchived Session.
                 "2" | "3" => conn.execute_batch("DROP TABLE IF EXISTS sessions;")?,
-                "4" => {}
+                // Schema 5 adds the derived `sessions.agent_id` index beside the
+                // sealed summary. Rows from schema 4 stay intact and are
+                // backfilled after the cache key is verified, so their sealed
+                // summaries are decrypted only once the database is proven to
+                // belong to this key.
+                "4" | "5" => {}
                 _ => return Err(CacheError::Corrupt),
             }
         }
@@ -454,6 +466,7 @@ impl Cache {
                  source TEXT NOT NULL,
                  updated_at_unix_ms INTEGER NOT NULL,
                  seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+                 agent_id TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY(host_id,session_id)
              );
              CREATE TABLE IF NOT EXISTS commands (
@@ -524,6 +537,11 @@ impl Cache {
                 "ALTER TABLE sessions ADD COLUMN seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        if !session_columns.iter().any(|name| name == "agent_id") {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -548,6 +566,33 @@ impl Cache {
         let (nonce, ciphertext) = blob.split_at(CACHE_NONCE_LEN);
         whalerein_crypto::open_local(&self.key, aad, nonce, ciphertext)
             .map_err(|_| CacheError::Corrupt)
+    }
+
+    fn session_summary(&self, key: &SessionKey, blob: &[u8]) -> Result<SessionSummary, CacheError> {
+        let bytes = self.open_blob(&session_aad(key), blob)?;
+        serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)
+    }
+
+    /// Repair the derived `agent_id` index from an authenticated summary.
+    ///
+    /// The update is conditional on the row still carrying the exact summary
+    /// that named the Agent, so a concurrent replacement cannot be overwritten
+    /// with an older attribution. Never write the column's value into the
+    /// sealed summary.
+    fn heal_session_agent_column(
+        conn: &rusqlite::Connection,
+        host_id: &str,
+        session_id: &str,
+        summary_blob: &[u8],
+        agent_id: &str,
+    ) -> Result<bool, CacheError> {
+        let changed = conn.execute(
+            "UPDATE sessions SET agent_id=?1
+              WHERE host_id=?2 AND session_id=?3
+                AND agent_id<>?1 AND summary=?4",
+            params![agent_id, host_id, session_id, summary_blob],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn put_hosts(&self, hosts: &[HostInfo]) -> Result<(), CacheError> {
@@ -588,237 +633,6 @@ impl Cache {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// Upsert session summaries produced by a completed host query.
-    /// Refresh remote summaries without advancing the locally applied cursor.
-    pub fn put_sessions(
-        &self,
-        host_id: &str,
-        sessions: &[SessionSummary],
-        source: &str,
-        complete: bool,
-    ) -> Result<(), CacheError> {
-        let sealed = self.sealed_sessions(host_id, sessions)?;
-        let mut conn = self.conn.lock().expect("cache mutex");
-        let tx = conn.transaction()?;
-        let now = crate::util::now_unix_ms();
-        for (id, body, session_updated_at) in sealed {
-            tx.execute(
-                "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(host_id,session_id) DO UPDATE SET
-                   summary=excluded.summary,
-                   complete=excluded.complete,
-                   source=excluded.source,
-                   updated_at_unix_ms=excluded.updated_at_unix_ms",
-                params![host_id, id, body, complete as i64, source, now, session_updated_at],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Replace the complete cached session list for one Host.
-    ///
-    /// A completed remote listing is authoritative: sessions the source no
-    /// longer reports (deleted or otherwise filtered) must disappear from the
-    /// offline view instead of lingering as stale rows. Archived Sessions are
-    /// still reported by the source, with `archived` set, so they stay cached
-    /// for the archived view.
-    pub fn replace_sessions(
-        &self,
-        host_id: &str,
-        sessions: &[SessionSummary],
-        source: &str,
-        complete: bool,
-    ) -> Result<(), CacheError> {
-        self.replace_sessions_for(host_id, None, sessions, source, complete)
-    }
-
-    pub fn replace_sessions_for(
-        &self,
-        host_id: &str,
-        agent_id: Option<&str>,
-        sessions: &[SessionSummary],
-        source: &str,
-        complete: bool,
-    ) -> Result<(), CacheError> {
-        self.replace_sessions_inner(host_id, agent_id, sessions, source, complete, false)
-    }
-
-    /// Replace the complete cached session list for one Host or Agent while
-    /// keeping cached archived rows the listing did not describe.
-    ///
-    /// An archive-hidden listing omits archived Sessions, so it cannot prove
-    /// they were removed. Those rows stay cached for the offline archived view;
-    /// every other row in scope is replaced by `sessions`.
-    pub fn replace_sessions_preserving_archived(
-        &self,
-        host_id: &str,
-        agent_id: Option<&str>,
-        sessions: &[SessionSummary],
-        source: &str,
-        complete: bool,
-    ) -> Result<(), CacheError> {
-        self.replace_sessions_inner(host_id, agent_id, sessions, source, complete, true)
-    }
-
-    fn replace_sessions_inner(
-        &self,
-        host_id: &str,
-        agent_id: Option<&str>,
-        sessions: &[SessionSummary],
-        source: &str,
-        complete: bool,
-        preserve_archived: bool,
-    ) -> Result<(), CacheError> {
-        let sealed = self.sealed_sessions(host_id, sessions)?;
-        let mut conn = self.conn.lock().expect("cache mutex");
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let previous_seen = read_seen_marks(&tx, host_id)?;
-        let previous = if preserve_archived || agent_id.is_some() {
-            self.read_sessions(&tx, host_id)?
-        } else {
-            Vec::new()
-        };
-        let incoming: std::collections::HashSet<&str> = sessions
-            .iter()
-            .map(|session| session.session_id.as_str())
-            .collect();
-        let keep_archived = |session: &SessionSummary| {
-            preserve_archived
-                && session.archived
-                && agent_id.is_none_or(|agent| session.instance_id == agent)
-                && !incoming.contains(session.session_id.as_str())
-        };
-        if agent_id.is_none() && !previous.iter().any(&keep_archived) {
-            tx.execute("DELETE FROM sessions WHERE host_id=?1", params![host_id])?;
-        } else {
-            for existing in &previous {
-                let in_scope = agent_id.is_none_or(|agent| existing.instance_id == agent);
-                if in_scope && !keep_archived(existing) {
-                    tx.execute(
-                        "DELETE FROM sessions WHERE host_id=?1 AND session_id=?2",
-                        params![host_id, existing.session_id],
-                    )?;
-                }
-            }
-        }
-        let now = crate::util::now_unix_ms();
-        for (id, body, session_updated_at) in sealed {
-            let seen_at = previous_seen
-                .get(&id)
-                .copied()
-                .filter(|seen| *seen > 0)
-                .unwrap_or(session_updated_at);
-            tx.execute(
-                "INSERT OR REPLACE INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![host_id, id, body, complete as i64, source, now, seen_at],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Advance the locally seen watermark for one session so earlier activity
-    /// is no longer reported as unread.
-    pub fn mark_session_seen(
-        &self,
-        host_id: &str,
-        session_id: &str,
-        seen_at_unix_ms: i64,
-    ) -> Result<(), CacheError> {
-        if seen_at_unix_ms <= 0 {
-            return Ok(());
-        }
-        let conn = self.conn.lock().expect("cache mutex");
-        conn.execute(
-            "UPDATE sessions
-                SET seen_updated_at_unix_ms = MAX(seen_updated_at_unix_ms, ?3)
-              WHERE host_id = ?1 AND session_id = ?2",
-            params![host_id, session_id, seen_at_unix_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Return persisted `seen_updated_at_unix_ms` watermarks for one Host.
-    pub fn session_seen_marks(
-        &self,
-        host_id: &str,
-    ) -> Result<std::collections::HashMap<String, i64>, CacheError> {
-        let conn = self.conn.lock().expect("cache mutex");
-        read_seen_marks(&conn, host_id)
-    }
-
-    fn sealed_sessions(
-        &self,
-        host_id: &str,
-        sessions: &[SessionSummary],
-    ) -> Result<Vec<(String, Vec<u8>, i64)>, CacheError> {
-        sessions
-            .iter()
-            .map(|session| {
-                let key = SessionKey {
-                    host_id: host_id.into(),
-                    session_id: session.session_id.clone(),
-                };
-                let bytes = serde_json::to_vec(session).map_err(|_| CacheError::Corrupt)?;
-                Ok((
-                    session.session_id.clone(),
-                    self.seal(&session_aad(&key), &bytes)?,
-                    session.updated_at_unix_ms,
-                ))
-            })
-            .collect()
-    }
-
-    pub fn load_sessions(&self, host_id: &str) -> Result<Vec<SessionSummary>, CacheError> {
-        let conn = self.conn.lock().expect("cache mutex");
-        self.read_sessions(&conn, host_id)
-    }
-
-    fn read_sessions(
-        &self,
-        conn: &rusqlite::Connection,
-        host_id: &str,
-    ) -> Result<Vec<SessionSummary>, CacheError> {
-        let mut statement = conn.prepare(
-            "SELECT session_id,summary FROM sessions WHERE host_id=?1 ORDER BY session_id",
-        )?;
-        let rows = statement.query_map(params![host_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
-        let mut sessions = Vec::new();
-        for row in rows {
-            let (id, body) = row?;
-            let key = SessionKey {
-                host_id: host_id.into(),
-                session_id: id,
-            };
-            let bytes = self.open_blob(&session_aad(&key), &body)?;
-            sessions.push(serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)?);
-        }
-        sort_sessions(&mut sessions);
-        Ok(sessions)
-    }
-    pub fn get_session(&self, key: &SessionKey) -> Result<Option<SessionSummary>, CacheError> {
-        let body: Option<Vec<u8>> = self
-            .conn
-            .lock()
-            .expect("cache mutex")
-            .query_row(
-                "SELECT summary FROM sessions WHERE host_id=?1 AND session_id=?2",
-                params![key.host_id, key.session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        body.map(|blob| {
-            let bytes = self.open_blob(&session_aad(key), &blob)?;
-            serde_json::from_slice(&bytes).map_err(|_| CacheError::Corrupt)
-        })
-        .transpose()
     }
 
     #[cfg(test)]
@@ -1284,52 +1098,6 @@ impl Cache {
         Ok(())
     }
 
-    pub(crate) fn put_model_catalog(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-        catalog: &crate::api::ModelCatalog,
-    ) -> Result<(), CacheError> {
-        let bytes = serde_json::to_vec(catalog).map_err(|_| CacheError::Corrupt)?;
-        let aad = format!("model_catalog:{host_id}:{agent_id}");
-        let sealed = self.seal(aad.as_bytes(), &bytes)?;
-        let conn = self.conn.lock().expect("cache mutex");
-        conn.execute(
-            "INSERT INTO model_catalogs(host_id, agent_id, catalog, updated_at_unix_ms)
-             VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(host_id,agent_id) DO UPDATE SET
-                 catalog = excluded.catalog,
-                 updated_at_unix_ms = excluded.updated_at_unix_ms",
-            params![host_id, agent_id, sealed, crate::util::now_unix_ms()],
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn get_model_catalog(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-    ) -> Result<Option<crate::api::ModelCatalog>, CacheError> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .lock()
-            .expect("cache mutex")
-            .query_row(
-                "SELECT catalog FROM model_catalogs WHERE host_id=?1 AND agent_id=?2",
-                params![host_id, agent_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(blob) = blob else {
-            return Ok(None);
-        };
-        let aad = format!("model_catalog:{host_id}:{agent_id}");
-        let bytes = self.open_blob(aad.as_bytes(), &blob)?;
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| CacheError::Corrupt)
-    }
-
     #[cfg(any(not(unix), test))]
     pub fn clear(&self) -> Result<(), CacheError> {
         #[cfg(windows)]
@@ -1426,148 +1194,15 @@ impl Cache {
     }
 }
 
-fn read_seen_marks(
-    conn: &rusqlite::Connection,
-    host_id: &str,
-) -> Result<std::collections::HashMap<String, i64>, CacheError> {
-    let mut statement = conn.prepare(
-        "SELECT session_id, seen_updated_at_unix_ms FROM sessions WHERE host_id = ?1 AND seen_updated_at_unix_ms > 0",
-    )?;
-    let rows = statement.query_map(params![host_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    let mut marks = std::collections::HashMap::new();
-    for row in rows {
-        let (session_id, seen_at) = row?;
-        marks.insert(session_id, seen_at);
-    }
-    Ok(marks)
-}
-
 fn session_aad(key: &SessionKey) -> Vec<u8> {
     serde_json::to_vec(&["session", key.host_id.as_str(), key.session_id.as_str()])
         .expect("string tuple")
 }
 
-/// One order for remote and cached session listings: active sessions first,
-/// then most recently updated, with the session identity as a deterministic
-/// tie-break. Without a shared order a cache-only view would sort by identity
-/// and visibly jump when the Host reconnects.
-pub(crate) fn sort_sessions(sessions: &mut [SessionSummary]) {
-    sessions.sort_by(|left, right| {
-        let left_active = left.needs_confirmation || left.running;
-        let right_active = right.needs_confirmation || right.running;
-        right_active
-            .cmp(&left_active)
-            .then_with(|| right.updated_at_unix_ms.cmp(&left.updated_at_unix_ms))
-            .then_with(|| left.session_id.cmp(&right.session_id))
-    });
-}
-
-/// Last path component of a workspace path, accepting both separators.
-fn workspace_name(cwd: &str) -> String {
-    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
-    match trimmed
-        .rsplit(['/', '\\'])
-        .find(|component| !component.is_empty())
-    {
-        Some(component) => component.to_string(),
-        None => cwd.trim().to_string(),
-    }
-}
-
-/// Project workspace summaries from cached sessions.
-///
-/// The same `cwd` on two Agents is two Workspaces. Sessions without a working
-/// directory are not projects.
-pub(crate) fn workspace_summaries(
-    sessions: &[SessionSummary],
-) -> Vec<crate::api::WorkspaceSummary> {
-    use std::collections::BTreeMap;
-
-    struct Accumulator {
-        session_count: u32,
-        active_count: u32,
-        latest: i64,
-    }
-
-    let mut grouped: BTreeMap<(String, String), Accumulator> = BTreeMap::new();
-    for session in sessions {
-        let cwd = session.cwd.trim();
-        if cwd.is_empty() {
-            continue;
-        }
-        let accumulator = grouped
-            .entry((session.instance_id.clone(), cwd.to_string()))
-            .or_insert(Accumulator {
-                session_count: 0,
-                active_count: 0,
-                latest: i64::MIN,
-            });
-        accumulator.session_count += 1;
-        if session.needs_confirmation || session.running {
-            accumulator.active_count += 1;
-        }
-        accumulator.latest = accumulator.latest.max(session.updated_at_unix_ms);
-    }
-    let mut summaries: Vec<crate::api::WorkspaceSummary> = grouped
-        .into_iter()
-        .map(
-            |((instance_id, cwd), accumulator)| crate::api::WorkspaceSummary {
-                name: workspace_name(&cwd),
-                cwd,
-                instance_id,
-                session_count: accumulator.session_count,
-                active_count: accumulator.active_count,
-                latest_updated_at_unix_ms: accumulator.latest,
-            },
-        )
-        .collect();
-    summaries.sort_by(|left, right| {
-        right
-            .latest_updated_at_unix_ms
-            .cmp(&left.latest_updated_at_unix_ms)
-            .then_with(|| left.instance_id.cmp(&right.instance_id))
-            .then_with(|| left.cwd.cmp(&right.cwd))
-    });
-    summaries
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn summary(title: &str) -> SessionSummary {
-        SessionSummary::from(whalerein_proto::SessionSummary {
-            session_id: "same".into(),
-            title: title.into(),
-            ..Default::default()
-        })
-    }
-    #[test]
-    fn session_keys_and_encryption_bind_host_and_session_identity() {
-        let cache = Cache::open_in_memory([1; 32]).unwrap();
-        cache
-            .put_sessions("a", &[summary("x")], "source", true)
-            .unwrap();
-        cache
-            .put_sessions("b", &[summary("y")], "source", true)
-            .unwrap();
-        let a = SessionKey {
-            host_id: "a".into(),
-            session_id: "same".into(),
-        };
-        let b = SessionKey {
-            host_id: "b".into(),
-            session_id: "same".into(),
-        };
-        assert_ne!(
-            cache.get_session(&a).unwrap().unwrap().title,
-            cache.get_session(&b).unwrap().unwrap().title
-        );
-        assert_eq!(cache.load_sessions("a").unwrap().len(), 1);
-        cache.conn.lock().unwrap().execute("UPDATE sessions SET summary=(SELECT summary FROM sessions WHERE host_id='a') WHERE host_id='b'",[]).unwrap();
-        assert!(matches!(cache.get_session(&b), Err(CacheError::Corrupt)));
-    }
+
     #[test]
     fn host_presence_is_not_restored_and_command_projection_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -1709,236 +1344,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod session_list_tests {
-    use super::*;
-
-    fn session(session_id: &str, updated_at_unix_ms: i64) -> SessionSummary {
-        SessionSummary::from(whalerein_proto::SessionSummary {
-            session_id: session_id.into(),
-            title: session_id.into(),
-            updated_at_unix_ms,
-            ..Default::default()
-        })
-    }
-
-    #[test]
-    fn a_complete_session_snapshot_replaces_removed_entries() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        cache
-            .replace_sessions(
-                "host-1",
-                &[session("session-b", 20), session("session-a", 10)],
-                "remote",
-                true,
-            )
-            .unwrap();
-        assert_eq!(cache.load_sessions("host-1").unwrap().len(), 2);
-
-        cache
-            .replace_sessions("host-1", &[session("session-a", 10)], "remote", true)
-            .unwrap();
-        let sessions = cache.load_sessions("host-1").unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].session_id, "session-a");
-        assert!(cache
-            .get_session(&SessionKey {
-                host_id: "host-1".into(),
-                session_id: "session-b".into(),
-            })
-            .unwrap()
-            .is_none());
-
-        // A single-summary refresh (get_session) upserts without deleting the
-        // rest of the authoritative snapshot.
-        cache
-            .put_sessions("host-1", &[session("session-c", 5)], "remote", true)
-            .unwrap();
-        assert_eq!(cache.load_sessions("host-1").unwrap().len(), 2);
-    }
-
-    #[test]
-    fn cached_sessions_sort_by_update_time_then_identity() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        cache
-            .replace_sessions(
-                "host-1",
-                &[
-                    session("session-c", 10),
-                    session("session-a", 10),
-                    session("session-b", 20),
-                ],
-                "remote",
-                true,
-            )
-            .unwrap();
-        let ids = cache
-            .load_sessions("host-1")
-            .unwrap()
-            .into_iter()
-            .map(|session| session.session_id)
-            .collect::<Vec<_>>();
-        assert_eq!(ids, ["session-b", "session-a", "session-c"]);
-    }
-
-    #[test]
-    fn archived_sessions_survive_a_cache_round_trip() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        let mut archived = session("session-archived", 5);
-        archived.archived = true;
-        cache
-            .replace_sessions(
-                "host-1",
-                &[archived, session("session-live", 6)],
-                "remote",
-                true,
-            )
-            .unwrap();
-        let sessions = cache.load_sessions("host-1").unwrap();
-        assert_eq!(
-            sessions
-                .iter()
-                .map(|session| (session.session_id.as_str(), session.archived))
-                .collect::<Vec<_>>(),
-            [("session-live", false), ("session-archived", true)]
-        );
-    }
-
-    #[test]
-    fn an_archive_hidden_replace_preserves_archived_rows_and_drops_removed_live_rows() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        let mut archived = session("session-archived", 5);
-        archived.archived = true;
-        cache
-            .replace_sessions(
-                "host-1",
-                &[
-                    archived,
-                    session("session-removed", 4),
-                    session("session-live", 6),
-                ],
-                "remote",
-                true,
-            )
-            .unwrap();
-
-        // The archive-hidden listing omits the archived row; replacing live
-        // membership keeps that row while dropping the removed live row.
-        cache
-            .replace_sessions_preserving_archived(
-                "host-1",
-                None,
-                &[session("session-live", 7)],
-                "remote",
-                true,
-            )
-            .unwrap();
-        let sessions = cache.load_sessions("host-1").unwrap();
-        assert_eq!(
-            sessions
-                .iter()
-                .map(|session| (session.session_id.as_str(), session.archived))
-                .collect::<Vec<_>>(),
-            [("session-live", false), ("session-archived", true)]
-        );
-
-        // A row named by the listing replaces its archived copy.
-        let mut now_live = session("session-archived", 8);
-        now_live.archived = false;
-        cache
-            .replace_sessions_preserving_archived(
-                "host-1",
-                None,
-                &[session("session-live", 7), now_live],
-                "remote",
-                true,
-            )
-            .unwrap();
-        let sessions = cache.load_sessions("host-1").unwrap();
-        assert_eq!(sessions.len(), 2);
-        assert!(sessions.iter().all(|session| !session.archived));
-    }
-
-    #[test]
-    fn an_archive_hidden_agent_replace_preserves_only_that_agents_archived_rows() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        let mut archived_a = session("archived-a", 5);
-        archived_a.archived = true;
-        archived_a.instance_id = "agent-a".into();
-        let mut archived_b = session("archived-b", 5);
-        archived_b.archived = true;
-        archived_b.instance_id = "agent-b".into();
-        let mut live_a = session("live-a", 6);
-        live_a.instance_id = "agent-a".into();
-        let mut live_b = session("live-b", 6);
-        live_b.instance_id = "agent-b".into();
-        cache
-            .replace_sessions(
-                "host-1",
-                &[archived_a, archived_b, live_a, live_b],
-                "remote",
-                true,
-            )
-            .unwrap();
-
-        let mut refreshed_a = session("live-a", 7);
-        refreshed_a.instance_id = "agent-a".into();
-        cache
-            .replace_sessions_preserving_archived(
-                "host-1",
-                Some("agent-a"),
-                &[refreshed_a],
-                "remote",
-                true,
-            )
-            .unwrap();
-        let sessions = cache.load_sessions("host-1").unwrap();
-        assert_eq!(
-            sessions
-                .iter()
-                .map(|session| session.session_id.as_str())
-                .collect::<Vec<_>>(),
-            ["live-a", "live-b", "archived-a", "archived-b"]
-        );
-    }
-
-    #[test]
-    fn schema_three_session_rows_are_discarded_for_the_archived_field() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.sqlite3");
-        {
-            let cache = Cache::open(&path, [7; 32]).unwrap();
-            cache
-                .put_sessions("host-1", &[session("session-old", 1)], "remote", true)
-                .unwrap();
-            cache
-                .conn
-                .lock()
-                .unwrap()
-                .execute("UPDATE meta SET value='3' WHERE key='schema_version'", [])
-                .unwrap();
-        }
-        let cache = Cache::open(&path, [7; 32]).unwrap();
-        assert!(cache.load_sessions("host-1").unwrap().is_empty());
-    }
-
-    #[test]
-    fn replacement_is_scoped_to_one_host() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        cache
-            .replace_sessions("host-1", &[session("session-1", 1)], "remote", true)
-            .unwrap();
-        cache
-            .replace_sessions("host-2", &[session("session-2", 1)], "remote", true)
-            .unwrap();
-        cache
-            .replace_sessions("host-1", &[], "remote", true)
-            .unwrap();
-        assert!(cache.load_sessions("host-1").unwrap().is_empty());
-        assert_eq!(cache.load_sessions("host-2").unwrap().len(), 1);
-    }
-}
-
-#[cfg(test)]
 mod recovery_tests {
     use super::*;
 
@@ -2066,79 +1471,5 @@ mod storage_error_tests {
         );
         assert!(!dir.path().join("cache.sqlite3.quarantine-shm").exists());
         assert!(!dir.path().join("cache.sqlite3.quarantine-journal").exists());
-    }
-
-    #[test]
-    fn seen_marks_baseline_on_first_insert_survive_replace_and_advance_monotonically() {
-        let cache = Cache::open_in_memory([7; 32]).unwrap();
-        let mut s1 = SessionSummary::from(whalerein_proto::SessionSummary {
-            session_id: "s-1".into(),
-            title: "one".into(),
-            updated_at_unix_ms: 1_000,
-            ..Default::default()
-        });
-        let s2 = SessionSummary::from(whalerein_proto::SessionSummary {
-            session_id: "s-2".into(),
-            title: "two".into(),
-            updated_at_unix_ms: 2_000,
-            ..Default::default()
-        });
-
-        // Cold-start replace baselines seen_updated_at_unix_ms to updated_at_unix_ms.
-        cache
-            .replace_sessions("host-1", &[s1.clone(), s2.clone()], "remote", true)
-            .unwrap();
-        let marks = cache.session_seen_marks("host-1").unwrap();
-        assert_eq!(marks.get("s-1"), Some(&1_000));
-        assert_eq!(marks.get("s-2"), Some(&2_000));
-
-        // Later remote refresh with newer updated_at_unix_ms preserves previous seen mark.
-        s1.updated_at_unix_ms = 1_500;
-        cache
-            .replace_sessions("host-1", &[s1.clone(), s2.clone()], "remote", true)
-            .unwrap();
-        let marks = cache.session_seen_marks("host-1").unwrap();
-        assert_eq!(marks.get("s-1"), Some(&1_000));
-        assert_eq!(marks.get("s-2"), Some(&2_000));
-
-        // mark_session_seen advances monotonically and ignores regressions or <= 0.
-        cache.mark_session_seen("host-1", "s-1", 1_500).unwrap();
-        cache.mark_session_seen("host-1", "s-1", 1_200).unwrap();
-        cache.mark_session_seen("host-1", "s-1", 0).unwrap();
-        assert_eq!(
-            cache.session_seen_marks("host-1").unwrap().get("s-1"),
-            Some(&1_500)
-        );
-    }
-
-    #[test]
-    fn model_catalog_round_trips_encrypted_per_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(&dir.path().join("cache.sqlite3"), [7u8; 32]).unwrap();
-        assert_eq!(cache.get_model_catalog("h1", "agent-a").unwrap(), None);
-        let catalog = crate::api::ModelCatalog {
-            default_selection: None,
-            groups: vec![crate::api::ModelProvider {
-                id: "deepseek".into(),
-                name: "DeepSeek".into(),
-                models: vec![crate::api::ModelEntry {
-                    id: "v4".into(),
-                    name: "DeepSeek-V4".into(),
-                    efforts: vec![],
-                    default_effort: String::new(),
-                }],
-            }],
-            failures: vec![],
-            effect_scope: "session".into(),
-            complete: true,
-        };
-        cache.put_model_catalog("h1", "agent-a", &catalog).unwrap();
-        assert_eq!(
-            cache.get_model_catalog("h1", "agent-a").unwrap(),
-            Some(catalog)
-        );
-        assert_eq!(cache.get_model_catalog("h1", "agent-b").unwrap(), None);
-        cache.clear().unwrap();
-        assert_eq!(cache.get_model_catalog("h1", "agent-a").unwrap(), None);
     }
 }

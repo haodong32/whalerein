@@ -37,6 +37,12 @@ type fakeStore struct {
 	disabled    map[string]time.Time
 	revocations map[string]uint64
 	removals    map[string]store.DisabledEnrollment
+	foreign     map[string]fakeForeignRemoval
+}
+
+type fakeForeignRemoval struct {
+	hostID string
+	target *store.RemovalTarget
 }
 
 func newFakeStore() *fakeStore {
@@ -48,6 +54,7 @@ func newFakeStore() *fakeStore {
 		nonces:      map[string]bool{},
 		disabled:    map[string]time.Time{},
 		removals:    map[string]store.DisabledEnrollment{},
+		foreign:     map[string]fakeForeignRemoval{},
 	}
 }
 
@@ -173,6 +180,50 @@ func (f *fakeStore) ReplaceHostCredential(_ context.Context, operation store.Ext
 	return enrollment, f.credential + "-replacement", nil
 }
 
+func (f *fakeStore) BootstrapHostCredential(_ context.Context, operation store.ExternalOperation, bootstrap store.ExternalEnrollment) (store.ExternalEnrollment, string, error) {
+	if f.err != nil {
+		return store.ExternalEnrollment{}, "", f.err
+	}
+	if recorded, ok := f.operations[operation.OperationID]; ok && recorded.Outcome == "committed" {
+		existing, ok := f.enrollments[bootstrap.HostID]
+		if !ok || existing.OperationID != bootstrap.OperationID {
+			return store.ExternalEnrollment{}, "", store.ErrOperationConflict
+		}
+		return existing, "", nil
+	}
+	if existing, ok := f.enrollments[bootstrap.HostID]; ok {
+		if existing.DisabledAt != nil || existing.State == "enrollment_disabled" {
+			return store.ExternalEnrollment{}, "", store.ErrEnrollmentDisabled
+		}
+		if existing.WorkspaceID != operation.WorkspaceID ||
+			existing.EnrollmentRevision != operation.EnrollmentRevision ||
+			existing.OperationID != bootstrap.OperationID ||
+			string(existing.HostSigningPublicKey) != string(bootstrap.HostSigningPublicKey) ||
+			string(existing.HostPqPublicKey) != string(bootstrap.HostPqPublicKey) {
+			return store.ExternalEnrollment{}, "", store.ErrConflict
+		}
+		operation.Outcome = "committed"
+		operation.State = "operation_committed"
+		f.byPayload[operation.AuthorizationID] = operation
+		f.operations[operation.OperationID] = operation
+		f.commits++
+		existing.CurrentCredentialOperationID = operation.OperationID
+		existing.CredentialGeneration++
+		f.enrollments[bootstrap.HostID] = existing
+		return existing, f.credential + "-replacement", nil
+	}
+	operation.Outcome = "committed"
+	operation.State = "operation_committed"
+	f.byPayload[operation.AuthorizationID] = operation
+	f.operations[operation.OperationID] = operation
+	f.commits++
+	bootstrap.State = "enrollment_pending"
+	bootstrap.CurrentCredentialOperationID = operation.OperationID
+	bootstrap.CredentialGeneration = 1
+	f.enrollments[bootstrap.HostID] = bootstrap
+	return bootstrap, f.credential, nil
+}
+
 func (f *fakeStore) DisableEnrollmentWithTarget(_ context.Context, hostID, removalOperationID string, expected *store.RemovalTarget, at time.Time) (store.DisabledEnrollment, error) {
 	if removalOperationID == "" {
 		removalOperationID = "legacy:" + hostID
@@ -215,6 +266,95 @@ func (f *fakeStore) MarkRemovalEnforcedAt(_ context.Context, removalOperationID 
 	recorded.EnforcedAt = &at
 	f.removals[removalOperationID] = recorded
 	return nil
+}
+
+func (f *fakeStore) RecordForeignHostRemoval(
+	_ context.Context,
+	hostID string,
+	removalOperationID string,
+	target *store.RemovalTarget,
+	_ time.Time,
+) error {
+	if f.err != nil {
+		return f.err
+	}
+	if hostID == "" || removalOperationID == "" {
+		return nil
+	}
+	if recorded, ok := f.foreign[removalOperationID]; ok {
+		if recorded.hostID != hostID || !sameRemovalTarget(recorded.target, target) {
+			return store.ErrTargetMismatch
+		}
+		return nil
+	}
+	var stored *store.RemovalTarget
+	if target != nil {
+		copied := *target
+		stored = &copied
+	}
+	f.foreign[removalOperationID] = fakeForeignRemoval{hostID: hostID, target: stored}
+	return nil
+}
+
+func sameRemovalTarget(a, b *store.RemovalTarget) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// TargetBootstrapRemovalCover mirrors the real store's fail-closed rule over
+// both foreign tombstones and local removal rows.
+func (f *fakeStore) TargetBootstrapRemovalCover(
+	_ context.Context,
+	hostID string,
+	enrollmentOperationID string,
+	enrollmentRevision string,
+) (bool, error) {
+	if f.err != nil {
+		return false, f.err
+	}
+	for _, removal := range f.foreign {
+		if removal.hostID != hostID {
+			continue
+		}
+		removedOperation, removedRevision := "", ""
+		if removal.target != nil {
+			removedOperation, removedRevision = removal.target.EnrollmentOperationID, removal.target.EnrollmentRevision
+		}
+		if fakeRemovalCoversTargetBootstrap(removedOperation, removedRevision,
+			enrollmentOperationID, enrollmentRevision) {
+			return true, nil
+		}
+	}
+	for _, removal := range f.removals {
+		if removal.HostID != hostID {
+			continue
+		}
+		if fakeRemovalCoversTargetBootstrap(removal.Target.EnrollmentOperationID,
+			removal.Target.EnrollmentRevision, enrollmentOperationID, enrollmentRevision) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func fakeRemovalCoversTargetBootstrap(
+	removedOperation string,
+	removedRevision string,
+	enrollmentOperationID string,
+	enrollmentRevision string,
+) bool {
+	if removedOperation != "" && enrollmentOperationID != "" &&
+		removedOperation == enrollmentOperationID {
+		return true
+	}
+	removed, removedErr := strconv.ParseUint(removedRevision, 10, 64)
+	candidate, candidateErr := strconv.ParseUint(enrollmentRevision, 10, 64)
+	if removedErr == nil && candidateErr == nil && candidate > removed {
+		return false
+	}
+	return true
 }
 
 func (f *fakeStore) ConsumeHostProofNonce(_ context.Context, nonceHash []byte, purpose string, _ time.Time) (bool, error) {
@@ -637,7 +777,11 @@ func recoveryAuthorization(signer issuer, hostID, workspace, revision, authoriza
 	auth.WorkspaceId = workspace
 	auth.EnrollmentRevision = revision
 	auth.HostId = hostID
-	auth.Precondition = "credential_recovery"
+	// A same-node recovery authorization carries no target binding metadata.
+	// Target-scoped recovery, which names the original enrollment operation in
+	// precondition and the approved Host key pair, is covered by
+	// migration_target_test.go.
+	auth.Precondition = ""
 	return auth
 }
 

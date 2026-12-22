@@ -133,6 +133,8 @@ impl HostRouter {
                     handshake,
                     expires_at_unix_ms: now + 15_000,
                     offline_epoch: self.channel_registry.offline_epoch(&frame.device_id),
+                    // Self-status channels are not event channels.
+                    catalog_changed_events: false,
                 },
             );
             response
@@ -288,10 +290,13 @@ impl HostRouter {
             );
         }
         if let Err(error) = self.channel_registry.install_fenced(
-            &request.channel_id,
-            &request.device_id,
-            grant_id,
-            channel,
+            ChannelInstall {
+                channel_id: request.channel_id.clone(),
+                device: request.device_id.clone(),
+                grant_id,
+                secure: channel,
+                catalog_changed_events: pending.catalog_changed_events,
+            },
             now,
             pending.offline_epoch,
         ) {
@@ -441,6 +446,7 @@ impl HostRouter {
                     offline_epoch: self
                         .channel_registry
                         .offline_epoch(request.device_id.as_str()),
+                    catalog_changed_events: hello.catalog_changed_events,
                 },
             );
         let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);

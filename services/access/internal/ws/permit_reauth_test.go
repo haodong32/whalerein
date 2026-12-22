@@ -24,6 +24,10 @@ import (
 // VerifySessionPermit instead of a hand-rolled token table.
 type permitDeps struct{}
 
+// Compile-time contract: permitDeps satisfies the required external.Store
+// surface, including the removal-fence methods that cannot be skipped.
+var _ external.Store = permitDeps{}
+
 func (permitDeps) AdmitOperation(_ context.Context, operation store.ExternalOperation) (store.ExternalOperation, bool, error) {
 	return operation, false, nil
 }
@@ -52,7 +56,19 @@ func (permitDeps) MarkRemovalEnforcedAt(context.Context, string, *store.Connecti
 	return nil
 }
 
+func (permitDeps) RecordForeignHostRemoval(context.Context, string, string, *store.RemovalTarget, time.Time) error {
+	return errors.New("permitDeps: foreign host removal tombstone is not supported")
+}
+
+func (permitDeps) TargetBootstrapRemovalCover(context.Context, string, string, string) (bool, error) {
+	return false, errors.New("permitDeps: target bootstrap removal cover is not supported")
+}
+
 func (permitDeps) ReplaceHostCredential(context.Context, store.ExternalOperation) (store.ExternalEnrollment, string, error) {
+	return store.ExternalEnrollment{}, "", nil
+}
+
+func (permitDeps) BootstrapHostCredential(context.Context, store.ExternalOperation, store.ExternalEnrollment) (store.ExternalEnrollment, string, error) {
 	return store.ExternalEnrollment{}, "", nil
 }
 

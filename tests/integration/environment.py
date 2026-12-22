@@ -23,6 +23,12 @@ ROOT = Path(__file__).resolve().parents[2]
 ACCESS_WS_PORT = 18082
 ACCESS_WS_URL = f"ws://127.0.0.1:{ACCESS_WS_PORT}/v1/ws"
 
+# Fixture startup bounds are deliberately separate from product behavior
+# windows: a loaded CI/agent host can take tens of seconds to boot Access, the
+# Host, or the App Server, while product assertions keep their own deadlines.
+FIXTURE_STARTUP_TIMEOUT = 120
+FIXTURE_PROBE_TIMEOUT = 45
+
 
 def wait(predicate, timeout=60, process=None):
     deadline = time.monotonic() + timeout

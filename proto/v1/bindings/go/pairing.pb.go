@@ -1252,9 +1252,14 @@ type ChannelHello struct {
 	// active (device key, grant) tuple at the first message and installs the
 	// channel only if that same tuple is still active at finish. The grant
 	// is required and must equal the snapshot.
-	GrantId       string `protobuf:"bytes,7,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	GrantId string `protobuf:"bytes,7,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	// The client can decode best-effort HostCatalogChanged events on this
+	// channel. The Host sends them only to channels that advertised this
+	// capability; absent/false keeps older clients that require a watch-scoped
+	// EventPayload untouched.
+	CatalogChangedEvents bool `protobuf:"varint,9,opt,name=catalog_changed_events,json=catalogChangedEvents,proto3" json:"catalog_changed_events,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ChannelHello) Reset() {
@@ -1341,6 +1346,13 @@ func (x *ChannelHello) GetGrantId() string {
 		return x.GrantId
 	}
 	return ""
+}
+
+func (x *ChannelHello) GetCatalogChangedEvents() bool {
+	if x != nil {
+		return x.CatalogChangedEvents
+	}
+	return false
 }
 
 // SIGMA-I payload for handshake message 2 (responder -> initiator).
@@ -1979,7 +1991,7 @@ const file_pairing_proto_rawDesc = "" +
 	"\x05nonce\x18\x02 \x01(\fR\x05nonce\x12\x1e\n" +
 	"\n" +
 	"ciphertext\x18\x03 \x01(\fR\n" +
-	"ciphertext\"\xd5\x02\n" +
+	"ciphertext\"\x8b\x03\n" +
 	"\fChannelHello\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12)\n" +
@@ -1988,7 +2000,8 @@ const file_pairing_proto_rawDesc = "" +
 	"\fclient_nonce\x18\x05 \x01(\tR\vclientNonce\x12<\n" +
 	"\areceive\x18\x06 \x01(\v2\".whalerein.v1.ReceiveAdvertisementR\areceive\x12'\n" +
 	"\x0frouting_version\x18\b \x01(\rR\x0eroutingVersion\x12\x19\n" +
-	"\bgrant_id\x18\a \x01(\tR\agrantId\"\xd1\x02\n" +
+	"\bgrant_id\x18\a \x01(\tR\agrantId\x124\n" +
+	"\x16catalog_changed_events\x18\t \x01(\bR\x14catalogChangedEvents\"\xd1\x02\n" +
 	"\fChannelReady\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x1b\n" +
 	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12)\n" +

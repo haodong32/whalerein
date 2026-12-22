@@ -3,8 +3,10 @@
 import json
 import socket
 import time
-from threading import Lock
 from pathlib import Path
+from threading import Lock
+
+from environment import FIXTURE_STARTUP_TIMEOUT
 
 
 def source_control(runtime, method, **fields):
@@ -37,7 +39,10 @@ class OwnerControl:
             staging = directory / "python-command.tmp"
             staging.write_text(json.dumps({"action": action, **fields}), encoding="utf-8")
             staging.replace(command)
-            deadline = time.monotonic() + (35 if action == "invite" else 15)
+            # Fixture owner actions are setup plumbing, not product behavior;
+            # use the shared startup bound so heavy host load cannot trip a
+            # pairing or model-control step with a short fixed wait.
+            deadline = time.monotonic() + FIXTURE_STARTUP_TIMEOUT
             while not reply.is_file():
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Rust Host owner action {action} timed out")

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -69,6 +70,50 @@ func TestRevocationFenceWinsOverLaterPermits(t *testing.T) {
 		{Seq: 8, Kind: "device_revoked", TargetID: "device"},
 	}); err == nil {
 		t.Fatal("an unsupported revocation kind was applied")
+	}
+}
+
+// The applied-command ledger persists command sequences, returns only entries
+// inside the requested overlap floor, and prunes older entries on read.
+func TestAppliedCommandSequenceLedgerPersistsAndPrunes(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	if got, err := s.AppliedCommandSequences(ctx, 0); err != nil || len(got) != 0 {
+		t.Fatalf("empty ledger = %v err=%v", got, err)
+	}
+	for _, seq := range []int64{1, 3, 1} {
+		if err := s.MarkCommandSequence(ctx, seq); err != nil {
+			t.Fatalf("mark %d: %v", seq, err)
+		}
+	}
+	got, err := s.AppliedCommandSequences(ctx, 2)
+	if err != nil {
+		t.Fatalf("load with floor 2: %v", err)
+	}
+	if want := []int64{3}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ledger at floor 2 = %v, want %v", got, want)
+	}
+	// Sequence 1 was below the floor and is gone; 3 was retained.
+	got, err = s.AppliedCommandSequences(ctx, 0)
+	if err != nil {
+		t.Fatalf("load after prune: %v", err)
+	}
+	if want := []int64{3}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ledger after prune = %v, want %v", got, want)
+	}
+	if err := s.MarkCommandSequence(ctx, 4); err != nil {
+		t.Fatalf("mark 4: %v", err)
+	}
+	got, err = s.AppliedCommandSequences(ctx, 0)
+	if err != nil || !reflect.DeepEqual(got, []int64{3, 4}) {
+		t.Fatalf("ledger after append = %v err=%v, want [3 4]", got, err)
+	}
+	// Raising the overlap floor prunes every older entry.
+	if got, err := s.AppliedCommandSequences(ctx, 10); err != nil || len(got) != 0 {
+		t.Fatalf("ledger at floor 10 = %v err=%v, want empty", got, err)
+	}
+	if got, err := s.AppliedCommandSequences(ctx, 0); err != nil || len(got) != 0 {
+		t.Fatalf("ledger after full prune = %v err=%v, want empty", got, err)
 	}
 }
 

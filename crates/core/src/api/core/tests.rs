@@ -513,10 +513,13 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
         .cancel_question_answer(&key("host-1", "session-1"), "command-1")
         .await
         .unwrap());
-    assert!(core
-        .cancel_question_answer(&key("host-1", "session-1"), "")
-        .await
-        .is_err());
+    assert_eq!(
+        core.cancel_question_answer(&key("host-1", "session-1"), "")
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
     assert_eq!(page.batches.len(), 1);
     let batch = core
         .get_question(&key("host-1", "session-1"), "batch-1")
@@ -526,10 +529,13 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
         batch.questions[0].options[0].description.as_deref(),
         Some("Option")
     );
-    assert!(core
-        .get_question(&key("host-1", "session-1"), "other")
-        .await
-        .is_err());
+    assert_eq!(
+        core.get_question(&key("host-1", "session-1"), "other")
+            .await
+            .unwrap_err()
+            .code(),
+        "not_found"
+    );
     let answer = crate::api::QuestionAnswer {
         id: "q".into(),
         selected: vec!["A".into()],
@@ -564,16 +570,22 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
     assert_eq!(access.host.lock().unwrap().commands_seen, before_commands);
     invalid = batch.clone();
     invalid.source_epoch.clear();
-    assert!(core
-        .answer_question(&key("host-1", "session-1"), &invalid, vec![answer.clone()])
-        .await
-        .is_err());
+    assert_eq!(
+        core.answer_question(&key("host-1", "session-1"), &invalid, vec![answer.clone()])
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
     invalid = batch.clone();
     invalid.phase = "QUESTION_SETTLED".into();
-    assert!(core
-        .answer_question(&key("host-1", "session-1"), &invalid, vec![answer])
-        .await
-        .is_err());
+    assert_eq!(
+        core.answer_question(&key("host-1", "session-1"), &invalid, vec![answer])
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
 }
 
 #[tokio::test]
@@ -1111,13 +1123,33 @@ async fn explicit_resolution_keeps_host_discovery_out_of_the_wait_deadline() {
     // Resolution may be slow; the wait budget starts only after it returns.
     access.host.lock().unwrap().hosts_delay_ms = 500;
     let resolved = core.session_key("session-1").await.unwrap();
-    access.host.lock().unwrap().channel_receipt_delay_ms = 500;
+    let hosts_after_resolution = access.host.lock().unwrap().hosts_queries;
+    assert!(
+        hosts_after_resolution > 0,
+        "resolution must read the Host directory"
+    );
+    // Make a late re-discovery or handshake receipt take far longer than the
+    // wait budget, while the correct path (a 60 ms own timer) stays fast even
+    // under heavy machine load. The dispatch count below proves structurally
+    // that no second discovery ran.
+    access.host.lock().unwrap().hosts_delay_ms = 10_000;
+    access.host.lock().unwrap().channel_receipt_delay_ms = 10_000;
     let started = std::time::Instant::now();
     assert!(matches!(
         core.wait_session(&resolved, 60).await,
         Err(CoreError::Timeout)
     ));
-    assert!(started.elapsed() < Duration::from_millis(400));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "wait_session must enforce its own 60 ms timeout without charging a slow \
+         discovery (10 s) or handshake receipt (10 s), took {elapsed:?}"
+    );
+    assert_eq!(
+        access.host.lock().unwrap().hosts_queries,
+        hosts_after_resolution,
+        "wait_session must not repeat host discovery"
+    );
     assert_eq!(access.host.lock().unwrap().wait_queries, 0);
     // A total deadline that also covers resolution is a CLI-layer concern; Core
     // promises only that a resolved key is not charged a second discovery.

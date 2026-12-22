@@ -18,14 +18,16 @@ import (
 // failure branch without a real database.
 type hookStore struct {
 	*fakeStore
-	enrollmentHook   func(context.Context, string) (store.ExternalEnrollment, error)
-	operationHook    func(context.Context, string) (store.ExternalOperation, error)
-	admitHook        func(context.Context, store.ExternalOperation) (store.ExternalOperation, bool, error)
-	enrollHostHook   func(context.Context, store.ExternalOperation, store.ExternalEnrollment) (store.ExternalEnrollment, string, bool, error)
-	replaceHook      func(context.Context, store.ExternalOperation) (store.ExternalEnrollment, string, error)
-	readyHook        func(context.Context, string, time.Time) (store.ExternalEnrollment, bool, error)
-	markEnforcedHook func(context.Context, string, time.Time) error
-	nonceHook        func(context.Context, []byte, string, time.Time) (bool, error)
+	enrollmentHook    func(context.Context, string) (store.ExternalEnrollment, error)
+	operationHook     func(context.Context, string) (store.ExternalOperation, error)
+	admitHook         func(context.Context, store.ExternalOperation) (store.ExternalOperation, bool, error)
+	enrollHostHook    func(context.Context, store.ExternalOperation, store.ExternalEnrollment) (store.ExternalEnrollment, string, bool, error)
+	replaceHook       func(context.Context, store.ExternalOperation) (store.ExternalEnrollment, string, error)
+	readyHook         func(context.Context, string, time.Time) (store.ExternalEnrollment, bool, error)
+	markEnforcedHook  func(context.Context, string, time.Time) error
+	nonceHook         func(context.Context, []byte, string, time.Time) (bool, error)
+	coverHook         func(context.Context, string, string, string) (bool, error)
+	recordForeignHook func(context.Context, string, string, *store.RemovalTarget, time.Time) error
 }
 
 func (h *hookStore) Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error) {
@@ -82,6 +84,20 @@ func (h *hookStore) ConsumeHostProofNonce(ctx context.Context, nonceHash []byte,
 		return h.nonceHook(ctx, nonceHash, purpose, at)
 	}
 	return h.fakeStore.ConsumeHostProofNonce(ctx, nonceHash, purpose, at)
+}
+
+func (h *hookStore) TargetBootstrapRemovalCover(ctx context.Context, hostID, enrollmentOperationID, enrollmentRevision string) (bool, error) {
+	if h.coverHook != nil {
+		return h.coverHook(ctx, hostID, enrollmentOperationID, enrollmentRevision)
+	}
+	return h.fakeStore.TargetBootstrapRemovalCover(ctx, hostID, enrollmentOperationID, enrollmentRevision)
+}
+
+func (h *hookStore) RecordForeignHostRemoval(ctx context.Context, hostID, removalOperationID string, target *store.RemovalTarget, at time.Time) error {
+	if h.recordForeignHook != nil {
+		return h.recordForeignHook(ctx, hostID, removalOperationID, target, at)
+	}
+	return h.fakeStore.RecordForeignHostRemoval(ctx, hostID, removalOperationID, target, at)
 }
 
 func enrollReadyHost(t *testing.T) harness {
@@ -639,14 +655,17 @@ func TestRecoverCredentialRejectsMismatchedScopes(t *testing.T) {
 		})
 	}
 
-	t.Run("unknown enrollment", func(t *testing.T) {
+	t.Run("unknown enrollment without Host identity keys", func(t *testing.T) {
+		// A target-node bootstrap requires the signed authorization to carry
+		// both Host identity keys; otherwise there is no approved key to verify
+		// the proof against and the request is a scope refusal, not a 404.
 		h := newHarness(t)
 		auth := recoveryAuthorization(h.signer, "host-missing", "ws-fixture-1", "1", "auth-recover-missing")
 		h.signer.authorize(t, auth)
 		proof := signedHostProof(t, h.data.signingKey, PurposeCredentialReplacement,
 			"host-missing", auth.GetAuthorizationId(), issued, "cmVjb3Zlci1taXNzaW5n")
-		if _, err := h.service.RecoverCredential(context.Background(), "host-missing", auth, proof); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("expected not found, got %v", err)
+		if _, err := h.service.RecoverCredential(context.Background(), "host-missing", auth, proof); !errors.Is(err, ErrAuthorizationMismatch) {
+			t.Fatalf("expected a targeted authorization mismatch, got %v", err)
 		}
 	})
 }

@@ -262,6 +262,11 @@ def test_ambiguous_publish_recovers_authenticated_outcome(rust_scenario, rust_pa
         assert command_id == command
 
         proxy.disarm()
+        # The fault proxy closes every Host connection that receives a replayed
+        # command while armed, and the Hub uses bounded exponential reconnect
+        # backoff for ordinary connection loss. Wait for the Host to reconnect
+        # and report online before asking it for the authenticated journal.
+        wait_online(paired_device, scenario.host, timeout=45)
         recovered = paired_device.call("operation", "recover", request_id)["receipt"]
         assert recovered["command_id"] == command_id
         assert recovered["status"] == "succeeded"

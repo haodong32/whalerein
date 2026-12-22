@@ -55,6 +55,11 @@ type database interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	Begin(context.Context) (pgx.Tx, error)
+	// BeginRead starts a read-only transaction that must not run write-path
+	// session-authority cleanup or accept writes. SQLite enforces this with
+	// PRAGMA query_only for the transaction duration; the wrapper resets it
+	// on Commit/Rollback.
+	BeginRead(context.Context) (pgx.Tx, error)
 }
 
 // Store is the node-local state store. It is safe for concurrent use. Legacy
@@ -90,6 +95,13 @@ func (s *Store) poolBegin(ctx context.Context) (pgx.Tx, error) {
 		return nil, errors.New("store: no database pool")
 	}
 	return s.db.Begin(ctx)
+}
+
+func (s *Store) poolReadBegin(ctx context.Context) (pgx.Tx, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: no database pool")
+	}
+	return s.db.BeginRead(ctx)
 }
 
 func (s *Store) poolQuery(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {

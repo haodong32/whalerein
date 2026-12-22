@@ -418,4 +418,43 @@ mod tests {
             OpenedEvent::StaleCounter
         ));
     }
+
+    #[test]
+    fn open_event_decodes_a_catalog_invalidation_without_an_update() {
+        // The new Host sends catalog-only payloads to clients that advertised
+        // `ChannelHello.catalog_changed_events`; the reader must classify them
+        // instead of demanding a watch-scoped update.
+        let channel = SecureChannel::from_keys(
+            crate::security::channel::ChannelKeys::from_split(([7u8; 32], [9u8; 32])),
+            "chan-1",
+            "host-1",
+            "device-1",
+        )
+        .unwrap();
+        let aad = EventAad {
+            host_id: "host-1",
+            device_id: "device-1",
+            channel_id: channel.channel_id(),
+            created_at_unix_ms: 11,
+        };
+        let payload = EventPayload {
+            update: None,
+            watch_closed: None,
+            catalog_changed: Some(whalerein_proto::HostCatalogChanged { version: 42 }),
+        };
+        let frame = channel.seal_event(&aad, &payload.encode_to_vec()).unwrap();
+        let envelope = EventEnvelope {
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            channel_id: frame.channel_id,
+            created_at_unix_ms: 11,
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            ..Default::default()
+        };
+        match open_event(&channel, &envelope).unwrap() {
+            OpenedEvent::CatalogChanged(changed) => assert_eq!(changed.version, 42),
+            other => panic!("catalog invalidation classified as {other:?}"),
+        }
+    }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use whalerein_adapter_jsonrpc::{PendingRequests, RequestIds};
 
 use crate::protocol::{parse_incoming, Incoming, JsonId, RpcError};
@@ -74,7 +74,6 @@ pub(crate) struct RpcClient {
     outbound: mpsc::Sender<Outbound>,
     pending: PendingRequests<JsonId, Result<Value, RpcError>>,
     alive: AtomicBool,
-    closed: Notify,
     stop: watch::Sender<bool>,
     requests: mpsc::Sender<ServerRequest>,
     notifications: broadcast::Sender<Notification>,
@@ -107,7 +106,6 @@ impl RpcClient {
             outbound: outbound_tx,
             pending: PendingRequests::new(usize::MAX),
             alive: AtomicBool::new(true),
-            closed: Notify::new(),
             stop: stop_tx,
             requests: request_tx,
             notifications: notification_tx,
@@ -225,14 +223,12 @@ impl RpcClient {
     }
 
     pub(crate) async fn wait_closed(&self) {
-        if !self.is_alive() {
-            return;
-        }
-        let notified = self.closed.notified();
-        if !self.is_alive() {
-            return;
-        }
-        notified.await;
+        // The stop watch is level-triggered: subscribing after a close observes
+        // `true`, and a concurrent close wakes the wait. A `Notify` waiter that
+        // registers between the final liveness check and its first poll would
+        // miss `notify_waiters` and leave the approval/question cleanup blocked.
+        let mut stop = self.stop.subscribe();
+        let _ = stop.wait_for(|stopped| *stopped).await;
     }
 
     /// Detach the transport: fail outstanding requests, stop both tasks and
@@ -247,7 +243,6 @@ impl RpcClient {
         }
         self.pending.close();
         self.stop.send_replace(true);
-        self.closed.notify_waiters();
     }
 
     fn take_id(&self) -> JsonId {
@@ -355,6 +350,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
 
     struct ChannelWriter {
         sender: StdMutex<Option<mpsc::UnboundedSender<Value>>>,

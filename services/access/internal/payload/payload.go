@@ -45,8 +45,9 @@ var (
 	ErrDigestMismatch = errors.New("payload body digest does not match the reservation")
 )
 
-// MaxReadersPerObject bounds unexpired reader leases for one object.
-const MaxReadersPerObject = 32
+// MaxReadersPerObject bounds unexpired reader leases for one object. The store
+// enforces the same bound atomically inside OpenPayloadRead.
+const MaxReadersPerObject = store.MaxPayloadReadersPerObject
 
 // Object is one persisted payload metadata row.
 type Object = store.PayloadObject

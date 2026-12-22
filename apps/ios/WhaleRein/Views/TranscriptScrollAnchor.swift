@@ -151,7 +151,13 @@ struct TranscriptScrollAnchor: Equatable {
                     return .none
                 }
                 return .convergeImmediately
-            case .jumpingToBottom, .readingHistory:
+            case .jumpingToBottom:
+                return .none
+            case .readingHistory:
+                // A reflowed row can change the reported distance without a
+                // tail id change; refresh the near-bottom report so the
+                // control reflects where the reader actually is.
+                refreshReports(metrics)
                 return .none
             }
 
@@ -179,6 +185,7 @@ struct TranscriptScrollAnchor: Equatable {
                 }
                 return .none
             case .readingHistory:
+                refreshReports(metrics)
                 return .none
             }
 
@@ -192,6 +199,7 @@ struct TranscriptScrollAnchor: Equatable {
                 return .none
             case .readingHistory:
                 hasUnreadBelow = true
+                refreshReports(metrics)
                 return .none
             }
 
@@ -423,6 +431,95 @@ enum TranscriptBottomConvergence {
         guard host.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold else { return false }
         host.setOffsetY(host.bottomOffsetY, animated: true)
         return true
+    }
+}
+
+/// Offset choice for a snapshot that changed the rows above the reader while
+/// keeping a row that was already on screen.
+enum TranscriptOffsetPreservation {
+    /// Keeps the anchor row at its previous viewport position when both
+    /// per-row heights are available; otherwise falls back to the total content
+    /// delta (or `fallbackDelta` when the caller can isolate the head-trim
+    /// part). The result is clamped to the scrollable range.
+    static func offset(
+        oldOffset: CGFloat,
+        contentDelta: CGFloat,
+        anchorInViewport: CGFloat?,
+        newAnchorMinY: CGFloat?,
+        minOffset: CGFloat,
+        maxOffset: CGFloat,
+        fallbackDelta: CGFloat? = nil
+    ) -> CGFloat {
+        let candidate: CGFloat
+        if let anchorInViewport, let newAnchorMinY {
+            candidate = newAnchorMinY - anchorInViewport
+        } else {
+            candidate = oldOffset + (fallbackDelta ?? contentDelta)
+        }
+        return min(maxOffset, max(minOffset, candidate))
+    }
+}
+
+/// Chooses the first surviving row that was visible at the old offset.
+///
+/// Both reader-anchor preservation and head-trim anchoring use this selector so
+/// they never anchor an offscreen row: an offscreen row can lack layout
+/// attributes, which forces the content-delta fallback even when the tail also
+/// grew. A row is visible when its frame extends below the old offset.
+enum TranscriptVisibleRowAnchor {
+    struct Selection: Equatable {
+        let rowId: TranscriptRowID
+        /// The row's `minY` relative to the old viewport top.
+        let inViewport: CGFloat?
+    }
+
+    static func select(
+        oldRowIds: [TranscriptRowID],
+        survivingRowIds: Set<TranscriptRowID>,
+        oldOffsetY: CGFloat,
+        frame: (TranscriptRowID) -> CGRect?
+    ) -> Selection? {
+        for rowId in oldRowIds where survivingRowIds.contains(rowId) {
+            guard let frame = frame(rowId), frame.maxY > oldOffsetY + 0.5 else { continue }
+            return Selection(rowId: rowId, inViewport: frame.minY - oldOffsetY)
+        }
+        return nil
+    }
+}
+
+/// Anchor selection for a head trim.
+///
+/// Head trims first use the shared visible-row selector. Only when no
+/// surviving row was visible do they fall back to the first surviving message
+/// row; that fallback may still carry layout attributes, but a nil-attribute
+/// fallback must not absorb tail growth into the old offset.
+enum TranscriptHeadTrimAnchor {
+    static func select(
+        oldRowIds: [TranscriptRowID],
+        newRowIds: [TranscriptRowID],
+        oldOffsetY: CGFloat,
+        frame: (TranscriptRowID) -> CGRect?
+    ) -> TranscriptVisibleRowAnchor.Selection? {
+        let surviving = Set(newRowIds)
+        if let visible = TranscriptVisibleRowAnchor.select(
+            oldRowIds: oldRowIds,
+            survivingRowIds: surviving,
+            oldOffsetY: oldOffsetY,
+            frame: frame
+        ) {
+            return visible
+        }
+        let oldIds = Set(oldRowIds)
+        guard let fallback = newRowIds.first(where: { rowId in
+            guard case .message = rowId else { return false }
+            return oldIds.contains(rowId)
+        }) else {
+            return nil
+        }
+        return TranscriptVisibleRowAnchor.Selection(
+            rowId: fallback,
+            inViewport: frame(fallback).map { $0.minY - oldOffsetY }
+        )
     }
 }
 

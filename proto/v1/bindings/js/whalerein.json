@@ -949,6 +949,10 @@
                 "payload_reference": {
                   "type": "PayloadReference",
                   "id": 9
+                },
+                "catalog_changed": {
+                  "type": "bool",
+                  "id": 10
                 }
               }
             },
@@ -1478,6 +1482,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 7
+                },
+                "catalog_changed_events": {
+                  "type": "bool",
+                  "id": 9
                 }
               }
             },

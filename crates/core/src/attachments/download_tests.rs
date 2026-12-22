@@ -483,6 +483,115 @@ async fn streams_a_multi_frame_object_into_the_verified_final_file() {
 }
 
 #[tokio::test]
+async fn streamed_download_matrix_handles_exact_frame_boundaries() {
+    use whalerein_crypto::attachment_stream::FRAME_BYTES;
+
+    let (directory, core, access) = paired().await;
+    for (index, len) in [
+        0usize,
+        1,
+        FRAME_BYTES - 1,
+        FRAME_BYTES,
+        FRAME_BYTES + 1,
+        FRAME_BYTES * 2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = (0..len)
+            .map(|offset| (offset % 251) as u8)
+            .collect::<Vec<_>>();
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                &format!("frame-{index}.bin"),
+                bytes.clone(),
+            ));
+        }
+        let destination = directory.path().join(format!("frames-{index}"));
+        std::fs::create_dir(&destination).unwrap();
+        let mut progress = Vec::new();
+        let outcome = core
+            .download_attachment(request(&destination), &Cancellation::new(), |update| {
+                progress.push(update.received);
+            })
+            .await
+            .unwrap_or_else(|error| panic!("frame boundary size {len}: {error}"));
+        assert_eq!(outcome.bytes, len as u64, "size {len}");
+        assert_eq!(
+            outcome.sha256,
+            crate::util::sha256_hex(&bytes),
+            "size {len}"
+        );
+        assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes, "size {len}");
+        assert!(
+            progress.windows(2).all(|pair| pair[0] <= pair[1]),
+            "progress must not regress at size {len}: {progress:?}"
+        );
+        assert_eq!(
+            progress.last().copied(),
+            Some(len as u64),
+            "final progress at size {len}"
+        );
+        no_staging(&destination);
+    }
+}
+
+#[tokio::test]
+async fn a_retry_after_a_failed_stream_starts_over_and_commits_the_full_object() {
+    let (directory, core, access) = paired().await;
+    let bytes = (0..(2 * 1024 * 1024 + 17))
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.attachment_streaming = true;
+        host.relay_tamper = true;
+        host.put_attachment(attachment(
+            "session-1",
+            "attachment-1",
+            "retry.bin",
+            bytes.clone(),
+        ));
+    }
+    let destination = directory.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let error = core
+        .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "security_error");
+    assert!(files(&destination).is_empty());
+    no_staging(&destination);
+
+    access.host.lock().unwrap().relay_tamper = false;
+    let mut progress = Vec::new();
+    let outcome = core
+        .download_attachment(request(&destination), &Cancellation::new(), |update| {
+            progress.push(update.received);
+        })
+        .await
+        .expect("a new transfer after a failed stream");
+    assert_eq!(outcome.bytes, bytes.len() as u64);
+    assert_eq!(outcome.sha256, crate::util::sha256_hex(&bytes));
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+    assert_eq!(
+        progress.first().copied(),
+        Some(0),
+        "the retry is a fresh transfer, not a resume from the failed staging data"
+    );
+    assert!(progress.windows(2).all(|pair| pair[0] <= pair[1]));
+    no_staging(&destination);
+    assert!(
+        access.host.lock().unwrap().relay_object_reads >= 2,
+        "the object was read again from the start"
+    );
+}
+
+#[tokio::test]
 async fn a_wrong_plaintext_digest_aborts_the_object_stream_and_cleans_up() {
     let (directory, core, access) = paired().await;
     let bytes = vec![3u8; 1024 * 1024 + 7];

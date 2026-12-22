@@ -369,6 +369,20 @@ test('binds native create, fork, state, and fixed-cut chronological history', as
   })
 })
 
+test('an oversized history item is reported as a response size failure', async () => {
+  const { call, controller, session } = makeFixture()
+  // The Host turns RESPONSE_TOO_LARGE into payload_too_large so a client knows
+  // the message cannot be delivered in a page rather than treating the read as
+  // an uncertain, retryable source failure. Inventory keeps LIMIT_EXCEEDED.
+  controller.events = async () => ({
+    cursor: 9,
+    records: [event(9, 'user/message', { content: [{ type: 'text', text: 'a'.repeat(8 * 1024 * 1024) }] })],
+    hasMore: false,
+  })
+  await assert.rejects(call('session.history', session), { code: ERROR.RESPONSE_TOO_LARGE })
+  await assert.rejects(call('session.history', { ...session, after_seq: 8 }), { code: ERROR.RESPONSE_TOO_LARGE })
+})
+
 test('binds prompt admission, target turn checks, interrupt, and independent waits', async () => {
   const { call, controller, session, trace, state } = makeFixture()
   assert.deepEqual(await call('session.send', {

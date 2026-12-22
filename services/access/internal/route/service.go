@@ -59,6 +59,10 @@ type Service struct {
 	// Summary persists verified observations and rejects duplicate or older updates.
 	Summary       func(context.Context, string, uint64, routeproof.Summary, time.Time) (bool, error)
 	StandaloneKey func(context.Context, string) ([]byte, error)
+	// OnAttached runs after a queued attach succeeds during Reconcile. Access
+	// uses it to advance a deferred enrollment to ready and trigger the
+	// heartbeat; an error keeps the queued attach pending so readiness retries.
+	OnAttached func(context.Context, string) error
 
 	mu              sync.Mutex
 	pending         map[string]*whalereinv1.HostRoute
@@ -507,13 +511,24 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	var errs []error
 	for _, attach := range attaches {
 		receivedAt := time.UnixMilli(attach.GetSummaryReceivedAtUnixMs())
+		attached := false
 		if !routeproof.Stale(receivedAt, s.clock(), routeproof.DefaultHeartbeat) {
 			err := s.Control.Attach(ctx, attach)
 			switch {
 			case err == nil:
 				s.rememberRoute(attach)
+				attached = true
 			case !errors.Is(err, ErrRouteAttachRefused):
 				errs = append(errs, err)
+				continue
+			}
+		}
+		if attached && s.OnAttached != nil {
+			if callbackErr := s.OnAttached(ctx, attach.GetHostId()); callbackErr != nil {
+				errs = append(errs, callbackErr)
+				// The route is attached, but readiness was not recorded. Keep
+				// the queued entry so the next Reconcile retries the idempotent
+				// attach and advances enrollment.
 				continue
 			}
 		}

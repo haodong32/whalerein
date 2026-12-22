@@ -29,6 +29,9 @@ EVIDENCE = ROOT / ".local-docs" / "acceptance" / "add-ios-client"
 STATE = ROOT / ".data" / "ios-stack" / "current" / "state.json"
 MESSAGE = "fixture validation message"
 CLI_PATH = ROOT / "target" / "debug" / "whalerein"
+# Host reconnects with bounded exponential backoff (1s, 2s, 4s, ...); poll for
+# the real online state instead of racing a fixed delay after a restart.
+HOST_RECOVERY_TIMEOUT = 30.0
 
 
 def run(argv: list[str], *, input_text: str | None = None, timeout: float = 120.0):
@@ -104,6 +107,35 @@ def cli_call(
     recorder.cli_output.append(f"$ {display}\n{json.dumps(observed)}\n")
     recorder.add(name, ok, display, observed)
     return envelope.get("data") or {}
+
+
+def wait_for_host_online(contract: dict, config: str, timeout: float = HOST_RECOVERY_TIMEOUT) -> bool:
+    """Poll `host list` until the contract Host reports online or timeout.
+
+    The Host reconnects with bounded exponential backoff, so rapid Access/ws
+    restarts can need 2s or more before the Host is online again. The
+    subsequent `cli_call` still asserts the online recovery; this helper only
+    waits until that state can be observed.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        completed = run(
+            [str(CLI_PATH), "--config", config, "--json", "--yes", "host", "list"],
+            timeout=120,
+        )
+        envelope = cli_envelope(completed.stdout)
+        hosts = (envelope.get("data") or {}).get("hosts", [])
+        online = (
+            completed.returncode == 0
+            and not envelope.get("error")
+            and any(
+                host.get("host_id") == contract["host_id"] and host.get("online")
+                for host in hosts
+            )
+        )
+        if online or time.monotonic() >= deadline:
+            return online
+        time.sleep(0.5)
 
 
 def main() -> int:
@@ -418,7 +450,7 @@ def main() -> int:
                 f"ios_stack.py restart {target}",
                 {"exit": restarted.returncode},
             )
-            time.sleep(1.0)
+            wait_for_host_online(contract, client_config)
             cli_call(
                 recorder,
                 f"list hosts after {target} restart",

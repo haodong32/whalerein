@@ -138,6 +138,55 @@ Access returns the replacement credential with the serving node ID,
 incarnation and authority public key. The Hub uses those fields to rebuild its
 local routing context even if no previous credential remains.
 
+### Target-node credential bootstrap (idle Hub migration)
+
+Cloud may retarget an idle Hub to a different Access node by minting a
+`host_credential_recovery` authorization whose audience and region name the
+target and whose signed `precondition` carries the original approved enrollment
+operation id. The authorization's own `operationId` remains the fresh recovery
+operation. The Hub presents the same replacement route on the target, which has
+no local enrollment for the Host.
+
+Access verifies the issuer, audience, region, purpose and expiry as for any
+authorization, then requires the host id, workspace, revision and both approved
+Host identity keys from the signed authorization to match the request. The
+`precondition` must be a valid opaque enrollment-operation id and must differ
+from the fresh recovery operation id; an empty, invalid or equal value is
+refused (`403 authorization refused`) so a migration cannot appear to succeed
+while Central's approved binding still names another operation. The Host proves
+possession with a `credential_replacement` proof whose subject is the
+authorization id. Access consumes the single-use proof nonce, admits the
+recovery operation under the fresh authorization operation id, and in one
+transaction creates the enrollment with `operation_id` from `precondition`,
+`current_credential_operation_id` from the recovery operation, credential
+generation 1 and one hashed credential delivered in that response. The recovery
+operation row, its credential generation and later replay checks are fenced by
+the fresh operation; the enrollment keeps the original operation so Central's
+`BindingByEnrollment` still resolves the migrated Host.
+
+A same-operation replay with a fresh proof returns the recorded credential-free
+receipt and never a second credential. A local enrollment that is disabled or
+bound to a different workspace, revision, Host keys or original operation is
+refused instead of overwritten. Same-node recovery already has the enrollment
+and needs no target bootstrap: an empty `precondition` is ignored, while a
+non-empty one must match the local enrollment's original operation and Host key
+pair or the recovery is refused as differently bound.
+
+Until the target records `HostReady`, the pending bootstrap and any
+device-grant/revocation-fence rows for that Host are omitted from the target's
+control-plane heartbeat, so Central's stale-route check cannot evict the
+migrating Host before the target route exists. Readiness advances only after a
+successful route attach or when the exact route generation is already open:
+`HostReady` marks the enrollment ready and triggers its immediate heartbeat
+only then. A terminal attach refusal or a queued attach leaves the enrollment
+pending; if a queued attach later succeeds in `Reconcile`,
+`route.Service.OnAttached` marks readiness and triggers the heartbeat, and a
+callback failure keeps the queued attach retryable. This rule is shared with
+the control-plane heartbeat description in
+[access.md](access.md#control-plane-heartbeat), including its pending-migration
+design note: Cloud has no explicit pending-migration state, so a hidden target
+bootstrap may appear to Central as awaiting enrollment/missing.
+
 A disabled enrollment can receive a higher revision only if sign-in occurred
 after disable and the workspace and both keys match its existing binding.
 Automatic repair from an App session that was already active at disable

@@ -25,6 +25,7 @@ func TestSubmitMapsStableRequestFailuresToReceiptStatuses(t *testing.T) {
 		{"expired request or reference", requests.ErrExpired, ReplyConflict, false},
 		{"missing referenced object", requests.ErrNotFound, ReplyNotFound, false},
 		{"conflicting request identity", requests.ErrConflict, ReplyConflict, false},
+		{"same command id with a different payload digest", requests.ErrDigestMismatch, ReplyConflict, false},
 		{"temporary unavailability", requests.ErrUnavailable, ReplyUnavailable, false},
 		{"forbidden scope", requests.ErrForbidden, 0, true},
 		{"invalid reference or input", requests.ErrInvalidRequest, 0, true},

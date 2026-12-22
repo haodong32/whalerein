@@ -51,3 +51,18 @@ test('rejects corrupted profile identity and unsupported DSH versions', async t 
   for (const version of ['0.2.2', '0.2.2-rc.11', '0.2.3', '0.3.0', '1.0.0']) assertDshVersion(version)
   await assert.rejects(createIdentity({}, '0.2.2-rc.1'), /requires a profile context/)
 })
+
+test('compares DSH versions against the supplied minimum version', () => {
+  // The default minimum comes from MIN_DSH_VERSION; the comparator itself must
+  // not hardcode its minor/patch parts, or raising the constant would silently
+  // keep accepting versions below the new minimum.
+  assert.throws(() => assertDshVersion('0.2.9', '0.3.0'), /0\.3\.0/)
+  assert.throws(() => assertDshVersion('0.9.9', '1.0.0'), /1\.0\.0/)
+  assert.throws(() => assertDshVersion('1.0.0-beta.1', '1.0.0-rc.1'), /1\.0\.0-rc\.1/)
+  assert.throws(() => assertDshVersion('0.2.2-rc.0', '0.2.2-rc.1'), /0\.2\.2-rc\.1/)
+  for (const version of ['0.3.0', '1.0.0', '1.0.0-rc.1', '1.0.0-rc.2', '1.0.0-rc.10']) {
+    assertDshVersion(version, version)
+  }
+  assertDshVersion('0.3.1', '0.3.0')
+  assertDshVersion('1.0.0', '1.0.0-rc.1')
+})

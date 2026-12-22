@@ -157,9 +157,14 @@ Session IDs belong to the selected Host.
   batch has settled or advanced; only when the Host proves the identity absent
   does the command fall through to a fresh answer (and its input requirements).
   Recovery is scoped to the session of the local answer command: a command id
-  recorded for another session is refused with `conflict` (exit 8), and an
-  unbound or foreign answer handle is not attributed to the requested session
-  and returns `unknown` (exit 7) instead of being blindly resubmitted.
+  recorded for another session is refused with `conflict` (exit 8), a command
+  id this profile recorded as a non-answer lifecycle command (`create`/`fork`)
+  is refused locally with `conflict` (exit 8) even before Host recovery, and a
+  durable non-answer command whose outcome the Host journal proves is refused
+  with `conflict` (exit 8) because the requested answer was never submitted
+  under it. A pending/non-terminal command without such local proof (for
+  example a still-unresolved `send`) returns `unknown` (exit 7), as does an
+  unbound or foreign answer handle, instead of being blindly resubmitted.
 - `session send <id> <text>` follows the submitted message's reply and renders
   the confirmed committed message in the original command. `--detach` returns
   the submission receipt. `--timeout <seconds>` limits observation. Pending

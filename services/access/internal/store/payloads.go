@@ -23,6 +23,11 @@ const (
 	PayloadDeleted  = "deleted"
 )
 
+// MaxPayloadReadersPerObject bounds unexpired reader leases for one object.
+// The limit is enforced inside the OpenPayloadRead transaction so concurrent
+// callers that observed the same pre-check count cannot both cross the bound.
+const MaxPayloadReadersPerObject = 32
+
 // Payload admission refusal reasons returned by ReservePayload. They map to
 // the payload package's typed errors; the store never decides HTTP semantics.
 const (
@@ -37,6 +42,10 @@ var ErrPayloadDuplicate = errors.New("payload object already exists")
 // ErrPayloadScopeMismatch reports a release attempt with a foreign scope. It is
 // deliberately distinct from a missing row so callers do not reveal existence.
 var ErrPayloadScopeMismatch = errors.New("payload scope mismatch")
+
+// ErrPayloadReaderLimit reports that an object already holds the maximum
+// unexpired reader leases.
+var ErrPayloadReaderLimit = errors.New("payload reader limit reached")
 
 // PayloadObject is one temporary ciphertext metadata row. Digest is the raw
 // SHA-256 of the exact ciphertext body.
@@ -436,6 +445,9 @@ func (s *Store) OpenPayloadRead(ctx context.Context, scope PayloadReadScope, lea
 	}
 	if !object.ExpiresAt.After(now) {
 		return PayloadObject{}, ErrNotFound
+	}
+	if object.ReaderCount >= MaxPayloadReadersPerObject {
+		return PayloadObject{}, ErrPayloadReaderLimit
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO temporary_ciphertext_leases (lease_id, object_id, created_at)
 		VALUES (?1, ?2, ?3)`, leaseID, object.ObjectID, now); err != nil {

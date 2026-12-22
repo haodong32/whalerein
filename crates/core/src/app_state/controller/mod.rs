@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app_state::action::AppAction;
-use crate::app_state::backend::{AttachmentRequest, CoreBackend, SendFollowResult};
+use crate::app_state::backend::{
+    AttachmentRequest, CachedAgentLookup, CoreBackend, SendFollowResult,
+};
 use crate::app_state::delta::LiveDelta;
 use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::observer::{
@@ -469,6 +471,7 @@ impl Shared {
         self.abort_pairing();
         self.stop_observation();
         self.stop_host_monitor_task();
+        self.abort_session_list_reconcile();
         let active: Vec<((SessionRef, String), Cancellation)> = self
             .downloads
             .lock()
@@ -492,6 +495,14 @@ impl Shared {
         if let Some(task) = self.host_monitor.lock().expect("host monitor").take() {
             task.abort();
         }
+    }
+
+    /// Drop any in-flight single-flight session-list reconcile and its fence
+    /// bookkeeping. Only an identity reset or shutdown may cancel the load: a
+    /// monitor restart or stop must let an already-started page load settle,
+    /// otherwise the store would stay `Loading` with no owner to apply or fail
+    /// its token.
+    fn abort_session_list_reconcile(&self) {
         let mut reconcile = self
             .session_list_reconcile
             .lock()
@@ -690,6 +701,7 @@ impl AppController {
     pub fn shutdown(&self) {
         self.shared.stop_observation();
         self.shared.stop_host_monitor_task();
+        self.shared.abort_session_list_reconcile();
         self.shared.abort_pairing();
         let backend = Arc::clone(&self.shared.backend);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
