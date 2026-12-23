@@ -533,8 +533,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case standalonePairingServerMismatchBody = "standalone.pairing.serverMismatchBody"
     case standalonePairingLocalNetworkTitle = "standalone.pairing.localNetworkTitle"
     case standalonePairingLocalNetworkHint = "standalone.pairing.localNetworkHint"
-    case standalonePairingCompleted = "standalone.pairing.completed"
-    case standalonePairingCompletedBody = "standalone.pairing.completedBody"
     case standalonePairingServerOriginLabel = "standalone.pairing.serverOriginLabel"
     case standalonePairingBack = "standalone.pairing.back"
     case standalonePairingUseCloud = "standalone.pairing.useCloud"
@@ -615,8 +613,6 @@ extension L10n {
     static let standalonePairingServerMismatchBody = L10nKey.standalonePairingServerMismatchBody
     static let standalonePairingLocalNetworkTitle = L10nKey.standalonePairingLocalNetworkTitle
     static let standalonePairingLocalNetworkHint = L10nKey.standalonePairingLocalNetworkHint
-    static let standalonePairingCompleted = L10nKey.standalonePairingCompleted
-    static let standalonePairingCompletedBody = L10nKey.standalonePairingCompletedBody
     static let standalonePairingServerOriginLabel = L10nKey.standalonePairingServerOriginLabel
     static let standalonePairingBack = L10nKey.standalonePairingBack
     static let standalonePairingTlsUntrustedTitle = L10nKey.standalonePairingTlsUntrustedTitle

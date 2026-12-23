@@ -583,7 +583,6 @@ struct CloudStandaloneIsolationTests {
             .standalonePairingActionCA,
             .standalonePairingInsecureHttpTitle,
             .standalonePairingServerMismatchTitle,
-            .standalonePairingCompleted,
             .standalonePairingUseCloud,
             .standalonePairingClipboardPill,
             .settingsStandaloneHostsTitle,

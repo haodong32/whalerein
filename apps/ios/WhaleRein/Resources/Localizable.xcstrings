@@ -664,40 +664,6 @@
         }
       }
     },
-    "standalone.pairing.completed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Paired"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "配对成功"
-          }
-        }
-      }
-    },
-    "standalone.pairing.completedBody" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ready in your session list."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已添加到会话列表。"
-          }
-        }
-      }
-    },
     "standalone.pairing.continue" : {
       "extractionState" : "manual",
       "localizations" : {

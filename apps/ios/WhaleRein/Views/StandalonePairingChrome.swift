@@ -1,54 +1,8 @@
-// Shared chrome for the standalone pairing flow: drawer container, clipboard
-// quick action, notice cards and the bottom action bar. Kept out of the flow
-// view so that file stays within the view line budget.
+// Shared chrome for the standalone pairing flow: clipboard quick action,
+// notice cards, and native link/CA sheets. Kept out of the flow view so that
+// file stays within the view line budget.
 
 import SwiftUI
-
-/// Bottom-anchored modal sheet surface for secondary pairing controls (manual
-/// link entry over the live camera, or custom CA import). Uses a dimmed
-/// backdrop and flush bottom corners instead of floating over a second row of
-/// buttons.
-struct StandalonePairingDrawerCard<Content: View>: View {
-    let title: L10nKey
-    var onClose: () -> Void
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(title.key)
-                    .font(.headline)
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(L10n.standalonePairingCollapse.key))
-                .accessibilityIdentifier("standalone.drawer.close")
-            }
-            content
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 20)
-        .padding(.bottom, 28)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color(.systemBackground),
-            in: UnevenRoundedRectangle(
-                topLeadingRadius: 28,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 28,
-                style: .continuous
-            )
-        )
-        .shadow(color: .black.opacity(0.18), radius: 24, y: -4)
-        .accessibilityIdentifier("standalone.drawer")
-    }
-}
 
 /// Compact clipboard suggestion pill. Reading the pasteboard stays behind an
 /// explicit tap so iOS never raises an unsolicited paste prompt.
@@ -138,45 +92,6 @@ struct StandalonePairingNoticeCard: View {
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
         .accessibilityIdentifier(identifier)
-    }
-}
-
-/// Bottom action bar with the two drawers. Camera stays the primary surface;
-/// both entries are visually secondary.
-struct StandalonePairingActionBar: View {
-    let selected: StandalonePairingDrawer?
-    let onToggle: (StandalonePairingDrawer) -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            barButton(.link, title: L10n.standalonePairingActionPaste, systemImage: "link")
-            barButton(.ca, title: L10n.standalonePairingActionCA, systemImage: "checkmark.seal")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-    }
-
-    private func barButton(
-        _ drawer: StandalonePairingDrawer,
-        title: L10nKey,
-        systemImage: String
-    ) -> some View {
-        let isActive = selected == drawer
-        return Button {
-            onToggle(drawer)
-        } label: {
-            Label(title.key, systemImage: systemImage)
-                .font(.subheadline.weight(isActive ? .semibold : .medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .foregroundStyle(isActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-                .liquidGlass(in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("standalone.actionBar.\(drawer.rawValue)")
     }
 }
 

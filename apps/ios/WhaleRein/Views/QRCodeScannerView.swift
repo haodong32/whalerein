@@ -76,14 +76,15 @@ struct QRCodeScannerView: View {
             CameraPreviewLayerView(layer: capture.previewLayer)
                 .ignoresSafeArea()
 
-            // Dark translucent scrim with a clean centered cutout aligned to
-            // the exact same y-offset as `ScannerReticle`.
-            ScannerScrimOverlay(cutoutSize: 248, cornerRadius: 24, verticalOffset: -48)
-                .ignoresSafeArea()
-
-            ScannerReticle()
-                .frame(width: 248, height: 248)
-                .offset(y: -48)
+            // Dark translucent scrim with a clean centered cutout and corner
+            // brackets sharing the exact same full-screen coordinate space.
+            ZStack {
+                ScannerScrimOverlay(cutoutSize: 248, cornerRadius: 24, verticalOffset: -48)
+                ScannerReticle()
+                    .frame(width: 248, height: 248)
+                    .offset(y: -48)
+            }
+            .ignoresSafeArea()
 
             VStack(spacing: 6) {
                 Text(L10n.standalonePairingScanTitle.key)
@@ -153,65 +154,6 @@ struct QRCodeScannerView: View {
                 break
             }
         }
-    }
-
-    private func openSettings() {
-        #if canImport(UIKit)
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
-        #else
-        onRequestManualEntry()
-        #endif
-    }
-}
-
-private struct ScannerFallbackCard: View {
-    let title: L10nKey
-    let message: L10nKey
-    let identifier: String
-    let primaryTitle: L10nKey
-    let primaryAction: () -> Void
-    let secondaryTitle: L10nKey?
-    let secondaryAction: (() -> Void)?
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "camera.viewfinder")
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            VStack(spacing: 6) {
-                Text(title.key)
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                Text(message.key)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            VStack(spacing: 10) {
-                Button(action: primaryAction) {
-                    Text(primaryTitle.key)
-                        .fontWeight(.semibold)
-                }
-                .glassButtonStyle(prominent: true)
-                .accessibilityIdentifier("\(identifier).primary")
-                if let secondaryTitle, let secondaryAction {
-                    Button(action: secondaryAction) {
-                        Text(secondaryTitle.key)
-                            .fontWeight(.medium)
-                    }
-                    .glassButtonStyle()
-                    .accessibilityIdentifier("\(identifier).secondary")
-                }
-            }
-            .padding(.top, 6)
-        }
-        .padding(.horizontal, 32)
-        .frame(maxWidth: 340)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.bottom, 72)
-        .accessibilityIdentifier(identifier)
     }
 }
 

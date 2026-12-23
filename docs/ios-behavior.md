@@ -122,16 +122,18 @@ host switcher, Settings, the no-Host empty state and the computer directory offe
 no "Add Host" or self-hosted pairing entry. Instead the welcome page secondary
 self-hosted action and the paired-state "add computer" entries open one
 `StandalonePairingFlowView` container: camera-first QR scanning, a clipboard quick
-action when the pasteboard holds a `whalerein://pair` link, and manual-link and
-self-signed-CA drawers as secondary entries. On Cloud the container materializes
+action when the pasteboard holds a `whalerein://pair` link, a native manual-link
+sheet over the live camera, and a self-signed-CA sheet in the top-right toolbar
+menu. On Cloud the container materializes
 `instances/standalone/instance.toml` through Core's `appConfigPrepareInstance` and
 holds an in-memory Standalone bridge, but it never writes `app.active_instance`:
 back, cancel, a process kill or a revocation destroys the temporary bridge and
-leaves Cloud selected. Importing or removing a CA in the drawer rewrites only the
+leaves Cloud selected. Importing or removing a CA in the CA sheet rewrites only the
 Standalone instance config and reloads only that temporary bridge; when the
 active instance is already Standalone the same intent reloads the activation
 instead, so Core re-reads the trust root. Only a completed Core pairing persists
-`activate(id: "standalone")` and replaces the AppRuntime activation; a failed
+`activate(id: "standalone")` and replaces the AppRuntime activation, transitioning
+straight into the paired workspace without an intermediate confirmation screen; a failed
 activation switch after the pairing leaves the document unchanged and surfaces
 the single switch-failure alert. A `whalerein://pair` link opened from another app
 enters the same container (queued on its pairing model when the container is
@@ -140,7 +142,7 @@ still goes to the inline invitation entry. The clipboard quick action is shown
 from `UIPasteboard.hasStrings` only, because reading the contents on appearance
 raises the iOS paste prompt; the contents are read and validated on the explicit
 tap before use. A `tls_untrusted` pairing failure opens
-the CA drawer in place with a retry, and an insecure `http://` invitation shows a
+the CA sheet in place and retries automatically after import, and an insecure `http://` invitation shows a
 text and icon warning on the fingerprint page before it can be confirmed. The
 fingerprint page is driven by Core's side-effect-free `pairing_preflight` facts
 (canonical server origin, plaintext and local-network flags, bound-server
@@ -153,9 +155,9 @@ invitation pairing.
 
 Camera and local-network access are declared in both Info.plist channels
 (`NSCameraUsageDescription`, `NSLocalNetworkUsageDescription`) and localized
-through `Resources/InfoPlist.xcstrings`. A denied or unavailable camera degrades
-in place to guidance, an "open Settings" action and the manual-paste entry; the
-scanner never dead-ends. ATS is unchanged on purpose: Core performs HTTP/WebSocket
+through `Resources/InfoPlist.xcstrings`. A denied or unavailable camera drops
+directly into the inline pairing-link entry form (with an inline Paste action and
+an "Open Settings" link when permission is denied), so the flow never dead-ends. ATS is unchanged on purpose: Core performs HTTP/WebSocket
 I/O with its own rustls client instead of URLSession, so App Transport Security
 does not gate a self-hosted `http://` server, and the app still refuses silent
 `https -> http` downgrades in Core's `StandaloneFlexible` policy. Settings lists
