@@ -189,4 +189,93 @@ struct LocalizationSourceScanTests {
             "String catalog entries missing translations:\n\(missing.sorted().joined(separator: "\n"))"
         )
     }
+
+    private func formatSpecifiers(in value: String) -> [String] {
+        let characters = Array(value)
+        var specs: [String] = []
+        var index = 0
+        while index < characters.count {
+            guard characters[index] == "%" else {
+                index += 1
+                continue
+            }
+            if index + 1 < characters.count, characters[index + 1] == "%" {
+                index += 2
+                continue
+            }
+            var cursor = index + 1
+            while cursor < characters.count,
+                  "0123456789$+- #0'.lhLzjtq".contains(characters[cursor]) {
+                cursor += 1
+            }
+            if cursor < characters.count,
+               "@dDiuUxXoOfeEgGcCsSpaAF".contains(characters[cursor]) {
+                specs.append(String(characters[index...cursor]))
+                index = cursor + 1
+            } else {
+                index += 1
+            }
+        }
+        return specs.sorted()
+    }
+
+    private func localizedValues(_ entry: [String: Any], language: String) -> [String] {
+        let loc = (entry["localizations"] as? [String: Any])?[language] as? [String: Any] ?? [:]
+        var values: [String] = []
+        if let unit = loc["stringUnit"] as? [String: Any],
+           let value = unit["value"] as? String {
+            values.append(value)
+        }
+        if let variations = loc["variations"] as? [String: Any] {
+            for variants in variations.values {
+                guard let variants = variants as? [String: Any] else { continue }
+                for raw in variants.values {
+                    if let unit = (raw as? [String: Any])?["stringUnit"] as? [String: Any] {
+                        values.append(unit["value"] as? String ?? "")
+                    }
+                }
+            }
+        }
+        return values
+    }
+
+    @Test("format specifiers and plural forms agree across languages for every L10n key")
+    func formatSpecifiersAndPluralsAgree() throws {
+        let root = try #require(Self.appSourceRoot(), "app source root not found from #filePath")
+        let data = try Data(contentsOf: root.appendingPathComponent("Resources/Localizable.xcstrings"))
+        let json = try #require(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "Localizable.xcstrings is not a JSON object"
+        )
+        let strings = try #require(json["strings"] as? [String: Any])
+        var issues: [String] = []
+        for key in L10nKey.allCases {
+            guard let entry = strings[key.rawValue] as? [String: Any] else {
+                issues.append("\(key.rawValue): missing catalog entry")
+                continue
+            }
+            let english = localizedValues(entry, language: "en")
+            let chinese = localizedValues(entry, language: "zh-Hans")
+            if english.isEmpty || chinese.isEmpty {
+                issues.append("\(key.rawValue): en=\(english.count) zh=\(chinese.count) forms")
+                continue
+            }
+            let expected = Set(english.flatMap { formatSpecifiers(in: $0) })
+            let actual = Set(chinese.flatMap { formatSpecifiers(in: $0) })
+            if expected != actual {
+                issues.append("\(key.rawValue): en=\(expected.sorted()) zh=\(actual.sorted())")
+            }
+            for value in english + chinese
+            where Set(formatSpecifiers(in: value)) != expected {
+                issues.append(
+                    "\(key.rawValue): variant \(value.debugDescription) has "
+                        + "\(formatSpecifiers(in: value))"
+                )
+            }
+        }
+        #expect(
+            issues.isEmpty,
+            "Localization format/plural issues:\n\(issues.sorted().joined(separator: "\n"))"
+        )
+    }
 }

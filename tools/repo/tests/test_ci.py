@@ -149,7 +149,7 @@ def test_android_device_policy_respects_labels_and_push_tiers(
         ".github/actions/select-ios-simulator/action.yml",
     ],
 )
-def test_ios_filter_runs_the_unit_plan_for_app_owned_inputs(path):
+def test_ios_filter_selects_the_app_plan_for_app_owned_inputs(path):
     assert ci.ios_build_selected(ROOT, [path])
     assert not ci.ios_bindings_selected(ROOT, [path])
 
@@ -169,7 +169,7 @@ def test_ios_filter_runs_the_unit_plan_for_app_owned_inputs(path):
         "rust-toolchain.toml",
     ],
 )
-def test_ios_filter_rebuilds_bindings_for_shared_inputs(path):
+def test_ios_filter_selects_the_bindings_plan_for_shared_inputs(path):
     assert ci.ios_bindings_selected(ROOT, [path])
     assert not ci.ios_build_selected(ROOT, [path])
 
@@ -198,13 +198,45 @@ def test_ios_workflow_push_paths_cover_every_ios_build_input():
         assert any(fnmatch.fnmatchcase(sample, pattern) for pattern in patterns), entry
 
 
-def test_ios_bindings_job_pins_the_primary_lane():
-    """The bindings job must not drift from the matrix's image/Xcode pin."""
+def test_ios_full_events_select_the_native_unit_lane_for_shared_inputs():
+    """XCFramework-only changes select the native Unit lane on full events."""
+    for event, action, label in [
+        ("merge_group", "", ""),
+        ("pull_request", "labeled", "run-full-ci"),
+    ]:
+        assert ci.ios_changes(ROOT, event, action, label, "", ["crates/core/src/api.rs"]) == (
+            True,
+            False,
+        )
+    unit = next(job for job in ci.ios_matrix("")["include"] if job["name"] == "unit")
+    assert (unit["target"], unit["runner"], unit["xcode"], unit["ios_major"]) == (
+        "ios-unit",
+        ci.IOS_PRIMARY["runner"],
+        ci.IOS_PRIMARY["xcode"],
+        ci.IOS_PRIMARY["ios_major"],
+    )
+
+
+def test_ios_workflow_wires_only_reachable_decision_outputs():
+    """The workflow consumes only the decisions `ios-plan` can emit."""
     workflow = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
-    job = workflow.split("\n  bindings:\n", 1)[1].split("\n  integration:\n", 1)[0]
-    assert f"runs-on: {ci.IOS_PRIMARY['runner']}" in job
-    assert f'XCODE_VERSION: "{ci.IOS_PRIMARY["xcode"]}"' in job
-    assert f"/Applications/Xcode_{ci.IOS_PRIMARY['xcode']}.app" in job
+    changes = workflow.split("\n  changes:\n", 1)[1].split("\n  native:\n", 1)[0]
+    outputs = dict(
+        re.findall(r"^      (\w+): \$\{\{ steps\.diff\.outputs\.(\w+) \}\}$", changes, re.MULTILINE)
+    )
+    assert outputs == {"build": "build", "integration": "integration", "matrix": "matrix"}
+    jobs = re.findall(r"^  ([a-z][a-z0-9_-]*):\n", workflow.split("\njobs:\n", 1)[1], re.MULTILINE)
+    assert jobs == ["changes", "native", "integration", "architecture", "gate"]
+    gate = workflow.split("\n  gate:\n", 1)[1]
+    assert "needs: [changes, native, integration, architecture]" in gate
+    assert "BINDINGS_" not in gate
+    assert "matrix.release_scan" not in workflow
+    for step in (
+        "Scan the Release product for the debug surface",
+        "Verify the build-channel contract",
+    ):
+        block = workflow.split("      - name: " + step + "\n", 1)[1]
+        assert block.splitlines()[0] == "        if: matrix.name == 'unit'", step
 
 
 def test_ios_binding_fingerprint_inputs_are_selected_by_the_planner():
@@ -258,48 +290,31 @@ def test_ios_matrix_selects_the_requested_suite():
         "ios-ui",
     ]
     assert ci.ios_matrix("integration") == {"include": []}
-    assert [job["target"] for job in ci.ios_matrix(light=True)["include"]] == ["ios-unit"]
-    assert [job["target"] for job in ci.ios_matrix("full", light=True)["include"]] == ["ios-unit"]
 
 
 def test_ios_matrix_pins_one_image_xcode_and_runtime_per_lane():
     """A job must never inherit a runner that lacks its Xcode or simulator."""
     lanes = {
         (job["runner"], job["xcode"], job["ios_major"])
-        for suite, light in (
-            ("unit", False),
-            ("smoke", False),
-            ("full", False),
-            ("full", True),
-            ("", True),
-        )
-        for job in ci.ios_matrix(suite, light=light)["include"]
+        for suite in ("", "unit", "smoke", "full")
+        for job in ci.ios_matrix(suite)["include"]
     }
     assert lanes == {("xcode-27", "27.2", "27"), ("macos-15", "16.4", "18")}
     # The newest Xcode and the deployment baseline never share a lane.
     for job in ci.ios_matrix("full")["include"]:
         assert job["name"] != "unit-ios18" or job["runner"] == "macos-15"
         assert job["name"] == "unit-ios18" or job["runner"] == "xcode-27"
-    assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, False, True)
-    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (
-        False,
-        False,
-        True,
-    )
-    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False, False)
-    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "unit", []) == (True, False, False)
+    assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, True)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (False, True)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "unit", []) == (True, False)
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "run-full-ci", "full", []) == (
-        False,
         False,
         False,
     )
     assert ci.ios_changes(
         ROOT, "pull_request", "labeled", "run-full-ci", "full", ["crates/core/src/api.rs"]
-    ) == (
-        True,
-        False,
-        False,
-    )
+    ) == (True, False)
 
 
 def test_ios_pull_requests_skip_heavy_macos_builds_by_default():
@@ -311,80 +326,97 @@ def test_ios_pull_requests_skip_heavy_macos_builds_by_default():
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", [app_path]) == (
         False,
         False,
-        False,
     )
     assert ci.ios_changes(ROOT, "pull_request", "opened", "", "", ["apps/ios/README.md"]) == (
         False,
         False,
-        False,
     )
-    assert ci.ios_release_scan_selected(["apps/ios/WhaleReinTests/AppRuntimeTests.swift"]) is False
-    assert ci.ios_release_scan_selected([app_path]) is True
-    assert ci.ios_release_scan_selected([]) is True
     assert ci.ios_changes(
         ROOT, "pull_request", "synchronize", "", "", ["crates/core/src/api.rs"]
-    ) == (
-        False,
-        False,
-        False,
-    )
+    ) == (False, False)
     assert ci.ios_changes(ROOT, "pull_request", "synchronize", "", "", ["docs/testing.md"]) == (
         False,
         False,
-        False,
     )
-    assert ci.ios_changes(ROOT, "merge_group", "", "", "", [app_path]) == (True, False, False)
+    assert ci.ios_changes(ROOT, "merge_group", "", "", "", [app_path]) == (True, False)
+    assert ci.ios_changes(
+        ROOT, "merge_group", "", "", "", ["apps/ios/WhaleReinTests/AppRuntimeTests.swift"]
+    ) == (True, False)
     assert ci.ios_changes(ROOT, "merge_group", "", "", "", ["crates/core/src/api.rs"]) == (
         True,
         False,
+    )
+    assert ci.ios_changes(ROOT, "merge_group", "", "", "", ["docs/testing.md"]) == (
+        False,
         False,
     )
 
 
-def test_ios_plan_pins_the_release_scan_gate_in_the_emitted_matrix(monkeypatch, capsys):
-    """The workflow gates Release-only verification on matrix.release_scan.
-
-    Full matrices (merge_group, run-full-ci, main, dispatch) keep release_scan
-    enabled on the unit lane; ordinary PR pushes emit an empty matrix.
-    """
+def test_ios_plan_emits_heavy_matrix_only_for_full_events(monkeypatch, capsys):
+    """ios-plan emits only the decisions the workflow consumes."""
     monkeypatch.setattr(
         ci, "changed_paths", lambda *args: ["apps/ios/WhaleRein/App/WhaleReinApp.swift"]
     )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "ci",
-            "ios-plan",
-            "--event",
-            "pull_request",
-            "--action",
-            "labeled",
-            "--label",
-            "run-full-ci",
-            "--base",
-            "base",
-            "--head",
-            "head",
-        ],
-    )
-    ci.main()
-    output = capsys.readouterr().out.splitlines()
-    assert output[:3] == ["build=true", "bindings=false", "integration=false"], output
-    matrix = json.loads(output[3].removeprefix("matrix="))
-    unit = next(job for job in matrix["include"] if job["name"] == "unit")
-    assert unit["target"] == "ios-unit" and unit["release_scan"] is True, unit
 
-    for suite in ("", "unit", "smoke", "full"):
-        for job in ci.ios_matrix(suite)["include"]:
-            if job["name"] == "unit":
-                assert job["release_scan"] is True, (suite, job)
+    def plan(*arguments):
+        monkeypatch.setattr(sys, "argv", ["ci", "ios-plan", *arguments])
+        ci.main()
+        lines = capsys.readouterr().out.splitlines()
+        return lines[:2], json.loads(lines[2].removeprefix("matrix="))
+
+    # Ordinary PR push: no macOS matrix.
+    head, matrix = plan(
+        "--event", "pull_request", "--action", "synchronize", "--base", "base", "--head", "head"
+    )
+    assert head == ["build=false", "integration=false"]
+    assert matrix == {"include": []}
+
+    # run-full-ci label event: full matrix; the Unit lane owns the Release scan.
+    head, matrix = plan(
+        "--event",
+        "pull_request",
+        "--action",
+        "labeled",
+        "--label",
+        "run-full-ci",
+        "--base",
+        "base",
+        "--head",
+        "head",
+    )
+    assert head == ["build=true", "integration=false"]
+    jobs = matrix["include"]
+    assert [(job["name"], job["target"], job["shard"]) for job in jobs] == [
+        ("unit", "ios-unit", ""),
+        ("unit-ios18", "ios-unit", ""),
+        ("ui-1", "ios-ui", "1/4"),
+        ("ui-2", "ios-ui", "2/4"),
+        ("ui-3", "ios-ui", "3/4"),
+        ("ui-4", "ios-ui", "4/4"),
+    ]
+    assert all("release_scan" not in job for job in jobs)
+
+    # Nightly schedule: full matrix plus the stack integration plan.
+    head, matrix = plan("--event", "schedule")
+    assert head == ["build=true", "integration=true"]
+    assert [job["target"] for job in matrix["include"]] == [
+        "ios-unit",
+        "ios-unit",
+        "ios-ui",
+        "ios-ui",
+        "ios-ui",
+        "ios-ui",
+    ]
+
+    # Manual integration dispatch: stack integration only.
+    head, matrix = plan("--event", "workflow_dispatch", "--suite", "integration")
+    assert head == ["build=false", "integration=true"]
+    assert matrix == {"include": []}
 
 
 def test_unknown_events_do_not_request_heavy_work():
     assert ci.android_device_changes(ROOT, "unknown", "", "", ["crates/core/src/api.rs"]) is False
     assert ci.ios_changes(ROOT, "unknown", "", "", "", ["crates/core/src/api.rs"]) == (
-        False,
         False,
         False,
     )
@@ -426,8 +458,8 @@ def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
     )
     ci.main()
     output = capsys.readouterr().out.splitlines()
-    assert output[:3] == ["build=true", "bindings=false", "integration=false"]
-    assert json.loads(output[3].removeprefix("matrix="))["include"][0]["target"] == "ios-unit"
+    assert output[:2] == ["build=true", "integration=false"]
+    assert json.loads(output[2].removeprefix("matrix="))["include"][0]["target"] == "ios-unit"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -447,8 +479,8 @@ def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
     ci.main()
     output = capsys.readouterr().out.splitlines()
     # An ordinary PR skips heavy macOS jobs and leaves them to run-full-ci / merge_group / main.
-    assert output[:3] == ["build=false", "bindings=false", "integration=false"]
-    assert json.loads(output[3].removeprefix("matrix=")) == {"include": []}
+    assert output[:2] == ["build=false", "integration=false"]
+    assert json.loads(output[2].removeprefix("matrix=")) == {"include": []}
 
 
 def test_shared_inputs_do_not_schedule_android_state():

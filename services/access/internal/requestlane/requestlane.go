@@ -147,10 +147,13 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		Request:   &request,
 	})
 	if err != nil {
-		// Stable outcomes keep their documented receipt status, invalid input
-		// is a terminal rejected receipt, and everything else is an
-		// infrastructure failure: it must stay retryable instead of collapsing
-		// into a terminal rejected receipt that Core maps to Forbidden.
+		// Stable outcomes keep their documented receipt status, while input
+		// denials are terminal rejected receipts. A protocol-version mismatch
+		// and an over-budget forwarded envelope can never succeed on retry;
+		// answering 503 would present them as retryable unavailable service
+		// failures. Everything else is an infrastructure failure that must
+		// stay retryable instead of collapsing into a terminal rejected
+		// receipt that Core maps to Forbidden.
 		switch {
 		case errors.Is(err, requests.ErrUnavailable):
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable, ws.ReplyHint{})
@@ -162,7 +165,8 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 			// 409, not a retryable infrastructure failure: the caller must
 			// refresh state and submit a new command, never repeat this one.
 			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyConflict, ws.ReplyHint{})
-		case errors.Is(err, requests.ErrInvalidRequest):
+		case errors.Is(err, requests.ErrInvalidRequest), errors.Is(err, requests.ErrProtocolVersion),
+			errors.Is(err, requests.ErrRequestTooLarge):
 			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
 		case errors.Is(err, requests.ErrForbidden):
 			// A stable authority denial is a terminal request refusal.

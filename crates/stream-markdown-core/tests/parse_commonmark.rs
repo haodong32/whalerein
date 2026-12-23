@@ -892,6 +892,256 @@ fn details_body_raw_text_html_tags_do_not_close_or_nest_details() {
     }
 }
 
+/// A raw-text HTML block that shares a protected range with preceding code
+/// lines must still expose a closing `</details>` that follows its end marker.
+///
+/// The protected-range scan trims a range at the raw-text end marker. When a
+/// fenced or indented code line precedes that raw HTML in the same protected
+/// run (no blank line between them), the end marker is not at the range start;
+/// the region must still become one `Details` block whose body keeps both the
+/// code and the raw HTML literal.
+#[test]
+fn details_after_code_and_raw_text_html_still_extracts() {
+    for (source, expected_code, expected_raw) in [
+        (
+            "<details>\n<summary>S</summary>\n```\ncode\n```\n<pre>raw</pre></details>\n",
+            "code\n",
+            "<pre>raw</pre>",
+        ),
+        (
+            "<details>\n<summary>S</summary>\n```\ncode\n```\n<pre>\nraw\n</pre></details>\n",
+            "code\n",
+            "<pre>\nraw\n</pre>",
+        ),
+        (
+            "<details>\n<summary>S</summary>\ntext\n\n    indented\n<pre>raw</pre></details>\n",
+            "indented\n",
+            "<pre>raw</pre>",
+        ),
+        (
+            "<details>\n<summary>S</summary>\n```\ncode\n```\n<script>const markup = \"</details>\";</script></details>\n",
+            "code\n",
+            "<script>const markup = \"</details>\";</script>",
+        ),
+        (
+            "<details>\n<summary>S</summary>\n```\ncode\n```\n<!-- </details> --></details>\n",
+            "code\n",
+            "<!-- </details> -->",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!(
+                "top-level details with code and raw text must extract for {source:?}, got {:?}",
+                root(&document, 0).kind
+            );
+        };
+        assert_eq!(text(summary), "S", "summary for {source:?}");
+        let blocks = children(&document, child_block_ids);
+        assert!(
+            blocks.iter().any(|block| matches!(
+                &block.kind,
+                MarkdownBlockKind::Code { content, .. } if content == expected_code
+            )),
+            "code block {expected_code:?} missing for {source:?}: {blocks:?}"
+        );
+        assert!(
+            blocks.iter().any(|block| matches!(
+                &block.kind,
+                MarkdownBlockKind::Paragraph { inlines } if text(inlines) == expected_raw
+            )),
+            "raw text {expected_raw:?} missing for {source:?}: {blocks:?}"
+        );
+    }
+}
+
+/// Quoted attribute values are opaque tag text: a `</details>` or `<details>`
+/// inside another element's attribute neither closes nor nests the region.
+#[test]
+fn details_attributes_cannot_close_or_open_nested_regions() {
+    for (source, expected_body) in [
+        (
+            "<details><div title=\"</details>\">body</div>tail</details>",
+            "<div title=\"</details>\">body</div>tail",
+        ),
+        (
+            "<details><div title=\"<details>\">body</div>tail</details>",
+            "<div title=\"<details>\">body</div>tail",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!(
+                "expected details for {source:?}, got {:?}",
+                root(&document, 0).kind
+            );
+        };
+        assert_eq!(text(summary), "", "summary for {source:?}");
+        assert_eq!(
+            details_body_text(&document, child_block_ids),
+            expected_body,
+            "body for {source:?}"
+        );
+    }
+}
+
+/// An unclosed `<p>` before a `<summary>` is closed by the summary start tag
+/// (HTML "in body" rules), so the summary is still the details' direct child.
+/// The same paragraph auto-close applies when other block-level start tags end
+/// the paragraph first. A `<p>` outside a button-scope boundary, an unclosed
+/// `<div>`, or an unclosed phrasing element still keeps the summary nested.
+#[test]
+fn details_summary_is_direct_child_after_paragraph_auto_close() {
+    for (source, expected_summary, expected_body_fragments) in [
+        (
+            "<details><p>intro<summary>Real</summary>Body</details>",
+            "Real",
+            vec!["<p>intro", "Body"],
+        ),
+        (
+            "<details><p>intro<div></div><summary>Real</summary>Body</details>",
+            "Real",
+            vec!["<p>intro<div></div>", "Body"],
+        ),
+        (
+            "<details><p>intro</p><summary>Real</summary>Body</details>",
+            "Real",
+            vec!["<p>intro</p>", "Body"],
+        ),
+        (
+            "<details><p>intro<h2>x</h2><summary>Real</summary>Body</details>",
+            "Real",
+            vec!["<h2>x</h2>", "Body"],
+        ),
+        (
+            "<details><p>intro<span>x</span><summary>Real</summary>Body</details>",
+            "Real",
+            vec!["<span>x</span>", "Body"],
+        ),
+        (
+            "<details><p><summary>fake</summary><summary>Real</summary>Body</details>",
+            "fake",
+            vec!["<summary>Real</summary>Body"],
+        ),
+        // Guard: `<button>` bounds `<p>` button scope, so the summary stays
+        // nested in the button/paragraph per HTML parsing.
+        (
+            "<details><p>intro<button><summary>Real</summary>Body</details>",
+            "",
+            vec!["<p>intro<button><summary>Real</summary>Body"],
+        ),
+        // Guard: an unclosed `<div>` contains the next summary.
+        (
+            "<details><div><p>intro<summary>Real</summary>Body</div></details>",
+            "",
+            vec!["Body"],
+        ),
+        // Guard: a phrasing element is not a block-level summary parent.
+        (
+            "<details><span>intro<summary>Real</summary>Body</details>",
+            "",
+            vec!["Body"],
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!(
+                "expected details for {source:?}, got {:?}",
+                root(&document, 0).kind
+            );
+        };
+        assert_eq!(text(summary), expected_summary, "summary for {source:?}");
+        let body = details_body_text(&document, child_block_ids);
+        for fragment in expected_body_fragments {
+            assert!(
+                body.contains(fragment),
+                "body for {source:?} must contain {fragment:?}: {body:?}"
+            );
+        }
+    }
+}
+
+/// Multi-line opening/summary/closing tags are still one HTML tag, and raw
+/// `<details`/`</details` text inside an attribute is not structure.
+#[test]
+fn details_multiline_tags_and_attribute_text_stay_one_region() {
+    for (source, expected_summary, expected_body) in [
+        (
+            "<details\n open>\n<summary>S</summary>\nBody\n</details>\n",
+            "S",
+            "Body",
+        ),
+        (
+            "<details\n data-x=\">\">\n<summary>S</summary>Body</details>",
+            "S",
+            "Body",
+        ),
+        (
+            "<details\n data-x=\"<details>\">\n<summary>S</summary>Body</details>",
+            "S",
+            "Body",
+        ),
+        (
+            "<details><summary\n data-x=\">\">\nS</summary>Body</details\n>",
+            "S",
+            "Body",
+        ),
+        (
+            "<details><div title=\"<details>\">body</div>tail</details>",
+            "",
+            "<div title=\"<details>\">body</div>tail",
+        ),
+        (
+            "<details data-x=\"</details>\"><summary>S</summary>Body</details>",
+            "S",
+            "Body",
+        ),
+        (
+            "<details><div title='</details>'>body</div>tail</details>",
+            "",
+            "<div title='</details>'>body</div>tail",
+        ),
+    ] {
+        let document = parse(source);
+        assert_arena_integrity(&document);
+        assert_eq!(document.root_ids.len(), 1, "root count for {source:?}");
+        let MarkdownBlockKind::Details {
+            summary,
+            child_block_ids,
+        } = &root(&document, 0).kind
+        else {
+            panic!(
+                "expected details for {source:?}, got {:?}",
+                root(&document, 0).kind
+            );
+        };
+        assert_eq!(text(summary), expected_summary, "summary for {source:?}");
+        assert_eq!(
+            details_body_text(&document, child_block_ids),
+            expected_body,
+            "body for {source:?}"
+        );
+    }
+}
+
 #[test]
 fn details_after_inline_text_or_container_prefix_stays_in_place() {
     let inline_source = "hello <details><summary>S</summary>body</details>";

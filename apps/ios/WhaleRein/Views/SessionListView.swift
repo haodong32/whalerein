@@ -113,12 +113,12 @@ struct SessionListView: View {
         isSearching ? bridge.sessionRows : AppStateBridge.recentRows(bridge.sessionRows)
     }
 
-    var eligibleCloudHosts: [CloudDirectoryHost] {
-        guard let cloud else { return [] }
-        let pairedIds = Set(bridge.hosts.map(\.hostId))
-        return cloud.directory.hosts.filter { candidate in
-            !pairedIds.contains(candidate.hostId) && candidate.access == .eligible(online: true)
-        }
+    /// Feedback and switchable hosts for the paired-root Cloud switcher.
+    var cloudSwitcher: CloudHostSwitcherPresentation {
+        CloudHostSwitcherPresentation(
+            cloud: cloud,
+            pairedHostIds: Set(bridge.hosts.map(\.hostId))
+        )
     }
 
     var body: some View {
@@ -126,6 +126,7 @@ struct SessionListView: View {
             .navigationTitle(hostDisplayTitle)
             .largeNavigationTitle()
             .toolbar { toolbar }
+            .cloudDevicesSheet(cloud)
             .task(id: bridge.selectedHostId) { await prepare() }
             .sheet(item: $createContext) { context in
                 SessionCreateView(
@@ -145,6 +146,7 @@ struct SessionListView: View {
     private var sessionListContent: some View {
         List(selection: $selectedId) {
             workbenchHeaderSection
+            cloudFeedbackSection
             contentSections
             if hasArchivedControl {
                 archivedToggle

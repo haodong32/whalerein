@@ -1421,12 +1421,23 @@ impl AccountClient {
         let rejected = response
             .as_ref()
             .is_ok_and(|response| response.status().is_client_error());
+        let unauthorized = response
+            .as_ref()
+            .is_ok_and(|response| response.status() == StatusCode::UNAUTHORIZED);
         let result = match response {
             Ok(response) => decode_scoped::<RevocationStatus>(response)
                 .await
                 .map(|value| value.state),
             Err(error) => Err(request_error(error)),
         };
+        if unauthorized {
+            // A 401 is not a refusal of this bulk request while the App session
+            // stays valid: Cloud no longer accepts the retained credential
+            // (expired/revoked session or disabled account). Keeping it would
+            // make every retry replay the same refusal.
+            self.discard_active(&credential).await?;
+            return Err(CoreError::AuthenticationRequired);
+        }
         if rejected {
             return result;
         }
@@ -1456,6 +1467,24 @@ impl AccountClient {
         self.begin_local_logout(None).await?;
         self.retry_remote_signout().await?;
         Ok(!Self::local_logout_pending(&self.secrets)?)
+    }
+
+    /// End the local App session after Cloud revoked this client installation.
+    ///
+    /// A client revocation ends every App session linked to the installation.
+    /// Recording the active session in the durable sign-out journal also covers
+    /// a session that was not linked to the installation and keeps the remote
+    /// revocation retryable when Cloud has not confirmed it.
+    pub(crate) async fn end_session_after_installation_revocation(&self) -> CoreResult<()> {
+        let active = load_state(&self.secrets)?
+            .active
+            .map(|session| session.id.clone());
+        if let Some(session_id) = active {
+            if self.begin_local_logout(Some(&session_id)).await? {
+                self.retry_remote_signout().await?;
+            }
+        }
+        Ok(())
     }
 
     async fn begin_local_logout(&self, expected: Option<&str>) -> CoreResult<bool> {
@@ -1841,6 +1870,21 @@ async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T>
         }
         Some("host_ineligible") => CoreError::Conflict("Host is not eligible for pairing".into()),
         Some("device_quota_exceeded") => CoreError::DeviceQuotaExceeded,
+        // Native Host-removal target refusals. None can be resolved by
+        // repeating the request: the Host's enrollment or regional target must
+        // be reviewed before removal can be admitted.
+        Some("target_verification_required") => CoreError::RemovalReviewRequired(
+            "Host removal requires a verified enrollment; review this computer in the console"
+                .into(),
+        ),
+        Some("binding_mismatch") => CoreError::RemovalReviewRequired(
+            "Host removal target does not match the approved enrollment; review this computer in the console"
+                .into(),
+        ),
+        Some("target_mismatch") => CoreError::RemovalReviewRequired(
+            "Host removal target changed since it was approved; review this computer in the console"
+                .into(),
+        ),
         _ if status == StatusCode::NOT_FOUND => {
             CoreError::NotFound("Host or Device identity".into())
         }

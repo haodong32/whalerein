@@ -140,6 +140,9 @@ final class AppRuntime {
     @ObservationIgnored var sceneTransitionTask: Task<Void, Never>?
     var bootstrapError: AppErrorCode?
     var isSwitchingInstance = false
+    /// Remembers an in-flight authoritative refresh started by a terminal Host
+    /// authority loss so one closure cannot queue redundant reloads.
+    @ObservationIgnored var authorityRecoveryInFlight = false
     var launchInterval: OSSignpostIntervalState?
     let fileManager: FileManager
     var didBootstrap = false
@@ -259,6 +262,14 @@ final class AppRuntime {
         bridge?.onAccessStateChanged = { [weak self] access in
             guard let self, self.activationGeneration == generation else { return }
             self.applyCoreAccess(access)
+        }
+        bridge?.onAuthStateChanged = { [weak self] auth in
+            guard let self, self.activationGeneration == generation else { return }
+            self.shellAuthDidChange(auth)
+        }
+        bridge?.onHostAuthorityLost = { [weak self] in
+            guard let self, self.activationGeneration == generation else { return }
+            self.hostAuthorityDidEnd()
         }
         if let access = bridge?.shell?.access {
             applyCoreAccess(access)

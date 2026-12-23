@@ -29,6 +29,8 @@ pub enum ErrorCode {
     QuotaExhausted,
     /// The workspace has reached its maximum number of active client devices.
     DeviceQuotaExceeded,
+    /// Native Host removal requires reviewing the enrollment target in the Cloud console.
+    RemovalReviewRequired,
     /// The Host is not reachable.
     HostOffline,
     /// The Host rejected the request.
@@ -86,6 +88,7 @@ impl ErrorCode {
             Self::Revoked => "revoked",
             Self::QuotaExhausted => "quota_exhausted",
             Self::DeviceQuotaExceeded => "device_quota_exceeded",
+            Self::RemovalReviewRequired => "removal_review_required",
             Self::HostOffline => "host_offline",
             Self::HostRejected => "rejected",
             Self::Timeout => "timeout",
@@ -138,6 +141,7 @@ impl ErrorCode {
             "revoked" => Self::Revoked,
             "quota_exhausted" => Self::QuotaExhausted,
             "device_quota_exceeded" => Self::DeviceQuotaExceeded,
+            "removal_review_required" => Self::RemovalReviewRequired,
             "host_offline" | "observation_interrupted" => Self::HostOffline,
             "rejected" => Self::HostRejected,
             "timeout" => Self::Timeout,
@@ -275,12 +279,12 @@ mod tests {
         match code {
             ErrorCode::InvalidInput => "invalidInput",
             ErrorCode::NotFound => "unavailable",
-            ErrorCode::Unauthorized
-            | ErrorCode::AuthenticationRequired
-            | ErrorCode::AuthorizationExpired => "security",
+            ErrorCode::Unauthorized | ErrorCode::AuthenticationRequired => "security",
+            ErrorCode::AuthorizationExpired => "authorizationExpired",
             ErrorCode::Revoked => "revoked",
             ErrorCode::QuotaExhausted => "quotaExhausted",
             ErrorCode::DeviceQuotaExceeded => "deviceQuotaExceeded",
+            ErrorCode::RemovalReviewRequired => "removalReviewRequired",
             ErrorCode::HostOffline => "hostOffline",
             ErrorCode::HostRejected | ErrorCode::Internal | ErrorCode::Other => "internalError",
             ErrorCode::Timeout | ErrorCode::UnknownResult => "timeout",
@@ -358,6 +362,8 @@ mod tests {
         // is `reauth`, matching Unauthorized.
         ("authority_closed", ErrorCode::Unauthorized),
         ("quota_exhausted", ErrorCode::QuotaExhausted),
+        ("device_quota_exceeded", ErrorCode::DeviceQuotaExceeded),
+        ("removal_review_required", ErrorCode::RemovalReviewRequired),
         ("host_offline", ErrorCode::HostOffline),
         ("rejected", ErrorCode::HostRejected),
         ("timeout", ErrorCode::Timeout),
@@ -452,7 +458,7 @@ mod tests {
         );
     }
 
-    const ALL: [ErrorCode; 27] = [
+    const ALL: [ErrorCode; 29] = [
         ErrorCode::InvalidInput,
         ErrorCode::NotFound,
         ErrorCode::Unauthorized,
@@ -460,6 +466,8 @@ mod tests {
         ErrorCode::AuthorizationExpired,
         ErrorCode::Revoked,
         ErrorCode::QuotaExhausted,
+        ErrorCode::DeviceQuotaExceeded,
+        ErrorCode::RemovalReviewRequired,
         ErrorCode::HostOffline,
         ErrorCode::HostRejected,
         ErrorCode::Timeout,
@@ -513,6 +521,8 @@ mod tests {
             ErrorCode::NotFound,
             ErrorCode::Revoked,
             ErrorCode::NotPaired,
+            ErrorCode::DeviceQuotaExceeded,
+            ErrorCode::RemovalReviewRequired,
             ErrorCode::StaleCatalog,
             ErrorCode::NotOpen,
             ErrorCode::UnknownScenario,

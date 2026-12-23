@@ -68,7 +68,7 @@ func (s *Service) RememberHostAuthorizationKey(ctx context.Context, hostID strin
 	}
 	key := append([]byte(nil), publicKey...)
 	if err := s.store.SetHostAuthorizationKey(ctx, hostID, key); err != nil {
-		return fmt.Errorf("remember host authorization key: %w", err)
+		return fmt.Errorf("remember host authorization key: %w", mapStoreError(err))
 	}
 	return nil
 }
@@ -159,7 +159,7 @@ func (s *Service) rememberSignatureOnce(ctx context.Context, proof HostProof) er
 		digest := sha256.Sum256(proof.Signature)
 		consumed, err := guard.ConsumeHostSignature(ctx, digest[:], proof.HostID, proof.Purpose, proof.DeviceID, proof.SignedAtUnixMs, s.now())
 		if err != nil {
-			return fmt.Errorf("record host signature: %w", err)
+			return fmt.Errorf("record host signature: %w", mapStoreError(err))
 		}
 		if !consumed {
 			return ErrUnauthorized
@@ -183,7 +183,7 @@ func (s *Service) ReleaseHostSignature(ctx context.Context, proof HostProof) err
 	if guard, ok := s.store.(HostSignatureReleaseStore); ok {
 		digest := sha256.Sum256(proof.Signature)
 		if err := guard.ReleaseHostSignature(ctx, digest[:]); err != nil {
-			return fmt.Errorf("release host signature: %w", err)
+			return fmt.Errorf("release host signature: %w", mapStoreError(err))
 		}
 		return nil
 	}

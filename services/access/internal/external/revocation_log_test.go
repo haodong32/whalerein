@@ -69,7 +69,9 @@ func TestRemoveHostFromLogSurfacesForeignTombstoneWriteFailure(t *testing.T) {
 
 // TestRemoveHostFromLogSurfacesATargetMismatch proves a real divergence is not
 // reported as applied: a mismatch must fail the page so the cursor stays put
-// and the node stops admitting instead of silently skipping the removal.
+// and the node stops admitting instead of silently skipping the removal. The
+// fake returns the same typed ErrTargetMismatch the SQLite store returns, so
+// this exercises the real classification rather than a generic conflict.
 func TestRemoveHostFromLogSurfacesATargetMismatch(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t)
@@ -77,14 +79,17 @@ func TestRemoveHostFromLogSurfacesATargetMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := json.RawMessage(`{"workspace_id":"ws-foreign","enrollment_operation_id":"op-1","enrollment_revision":"1"}`)
-	if err := h.service.RemoveHostFromLog(ctx, "host-1", "rm-op", target); !errors.Is(err, ErrOperationConflict) {
-		t.Fatalf("target mismatch = %v, want %v", err, ErrOperationConflict)
+	if err := h.service.RemoveHostFromLog(ctx, "host-1", "rm-op", target); !errors.Is(err, ErrTargetMismatch) {
+		t.Fatalf("target mismatch = %v, want %v", err, ErrTargetMismatch)
+	}
+	if len(h.data.foreign) != 0 || len(h.data.removals) != 0 {
+		t.Fatalf("target mismatch mutated store: foreign=%+v removals=%+v", h.data.foreign, h.data.removals)
 	}
 }
 
 func TestClearDeviceRevocationFromLogValidatesAndFailsClosed(t *testing.T) {
 	ctx := context.Background()
-	if err := (&Service{}).ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); err == nil {
+	if err := (&Service{}).ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1", 2); err == nil {
 		t.Fatal("nil service accepted a device_cleared entry")
 	}
 	h := newHarness(t)
@@ -93,12 +98,12 @@ func TestClearDeviceRevocationFromLogValidatesAndFailsClosed(t *testing.T) {
 		"host":      {"ws-1", "", "dev-1"},
 		"device":    {"ws-1", "host-1", ""},
 	} {
-		if err := h.service.ClearDeviceRevocationFromLog(ctx, ids[0], ids[1], ids[2]); err == nil {
+		if err := h.service.ClearDeviceRevocationFromLog(ctx, ids[0], ids[1], ids[2], 2); err == nil {
 			t.Fatalf("%s missing id was accepted", name)
 		}
 	}
 	grants := h.service.deviceGrants.(*testDeviceGrants)
-	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); err != nil {
+	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1", 2); err != nil {
 		t.Fatalf("valid clear: %v", err)
 	}
 	if len(grants.events) != 1 || grants.events[0] != "clear" {
@@ -107,12 +112,12 @@ func TestClearDeviceRevocationFromLogValidatesAndFailsClosed(t *testing.T) {
 	// An unavailable or misconfigured store must fail the page so the cursor
 	// does not advance past a fence that was not cleared.
 	h.service.deviceGrants = nil
-	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); !errors.Is(err, ErrEnforcementUnavailable) {
+	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1", 2); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("missing store error = %v, want %v", err, ErrEnforcementUnavailable)
 	}
 	h.service.deviceGrants = grants
 	grants.fail = store.ErrUnavailable
-	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1"); err == nil {
+	if err := h.service.ClearDeviceRevocationFromLog(ctx, "ws-1", "host-1", "dev-1", 2); err == nil {
 		t.Fatal("unavailable store did not fail the device_cleared entry")
 	}
 }

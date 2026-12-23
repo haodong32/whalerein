@@ -142,13 +142,3 @@ protocol CloudAccountService: AnyObject {
     func revokeCloudDevice(clientId: String) async throws
     func removeCloudHost(hostId: String) async throws
 }
-
-extension CloudAccountService {
-    func cloudDevices() async throws -> CloudDeviceDirectory {
-        CloudDeviceDirectory(devices: [], limit: 0, activeCount: 0)
-    }
-
-    func revokeCloudDevice(clientId: String) async throws {}
-
-    func removeCloudHost(hostId: String) async throws {}
-}

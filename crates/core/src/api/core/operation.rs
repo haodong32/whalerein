@@ -95,6 +95,15 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn clear_default_host(&self) -> CoreResult<()> {
+        let path = self.data_dir().join(DEFAULT_HOST);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(CoreError::Config("could not clear default Host".into())),
+        }
+    }
+
     pub async fn resolve_operation_host(&self, explicit: Option<&str>) -> CoreResult<String> {
         if let Some(host) = explicit {
             self.ensure_authorized_host(host)?;

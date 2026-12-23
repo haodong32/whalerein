@@ -330,6 +330,8 @@ impl CloudEnrollment {
     /// unreachable overseas node never stalls login or migration.
     pub async fn probe_candidates(&self, candidates: &[CandidateNode]) -> Vec<NodeProbe> {
         const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + TOTAL_BUDGET;
+        let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u32)>();
         let mut set = tokio::task::JoinSet::new();
         for cand in candidates {
             let url = format!("{}/healthz", cand.https_url.trim_end_matches('/'));
@@ -343,38 +345,55 @@ impl CloudEnrollment {
             }
             let node_id = cand.node_id.clone();
             let http = self.http.clone();
+            let results_tx = results_tx.clone();
             set.spawn(async move {
-                let mut best_ms: Option<u32> = None;
                 for _ in 0..PROBES_PER_CANDIDATE {
                     let started = std::time::Instant::now();
                     let ok = matches!(
                         http.get(&url).timeout(PROBE_TIMEOUT).send().await,
                         Ok(resp) if resp.status().is_success()
                     );
-                    if ok {
-                        let elapsed = started.elapsed().as_millis().clamp(1, 60_000) as u32;
-                        best_ms = Some(best_ms.map_or(elapsed, |prev| prev.min(elapsed)));
-                    } else {
+                    if !ok {
                         break;
                     }
+                    let elapsed = started.elapsed().as_millis().clamp(1, 60_000) as u32;
+                    // Publish each successful probe immediately. A second probe
+                    // cut off by the total budget must not discard a first
+                    // result that already completed inside it.
+                    let _ = results_tx.send((node_id.clone(), elapsed));
                 }
-                best_ms.map(|rtt_ms| NodeProbe { node_id, rtt_ms })
             });
         }
-        let deadline = tokio::time::Instant::now() + TOTAL_BUDGET;
-        let mut results = Vec::new();
+        drop(results_tx);
+        let mut best: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut record = |node_id: String, rtt_ms: u32| {
+            best.entry(node_id)
+                .and_modify(|previous| *previous = (*previous).min(rtt_ms))
+                .or_insert(rtt_ms);
+        };
         loop {
-            match tokio::time::timeout_at(deadline, set.join_next()).await {
-                Ok(Some(Ok(Some(probe)))) => results.push(probe),
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => {
+            tokio::select! {
+                biased;
+                Some((node_id, rtt_ms)) = results_rx.recv() => record(node_id, rtt_ms),
+                joined = set.join_next() => {
+                    if joined.is_some() {
+                        continue;
+                    }
+                    while let Ok((node_id, rtt_ms)) = results_rx.try_recv() {
+                        record(node_id, rtt_ms);
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
                     set.abort_all();
                     break;
                 }
             }
         }
-        results.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        results
+        let _ = record;
+        best.into_iter()
+            .map(|(node_id, rtt_ms)| NodeProbe { node_id, rtt_ms })
+            .collect()
     }
 
     /// Ask Central whether this idle Hub should stay on its current Access node
@@ -1405,6 +1424,51 @@ mod tests {
         ));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probes_keep_a_completed_first_probe_when_the_second_exceeds_the_budget() {
+        let (client, listener, origin, _identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 2048];
+                    let _ = socket.read(&mut buffer).await;
+                    // The first probe succeeds just inside the 1.5s per-probe
+                    // timeout, but the second one cannot finish inside the 2s
+                    // total probe budget.
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    let body = "{\"status\":\"ok\"}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let candidate = CandidateNode {
+            node_id: "slow-node".into(),
+            region_id: "region-1".into(),
+            https_url: origin,
+        };
+        let probes = client.probe_candidates(&[candidate]).await;
+        server.abort();
+        assert_eq!(
+            probes.len(),
+            1,
+            "a completed probe must survive the second probe's budget overrun"
+        );
+        assert_eq!(probes[0].node_id, "slow-node");
+        assert!(
+            probes[0].rtt_ms >= 1000,
+            "measured RTT: {}",
+            probes[0].rtt_ms
+        );
     }
 
     #[test]

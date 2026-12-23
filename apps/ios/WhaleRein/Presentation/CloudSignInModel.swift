@@ -29,6 +29,9 @@ final class CloudSignInModel {
     var phase: CloudSignInPhase { state.phase }
     var directory: CloudDirectoryState { state.directory }
     var errorCode: AppErrorCode? { state.errorCode }
+    var directoryErrorKey: L10nKey? {
+        errorCode.map { L10nKey.errorKey(for: $0) }
+    }
     var logoutPending: Bool { state.logoutPending }
     var isAuthPresented: Bool { state.authPresented }
     var wasCancelled: Bool { state.wasCancelled }
@@ -54,6 +57,10 @@ final class CloudSignInModel {
     /// Only the newest directory read may publish its loading, data or error
     /// state. A superseded read returning late must not overwrite it.
     var directoryGeneration: UInt64 = 0
+    /// Only the newest signed-in device read may publish its list, loading or
+    /// error state. Revocation-triggered refreshes share this fence with plain
+    /// refreshes so a slow pre-revoke list cannot resurrect a revoked device.
+    var devicesGeneration: UInt64 = 0
     /// Invalidates an in-flight auto-connect when the user asks to see all hosts.
     var autoConnectGeneration: UInt64 = 0
     /// Invalidates a pending connect's open callback after an explicit open.
@@ -73,7 +80,7 @@ final class CloudSignInModel {
     /// directory/connect error is not presented as a sign-out error.
     private(set) var signOutErrorCode: AppErrorCode?
     var signOutErrorKey: L10nKey? {
-        signOutErrorCode.map { L10nKey.errorKey(for: $0) }
+        signOutErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
     }
 
     /// Registered client devices in the signed-in Cloud workspace.
@@ -83,6 +90,11 @@ final class CloudSignInModel {
     var isLoadingDevices = false
     var revokingDeviceId: String?
     var devicesErrorCode: AppErrorCode?
+    /// The signed-in device read never talks to a Host; render Cloud wording
+    /// (reachability, ended session) instead of the shared Host mapping.
+    var devicesErrorKey: L10nKey? {
+        devicesErrorCode.map { L10nKey.errorKey(for: $0, surface: .cloudService) }
+    }
     var isPresentingDevicesSheet = false
     var pendingConnectHostAfterDeviceRemoval: CloudDirectoryHost?
     var removingHostId: String?
@@ -127,7 +139,13 @@ final class CloudSignInModel {
 
     /// Restores only the locally retained session, then verifies it against
     /// Cloud. A revoked session leaves no signed-in state.
-    func restore() async {
+    ///
+    /// `allowAutoRoute` gates the landing decision after the directory loads.
+    /// Launch/sign-in restores auto-open or auto-connect a sole online Host;
+    /// recovery after a local identity reset passes `false` so the user picks
+    /// the computer to connect again instead of retrying the connect that just
+    /// hit the revocation.
+    func restore(allowAutoRoute: Bool = true) async {
         guard phase == .signedOut else { return }
         signOutErrorCode = nil
         autoOpenedHostId = nil
@@ -149,7 +167,7 @@ final class CloudSignInModel {
             // before Cloud rejects it.
             await verifySession()
             guard stillCurrent(), connectionEpoch == epoch, phase.isSignedIn else { return }
-            await loadDirectory(allowAutoRoute: true)
+            await loadDirectory(allowAutoRoute: allowAutoRoute)
         } catch {
             guard stillCurrent(), connectionEpoch == epoch else { return }
             let code = Self.code(for: error)
@@ -160,6 +178,19 @@ final class CloudSignInModel {
                 apply(.restoreFailed(code))
             }
         }
+    }
+
+    /// Recovery after a local identity reset on a Cloud installation.
+    ///
+    /// Core's `ForgetLocalDevice` clears pairing and the revoked block while
+    /// keeping the Cloud account signed in. The model must drop any stale
+    /// signed-in directory, revoked error or pending sign-out presentation and
+    /// restore the retained account from Core. The directory loads without
+    /// auto-routing (see `restore(allowAutoRoute:)`).
+    func resumeAfterDeviceReset() async {
+        resetSessionTransientState(cancelAuth: true, advanceEpoch: true)
+        apply(.signedOutLocally(pending: false))
+        await restore(allowAutoRoute: false)
     }
 
     /// Explicit refresh of the directory. Never changes the signed-in account.
@@ -347,16 +378,7 @@ final class CloudSignInModel {
     /// revocation. Core already owns the pending remote sign-out record, so this
     /// only clears presentation; it never issues a second revocation.
     func markSignedOutLocally(pending: Bool) {
-        signOutErrorCode = nil
-        isSigningOut = false
-        isAuthenticationActive = false
-        authenticator.cancel()
-        autoOpenedHostId = nil
-        hasAttemptedAutoRoute = false
-        autoConnectingHostName = nil
-        activeCallbackState = nil
-        resetDeviceManagementState()
-        beginConnectionEpoch()
+        resetSessionTransientState(cancelAuth: true, advanceEpoch: true)
         apply(.signedOutLocally(pending: pending))
     }
 
@@ -377,11 +399,8 @@ final class CloudSignInModel {
                   connectionEpoch == epoch,
                   case .signedIn = phase
             else { return }
-            hasAttemptedAutoRoute = false
-            autoConnectingHostName = nil
-            resetDeviceManagementState()
+            resetSessionTransientState()
             apply(.signedOut(pending: !complete))
-            signOutErrorCode = nil
             onSignedOut?()
         } catch {
             guard stillCurrent(),
@@ -414,6 +433,10 @@ final class CloudSignInModel {
     }
 
     static func isAuthorizationFailure(_ code: AppErrorCode) -> Bool {
+        // Only session loss ends the signed-in Cloud state. A pairing
+        // authorization expiry (`.authorizationExpired`) is a connect/pairing
+        // failure: Core keeps the account signed in and the user can request a
+        // fresh pairing.
         code == .security || code == .revoked
     }
 
@@ -424,13 +447,32 @@ final class CloudSignInModel {
             .value
     }
 
-    func endAuthorizedSession() {
-        guard case .signedIn = phase else { return }
+    /// Single reset boundary for all session-scoped transient UI/presentation
+    /// state so sign-out, revocation, and local identity reset cannot drift or
+    /// leave stale flags behind.
+    private func resetSessionTransientState(
+        cancelAuth: Bool = false,
+        advanceEpoch: Bool = false
+    ) {
+        if cancelAuth {
+            isAuthenticationActive = false
+            authenticator.cancel()
+        }
         signOutErrorCode = nil
         isSigningOut = false
         autoOpenedHostId = nil
+        hasAttemptedAutoRoute = false
         autoConnectingHostName = nil
         activeCallbackState = nil
+        resetDeviceManagementState()
+        if advanceEpoch {
+            beginConnectionEpoch()
+        }
+    }
+
+    func endAuthorizedSession() {
+        guard case .signedIn = phase else { return }
+        resetSessionTransientState()
         apply(.sessionRevoked)
         onSignedOut?()
     }

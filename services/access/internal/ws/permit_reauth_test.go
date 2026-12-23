@@ -96,7 +96,7 @@ func (permitDeps) CompleteCloudDeviceRevocationAt(context.Context, string, strin
 	return nil
 }
 
-func (permitDeps) ClearCloudDeviceRevocation(context.Context, string, string, string) error {
+func (permitDeps) ClearCloudDeviceRevocation(context.Context, string, string, string, int64) error {
 	return nil
 }
 

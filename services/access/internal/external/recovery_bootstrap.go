@@ -61,7 +61,7 @@ func (s *Service) bootstrapTargetRecovery(
 	}
 	if !admitted {
 		switch recorded.Outcome {
-		case store.OperationCommitted:
+		case store.OperationCommitted, operationEnrollmentReady:
 			// A retry after a lost response returns the recorded receipt and
 			// never a second credential. The enrollment must exist unless it
 			// was evicted between commit and retry; the response still carries
@@ -85,6 +85,12 @@ func (s *Service) bootstrapTargetRecovery(
 			return nil, ErrAuthorizationExpired
 		case store.OperationFenced:
 			return nil, ErrOperationFenced
+		case operationEnrollmentDisabled:
+			return nil, ErrEnrollmentDisabled
+		case store.OperationAdmitted:
+			// Admission committed before a crash or a transient mutation
+			// failure. Fall through to the bootstrap below; the store
+			// re-checks the admitted row and its removal fence under lock.
 		default:
 			return nil, ErrOperationPending
 		}

@@ -189,7 +189,12 @@ func (s *Store) DisableEnrollmentWithTarget(
 		INSERT INTO external_removals
 			(removal_operation_id, host_id, workspace_id, enrollment_operation_id,
 			 enrollment_revision, generation, disabled_at, revocations)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+		WHERE NOT EXISTS (
+			SELECT 1 FROM external_foreign_host_removals
+			WHERE removal_operation_id = ?1
+			  AND (host_id <> ?2 OR workspace_id <> ?3
+			       OR enrollment_operation_id <> ?4 OR enrollment_revision <> ?5))
 		ON CONFLICT (removal_operation_id) DO NOTHING
 		RETURNING removal_operation_id`,
 		newID, hostID, effective.WorkspaceID, effective.EnrollmentOperationID,
@@ -197,10 +202,19 @@ func (s *Store) DisableEnrollmentWithTarget(
 		*disabledAt, revocationsJSON).Scan(&frozenID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		stored, loadErr := loadRemoval(ctx, tx, newID)
+		if errors.Is(loadErr, ErrNotFound) {
+			// No local row and no insert: an existing foreign tombstone bound
+			// this operation id to a different target. One operation id must
+			// name one immutable target, so this is a real divergence.
+			return DisabledEnrollment{}, ErrTargetMismatch
+		}
 		if loadErr != nil {
 			return DisabledEnrollment{}, loadErr
 		}
-		if stored.HostID != hostID {
+		if stored.HostID != hostID || (expected != nil && !expected.matched(RemovalTarget{
+			WorkspaceID: stored.WorkspaceID, EnrollmentOperationID: stored.EnrollmentOperationID,
+			EnrollmentRevision: stored.EnrollmentRevision,
+		})) {
 			return DisabledEnrollment{}, ErrTargetMismatch
 		}
 		if err := tx.Commit(ctx); err != nil {

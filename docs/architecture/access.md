@@ -151,9 +151,18 @@ Application tables use one checksummed, apply-once SQLite schema. A changed
 checksum or a database with an unknown newer migration prevents startup. One
 serialized writer, WAL, foreign keys and full synchronous commits keep local
 transactions short. A busy or full disk is a retryable failure. The server
-runs SQLite migrations directly. Historical PostgreSQL migration fixtures
-use an isolated adapter, while the shared SQL still passes through the
-SQLite compatibility layer.
+runs SQLite migrations directly: each migration and its `schema_migrations`
+row commit in one transaction, so a failed statement or lost ledger write
+rolls the migration back and a restart replays it (the baseline schema's
+connection PRAGMAs run before that transaction because SQLite forbids changing
+`synchronous` inside one). Released migrations that an older node could have
+applied partially before recording the ledger (003 and 004) are recognised
+from the schema and completed idempotently, including 004's backfills, in the
+same transaction as the ledger row. A ledger entry for a migration this binary
+does not embed is refused with an upgrade-or-rebuild instruction; that check
+also enforces the unknown-newer-migration rule. Historical PostgreSQL
+migration fixtures use an isolated adapter, while the shared SQL still passes
+through the SQLite compatibility layer.
 A partial unique `(host_id, device_id, command_id)` index enforces control dedupe.
 Forwarding work stays on the request row; revocation replay stays on the grant.
 In `access-http` mode, temporary ciphertext capacity is charged from reservation
@@ -402,12 +411,13 @@ answer. A stale, duplicated, foreign or malformed reply is dropped without a
 second answer and without changing the waiter.
 
 The lane is transient and bounded: at most 256 in-flight exchanges per node, 32
-per Host and 8 per caller; a 512-byte decoded frame inside a 2 KiB JSON
-envelope; a 16–64 byte challenge; a 128-byte grant claim; a five-second
-exchange timeout; and a 10-minute, 4,096-entry challenge replay set. Reusing a
-challenge inside that window is `409 conflict`; a frame that never reached the
-Host does not consume the challenge. Access restart drops every waiter, and the
-caller retries as pending.
+per Host and 8 per caller; a 12.5 KiB (12,800-byte) decoded frame inside a
+20 KiB JSON envelope; a 16–64 byte challenge; a 128-byte grant claim; a
+five-second exchange timeout; and a 10-minute challenge replay set of 4,096
+entries (32 distinct exchanges per caller). Reusing a challenge inside that
+window is `409 conflict`; a frame that never reached the Host does not consume
+the challenge. Access restart drops every waiter, and the caller retries as
+pending.
 
 The Host contract is the security boundary this lane depends on. Access forwards
 one `HostRequest{kind=SELF_STATUS, request_id=<Access random>, host_id=<path>,
@@ -494,6 +504,12 @@ Host re-enrollment fences the old object. A legacy row with no recorded
 generation matches only the standalone generation or the initial managed
 enrollment and is fenced by any superseding generation.
 
+A Host attachment object may additionally bind to a conversation scope. A Host
+scope fence advances that scope's generation: fetch, verify and finish reject an
+older object with `403` (access-http upload preparation is refused too), while
+same-scope delete remains allowed for cleanup and returns no contents. Objects
+reserved after the fence record the new generation and remain readable.
+
 ### s3
 
 Access returns per-part signed upload grants, validates the ordered part
@@ -506,13 +522,17 @@ a manifest mismatch is a typed transport error with no retry through the other
 backend.
 
 Provider settings are validated before any listener opens: bucket, region,
-credentials, a printable prefix without a leading `/` or `..`, a positive part
-size at most 5 GiB, and a positive presign lifetime at most 7 days. The payload
-quota directory is not required and is never created or checked in `s3` mode;
-SQLite still records object/upload identity, lifecycle and quota. Revocation
-fences new authorization and future plan issuance, but an already-issued S3 URL
-remains usable only for ciphertext until it expires; supported receivers reject
-late results whose authorization was revoked.
+credentials, a printable prefix without a leading `/`, `..`, empty segments or
+backslash, an HTTPS endpoint (plaintext HTTP is accepted only for a loopback
+test endpoint), and a positive presign lifetime at most 7 days. The client owns
+the ordered part split; Access validates that it sums exactly to the reserved
+length, has at most 10,000 parts and stays within the configured object limit,
+so there is no separate part-size setting. The payload quota directory is not
+required and is never created or checked in `s3` mode; SQLite still records
+object/upload identity, lifecycle and quota. Revocation fences new authorization
+and future plan issuance, but an already-issued S3 URL remains usable only for
+ciphertext until it expires; supported receivers reject late results whose
+authorization was revoked.
 
 ## Pairing and revocation
 
@@ -602,11 +622,83 @@ also checks local `external_removals`, so a Host removed locally and later
 evicted remains fenced. After writing the tombstone the removal handler runs
 the removal once more, closing the race where a bootstrap commits between the
 initial not-found result and the tombstone write. Legacy bodyless or
-unparseable-revision tombstones fence target bootstrap for that Host until a
-normal enrollment/re-add path; tombstone rows are retained (no cleanup job).
-The foreign-removal and coverage calls are required `external.Store` methods,
-not optional capabilities, so a store that omits either fails to compile rather
-than silently skipping the fence.
+unparseable-revision tombstones keep the recovery target-bootstrap fail-closed
+rule above; regular `EnrollHost` ignores bodyless rows so the documented
+fresh-higher-revision re-add path remains available, but it does enforce
+explicit-target tombstones in the candidate workspace for both a fresh insert
+and a disabled-to-pending re-enable. Tombstone rows are retained (no cleanup
+job). The foreign-removal and coverage calls are required `external.Store`
+methods, not optional capabilities, so a store that omits either fails to
+compile rather than silently skipping the fence.
+
+A `host_removed` entry whose frozen target names an older generation of a
+Host that is locally enrolled in the same workspace under a strictly higher
+numeric enrollment revision *and a different original enrollment operation*
+is a provably newer re-add superseding the removal, not a divergence. The
+current enrollment is left untouched so the approved re-add is not undone; the
+old target is persisted as a foreign tombstone so a delayed bootstrap for that
+generation stays fenced even if the newer enrollment is later evicted; and any
+newer removal row with its enforced receipt is preserved. The entry is
+reported applied so the cursor advances. This covers a node whose cursor
+lagged past a re-add (including a node that only ever held the newer
+generation), a retry after a durable removal whose live enforcement failed and
+whose retry raced a re-add, and a re-add racing the post-tombstone retry.
+After the tombstone write the handler retries the removal once, so a target
+generation that enrolled while the old target was being classified or while
+its tombstone was being written is still disabled rather than left live.
+
+The symmetric future-target case is also a tombstone, not a divergence: when
+the frozen target is in the same workspace, carries a nonempty different
+enrollment operation, both numeric revisions parse, and the target revision is
+strictly higher than the local one, the entry names a pre-minted generation
+that has not exchanged yet. Access records the target as a foreign tombstone,
+reports the entry applied, and leaves the current enrollment untouched so a
+future entry alone never disables a live generation; no local
+`external_removals` row or revocation count is created for a future-only
+tombstone. After the tombstone write the handler retries the removal once:
+a target enrolled between the mismatch and the tombstone write is matched and
+disabled by the retry, and an evicted current enrollment is fenced by the
+tombstone. Regular `EnrollHost` and recovery target bootstrap refuse a later
+bootstrap at or below the tombstoned operation/revision while a fresh re-add
+with a different operation and strictly higher revision remains allowed. The
+current/observed generation's own removal entry still disables a live local
+enrollment; an entry order of current-then-future and future-then-current both
+converge to disabled current plus fenced future generations.
+
+A target generation can also enroll between the initial `RemoveHost` mismatch
+and the classification reload. The reload then sees the current enrollment
+exactly matching the frozen target (same workspace, original operation and
+revision). This is a normal removal, not an equal-revision divergence: Access
+retries normal removal once; if that retry still mismatches, classification runs
+once more and fails closed on a divergent, still-matching or previously retried
+mismatch instead of looping. The divergent classification path performs the same
+reload/retry before failing, so a target that appears after the first read is not
+left live by a stale divergence decision.
+
+Legacy bodyless entries carry no target and cannot be classified as superseded,
+future, or divergent by generation. They retain fail-closed legacy semantics:
+a bodyless `host_removed` that reaches a node holding the Host disables the
+current enrollment, even if that enrollment is a higher-revision re-add, because
+the entry provides no generation identity that could prove it belongs to an old
+generation. A bodyless entry on a node without the Host persists a target-less
+foreign tombstone; recovery target bootstrap keeps its fail-closed rule for every
+generation, while regular `EnrollHost` ignores target-less rows so a fresh
+higher-revision re-add remains possible. Operators should drain legacy bodyless
+entries before relying on targeted re-adds; no guard may silently reinterpret a
+bodyless removal as an old-generation tombstone.
+
+Every other target mismatch still fails the page and stalls the cursor (the
+node fails closed): another workspace, an equal revision, the same original
+operation at a higher revision or a missing operation id (not proven to be a
+re-add), an unparseable or zero revision, an operation conflict, or a tombstone
+write that conflicts with an already recorded local removal. One removal
+operation id binds one immutable target across `external_removals` and
+`external_foreign_host_removals`: a local removal suppressed by a conflicting
+tombstone, or a tombstone rejected by a conflicting local removal, fails
+closed without changing either row. After a superseded or future removal
+writes its tombstone, the ordinary target-bootstrap rule above applies to that
+target: candidate revisions equal to or lower than it stay fenced, while a
+strictly newer re-add with a different original operation remains allowed.
 
 Idle-Hub migration bootstraps an enrollment on a target node that has never
 held the Host. A targeted `host_credential_recovery` authorization must carry

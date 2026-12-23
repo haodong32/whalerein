@@ -38,7 +38,7 @@ function setup() {
     },
   })
   return {
-    ...app, questions, agent, answer, view, controller, timers, scope, userQuestions,
+    ...app, agents, questions, agent, answer, view, controller, timers, scope, userQuestions,
     call: (method, params = {}, peer = client) => app.methods[method](params, peer),
     capture: (options, next = () => new Promise(() => {})) => scope.capture({ agent, questions, ...options }, next),
     list: async params => (await app.methods['question.list'](params ?? session, client)).items,
@@ -274,6 +274,34 @@ test('continued answers use the exact live root and report native availability',
   await assert.rejects(call('question.list', { session_id: 'absent' }), { code: ERROR.NOT_FOUND })
   controller.projections = async () => ({ kind: 'cached' })
   assert.deepEqual(await call('question.list'), { availability: 'unavailable', items: [] })
+  close()
+})
+
+test('session summaries do not report an orphaned question after its root is replaced', async () => {
+  const { agents, answer, call, capture, close, list } = setup()
+  const local = Promise.withResolvers()
+  const pending = capture({}, () => local.promise)
+  const [open] = await list()
+  assert.ok(open)
+  assert.equal(
+    (await call('session.list', { summary_only: true })).items[0].needs_confirmation,
+    true,
+  )
+
+  // Replacing the root retires the old capture from the remote inventory. The
+  // old hook can stay pending until it settles, but it must not keep the
+  // session flagged as needing confirmation.
+  const replacement = { id: 'fixture', session: { id: 'fixture' } }
+  agents.roots = () => [replacement]
+  agents.get = () => replacement
+  assert.deepEqual(await list(), [])
+  assert.equal(
+    (await call('session.list', { summary_only: true })).items[0].needs_confirmation,
+    false,
+  )
+
+  local.resolve(answer)
+  assert.deepEqual(await pending, answer)
   close()
 })
 

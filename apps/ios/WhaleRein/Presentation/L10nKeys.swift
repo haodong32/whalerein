@@ -6,7 +6,30 @@ import Foundation
 import WhaleReinMobile
 
 extension L10nKey {
-    static func errorKey(for code: AppErrorCode) -> L10nKey {
+    enum ErrorSurface {
+        case host
+        case cloudSignIn
+        case cloudService
+    }
+
+    /// Single localized error-key resolver parameterized by UI surface.
+    /// Cloud sign-in and Cloud service surfaces avoid Host/Standalone wording
+    /// for session loss and reachability; all other codes share the base map.
+    static func errorKey(for code: AppErrorCode, surface: ErrorSurface = .host) -> L10nKey {
+        switch (surface, code) {
+        case (.cloudSignIn, .revoked):
+            return .cloudSessionEnded
+        case (.cloudSignIn, .security), (.cloudSignIn, .invalidInput):
+            return .cloudSignInFailed
+        case (.cloudSignIn, .hostOffline), (.cloudSignIn, .timeout):
+            return .cloudUnavailable
+        case (.cloudService, .revoked), (.cloudService, .security):
+            return .cloudSessionEnded
+        case (.cloudService, .hostOffline), (.cloudService, .timeout), (.cloudService, .unavailable):
+            return .cloudUnavailable
+        default:
+            break
+        }
         switch code {
         case .invalidInvitation, .pairingDeclined, .fingerprintMismatch:
             return .pairingFailed
@@ -16,12 +39,16 @@ extension L10nKey {
             return .errorNotPaired
         case .revoked:
             return .errorRevoked
+        case .authorizationExpired:
+            return .errorAuthorizationExpired
         case .hostOffline:
             return .errorHostOffline
         case .quotaExhausted:
             return .errorQuotaExhausted
         case .deviceQuotaExceeded:
             return .errorDeviceQuotaExceeded
+        case .removalReviewRequired:
+            return .cloudHostRemoveReview
         case .unavailable:
             return .errorUnavailable
         case .conflict, .staleApproval:

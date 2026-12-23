@@ -106,7 +106,17 @@ pub(super) fn start(
                     Ok(endpoint) => endpoint,
                     Err(error) => return TransportStart::failed(error),
                 };
-                (host.to_string(), port, "/v1/ws".to_string(), false)
+                // `split_relay` returns a bare host, while `WsConfig` builds
+                // the dial URL by formatting the host as a URL authority.
+                // IPv6 literals need their brackets restored or the dial URL
+                // (`ws://::1:8443/v1/ws`) is unparseable and the relay never
+                // connects even though validation accepted the address.
+                let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                    format!("[{host}]")
+                } else {
+                    host.to_string()
+                };
+                (host, port, "/v1/ws".to_string(), false)
             };
             (
                 host,
@@ -401,6 +411,21 @@ mod tests {
         assert!(secure.config.unwrap().tls.is_some());
         assert!(plain.error.is_none(), "{:?}", plain.error);
         assert!(plain.config.unwrap().tls.is_some());
+    }
+
+    #[test]
+    fn transport_start_dials_a_bare_ipv6_relay_as_a_valid_websocket_url() {
+        let _guard = super::transport_env_lock();
+        let fixture = Fixture::new();
+        let start = fixture.start(None, Some("[::1]:8443"), "install");
+        assert!(start.error.is_none(), "{:?}", start.error);
+        let config = start.config.expect("bare IPv6 relay composes a transport");
+        let endpoint = config.endpoint_url();
+        assert_eq!(endpoint, "ws://[::1]:8443/v1/ws");
+        assert!(
+            whalerein_endpoint::parse_websocket_url(&endpoint).is_ok(),
+            "the bare IPv6 relay must dial a parseable endpoint: {endpoint}"
+        );
     }
 
     #[test]

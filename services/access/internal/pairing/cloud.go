@@ -17,6 +17,7 @@ import (
 type CloudScope struct {
 	Issuer, Audience, WorkspaceID, RegionID, Revision string
 	HostID, DeviceID, OperationID, SessionID          string
+	KeyGeneration                                     int64
 	HostKey, DeviceKey                                []byte
 	ExpiresAt                                         time.Time
 }

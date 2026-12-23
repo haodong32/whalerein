@@ -160,6 +160,7 @@ pub fn forget(secrets: &Arc<dyn SecretStore>, profile: &Path) -> Result<(), Secu
             secrets.delete(&keys::device_private_key(&stored.device_id.clone()))?;
             secrets.delete(&keys::device_token(&stored.device_id.clone()))?;
             secrets.delete(&keys::pending_pairing(&stored.device_id.clone()))?;
+            secrets.delete(&keys::pending_rotation(&stored.device_id.clone()))?;
             secrets.delete(&keys::pairing_history(&stored.device_id.clone()))?;
         }
     }
@@ -407,8 +408,18 @@ mod tests {
         let reopened = load_or_create(&secrets, dir.path(), None).unwrap();
         assert_eq!(reopened.device_id, identity.device_id);
         assert!(load_or_create(&secrets, dir.path(), Some("other")).is_err());
+        secrets
+            .save(&keys::pending_rotation("existing"), b"fixture-rotation")
+            .unwrap();
         forget(&secrets, dir.path()).unwrap();
         forget(&secrets, dir.path()).unwrap();
+        assert!(
+            secrets
+                .load(&keys::pending_rotation("existing"))
+                .unwrap()
+                .is_none(),
+            "forget must retire an in-flight client rotation key"
+        );
         assert_ne!(
             load_or_create(&secrets, dir.path(), None)
                 .unwrap()

@@ -5131,6 +5131,16 @@ struct BarrierBackend {
     cloud_signout_release: Option<Arc<tokio::sync::Notify>>,
     cloud_sign_out_confirmed: bool,
     cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
+    cloud_device_rows: std::sync::Mutex<Vec<crate::app_state::snapshot::CloudClientDeviceInfo>>,
+    cloud_devices_calls: std::sync::atomic::AtomicUsize,
+    cloud_revoke_device_calls: std::sync::atomic::AtomicUsize,
+    /// Treat a revoke of a client not marked current as ending this session.
+    cloud_revoke_device_ends_session: std::sync::atomic::AtomicBool,
+    cloud_revoke_device_session_ended: std::sync::atomic::AtomicBool,
+    cloud_connect_revoked: bool,
+    /// One-shot Cloud operation failure injected by authentication-loss tests.
+    cloud_failure: std::sync::Mutex<Option<crate::api::CoreError>>,
+    forget_device_conflict: bool,
     stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
     diagnostics_release: Option<Arc<tokio::sync::Notify>>,
@@ -5224,6 +5234,10 @@ fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
 }
 
 impl BarrierBackend {
+    fn take_cloud_failure(&self) -> Option<crate::api::CoreError> {
+        self.cloud_failure.lock().expect("cloud failure").take()
+    }
+
     fn new() -> Self {
         Self {
             service: crate::api::ClientService::Standalone,
@@ -5263,6 +5277,14 @@ impl BarrierBackend {
             cloud_signout_release: None,
             cloud_sign_out_confirmed: true,
             cloud_account: std::sync::Mutex::new(None),
+            cloud_device_rows: std::sync::Mutex::new(Vec::new()),
+            cloud_devices_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_revoke_device_calls: std::sync::atomic::AtomicUsize::new(0),
+            cloud_revoke_device_ends_session: std::sync::atomic::AtomicBool::new(false),
+            cloud_revoke_device_session_ended: std::sync::atomic::AtomicBool::new(false),
+            cloud_connect_revoked: false,
+            cloud_failure: std::sync::Mutex::new(None),
+            forget_device_conflict: false,
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
             diagnostics_release: None,
@@ -5397,6 +5419,13 @@ impl CoreBackend for BarrierBackend {
     fn forget_device(
         &self,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        if self.forget_device_conflict {
+            return Box::pin(async {
+                Err(crate::api::CoreError::Conflict(
+                    "revoke the active pairing before forgetting this device".into(),
+                ))
+            });
+        }
         Box::pin(async { Ok(()) })
     }
     fn connect_host(
@@ -5594,6 +5623,12 @@ impl CoreBackend for BarrierBackend {
     > {
         self.cloud_connect_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
+        if self.cloud_connect_revoked {
+            return Box::pin(async { Err(crate::api::CoreError::Revoked) });
+        }
         let entered = self.cloud_connect_entered.clone();
         let release = self.cloud_connect_release.clone();
         let outcome = self.cloud_connect.clone();
@@ -5613,6 +5648,9 @@ impl CoreBackend for BarrierBackend {
     > {
         self.cloud_sessions_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
         Box::pin(async { Ok(Vec::new()) })
     }
     fn cloud_revoke_session(
@@ -5621,6 +5659,9 @@ impl CoreBackend for BarrierBackend {
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
         self.cloud_revoke_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
         Box::pin(async { Ok("revoked".to_owned()) })
     }
     fn cloud_revoke_all_sessions(
@@ -5628,6 +5669,9 @@ impl CoreBackend for BarrierBackend {
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
         self.cloud_revoke_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
         Box::pin(async { Ok("revoked".to_owned()) })
     }
     fn cloud_directory(
@@ -5651,6 +5695,7 @@ impl CoreBackend for BarrierBackend {
             .cloud_dir_sequence
             .as_ref()
             .and_then(|results| results.lock().expect("cloud directory results").pop_front());
+        let failure = self.take_cloud_failure();
         Box::pin(async move {
             if hold {
                 if let (Some(entered), Some(release)) = (entered, release) {
@@ -5658,11 +5703,88 @@ impl CoreBackend for BarrierBackend {
                     release.notified().await;
                 }
             }
+            if let Some(error) = failure {
+                return Err(error);
+            }
             if let Some(result) = sequenced {
                 return result;
             }
             directory.ok_or(crate::api::CoreError::Unsupported)
         })
+    }
+    fn cloud_devices(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<(
+            Vec<crate::app_state::snapshot::CloudClientDeviceInfo>,
+            u32,
+            u32,
+        )>,
+    > {
+        self.cloud_devices_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
+        if self
+            .cloud_revoke_device_session_ended
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(crate::api::CoreError::AuthenticationRequired) });
+        }
+        let rows = self
+            .cloud_device_rows
+            .lock()
+            .expect("cloud device rows")
+            .clone();
+        let active = rows.iter().filter(|row| row.state == "active").count() as u32;
+        Box::pin(async move { Ok((rows, 5, active)) })
+    }
+    fn revoke_cloud_device(
+        &self,
+        client_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
+        self.cloud_revoke_device_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
+        let was_current = {
+            let mut rows = self.cloud_device_rows.lock().expect("cloud device rows");
+            let was_current = rows
+                .iter()
+                .any(|row| row.client_id == client_id && row.is_current);
+            rows.retain(|row| row.client_id != client_id);
+            was_current
+        };
+        if was_current
+            || self
+                .cloud_revoke_device_ends_session
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.cloud_revoke_device_session_ended
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(async { Ok("revoked".to_owned()) })
+    }
+    fn remove_cloud_host(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
+        Box::pin(async { Ok("removing".to_owned()) })
+    }
+    fn revoke_cloud_host(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<String>> {
+        if let Some(error) = self.take_cloud_failure() {
+            return Box::pin(async move { Err(error) });
+        }
+        Box::pin(async { Ok("revoked".to_owned()) })
     }
     fn load_session_capabilities(
         &self,
@@ -9570,4 +9692,586 @@ async fn slow_agent_resolve_cannot_recreate_inspection_for_removed_host() {
         "a late X resolver continuation must not recreate inspection for a removed Host"
     );
     assert!(management.details.is_none());
+}
+
+fn cloud_shell_status(
+    account: crate::app_state::snapshot::CloudAccountProfile,
+) -> crate::app_state::backend::ShellStatus {
+    crate::app_state::backend::ShellStatus {
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            ..Default::default()
+        },
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".into(),
+            display_name: "Cloud Host".into(),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    }
+}
+
+fn cloud_client_device(
+    client_id: &str,
+    is_current: bool,
+) -> crate::app_state::snapshot::CloudClientDeviceInfo {
+    crate::app_state::snapshot::CloudClientDeviceInfo {
+        client_id: client_id.into(),
+        device_name: client_id.into(),
+        platform: "ios".into(),
+        state: "active".into(),
+        is_current,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn revoking_the_current_cloud_device_signs_out_and_clears_host_projections() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    *backend.cloud_device_rows.lock().expect("cloud device rows") = vec![
+        cloud_client_device("device-current", true),
+        cloud_client_device("device-other", false),
+    ];
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDevices)
+        .await
+        .expect("devices");
+    assert_eq!(shell(&controller).cloud.devices.len(), 2);
+
+    controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-current".into(),
+        })
+        .await
+        .expect("revoke current device");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_none(),
+        "removing the current installation must sign the shell out"
+    );
+    assert!(
+        cloud.devices.is_empty(),
+        "a signed-out shell must not retain the removed device list"
+    );
+    assert!(!cloud.logout_pending);
+    assert!(
+        shell(&controller).hosts.is_empty(),
+        "the removed installation's Host projections must be cleared"
+    );
+    assert_eq!(
+        shell(&controller).auth,
+        crate::app_state::snapshot::AuthState::SignedOut
+    );
+    assert_eq!(
+        backend
+            .cloud_revoke_device_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(
+        backend
+            .stop_host_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1,
+        "the Host monitor for the removed installation must stop"
+    );
+}
+
+#[tokio::test]
+async fn revoking_another_cloud_device_keeps_the_signed_in_shell_and_refreshes_devices() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    *backend.cloud_device_rows.lock().expect("cloud device rows") = vec![
+        cloud_client_device("device-current", true),
+        cloud_client_device("device-other", false),
+    ];
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDevices)
+        .await
+        .expect("devices");
+
+    controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-other".into(),
+        })
+        .await
+        .expect("revoke other device");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_some(),
+        "another device's removal keeps us signed in"
+    );
+    assert_eq!(
+        cloud
+            .devices
+            .iter()
+            .map(|device| device.client_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["device-current"]
+    );
+    assert!(cloud.devices[0].is_current);
+    assert_eq!(shell(&controller).hosts.len(), 1);
+    assert_eq!(
+        backend
+            .cloud_devices_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the successful revocation refreshes the device list once"
+    );
+}
+
+#[tokio::test]
+async fn a_revoke_that_ends_the_current_session_signs_out_without_a_current_marker() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend
+        .cloud_revoke_device_ends_session
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDevices)
+        .await
+        .expect("devices");
+
+    // The cached list did not mark this client current, but revoking it ended
+    // the App session; the post-revoke refresh reports authentication loss.
+    controller
+        .dispatch(AppAction::CloudRevokeDevice {
+            client_id: "device-unlisted".into(),
+        })
+        .await
+        .expect("revoke device");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_none(),
+        "a revocation that ends the current session must sign the shell out"
+    );
+    assert!(
+        shell(&controller).hosts.is_empty(),
+        "the ended installation keeps no Host projections"
+    );
+}
+
+/// Disabling an account revokes every Cloud App session. Any signed-in Cloud
+/// operation can then observe the 401, not just the account refresh. Each one
+/// must return the shell to the signed-out state instead of keeping a dead
+/// account visible and inviting retries against an account that cannot sign
+/// in.
+#[tokio::test]
+async fn cloud_authentication_loss_on_operations_returns_the_shell_to_signed_out() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let actions = [
+        AppAction::CloudDirectory,
+        AppAction::CloudDevices,
+        AppAction::CloudAccountSessions,
+        AppAction::CloudRevokeSession {
+            session_id: "session-1".into(),
+        },
+        AppAction::CloudRevokeAllSessions,
+        AppAction::CloudRevokeDevice {
+            client_id: "device-other".into(),
+        },
+        AppAction::CloudRemoveHost {
+            host_id: "host-cloud".into(),
+        },
+        AppAction::RevokeCloudHost {
+            host_id: "host-cloud".into(),
+        },
+        AppAction::ConnectCloud {
+            host_id: "host-cloud".into(),
+        },
+    ];
+    for action in actions {
+        let mut backend = BarrierBackend::new();
+        backend.shell_first = Some(cloud_shell_status(account.clone()));
+        *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+        *backend.cloud_device_rows.lock().expect("cloud device rows") =
+            vec![cloud_client_device("device-other", false)];
+        backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+            host_id: "host-cloud".into(),
+            display_name: "Cloud Host".into(),
+            device_access: "ready".into(),
+            ..Default::default()
+        }]);
+        let backend = Arc::new(backend);
+        let controller = AppController::new(backend.clone());
+        controller
+            .dispatch(AppAction::RefreshShell)
+            .await
+            .expect("cloud shell");
+        controller
+            .dispatch(AppAction::CloudDirectory)
+            .await
+            .expect("initial directory");
+        *backend.cloud_failure.lock().expect("cloud failure") =
+            Some(crate::api::CoreError::AuthenticationRequired);
+
+        let error = controller
+            .dispatch(action.clone())
+            .await
+            .expect_err("authentication loss fails the operation");
+        assert!(
+            matches!(
+                error.code,
+                ErrorCode::Unauthorized
+                    | ErrorCode::AuthenticationRequired
+                    | ErrorCode::AuthorizationExpired
+            ),
+            "{action:?}: {error:?}"
+        );
+        let cloud = shell(&controller).cloud;
+        assert!(
+            cloud.account.is_none(),
+            "{action:?} must sign out a revoked account session"
+        );
+        assert!(
+            cloud.error.is_some(),
+            "{action:?} must keep the authentication failure visible"
+        );
+    }
+}
+
+/// Revoking this device's grant for one Cloud Host is a signed-in operation
+/// too. A revoked account session or disabled account (401) must end the
+/// signed-in shell, not leave stale Host rows and a stale account visible.
+#[tokio::test]
+async fn revoke_cloud_host_authentication_loss_signs_out_the_shell() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    for failure in [
+        crate::api::CoreError::Unauthorized,
+        crate::api::CoreError::AuthenticationRequired,
+    ] {
+        let mut backend = BarrierBackend::new();
+        backend.shell_first = Some(cloud_shell_status(account.clone()));
+        *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+        backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+            host_id: "host-cloud".into(),
+            display_name: "Cloud Host".into(),
+            device_access: "ready".into(),
+            ..Default::default()
+        }]);
+        let backend = Arc::new(backend);
+        let controller = AppController::new(backend.clone());
+        controller
+            .dispatch(AppAction::RefreshShell)
+            .await
+            .expect("cloud shell");
+        controller
+            .dispatch(AppAction::CloudDirectory)
+            .await
+            .expect("initial directory");
+        *backend.cloud_failure.lock().expect("cloud failure") = Some(failure);
+
+        let error = controller
+            .dispatch(AppAction::RevokeCloudHost {
+                host_id: "host-cloud".into(),
+            })
+            .await
+            .expect_err("authentication loss fails the revocation");
+        assert!(
+            matches!(
+                error.code,
+                ErrorCode::Unauthorized | ErrorCode::AuthenticationRequired
+            ),
+            "{error:?}"
+        );
+        let cloud = shell(&controller).cloud;
+        assert!(
+            cloud.account.is_none(),
+            "a revoked account session must sign out the shell"
+        );
+        assert!(cloud.error.is_some());
+        assert_eq!(
+            cloud.error_scope,
+            crate::app_state::stores::cloud::SCOPE_REVOKE
+        );
+        assert!(
+            shell(&controller).hosts.is_empty(),
+            "the signed-out shell keeps no stale Host projections"
+        );
+    }
+}
+
+/// A non-authentication failure (for example a transient Host/Access outage)
+/// keeps the signed-in account, directory and Host projections intact so the
+/// user can retry the revocation.
+#[tokio::test]
+async fn revoke_cloud_host_non_auth_failure_keeps_the_signed_in_shell() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-cloud".into(),
+        display_name: "Cloud Host".into(),
+        device_access: "ready".into(),
+        ..Default::default()
+    }]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("initial directory");
+    *backend.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::HostOffline);
+
+    let error = controller
+        .dispatch(AppAction::RevokeCloudHost {
+            host_id: "host-cloud".into(),
+        })
+        .await
+        .expect_err("transient failure");
+    assert_eq!(error.code, ErrorCode::HostOffline);
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_some(),
+        "a transient failure must keep the signed-in account"
+    );
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_REVOKE
+    );
+    assert_eq!(
+        shell(&controller)
+            .hosts
+            .iter()
+            .map(|host| host.host_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["host-cloud"]
+    );
+    assert_eq!(cloud.directory.len(), 1);
+}
+
+/// `authorization_expired` is a pairing authorization refusal, not loss of the
+/// signed-in account session. Keep the shell signed in so the user can recover
+/// the Host pairing without being sent through sign-in again.
+#[tokio::test]
+async fn a_pairing_authorization_expiry_keeps_the_signed_in_shell() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-cloud".into(),
+        display_name: "Cloud Host".into(),
+        device_access: "eligible".into(),
+        ..Default::default()
+    }]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("initial directory");
+    *backend.cloud_failure.lock().expect("cloud failure") =
+        Some(crate::api::CoreError::AuthorizationExpired);
+
+    let error = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-cloud".into(),
+        })
+        .await
+        .expect_err("pairing authorization expired");
+    assert_eq!(error.code, ErrorCode::AuthorizationExpired);
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.account.is_some(),
+        "a pairing authorization expiry must not sign out the account"
+    );
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_CONNECT
+    );
+}
+
+/// A removed Cloud Host is gone from the directory and from the local pairing.
+/// The shell's paired-Host projection must follow without waiting for an
+/// unrelated refresh, or the user keeps seeing a computer that can no longer
+/// be connected.
+#[tokio::test]
+async fn removing_a_cloud_host_refreshes_the_paired_shell_projection() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(cloud_shell_status(account.clone()));
+    let mut after = cloud_shell_status(account.clone());
+    after.hosts.clear();
+    backend.shell_after = Some(after);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend.cloud_directory = Some(Vec::new());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend);
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("cloud shell");
+    assert_eq!(shell(&controller).hosts.len(), 1);
+
+    controller
+        .dispatch(AppAction::CloudRemoveHost {
+            host_id: "host-cloud".into(),
+        })
+        .await
+        .expect("remove host");
+    assert!(
+        shell(&controller).hosts.is_empty(),
+        "the removed Host must leave the paired shell projection"
+    );
+}
+
+/// A Cloud installation removed from another device receives global
+/// `device_revoked` on its next pairing attempt. The shell enters its blocking
+/// revoked state, whose only Cloud action is Forget. Device-mode forget is
+/// still guarded by the retained local pairing (Conflict), so the blocking
+/// state survives; local-only forget is the reset that clears it and starts a
+/// fresh identity. This records the exact Core/app-state contract the shell
+/// must implement (iOS RevokedDeviceView should use local forget for Cloud).
+#[tokio::test]
+async fn a_revoked_cloud_installation_requires_local_forget_from_the_revoked_state() {
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    let paired_shell = crate::app_state::backend::ShellStatus {
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account.clone()),
+            directory: vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+                host_id: "host-cloud".into(),
+                display_name: "Cloud Host".into(),
+                enrolled: true,
+                online: true,
+                pairing_eligible: true,
+                device_access: "absent".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".into(),
+            display_name: "Cloud Host".into(),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let local_forget_shell = crate::app_state::backend::ShellStatus {
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account.clone()),
+            ..Default::default()
+        },
+        ..crate::app_state::backend::ShellStatus::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(paired_shell);
+    backend.shell_after = Some(local_forget_shell);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-cloud".into(),
+        display_name: "Cloud Host".into(),
+        enrolled: true,
+        online: true,
+        pairing_eligible: true,
+        device_access: "absent".into(),
+        ..Default::default()
+    }]);
+    backend.cloud_connect_revoked = true;
+    backend.forget_device_conflict = true;
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("paired cloud shell");
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("cloud directory");
+    assert_eq!(shell(&controller).hosts.len(), 1);
+    assert_eq!(shell(&controller).access, AccessState::None);
+
+    let revoked = controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-cloud".into(),
+        })
+        .await
+        .expect_err("global device_revoked refuses pairing");
+    assert_eq!(revoked.code, ErrorCode::Revoked);
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::Revoked,
+        "a global revocation enters the blocking revoked state"
+    );
+
+    let guarded = controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect_err("device-mode forget is guarded by the retained local pairing");
+    assert_eq!(guarded.code, ErrorCode::Conflict);
+    assert_eq!(
+        shell(&controller).access,
+        AccessState::Revoked,
+        "a failed device-mode forget leaves the revoked block in place"
+    );
+    assert_eq!(
+        shell(&controller).hosts.len(),
+        1,
+        "a failed forget keeps the local Host projection"
+    );
+
+    controller
+        .dispatch(AppAction::ForgetLocalDevice)
+        .await
+        .expect("local-only forget is the reset for a revoked installation");
+    let reset = shell(&controller);
+    assert_eq!(
+        reset.access,
+        AccessState::None,
+        "local forget clears the revoked block"
+    );
+    assert!(reset.hosts.is_empty());
+    assert_eq!(
+        reset.auth,
+        crate::app_state::snapshot::AuthState::SignedIn,
+        "the Cloud account itself stays signed in after a local identity reset"
+    );
+    assert!(reset.cloud.account.is_some());
 }

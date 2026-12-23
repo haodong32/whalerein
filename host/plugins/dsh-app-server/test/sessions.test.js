@@ -209,6 +209,25 @@ test('summary listings fall back to the native running flag when state is unavai
   assert.equal((await stateless.call('session.list', { summary_only: true })).items[0].running, true)
 })
 
+test('session summaries report native pending input as needing confirmation', async () => {
+  const { call, state } = makeFixture()
+  for (const [pendingInput, expected] of [
+    [['question'], true],
+    [['approval'], true],
+    [['message', 'question'], true],
+    [['message', 'unknown'], false],
+    [[], false],
+  ]) {
+    state.pendingInput = pendingInput
+    const page = await call('session.list', { summary_only: true })
+    assert.deepEqual(
+      page.items.map(item => [item.sessionId, item.needs_confirmation]),
+      [['session-test', expected], ['session-other', expected]],
+      `pendingInput ${JSON.stringify(pendingInput)}`,
+    )
+  }
+})
+
 test('preferred-id creation proceeds when the inventory probe fails', async () => {
   const { call, controller, trace } = makeFixture()
   controller.list = async () => { throw Object.assign(new Error('inventory unavailable'), { code: 'gateway/internal' }) }

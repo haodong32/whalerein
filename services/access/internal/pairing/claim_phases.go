@@ -315,6 +315,7 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 		}
 		operation.CloudWorkspaceID = scope.WorkspaceID
 		operation.CloudEnrollmentRevision = scope.Revision
+		operation.CloudDeviceKeyGeneration = scope.KeyGeneration
 		operation.CloudAuthorizationExpiry = scope.ExpiresAt
 		operation.CloudSessionID = scope.SessionID
 	}

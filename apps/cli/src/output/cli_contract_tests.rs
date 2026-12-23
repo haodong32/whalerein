@@ -41,13 +41,40 @@ fn local_core_errors_keep_their_code_and_exit_in_the_cli_outcome() {
         (HostRejected, "rejected", 6),
         (Timeout, "timeout", 7),
         (UnknownResult, "unknown", 7),
+        (DeviceQuotaExceeded, "device_quota_exceeded", 8),
         (Cache("fixture".into()), "cache_error", 1),
         (Security("fixture".into()), "security_error", 1),
     ] {
         let outcome = core_error_outcome(&Command::Hosts, error);
-        assert_eq!(outcome.error.unwrap().code, code);
+        let error = outcome.error.unwrap();
+        assert_eq!(error.code, code);
+        if code == "device_quota_exceeded" {
+            assert_eq!(error.action, "manage_devices");
+        }
         assert_eq!(outcome.exit, exit, "{code}");
     }
+}
+
+#[test]
+fn device_quota_local_failures_never_project_a_retry_action() {
+    // `device_quota_exceeded` is a Cloud-only Core code, so the shared wire
+    // action table cannot classify it. Every CLI local-failure projection must
+    // still agree with `CoreError::action()` instead of falling back to
+    // `retry`, because retrying the same pairing cannot free a device slot.
+    let outcome = CliOutcome::local_failure(
+        &Command::Hosts,
+        "device_quota_exceeded",
+        "workspace device quota is exhausted",
+        8,
+    );
+    let envelope = outcome.to_json();
+    assert_eq!(envelope["error"]["code"], "device_quota_exceeded");
+    assert_eq!(envelope["error"]["action"], "manage_devices");
+    assert_eq!(outcome.exit, 8);
+    assert_eq!(
+        error_action("device_quota_exceeded"),
+        whalerein_core::CoreError::DeviceQuotaExceeded.action()
+    );
 }
 
 #[test]

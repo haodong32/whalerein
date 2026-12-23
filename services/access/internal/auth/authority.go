@@ -85,6 +85,12 @@ func mapStoreError(err error) error {
 		return errors.Join(ErrNotFound, err)
 	case errors.Is(err, store.ErrConflict):
 		return errors.Join(ErrConflict, err)
+	case errors.Is(err, store.ErrUnavailable), errors.Is(err, store.ErrStorageFull), errors.Is(err, store.ErrCorrupt):
+		// A busy, full or corrupt local store is retryable infrastructure, not
+		// a credential refusal. Preserve the store detail for logs while
+		// classifying it as unavailable so the WebSocket adapter and HTTP
+		// boundary answer 503 (retryable) instead of 401 (terminal).
+		return errors.Join(ErrUnavailable, err)
 	default:
 		return err
 	}

@@ -203,9 +203,10 @@ impl HostRouter {
     /// connection must never revive an old observation.
     pub(crate) fn reset_connection(&self) {
         self.fence_connection();
-        // The first connection owns no earlier route; a later one is a
-        // reconnect for the same Cloud route, so count it once here. `run`
-        // calls this exactly once per reconnect, not per failed attempt.
+        // The first connection owns no earlier route; every later connection
+        // attempt is a reconnect for the same Cloud route. `run` resets before
+        // each attempt, including retries after a failed connect, matching the
+        // `whalerein_hub_cloud_reconnects_total` "reconnect attempts" metric.
         let route_ready = self
             .cloud_route
             .lock()

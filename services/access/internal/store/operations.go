@@ -35,6 +35,7 @@ type PairingOperation struct {
 	CloudSessionID           string
 	CloudWorkspaceID         string
 	CloudEnrollmentRevision  string
+	CloudDeviceKeyGeneration int64
 	CloudAuthorizationExpiry time.Time
 }
 

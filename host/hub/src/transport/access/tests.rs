@@ -1179,6 +1179,300 @@ async fn delete_and_fence_tolerate_an_older_access_deployment() {
 }
 
 #[tokio::test]
+async fn failed_attachment_part_upload_aborts_the_reservation() {
+    let identity = HostIdentity::generate();
+    let ciphertext = b"attachment-ciphertext";
+    let (provider_url, provider) = serve_once(500, "{}").await;
+    let (url, server) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: s3_parts_reservation(ciphertext.len(), &provider_url),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: "{}".to_string(),
+        },
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.bin");
+    std::fs::write(&path, ciphertext).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext)
+    };
+    let error = AccessClient::new(url)
+        .with_timeouts(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        )
+        .upload_attachment_file(
+            &file,
+            ciphertext.len() as u64,
+            &digest,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "attachment-key",
+            crate::util::now_unix_ms() + 60_000,
+            "trace-1",
+            &identity,
+        )
+        .await
+        .expect_err("a failed part upload is not a published attachment");
+    assert!(
+        matches!(error, AccessError::Rejected { status: 500 }),
+        "{error:?}"
+    );
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the abort request must reach Access")
+        .expect("access fixture");
+    provider.await.unwrap();
+    assert_eq!(requests.len(), 2, "reserve and abort: {requests:?}");
+    assert!(requests[0].starts_with("POST /v1/relay/objects "));
+    assert_attachment_abort(&requests[1], &identity);
+}
+
+#[tokio::test]
+async fn failed_attachment_finish_aborts_the_reservation() {
+    let identity = HostIdentity::generate();
+    let ciphertext = b"attachment-ciphertext";
+    let (url, server) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: access_http_reservation(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+        ScriptedResponse::Reply {
+            status: 503,
+            content_type: "application/json",
+            body: "{}".to_string(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: "{}".to_string(),
+        },
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.bin");
+    std::fs::write(&path, ciphertext).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext)
+    };
+    let error = AccessClient::new(url)
+        .with_timeouts(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        )
+        .upload_attachment_file(
+            &file,
+            ciphertext.len() as u64,
+            &digest,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "attachment-key",
+            crate::util::now_unix_ms() + 60_000,
+            "trace-1",
+            &identity,
+        )
+        .await
+        .expect_err("a failed finish is not a published attachment");
+    assert!(
+        matches!(error, AccessError::Rejected { status: 503 }),
+        "{error:?}"
+    );
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the abort request must reach Access")
+        .expect("access fixture");
+    assert_eq!(
+        requests.len(),
+        4,
+        "reserve, upload, finish and abort: {requests:?}"
+    );
+    assert_attachment_abort(&requests[3], &identity);
+}
+
+#[tokio::test]
+async fn cancelled_attachment_upload_releases_the_reservation() {
+    let identity = HostIdentity::generate();
+    let ciphertext = b"attachment-ciphertext";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let object_id = "0123456789abcdef0123456789abcdef";
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = requests_tx.clone();
+            tokio::spawn(async move {
+                let request = read_http_request(&mut stream).await;
+                let first_line = request.lines().next().unwrap_or_default();
+                let response = if first_line.starts_with("POST /v1/relay/objects ") {
+                    let body = access_http_reservation();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line
+                    .starts_with(&format!("PUT /v1/relay/objects/{object_id}/upload "))
+                {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else if first_line
+                    .starts_with(&format!("POST /v1/relay/objects/{object_id}/finish "))
+                {
+                    // Record the in-flight Finish, then hold the connection open
+                    // so the test can cancel the upload while it is awaiting the
+                    // response.
+                    let _ = tx.send(request);
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    return;
+                } else if first_line.starts_with(&format!("DELETE /v1/relay/objects/{object_id} "))
+                {
+                    let _ = tx.send(request.clone());
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.bin");
+    std::fs::write(&path, ciphertext).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext)
+    };
+    let upload_identity = identity.clone();
+    let task = tokio::spawn(async move {
+        AccessClient::new(format!("http://{address}"))
+            .upload_attachment_file(
+                &file,
+                ciphertext.len() as u64,
+                &digest,
+                "host-1",
+                "device-1",
+                "session-1",
+                "channel-1",
+                "attachment-key",
+                crate::util::now_unix_ms() + 60_000,
+                "trace-1",
+                &upload_identity,
+            )
+            .await
+    });
+    let mut finish_seen = false;
+    while let Some(request) = requests_rx.recv().await {
+        if request.starts_with(&format!("POST /v1/relay/objects/{object_id}/finish ")) {
+            finish_seen = true;
+            break;
+        }
+    }
+    assert!(
+        finish_seen,
+        "the upload must reach Finish before cancellation"
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    let delete = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(request) = requests_rx.recv().await {
+            if request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")) {
+                return request;
+            }
+        }
+        panic!("the abort request must reach Access");
+    })
+    .await
+    .expect("a cancelled upload must release its reservation");
+    assert_attachment_abort(&delete, &identity);
+    server.abort();
+}
+
+#[tokio::test]
+async fn published_attachment_disarms_the_abort_guard() {
+    let identity = HostIdentity::generate();
+    let ciphertext = b"attachment-ciphertext";
+    let (url, server) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: access_http_reservation(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: "{}".to_string(),
+        },
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attachment.bin");
+    std::fs::write(&path, ciphertext).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext)
+    };
+    let reference = AccessClient::new(url)
+        .with_timeouts(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        )
+        .upload_attachment_file(
+            &file,
+            ciphertext.len() as u64,
+            &digest,
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "attachment-key",
+            crate::util::now_unix_ms() + 60_000,
+            "trace-1",
+            &identity,
+        )
+        .await
+        .expect("a completed finish publishes the attachment");
+    assert_eq!(reference.object_id, "0123456789abcdef0123456789abcdef");
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the fixture has answered every request")
+        .expect("access fixture");
+    assert_eq!(
+        requests.len(),
+        3,
+        "a published object must not be deleted: {requests:?}"
+    );
+}
+
+#[tokio::test]
 async fn result_objects_are_reserved_uploaded_and_finished() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1853,6 +2147,38 @@ fn verify_hybrid(identity: &HostIdentity, message: &[u8], proof: &[u8]) {
         whalerein_crypto::HybridPublicKey::try_from(identity.public_key().as_slice()).unwrap();
     let signature = whalerein_crypto::HybridSignature::try_from(proof).unwrap();
     public.verify(message, &signature).unwrap();
+}
+
+fn assert_attachment_abort(request: &str, identity: &HostIdentity) {
+    let object_id = "0123456789abcdef0123456789abcdef";
+    assert!(
+        request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")),
+        "the abort must delete the reserved object: {request}"
+    );
+    let header = |name: &str| {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    assert_eq!(header("WhaleRein-Relay-Epoch").as_deref(), Some("6"));
+    assert_eq!(header("WhaleRein-Host-Id").as_deref(), Some("host-1"));
+    assert_eq!(header("WhaleRein-Device-Id").as_deref(), Some("device-1"));
+    assert_eq!(header("x-whalerein-trace-id").as_deref(), Some("trace-1"));
+    let signed_at = header("WhaleRein-Host-Signed-At-Unix-Ms")
+        .expect("abort signature timestamp")
+        .parse::<i64>()
+        .expect("abort signature timestamp is numeric");
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(
+            header("WhaleRein-Host-Signature")
+                .expect("abort signature")
+                .as_bytes(),
+        )
+        .expect("abort signature is base64url");
+    let message = format!("whalerein/v1/host-auth|relay|object|6|{object_id}|{signed_at}");
+    verify_hybrid(identity, message.as_bytes(), &signature);
 }
 
 /// The transfer bound is the Host-side upload budget, not the control-plane

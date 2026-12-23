@@ -803,6 +803,24 @@ struct TranscriptDisplayBuilderTests {
         let twoTools = String.localizedStringWithFormat(L10n.conversationWorkingSummary.string, Int64(2))
         let oneTool = String.localizedStringWithFormat(L10n.conversationWorkingSummary.string, Int64(1))
 
+        // Pin the localized output rather than comparing two derived strings:
+        // a broken plural rule that returned the same template for both counts
+        // would otherwise still satisfy the formatter assertions below.
+        // The host app follows the simulator language (en or zh-Hans).
+        let language = Bundle.main.preferredLocalizations.first ?? "en"
+        let chinese = language.hasPrefix("zh")
+        #expect(
+            worked42 == (chinese ? "用时 42s" : "Worked for 42s"),
+            "unexpected worked-for format: \(worked42)"
+        )
+        #expect(
+            oneTool == (chinese ? "1 个工具" : "1 tool"),
+            "singular tool count: \(oneTool)"
+        )
+        #expect(
+            twoTools == (chinese ? "2 个工具" : "2 tools"),
+            "plural tool count: \(twoTools)"
+        )
         #expect(WorkSummaryFormatter.label(toolCount: 2, durationText: "42s") == "\(worked42) · \(twoTools)")
         #expect(WorkSummaryFormatter.label(toolCount: 1, durationText: "1s") == "\(worked1) · \(oneTool)")
         #expect(WorkSummaryFormatter.label(toolCount: 0, durationText: "12s") == worked12)

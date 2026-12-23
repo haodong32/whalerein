@@ -31,6 +31,24 @@ enum CloudTestFixtures {
         )
     }
 
+    static func device(
+        id: String = "client-a",
+        name: String = "iPhone",
+        platform: String = "ios",
+        state: String = "active",
+        isCurrent: Bool = false
+    ) -> CloudClientDevice {
+        CloudClientDevice(
+            clientId: id,
+            deviceName: name,
+            platform: platform,
+            state: state,
+            createdAt: "2026-12-22T00:00:00Z",
+            lastSeenAt: "2026-12-23T00:00:00Z",
+            isCurrent: isCurrent
+        )
+    }
+
     @MainActor
     static func model(
         _ fake: FakeCloudAccountService,
@@ -96,6 +114,24 @@ final class FakeCloudAccountService: CloudAccountService {
     var hostsError: Error?
     private(set) var connectHostIds: [String] = []
     var onConnectCloud: ((String) -> Void)?
+    var devices: [CloudClientDevice] = []
+    var deviceLimit: UInt32 = 0
+    var activeDeviceCount: UInt32 = 0
+    var devicesError: Error?
+    var devicesGateEnabled = false
+    private(set) var devicesRequestCount = 0
+    var revokeDeviceError: Error?
+    var revokeDeviceGateEnabled = false
+    private(set) var revokedDeviceIds: [String] = []
+    var onRevokeCloudDevice: ((String) -> Void)?
+    var removeHostError: Error?
+    private(set) var removedHostIds: [String] = []
+    var onRemoveCloudHost: ((String) -> Void)?
+
+    private var devicesContinuations: [CheckedContinuation<CloudDeviceDirectory, Error>] = []
+    private var devicesStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var revokeContinuations: [String: CheckedContinuation<Void, Error>] = [:]
+    private var revokeStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
     private var connectContinuations: [String: CheckedContinuation<CloudConnectResult, Error>] = [:]
     private var connectStartWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
@@ -339,6 +375,81 @@ final class FakeCloudAccountService: CloudAccountService {
         } else {
             pendingConnectResults[resolvedHostId] = resolved
         }
+    }
+
+    // MARK: - Signed-in device directory and offline host removal
+
+    func cloudDevices() async throws -> CloudDeviceDirectory {
+        devicesRequestCount += 1
+        let started = devicesStartedWaiters.filter { $0.0 <= devicesRequestCount }
+        devicesStartedWaiters.removeAll { $0.0 <= devicesRequestCount }
+        for (_, waiter) in started {
+            waiter.resume()
+        }
+        if devicesGateEnabled {
+            return try await withCheckedThrowingContinuation { continuation in
+                devicesContinuations.append(continuation)
+            }
+        }
+        if let devicesError { throw devicesError }
+        return CloudDeviceDirectory(
+            devices: devices,
+            limit: deviceLimit,
+            activeCount: activeDeviceCount
+        )
+    }
+
+    func waitForDevicesRequest(_ count: Int) async {
+        guard devicesRequestCount < count else { return }
+        await withCheckedContinuation { continuation in
+            devicesStartedWaiters.append((count, continuation))
+        }
+    }
+
+    func releaseDevices(
+        _ index: Int,
+        with result: Result<CloudDeviceDirectory, Error>
+    ) {
+        guard devicesContinuations.indices.contains(index) else { return }
+        let continuation = devicesContinuations.remove(at: index)
+        continuation.resume(with: result)
+    }
+
+    func revokeCloudDevice(clientId: String) async throws {
+        revokedDeviceIds.append(clientId)
+        let started = revokeStartedWaiters.filter { $0.0 <= revokedDeviceIds.count }
+        revokeStartedWaiters.removeAll { $0.0 <= revokedDeviceIds.count }
+        for (_, waiter) in started {
+            waiter.resume()
+        }
+        if revokeDeviceGateEnabled {
+            try await withCheckedThrowingContinuation { continuation in
+                revokeContinuations[clientId] = continuation
+            }
+        }
+        if let revokeDeviceError { throw revokeDeviceError }
+        onRevokeCloudDevice?(clientId)
+    }
+
+    func waitForRevokeStart(count: Int = 1) async {
+        guard revokedDeviceIds.count < count else { return }
+        await withCheckedContinuation { continuation in
+            revokeStartedWaiters.append((count, continuation))
+        }
+    }
+
+    func releaseRevoke(result: Result<Void, Error> = .success(())) {
+        let clientId = revokedDeviceIds.last ?? "client-a"
+        guard let continuation = revokeContinuations.removeValue(forKey: clientId) else {
+            return
+        }
+        continuation.resume(with: result)
+    }
+
+    func removeCloudHost(hostId: String) async throws {
+        removedHostIds.append(hostId)
+        if let removeHostError { throw removeHostError }
+        onRemoveCloudHost?(hostId)
     }
 }
 

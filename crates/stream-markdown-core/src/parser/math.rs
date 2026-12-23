@@ -141,6 +141,10 @@ pub(crate) struct BlockState {
     html_block: Option<HtmlBlockEnd>,
     html_block_containers: usize,
     paragraph_open: bool,
+    /// Byte offset within the line currently being analyzed through which
+    /// fenced/indented code or a raw-text HTML block protects that line from
+    /// structural `<details>` tags. `None` for prose.
+    protection_end: Option<usize>,
 }
 
 impl BlockState {
@@ -149,16 +153,24 @@ impl BlockState {
         Self::default()
     }
 
-    /// Whether `line` belongs to a fenced, indented or raw-text HTML code
-    /// block. Raw HTML block tags such as `<div>` stay prose here because a
-    /// `<details>` inside them is still a real HTML element, while raw-text
-    /// elements (`<pre>`, `<script>`, comments, ...) contain literal tags that
-    /// must not become structure.
-    pub(crate) fn line_is_details_protected(&mut self, line: &str) -> bool {
-        self.analyze_line(line, HtmlStart::RawTextOnly).action == LineAction::Code
+    /// Byte offset within `line` through which the line is protected from
+    /// structural `<details>` tags, or `None` when the line is prose.
+    ///
+    /// Fenced and indented code protect the whole line. A raw-text HTML block
+    /// (`<pre>`, `<script>`, comments, ...) protects only through its end
+    /// marker, so a `</details>` after a raw-text element that closes mid-line
+    /// remains structural even when preceding code lines share the protected
+    /// run. Raw HTML block tags such as `<div>` stay prose here because a
+    /// `<details>` inside them is still a real HTML element.
+    pub(crate) fn details_protected_end(&mut self, line: &str) -> Option<usize> {
+        if self.analyze_line(line, HtmlStart::RawTextOnly).action != LineAction::Code {
+            return None;
+        }
+        Some(self.protection_end.unwrap_or(line.len()))
     }
 
     fn analyze_line(&mut self, line: &str, html_start: HtmlStart) -> LineAnalysis {
+        self.protection_end = None;
         let mut cursor = LineCursor::new(line);
         let mut matched = 0usize;
         for (index, container) in self.containers.iter().enumerate() {
@@ -228,15 +240,20 @@ impl BlockState {
                 }
             }
             self.paragraph_open = false;
+            self.protection_end = Some(line.len());
             return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         if let Some(html) = self.html_block {
             match html {
                 HtmlBlockEnd::Contains(end) => {
-                    if details::find_ci(&line[cursor.pos..], end).is_some() {
+                    let marker = details::find_ci(&line[cursor.pos..], end);
+                    if marker.is_some() {
                         self.html_block = None;
                         self.html_block_containers = 0;
                     }
+                    self.protection_end = Some(marker.map_or(line.len(), |offset| {
+                        (cursor.pos + offset + end.len()).min(line.len())
+                    }));
                     self.paragraph_open = false;
                     return LineAnalysis::analyzed(LineAction::Code, matched);
                 }
@@ -248,6 +265,7 @@ impl BlockState {
                         return LineAnalysis::analyzed(LineAction::Prose, matched);
                     }
                     self.paragraph_open = false;
+                    self.protection_end = Some(line.len());
                     return LineAnalysis::analyzed(LineAction::Code, matched);
                 }
             }
@@ -304,6 +322,7 @@ impl BlockState {
                 return LineAnalysis::analyzed(LineAction::Prose, matched);
             }
             self.paragraph_open = false;
+            self.protection_end = Some(line.len());
             return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         cursor = content_cursor;
@@ -314,21 +333,24 @@ impl BlockState {
             HtmlStart::RawTextOnly => rest.strip_prefix('<').and_then(html_block_type_1_to_5),
         };
         if let Some(html) = html {
-            let ends_same_line = match html {
-                HtmlBlockEnd::Contains(end) => details::find_ci(rest, end).is_some(),
-                HtmlBlockEnd::BlankLine => false,
+            let end_offset = match html {
+                HtmlBlockEnd::Contains(end) => details::find_ci(rest, end)
+                    .map(|offset| (cursor.pos + offset + end.len()).min(line.len())),
+                HtmlBlockEnd::BlankLine => None,
             };
-            if !ends_same_line {
+            if end_offset.is_none() {
                 self.html_block = Some(html);
                 self.html_block_containers = self.containers.len();
             }
             self.paragraph_open = false;
+            self.protection_end = Some(end_offset.unwrap_or(line.len()));
             return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         if let Some(open) = fence_opens(rest) {
             self.fence = Some(open);
             self.fence_containers = self.containers.len();
             self.paragraph_open = false;
+            self.protection_end = Some(line.len());
             return LineAnalysis::analyzed(LineAction::Code, matched);
         }
         let content = rest.trim_start_matches(' ').trim_end_matches('\r');

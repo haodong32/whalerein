@@ -58,7 +58,7 @@ func (s *testDeviceGrants) CompleteCloudDeviceRevocationAt(_ context.Context, _ 
 	return nil
 }
 
-func (s *testDeviceGrants) ClearCloudDeviceRevocation(_ context.Context, _, _, _ string) error {
+func (s *testDeviceGrants) ClearCloudDeviceRevocation(_ context.Context, _, _, _ string, _ int64) error {
 	s.events = append(s.events, "clear")
 	return s.fail
 }

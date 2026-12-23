@@ -29,6 +29,8 @@ func TestSubmitMapsStableRequestFailuresToReceiptStatuses(t *testing.T) {
 		{"temporary unavailability", requests.ErrUnavailable, ReplyUnavailable, false},
 		{"forbidden scope", requests.ErrForbidden, 0, true},
 		{"invalid reference or input", requests.ErrInvalidRequest, 0, true},
+		{"unsupported application protocol version", requests.ErrProtocolVersion, 0, true},
+		{"forwarded request exceeds the transport budget", requests.ErrRequestTooLarge, 0, true},
 		{"unclassified infrastructure failure", errors.New("db down"), ReplyUnavailable, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

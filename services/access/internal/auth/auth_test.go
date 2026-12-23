@@ -36,6 +36,7 @@ type fakeStore struct {
 	credentialErr       error
 	grantErr            error
 	listGrantErr        error
+	listErr             error
 	listCalls           int
 	credentials         map[string]store.EnrollmentCredential
 	events              *[]string
@@ -80,6 +81,9 @@ func (f *fakeStore) GetHost(_ context.Context, hostID string) (store.Host, error
 }
 
 func (f *fakeStore) ListAuthorizedHosts(_ context.Context, deviceID string) ([]store.Host, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	var out []store.Host
 	for key, active := range f.grants {
 		if !active {

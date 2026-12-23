@@ -17,6 +17,11 @@ import (
 // pairing intent without needing to confirm the resulting grant.
 func commitCloudPairingAttempt(t *testing.T, s *store.Store, workspace, hostID, deviceID, revision, claimID string, now time.Time) (bool, error) {
 	t.Helper()
+	return commitCloudPairingAttemptWithKeyGeneration(t, s, workspace, hostID, deviceID, revision, claimID, 0, now)
+}
+
+func commitCloudPairingAttemptWithKeyGeneration(t *testing.T, s *store.Store, workspace, hostID, deviceID, revision, claimID string, keyGeneration int64, now time.Time) (bool, error) {
+	t.Helper()
 	ctx := context.Background()
 	digest := sha256.Sum256([]byte(claimID))
 	hash := append([]byte{store.CloudPairingHashTag}, digest[:]...)
@@ -25,6 +30,7 @@ func commitCloudPairingAttempt(t *testing.T, s *store.Store, workspace, hostID, 
 	}
 	op, notice := fixturePairingOperation(t, s, hash, hostID, deviceID, claimID, now, nil)
 	op.CloudWorkspaceID, op.CloudEnrollmentRevision = workspace, revision
+	op.CloudDeviceKeyGeneration = keyGeneration
 	op.CloudAuthorizationExpiry = now.Add(time.Hour)
 	return s.CommitPairing(ctx, hash, hostID, deviceID, fixtureKeyPin(3), bytes.Repeat([]byte{8}, 32), now, notice, &op)
 }

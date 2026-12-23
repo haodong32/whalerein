@@ -169,25 +169,31 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 
 | Tier | Trigger | Scope |
 |---|---|---|
-| Quick PR | Ordinary PR push (`.github/workflows/ci.yml`) | Affected-project static checks & fast unit tests on Linux (Rust format-only; JDK-only `android-state`). Target ≤3 min/job. |
+| Quick PR | Ordinary PR push (`.github/workflows/ci.yml`, plus the fast `ios.yml` architecture gate) | Affected-project static checks & fast unit tests on Linux (Rust format-only; JDK-only `android-state`). Target ≤3 min/job. |
 | Full CI | `run-full-ci` label event, `main` push, nightly, dispatch (`full-ci.yml`) | Full checks, builds, ≥90% coverage, macOS/Windows native Rust, contract checks, deployment acceptance, Android device/bridge suites, iOS Unit + UI shards. |
 | Full integration | `run-integration` label event, nightly, dispatch, release `workflow_call` (`integration.yml`) | Complete isolated Linux integration suite (`--parallel 2`) + attachment E2E; optional on PRs. |
 | iOS stack integration | Nightly / manual `integration` dispatch | `./repo test ios-integration` on self-hosted macOS (`vars.WHALEREIN_IOS_STACK_RUNNER` with Docker + Xcode). |
 
 - Label triggers (`run-full-ci`, `run-integration`) apply only to that exact
   revision; after pushing new commits, remove and re-add the label.
-- A PR that touches `apps/ios`, the iOS CI lane or `./repo` runs the iOS `Unit`
-  plan (`.github/workflows/ios.yml`), which compiles the Release configuration
-  for the Release surface scan. A PR that only touches the XCFramework inputs
-  (`crates/*`, `proto/`, `Cargo.*`, `rust-toolchain.toml`) rebuilds the
-  simulator bindings instead. The iOS `UI` shards and the iOS 18 unit job still
-  wait for `run-full-ci`, `main`, the merge queue, nightly or dispatch, which
-  keep the full matrix authoritative for every shared input.
+- Ordinary PR pushes stay on fast Linux checks: `.github/workflows/ios.yml`
+  reports the required `iOS gate` from the change decision and iOS architecture
+  check only, skipping the macOS `Unit` plan, simulator bindings, UI shards and
+  Release surface scan. Heavy native verification runs on `run-full-ci`,
+  `merge_group`, `main` pushes, nightly and manual dispatch. On those events a
+  revision that touches `apps/ios/`, the iOS CI lane or `./repo` runs the full
+  matrix, and its `Unit` plan also compiles the Release configuration for the
+  Release surface scan and runs `verify-build-channels.sh`. A revision that only
+  touches the XCFramework inputs (`crates/*`, `proto/`, `Cargo.*`,
+  `rust-toolchain.toml`, `contracts/client-environment/`) takes the same full
+  matrix on those events, so its `Unit` lane still builds the simulator bindings
+  while the Release scan and UI shards keep the app-level checks authoritative
+  for every shared input.
 - The iOS lanes pin the image that carries their Xcode and simulator runtime
   (`xcode-27` with Xcode 27.2 and iOS 27; `macos-15` with Xcode 16.4 and iOS 18).
-  `iOS gate` can still sit in the queue: GitHub runs at most five concurrent
-  macOS jobs per account, and one Unit job holds a slot for about forty minutes,
-  so simultaneous branch pushes serialise. See [iOS CI](ios.md#ci).
+  On full iOS runs, `iOS gate` can still sit in the queue: GitHub runs at most five
+  concurrent macOS jobs per account, and one `Unit` job holds a slot for about
+  forty minutes, so simultaneous full runs serialise. See [iOS CI](ios.md#ci).
 - Scheduled integration skips execution only when an exact input-fingerprint
   success receipt exists for the frozen `main` commit; manual and release
   `workflow_call` runs always execute.

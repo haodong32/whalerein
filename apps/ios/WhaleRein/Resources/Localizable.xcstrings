@@ -413,6 +413,40 @@
         }
       }
     },
+    "cloud.devices.removeTarget" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 %@"
+          }
+        }
+      }
+    },
+    "cloud.devices.removing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Removing %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在移除 %@"
+          }
+        }
+      }
+    },
     "cloud.devices.title" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -426,6 +460,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已登录设备"
+          }
+        }
+      }
+    },
+    "cloud.devices.unavailableTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn't load devices"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法加载设备"
+          }
+        }
+      }
+    },
+    "cloud.devices.usage" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld of %lld devices used"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已使用 %lld / %lld 台设备"
           }
         }
       }
@@ -447,6 +515,40 @@
         }
       }
     },
+    "cloud.hostRemoveConfirmMessage" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Removal disconnects this computer from your workspace. Its credentials and access stop working, and you will need to enroll it again to reconnect."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除后，这台电脑将与你的工作区断开连接，其凭据和访问权限将失效，需要重新注册才能再次连接。"
+          }
+        }
+      }
+    },
+    "cloud.hostRemoveConfirmTitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove this computer?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要移除这台电脑吗？"
+          }
+        }
+      }
+    },
     "cloud.manageDevices" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -460,6 +562,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "管理设备"
+          }
+        }
+      }
+    },
+    "cloud.hostRemoveReview" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This computer's enrollment needs review in the WhaleRein Cloud console before it can be removed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台电脑的注册信息需要在 WhaleRein Cloud 控制台中审核后才能移除。"
           }
         }
       }
@@ -766,6 +885,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "WhaleRein 云服务"
+          }
+        }
+      }
+    },
+    "cloud.sessionEnded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your WhaleRein Cloud session ended. Sign in again to continue."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WhaleRein Cloud 会话已结束，请重新登录以继续。"
+          }
+        }
+      }
+    },
+    "cloud.signInFailed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign-in failed. Check that your WhaleRein Cloud account is active, then try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "登录失败。请确认你的 WhaleRein Cloud 账号处于可用状态，然后重试。"
+          }
+        }
+      }
+    },
+    "cloud.unavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn't reach WhaleRein Cloud. Check your connection and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法连接 WhaleRein Cloud。请检查网络连接后重试。"
           }
         }
       }
@@ -3776,6 +3946,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "发生内部错误。"
+          }
+        }
+      }
+    },
+    "error.authorizationExpired" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The pairing authorization expired. Open this computer again to reconnect."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配对授权已过期，请重新打开这台电脑以重新连接。"
           }
         }
       }

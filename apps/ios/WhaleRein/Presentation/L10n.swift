@@ -176,6 +176,9 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsHostOfflineCached = "sessions.hostOfflineCached"
     case cloudSignOut = "cloud.signOut"
     case cloudSignOutPending = "cloud.signOutPending"
+    case cloudSessionEnded = "cloud.sessionEnded"
+    case cloudSignInFailed = "cloud.signInFailed"
+    case cloudUnavailable = "cloud.unavailable"
     case cloudSignedInAs = "cloud.signedInAs"
     case cloudAccountLabel = "cloud.accountLabel"
     case cloudRefresh = "cloud.refresh"
@@ -183,8 +186,15 @@ enum L10nKey: String, CaseIterable, Sendable {
     case cloudDevicesTitle = "cloud.devices.title"
     case cloudDevicesCurrent = "cloud.devices.current"
     case cloudDevicesEmpty = "cloud.devices.empty"
+    case cloudDevicesUsage = "cloud.devices.usage"
+    case cloudDevicesUnavailableTitle = "cloud.devices.unavailableTitle"
+    case cloudDevicesRemoving = "cloud.devices.removing"
     case cloudDeviceRemove = "cloud.devices.remove"
+    case cloudDeviceRemoveTarget = "cloud.devices.removeTarget"
     case cloudHostRemove = "cloud.hostRemove"
+    case cloudHostRemoveConfirmTitle = "cloud.hostRemoveConfirmTitle"
+    case cloudHostRemoveConfirmMessage = "cloud.hostRemoveConfirmMessage"
+    case cloudHostRemoveReview = "cloud.hostRemoveReview"
     case cloudSettingsTitle = "cloud.settingsTitle"
     case cloudSignedOut = "cloud.signedOut"
     case settingsTitle = "settings.title"
@@ -224,6 +234,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsDiagnosticsOpen = "settings.diagnostics.open"
     case errorNotPaired = "error.notPaired"
     case errorRevoked = "error.revoked"
+    case errorAuthorizationExpired = "error.authorizationExpired"
     case errorUnauthorized = "error.unauthorized"
     case errorHostOffline = "error.hostOffline"
     case errorQuotaExhausted = "error.quotaExhausted"
@@ -680,6 +691,9 @@ enum L10n {
     static let cloudHostIDDetails = L10nKey.cloudHostIDDetails
     static let cloudSignOut = L10nKey.cloudSignOut
     static let cloudSignOutPending = L10nKey.cloudSignOutPending
+    static let cloudSessionEnded = L10nKey.cloudSessionEnded
+    static let cloudSignInFailed = L10nKey.cloudSignInFailed
+    static let cloudUnavailable = L10nKey.cloudUnavailable
     static let cloudSignedInAs = L10nKey.cloudSignedInAs
     static let cloudAccountLabel = L10nKey.cloudAccountLabel
     static let cloudRefresh = L10nKey.cloudRefresh
@@ -687,8 +701,15 @@ enum L10n {
     static let cloudDevicesTitle = L10nKey.cloudDevicesTitle
     static let cloudDevicesCurrent = L10nKey.cloudDevicesCurrent
     static let cloudDevicesEmpty = L10nKey.cloudDevicesEmpty
+    static let cloudDevicesUsage = L10nKey.cloudDevicesUsage
+    static let cloudDevicesUnavailableTitle = L10nKey.cloudDevicesUnavailableTitle
+    static let cloudDevicesRemoving = L10nKey.cloudDevicesRemoving
     static let cloudDeviceRemove = L10nKey.cloudDeviceRemove
+    static let cloudDeviceRemoveTarget = L10nKey.cloudDeviceRemoveTarget
     static let cloudHostRemove = L10nKey.cloudHostRemove
+    static let cloudHostRemoveConfirmTitle = L10nKey.cloudHostRemoveConfirmTitle
+    static let cloudHostRemoveConfirmMessage = L10nKey.cloudHostRemoveConfirmMessage
+    static let cloudHostRemoveReview = L10nKey.cloudHostRemoveReview
     static let cloudSettingsTitle = L10nKey.cloudSettingsTitle
     static let cloudSignedOut = L10nKey.cloudSignedOut
     static let settingsTitle = L10nKey.settingsTitle
@@ -703,6 +724,7 @@ enum L10n {
     static let settingsStorage = L10nKey.settingsStorage
     static let errorNotPaired = L10nKey.errorNotPaired
     static let errorRevoked = L10nKey.errorRevoked
+    static let errorAuthorizationExpired = L10nKey.errorAuthorizationExpired
     static let errorHostOffline = L10nKey.errorHostOffline
     static let errorQuotaExhausted = L10nKey.errorQuotaExhausted
     static let errorDeviceQuotaExceeded = L10nKey.errorDeviceQuotaExceeded

@@ -162,6 +162,7 @@ extension CloudSignInModel {
     }
 
     func resetDeviceManagementState() {
+        devicesGeneration &+= 1
         devices = []
         deviceLimit = 0
         activeDeviceCount = 0
@@ -173,6 +174,20 @@ extension CloudSignInModel {
         removingHostId = nil
     }
 
+    /// Active devices shown by the signed-in device sheet.
+    var activeDevices: [CloudClientDevice] {
+        devices.filter(\.isActive)
+    }
+
+    /// What the signed-in device sheet renders for the current read state.
+    /// A failed read with no rows is `unavailable`, never `empty`, so an
+    /// offline or failing directory does not masquerade as an empty workspace.
+    var devicesPresentation: CloudDevicesPresentation {
+        if !activeDevices.isEmpty { return .list }
+        if let devicesErrorCode { return .unavailable(devicesErrorCode) }
+        return isLoadingDevices ? .loading : .empty
+    }
+
     func openDevicesSheet() {
         guard case .signedIn = phase, !isSigningOut else { return }
         isPresentingDevicesSheet = true
@@ -180,19 +195,39 @@ extension CloudSignInModel {
     }
 
     func loadDevices() async {
-        guard case .signedIn(let account) = phase, !isSigningOut else { return }
+        _ = await fetchDevices()
+    }
+
+    /// Reads the signed-in device directory and publishes it only while this is
+    /// still the newest device read for the current connection and account.
+    ///
+    /// Returns the read directory when it was applied; a superseded or fenced
+    /// read returns nil. Revocation-triggered refreshes use the same fence as
+    /// plain refreshes so a slow pre-revoke response can never overwrite a
+    /// post-revoke list or clear a newer read's loading state.
+    @discardableResult
+    private func fetchDevices() async -> CloudDeviceDirectory? {
+        guard case .signedIn(let account) = phase, !isSigningOut else { return nil }
         let epoch = connectionEpoch
+        devicesGeneration &+= 1
+        let generation = devicesGeneration
         isLoadingDevices = true
         devicesErrorCode = nil
-        defer { isLoadingDevices = false }
         do {
             let directory = try await service.cloudDevices()
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            guard connectionIsCurrent(epoch: epoch, account: account),
+                  devicesGeneration == generation
+            else { return nil }
             devices = directory.devices
             deviceLimit = directory.limit
             activeDeviceCount = directory.activeCount
+            isLoadingDevices = false
+            return directory
         } catch {
-            guard connectionIsCurrent(epoch: epoch, account: account) else { return }
+            guard connectionIsCurrent(epoch: epoch, account: account),
+                  devicesGeneration == generation
+            else { return nil }
+            isLoadingDevices = false
             let code = Self.code(for: error)
             if Self.isAuthorizationFailure(code) {
                 isPresentingDevicesSheet = false
@@ -200,6 +235,7 @@ extension CloudSignInModel {
             } else {
                 devicesErrorCode = code
             }
+            return nil
         }
     }
 
@@ -213,11 +249,10 @@ extension CloudSignInModel {
         do {
             try await service.revokeCloudDevice(clientId: device.clientId)
             guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            let directory = try await service.cloudDevices()
+            // The post-revoke list goes through the shared device fence: a
+            // slower pre-revoke refresh that returns later is dropped.
+            _ = await fetchDevices()
             guard connectionIsCurrent(epoch: epoch, account: account) else { return }
-            devices = directory.devices
-            deviceLimit = directory.limit
-            activeDeviceCount = directory.activeCount
             if let pendingHost = pendingConnectHostAfterDeviceRemoval,
                deviceLimit == 0 || activeDeviceCount < deviceLimit
             {

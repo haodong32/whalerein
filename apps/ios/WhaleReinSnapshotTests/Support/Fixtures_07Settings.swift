@@ -131,6 +131,7 @@ enum SettingsBucketFixtures {
             summaryStale: false,
             connectionState: online ? "connected" : "offline",
             connectionCode: nil,
+            authorityLost: false,
             connectionSinceUnixMs: UInt64(SnapshotFixtures.fixedNow.timeIntervalSince1970 * 1000),
             pairedLocally: true,
             inCloudDirectory: false
