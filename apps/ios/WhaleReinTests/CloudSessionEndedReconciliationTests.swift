@@ -168,7 +168,7 @@ struct CloudSessionEndedReconciliationTests {
         signedOut.hosts = []
         bridge.apply(.shell(signedOut))
 
-        #expect(runtime.rootContent == .invitation)
+        #expect(runtime.rootContent == .standalonePairing)
         #expect(!runtime.isPaired)
         #expect(runtime.conversation == nil)
     }

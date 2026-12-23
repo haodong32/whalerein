@@ -402,17 +402,17 @@ mod tests {
     }
 
     #[test]
-    fn transport_start_dials_a_bare_ipv6_relay_as_a_valid_websocket_url() {
-        let _guard = super::transport_env_lock();
+    fn transport_start_dials_an_ipv6_standalone_relay_as_a_valid_websocket_url() {
         let fixture = Fixture::new();
-        let start = fixture.start(None, Some("[::1]:8443"), "install");
+        let profile = crate::test_support::standalone_profile("ws://[::1]:8443/v1/ws");
+        let start = fixture.start(None, Some(&profile), "install");
         assert!(start.error.is_none(), "{:?}", start.error);
-        let config = start.config.expect("bare IPv6 relay composes a transport");
+        let config = start.config.expect("IPv6 standalone profile composes a transport");
         let endpoint = config.endpoint_url();
         assert_eq!(endpoint, "ws://[::1]:8443/v1/ws");
         assert!(
             whalerein_endpoint::parse_websocket_url(&endpoint).is_ok(),
-            "the bare IPv6 relay must dial a parseable endpoint: {endpoint}"
+            "the IPv6 standalone relay must dial a parseable endpoint: {endpoint}"
         );
     }
 

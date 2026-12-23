@@ -100,7 +100,7 @@ struct RevokedInstallationForgetTests {
 
         #expect(runtime.revocationForgetError == nil)
         #expect(!runtime.isRevoked)
-        #expect(runtime.rootContent == .invitation)
+        #expect(runtime.rootContent == .standalonePairing)
     }
 
     @Test("forgetting a revoked Cloud installation restores the retained account and clears the stale revocation")

@@ -133,7 +133,6 @@ struct StandalonePairingSheetModifier: ViewModifier {
                         environment: runtime.activeInstance?.environment,
                         isFixture: runtime.environment.usesFixtures
                     ))
-                    .privacyShieldFromEnvironment()
                 }
             }
             .alert(

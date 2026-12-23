@@ -45,7 +45,7 @@ shares its store.
 
 Access applies one squashed, checksummed, apply-once schema
 (`internal/store/migrations_sqlite/001_schema.sql`) plus append-only additive
-migrations `002`-`006`. Migration `006_standalone_host_enrollment.sql` adds the
+migrations `002`-`007`. Migration `007_standalone_host_enrollment.sql` adds the
 Standalone Host enrollment token table and the two `hosts` columns
 (`disabled_at`, `relay_credential_hash`); because `001`-`005` keep their pinned
 checksums, an existing node upgrades in place. This is a hard cutover for

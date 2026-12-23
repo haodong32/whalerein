@@ -29,6 +29,7 @@ struct StandaloneHostsPresentationTests {
             summaryStale: false,
             connectionState: "connected",
             connectionCode: nil,
+            authorityLost: false,
             connectionSinceUnixMs: 1_000,
             pairedLocally: pairedLocally,
             inCloudDirectory: inCloudDirectory

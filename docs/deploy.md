@@ -370,7 +370,7 @@ Enrollment security properties:
   key (invitations, grant revocation and readiness proofs) on the next request.
 
 The enrollment token table is additive migration
-`services/access/internal/store/migrations_sqlite/006_standalone_host_enrollment.sql`.
+`services/access/internal/store/migrations_sqlite/007_standalone_host_enrollment.sql`.
 Migrations `001`-`005` keep their pinned checksums, so an existing node database
 upgrades in place by applying `006` once. The pre-cutover rebuild rule in
 [Node database rebuild](#node-database-rebuild-for-the-websocket-cutover) still
