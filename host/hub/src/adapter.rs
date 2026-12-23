@@ -179,6 +179,20 @@ pub trait AgentConnection: Send + Sync {
         self.read_history(session, cursor, limit).await
     }
 
+    /// Read at an opening watch cut with an explicit response byte budget so
+    /// adapters that own pagination cursors can trim from the oldest end before
+    /// encoding the page.
+    async fn read_history_budgeted(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+        _max_bytes: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        self.read_history_at(session, cursor, cut, limit).await
+    }
+
     /// Resolve one exact message by its canonical id. The default walks the
     /// paged history with a bounded page budget so every adapter with history
     /// support can answer exact reads without a new protocol surface.

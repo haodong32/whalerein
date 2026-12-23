@@ -56,6 +56,18 @@ struct MessageRowView: View {
                     Label(L10n.conversationMessageSelectText.key, systemImage: "text.cursor")
                 }
             }
+        } preview: {
+            if !fullText.isEmpty {
+                ScrollView {
+                    Text(verbatim: fullText)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+                .frame(idealWidth: 320, maxWidth: 340, maxHeight: 360)
+                .background(Color(.secondarySystemGroupedBackground))
+            }
         }
         .sheet(isPresented: $showsSelectText) {
             NavigationStack {

@@ -1488,12 +1488,6 @@ impl HostRouter {
             if page.messages.is_empty() {
                 return Err((ErrorCode::NotFound, "message is not committed".into()));
             }
-        } else {
-            page.messages.truncate(if read.max_messages == 0 {
-                100
-            } else {
-                read.max_messages as usize
-            });
         }
         let session_id = receipt
             .session

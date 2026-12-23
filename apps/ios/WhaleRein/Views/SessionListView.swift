@@ -147,6 +147,7 @@ struct SessionListView: View {
             workbenchHeaderSection
             cloudFeedbackSection
             contentSections
+            sessionStateSection
             if hasArchivedControl {
                 archivedToggle
             }
@@ -154,7 +155,7 @@ struct SessionListView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
         .contentMargins(.top, 4, for: .scrollContent)
-        .overlay { stateOverlay }
+        .overlay { hostsOverlay }
         .searchable(text: $searchText, prompt: Text(L10nKey.sessionsSearch.key))
         .refreshable { await onRefresh() }
         .task(id: searchText) { await submitSearch() }

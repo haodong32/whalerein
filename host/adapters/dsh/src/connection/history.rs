@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
-use whalerein_hub::{AdapterError, HistoryCursor, HistoryMessage, HistoryPage, NativeSessionId};
+use whalerein_hub::{
+    AdapterError, HistoryBlock, HistoryCursor, HistoryMessage, HistoryPage, NativeSessionId,
+    ToolActivity, ToolOutcome, ToolResultPart,
+};
 
 use super::{history_cursor, DshConnection};
 use crate::events::{is_retry_lifecycle_event, Projection};
@@ -9,6 +12,15 @@ use crate::protocol::{HistoryResult, WireSessionEvent};
 
 const PROJECTED_CURSOR_PREFIX: &str = "dsh-projected:";
 const RETRY_SEED_PAGE_LIMIT: usize = 200;
+const RAW_BATCH_LIMIT: usize = 200;
+const MAX_RAW_BATCHES: usize = 6;
+
+#[derive(Debug, Clone)]
+struct AggregatedMessage {
+    first_seq: i64,
+    last_seq: i64,
+    message: HistoryMessage,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ProjectedCursor {
@@ -48,14 +60,14 @@ impl ProjectedCursor {
         ))
     }
 
-    fn remove_replayed(
-        &self,
-        messages: &mut Vec<(i64, HistoryMessage)>,
-    ) -> Result<(), AdapterError> {
+    fn remove_replayed(&self, messages: &mut Vec<AggregatedMessage>) -> Result<(), AdapterError> {
+        if self.emitted == 0 {
+            return Ok(());
+        }
         let available = messages
             .iter()
             .rev()
-            .take_while(|(seq, _)| *seq == self.before - 1)
+            .take_while(|entry| entry.last_seq == self.before - 1)
             .count();
         if available < self.emitted {
             return Err(AdapterError::Protocol(
@@ -67,25 +79,249 @@ impl ProjectedCursor {
     }
 }
 
-/// A native page counts user and assistant records. Tool results and notices
-/// also occupy public rows, so use the first retained row to resume instead of
-/// jumping to the native page boundary and skipping the omitted older rows.
+struct OpenAssistantTurn {
+    first_seq: i64,
+    last_seq: i64,
+    authored_at_unix_ms: i64,
+    last_assistant_id: Option<String>,
+    blocks: Vec<HistoryBlock>,
+    text_parts: Vec<String>,
+}
+
+impl OpenAssistantTurn {
+    fn new(seq: i64, authored_at_unix_ms: i64) -> Self {
+        Self {
+            first_seq: seq,
+            last_seq: seq,
+            authored_at_unix_ms,
+            last_assistant_id: None,
+            blocks: Vec::new(),
+            text_parts: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> AggregatedMessage {
+        let message_id = self
+            .last_assistant_id
+            .unwrap_or_else(|| format!("turn-{}", self.first_seq));
+        AggregatedMessage {
+            first_seq: self.first_seq,
+            last_seq: self.last_seq,
+            message: HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: self.authored_at_unix_ms,
+                message_id,
+                role: "assistant".into(),
+                blocks: self.blocks,
+                text: self.text_parts.join("\n\n"),
+            },
+        }
+    }
+}
+
+fn merge_tool_activity(blocks: &mut Vec<HistoryBlock>, incoming: ToolActivity) {
+    if !incoming.call_id.is_empty() {
+        if let Some(HistoryBlock::ToolActivity(existing)) = blocks.iter_mut().find(|block| {
+            matches!(block, HistoryBlock::ToolActivity(tool) if tool.call_id == incoming.call_id)
+        }) {
+            if (existing.name.is_empty() || existing.name == "Tool")
+                && !incoming.name.is_empty()
+                && incoming.name != "Tool"
+            {
+                existing.name = incoming.name;
+            }
+            if existing.summary.is_none() && incoming.summary.is_some() {
+                existing.summary = incoming.summary;
+            }
+            if incoming.progress.is_some() {
+                existing.progress = incoming.progress;
+            }
+            for stage in incoming.stages {
+                if !existing.stages.contains(&stage) {
+                    existing.stages.push(stage);
+                }
+            }
+            if !incoming.result.is_empty() {
+                existing.result = incoming.result;
+            }
+            if incoming.outcome != ToolOutcome::Unspecified {
+                existing.outcome = incoming.outcome;
+            }
+            if incoming.failure_code.is_some() {
+                existing.failure_code = incoming.failure_code;
+            }
+            if !incoming.questions.is_empty() {
+                existing.questions = incoming.questions;
+            }
+            return;
+        }
+    }
+    blocks.push(HistoryBlock::ToolActivity(incoming));
+}
+
+/// Fold raw DSH events into logical turn-level `HistoryMessage`s so each
+/// assistant turn (reasoning + tool calls/results + reply text) counts as one
+/// message for pagination while keeping `user` and `notice` entries distinct.
+fn aggregate_turns(
+    events: &[WireSessionEvent],
+    projection: &mut Projection,
+) -> Vec<AggregatedMessage> {
+    let mut out = Vec::new();
+    let mut open_turn: Option<OpenAssistantTurn> = None;
+
+    for event in events {
+        if event.kind == "turn/start" {
+            if let Some(turn) = open_turn.take() {
+                out.push(turn.finish());
+            }
+        }
+        for msg in projection.messages(event) {
+            match msg.role.as_str() {
+                "assistant" => {
+                    let turn = open_turn.get_or_insert_with(|| {
+                        OpenAssistantTurn::new(event.seq, msg.authored_at_unix_ms)
+                    });
+                    turn.last_seq = event.seq;
+                    turn.authored_at_unix_ms =
+                        turn.authored_at_unix_ms.max(msg.authored_at_unix_ms);
+                    turn.last_assistant_id = Some(msg.message_id);
+                    if !msg.text.trim().is_empty() {
+                        turn.text_parts.push(msg.text);
+                    }
+                    for block in msg.blocks {
+                        match block {
+                            HistoryBlock::ToolActivity(activity) => {
+                                merge_tool_activity(&mut turn.blocks, activity);
+                            }
+                            other => turn.blocks.push(other),
+                        }
+                    }
+                }
+                "tool" => {
+                    let turn = open_turn.get_or_insert_with(|| {
+                        OpenAssistantTurn::new(event.seq, msg.authored_at_unix_ms)
+                    });
+                    turn.last_seq = event.seq;
+                    turn.authored_at_unix_ms =
+                        turn.authored_at_unix_ms.max(msg.authored_at_unix_ms);
+                    for block in msg.blocks {
+                        match block {
+                            HistoryBlock::ToolActivity(activity) => {
+                                merge_tool_activity(&mut turn.blocks, activity);
+                            }
+                            other => turn.blocks.push(other),
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(turn) = open_turn.take() {
+                        out.push(turn.finish());
+                    }
+                    out.push(AggregatedMessage {
+                        first_seq: event.seq,
+                        last_seq: event.seq,
+                        message: msg,
+                    });
+                }
+            }
+        }
+        if event.kind == "turn/end" {
+            if let Some(turn) = open_turn.take() {
+                out.push(turn.finish());
+            }
+        }
+    }
+
+    if let Some(turn) = open_turn.take() {
+        out.push(turn.finish());
+    }
+    out
+}
+
+fn byte_budget_for(max_bytes: usize) -> usize {
+    if max_bytes > 0 {
+        (max_bytes * 4 / 5).max(4 * 1024)
+    } else {
+        usize::MAX
+    }
+}
+
+/// True when `events` begins on a clean turn boundary so the oldest aggregated
+/// assistant turn in `events` is not missing earlier tool calls from an older
+/// raw batch.
+fn starts_on_turn_boundary(events: &[WireSessionEvent]) -> bool {
+    let Some(first) = events.first() else {
+        return true;
+    };
+    matches!(first.kind.as_str(), "turn/start" | "user/message")
+}
+
+/// Rough encoded-byte estimate for one projected history message so
+/// `retain_newest` can stop from the oldest end before exceeding `max_bytes`.
+fn estimated_message_bytes(message: &HistoryMessage) -> usize {
+    let mut bytes = 128 + message.message_id.len() + message.role.len() + message.text.len();
+    for block in &message.blocks {
+        bytes += 64;
+        match block {
+            HistoryBlock::Text { text } | HistoryBlock::Reasoning { text } => bytes += text.len(),
+            HistoryBlock::ToolActivity(activity) => {
+                bytes += activity.call_id.len()
+                    + activity.name.len()
+                    + activity.summary.as_deref().map_or(0, str::len)
+                    + activity.progress.as_deref().map_or(0, str::len)
+                    + activity.failure_code.as_deref().map_or(0, str::len);
+                for part in &activity.result {
+                    if let ToolResultPart::Text { text } = part {
+                        bytes += text.len() + 32;
+                    }
+                }
+            }
+            HistoryBlock::Notice(notice) => {
+                bytes += notice.summary.as_deref().map_or(0, str::len);
+            }
+            HistoryBlock::Attachment(att) => {
+                bytes += att.name.len() + att.media_type.len() + 64;
+            }
+        }
+    }
+    bytes
+}
+
+/// Budget the aggregated page strictly within both `limit` (the Core security
+/// bound `messages.len() <= max_messages`) and `max_bytes`, trimming only from
+/// the oldest end so newest messages are never dropped.
 fn retain_newest(
-    messages: &mut Vec<(i64, HistoryMessage)>,
+    messages: &mut Vec<AggregatedMessage>,
     limit: usize,
+    max_bytes: usize,
     head: i64,
     previous: Option<ProjectedCursor>,
 ) -> Option<HistoryCursor> {
-    if messages.len() <= limit {
+    if messages.is_empty() {
         return None;
     }
-    let start = messages.len() - limit;
-    let first_retained = messages[start].0;
-    let split_event = messages[start - 1].0 == first_retained;
+    let byte_budget = byte_budget_for(max_bytes);
+    let mut retained = 0usize;
+    let mut total_bytes = 0usize;
+    let mut start = messages.len();
+    while start > 0 && retained < limit {
+        let next_bytes = estimated_message_bytes(&messages[start - 1].message);
+        if retained > 0 && total_bytes.saturating_add(next_bytes) > byte_budget {
+            break;
+        }
+        start -= 1;
+        retained += 1;
+        total_bytes = total_bytes.saturating_add(next_bytes);
+    }
+    if start == 0 {
+        return None;
+    }
+    let first_retained = messages[start].first_seq;
+    let split_event = messages[start - 1].last_seq == first_retained;
     let boundary = if split_event {
-        let retained = messages[start..]
+        let retained_at_boundary = messages[start..]
             .iter()
-            .take_while(|(seq, _)| *seq == first_retained)
+            .take_while(|entry| entry.first_seq == first_retained)
             .count();
         let before = first_retained + 1;
         let previous = previous
@@ -94,7 +330,7 @@ fn retain_newest(
         ProjectedCursor {
             head,
             before,
-            emitted: previous + retained,
+            emitted: previous + retained_at_boundary,
         }
     } else {
         ProjectedCursor {
@@ -228,9 +464,11 @@ impl DshConnection {
         cursor: Option<HistoryCursor>,
         cut: Option<HistoryCursor>,
         limit: usize,
+        max_bytes: usize,
     ) -> Result<HistoryPage, AdapterError> {
         let limit = limit.clamp(1, 500);
-        let mut params = json!({"session_id": session.0, "limit": limit});
+        let projection_windows = self.hello.supports("session.history_before_seq");
+        let mut params = json!({"session_id": session.0});
         let cut = cut
             .filter(|cut| !matches!(cut.0.as_str(), "history-start" | "history-end"))
             .map(|cut| sequence(&cut.0, "invalid DSH history cut"))
@@ -240,7 +478,6 @@ impl DshConnection {
             .map(|cursor| ProjectedCursor::decode(&cursor.0))
             .transpose()?
             .flatten();
-        let projection_windows = self.hello.supports("session.history_before_seq");
         if let Some(boundary) = projected {
             if !projection_windows || cut.is_some_and(|cut| cut != boundary.head) {
                 return Err(AdapterError::Protocol(
@@ -263,7 +500,13 @@ impl DshConnection {
         }
         let after_seq = params.get("after_seq").and_then(Value::as_i64);
         let reverse = after_seq.is_none();
-        let result: HistoryResult = self.call("session.history", params).await?;
+        let raw_limit = if reverse && projection_windows {
+            limit.saturating_mul(4).clamp(limit, RAW_BATCH_LIMIT)
+        } else {
+            limit
+        };
+        params["limit"] = json!(raw_limit);
+        let mut result: HistoryResult = self.call("session.history", params).await?;
         if projected.is_some_and(|cursor| result.head_seq != Some(cursor.head)) {
             return Err(AdapterError::Protocol(
                 "projected DSH history cut changed".into(),
@@ -274,34 +517,81 @@ impl DshConnection {
                 "DSH history did not provide a continuation".into(),
             ));
         }
+        if reverse && projection_windows {
+            let byte_budget = byte_budget_for(max_bytes);
+            let mut batches = 1usize;
+            while result.has_more && batches < MAX_RAW_BATCHES {
+                let mut probe = Projection::default();
+                let aggregated = aggregate_turns(&result.events, &mut probe);
+                let total_bytes: usize = aggregated
+                    .iter()
+                    .map(|entry| estimated_message_bytes(&entry.message))
+                    .sum();
+                let enough_messages = aggregated.len() >= limit || total_bytes >= byte_budget;
+                let needs_turn_start = !starts_on_turn_boundary(&result.events)
+                    && aggregated.len() <= limit
+                    && total_bytes < byte_budget;
+                if enough_messages && !needs_turn_start {
+                    break;
+                }
+                let Some(next_cursor) = result.next_cursor.clone() else {
+                    break;
+                };
+                let oldest_seen = result.events.first().map(|event| event.seq);
+                let mut older_params = json!({
+                    "session_id": session.0,
+                    "limit": raw_limit,
+                    "cursor": next_cursor,
+                });
+                if let Some(head) = result.head_seq {
+                    older_params["through_seq"] = json!(head);
+                }
+                let older: HistoryResult = self.call("session.history", older_params).await?;
+                if older.has_more && older.next_cursor.is_none() {
+                    return Err(AdapterError::Protocol(
+                        "DSH history did not provide a continuation".into(),
+                    ));
+                }
+                let mut prefix: Vec<WireSessionEvent> = older
+                    .events
+                    .into_iter()
+                    .filter(|event| oldest_seen.is_none_or(|oldest| event.seq < oldest))
+                    .collect();
+                if prefix.is_empty() {
+                    result.has_more = older.has_more;
+                    result.next_cursor = older.next_cursor;
+                    break;
+                }
+                prefix.extend(result.events);
+                result.events = prefix;
+                result.has_more = older.has_more;
+                result.next_cursor = older.next_cursor;
+                batches += 1;
+            }
+        }
         let mut projection = self
             .seed_projection(session, &result, reverse, after_seq)
             .await?;
-        let mut messages: Vec<_> = result
-            .events
-            .iter()
-            .flat_map(|event| {
-                projection
-                    .messages(event)
-                    .into_iter()
-                    .map(move |message| (event.seq, message))
-            })
-            .collect();
+        let mut messages = aggregate_turns(&result.events, &mut projection);
         if let Some(boundary) = projected {
             boundary.remove_replayed(&mut messages)?;
         }
         let mut next_cursor = result.next_cursor.map(HistoryCursor);
         let mut complete = !result.has_more;
-        if projection_windows && reverse && messages.len() > limit {
+        if projection_windows && reverse && (messages.len() > limit || max_bytes > 0) {
             let head = result
                 .head_seq
                 .ok_or_else(|| AdapterError::Protocol("DSH history cut is missing".into()))?;
-            next_cursor = retain_newest(&mut messages, limit, head, projected);
-            complete = false;
+            if let Some(trimmed_cursor) =
+                retain_newest(&mut messages, limit, max_bytes, head, projected)
+            {
+                next_cursor = Some(trimmed_cursor);
+                complete = false;
+            }
         }
         Ok(HistoryPage {
             head_cursor: result.head_seq.map(history_cursor),
-            messages: messages.into_iter().map(|(_, message)| message).collect(),
+            messages: messages.into_iter().map(|entry| entry.message).collect(),
             next_cursor,
             complete,
         })
@@ -331,21 +621,20 @@ fn select_position(params: &mut Value, cursor: &str, forward: bool) -> Result<()
 mod tests {
     use super::*;
 
-    fn rows(entries: &[(i64, &str)]) -> Vec<(i64, HistoryMessage)> {
+    fn rows(entries: &[(i64, &str)]) -> Vec<AggregatedMessage> {
         entries
             .iter()
-            .map(|&(seq, id)| {
-                (
-                    seq,
-                    HistoryMessage {
-                        origin_attempt: None,
-                        authored_at_unix_ms: 0,
-                        message_id: id.into(),
-                        role: "assistant".into(),
-                        text: String::new(),
-                        blocks: Vec::new(),
-                    },
-                )
+            .map(|&(seq, id)| AggregatedMessage {
+                first_seq: seq,
+                last_seq: seq,
+                message: HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: 0,
+                    message_id: id.into(),
+                    role: "assistant".into(),
+                    text: String::new(),
+                    blocks: Vec::new(),
+                },
             })
             .collect()
     }
@@ -353,8 +642,11 @@ mod tests {
     #[test]
     fn reverse_projection_keeps_newest_and_resumes_at_retained_boundary() {
         let mut page = rows(&[(1, "user"), (2, "tool"), (3, "reply")]);
-        let next = retain_newest(&mut page, 2, 5, None).unwrap();
-        assert_eq!(page.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2, 3]);
+        let next = retain_newest(&mut page, 2, 0, 5, None).unwrap();
+        assert_eq!(
+            page.iter().map(|entry| entry.first_seq).collect::<Vec<_>>(),
+            [2, 3]
+        );
         let cursor = ProjectedCursor::decode(&next.0).unwrap().unwrap();
         assert_eq!((cursor.head, cursor.before, cursor.emitted), (5, 2, 0));
     }
@@ -368,14 +660,140 @@ mod tests {
             let mut page = all.clone();
             if let Some(cursor) = previous {
                 let cursor: ProjectedCursor = cursor;
-                page.retain(|(seq, _)| *seq < cursor.before);
+                page.retain(|entry| entry.last_seq < cursor.before);
                 cursor.remove_replayed(&mut page).unwrap();
             }
-            let next = retain_newest(&mut page, 1, 7, previous);
-            observed.extend(page.into_iter().map(|(_, message)| message.message_id));
+            let next = retain_newest(&mut page, 1, 0, 7, previous);
+            observed.extend(page.into_iter().map(|entry| entry.message.message_id));
             let Some(next) = next else { break };
             previous = ProjectedCursor::decode(&next.0).unwrap();
         }
         assert_eq!(observed, ["three", "two", "one", "user"]);
+    }
+
+    #[test]
+    fn aggregate_turns_folds_multi_tool_assistant_turn_into_one_message() {
+        let events = vec![
+            WireSessionEvent {
+                seq: 1,
+                kind: "user/message".into(),
+                created_at_unix_ms: 1_000,
+                data: json!({
+                    "id": "u1",
+                    "source": {"kind": "user"},
+                    "content": [{"type": "text", "text": "check status"}]
+                }),
+            },
+            WireSessionEvent {
+                seq: 2,
+                kind: "turn/start".into(),
+                created_at_unix_ms: 1_010,
+                data: json!({"turn": 1}),
+            },
+            WireSessionEvent {
+                seq: 3,
+                kind: "assistant/message".into(),
+                created_at_unix_ms: 1_100,
+                data: json!({
+                    "message": {
+                        "id": "a1",
+                        "content": [
+                            {"type": "reasoning", "text": "checking git"},
+                            {"type": "tool-call", "id": "c1", "name": "bash", "arguments": {"command": "git status"}}
+                        ]
+                    }
+                }),
+            },
+            WireSessionEvent {
+                seq: 4,
+                kind: "tool/result".into(),
+                created_at_unix_ms: 1_500,
+                data: json!({
+                    "callId": "c1",
+                    "message": {
+                        "source": {"callId": "c1"},
+                        "content": [{"type": "text", "text": "clean"}]
+                    }
+                }),
+            },
+            WireSessionEvent {
+                seq: 5,
+                kind: "assistant/message".into(),
+                created_at_unix_ms: 2_000,
+                data: json!({
+                    "message": {
+                        "id": "a2",
+                        "content": [{"type": "text", "text": "Working tree is clean."}]
+                    }
+                }),
+            },
+            WireSessionEvent {
+                seq: 6,
+                kind: "turn/end".into(),
+                created_at_unix_ms: 2_010,
+                data: json!({"turn": 1}),
+            },
+        ];
+
+        let mut projection = Projection::default();
+        let aggregated = aggregate_turns(&events, &mut projection);
+        assert_eq!(aggregated.len(), 2);
+        assert_eq!(aggregated[0].message.role, "user");
+        assert_eq!(aggregated[0].message.message_id, "u1");
+
+        let turn = &aggregated[1];
+        assert_eq!((turn.first_seq, turn.last_seq), (3, 5));
+        assert_eq!(turn.message.role, "assistant");
+        assert_eq!(turn.message.message_id, "a2");
+        assert_eq!(turn.message.authored_at_unix_ms, 2_000);
+        assert_eq!(turn.message.text, "Working tree is clean.");
+        // Reasoning + single coalesced ToolActivity + Text block
+        assert_eq!(turn.message.blocks.len(), 3);
+        match &turn.message.blocks[1] {
+            HistoryBlock::ToolActivity(tool) => {
+                assert_eq!(tool.call_id, "c1");
+                assert_eq!(tool.name, "bash");
+                assert_eq!(tool.outcome, ToolOutcome::Succeeded);
+                assert!(!tool.result.is_empty());
+            }
+            other => panic!("expected coalesced tool activity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retain_newest_trims_oldest_when_max_bytes_is_exceeded() {
+        let mut page = vec![
+            AggregatedMessage {
+                first_seq: 1,
+                last_seq: 1,
+                message: HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: 0,
+                    message_id: "old".into(),
+                    role: "user".into(),
+                    text: "a".repeat(3_500),
+                    blocks: Vec::new(),
+                },
+            },
+            AggregatedMessage {
+                first_seq: 2,
+                last_seq: 5,
+                message: HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: 0,
+                    message_id: "newest".into(),
+                    role: "assistant".into(),
+                    text: "b".repeat(3_500),
+                    blocks: Vec::new(),
+                },
+            },
+        ];
+        // With a 5 KB max_bytes (4 KB budget), both 3.5 KB messages cannot fit;
+        // `old` is trimmed and `newest` is always retained with `before = first_seq`.
+        let next = retain_newest(&mut page, 10, 5 * 1024, 5, None).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].message.message_id, "newest");
+        let cursor = ProjectedCursor::decode(&next.0).unwrap().unwrap();
+        assert_eq!((cursor.head, cursor.before, cursor.emitted), (5, 2, 0));
     }
 }

@@ -20,6 +20,7 @@ struct ConversationView: View {
     @FocusState private var composerFocused: Bool
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
+    @State private var transcriptReady = false
     @State private var jumpNonce = 0
     @State private var composerHeight: CGFloat = 0
 
@@ -148,27 +149,53 @@ struct ConversationView: View {
     // MARK: - Canvas
 
     @ViewBuilder
+    private var loadingIndicator: some View {
+        ProgressView()
+            .controlSize(.regular)
+            .accessibilityLabel(L10n.conversationConnecting.key)
+            .accessibilityIdentifier("conversation.loading")
+    }
+
+    @ViewBuilder
     private var content: some View {
         if conversation == nil || (conversation?.status == .loading && isEmpty) {
-            ProgressView()
-                .controlSize(.regular)
-                .accessibilityLabel(L10n.conversationConnecting.key)
-                .accessibilityIdentifier("conversation.loading")
+            loadingIndicator
         } else if conversation?.status == .failed && isEmpty {
             unavailable
         } else if isEmpty {
             emptyConversation
         } else {
-            ConversationTranscriptView(
-                bridge: bridge,
-                reasoningVisible: reasoningVisible,
-                hostId: hostId,
-                sessionId: sessionId,
-                scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
-                bottomContentInset: showsComposer ? composerHeight : 0,
-                isNearBottom: $transcriptNearBottom,
-                hasUnreadBelow: $hasUnreadBelow
-            )
+            ZStack {
+                ConversationTranscriptView(
+                    bridge: bridge,
+                    reasoningVisible: reasoningVisible,
+                    hostId: hostId,
+                    sessionId: sessionId,
+                    scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
+                    bottomContentInset: showsComposer ? composerHeight : 0,
+                    isNearBottom: $transcriptNearBottom,
+                    hasUnreadBelow: $hasUnreadBelow,
+                    onInitialLayoutReady: {
+                        guard !transcriptReady else { return }
+                        var transaction = Transaction()
+                        transaction.animation = nil
+                        withTransaction(transaction) {
+                            transcriptReady = true
+                        }
+                    }
+                )
+                if !transcriptReady {
+                    loadingIndicator
+                }
+            }
+            .onChange(of: "\(hostId)/\(sessionId)") { _, _ in
+                transcriptReady = false
+            }
+            .onChange(of: isEmpty) { _, empty in
+                if empty {
+                    transcriptReady = false
+                }
+            }
         }
     }
 

@@ -17,6 +17,7 @@
 import CoreGraphics
 import Foundation
 import QuartzCore
+import UIKit
 
 /// Mutually exclusive scroll intent of the transcript viewport.
 enum TranscriptAnchorState: Equatable {
@@ -270,6 +271,15 @@ struct TranscriptScrollAnchor: Equatable {
                         state = .pinnedToBottom
                     }
                 }
+            } else if state == .pinnedToBottom {
+                // Strict pinned invariant: a non-user scroll event must never
+                // mark the viewport as away from the bottom; converge instead.
+                isNearBottom = true
+                if metrics.distanceFromBottom > Self.convergedThreshold {
+                    return .scheduleConverge
+                }
+                hasUnreadBelow = false
+                return .none
             }
             refreshReports(metrics)
             return .none
@@ -364,9 +374,6 @@ protocol TranscriptScrollHost: AnyObject {
     /// Dragging, tracking or decelerating.
     var isUserInteracting: Bool { get }
     var isDecelerating: Bool { get }
-    /// True while the host is inside its own layout pass; nested layout is
-    /// then pointless and convergence must not request it.
-    var isInsideLayoutPass: Bool { get }
     func layoutNow()
     func scrollToRowBottom(_ index: Int, animated: Bool)
     func setOffsetY(_ y: CGFloat, animated: Bool)
@@ -377,27 +384,31 @@ protocol TranscriptScrollHost: AnyObject {
 @MainActor
 enum TranscriptBottomConvergence {
     /// Synchronous bottom anchor: lay out, align the last row's bottom, then
-    /// force the exact bottom offset. Used for the first paint, self-sizing
-    /// growth, inset changes, and post-animation reconciliation.
-    ///
-    /// Both steps matter: `scrollToRow` resolves the estimated-height guess that
-    /// a `setContentOffset` alone would leave short, and the trailing
-    /// `setContentOffset` nails the end of the content after the self-sizing
-    /// pass the scroll itself may trigger.
+    /// force the exact bottom offset without implicit CoreAnimation or UIView
+    /// animations. Runs up to 3 bounded passes so self-sizing `UIHostingConfiguration`
+    /// cells near the bottom measure and settle in the same frame instead of
+    /// landing mid-list and jumping on a later KVO pass. Always invoked outside
+    /// `layoutSubviews` and `dataSource.apply`.
     static func convergeImmediately(host: TranscriptScrollHost, lastRowIndex: Int?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        if !host.isInsideLayoutPass {
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
             host.layoutNow()
-        }
-        if let lastRowIndex {
-            host.scrollToRowBottom(lastRowIndex, animated: false)
-            if !host.isInsideLayoutPass {
+            for _ in 0..<3 {
+                let previousBottom = host.bottomOffsetY
+                if let lastRowIndex {
+                    host.scrollToRowBottom(lastRowIndex, animated: false)
+                    host.layoutNow()
+                }
+                host.setOffsetY(host.bottomOffsetY, animated: false)
                 host.layoutNow()
+                if abs(host.bottomOffsetY - previousBottom) <= TranscriptScrollAnchor.convergedThreshold,
+                   host.distanceFromBottom <= TranscriptScrollAnchor.convergedThreshold {
+                    break
+                }
             }
         }
-        host.setOffsetY(host.bottomOffsetY, animated: false)
     }
 
     /// Animated bottom anchor. Momentum is stopped first, an already converged
@@ -425,9 +436,7 @@ enum TranscriptBottomConvergence {
         guard lastRowIndex != nil,
               host.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold
         else { return false }
-        if !host.isInsideLayoutPass {
-            host.layoutNow()
-        }
+        host.layoutNow()
         guard host.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold else { return false }
         host.setOffsetY(host.bottomOffsetY, animated: true)
         return true

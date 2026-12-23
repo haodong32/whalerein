@@ -668,8 +668,11 @@ impl CodexConnection {
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
                     whalerein_hub::ToolActivity {
                         call_id: id.clone(),
-                        name: "Tool".into(),
-                        summary: Some(command.clone()),
+                        name: "commandExecution".into(),
+                        summary: whalerein_hub::summarize_tool_arguments(
+                            "commandExecution",
+                            Some(&json!({ "command": command })),
+                        ),
                         progress: None,
                         stages: vec![whalerein_hub::ToolStage::Preparation],
                         result: Vec::new(),
@@ -1964,7 +1967,10 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                     whalerein_hub::ToolActivity {
                         call_id: id.clone(),
                         name: "commandExecution".into(),
-                        summary: None,
+                        summary: whalerein_hub::summarize_tool_arguments(
+                            "commandExecution",
+                            Some(&json!({ "command": command })),
+                        ),
                         progress: None,
                         stages: vec![
                             whalerein_hub::ToolStage::Execution,
@@ -2139,6 +2145,7 @@ mod tests {
             whalerein_hub::HistoryBlock::ToolActivity(activity) => {
                 assert_eq!(activity.call_id, "c");
                 assert_eq!(activity.name, "commandExecution");
+                assert_eq!(activity.summary.as_deref(), Some("ls"));
                 assert_eq!(
                     activity.stages,
                     vec![

@@ -232,20 +232,15 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .unwrap_or_default();
             let mut result = Vec::new();
             if !content.is_empty() {
-                result.push(whalerein_hub::ToolResultPart::Text { text: content });
+                let mut truncated = false;
+                let bounded = bound_text(&content, Some(4 * 1024), &mut truncated);
+                result.push(whalerein_hub::ToolResultPart::Text { text: bounded });
             }
             let mut blocks = vec![whalerein_hub::HistoryBlock::ToolActivity(
                 whalerein_hub::ToolActivity {
                     call_id: call_id.to_string(),
                     name: "Tool".into(),
-                    summary: Some(
-                        if failed {
-                            "Tool failed"
-                        } else {
-                            "Tool completed"
-                        }
-                        .into(),
-                    ),
+                    summary: None,
                     progress: None,
                     stages: vec![whalerein_hub::ToolStage::Settlement],
                     result,
@@ -293,7 +288,9 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 if let Some(content) = data.get("content") {
                     let text = content_text(content);
                     if !text.is_empty() {
-                        result.push(whalerein_hub::ToolResultPart::Text { text });
+                        let mut truncated = false;
+                        let bounded = bound_text(&text, Some(4 * 1024), &mut truncated);
+                        result.push(whalerein_hub::ToolResultPart::Text { text: bounded });
                     }
                     if let Some(parts) = content.as_array() {
                         for part in parts {
@@ -315,16 +312,11 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     whalerein_hub::ToolActivity {
                         call_id: call_id.to_string(),
                         name: name.to_string(),
-                        summary: Some(if settlement {
-                            if failed {
-                                "Tool failed"
-                            } else {
-                                "Tool completed"
-                            }
-                            .to_string()
+                        summary: if settlement {
+                            None
                         } else {
-                            name.to_string()
-                        }),
+                            whalerein_hub::summarize_tool_arguments(name, data.get("arguments"))
+                        },
                         progress: None,
                         stages: vec![if settlement {
                             whalerein_hub::ToolStage::Settlement
@@ -358,7 +350,10 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     whalerein_hub::ToolActivity {
                         call_id: call_id.to_string(),
                         name: name.to_string(),
-                        summary: Some(name.to_string()),
+                        summary: whalerein_hub::summarize_tool_arguments(
+                            name,
+                            data.get("arguments").or_else(|| data.get("input")),
+                        ),
                         progress: None,
                         stages: vec![whalerein_hub::ToolStage::Preparation],
                         result: Vec::new(),
@@ -765,14 +760,12 @@ fn decode_content_blocks(
                     continue;
                 };
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("Tool");
-                let questions = question_prompts_from_tool_call(
-                    name,
-                    block.get("arguments").or_else(|| block.get("input")),
-                );
+                let raw_args = block.get("arguments").or_else(|| block.get("input"));
+                let questions = question_prompts_from_tool_call(name, raw_args);
                 out.push(HistoryBlock::ToolActivity(ToolActivity {
                     call_id: call_id.to_string(),
                     name: name.to_string(),
-                    summary: Some(name.to_string()),
+                    summary: whalerein_hub::summarize_tool_arguments(name, raw_args),
                     progress: None,
                     stages: vec![ToolStage::Preparation],
                     result: Vec::new(),
@@ -1697,7 +1690,64 @@ mod projection_tests {
             &done.blocks[0],
             whalerein_hub::HistoryBlock::ToolActivity(activity)
                 if activity.outcome == whalerein_hub::ToolOutcome::Succeeded
+                    && activity.summary.is_none()
                     && matches!(&activity.result[0], whalerein_hub::ToolResultPart::Text { text } if text == "found")
+        ));
+    }
+
+    #[test]
+    fn dsh_tool_calls_emit_argument_summaries_and_settlements_omit_placeholders() {
+        let call = message_from_event(&event(
+            "tool/call",
+            serde_json::json!({
+                "callId": "c1",
+                "name": "bash",
+                "arguments": {"command": "cargo test"}
+            }),
+        ))
+        .expect("tool/call");
+        assert!(matches!(
+            &call.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.summary.as_deref() == Some("cargo test")
+        ));
+
+        let ptc_start = message_from_event(&event(
+            "tool/ptc-dispatch-start",
+            serde_json::json!({
+                "subCallId": "s1",
+                "name": "read",
+                "arguments": {"file_path": "src/main.rs"}
+            }),
+        ))
+        .expect("ptc start");
+        assert!(matches!(
+            &ptc_start.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.summary.as_deref() == Some("src/main.rs")
+        ));
+
+        let result = message_from_event(&event(
+            "tool/result",
+            serde_json::json!({
+                "callId": "c1",
+                "message": {"content": [{"type": "text", "text": "ok"}]}
+            }),
+        ))
+        .expect("tool/result");
+        assert!(matches!(
+            &result.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.summary.is_none()
+        ));
+
+        let history_blocks = content_blocks(&serde_json::json!([
+            {"type": "tool-call", "id": "h1", "name": "grep", "input": {"pattern": "TODO"}}
+        ]));
+        assert!(matches!(
+            &history_blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.summary.as_deref() == Some("TODO")
         ));
     }
 

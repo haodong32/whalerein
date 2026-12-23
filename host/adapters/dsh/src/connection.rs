@@ -629,7 +629,19 @@ impl AgentConnection for DshConnection {
         cut: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        self.history_at(session, cursor, cut, limit).await
+        self.history_at(session, cursor, cut, limit, 0).await
+    }
+
+    async fn read_history_budgeted(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        self.history_at(session, cursor, cut, limit, max_bytes)
+            .await
     }
 
     async fn read_message_reply(

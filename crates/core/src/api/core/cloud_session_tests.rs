@@ -2519,3 +2519,54 @@ async fn forgetting_the_local_identity_clears_cached_authorities() {
     );
     assert!(fixture.core.authority_renewals.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn route_refresh_replaces_running_connection_without_stranding_it() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    let old = core.host_connection("host-1").await.unwrap();
+    assert!(old.is_running());
+
+    // Simulate a second relay server coming online as the Host's new route.
+    let replacement_ws = FakeWs::start(fixture.host.clone()).await;
+    fixture.cloud.lock().unwrap().ws_origin = replacement_ws.url();
+    let regional = core.cloud_transport().await.unwrap();
+    let refresh = core
+        .connection_input("host-1", regional)
+        .unwrap()
+        .route_refresh
+        .expect("cloud route_refresh callback");
+
+    assert!(refresh().await, "route change must be detected");
+    assert!(
+        !old.is_running(),
+        "stale handle must be stopped synchronously"
+    );
+
+    // The spawned replacement connection must register a distinct running handle
+    // instead of racing ahead of stop and returning the dying handle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let replaced = loop {
+        if let Some(current) = core.connections.running("host-1") {
+            if !Arc::ptr_eq(&old, &current) {
+                break current;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "route refresh stranded host-1 without a replacement connection"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(replaced.is_running());
+
+    // Disconnecting before a route change must not resurrect the Host.
+    core.disconnect_host("host-1");
+    fixture.cloud.lock().unwrap().ws_origin = fixture.ws.url();
+    assert!(refresh().await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        core.connections.running("host-1").is_none(),
+        "route refresh must not resurrect an explicitly disconnected Host"
+    );
+}

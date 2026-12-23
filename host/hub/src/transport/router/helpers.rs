@@ -1082,6 +1082,44 @@ pub(crate) async fn run_watch(
                         return;
                     }
                     Some(
+                        crate::RoutedEvent::ApprovalRequested { .. }
+                        | crate::RoutedEvent::ApprovalResolved { .. },
+                    ) => {
+                        let history_head = registry
+                            .watch_history_head(&watch_id)
+                            .unwrap_or_else(|| "history-start".into());
+                        let Some((revision, run_phase)) =
+                            registry.advance_watch_revision(&watch_id)
+                        else {
+                            continue;
+                        };
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::State(
+                                whalerein_proto::SessionState {
+                                    session: Some(session.clone()),
+                                    live_epoch: live_epoch.clone(),
+                                    revision,
+                                    history_head,
+                                    run_phase,
+                                    questions: None,
+                                    projection_id: super::WATCH_PROJECTION.into(),
+                                },
+                            )),
+                        };
+                        if !emit(
+                            whalerein_proto::EventPayload {
+                                update: Some(update),
+                                watch_closed: None,
+                                catalog_changed: None,
+                            },
+                            false,
+                        ) {
+                            return;
+                        }
+                    }
+                    Some(
                         crate::RoutedEvent::QuestionsChanged { .. }
                         | crate::RoutedEvent::QuestionRequested { .. }
                         | crate::RoutedEvent::QuestionResolved { .. },
@@ -1109,7 +1147,14 @@ pub(crate) async fn run_watch(
                             }
                         }
                     }
-                    Some(_) => {}
+                    Some(
+                        // Catalog-level session updates are broadcast through
+                        // the catalog hint channel rather than a per-session watch.
+                        crate::RoutedEvent::SessionUpserted { .. }
+                        // Pending queue mutations are read via explicit queue
+                        // operations; no watch wire payload exists yet.
+                        | crate::RoutedEvent::QueueChanged { .. },
+                    ) => {}
                 }
             }
         }
@@ -1350,6 +1395,7 @@ pub(crate) fn map_operation(
                     } else {
                         read.max_messages as usize
                     },
+                    max_bytes: read.max_bytes as usize,
                     exact: read.exact.map(|exact| exact.message_id),
                 },
             ))

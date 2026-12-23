@@ -144,6 +144,64 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertTrue(bridge.live.tools.isEmpty, "tool-only turn must clear on Core previewCleared")
     }
 
+    func testMessageCommittedPrunesCommittedToolCallIds() throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        let active = SessionRef(hostId: "host-local", sessionId: "session-running")
+
+        bridge.apply(
+            .toolDelta(
+                session: active,
+                attemptId: "attempt-1",
+                callId: "call-1",
+                name: "bash",
+                summary: "ls",
+                state: .running,
+                progress: nil,
+                failureCode: nil
+            )
+        )
+        bridge.apply(
+            .toolDelta(
+                session: active,
+                attemptId: "attempt-1",
+                callId: "call-2",
+                name: "read",
+                summary: "main.rs",
+                state: .running,
+                progress: nil,
+                failureCode: nil
+            )
+        )
+        let committedItem = TimelineItem(
+            itemId: "tool-item-1",
+            role: .tool,
+            state: .committed,
+            blocks: [
+                TimelineBlock(
+                    blockId: "b1",
+                    streaming: false,
+                    payload: .tool(
+                        callId: "call-1",
+                        name: "bash",
+                        summary: "ls",
+                        state: .succeeded,
+                        progress: nil,
+                        failureCode: nil,
+                        output: nil,
+                        questions: []
+                    )
+                )
+            ],
+            authoredAtUnixMs: 100,
+            attemptId: "attempt-1",
+            clientId: nil,
+            operationId: nil,
+            turnDurationMs: nil
+        )
+        bridge.apply(.messageCommitted(session: active, item: committedItem))
+        XCTAssertEqual(bridge.live.tools.map(\.callId), ["call-2"])
+    }
+
     func testMultiBlockLiveStreamingAndPreviewCleared() throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         let active = SessionRef(hostId: "host-local", sessionId: "session-running")

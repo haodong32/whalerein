@@ -70,10 +70,17 @@ struct ActiveWorkStepRows: View {
                 case .reasoning(let text):
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        Text(verbatim: trimmed)
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(2)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "brain")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 14, height: 14)
+                                .accessibilityHidden(true)
+                            Text(verbatim: trimmed)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                        }
                     }
                 default:
                     EmptyView()
@@ -203,6 +210,14 @@ private struct ReasoningStepRow: View {
         return bridge.expandedBlockIds.contains(stepId)
     }
 
+    private var icon: some View {
+        Image(systemName: "brain")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.tertiary)
+            .frame(width: 14, height: 14)
+            .accessibilityHidden(true)
+    }
+
     var body: some View {
         if !trimmed.isEmpty {
             if needsFold {
@@ -213,28 +228,34 @@ private struct ReasoningStepRow: View {
                         bridge.toggleBlockExpansion(stepId)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: trimmed)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(isExpanded ? nil : 4)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(isExpanded ? L10n.conversationWorkCollapse.key : L10n.conversationWorkExpand.key)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.tertiary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        icon
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: trimmed)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(isExpanded ? nil : 4)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(isExpanded ? L10n.conversationWorkCollapse.key : L10n.conversationWorkExpand.key)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             } else {
-                Text(verbatim: trimmed)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    icon
+                    Text(verbatim: trimmed)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
     }

@@ -25,8 +25,9 @@ use crate::app_state::snapshot::{
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::timeline::{
-    apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
-    prepend_history, reconcile_optimistic, replace_history, text_of, EmptyReplacement,
+    apply_preview, has_committed_overlap, has_committed_tool, insert_committed, is_optimistic,
+    item_from_message, merge_tail_history, optimistic_user_item, prepend_history,
+    reconcile_optimistic, replace_history, text_of, EmptyReplacement,
 };
 
 /// One submission from this client, identified before the Host answers.
@@ -150,6 +151,7 @@ pub(crate) struct ConversationStore {
     quota: Option<QuotaState>,
     history: HistoryView,
     history_continuation: Option<String>,
+    history_projection: Option<String>,
     /// The initial history baseline never loaded (no cached window). Live
     /// events may prove the watch is attached, but only a history snapshot or
     /// an explicit cached-history reload may clear the failure and make the
@@ -191,6 +193,7 @@ impl Default for ConversationStore {
             quota: None,
             history: HistoryView::default(),
             history_continuation: None,
+            history_projection: None,
             history_availability: HistoryAvailability::Available,
             watch: WatchView::default(),
             wait: WaitView::default(),
@@ -543,6 +546,7 @@ impl ConversationStore {
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
+        self.history_projection = None;
         self.history_availability = HistoryAvailability::Available;
         self.watch = WatchView {
             live: true,
@@ -938,6 +942,11 @@ impl ConversationStore {
                 vec![delta]
             }
             ViewUpdate::ToolActivity(activity) => {
+                // Single ownership: once a call_id is committed in the timeline,
+                // never re-insert it into preview.tools or emit ToolDelta.
+                if has_committed_tool(&self.timeline, &activity.id.call_id) {
+                    return Vec::new();
+                }
                 let first = !self
                     .preview
                     .tools
@@ -961,7 +970,10 @@ impl ConversationStore {
                         .map(|attempt| attempt.attempt_id.clone()),
                     call_id: activity.id.call_id.clone(),
                     name: activity.name.clone(),
-                    summary: activity.summary.clone(),
+                    summary: crate::app_state::policy::normalize_tool_summary(
+                        activity.summary.as_deref(),
+                        &activity.name,
+                    ),
                     state: crate::app_state::policy::tool_state(activity),
                     progress: activity.progress.clone(),
                     failure_code: activity.failure_code.clone(),
@@ -974,7 +986,8 @@ impl ConversationStore {
             } => {
                 let item = item_from_message(message, origin.as_ref());
                 let mut deltas = Vec::new();
-                let prev_blocks = if message.role == crate::conversation::MessageRole::Assistant {
+                let is_assistant = message.role == crate::conversation::MessageRole::Assistant;
+                let prev_blocks = if is_assistant {
                     self.preview
                         .attempt_id
                         .clone()
@@ -982,8 +995,8 @@ impl ConversationStore {
                 } else {
                     None
                 };
-                let cleared_preview = apply_preview(&mut self.preview, update);
-                if cleared_preview {
+                let preview_changed = apply_preview(&mut self.preview, update);
+                if preview_changed && is_assistant {
                     if let Some((attempt_id, blocks)) = prev_blocks {
                         for block in blocks {
                             deltas.push(LiveDelta::BlockFinished {
@@ -1124,6 +1137,7 @@ impl ConversationStore {
             .iter()
             .map(|message| item_from_message(message, None))
             .collect();
+        let mut preserved_prefix = false;
         let accepted = match snapshot.continuity {
             HistoryContinuity::Replacement => {
                 let empty = if matches!(snapshot.page.source, HistorySource::Online)
@@ -1133,11 +1147,26 @@ impl ConversationStore {
                 } else {
                     EmptyReplacement::PreserveCommitted
                 };
-                replace_history(&mut self.timeline, incoming, empty);
-                // A replacement page is a fresh window; the budget check after
-                // this update recomputes whether it still fits.
-                self.history.window_capped = false;
-                true
+                let same_projection =
+                    self.history_projection.as_deref() == Some(snapshot.page.projection.as_str());
+                if !self.history.cached
+                    && same_projection
+                    && has_committed_overlap(&self.timeline, &incoming)
+                {
+                    // Mid-session/mid-turn reconnects often deliver a fresh tail
+                    // page that overlaps the already-loaded online window. Merge
+                    // at the tail instead of evicting the loaded prefix and
+                    // active turn behind "Load earlier".
+                    merge_tail_history(&mut self.timeline, incoming);
+                    preserved_prefix = true;
+                    true
+                } else {
+                    replace_history(&mut self.timeline, incoming, empty);
+                    // A replacement page is a fresh window; the budget check
+                    // after this update recomputes whether it still fits.
+                    self.history.window_capped = false;
+                    true
+                }
             }
             HistoryContinuity::Continuous => self.prepend_within_window(incoming),
         };
@@ -1148,13 +1177,16 @@ impl ConversationStore {
             self.cap_window();
             return;
         }
-        self.history_continuation = snapshot
-            .page
-            .continuation
-            .as_ref()
-            .map(|continuation| continuation.to_string());
-        self.history.has_more = self.history_continuation.is_some();
-        self.history.complete = snapshot.page.complete;
+        self.history_projection = Some(snapshot.page.projection.clone());
+        if !preserved_prefix {
+            self.history_continuation = snapshot
+                .page
+                .continuation
+                .as_ref()
+                .map(|continuation| continuation.to_string());
+            self.history.has_more = self.history_continuation.is_some();
+            self.history.complete = snapshot.page.complete;
+        }
         self.history.loading = false;
         self.history.error = None;
         self.history_availability = HistoryAvailability::Available;
@@ -1283,6 +1315,7 @@ impl ConversationStore {
         self.history.complete = true;
         self.history.error = None;
         self.history_continuation = None;
+        self.history_projection = None;
         self.history_availability = HistoryAvailability::Available;
         self.status = LoadStatus::Ready;
         self.error = None;
@@ -1830,6 +1863,7 @@ impl ConversationStore {
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
+        self.history_projection = None;
         self.history_availability = HistoryAvailability::Available;
         self.watch = WatchView::default();
         self.wait = WaitView::default();
@@ -4859,5 +4893,168 @@ mod tests {
             }),
         );
         assert!(!store.snapshot().running);
+    }
+
+    #[test]
+    fn committed_tool_call_owns_its_id_and_blocks_preview_reinsertion() {
+        use crate::conversation::{
+            content_block, AttemptRef, ContentBlock, ToolActivity, ToolActivityId, ToolOutcome,
+            ToolState,
+        };
+
+        let make_tool = |call_id: &str,
+                         summary: Option<&str>,
+                         state: ToolState,
+                         attempt: Option<AttemptRef>| ToolActivity {
+            id: ToolActivityId {
+                call_id: call_id.into(),
+            },
+            name: "bash".into(),
+            summary: summary.map(str::to_owned),
+            order: 1,
+            state,
+            stages: Vec::new(),
+            progress: None,
+            failure_code: None,
+            result: Vec::new(),
+            outcome: ToolOutcome::Unspecified,
+            attempt,
+            call_missing: false,
+            questions: Vec::new(),
+        };
+
+        let mut store = opened();
+        let session = store.session().expect("session").clone();
+        let attempt = AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "a-tool".into(),
+        };
+
+        let deltas = store.apply_view_update(
+            &session,
+            &ViewUpdate::ToolActivity(make_tool(
+                "c1",
+                Some("Tool completed"),
+                ToolState::Running,
+                Some(attempt.clone()),
+            )),
+        );
+        assert!(matches!(
+            &deltas[0],
+            LiveDelta::ToolDelta { summary: None, call_id, .. } if call_id == "c1"
+        ));
+        assert_eq!(store.snapshot().preview.tools.len(), 1);
+
+        let committed_tool = ConversationMessage {
+            message_id: "tool-1".into(),
+            role: MessageRole::Tool,
+            blocks: vec![ContentBlock {
+                block_id: "b1".into(),
+                content: Some(content_block::Content::ToolActivity(make_tool(
+                    "c1",
+                    Some("ls -la"),
+                    ToolState::Succeeded,
+                    None,
+                ))),
+            }],
+            authored_at_unix_ms: 100,
+            delivery_id: None,
+        };
+        let deltas = store.apply_view_update(
+            &session,
+            &ViewUpdate::Message {
+                message: committed_tool,
+                origin: None,
+                preview_prefix: None,
+            },
+        );
+        assert!(!deltas
+            .iter()
+            .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })));
+        assert!(store.snapshot().preview.tools.is_empty());
+
+        // Late ToolActivity for the committed call_id must not re-insert or emit ToolDelta.
+        let late = store.apply_view_update(
+            &session,
+            &ViewUpdate::ToolActivity(make_tool(
+                "c1",
+                Some("late"),
+                ToolState::Running,
+                Some(attempt),
+            )),
+        );
+        assert!(late.is_empty());
+        assert!(store.snapshot().preview.tools.is_empty());
+    }
+
+    #[test]
+    fn overlapping_replacement_page_preserves_loaded_prefix_and_continuation() {
+        let mut store = opened();
+        let mut initial_page = history_page(
+            vec![
+                message("u1", "question", MessageRole::User, 10),
+                message("a1", "step-1", MessageRole::Assistant, 20),
+            ],
+            Some("older-cursor"),
+        );
+        initial_page.projection = "proj-1".into();
+        let initial = HistorySnapshot {
+            page: initial_page,
+            continuity: HistoryContinuity::Replacement,
+        };
+        store.apply_history_snapshot(&initial);
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("older-cursor")
+        );
+
+        // A mid-turn reconnect delivers a fresh tail page that overlaps `a1`
+        // and adds `a2`, with a newer continuation pointing after `u1`.
+        let mut tail_page = history_page(
+            vec![
+                message("a1", "step-1", MessageRole::Assistant, 20),
+                message("a2", "step-2", MessageRole::Assistant, 30),
+            ],
+            Some("tail-cursor"),
+        );
+        tail_page.projection = "proj-1".into();
+        let reconnect_tail = HistorySnapshot {
+            page: tail_page,
+            continuity: HistoryContinuity::Replacement,
+        };
+        store.apply_history_snapshot(&reconnect_tail);
+
+        let ids: Vec<String> = store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(ids, ["u1", "a1", "a2"]);
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("older-cursor"),
+            "merging at the tail must keep the earlier paging cursor"
+        );
+
+        // A new projection id must still perform a full replacement.
+        let mut next_proj = history_page(
+            vec![message("a2", "step-2", MessageRole::Assistant, 30)],
+            None,
+        );
+        next_proj.projection = "proj-2".into();
+        let new_projection = HistorySnapshot {
+            page: next_proj,
+            continuity: HistoryContinuity::Replacement,
+        };
+        store.apply_history_snapshot(&new_projection);
+        let ids: Vec<String> = store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect();
+        assert_eq!(ids, ["a2"]);
+        assert_eq!(store.history_continuation(), None);
     }
 }

@@ -239,8 +239,9 @@ extension SessionListView {
 
     // MARK: - Display state
 
+    /// Host-level full-screen overlay (shown before any Host is selected).
     @ViewBuilder
-    var stateOverlay: some View {
+    var hostsOverlay: some View {
         switch hostsPresentation {
         case .loading:
             hostsLoadingState
@@ -249,27 +250,48 @@ extension SessionListView {
         case .noHosts:
             noHostsState
         case .content:
-            switch sessionOverlay {
-            case .content:
-                EmptyView()
-            case .loading:
-                ProgressView(L10nKey.sessionsLoading.key)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("sessions.loading")
-            case .failed:
-                failureState
-            case .empty:
-                emptyState
-            case .filteredEmpty:
-                filteredEmptyState
-            case .searchEmpty:
-                ContentUnavailableView.search(text: searchText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("sessions.searchEmpty")
-            case .archivedOnly:
-                archivedOnlyState
+            EmptyView()
+        }
+    }
+
+    /// Single owner for session-level states rendered below `workbenchHeaderSection`
+    /// so empty/filtered/loading/error views never overlap or block taps on
+    /// Agent chips or the Recent / Projects picker.
+    @ViewBuilder
+    var sessionStateSection: some View {
+        if hostsPresentation == .content, sessionOverlay != .content {
+            Section {
+                sessionStateContent
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var sessionStateContent: some View {
+        switch sessionOverlay {
+        case .content:
+            EmptyView()
+        case .loading:
+            ProgressView(L10nKey.sessionsLoading.key)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("sessions.loading")
+        case .failed:
+            failureState
+        case .empty:
+            emptyState
+        case .filteredEmpty:
+            filteredEmptyState
+        case .searchEmpty:
+            ContentUnavailableView.search(text: searchText)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("sessions.searchEmpty")
+        case .archivedOnly:
+            archivedOnlyState
         }
     }
 
@@ -431,23 +453,12 @@ struct ProjectSectionsView: View {
     @ViewBuilder
     var body: some View {
         if sections.allSatisfy(\.projects.isEmpty) {
-            switch Self.emptyPresentation(
+            if case .sessionsWithoutProjects = Self.emptyPresentation(
                 filterActive: bridge.agentFilter != nil || bridge.cwdFilter != nil,
                 sessionsExist: !bridge.sessionRows.isEmpty
             ) {
-            case .filteredEmpty:
-                Section {
-                    filteredEmptyState
-                        .listRowBackground(Color.clear)
-                }
-            case .sessionsWithoutProjects:
                 Section {
                     emptyComputerState(hasSessions: true)
-                        .listRowBackground(Color.clear)
-                }
-            case .noSessions:
-                Section {
-                    emptyComputerState(hasSessions: false)
                         .listRowBackground(Color.clear)
                 }
             }
@@ -505,22 +516,6 @@ struct ProjectSectionsView: View {
             }
         }
         .accessibilityIdentifier("sessions.emptyComputer")
-    }
-
-    private var filteredEmptyState: some View {
-        ContentUnavailableView {
-            Label(L10nKey.sessionsFilteredEmpty.key, systemImage: "line.3.horizontal.decrease.circle")
-        } actions: {
-            Button(L10nKey.sessionsClearFilters.key) {
-                Task {
-                    await bridge.setSessionAgentFilter(nil)
-                    await bridge.setSessionWorkspaceFilter(nil)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .accessibilityIdentifier("projects.clearFilters")
-        }
-        .accessibilityIdentifier("projects.filteredEmpty")
     }
 
     private func projectLink(_ project: WorkspaceSummaryView, agentName: String?) -> some View {

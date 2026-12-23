@@ -1,6 +1,71 @@
 //! Small shared utilities.
 
 use rand::RngCore;
+use serde_json::Value;
+
+const MAX_TOOL_SUMMARY_CHARS: usize = 120;
+
+/// Extract a bounded, single-line display summary from raw tool arguments.
+///
+/// The returned string is display metadata only and must never be written to
+/// logs or diagnostics.
+pub fn summarize_tool_arguments(name: &str, args: Option<&Value>) -> Option<String> {
+    let raw = args?;
+    let parsed_owned;
+    let obj = match raw {
+        Value::Object(_) => raw,
+        Value::String(text) => {
+            parsed_owned = serde_json::from_str::<Value>(text).ok()?;
+            if !parsed_owned.is_object() {
+                return None;
+            }
+            &parsed_owned
+        }
+        _ => return None,
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    let candidate = match lower.as_str() {
+        "bash" | "command" | "shell" | "exec" | "commandexecution" => obj
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| obj.get("command").and_then(Value::as_str))
+            .or_else(|| obj.get("cmd").and_then(Value::as_str)),
+        "read" | "edit" | "write" | "patch" | "view" => obj
+            .get("file_path")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("path").and_then(Value::as_str)),
+        "grep" | "glob" | "search" | "find" => obj
+            .get("pattern")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("query").and_then(Value::as_str)),
+        _ => None,
+    }?;
+    sanitize_single_line_summary(candidate)
+}
+
+fn sanitize_single_line_summary(value: &str) -> Option<String> {
+    let line = value.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut out = String::new();
+    let mut truncated = false;
+    for (count, ch) in line.chars().enumerate() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if count >= MAX_TOOL_SUMMARY_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if truncated {
+        Some(format!("{trimmed}…"))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
 
 pub(crate) fn fill_random(bytes: &mut [u8]) {
     rand::rng().fill_bytes(bytes);
@@ -34,5 +99,79 @@ mod tests {
         let value = random_hex(16);
         assert_eq!(value.len(), 32);
         assert_ne!(value, random_hex(16));
+    }
+
+    #[test]
+    fn summarize_tool_arguments_handles_known_categories_and_bounds() {
+        assert_eq!(
+            summarize_tool_arguments(
+                "bash",
+                Some(&serde_json::json!({ "description": "Run tests", "command": "cargo test" }))
+            )
+            .as_deref(),
+            Some("Run tests")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "commandExecution",
+                Some(&serde_json::json!({ "command": "\n  ls -la\nsecond line" }))
+            )
+            .as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(
+            summarize_tool_arguments("shell", Some(&serde_json::json!({ "cmd": "pwd" })))
+                .as_deref(),
+            Some("pwd")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "read",
+                Some(&serde_json::json!({ "file_path": "/tmp/example.rs" }))
+            )
+            .as_deref(),
+            Some("/tmp/example.rs")
+        );
+        assert_eq!(
+            summarize_tool_arguments("write", Some(&serde_json::json!({ "path": "a/b.txt" })))
+                .as_deref(),
+            Some("a/b.txt")
+        );
+        assert_eq!(
+            summarize_tool_arguments("grep", Some(&serde_json::json!({ "pattern": "fn main" })))
+                .as_deref(),
+            Some("fn main")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "search",
+                Some(&serde_json::Value::String(
+                    r#"{"query":"tool_summary"}"#.into()
+                ))
+            )
+            .as_deref(),
+            Some("tool_summary")
+        );
+        assert_eq!(
+            summarize_tool_arguments(
+                "unknown_tool",
+                Some(&serde_json::json!({ "command": "ls" }))
+            ),
+            None
+        );
+        assert_eq!(
+            summarize_tool_arguments("bash", Some(&serde_json::Value::String("not-json".into()))),
+            None
+        );
+        assert_eq!(
+            summarize_tool_arguments("bash", Some(&serde_json::json!({ "command": "   \n\t " }))),
+            None
+        );
+        let long = "a".repeat(MAX_TOOL_SUMMARY_CHARS + 20);
+        let bounded =
+            summarize_tool_arguments("bash", Some(&serde_json::json!({ "command": long })))
+                .expect("bounded summary");
+        assert!(bounded.ends_with('…'));
+        assert_eq!(bounded.chars().count(), MAX_TOOL_SUMMARY_CHARS + 1);
     }
 }
