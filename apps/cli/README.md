@@ -206,6 +206,15 @@ includes the operation ID when available and uses exit status 7. Explicit
 `session watch` is the only streaming stdout command and emits scoped JSON
 events. Sign-in prompts, progress and diagnostics use stderr.
 
+Exit status bands are stable as well: `0` success, `1` internal, `2` caller
+input or configuration rejected before any Host effect, `3` not found, `4`
+identity or authorization mismatch, `5` Host or transport unavailable, `6` Host
+rejection, `7` expired or uncertain outcome, `8` conflict or retryable pending
+state, and `9` unsupported or incompatible. Standalone failures keep the Wire
+bands: `invitation_invalid` and `insecure_downgrade` exit 2, `server_mismatch`
+exits 4, `tls_untrusted` and `local_network_denied` exit 5, and
+`invitation_expired` exits 7.
+
 SIGINT/SIGTERM cancellation and pending-state exit codes follow the
 [CLI signal contract](../../docs/architecture/cli.md#signals-and-cancellation):
 Cloud `device revoke --host` can exit 8 with `revocations_pending` (retry),

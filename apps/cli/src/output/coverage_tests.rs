@@ -1023,6 +1023,13 @@ fn error_action_covers_local_codes_without_a_wire_name() {
     assert_eq!(error_action("not_paired"), "reauth");
     assert_eq!(error_action("cancelled"), "retry");
     assert_eq!(error_action("unknown"), "refresh");
+    // Standalone failure codes keep the Wire action of their counterpart.
+    assert_eq!(error_action("tls_untrusted"), "fix_input");
+    assert_eq!(error_action("local_network_denied"), "retry");
+    assert_eq!(error_action("server_mismatch"), "reauth");
+    assert_eq!(error_action("invitation_expired"), "retry");
+    assert_eq!(error_action("invitation_invalid"), "fix_input");
+    assert_eq!(error_action("insecure_downgrade"), "fix_input");
 }
 
 #[test]
