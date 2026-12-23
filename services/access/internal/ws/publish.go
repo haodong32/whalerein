@@ -54,8 +54,9 @@ func (s *Server) PublishAndAwait(ctx context.Context, hostID string, request *wh
 }
 
 // PublishMessage publishes one ServerMessage directly onto its canonical
-// WebSocket channel. Host request channels wait for peer acknowledgement so a
-// transient Host reconnect gap never drops a request.
+// WebSocket channel. Host request channels wait for peer acknowledgement: a
+// short Host reconnect gap is tolerated, while a Host that is genuinely offline
+// fails the publish immediately instead of holding the caller.
 func (s *Server) PublishMessage(ctx context.Context, message ServerMessage) error {
 	if s == nil {
 		return ErrUnavailable
