@@ -1,8 +1,9 @@
 use super::*;
-use crate::api::test_support::{FakeHost, MockRequest, MockResponse, MockServer};
+use crate::api::test_support::{FakeHost, FakeWs, MockRequest, MockResponse, MockServer};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use prost::Message as _;
 use serde_json::{json, Value};
-use whalerein_proto::{ExternalAuthorization, PairingClaimRequest, PairingPhase};
+use whalerein_proto::{ExternalAuthorization, PairingClaimRequest, PairingPhase, ScopedAuthority};
 
 struct RegionalFixture {
     host: FakeHost,
@@ -138,6 +139,20 @@ struct CloudFixture {
     rotation_failure: Option<(u16, &'static str)>,
     /// The non-failure `/keys` state (default `"active"`).
     rotation_state: &'static str,
+    /// WebSocket origin advertised in the Host route (empty = derive from the
+    /// Access HTTPS origin).
+    ws_origin: String,
+    /// Authority mints served by the fake Central.
+    authority_calls: u64,
+    /// Simulated Central latency for an authority mint.
+    authority_delay_ms: u64,
+    /// Signed lifetime of the authority the fake Central mints.
+    authority_lifetime_ms: i64,
+    /// Offset applied to the mint's signed issuance instant. A negative value
+    /// models a Device whose clock runs ahead of the Host/Cloud.
+    authority_issued_offset_ms: i64,
+    /// App-session proof public key Cloud learned when the session started.
+    proof_public_key: Option<Vec<u8>>,
 }
 
 impl CloudFixture {
@@ -145,6 +160,13 @@ impl CloudFixture {
         let origin = format!("https://{}", request.headers["host"]);
         if request.path == "/api/v1/client/login" {
             self.session_number += 1;
+            // Cloud learns the App-session proof key at sign-in and binds it
+            // into every later ScopedAuthority. The in-band message-3 proof
+            // verifies against exactly this key.
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            self.proof_public_key = body["proofPublicKey"]
+                .as_str()
+                .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok());
             return MockResponse::json(
                 200,
                 &json!({
@@ -181,7 +203,7 @@ impl CloudFixture {
                         "state": "open",
                         "directory": "fresh",
                         "httpsUrl": self.access_origin.as_str(),
-                        "wsUrl": "",
+                        "wsUrl": self.ws_origin.clone(),
                     })
                 });
                 MockResponse::json(
@@ -409,9 +431,99 @@ impl CloudFixture {
             "/api/v1/client/session-revocations" => {
                 MockResponse::json(200, &json!({"state":"revoked"}))
             }
+            "/api/v1/client/hosts/host-1/authority" => {
+                self.authority_calls += 1;
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+                let device_id = body["deviceId"].as_str().unwrap_or_default().to_owned();
+                let issued_at_unix_ms =
+                    crate::util::now_unix_ms().saturating_add(self.authority_issued_offset_ms);
+                let authority = mint_scoped_authority(
+                    self,
+                    &format!("https://{}", request.headers["host"]),
+                    &device_id,
+                    issued_at_unix_ms,
+                    issued_at_unix_ms.saturating_add(self.authority_lifetime_ms),
+                );
+                let mut response = MockResponse::json(
+                    200,
+                    &json!({
+                        "authority": URL_SAFE_NO_PAD.encode(authority.encode_to_vec()),
+                    }),
+                );
+                response.delay_ms = self.authority_delay_ms;
+                response
+            }
             _ => MockResponse::empty(404),
         }
     }
+}
+
+/// The canonical Cloud authority text the Host verifier rebuilds
+/// (`host/hub/src/transport/router/helpers.rs::authority_canonical`). It must
+/// stay byte-identical; the fixture signs this exact string.
+fn authority_canonical(authority: &ScopedAuthority) -> String {
+    format!(
+        "whalerein/v1/scoped-authority-v2\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}",
+        authority.authority_id,
+        authority.issuer,
+        authority.audience,
+        authority.environment,
+        authority.workspace_id,
+        authority.host_id,
+        authority.device_id,
+        authority.session_id,
+        URL_SAFE_NO_PAD.encode(&authority.session_proof_public_key),
+        authority.policy_revision,
+        authority.issued_at_unix_ms,
+        authority.expires_at_unix_ms,
+        authority.key_id,
+    )
+}
+
+/// The one fixture PKCS#8 Ed25519 key used by the fake Cloud for the authority
+/// signature and by tests for the App-session proof.
+pub(crate) use crate::api::test_support::FIXTURE_SESSION_PROOF_KEY as FIXTURE_PROOF_KEY;
+
+/// Mint one Cloud-signed `ScopedAuthority` for the active fixture session.
+///
+/// The bytes are exactly what Central returns from
+/// `POST /api/v1/client/hosts/{id}/authority`; Core carries them in
+/// `ChannelHello.scoped_authority` and the Host stages them. The proof key is
+/// the one Cloud learned at sign-in, so the in-band message-3 proof verifies.
+fn mint_scoped_authority(
+    fixture: &CloudFixture,
+    issuer: &str,
+    device_id: &str,
+    issued_at_unix_ms: i64,
+    expires_at_unix_ms: i64,
+) -> ScopedAuthority {
+    let mut authority = ScopedAuthority {
+        auth_version: "whalerein/v1/scoped-authority-v2".into(),
+        authority_id: format!("authority-fixture-{}", fixture.authority_calls),
+        issuer: issuer.into(),
+        audience: fixture.access_origin.to_string(),
+        environment: "fixture".into(),
+        workspace_id: "workspace".into(),
+        host_id: "host-1".into(),
+        device_id: device_id.into(),
+        session_id: format!("fixture-session-{}", fixture.session_number),
+        session_proof_public_key: fixture
+            .proof_public_key
+            .clone()
+            .expect("Cloud learned the App-session proof key at sign-in"),
+        policy_revision: "policy-fixture".into(),
+        issued_at_unix_ms,
+        expires_at_unix_ms,
+        key_id: "key-fixture".into(),
+        signature: Vec::new(),
+    };
+    let document = URL_SAFE_NO_PAD.decode(FIXTURE_PROOF_KEY).unwrap();
+    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&document).unwrap();
+    authority.signature = pair
+        .sign(authority_canonical(&authority).as_bytes())
+        .as_ref()
+        .to_vec();
+    authority
 }
 
 fn now_seconds() -> u64 {
@@ -481,6 +593,12 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         drop_rotation_response: false,
         rotation_failure: None,
         rotation_state: "active",
+        ws_origin: String::new(),
+        authority_calls: 0,
+        authority_delay_ms: 0,
+        authority_lifetime_ms: 60_000,
+        authority_issued_offset_ms: 0,
+        proof_public_key: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -962,6 +1080,12 @@ async fn cloud_core_for_revocation_test() -> (
         drop_rotation_response: false,
         rotation_failure: None,
         rotation_state: "active",
+        ws_origin: String::new(),
+        authority_calls: 0,
+        authority_delay_ms: 0,
+        authority_lifetime_ms: 60_000,
+        authority_issued_offset_ms: 0,
+        proof_public_key: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -1115,6 +1239,12 @@ async fn rotated_client_can_re_pair_its_hosts_after_rotation() {
         drop_rotation_response: false,
         rotation_failure: None,
         rotation_state: "active",
+        ws_origin: String::new(),
+        authority_calls: 0,
+        authority_delay_ms: 0,
+        authority_lifetime_ms: 60_000,
+        authority_issued_offset_ms: 0,
+        proof_public_key: None,
     }));
     let handler = cloud.clone();
     let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
@@ -1904,4 +2034,488 @@ async fn revoking_another_client_keeps_the_current_account_session() {
         cloud.lock().unwrap().client_revocation_requests,
         vec!["device-other".to_owned()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Managed Cloud session over the shared WebSocket query lane (epoch 6).
+//
+// The handshake now carries the Cloud-signed authority in SIGMA-I message 1 and
+// the App-session proof in message 3, so the cold connect never relays an
+// authority and never POSTs a session proof. These tests exercise that path end
+// to end against the fake Central, the fake regional Access and the fake Host.
+// ---------------------------------------------------------------------------
+
+/// A managed Cloud-session stack whose Access WebSocket lane is a separate
+/// in-process relay, exactly like the standalone fixtures: the TLS Access
+/// server carries the HTTPS surface and the plain relay carries epoch 6.
+struct ManagedWsFixture {
+    core: Core,
+    cloud: Arc<Mutex<CloudFixture>>,
+    host: Arc<Mutex<FakeHost>>,
+    ws: Arc<FakeWs>,
+    _access: MockServer,
+    _account: MockServer,
+    /// Keeps the profile directory alive for the lifetime of the Core.
+    _directory: tempfile::TempDir,
+}
+
+async fn managed_ws_fixture() -> ManagedWsFixture {
+    let host = Arc::new(Mutex::new(FakeHost::new()));
+    let ws = Arc::new(FakeWs::start(host.clone()).await);
+    let ws_origin = ws.url();
+    let host_key = host.lock().unwrap().identity.public_key().to_vec();
+
+    let access_host = host.clone();
+    let (access, access_ca) = MockServer::start_tls(Arc::new(move |request| {
+        access_host.lock().unwrap().handle(request)
+    }))
+    .await;
+
+    let cloud = Arc::new(Mutex::new(CloudFixture {
+        access_origin: access.url(),
+        host_key,
+        session_number: 0,
+        revision: 0,
+        logout_requests: 0,
+        host_unavailable: false,
+        revocation_operation: None,
+        revocation_requests: Vec::new(),
+        client_revocation_requests: Vec::new(),
+        revoked_session_number: None,
+        pairing_unavailable: false,
+        replay_conflict_operation: None,
+        pairing_device_revoked: false,
+        account_disabled: false,
+        removal_error: None,
+        reported_device_id: None,
+        // Advertise the Host route so Core adopts the relay's ws:// origin.
+        advertise_host_route: true,
+        rotation_requests: Vec::new(),
+        rotation_committed: None,
+        drop_rotation_response: false,
+        rotation_failure: None,
+        rotation_state: "active",
+        ws_origin,
+        authority_calls: 0,
+        authority_delay_ms: 0,
+        authority_lifetime_ms: 60_000,
+        authority_issued_offset_ms: 0,
+        proof_public_key: None,
+    }));
+    let handler = cloud.clone();
+    let (account, mut cloud_ca) = MockServer::start_tls(Arc::new(move |request| {
+        handler.lock().unwrap().handle(request)
+    }))
+    .await;
+    cloud_ca.extend(access_ca);
+
+    let directory = tempfile::tempdir().unwrap();
+    let container = directory.path().join("container");
+    std::fs::create_dir(&container).unwrap();
+    let path = container.join("cloud.toml");
+    Core::write_config(
+        &path,
+        &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+    )
+    .unwrap();
+    let backend = Arc::new(crate::api::MemorySecretStore::new());
+    let mut instance = Instance::open(&path).unwrap();
+    let definition = &mut instance.cloud.as_mut().unwrap().definition;
+    definition.api_origin = Some(account.url().to_string());
+    definition.issuer = Some(account.url().join("oidc").unwrap().to_string());
+    instance.ca_pem = Some(cloud_ca);
+    let instance = Arc::new(instance);
+    let secrets = Arc::new(InstanceSecrets {
+        backend,
+        instance: instance.clone(),
+    });
+    let core = Core::from_parts(
+        CoreOptions {
+            data_dir: instance.runtime_dir(),
+            secrets,
+        },
+        None,
+        Some(instance),
+        Arc::default(),
+        None,
+    );
+    core.login(|_| {}).await.unwrap();
+    core.connect_cloud("host-1").await.unwrap();
+    // Adopt the Host route so the shared connection uses the relay's ws://
+    // origin instead of deriving a wss:// endpoint from the HTTPS Access URL.
+    core.refresh_cloud_host_route("host-1").await.unwrap();
+    core.use_ws_queries();
+
+    ManagedWsFixture {
+        core,
+        cloud,
+        host,
+        ws,
+        _access: access,
+        _account: account,
+        _directory: directory,
+    }
+}
+
+impl ManagedWsFixture {
+    fn authority_calls(&self) -> u64 {
+        self.cloud.lock().unwrap().authority_calls
+    }
+
+    fn relay_calls(&self) -> usize {
+        self.host.lock().unwrap().authority_relay_calls
+    }
+
+    fn proof_posts(&self) -> usize {
+        self.host.lock().unwrap().session_proof_posts
+    }
+}
+
+/// Install a cached authority whose signed window is `elapsed_ms` into a 60s
+/// lifetime, so the renewal decision can be placed exactly without waiting.
+fn forge_cached_window(core: &Core, host_id: &str, elapsed_ms: i64) {
+    let now = crate::util::now_unix_ms();
+    let issued = now.saturating_sub(elapsed_ms);
+    let expires = issued.saturating_add(60_000);
+    let session_id = core
+        .cloud_session_id()
+        .expect("managed session")
+        .expect("cloud session");
+    core.cache_authority_for_test(&session_id, host_id, issued, expires, vec![0x5a; 128])
+        .expect("managed session caches a fixture authority");
+}
+
+#[tokio::test]
+async fn a_cold_managed_channel_carries_its_authority_in_msg1_and_proof_in_msg3() {
+    let fixture = managed_ws_fixture().await;
+
+    let sessions = fixture.core.list_sessions("host-1").await.unwrap();
+    assert_eq!(sessions.sessions.len(), 1);
+
+    // Central minted exactly one authority for the cold connect.
+    assert_eq!(fixture.authority_calls(), 1);
+    // The handshake path never relays the authority through Access ...
+    assert_eq!(fixture.relay_calls(), 0);
+    // ... and never POSTs the retired session-proof route.
+    assert_eq!(fixture.proof_posts(), 0);
+
+    let (hello_authority, proof) = {
+        let host = fixture.host.lock().unwrap();
+        (
+            host.last_hello_scoped_authority.clone(),
+            host.last_session_proof.clone(),
+        )
+    };
+    assert!(
+        !hello_authority.is_empty(),
+        "message 1 must carry the signed ScopedAuthority bytes"
+    );
+    let authority = <ScopedAuthority as prost::Message>::decode(hello_authority.as_slice())
+        .expect("message 1 carries a decodable ScopedAuthority");
+    assert_eq!(authority.session_id, "fixture-session-1");
+    assert_eq!(authority.host_id, "host-1");
+    assert_eq!(
+        authority.device_id,
+        fixture.core.device_identity().unwrap().device_id
+    );
+    assert_eq!(authority.session_proof_public_key.len(), 32);
+    assert_eq!(
+        authority.signature.len(),
+        64,
+        "the fixture authority is signed"
+    );
+
+    let proof = proof.expect("message 3 carried a verified ChannelFinish.session_proof");
+    assert_eq!(proof.session_id, "fixture-session-1");
+    assert_eq!(proof.host_id, "host-1");
+    assert_eq!(proof.device_id, authority.device_id);
+    assert_eq!(proof.transcript_hash.len(), 32);
+    // H1: the proof window is the Cloud-signed authority window, not the
+    // Device clock, so no device-skew check can break the handshake.
+    assert_eq!(proof.issued_at_unix_ms, authority.issued_at_unix_ms);
+    assert_eq!(proof.expires_at_unix_ms, authority.expires_at_unix_ms);
+    assert!(
+        !proof.signature.is_empty(),
+        "the Host accepted the proof only after verifying its signature over h_msg2"
+    );
+
+    // A warm reuse adds no Central fetch, no relay and no proof POST.
+    fixture.core.list_sessions("host-1").await.unwrap();
+    assert_eq!(fixture.authority_calls(), 1);
+    assert_eq!(fixture.relay_calls(), 0);
+    assert_eq!(fixture.proof_posts(), 0);
+}
+
+#[tokio::test]
+async fn a_device_clock_ahead_of_the_cloud_does_not_break_the_managed_handshake() {
+    let fixture = managed_ws_fixture().await;
+    // Model a Device clock 10s ahead of Cloud/Host only in how the signed
+    // authority is dated: the proof now signs the Cloud window, so the Host's
+    // `issued <= host_now + 5s` check cannot reject the handshake.
+    fixture.cloud.lock().unwrap().authority_issued_offset_ms = -10_000;
+    let sessions = fixture.core.list_sessions("host-1").await.unwrap();
+    assert_eq!(sessions.sessions.len(), 1);
+    let (proof, authority_issued) = {
+        let host = fixture.host.lock().unwrap();
+        let issued = <ScopedAuthority as prost::Message>::decode(
+            host.last_hello_scoped_authority.as_slice(),
+        )
+        .unwrap()
+        .issued_at_unix_ms;
+        (host.last_session_proof.clone(), issued)
+    };
+    let proof = proof.expect("skewed-device handshake still proves the session");
+    assert_eq!(
+        proof.issued_at_unix_ms, authority_issued,
+        "the proof must sign the Cloud-signed issuance instant"
+    );
+    assert!(
+        authority_issued < crate::util::now_unix_ms() - 5_000,
+        "the fixture really modelled a skewed window"
+    );
+}
+
+#[tokio::test]
+async fn authority_fetch_and_ws_ready_run_in_parallel_on_a_cold_connect() {
+    let fixture = managed_ws_fixture().await;
+    // Hold every WebSocket upgrade at a gate and delay the Central mint by 5s.
+    // A serial connect (authority first) could not attempt the transport
+    // upgrade before the mint returned, so observing a waiting upgrade within a
+    // generous 2.5s bound proves the two branches overlap. The bound is only a
+    // failure guard, not the measurement: everything runs on loopback and the
+    // gap is 2x.
+    let gate = fixture.ws.gate_handshakes();
+    fixture.cloud.lock().unwrap().authority_delay_ms = 5_000;
+    let core = fixture.core.clone();
+    let query = tokio::spawn(async move { core.list_sessions("host-1").await });
+    tokio::time::timeout(Duration::from_millis(2_500), async {
+        loop {
+            if fixture.ws.pending_handshakes() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect(
+        "the cold connect must attempt the transport upgrade while the delayed \
+         authority fetch is still in flight",
+    );
+    // The authority request must also be dispatched while the transport is
+    // still parked at the gate: the two branches are simultaneously in flight.
+    tokio::time::timeout(Duration::from_millis(2_500), async {
+        loop {
+            if fixture.authority_calls() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the authority fetch must be in flight while the transport is not ready");
+    assert!(
+        fixture.ws.pending_handshakes() >= 1,
+        "the transport upgrade is still waiting at the gate"
+    );
+    assert_eq!(fixture.relay_calls(), 0);
+
+    // Stop the deliberately slow connect; the overlap is already proven.
+    query.abort();
+    gate.notify_one();
+}
+
+#[tokio::test]
+async fn a_reused_channel_renews_its_authority_in_the_background_single_flight() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    core.list_sessions("host-1").await.unwrap();
+    assert_eq!(fixture.authority_calls(), 1);
+    // 43s elapsed of the 60s permit, 17s left: due, but not blocking.
+    forge_cached_window(&core, "host-1", 43_000);
+    // A slow renewal makes "returned without waiting" observable without any
+    // timing threshold: the relay cannot have happened when the calls return.
+    fixture.cloud.lock().unwrap().authority_delay_ms = 1_500;
+
+    let (first, second) = tokio::join!(core.list_sessions("host-1"), core.list_sessions("host-1"),);
+    first.unwrap();
+    second.unwrap();
+    // Both callers returned while the single renewal was still in flight.
+    assert_eq!(
+        fixture.relay_calls(),
+        0,
+        "the foreground must not have waited for the renewal relay"
+    );
+    // Exactly one background task was spawned for the concurrent reuse calls.
+    assert_eq!(
+        core.authority_renewal_spawns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "single-flight must coalesce the concurrent renewal decisions"
+    );
+
+    // The single task then mints once and relays once, refreshing the permit.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fixture.relay_calls() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the background renewal relays the refreshed authority");
+    assert_eq!(fixture.authority_calls(), 2);
+    assert_eq!(fixture.relay_calls(), 1);
+    assert_eq!(
+        core.authority_renewal_spawns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // T5: the relayed bytes are the freshly minted authority, not the forged
+    // cache entry: Access forwarded the second mint's signed payload.
+    let relayed = fixture
+        .host
+        .lock()
+        .unwrap()
+        .last_relayed_authority
+        .clone()
+        .expect("the renewal relay carried the authority bytes");
+    let relayed = <ScopedAuthority as prost::Message>::decode(relayed.as_slice())
+        .expect("the relayed bytes are a signed ScopedAuthority");
+    assert_eq!(relayed.authority_id, "authority-fixture-2");
+    assert_eq!(relayed.session_id, "fixture-session-1");
+    assert!(
+        relayed.issued_at_unix_ms > crate::util::now_unix_ms() - 5_000,
+        "the relayed authority is freshly minted"
+    );
+}
+
+#[tokio::test]
+async fn an_almost_expired_authority_makes_the_reuse_wait_for_the_renewal() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    core.list_sessions("host-1").await.unwrap();
+    assert_eq!(fixture.authority_calls(), 1);
+    // Only 4s of the permit remain: the next gated dispatch would be denied, so
+    // channel reuse must wait for the renewal instead of racing it.
+    forge_cached_window(&core, "host-1", 56_000);
+    fixture.cloud.lock().unwrap().authority_delay_ms = 800;
+
+    core.list_sessions("host-1").await.unwrap();
+    // No wall-clock threshold: the call may only have returned after the slow
+    // renewal completed, so the mint and the relay must both be visible here.
+    assert_eq!(fixture.authority_calls(), 2);
+    assert_eq!(
+        fixture.relay_calls(),
+        1,
+        "an almost expired authority must be renewed before the channel is reused"
+    );
+    assert_eq!(
+        core.authority_renewal_spawns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the blocking renewal path must not spawn a background task"
+    );
+}
+
+#[tokio::test]
+async fn a_short_lived_central_authority_fails_closed_before_the_handshake_starts() {
+    let fixture = managed_ws_fixture().await;
+    // Central mints a permit with only 10s of life: less than the 30s handshake
+    // budget, so it could expire between message 1 and message 3 and the Host
+    // would reject the finish terminally. The fetch must fail retryable before
+    // any handshake message is sent.
+    fixture.cloud.lock().unwrap().authority_lifetime_ms = 10_000;
+    let error = fixture
+        .core
+        .list_sessions("host-1")
+        .await
+        .expect_err("a short-lived authority must not start a handshake");
+    assert_eq!(error.code(), "unavailable");
+    assert!(error.is_retryable_transport());
+    let host = fixture.host.lock().unwrap();
+    assert_eq!(
+        host.channel_handshake_steps, 0,
+        "no message 1 may be sent with a permit that cannot outlive the handshake"
+    );
+    assert!(host.last_hello_scoped_authority.is_empty());
+}
+
+#[tokio::test]
+async fn a_cloud_profile_without_an_app_session_fails_closed_instead_of_staging_a_legacy_channel() {
+    let fixture = managed_ws_fixture().await;
+    // Populate the channel and the authority cache first.
+    fixture.core.list_sessions("host-1").await.unwrap();
+    let steps_before = fixture.host.lock().unwrap().channel_handshake_steps;
+
+    // Signing out ends the App session. The Cloud-service profile must then fail
+    // closed before message 1 rather than installing a legacy channel with no
+    // App-session proof.
+    assert!(!fixture.core.logout().await.unwrap());
+    let error = fixture
+        .core
+        .list_sessions("host-1")
+        .await
+        .expect_err("a signed-out Cloud profile must not open a legacy channel");
+    assert_eq!(error.code(), "authentication_required");
+    assert_eq!(
+        fixture.host.lock().unwrap().channel_handshake_steps,
+        steps_before,
+        "no channel handshake may start after the App session ended"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_renewals_coalesce_into_one_relay_under_the_delivery_lock() {
+    let fixture = managed_ws_fixture().await;
+    let core = fixture.core.clone();
+    core.list_sessions("host-1").await.unwrap();
+    assert_eq!(fixture.authority_calls(), 1);
+    // A permit due for renewal: both callers see `renew_after` in the past.
+    forge_cached_window(&core, "host-1", 56_000);
+    fixture.cloud.lock().unwrap().authority_delay_ms = 300;
+
+    // Two concurrent renewals must coalesce on the per-(session, host) delivery
+    // lock: exactly one Central mint and one Access relay reach the Host, so the
+    // Host never sees two overlapping windows arrive out of order (the
+    // `authority superseded` rejection).
+    let (first, second) = tokio::join!(
+        core.renew_authority_for_host("host-1"),
+        core.renew_authority_for_host("host-1"),
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(fixture.authority_calls(), 2);
+    assert_eq!(fixture.relay_calls(), 1);
+
+    // A handshake started after the renewal reuses the refreshed permit and the
+    // Host's staged window is the newest one.
+    let channel = core.ensure_channel("host-1", true).await.unwrap();
+    assert!(!channel.channel_id().is_empty());
+    assert_eq!(fixture.authority_calls(), 2, "the fresh permit was reused");
+    assert_eq!(fixture.relay_calls(), 1);
+    let host = fixture.host.lock().unwrap();
+    let staged =
+        <ScopedAuthority as prost::Message>::decode(host.last_hello_scoped_authority.as_slice())
+            .expect("the renewed handshake carries the staged authority");
+    assert_eq!(staged.authority_id, "authority-fixture-2");
+    assert!(host.last_session_proof.is_some());
+}
+
+#[tokio::test]
+async fn forgetting_the_local_identity_clears_cached_authorities() {
+    let fixture = managed_ws_fixture().await;
+    fixture.core.list_sessions("host-1").await.unwrap();
+    assert!(
+        !fixture.core.authority_deliveries.lock().unwrap().is_empty(),
+        "the cold connect cached the signed authority"
+    );
+
+    fixture.core.forget_local_device().unwrap();
+    assert!(
+        fixture.core.authority_deliveries.lock().unwrap().is_empty(),
+        "an identity reset must not leave Cloud-issued permits in memory"
+    );
+    assert!(fixture.core.authority_renewals.lock().unwrap().is_empty());
 }

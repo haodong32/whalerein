@@ -375,7 +375,10 @@ match. Access checks any referenced result object against the original scope and
 current grant, marks it issued, and publishes the reply on
 `host/{host}/device/{device}/reply` with the same correlation and the remaining
 deadline. `HANDSHAKE` and `QUERY` kinds are the only kinds admitted on this
-ingress; `COMMAND` keeps its durable HTTPS path.
+ingress; `COMMAND` keeps its durable HTTPS path. A `HANDSHAKE` body is relayed
+opaquely: Access does not decode the Cloud-signed `ScopedAuthority` in Msg 1
+or the `SessionProof` in Msg 3, and the Host verifies both before it installs
+the channel.
 
 ## Self-status bootstrap
 
@@ -755,8 +758,10 @@ subscribe and delivery decisions never call out to another process. Presence
 comes from connection transitions in the registry, with HostReady as the
 readiness gate. Active disconnect closes the matching WebSocket connections
 after the durable fence commits, using the connection registry. Access tracks
-no authority delivery state: a managed App session presents the Host-verified
-scoped authority itself before its first command. See
+no authority delivery state: a fresh managed channel carries the Host-verified
+`ScopedAuthority` in SIGMA-I Msg 1 (`ChannelHello.scoped_authority`) and the
+App-session proof in Msg 3 (`ChannelFinish.session_proof`), and an established
+channel renews through the authority relay route. See
 [WebSocket transport](transport.md).
 
 Standalone connection-test clients use username `probe:<host_id>` and a random client ID

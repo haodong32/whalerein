@@ -22,8 +22,9 @@ use super::{AccessClient, AccessError};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use whalerein_proto::{
-    ChannelHello, ChannelReady, ErrorCode, EventEnvelope, HostRequest, PayloadReference,
-    ReceiveAdvertisement, RequestKind, TransportBudget as WireTransportBudget,
+    ChannelFinish, ChannelHello, ChannelReady, ErrorCode, EventEnvelope, HostRequest,
+    PayloadReference, ReceiveAdvertisement, RequestKind, SessionProof,
+    TransportBudget as WireTransportBudget,
 };
 
 /// The only accepted relay epoch.
@@ -201,6 +202,11 @@ impl TransportBudget {
     fn validate_control_envelopes(&self) -> Result<(), String> {
         // A profile that cannot carry the control handshake cannot establish a
         // channel, so reject it before any connection use.
+        //
+        // A managed Cloud session carries the Cloud-signed `ScopedAuthority`
+        // bytes in `ChannelHello.scoped_authority`; an empty placeholder would
+        // understate the real message-1 envelope. Size it against a
+        // representative authority with production-shaped fields instead.
         let hello = ChannelHello {
             device_id: "device".into(),
             host_id: "host".into(),
@@ -213,6 +219,7 @@ impl TransportBudget {
             // Validate the budget against the real new-client hello, which
             // advertises the catalog event capability.
             catalog_changed_events: true,
+            scoped_authority: Self::representative_scoped_authority(),
         };
         let ready = ChannelReady {
             host_id: "host".into(),
@@ -224,9 +231,26 @@ impl TransportBudget {
             grant_id: String::new(),
             routing_version: crate::runtime::ROUTING_VERSION,
         };
+        // Message 3 is also a control envelope (`ChannelFinish` carrying the
+        // in-band `SessionProof`), so the budget must cover it as well as the
+        // two hello/ready messages.
+        let finish = ChannelFinish {
+            session_proof: SessionProof {
+                session_id: "session-0000000000000000000000".into(),
+                host_id: "host-000000000000000000000000".into(),
+                device_id: "device-00000000000000000000000".into(),
+                channel_id: "channel-0000000000000000".into(),
+                transcript_hash: vec![0x5a; 32],
+                issued_at_unix_ms: 1_700_000_000_000,
+                expires_at_unix_ms: 1_700_000_060_000,
+                signature: vec![0xa5; 64],
+            }
+            .encode_to_vec(),
+        };
         for (name, encoded) in [
             ("channel hello", hello.encoded_len()),
             ("channel ready", ready.encoded_len()),
+            ("channel finish", finish.encoded_len()),
         ] {
             if encoded as u64 > self.envelope_bytes {
                 return Err(format!(
@@ -235,6 +259,34 @@ impl TransportBudget {
             }
         }
         Ok(())
+    }
+
+    /// Representative serialized `ScopedAuthority` for the message-1 envelope.
+    ///
+    /// The shape follows `proto/v1/control.proto:188-207` with realistic id
+    /// lengths, the pinned v2 auth version, the 32-byte App-session proof key
+    /// and a 64-byte Ed25519 signature. It is only a size model: the budget
+    /// check compares the encoded hello against the envelope limit and never
+    /// interprets the bytes.
+    fn representative_scoped_authority() -> Vec<u8> {
+        whalerein_proto::ScopedAuthority {
+            auth_version: "whalerein/v1/scoped-authority-v2".into(),
+            authority_id: "authority-00000000000000000000".into(),
+            issuer: "https://account.whalerein.example.test".into(),
+            audience: "https://access.whalerein.example.test".into(),
+            environment: "production".into(),
+            workspace_id: "workspace-0000000000000000".into(),
+            host_id: "host-000000000000000000000000".into(),
+            device_id: "device-00000000000000000000000".into(),
+            session_id: "session-0000000000000000000000".into(),
+            session_proof_public_key: vec![0x5a; 32],
+            policy_revision: "policy-000000000000000000000".into(),
+            issued_at_unix_ms: 1_700_000_000_000,
+            expires_at_unix_ms: 1_700_000_060_000,
+            key_id: "key-0000000000000000000000000".into(),
+            signature: vec![0xa5; 64],
+        }
+        .encode_to_vec()
     }
 
     pub fn wire_budget(&self) -> WireTransportBudget {

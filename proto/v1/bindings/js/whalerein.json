@@ -1486,6 +1486,10 @@
                 "catalog_changed_events": {
                   "type": "bool",
                   "id": 9
+                },
+                "scoped_authority": {
+                  "type": "bytes",
+                  "id": 10
                 }
               }
             },
@@ -1522,6 +1526,14 @@
                 "routing_version": {
                   "type": "uint32",
                   "id": 8
+                }
+              }
+            },
+            "ChannelFinish": {
+              "fields": {
+                "session_proof": {
+                  "type": "bytes",
+                  "id": 1
                 }
               }
             },

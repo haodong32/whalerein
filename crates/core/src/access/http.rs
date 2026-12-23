@@ -38,7 +38,14 @@ const SESSION_PROOF_PREFIX: &str = "whalerein/v1/session-proof";
 const HOST_LIST_MAX_OFFSET: usize = 1_000_000;
 const HOST_LIST_MAX_PAGES: usize = HOST_LIST_MAX_OFFSET / 500 + 2;
 
-fn session_proof_input(
+/// The canonical session-proof text the Host verifies byte-for-byte.
+///
+/// This exact byte string is the contract shared with
+/// `services/access/internal/external/host_clients.go` and the Host verifier.
+/// The proof now travels inside the authenticated SIGMA-I message 3 instead of
+/// an HTTPS POST, so this builder is the single source of truth for both the
+/// signer in Core and the golden-vector tests.
+pub(crate) fn session_proof_input(
     session_id: &str,
     host_id: &str,
     device_id: &str,
@@ -58,6 +65,53 @@ fn session_proof_input(
         issued,
         expires
     )
+}
+
+/// The App-session material needed to sign one in-band `SessionProof`.
+///
+/// `proof_key` is the PKCS#8 document of the per-session Ed25519 key; it never
+/// leaves the process and is wiped on drop.
+pub(crate) struct SessionProofKey {
+    pub session_id: String,
+    pub proof_key: zeroize::Zeroizing<Vec<u8>>,
+}
+
+/// Sign and encode the session proof bound to the pre-finish transcript hash.
+///
+/// The `SessionProof` is carried as `ChannelFinish.session_proof` in SIGMA-I
+/// message 3. Binding it to `transcript_hash` (the `msg1 || msg2` hash) makes a
+/// recorded message 3 unusable in another handshake.
+pub(crate) fn signed_session_proof(
+    key: &SessionProofKey,
+    host_id: &str,
+    device_id: &str,
+    channel_id: &str,
+    transcript_hash: &[u8; 32],
+    issued_at_unix_ms: i64,
+    expires_at_unix_ms: i64,
+) -> CoreResult<whalerein_proto::SessionProof> {
+    let pair = Ed25519KeyPair::from_pkcs8(&key.proof_key)
+        .map_err(|_| CoreError::AuthenticationRequired)?;
+    let input = session_proof_input(
+        &key.session_id,
+        host_id,
+        device_id,
+        channel_id,
+        transcript_hash,
+        issued_at_unix_ms,
+        expires_at_unix_ms,
+    );
+    let signature = pair.sign(input.as_bytes());
+    Ok(whalerein_proto::SessionProof {
+        session_id: key.session_id.clone(),
+        host_id: host_id.to_owned(),
+        device_id: device_id.to_owned(),
+        channel_id: channel_id.to_owned(),
+        transcript_hash: transcript_hash.to_vec(),
+        issued_at_unix_ms,
+        expires_at_unix_ms,
+        signature: signature.as_ref().to_vec(),
+    })
 }
 
 pub const TRACE_HEADER: &str = "x-whalerein-trace-id";
@@ -591,70 +645,33 @@ impl AccessClient {
         result
     }
 
-    /// Prove possession of the App-session key, bound to the exact Noise
-    /// transcript, and let Access relay it to the Host.
-    pub async fn submit_session_proof(
-        &self,
-        host_id: &str,
-        device_id: &str,
-        channel_id: &str,
-        transcript_hash: &[u8; 32],
-    ) -> Result<(), AccessError> {
+    /// The App-session identity and proof key used to sign the in-band
+    /// `SessionProof` carried by SIGMA-I message 3.
+    ///
+    /// The proof is no longer POSTed through Access: the Host verifies it
+    /// against the `ScopedAuthority` staged with message 1. `None` means this
+    /// client is not a managed Cloud session (standalone device token), so the
+    /// handshake sends an empty message-3 payload.
+    pub(crate) fn session_proof_key(&self) -> CoreResult<Option<SessionProofKey>> {
         let Some((session_id, secrets)) = &self.cloud_session else {
-            return Ok(());
+            return Ok(None);
         };
-        let Some((active_id, proof_key)) = crate::account::native::local_session_proof(secrets)
-            .map_err(|_| AccessError::transport("session proof key is unavailable"))?
+        let Some((active_id, proof_key)) = crate::account::native::local_session_proof(secrets)?
         else {
-            return Ok(());
+            return Ok(None);
         };
         if active_id != *session_id {
-            return Ok(());
+            // The retained proof key belongs to a superseded session; signing
+            // with it could never verify against the current authority.
+            return Ok(None);
         }
-        let issued = now_unix_ms();
-        let expires = issued + 60_000;
-        let input = session_proof_input(
-            session_id,
-            host_id,
-            device_id,
-            channel_id,
-            transcript_hash,
-            issued,
-            expires,
-        );
         let document = URL_SAFE_NO_PAD
             .decode(proof_key)
-            .map_err(|_| AccessError::transport("session proof key is invalid"))?;
-        let pair = Ed25519KeyPair::from_pkcs8(&document)
-            .map_err(|_| AccessError::transport("session proof key is invalid"))?;
-        let signature = pair.sign(input.as_bytes());
-        let body = serde_json::json!({
-            "hostId": host_id,
-            "deviceId": device_id,
-            "channelId": channel_id,
-            "transcriptHash": URL_SAFE_NO_PAD.encode(transcript_hash),
-            "issuedAtUnixMs": issued,
-            "expiresAtUnixMs": expires,
-            "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
-        });
-        let url = self.endpoint(&["v1", "sessions", session_id, "proof"])?;
-        let response = self
-            .request(reqwest::Method::POST, url, None)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| AccessError::transport("session proof request failed"))?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
-            // Older Access builds do not expose the proof endpoint yet. The
-            // channel still works under Access admission until the coordinated
-            // release turns the Host gate on.
-            return Ok(());
-        }
-        if !status.is_success() {
-            return Err(AccessError::transport("session proof was rejected"));
-        }
-        Ok(())
+            .map_err(|_| CoreError::AuthenticationRequired)?;
+        Ok(Some(SessionProofKey {
+            session_id: session_id.clone(),
+            proof_key: zeroize::Zeroizing::new(document),
+        }))
     }
 
     /// Read observation authority without extending the watch. Access returns

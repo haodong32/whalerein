@@ -26,6 +26,7 @@
     5385
   ],
   "nonce": "000000000000000000000000",
+  "pre_finish_handshake_hash": "da679401d1f66c2253b1bf4418d19ac19f146c9cc7fe4256339aa558cda3f084",
   "prologue": "whalerein/v1/channel|fixture-host|fixture-device|fixture-channel",
   "request_aad": "whalerein/v1/request|fixture-request|fixture-host|fixture-device|REQUEST_KIND_QUERY||50",
   "request_ciphertext": "89a2b927ce3abc9539f2e40813e38a0ad0463209a4",

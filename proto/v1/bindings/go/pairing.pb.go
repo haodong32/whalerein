@@ -1258,8 +1258,13 @@ type ChannelHello struct {
 	// capability; absent/false keeps older clients that require a watch-scoped
 	// EventPayload untouched.
 	CatalogChangedEvents bool `protobuf:"varint,9,opt,name=catalog_changed_events,json=catalogChangedEvents,proto3" json:"catalog_changed_events,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Optional serialized ScopedAuthority. Managed Cloud sessions carry it here
+	// so the Host stages channel authorization atomically with SIGMA-I message 1
+	// instead of waiting for a separate relay round trip. Absent for standalone
+	// and legacy sessions, which keep the staged authority they already hold.
+	ScopedAuthority []byte `protobuf:"bytes,10,opt,name=scoped_authority,json=scopedAuthority,proto3" json:"scoped_authority,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ChannelHello) Reset() {
@@ -1353,6 +1358,13 @@ func (x *ChannelHello) GetCatalogChangedEvents() bool {
 		return x.CatalogChangedEvents
 	}
 	return false
+}
+
+func (x *ChannelHello) GetScopedAuthority() []byte {
+	if x != nil {
+		return x.ScopedAuthority
+	}
+	return nil
 }
 
 // SIGMA-I payload for handshake message 2 (responder -> initiator).
@@ -1459,6 +1471,56 @@ func (x *ChannelReady) GetRoutingVersion() uint32 {
 	return 0
 }
 
+// SIGMA-I payload for handshake message 3 (initiator -> responder). The
+// encrypted and signed SIGMA-I frame carries it as the message 3 payload.
+type ChannelFinish struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Optional serialized SessionProof. Its signature covers the pre-finish
+	// transcript hash (msg1 || msg2), and it must verify against the
+	// session_proof_public_key of the ScopedAuthority staged with message 1.
+	// Absent means the session carries no App-session proof.
+	SessionProof  []byte `protobuf:"bytes,1,opt,name=session_proof,json=sessionProof,proto3" json:"session_proof,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChannelFinish) Reset() {
+	*x = ChannelFinish{}
+	mi := &file_pairing_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChannelFinish) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChannelFinish) ProtoMessage() {}
+
+func (x *ChannelFinish) ProtoReflect() protoreflect.Message {
+	mi := &file_pairing_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChannelFinish.ProtoReflect.Descriptor instead.
+func (*ChannelFinish) Descriptor() ([]byte, []int) {
+	return file_pairing_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *ChannelFinish) GetSessionProof() []byte {
+	if x != nil {
+		return x.SessionProof
+	}
+	return nil
+}
+
 // SIGMA-I payload for pairing message 1.
 type PairingHello struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -1478,7 +1540,7 @@ type PairingHello struct {
 
 func (x *PairingHello) Reset() {
 	*x = PairingHello{}
-	mi := &file_pairing_proto_msgTypes[14]
+	mi := &file_pairing_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1490,7 +1552,7 @@ func (x *PairingHello) String() string {
 func (*PairingHello) ProtoMessage() {}
 
 func (x *PairingHello) ProtoReflect() protoreflect.Message {
-	mi := &file_pairing_proto_msgTypes[14]
+	mi := &file_pairing_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1503,7 +1565,7 @@ func (x *PairingHello) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingHello.ProtoReflect.Descriptor instead.
 func (*PairingHello) Descriptor() ([]byte, []int) {
-	return file_pairing_proto_rawDescGZIP(), []int{14}
+	return file_pairing_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *PairingHello) GetDeviceId() string {
@@ -1569,7 +1631,7 @@ type PairingHelloReply struct {
 
 func (x *PairingHelloReply) Reset() {
 	*x = PairingHelloReply{}
-	mi := &file_pairing_proto_msgTypes[15]
+	mi := &file_pairing_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1581,7 +1643,7 @@ func (x *PairingHelloReply) String() string {
 func (*PairingHelloReply) ProtoMessage() {}
 
 func (x *PairingHelloReply) ProtoReflect() protoreflect.Message {
-	mi := &file_pairing_proto_msgTypes[15]
+	mi := &file_pairing_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1594,7 +1656,7 @@ func (x *PairingHelloReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingHelloReply.ProtoReflect.Descriptor instead.
 func (*PairingHelloReply) Descriptor() ([]byte, []int) {
-	return file_pairing_proto_rawDescGZIP(), []int{15}
+	return file_pairing_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *PairingHelloReply) GetHostId() string {
@@ -1645,7 +1707,7 @@ type PairingFinish struct {
 
 func (x *PairingFinish) Reset() {
 	*x = PairingFinish{}
-	mi := &file_pairing_proto_msgTypes[16]
+	mi := &file_pairing_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1657,7 +1719,7 @@ func (x *PairingFinish) String() string {
 func (*PairingFinish) ProtoMessage() {}
 
 func (x *PairingFinish) ProtoReflect() protoreflect.Message {
-	mi := &file_pairing_proto_msgTypes[16]
+	mi := &file_pairing_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1670,7 +1732,7 @@ func (x *PairingFinish) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairingFinish.ProtoReflect.Descriptor instead.
 func (*PairingFinish) Descriptor() ([]byte, []int) {
-	return file_pairing_proto_rawDescGZIP(), []int{16}
+	return file_pairing_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *PairingFinish) GetDeviceId() string {
@@ -1718,7 +1780,7 @@ type SelfStatusRequest struct {
 
 func (x *SelfStatusRequest) Reset() {
 	*x = SelfStatusRequest{}
-	mi := &file_pairing_proto_msgTypes[17]
+	mi := &file_pairing_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1730,7 +1792,7 @@ func (x *SelfStatusRequest) String() string {
 func (*SelfStatusRequest) ProtoMessage() {}
 
 func (x *SelfStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pairing_proto_msgTypes[17]
+	mi := &file_pairing_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1743,7 +1805,7 @@ func (x *SelfStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelfStatusRequest.ProtoReflect.Descriptor instead.
 func (*SelfStatusRequest) Descriptor() ([]byte, []int) {
-	return file_pairing_proto_rawDescGZIP(), []int{17}
+	return file_pairing_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SelfStatusRequest) GetGrantId() string {
@@ -1796,7 +1858,7 @@ type SelfStatus struct {
 
 func (x *SelfStatus) Reset() {
 	*x = SelfStatus{}
-	mi := &file_pairing_proto_msgTypes[18]
+	mi := &file_pairing_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1808,7 +1870,7 @@ func (x *SelfStatus) String() string {
 func (*SelfStatus) ProtoMessage() {}
 
 func (x *SelfStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_pairing_proto_msgTypes[18]
+	mi := &file_pairing_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1821,7 +1883,7 @@ func (x *SelfStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelfStatus.ProtoReflect.Descriptor instead.
 func (*SelfStatus) Descriptor() ([]byte, []int) {
-	return file_pairing_proto_rawDescGZIP(), []int{18}
+	return file_pairing_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SelfStatus) GetGrantId() string {
@@ -1991,7 +2053,7 @@ const file_pairing_proto_rawDesc = "" +
 	"\x05nonce\x18\x02 \x01(\fR\x05nonce\x12\x1e\n" +
 	"\n" +
 	"ciphertext\x18\x03 \x01(\fR\n" +
-	"ciphertext\"\x8b\x03\n" +
+	"ciphertext\"\xb6\x03\n" +
 	"\fChannelHello\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12)\n" +
@@ -2001,7 +2063,9 @@ const file_pairing_proto_rawDesc = "" +
 	"\areceive\x18\x06 \x01(\v2\".whalerein.v1.ReceiveAdvertisementR\areceive\x12'\n" +
 	"\x0frouting_version\x18\b \x01(\rR\x0eroutingVersion\x12\x19\n" +
 	"\bgrant_id\x18\a \x01(\tR\agrantId\x124\n" +
-	"\x16catalog_changed_events\x18\t \x01(\bR\x14catalogChangedEvents\"\xd1\x02\n" +
+	"\x16catalog_changed_events\x18\t \x01(\bR\x14catalogChangedEvents\x12)\n" +
+	"\x10scoped_authority\x18\n" +
+	" \x01(\fR\x0fscopedAuthority\"\xd1\x02\n" +
 	"\fChannelReady\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x1b\n" +
 	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12)\n" +
@@ -2011,7 +2075,9 @@ const file_pairing_proto_rawDesc = "" +
 	"host_nonce\x18\x05 \x01(\tR\thostNonce\x12<\n" +
 	"\areceive\x18\x06 \x01(\v2\".whalerein.v1.ReceiveAdvertisementR\areceive\x12\x19\n" +
 	"\bgrant_id\x18\a \x01(\tR\agrantId\x12'\n" +
-	"\x0frouting_version\x18\b \x01(\rR\x0eroutingVersion\"\x86\x02\n" +
+	"\x0frouting_version\x18\b \x01(\rR\x0eroutingVersion\"4\n" +
+	"\rChannelFinish\x12#\n" +
+	"\rsession_proof\x18\x01 \x01(\fR\fsessionProof\"\x86\x02\n" +
 	"\fPairingHello\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12)\n" +
@@ -2059,7 +2125,7 @@ func file_pairing_proto_rawDescGZIP() []byte {
 	return file_pairing_proto_rawDescData
 }
 
-var file_pairing_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_pairing_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_pairing_proto_goTypes = []any{
 	(*PairingInvitationRequest)(nil), // 0: whalerein.v1.PairingInvitationRequest
 	(*PairingInvitation)(nil),        // 1: whalerein.v1.PairingInvitation
@@ -2075,31 +2141,32 @@ var file_pairing_proto_goTypes = []any{
 	(*EncryptedFrame)(nil),           // 11: whalerein.v1.EncryptedFrame
 	(*ChannelHello)(nil),             // 12: whalerein.v1.ChannelHello
 	(*ChannelReady)(nil),             // 13: whalerein.v1.ChannelReady
-	(*PairingHello)(nil),             // 14: whalerein.v1.PairingHello
-	(*PairingHelloReply)(nil),        // 15: whalerein.v1.PairingHelloReply
-	(*PairingFinish)(nil),            // 16: whalerein.v1.PairingFinish
-	(*SelfStatusRequest)(nil),        // 17: whalerein.v1.SelfStatusRequest
-	(*SelfStatus)(nil),               // 18: whalerein.v1.SelfStatus
-	nil,                              // 19: whalerein.v1.RevocationNotice.GrantGenerationsEntry
-	(PairingPhase)(0),                // 20: whalerein.v1.PairingPhase
-	(PairingClaimStatus)(0),          // 21: whalerein.v1.PairingClaimStatus
-	(*ReceiveAdvertisement)(nil),     // 22: whalerein.v1.ReceiveAdvertisement
-	(*CapabilitySet)(nil),            // 23: whalerein.v1.CapabilitySet
+	(*ChannelFinish)(nil),            // 14: whalerein.v1.ChannelFinish
+	(*PairingHello)(nil),             // 15: whalerein.v1.PairingHello
+	(*PairingHelloReply)(nil),        // 16: whalerein.v1.PairingHelloReply
+	(*PairingFinish)(nil),            // 17: whalerein.v1.PairingFinish
+	(*SelfStatusRequest)(nil),        // 18: whalerein.v1.SelfStatusRequest
+	(*SelfStatus)(nil),               // 19: whalerein.v1.SelfStatus
+	nil,                              // 20: whalerein.v1.RevocationNotice.GrantGenerationsEntry
+	(PairingPhase)(0),                // 21: whalerein.v1.PairingPhase
+	(PairingClaimStatus)(0),          // 22: whalerein.v1.PairingClaimStatus
+	(*ReceiveAdvertisement)(nil),     // 23: whalerein.v1.ReceiveAdvertisement
+	(*CapabilitySet)(nil),            // 24: whalerein.v1.CapabilitySet
 }
 var file_pairing_proto_depIdxs = []int32{
-	20, // 0: whalerein.v1.PairingClaimRequest.phase:type_name -> whalerein.v1.PairingPhase
-	20, // 1: whalerein.v1.PairingClaimResponse.phase:type_name -> whalerein.v1.PairingPhase
-	21, // 2: whalerein.v1.PairingClaimResponse.status:type_name -> whalerein.v1.PairingClaimStatus
-	20, // 3: whalerein.v1.PairingClaim.phase:type_name -> whalerein.v1.PairingPhase
-	21, // 4: whalerein.v1.PairingClaimResult.status:type_name -> whalerein.v1.PairingClaimStatus
-	19, // 5: whalerein.v1.RevocationNotice.grant_generations:type_name -> whalerein.v1.RevocationNotice.GrantGenerationsEntry
-	22, // 6: whalerein.v1.HostReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
-	23, // 7: whalerein.v1.ChannelHello.capabilities:type_name -> whalerein.v1.CapabilitySet
-	22, // 8: whalerein.v1.ChannelHello.receive:type_name -> whalerein.v1.ReceiveAdvertisement
-	23, // 9: whalerein.v1.ChannelReady.capabilities:type_name -> whalerein.v1.CapabilitySet
-	22, // 10: whalerein.v1.ChannelReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
-	23, // 11: whalerein.v1.PairingHello.capabilities:type_name -> whalerein.v1.CapabilitySet
-	23, // 12: whalerein.v1.PairingHelloReply.capabilities:type_name -> whalerein.v1.CapabilitySet
+	21, // 0: whalerein.v1.PairingClaimRequest.phase:type_name -> whalerein.v1.PairingPhase
+	21, // 1: whalerein.v1.PairingClaimResponse.phase:type_name -> whalerein.v1.PairingPhase
+	22, // 2: whalerein.v1.PairingClaimResponse.status:type_name -> whalerein.v1.PairingClaimStatus
+	21, // 3: whalerein.v1.PairingClaim.phase:type_name -> whalerein.v1.PairingPhase
+	22, // 4: whalerein.v1.PairingClaimResult.status:type_name -> whalerein.v1.PairingClaimStatus
+	20, // 5: whalerein.v1.RevocationNotice.grant_generations:type_name -> whalerein.v1.RevocationNotice.GrantGenerationsEntry
+	23, // 6: whalerein.v1.HostReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
+	24, // 7: whalerein.v1.ChannelHello.capabilities:type_name -> whalerein.v1.CapabilitySet
+	23, // 8: whalerein.v1.ChannelHello.receive:type_name -> whalerein.v1.ReceiveAdvertisement
+	24, // 9: whalerein.v1.ChannelReady.capabilities:type_name -> whalerein.v1.CapabilitySet
+	23, // 10: whalerein.v1.ChannelReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
+	24, // 11: whalerein.v1.PairingHello.capabilities:type_name -> whalerein.v1.CapabilitySet
+	24, // 12: whalerein.v1.PairingHelloReply.capabilities:type_name -> whalerein.v1.CapabilitySet
 	13, // [13:13] is the sub-list for method output_type
 	13, // [13:13] is the sub-list for method input_type
 	13, // [13:13] is the sub-list for extension type_name
@@ -2120,7 +2187,7 @@ func file_pairing_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pairing_proto_rawDesc), len(file_pairing_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

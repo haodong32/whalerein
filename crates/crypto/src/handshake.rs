@@ -220,6 +220,25 @@ impl AuthenticatedResponder {
         &self.payload
     }
 
+    /// Transcript hash after msg 1 and msg 2 and before msg 3 (`h_msg2`).
+    ///
+    /// This is the pre-finish binding for the App-session proof carried inside
+    /// the encrypted, device-signed msg 3. Signing the proof over this hash
+    /// keeps msg 3 AEAD-encrypted and identity-signed while also binding the
+    /// proof to the exact `msg1 || msg2` transcript: a recorded msg 3, with
+    /// its embedded proof, cannot be replayed into another handshake because
+    /// the responder recomputes the same hash from its own transcript and the
+    /// signature check fails as soon as any earlier byte differs.
+    ///
+    /// It is deliberately distinct from [`EstablishedHandshake::handshake_hash`]
+    /// (`h_final`), which additionally mixes msg 3 and remains the sole input
+    /// for the traffic-key split. The responder exposes the identical value
+    /// through [`Responder::pre_finish_transcript_hash`] and returns it on
+    /// [`EstablishedHandshake::pre_finish_handshake_hash`].
+    pub fn pre_finish_transcript_hash(&self) -> [u8; 32] {
+        self.transcript.0
+    }
+
     pub fn finish(
         mut self,
         pinned_fingerprint: &str,
@@ -234,6 +253,7 @@ impl AuthenticatedResponder {
             return Err(CryptoError::FingerprintMismatch);
         }
         check_payload(payload, IDENTITY_HEADER_LEN + TAG_LEN)?;
+        let pre_finish_handshake_hash = self.transcript.0;
         let signed = authenticated_payload(
             b"whalerein/v1/sig/initiator",
             &self.transcript,
@@ -247,6 +267,7 @@ impl AuthenticatedResponder {
                 keys: self.keys.split(&self.transcript),
                 peer: self.peer.clone(),
                 handshake_hash: self.transcript.0,
+                pre_finish_handshake_hash,
             },
             message,
         ))
@@ -342,11 +363,23 @@ pub struct Responder {
 }
 
 impl Responder {
+    /// Transcript hash after msg 1 and msg 2 and before msg 3 (`h_msg2`).
+    ///
+    /// The responder can hand the pending channel's pre-finish binding to its
+    /// admission layer before calling [`Responder::finish`]. It must match
+    /// [`AuthenticatedResponder::pre_finish_transcript_hash`] for the same
+    /// handshake and is distinct from the post-finish
+    /// [`EstablishedHandshake::handshake_hash`].
+    pub fn pre_finish_transcript_hash(&self) -> [u8; 32] {
+        self.transcript.0
+    }
+
     pub fn finish(
         mut self,
         message: &[u8],
     ) -> Result<(EstablishedHandshake, Zeroizing<Vec<u8>>), CryptoError> {
         check_frame(message, IDENTITY_HEADER_LEN + TAG_LEN)?;
+        let pre_finish_handshake_hash = self.transcript.0;
         let plaintext = open(&self.keys.initiator_key, &self.transcript, message)?;
         let (peer, payload) =
             verify_payload(b"whalerein/v1/sig/initiator", &self.transcript, &plaintext)?;
@@ -356,6 +389,7 @@ impl Responder {
                 keys: self.keys.split(&self.transcript),
                 peer,
                 handshake_hash: self.transcript.0,
+                pre_finish_handshake_hash,
             },
             Zeroizing::new(payload.to_vec()),
         ))
@@ -365,7 +399,17 @@ impl Responder {
 pub struct EstablishedHandshake {
     pub keys: ChannelKeys,
     pub peer: HybridPublicKey,
+    /// `h_final`: transcript hash after msg 3. It is the public channel binding
+    /// and the only transcript input to the traffic-key split.
     pub handshake_hash: [u8; 32],
+    /// `h_msg2`: transcript hash after msg 2 and before msg 3. It is the
+    /// binding a `SessionProof` carried in msg 3 signs over (`msg1 || msg2`),
+    /// so it must never be confused with `handshake_hash`. The initiator sees
+    /// the identical value through
+    /// [`AuthenticatedResponder::pre_finish_transcript_hash`] before sealing
+    /// msg 3, and the responder through
+    /// [`Responder::pre_finish_transcript_hash`] before verifying it.
+    pub pre_finish_handshake_hash: [u8; 32],
 }
 
 impl ZeroizeOnDrop for EstablishedHandshake {}
@@ -531,15 +575,27 @@ pub(crate) mod vectors {
         let fingerprint = host.public_key().fingerprint();
         let (initiator, msg1) = start(&prologue);
         let (responder, msg2) = respond(&prologue, &msg1, &host);
+        let host_pre_finish = responder.pre_finish_transcript_hash();
         let authenticated = initiator.receive(&msg2).unwrap();
         assert_eq!(authenticated.payload(), PAYLOAD2);
         assert_eq!(authenticated.peer().fingerprint(), fingerprint);
+        let client_pre_finish = authenticated.pre_finish_transcript_hash();
+        assert_eq!(client_pre_finish, host_pre_finish);
         let (device_session, msg3) = authenticated
             .finish(&fingerprint, &device, PAYLOAD3)
             .unwrap();
         let (host_session, finish_payload) = responder.finish(&msg3).unwrap();
         assert_eq!(&*finish_payload, PAYLOAD3);
         assert_eq!(device_session.handshake_hash, host_session.handshake_hash);
+        assert_eq!(
+            device_session.pre_finish_handshake_hash,
+            host_session.pre_finish_handshake_hash
+        );
+        assert_eq!(device_session.pre_finish_handshake_hash, client_pre_finish);
+        assert_ne!(
+            device_session.pre_finish_handshake_hash,
+            device_session.handshake_hash
+        );
         assert!(device_session.keys.c2h == host_session.keys.c2h);
         assert!(device_session.keys.h2c == host_session.keys.h2c);
         assert!(device_session.keys.c2h != device_session.keys.h2c);
@@ -605,6 +661,7 @@ pub(crate) mod vectors {
             "msg3": hex::encode(&msg3),
             "msg_sizes": [msg1.len(), msg2.len(), msg3.len()],
             "handshake_hash": hex::encode(device_session.handshake_hash),
+            "pre_finish_handshake_hash": hex::encode(device_session.pre_finish_handshake_hash),
             "request_aad": std::str::from_utf8(&aad).unwrap(),
             "nonce": hex::encode(&frame.nonce),
             "request_ciphertext": hex::encode(&frame.ciphertext),
@@ -767,6 +824,52 @@ pub(crate) mod vectors {
     }
 
     #[test]
+    fn pre_finish_hash_agrees_and_differs_from_the_final_hash() {
+        let prologue = channel_prologue("h", "d", "c");
+        let host = identity(1);
+        let device = identity(2);
+        let pin = host.public_key().fingerprint();
+        let (initiator, msg1) = start(&prologue);
+        let (responder, msg2) = respond(&prologue, &msg1, &host);
+        let host_pre_finish = responder.pre_finish_transcript_hash();
+        let authenticated = initiator.receive(&msg2).unwrap();
+        let client_pre_finish = authenticated.pre_finish_transcript_hash();
+        assert_eq!(client_pre_finish, host_pre_finish);
+
+        let (client_session, msg3) = authenticated.finish(&pin, &device, PAYLOAD3).unwrap();
+        let (host_session, _) = responder.finish(&msg3).unwrap();
+        assert_eq!(client_session.pre_finish_handshake_hash, client_pre_finish);
+        assert_eq!(host_session.pre_finish_handshake_hash, host_pre_finish);
+        assert_eq!(client_session.handshake_hash, host_session.handshake_hash);
+        assert_ne!(
+            client_session.pre_finish_handshake_hash,
+            client_session.handshake_hash
+        );
+
+        // The pre-finish binding covers msg1 and msg2 only: the same
+        // deterministic handshake yields the same value regardless of what
+        // Msg 3 payload is sealed, while the final hash follows the ciphertext.
+        let (other_initiator, other_msg1) = start(&prologue);
+        let (other_responder, other_msg2) = respond(&prologue, &other_msg1, &host);
+        assert_eq!(other_msg2, msg2);
+        let other_authenticated = other_initiator.receive(&other_msg2).unwrap();
+        assert_eq!(
+            other_authenticated.pre_finish_transcript_hash(),
+            client_pre_finish
+        );
+        let (other_session, other_msg3) = other_authenticated
+            .finish(&pin, &device, b"AC-04.other")
+            .unwrap();
+        assert_eq!(other_session.pre_finish_handshake_hash, client_pre_finish);
+        assert_ne!(other_session.handshake_hash, client_session.handshake_hash);
+        let (other_host_session, _) = other_responder.finish(&other_msg3).unwrap();
+        assert_eq!(
+            other_host_session.pre_finish_handshake_hash,
+            host_pre_finish
+        );
+    }
+
+    #[test]
     fn finish_accepts_uppercase_pinned_fingerprint() {
         let prologue = channel_prologue("h", "d", "c");
         let host = identity(1);
@@ -783,6 +886,10 @@ pub(crate) mod vectors {
         assert_eq!(
             client_established.handshake_hash,
             host_established.handshake_hash
+        );
+        assert_eq!(
+            client_established.pre_finish_handshake_hash,
+            host_established.pre_finish_handshake_hash
         );
     }
 }

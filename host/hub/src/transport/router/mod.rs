@@ -39,10 +39,10 @@ use prost::Message as _;
 use sha2::Digest as _;
 use whalerein_crypto::{IncomingHello, Responder, HYBRID_PUBLIC_KEY_LEN};
 use whalerein_proto::{
-    request_payload, response_payload, validate_id, ChannelHello, ChannelReady, EncryptedFrame,
-    ErrorCode, HostRequest, HostResult, IdKind, ListSessions, OnlineStatus, PairingFinish, Ping,
-    Pong, RequestKind, RequestPayload, ResponsePayload, SessionList, SourceAvailability,
-    SourceCatalog, SourceInstance,
+    request_payload, response_payload, validate_id, ChannelFinish, ChannelHello, ChannelReady,
+    EncryptedFrame, ErrorCode, HostRequest, HostResult, IdKind, ListSessions, OnlineStatus,
+    PairingFinish, Ping, Pong, RequestKind, RequestPayload, ResponsePayload, SessionList,
+    SessionProof, SourceAvailability, SourceCatalog, SourceInstance,
 };
 
 use super::access::{AccessError, VerifyOutcome};
@@ -195,6 +195,25 @@ impl Outbox {
     }
 }
 
+/// Identity of the Cloud-signed authority staged for one pending managed
+/// handshake.
+///
+/// The permit itself lives in [`HostRouter::session_authorities`] keyed by App
+/// session, and a renewal may legitimately replace that entry between SIGMA-I
+/// Msg 1 and Msg 3. The pending handshake therefore keeps the exact identity it
+/// authorized with, so Msg 3 verifies the App-session proof against the permit
+/// that arrived with *this* hello instead of whatever happens to be staged when
+/// the finish arrives.
+#[derive(Clone)]
+struct StagedAuthority {
+    session_id: String,
+    authority_id: String,
+    /// Immutable App-session proof key bound by the staged permit.
+    session_proof_public_key: [u8; 32],
+    /// Signed permit expiry, re-checked at Msg 3 instead of trusting `prune()`.
+    expires_at_unix_ms: i64,
+}
+
 struct Pending {
     device: String,
     connection_ref: String,
@@ -206,6 +225,11 @@ struct Pending {
     /// `ChannelHello.catalog_changed_events` captured at hello time and
     /// installed on the channel at finish.
     catalog_changed_events: bool,
+    /// Cloud-signed authority staged by `ChannelHello.scoped_authority` in
+    /// Msg 1. `None` for standalone/legacy sessions, which keep the empty Msg 3
+    /// payload and the pre-existing behavior. When present, Msg 3 must carry a
+    /// matching `SessionProof`.
+    authority: Option<StagedAuthority>,
 }
 
 struct PairingPending {
@@ -1326,6 +1350,76 @@ mod authority_canonical_tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].text.len(), LIVE_DELTA_MAX_BYTES);
         assert!(coalescer.deadline().is_none());
+    }
+}
+
+#[cfg(test)]
+mod session_proof_canonical_tests {
+    use super::session_proof_canonical;
+
+    /// The Host must reproduce the byte-exact canonical text Core signs and
+    /// Access verifies. Core's
+    /// `crates/core/src/access/http/session_proof_tests.rs` pins the same
+    /// string, so a drift on either side fails locally instead of in e2e.
+    #[test]
+    fn session_proof_canonical_matches_the_core_and_access_contract() {
+        let hash = [0u8; 32];
+        assert_eq!(
+            session_proof_canonical(
+                "session-1",
+                "host-1",
+                "device-1",
+                "channel-1",
+                &hash,
+                1_700_000_000_000,
+                1_700_000_030_000,
+            ),
+            "whalerein/v1/session-proof|session-1|host-1|device-1|channel-1|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|1700000000000|1700000030000"
+        );
+    }
+
+    /// Golden signature produced by the independent Core fixture key
+    /// (`crates/core/src/access/http/session_proof_tests.rs`). The Host verifies
+    /// the same bytes with the raw Ed25519 public key embedded in that fixture's
+    /// PKCS#8 document, proving the verifier accepts exactly what Core signs.
+    #[test]
+    fn session_proof_signature_matches_the_core_fixture() {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+
+        // PKCS#8 seed and embedded public key of the Core fixture document.
+        let seed: [u8; 32] = [
+            0x40, 0x55, 0x5f, 0xcf, 0xe1, 0xb6, 0xad, 0x96, 0x44, 0xfc, 0xad, 0xcf, 0x77, 0x46,
+            0x72, 0x10, 0x55, 0xfe, 0x5e, 0x4f, 0xef, 0x56, 0xb5, 0x2a, 0x9b, 0x80, 0x72, 0x69,
+            0xc8, 0x3f, 0xa6, 0x72,
+        ];
+        let public: [u8; 32] = [
+            0x5d, 0x6a, 0x8e, 0xd9, 0x55, 0xd5, 0x05, 0x28, 0xaf, 0x37, 0xd2, 0x87, 0x79, 0x5f,
+            0xeb, 0x17, 0xee, 0x5f, 0x16, 0xdf, 0xc5, 0x80, 0xa7, 0xef, 0xb0, 0xf3, 0xe9, 0x33,
+            0xb1, 0x49, 0x29, 0xcb,
+        ];
+        let signing = SigningKey::from_bytes(&seed);
+        assert_eq!(signing.verifying_key().to_bytes(), public);
+
+        let hash = [0u8; 32];
+        let canonical = session_proof_canonical(
+            "session-1",
+            "host-1",
+            "device-1",
+            "channel-1",
+            &hash,
+            1_700_000_000_000,
+            1_700_000_030_000,
+        );
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode("3OjP2K7k06XZdOnaCjcz9aXeHNw9Dqea41uUOiei_5U5JNvDIf_Biii4leS6l8sef92yEXlam0IOuGMAFzXeBw")
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&public).unwrap();
+        key.verify_strict(
+            canonical.as_bytes(),
+            &Signature::from_bytes(&signature.try_into().unwrap()),
+        )
+        .expect("the Host verifier accepts the Core fixture signature");
     }
 }
 

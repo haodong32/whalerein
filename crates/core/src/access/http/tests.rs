@@ -540,8 +540,18 @@ async fn a_finished_managed_session_is_a_terminal_session_revocation() {
 }
 
 #[tokio::test]
-async fn a_session_proof_is_a_no_op_without_a_stored_proof_key() {
+async fn a_standalone_client_has_no_session_proof_key() {
+    // The in-band `SessionProof` is only signed by a managed Cloud session; a
+    // standalone device token must send an empty message-3 payload instead.
     let client = AccessClient::new(
+        Url::parse("https://example.test").unwrap(),
+        Some("t".into()),
+    )
+    .unwrap();
+    assert!(client.session_proof_key().unwrap().is_none());
+
+    // A managed client without a locally retained proof key cannot sign either.
+    let managed = AccessClient::new(
         Url::parse("https://example.test").unwrap(),
         Some("t".into()),
     )
@@ -550,10 +560,7 @@ async fn a_session_proof_is_a_no_op_without_a_stored_proof_key() {
         "session-1".into(),
         Arc::new(crate::security::MemorySecretStore::new()),
     );
-    client
-        .submit_session_proof("host-1", "device-1", "channel-1", &[0u8; 32])
-        .await
-        .unwrap();
+    assert!(managed.session_proof_key().unwrap().is_none());
 }
 
 /// Read one HTTP request (headers + declared body) from a socket.
