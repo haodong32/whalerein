@@ -525,7 +525,7 @@ struct CloudStandaloneIsolationTests {
 
         let detailPage = try source("Views/StandaloneHostDetailView.swift")
         #expect(detailPage.contains("settings.standaloneHosts.remove"))
-        #expect(detailPage.contains("model.performRemoval()"))
+        #expect(detailPage.contains("model.performRemoval(hostId:"))
 
         let directory = try source("Views/CloudDirectoryView.swift")
         #expect(!directory.contains("onPairSelfHosted"), "Cloud directory must not offer pairing")

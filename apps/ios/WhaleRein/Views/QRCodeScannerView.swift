@@ -12,8 +12,10 @@ import UIKit
 #endif
 
 struct QRCodeScannerView: View {
+    var isPaused: Bool = false
     var onPairingLink: (URL) -> Void
     var onRequestManualEntry: () -> Void
+    var onAuthorizationChange: ((QRCameraAuthorization) -> Void)? = nil
 
     @State private var capture: any QRCodeCapturing
     @State private var authorization: QRCameraAuthorization
@@ -24,14 +26,18 @@ struct QRCodeScannerView: View {
     @MainActor
     init(
         capture: (any QRCodeCapturing)? = nil,
+        isPaused: Bool = false,
         onPairingLink: @escaping (URL) -> Void,
-        onRequestManualEntry: @escaping () -> Void
+        onRequestManualEntry: @escaping () -> Void,
+        onAuthorizationChange: ((QRCameraAuthorization) -> Void)? = nil
     ) {
         let resolved = capture ?? AVCaptureQRCodeScanner()
         _capture = State(initialValue: resolved)
         _authorization = State(initialValue: resolved.authorization)
+        self.isPaused = isPaused
         self.onPairingLink = onPairingLink
         self.onRequestManualEntry = onRequestManualEntry
+        self.onAuthorizationChange = onAuthorizationChange
     }
 
     var body: some View {
@@ -41,10 +47,22 @@ struct QRCodeScannerView: View {
                 scanner
             case .notDetermined:
                 requesting
-            case .denied, .restricted:
-                denied
-            case .unavailable:
-                unavailable
+            case .denied, .restricted, .unavailable:
+                Color.clear
+            }
+        }
+        .onAppear {
+            onAuthorizationChange?(authorization)
+        }
+        .onChange(of: authorization) { _, next in
+            onAuthorizationChange?(next)
+        }
+        .onChange(of: isPaused) { _, paused in
+            if paused {
+                capture.end()
+                isScanning = false
+            } else {
+                beginScanning()
             }
         }
         .onDisappear {
@@ -56,51 +74,64 @@ struct QRCodeScannerView: View {
     private var scanner: some View {
         ZStack {
             CameraPreviewLayerView(layer: capture.previewLayer)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .ignoresSafeArea()
+
+            // Dark translucent scrim with a clean centered cutout aligned to
+            // the exact same y-offset as `ScannerReticle`.
+            ScannerScrimOverlay(cutoutSize: 248, cornerRadius: 24, verticalOffset: -48)
+                .ignoresSafeArea()
+
             ScannerReticle()
-            VStack(spacing: 8) {
+                .frame(width: 248, height: 248)
+                .offset(y: -48)
+
+            VStack(spacing: 6) {
                 Text(L10n.standalonePairingScanTitle.key)
-                    .font(.callout.weight(.semibold))
+                    .font(.headline)
                     .foregroundStyle(.white)
                 Text(L10n.standalonePairingScanHint.key)
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.8))
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.82))
                     .multilineTextAlignment(.center)
             }
-            .padding(16)
-            .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
-            .padding(20)
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            .padding(.horizontal, 32)
+            .frame(maxWidth: 340)
+            .offset(y: 126)
+
             if let invalidPayloadKey {
                 Label {
                     Text(invalidPayloadKey.key)
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
                 }
-                .font(.footnote)
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(.white)
-                .padding(10)
-                .background(.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
-                .padding(16)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.red.opacity(0.9), in: Capsule())
+                .padding(.top, 16)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .accessibilityIdentifier("standalone.scanner.error")
             }
         }
-        .aspectRatio(3.0 / 4.0, contentMode: .fit)
-        .background(Color.black)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .onAppear(perform: beginScanning)
         .accessibilityIdentifier("standalone.scanner")
     }
 
     private var requesting: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             ProgressView()
-            Text(L10n.standalonePairingScanHint.key)
-                .font(.footnote)
+                .controlSize(.large)
+            Text(L10n.standalonePairingScanTitle.key)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
-        .padding(24)
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
             authorization = await capture.requestAuthorization()
             if authorization == .authorized { beginScanning() }
@@ -108,39 +139,13 @@ struct QRCodeScannerView: View {
         .accessibilityIdentifier("standalone.scanner.requesting")
     }
 
-    private var denied: some View {
-        ScannerFallbackCard(
-            title: L10n.standalonePairingCameraDeniedTitle,
-            message: L10n.standalonePairingCameraDeniedBody,
-            identifier: "standalone.scanner.denied",
-            primaryTitle: L10n.standalonePairingOpenSettings,
-            primaryAction: openSettings,
-            secondaryTitle: L10n.standalonePairingUsePaste,
-            secondaryAction: onRequestManualEntry
-        )
-    }
-
-    private var unavailable: some View {
-        ScannerFallbackCard(
-            title: L10n.standalonePairingCameraDeniedTitle,
-            message: L10n.standalonePairingCameraUnavailable,
-            identifier: "standalone.scanner.unavailable",
-            primaryTitle: L10n.standalonePairingUsePaste,
-            primaryAction: onRequestManualEntry,
-            secondaryTitle: nil,
-            secondaryAction: nil
-        )
-    }
-
     private func beginScanning() {
-        guard authorization == .authorized, !isScanning else { return }
+        guard authorization == .authorized, !isPaused, !isScanning else { return }
         isScanning = true
         capture.begin { payload in
-            guard authorization == .authorized else { return }
+            guard authorization == .authorized, !isPaused else { return }
             switch recognizer.accept(payload) {
             case .accepted(let url):
-                capture.end()
-                isScanning = false
                 onPairingLink(url)
             case .invalid(let error):
                 invalidPayloadKey = L10nKey.invitationErrorKey(for: error)
@@ -170,47 +175,120 @@ private struct ScannerFallbackCard: View {
     let secondaryAction: (() -> Void)?
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             Image(systemName: "camera.viewfinder")
-                .font(.system(size: 34, weight: .light))
+                .font(.system(size: 44, weight: .light))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            Text(title.key)
-                .font(.headline)
-                .multilineTextAlignment(.center)
-            Text(message.key)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            VStack(spacing: 6) {
+                Text(title.key)
+                    .font(.title3.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                Text(message.key)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
             VStack(spacing: 10) {
-                Button(primaryTitle.key, action: primaryAction)
-                    .glassButtonStyle(prominent: true)
-                    .controlSize(.large)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityIdentifier("\(identifier).primary")
+                Button(action: primaryAction) {
+                    Text(primaryTitle.key)
+                        .fontWeight(.semibold)
+                }
+                .glassButtonStyle(prominent: true)
+                .accessibilityIdentifier("\(identifier).primary")
                 if let secondaryTitle, let secondaryAction {
-                    Button(secondaryTitle.key, action: secondaryAction)
-                        .glassButtonStyle()
-                        .controlSize(.large)
-                        .frame(maxWidth: .infinity)
-                        .accessibilityIdentifier("\(identifier).secondary")
+                    Button(action: secondaryAction) {
+                        Text(secondaryTitle.key)
+                            .fontWeight(.medium)
+                    }
+                    .glassButtonStyle()
+                    .accessibilityIdentifier("\(identifier).secondary")
                 }
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+        .padding(.horizontal, 32)
+        .frame(maxWidth: 340)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 72)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct ScannerScrimOverlay: View {
+    let cutoutSize: CGFloat
+    let cornerRadius: CGFloat
+    let verticalOffset: CGFloat
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.48)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .frame(width: cutoutSize, height: cutoutSize)
+                .offset(y: verticalOffset)
+                .blendMode(.destinationOut)
+        }
+        .compositingGroup()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
 private struct ScannerReticle: View {
     var body: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(.white.opacity(0.85), style: StrokeStyle(lineWidth: 3, dash: [28, 14]))
-            .padding(48)
+        ScannerCornerBrackets(length: 28, cornerRadius: 20)
+            .stroke(.white, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+            .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
             .accessibilityHidden(true)
+    }
+}
+
+private struct ScannerCornerBrackets: Shape {
+    let length: CGFloat
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let r = min(cornerRadius, length)
+        let l = length
+
+        // Top-left
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + l))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX + r, y: rect.minY),
+            control: CGPoint(x: rect.minX, y: rect.minY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + l, y: rect.minY))
+
+        // Top-right
+        path.move(to: CGPoint(x: rect.maxX - l, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX, y: rect.minY + r),
+            control: CGPoint(x: rect.maxX, y: rect.minY)
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + l))
+
+        // Bottom-right
+        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - l))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - r, y: rect.maxY),
+            control: CGPoint(x: rect.maxX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.maxX - l, y: rect.maxY))
+
+        // Bottom-left
+        path.move(to: CGPoint(x: rect.minX + l, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX, y: rect.maxY - r),
+            control: CGPoint(x: rect.minX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - l))
+
+        return path
     }
 }
 

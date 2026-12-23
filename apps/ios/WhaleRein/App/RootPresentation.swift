@@ -40,12 +40,14 @@ final class RootPresentation {
 
     /// Drop every root-owned surface that belongs to the identity being torn
     /// down, including sheets, the fork banner and the fork failure alert.
-    func dismissOwnedSheets() {
+    func dismissOwnedSheets(preservingStandalonePairing: Bool = false) {
         management = nil
         showsCreate = false
         createHostId = nil
         forkingSessionId = nil
         forkFailure = nil
-        dismissStandalonePairing()
+        if !preservingStandalonePairing {
+            dismissStandalonePairing()
+        }
     }
 }

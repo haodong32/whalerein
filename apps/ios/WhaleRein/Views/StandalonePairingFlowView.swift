@@ -5,6 +5,9 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct StandalonePairingFlowView: View {
     let model: StandalonePairingFlowModel
@@ -19,23 +22,77 @@ struct StandalonePairingFlowView: View {
     @State private var isImportingCA = false
     @State private var showsPEMField = false
     @State private var pemText = ""
+    @State private var cameraAuthorization: QRCameraAuthorization
+
+    @MainActor
+    init(
+        model: StandalonePairingFlowModel,
+        capture: (any QRCodeCapturing)? = nil,
+        hasClipboardStrings: @escaping () -> Bool = { PlatformPasteboard.hasStrings },
+        onCancel: @escaping () -> Void
+    ) {
+        self.model = model
+        self.capture = capture
+        self.hasClipboardStrings = hasClipboardStrings
+        self.onCancel = onCancel
+        _cameraAuthorization = State(
+            initialValue: (capture ?? AVCaptureQRCodeScanner()).authorization
+        )
+    }
+
+    private var isLiveCamera: Bool {
+        cameraAuthorization == .authorized
+    }
 
     var body: some View {
         NavigationStack {
             content
-                .navigationTitle(L10n.standalonePairingTitle.string)
+                .navigationTitle(isLiveCamera && model.prompt == nil && !model.isCompleted ? "" : L10n.standalonePairingTitle.string)
                 .inlineNavigationTitle()
                 .toolbar {
-                    // The fingerprint page renders its own Cancel; the scanner and
-                    // its drawers use this Back control.
-                    if model.prompt == nil {
+                    if model.prompt == nil && !model.isCompleted {
                         ToolbarItem(placement: .cancellationAction) {
                             Button(action: onCancel) {
                                 Label(L10n.standalonePairingBack.key, systemImage: "chevron.left")
                             }
                             .accessibilityIdentifier("standalone.back")
                         }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Menu {
+                                Button {
+                                    model.showDrawer(.ca)
+                                } label: {
+                                    Label(
+                                        L10n.standalonePairingCADrawerTitle.key,
+                                        systemImage: model.hasCA ? "checkmark.shield.fill" : "checkmark.shield"
+                                    )
+                                }
+                                .accessibilityIdentifier("standalone.menu.ca")
+                            } label: {
+                                Image(systemName: model.hasCA ? "checkmark.shield.fill" : "ellipsis.circle")
+                            }
+                            .accessibilityLabel(Text(L10n.standalonePairingActionCA.key))
+                            .accessibilityIdentifier("standalone.actionBar.ca")
+                        }
                     }
+                }
+                .sheet(item: Binding(
+                    get: { model.drawer },
+                    set: { model.drawer = $0 }
+                )) { drawer in
+                    NavigationStack {
+                        sheetContent(for: drawer)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button(L10n.commonClose.key) {
+                                        model.hideDrawer()
+                                    }
+                                    .accessibilityIdentifier("standalone.drawer.close")
+                                }
+                            }
+                    }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
                 }
                 .fileImporter(
                     isPresented: $isImportingCA,
@@ -53,7 +110,9 @@ struct StandalonePairingFlowView: View {
     @ViewBuilder
     private var content: some View {
         if model.isCompleted {
-            completed
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("standalone.completed")
         } else if model.prompt != nil {
             PairingConfirmationView(
                 pairing: model.pairing,
@@ -70,29 +129,150 @@ struct StandalonePairingFlowView: View {
     // MARK: - Scanner
 
     private var scannerFlow: some View {
-        ScrollView {
-            VStack(spacing: 14) {
+        ZStack(alignment: .bottom) {
+            if isLiveCamera || cameraAuthorization == .notDetermined {
                 QRCodeScannerView(
                     capture: capture,
+                    isPaused: model.isBusy || model.prompt != nil || model.isCompleted || model.drawer != nil,
                     onPairingLink: { url in Task { await model.handleOpenURL(url) } },
-                    onRequestManualEntry: { model.showDrawer(.link) }
+                    onRequestManualEntry: { model.showDrawer(.link) },
+                    onAuthorizationChange: { cameraAuthorization = $0 }
                 )
-                if model.isClipboardPillVisible {
-                    StandalonePairingClipboardPill {
-                        Task { await model.useClipboard(PlatformPasteboard.string) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                directLinkEntryFlow
+            }
+
+            // Over the live camera, show only one compact dark-glass action
+            // (clipboard quick-use or Paste link) — never a two-button strip.
+            if isLiveCamera {
+                VStack(spacing: 12) {
+                    notices
+                    if model.isClipboardPillVisible {
+                        StandalonePairingClipboardPill {
+                            Task { await model.useClipboard(PlatformPasteboard.string) }
+                        }
+                    }
+                    Button {
+                        model.showDrawer(.link)
+                    } label: {
+                        Label(L10n.standalonePairingActionPaste.key, systemImage: "link")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlass(in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("standalone.actionBar.link")
+                }
+                .environment(\.colorScheme, .dark)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 28)
+                .frame(maxWidth: 440)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Direct link-entry screen used when the camera is unavailable or denied:
+    /// skips the empty fallback card + drawer indirection so the user can paste
+    /// and continue in one step.
+    private var directLinkEntryFlow: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.standalonePairingLinkDrawerTitle.key)
+                            .font(.title2.bold())
+                        Text(
+                            (cameraAuthorization == .denied || cameraAuthorization == .restricted
+                                ? L10n.standalonePairingCameraDeniedBody
+                                : L10n.standalonePairingCameraUnavailable).key
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 8)
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            L10n.standalonePairingLinkDrawerField.key,
+                            text: Binding(
+                                get: { model.invitationText },
+                                set: { model.updateInvitation($0) }
+                            )
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .onSubmit { Task { await model.submit() } }
+                        .accessibilityIdentifier("standalone.linkField")
+
+                        Button(L10n.invitationPaste.key) {
+                            model.updateInvitation(PlatformPasteboard.string ?? "")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.tint)
+                        .disabled(model.isBusy)
+                        .accessibilityIdentifier("standalone.paste")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    if model.isClipboardPillVisible {
+                        StandalonePairingClipboardPill {
+                            Task { await model.useClipboard(PlatformPasteboard.string) }
+                        }
+                    }
+
+                    notices
+
+                    if cameraAuthorization == .denied || cameraAuthorization == .restricted {
+                        Button {
+                            #if canImport(UIKit)
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                            #endif
+                        } label: {
+                            Label(L10n.standalonePairingOpenSettings.key, systemImage: "camera")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.tint)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
+                        .accessibilityIdentifier("standalone.scanner.denied.primary")
                     }
                 }
-                notices
-                drawers
+                .padding(24)
+                .frame(maxWidth: 520, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .padding(16)
-            .frame(maxWidth: 560)
-            .frame(maxWidth: .infinity)
+            .scrollDismissesKeyboard(.interactively)
+
+            Button {
+                Task { await model.submit() }
+            } label: {
+                Text(L10n.standalonePairingContinue.key)
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+            }
+            .glassButtonStyle(prominent: true, controlSize: .large)
+            .disabled(model.isBusy || model.invitationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
+            .frame(maxWidth: 440)
+            .accessibilityIdentifier("standalone.continue")
         }
-        .scrollDismissesKeyboard(.interactively)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            StandalonePairingActionBar(selected: model.drawer) { model.toggleDrawer($0) }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .accessibilityIdentifier(
+            cameraAuthorization == .denied || cameraAuthorization == .restricted
+                ? "standalone.scanner.denied"
+                : "standalone.scanner.unavailable"
+        )
     }
 
     // MARK: - Failure and warning notices
@@ -166,11 +346,12 @@ struct StandalonePairingFlowView: View {
         )
     }
 
-    // MARK: - Drawers
+    // MARK: - Sheets
 
     @ViewBuilder
-    private var drawers: some View {
-        if model.drawer == .link {
+    private func sheetContent(for drawer: StandalonePairingDrawer) -> some View {
+        switch drawer {
+        case .link:
             StandalonePairingLinkDrawer(
                 text: Binding(
                     get: { model.invitationText },
@@ -181,7 +362,7 @@ struct StandalonePairingFlowView: View {
                 onPaste: { model.updateInvitation(PlatformPasteboard.string ?? "") },
                 onClose: { model.hideDrawer() }
             )
-        } else if model.drawer == .ca {
+        case .ca:
             StandalonePairingCADrawer(
                 statusKey: model.caStatusKey,
                 hasCA: model.hasCA,
@@ -199,28 +380,6 @@ struct StandalonePairingFlowView: View {
                 onClose: { model.hideDrawer() }
             )
         }
-    }
-
-    // MARK: - Completed
-
-    private var completed: some View {
-        VStack(spacing: 14) {
-            // A static symbol (not a spinner) keeps the completed page stable in
-            // golden snapshots and still reads as "done".
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(.tint)
-                .accessibilityHidden(true)
-            Text(L10n.standalonePairingCompleted.key)
-                .font(.headline)
-            Text(L10n.standalonePairingCompletedBody.key)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("standalone.completed")
     }
 
     // MARK: - Helpers

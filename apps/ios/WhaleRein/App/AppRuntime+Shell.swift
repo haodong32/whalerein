@@ -720,6 +720,14 @@ extension AppRuntime {
             applyCoreAccess(access)
         }
         guard !isAccessBlocked else { return }
+        refreshPairedState()
+        if !isPaired {
+            closeConversation()
+            if router.presented == .settings {
+                router.dismiss()
+            }
+            return
+        }
         // Ownership: bootstrap owns the first Host and session load for an
         // activation. The list can refresh the Host list here, but it must not
         // start a competing session load while bootstrap is still running.
@@ -753,6 +761,14 @@ extension AppRuntime {
             applyCoreAccess(access)
         }
         guard !isAccessBlocked else { return }
+        refreshPairedState()
+        if !isPaired {
+            closeConversation()
+            if router.presented == .settings {
+                router.dismiss()
+            }
+            return
+        }
         rootState = Self.rootStateAfterHostSwitch(
             current: rootState,
             conversationOpen: conversation != nil,
@@ -1590,12 +1606,14 @@ extension AppRuntime {
         clearIdentityScopedFiles()
     }
 
-    private func clearActivationScopedPresentation() {
+    private func clearActivationScopedPresentation(preservingStandaloneFlow: Bool = false) {
         notice = nil
         // Root-owned sheets carry identity-scoped data and disappear with the
         // activation that opened them.
-        presentation.dismissOwnedSheets()
-        standalonePairingRootError = nil
+        presentation.dismissOwnedSheets(preservingStandalonePairing: preservingStandaloneFlow)
+        if !preservingStandaloneFlow {
+            standalonePairingRootError = nil
+        }
         standaloneSwitchError = nil
         pendingDeepLink = nil
     }
@@ -1646,7 +1664,7 @@ extension AppRuntime {
         activationGeneration &+= 1
         lifecycleEpoch &+= 1
         let generation = activationGeneration
-        clearActivationScopedPresentation()
+        clearActivationScopedPresentation(preservingStandaloneFlow: preservingStandaloneFlow)
         bridge = newBridge
         bootstrapError = nil
         activeInstance = target

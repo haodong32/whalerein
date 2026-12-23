@@ -32,7 +32,7 @@ struct PairingConfirmationView: View {
                     insecureHTTPWarning(origin: preflight.accessOrigin)
                 }
 
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     if let origin = preflight?.accessOrigin {
                         labeledValue(L10n.standalonePairingServerOriginLabel, value: origin)
                             .accessibilityIdentifier("pairing.serverOrigin")
@@ -48,27 +48,10 @@ struct PairingConfirmationView: View {
                             .textSelection(.enabled)
                             .accessibilityIdentifier("pairing.fingerprint")
                     }
-                    if let preflight, preflight.isLocalNetwork {
-                        Label(L10n.standalonePairingLocalNetworkHint.key, systemImage: "wifi")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("pairing.localNetwork")
-                    }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(L10n.pairingExpiryNote.key, systemImage: "clock")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("pairing.expiryNote")
-                    Label(L10n.pairingLostResultNote.key, systemImage: "arrow.uturn.backward")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("pairing.lostResultNote")
-                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 if let errorKey = pairing.errorKey {
                     Text(errorKey.key)
@@ -91,42 +74,51 @@ struct PairingConfirmationView: View {
                             Task { await pairing.confirm() }
                         }
                     } label: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Spacer()
                             if pairing.isBusy {
                                 ProgressView().controlSize(.small)
                             }
-                            Text(pairing.isBusy ? L10nKey.pairingOwnerApproval.key : L10n.pairingConfirm.key)
+                            Text(L10n.pairingConfirm.key)
                                 .fontWeight(.semibold)
+                                .lineLimit(1)
                             Spacer()
                         }
                     }
-                    .glassButtonStyle(prominent: true)
-                    .controlSize(.large)
+                    .glassButtonStyle(prominent: true, controlSize: .large)
                     .disabled(pairing.isBusy)
                     .accessibilityIdentifier("pairing.confirm")
 
-                    Button(role: .destructive) {
-                        if let onDecline {
-                            onDecline()
-                        } else {
-                            Task { await pairing.decline() }
-                        }
-                    } label: {
-                        Text(L10n.pairingDecline.key)
-                            .frame(maxWidth: .infinity)
+                    if pairing.isBusy {
+                        Text(L10nKey.pairingOwnerApproval.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .glassButtonStyle()
-                    .controlSize(.large)
-                    .disabled(pairing.isBusy)
-                    .accessibilityIdentifier("pairing.decline")
+
+                    if onCancel == nil {
+                        Button(role: .destructive) {
+                            if let onDecline {
+                                onDecline()
+                            } else {
+                                Task { await pairing.decline() }
+                            }
+                        } label: {
+                            Text(L10n.pairingDecline.key)
+                                .fontWeight(.medium)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .glassButtonStyle(controlSize: .large)
+                        .disabled(pairing.isBusy)
+                        .accessibilityIdentifier("pairing.decline")
+                    }
                 }
             }
             .padding(24)
             .frame(maxWidth: 560, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle(L10n.pairingTitle.string)
+        .navigationTitle("")
         .inlineNavigationTitle()
         .toolbar {
             if let onCancel {
@@ -141,26 +133,12 @@ struct PairingConfirmationView: View {
     /// The warning pairs colour with an icon and explicit text so it survives
     /// colour-blind rendering and the status is never conveyed by colour alone.
     private func insecureHTTPWarning(origin: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(L10n.standalonePairingInsecureHttpTitle.key)
-                    .font(.subheadline.weight(.semibold))
-            } icon: {
-                Image(systemName: "exclamationmark.triangle.fill")
-            }
-            .foregroundStyle(.orange)
-            Text(String(format: L10n.standalonePairingInsecureHttpBody.string, origin))
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.orange.opacity(0.5), lineWidth: 1)
+        StandalonePairingNoticeCard(
+            title: .standalonePairingInsecureHttpTitle,
+            message: String(format: L10n.standalonePairingInsecureHttpBody.string, origin),
+            tone: .warning,
+            identifier: "pairing.insecureHttpWarning"
         )
-        .accessibilityIdentifier("pairing.insecureHttpWarning")
     }
 
     /// Directory display metadata is advisory decoration. When Access did not

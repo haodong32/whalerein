@@ -69,35 +69,47 @@ struct SettingsView: View {
 
     // MARK: - Account
 
+    @ViewBuilder
     private var accountSection: some View {
-        Section(L10n.settingsAccountGroup.key) {
-            if cloud != nil {
-                LabeledContent(L10n.settingsStatusAccount.key) {
-                    Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
-                        .foregroundStyle(accountEmail == nil ? .secondary : .primary)
-                        .accessibilityIdentifier("settings.cloudAccount")
-                }
+        if isStandalone {
+            Section {
+                accountSectionRows
             }
-            NavigationLink {
-                SettingsServiceView(serviceSelection: serviceSelection)
-            } label: {
-                LabeledContent(L10n.settingsServiceModeRow.key) {
-                    Text(serviceSelection.activeLabel)
-                        .foregroundStyle(.secondary)
-                }
+        } else {
+            Section(L10n.settingsAccountGroup.key) {
+                accountSectionRows
             }
-            .accessibilityIdentifier("settings.serviceMode")
-            if let statusError = account?.statusError {
-                Text(L10nKey.errorKey(for: statusError).key)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("settings.account.statusError")
+        }
+    }
+
+    @ViewBuilder
+    private var accountSectionRows: some View {
+        if cloud != nil {
+            LabeledContent(L10n.settingsStatusAccount.key) {
+                Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
+                    .foregroundStyle(accountEmail == nil ? .secondary : .primary)
+                    .accessibilityIdentifier("settings.cloudAccount")
             }
-            if cloud?.logoutPending == true {
-                Text(L10n.cloudSignOutPending.key)
-                    .font(.footnote)
+        }
+        NavigationLink {
+            SettingsServiceView(serviceSelection: serviceSelection)
+        } label: {
+            LabeledContent(L10n.settingsServiceModeRow.key) {
+                Text(serviceSelection.activeLabel)
                     .foregroundStyle(.secondary)
             }
+        }
+        .accessibilityIdentifier("settings.serviceMode")
+        if let statusError = account?.statusError {
+            Text(L10nKey.errorKey(for: statusError).key)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .accessibilityIdentifier("settings.account.statusError")
+        }
+        if cloud?.logoutPending == true {
+            Text(L10n.cloudSignOutPending.key)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -165,7 +177,12 @@ struct SettingsView: View {
                         }
                     )
                 } label: {
-                    Label(L10n.settingsStandaloneHostsTitle.key, systemImage: "server.rack")
+                    HStack(spacing: 10) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(.tint)
+                        Text(L10n.settingsStandaloneHostsTitle.key)
+                            .foregroundStyle(.primary)
+                    }
                 }
                 .accessibilityIdentifier("settings.addHost")
             }

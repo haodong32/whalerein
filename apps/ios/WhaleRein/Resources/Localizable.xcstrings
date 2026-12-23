@@ -381,13 +381,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Self-signed CA"
+            "value" : "Certificate"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自签 CA 证书"
+            "value" : "证书"
           }
         }
       }
@@ -404,7 +404,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "手动粘贴链接"
+            "value" : "粘贴链接"
           }
         }
       }
@@ -415,13 +415,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A certificate is configured for this self-hosted server."
+            "value" : "Configured"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已为自建服务器配置证书。"
+            "value" : "已配置"
           }
         }
       }
@@ -432,13 +432,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Self-signed CA certificate (optional)"
+            "value" : "Custom CA"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自签 CA 证书（可选）"
+            "value" : "自签证书"
           }
         }
       }
@@ -449,13 +449,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Import PEM file"
+            "value" : "Import file"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "导入 PEM 文件"
+            "value" : "导入文件"
           }
         }
       }
@@ -466,13 +466,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No certificate imported."
+            "value" : "Not configured"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未导入证书。"
+            "value" : "未配置"
           }
         }
       }
@@ -483,13 +483,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Only needed when the server uses a self-signed certificate. Public HTTPS through Caddy or Tailscale needs no import."
+            "value" : "Only needed for self-signed HTTPS."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅在服务器使用自签证书时需要。通过 Caddy 或 Tailscale 提供的公网 HTTPS 无需导入。"
+            "value" : "仅自签 HTTPS 需要导入。"
           }
         }
       }
@@ -500,13 +500,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Paste PEM text"
+            "value" : "Paste PEM"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "粘贴 PEM 文本"
+            "value" : "粘贴文本"
           }
         }
       }
@@ -551,13 +551,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow camera access in Settings, or paste the invitation link copied from the Hub instead."
+            "value" : "Enable camera in Settings, or paste a link."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可在系统设置中开启相机权限，或改为粘贴 Hub 复制的邀请链接。"
+            "value" : "在系统设置中开启相机，或直接粘贴链接。"
           }
         }
       }
@@ -568,13 +568,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Camera access is off"
+            "value" : "Camera unavailable"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相机权限未开启"
+            "value" : "无法使用相机"
           }
         }
       }
@@ -585,13 +585,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Camera scanning is not available on this device. Paste the invitation link instead."
+            "value" : "Paste a pairing link instead."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此设备无法使用相机扫码，请改为粘贴邀请链接。"
+            "value" : "请直接粘贴配对链接。"
           }
         }
       }
@@ -619,13 +619,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pairing link in clipboard"
+            "value" : "Link in clipboard"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "剪贴板中有配对链接"
+            "value" : "剪贴板有链接"
           }
         }
       }
@@ -642,7 +642,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "一键使用"
+            "value" : "使用"
           }
         }
       }
@@ -670,7 +670,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Paired successfully"
+            "value" : "Paired"
           }
         },
         "zh-Hans" : {
@@ -687,13 +687,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This computer is now available in your session list."
+            "value" : "Ready in your session list."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台电脑已加入会话列表。"
+            "value" : "已添加到会话列表。"
           }
         }
       }
@@ -738,13 +738,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The server %@ does not use HTTPS. Session content stays end-to-end encrypted, but the invitation token and device credentials are not protected in transit. Continue only on a trusted network or VPN."
+            "value" : "%@ is not using HTTPS. Messages stay encrypted, but tokens travel in plain text. Use only on a trusted network or VPN."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "目标服务器 %@ 未启用 HTTPS。会话正文仍受端到端加密保护，但注册码与设备凭据在传输层未加密，请仅在可信内网或 VPN 隧道内使用。"
+            "value" : "%@ 未启用 HTTPS。消息正文仍加密，但凭据明文传输，请仅在可信内网或 VPN 使用。"
           }
         }
       }
@@ -755,13 +755,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unencrypted HTTP connection"
+            "value" : "Unencrypted HTTP"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当前使用未加密 HTTP 连接"
+            "value" : "未加密 HTTP"
           }
         }
       }
@@ -789,13 +789,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Paste invitation link"
+            "value" : "Pairing link"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "输入或粘贴邀请链接"
+            "value" : "配对链接"
           }
         }
       }
@@ -874,13 +874,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Point the camera at the QR code shown in WhaleRein Hub on your desktop."
+            "value" : "Shown in WhaleRein Hub on your Mac or PC."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将相机对准桌面 WhaleRein Hub 显示的二维码。"
+            "value" : "扫描桌面端 WhaleRein Hub 的二维码"
           }
         }
       }
@@ -891,13 +891,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Scan the pairing QR code"
+            "value" : "Scan QR code"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "扫描配对二维码"
+            "value" : "扫描二维码"
           }
         }
       }
@@ -976,13 +976,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect a self-hosted computer"
+            "value" : "Self-hosted"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "连接自建服务器"
+            "value" : "自建服务器"
           }
         }
       }
@@ -993,13 +993,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Paste link instead"
+            "value" : "Paste link"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "改用粘贴链接"
+            "value" : "粘贴链接"
           }
         }
       }
@@ -5486,13 +5486,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Paste invitation"
+            "value" : "Paste"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "粘贴邀请"
+            "value" : "粘贴"
           }
         }
       }

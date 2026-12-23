@@ -107,6 +107,7 @@ extension AppRuntime {
             }
             instanceId = target.id
             isTemporary = true
+            let startEpoch = lifecycleEpoch
             do {
                 // Core's prepare materializes `instances/<id>/instance.toml`
                 // without changing the persisted active instance.
@@ -115,6 +116,10 @@ extension AppRuntime {
                 bridge = try await environment.makeBridge(for: prepared)
             } catch {
                 return error.appErrorCode
+            }
+            guard !isRevoked, lifecycleEpoch == startEpoch, standaloneFlowSession == nil else {
+                bridge.stopHostMonitor()
+                return .cancelled
             }
         }
 

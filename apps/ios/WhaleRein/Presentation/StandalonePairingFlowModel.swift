@@ -16,9 +16,11 @@ enum StandalonePairingOutcome: Equatable, Sendable {
     case failed(AppErrorCode)
 }
 
-enum StandalonePairingDrawer: String, Equatable, Sendable, CaseIterable {
+enum StandalonePairingDrawer: String, Equatable, Sendable, CaseIterable, Identifiable {
     case link
     case ca
+
+    var id: String { rawValue }
 }
 
 /// Intents the flow needs from the shell. The runtime owns the temporary bridge,
@@ -187,6 +189,7 @@ final class StandalonePairingFlowModel {
     func importCA(pem: String) async {
         let trimmed = pem.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isCAWorking else { return }
+        let shouldAutoRetry = failureCode == .tlsUntrusted && lastInvitation != nil
         isCAWorking = true
         flowErrorKey = nil
         let code = await actions.importCA(trimmed)
@@ -200,6 +203,9 @@ final class StandalonePairingFlowModel {
             failureCode = nil
         }
         drawer = nil
+        if shouldAutoRetry {
+            await retry()
+        }
     }
 
     func removeCA() async {
@@ -220,11 +226,15 @@ final class StandalonePairingFlowModel {
     /// A CA import/removal rewrites the instance config, and Core reads trust at
     /// open time, so the runtime rebuilds the bridge and hands it back here.
     func replaceBridge(_ bridge: AppStateBridge, hasCA: Bool) {
+        let preservedLink = lastInvitation ?? pairing.invitationText
         self.bridge = bridge
         self.hasCA = hasCA
         preflight = nil
         failureCode = nil
         let pairing = PairingModel(bridge: bridge)
+        if !preservedLink.isEmpty {
+            pairing.updateInvitation(preservedLink)
+        }
         pairing.onAccessLoss = actions.onAccessLoss
         pairing.onPaired = completionHandler()
         self.pairing = pairing

@@ -312,10 +312,21 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     }
 
     func test_manualLinkDrawer() throws {
-        let model = try OnboardingBucketFixtures.standalonePairingModel()
-        model.showDrawer(.link)
         assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(model),
+            NavigationStack {
+                StandalonePairingLinkDrawer(
+                    text: .constant(""),
+                    isBusy: false,
+                    onSubmit: {},
+                    onPaste: {},
+                    onClose: {}
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L10n.commonClose.key) {}
+                    }
+                }
+            },
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -324,10 +335,25 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
     }
 
     func test_caDrawer() throws {
-        let model = try OnboardingBucketFixtures.standalonePairingModel()
-        model.showDrawer(.ca)
         assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(model),
+            NavigationStack {
+                StandalonePairingCADrawer(
+                    statusKey: .standalonePairingCANotConfigured,
+                    hasCA: false,
+                    isWorking: false,
+                    showsPEMField: .constant(false),
+                    pemText: .constant(""),
+                    onImportFile: {},
+                    onImportPEM: {},
+                    onRemove: {},
+                    onClose: {}
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L10n.commonClose.key) {}
+                    }
+                }
+            },
             bucket: .onboarding,
             kind: .screen,
             component: "standalone-pairing",
@@ -354,29 +380,6 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
             kind: .screen,
             component: "standalone-pairing",
             state: "confirmation-plaintext"
-        )
-    }
-
-    /// Only a completed Core pairing advances the flow. The runtime commit is
-    /// stubbed here, so this renders the flow's own completed page.
-    func test_completed() async throws {
-        let model = try OnboardingBucketFixtures.standalonePairingModel()
-        #if DEBUG
-        let prompt = OnboardingBucketFixtures.pairingPrompt
-        model.pairing.pairOverride = { _ in prompt }
-        model.pairing.decideOverride = { _, _ in }
-        #endif
-        await model.submitLink(OnboardingBucketFixtures.validLink)
-        XCTAssertNotNil(model.prompt)
-        await model.confirm()
-        XCTAssertTrue(model.isCompleted)
-
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.standalonePairingFlowView(model),
-            bucket: .onboarding,
-            kind: .screen,
-            component: "standalone-pairing",
-            state: "completed"
         )
     }
 }

@@ -78,8 +78,10 @@ final class StandaloneHostsModel {
 
     /// Confirmed removal. Returns true when Core accepted it so the detail page
     /// can pop back to the list.
-    func performRemoval() async -> Bool {
-        guard let hostId = pendingRemovalHostId, let bridge, !isWorking else { return false }
+    func performRemoval(hostId explicitHostId: String? = nil) async -> Bool {
+        guard let hostId = explicitHostId ?? pendingRemovalHostId, let bridge, !isWorking else {
+            return false
+        }
         isWorking = true
         errorKey = nil
         defer {

@@ -161,8 +161,14 @@ final class AVCaptureQRCodeScanner: QRCodeCapturing {
             output.metadataObjectTypes = [.qr]
             session.startRunning()
             Task { @MainActor [weak self] in
-                self?.session = session
-                self?.output = output
+                guard let self, self.layer === layer else {
+                    self?.sessionQueue.async {
+                        if session.isRunning { session.stopRunning() }
+                    }
+                    return
+                }
+                self.session = session
+                self.output = output
                 layer.session = session
             }
         }

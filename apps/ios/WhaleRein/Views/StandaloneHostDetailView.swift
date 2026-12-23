@@ -78,8 +78,9 @@ struct StandaloneHostDetailView: View {
                 model.cancelRemoval()
             }
             Button(L10n.settingsStandaloneHostsRemove.key, role: .destructive) {
+                let targetHostId = host.hostId
                 Task {
-                    if await model.performRemoval() {
+                    if await model.performRemoval(hostId: targetHostId) {
                         dismiss()
                     }
                 }
