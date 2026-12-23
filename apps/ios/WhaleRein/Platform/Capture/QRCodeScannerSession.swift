@@ -8,6 +8,7 @@
 
 import AVFoundation
 import Foundation
+import QuartzCore
 
 enum QRCameraAuthorization: Equatable, Sendable {
     case notDetermined
@@ -82,7 +83,13 @@ struct QRPayloadRecognizer: Equatable, Sendable {
 protocol QRCodeCapturing: AnyObject {
     var authorization: QRCameraAuthorization { get }
     /// Preview layer for the live viewfinder, if the capture session is ready.
-    var previewLayer: AVCaptureVideoPreviewLayer? { get }
+    ///
+    /// Typed `CALayer` rather than `AVCaptureVideoPreviewLayer` so a fake
+    /// capture can host a stand-in frame (the Simulator has no camera). That is
+    /// presentation-neutral for the production scanner: the view hosts any
+    /// layer, and the AVFoundation subclass configures its own fill mode when
+    /// it creates the layer.
+    var previewLayer: CALayer? { get }
     func requestAuthorization() async -> QRCameraAuthorization
     func begin(onPayload: @escaping @MainActor (String) -> Void)
     func end()
@@ -107,7 +114,7 @@ final class AVCaptureQRCodeScanner: QRCodeCapturing {
         return QRCameraAuthorization(AVCaptureDevice.authorizationStatus(for: .video))
     }
 
-    var previewLayer: AVCaptureVideoPreviewLayer? { layer }
+    var previewLayer: CALayer? { layer }
 
     func requestAuthorization() async -> QRCameraAuthorization {
         guard Self.hasCameraDevice else { return .unavailable }
@@ -131,6 +138,10 @@ final class AVCaptureQRCodeScanner: QRCodeCapturing {
         let delegate = MetadataDelegate(onPayload: onPayload)
         self.delegate = delegate
         let layer = AVCaptureVideoPreviewLayer()
+        // The viewfinder should fill the rounded frame. Set here because the
+        // scanner view hosts a plain `CALayer` and must not downcast (the
+        // architecture gate forbids `as?` in views).
+        layer.videoGravity = .resizeAspectFill
         self.layer = layer
         sessionQueue.async { [weak self] in
             guard let self else { return }

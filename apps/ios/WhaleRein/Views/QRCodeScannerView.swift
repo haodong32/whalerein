@@ -215,7 +215,7 @@ private struct ScannerReticle: View {
 }
 
 private struct CameraPreviewLayerView: UIViewRepresentable {
-    let layer: AVCaptureVideoPreviewLayer?
+    let layer: CALayer?
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
@@ -230,9 +230,9 @@ private struct CameraPreviewLayerView: UIViewRepresentable {
 }
 
 private final class PreviewContainerView: UIView {
-    private weak var preview: AVCaptureVideoPreviewLayer?
+    private weak var preview: CALayer?
 
-    func attach(_ layer: AVCaptureVideoPreviewLayer?) {
+    func attach(_ layer: CALayer?) {
         guard preview !== layer else {
             preview?.frame = bounds
             return
@@ -240,7 +240,6 @@ private final class PreviewContainerView: UIView {
         preview?.removeFromSuperlayer()
         preview = layer
         guard let layer else { return }
-        layer.videoGravity = .resizeAspectFill
         layer.frame = bounds
         self.layer.addSublayer(layer)
     }

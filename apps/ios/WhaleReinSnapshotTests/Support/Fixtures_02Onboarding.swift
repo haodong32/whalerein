@@ -17,7 +17,6 @@
 // All identity, time and text values are fixed; nothing here reads the wall
 // clock or the system random generator.
 
-import AVFoundation
 import CoreGraphics
 import Foundation
 import QuartzCore
@@ -277,11 +276,12 @@ enum OnboardingBucketFixtures {
 
     static func standalonePairingFlowView(
         _ model: StandalonePairingFlowModel,
+        capture: (any QRCodeCapturing)? = nil,
         hasClipboardStrings: Bool = false
     ) -> some View {
         StandalonePairingFlowView(
             model: model,
-            capture: OnboardingUnavailableQRCodeScanner(),
+            capture: capture ?? OnboardingUnavailableQRCodeScanner(),
             hasClipboardStrings: { hasClipboardStrings },
             onCancel: {}
         )
@@ -528,10 +528,188 @@ enum OnboardingBucketFixtures {
 @MainActor
 final class OnboardingUnavailableQRCodeScanner: QRCodeCapturing {
     var authorization: QRCameraAuthorization { .unavailable }
-    var previewLayer: AVCaptureVideoPreviewLayer? { nil }
+    var previewLayer: CALayer? { nil }
     func requestAuthorization() async -> QRCameraAuthorization { .unavailable }
     func begin(onPayload: @escaping @MainActor (String) -> Void) {}
     func end() {}
+}
+
+// MARK: - Authorized / requesting / denied camera seams
+
+/// Camera capture that reports a healthy authorized camera and supplies a
+/// deterministic stand-in for the live viewfinder frame. The Simulator has no
+/// camera, so the authorized scanner surface is rendered through this fake;
+/// `begin` stays inert, so no payload ever reaches `QRCodeScannerView`.
+@MainActor
+final class OnboardingAuthorizedQRCodeScanner: QRCodeCapturing {
+    private let layer = OnboardingCameraStandInPreview.makeLayer()
+
+    var authorization: QRCameraAuthorization { .authorized }
+    var previewLayer: CALayer? { layer }
+
+    func requestAuthorization() async -> QRCameraAuthorization { .authorized }
+    func begin(onPayload: @escaping @MainActor (String) -> Void) {}
+    func end() {}
+}
+
+/// Camera capture frozen in the pre-request state. `requestAuthorization`
+/// reports the same `notDetermined` status it starts with, so the scanner keeps
+/// rendering its spinner instead of advancing to a system permission sheet.
+@MainActor
+final class OnboardingRequestingQRCodeScanner: QRCodeCapturing {
+    var authorization: QRCameraAuthorization { .notDetermined }
+    var previewLayer: CALayer? { nil }
+
+    func requestAuthorization() async -> QRCameraAuthorization { .notDetermined }
+    func begin(onPayload: @escaping @MainActor (String) -> Void) {}
+    func end() {}
+}
+
+/// Camera capture frozen in the denied state: the scanner renders the in-place
+/// fallback ("Open Settings" + "Use paste") instead of dead-ending.
+@MainActor
+final class OnboardingDeniedQRCodeScanner: QRCodeCapturing {
+    var authorization: QRCameraAuthorization { .denied }
+    var previewLayer: CALayer? { nil }
+
+    func requestAuthorization() async -> QRCameraAuthorization { .denied }
+    func begin(onPayload: @escaping @MainActor (String) -> Void) {}
+    func end() {}
+}
+
+/// Runtime-drawn stand-in for a dark camera frame. The image is produced from
+/// fixed geometry with `UIGraphicsImageRenderer`: a dark neutral gradient, a
+/// decorative faux QR block and a soft vignette. There is no binary asset,
+/// network read, random generator or device-dependent font, so the pixels are
+/// stable across runs. The faux code is decorative only; nothing feeds it to
+/// `QRPayloadRecognizer`.
+@MainActor
+private enum OnboardingCameraStandInPreview {
+    static func makeLayer() -> CALayer {
+        let layer = CALayer()
+        layer.contents = image().cgImage
+        layer.contentsGravity = .resizeAspectFill
+        layer.masksToBounds = true
+        return layer
+    }
+
+    private static func image() -> UIImage {
+        let canvas = CGSize(width: 600, height: 800)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: canvas, format: format)
+        return renderer.image { context in
+            let cg = context.cgContext
+            let rect = CGRect(origin: .zero, size: canvas)
+            drawBackdrop(cg, rect)
+            drawMockCode(cg, center: CGPoint(x: rect.midX, y: rect.midY - 30))
+            drawVignette(cg, rect)
+        }
+    }
+
+    /// Dark neutral camera exposure with a slightly brighter centre.
+    private static func drawBackdrop(_ cg: CGContext, _ rect: CGRect) {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let exposure = [
+            UIColor(red: 0.18, green: 0.19, blue: 0.21, alpha: 1).cgColor,
+            UIColor(red: 0.10, green: 0.11, blue: 0.12, alpha: 1).cgColor,
+            UIColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1).cgColor,
+        ] as CFArray
+        if let gradient = CGGradient(colorsSpace: space, colors: exposure, locations: [0, 0.55, 1]) {
+            cg.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: rect.midX, y: rect.minY),
+                end: CGPoint(x: rect.midX, y: rect.maxY),
+                options: []
+            )
+        }
+        let glow = [
+            UIColor(white: 1, alpha: 0.10).cgColor,
+            UIColor(white: 1, alpha: 0).cgColor,
+        ] as CFArray
+        if let radial = CGGradient(colorsSpace: space, colors: glow, locations: [0, 1]) {
+            let center = CGPoint(x: rect.midX, y: rect.midY - 60)
+            cg.drawRadialGradient(
+                radial,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: rect.width * 0.55,
+                options: []
+            )
+        }
+    }
+
+    /// 21×21 faux code with three finder patterns. Fixed module formula, no RNG.
+    private static func drawMockCode(_ cg: CGContext, center: CGPoint) {
+        let modules = 21
+        let side: CGFloat = 220
+        let module = side / CGFloat(modules)
+        let origin = CGPoint(x: center.x - side / 2, y: center.y - side / 2)
+        cg.setFillColor(
+            UIColor(red: 0.93, green: 0.93, blue: 0.91, alpha: 0.92).cgColor
+        )
+        cg.fill(CGRect(origin: origin, size: CGSize(width: side, height: side)))
+        cg.setFillColor(
+            UIColor(red: 0.08, green: 0.09, blue: 0.10, alpha: 0.92).cgColor
+        )
+        for row in 0..<modules {
+            for column in 0..<modules where isMockModuleDark(row: row, column: column, modules: modules) {
+                cg.fill(
+                    CGRect(
+                        x: origin.x + CGFloat(column) * module,
+                        y: origin.y + CGFloat(row) * module,
+                        width: module,
+                        height: module
+                    )
+                )
+            }
+        }
+    }
+
+    private static func isMockModuleDark(row: Int, column: Int, modules: Int) -> Bool {
+        let finders = [(0, 0), (0, modules - 7), (modules - 7, 0)]
+        for (top, left) in finders
+        where row >= top && row < top + 7 && column >= left && column < left + 7 {
+            let localRow = row - top
+            let localColumn = column - left
+            let ring = localRow == 0 || localRow == 6 || localColumn == 0 || localColumn == 6
+            let core = (2...4).contains(localRow) && (2...4).contains(localColumn)
+            return ring || core
+        }
+        // Quiet separator around the finders.
+        let touchesFinder = finders.contains { finder in
+            row >= finder.0 - 1 && row <= finder.0 + 7
+                && column >= finder.1 - 1 && column <= finder.1 + 7
+        }
+        if touchesFinder { return false }
+        // Deterministic data modules.
+        return (row * 7 + column * 11 + row * column) % 5 < 2
+    }
+
+    /// Soft corners darken the frame the way a real lens does.
+    private static func drawVignette(_ cg: CGContext, _ rect: CGRect) {
+        let colors = [
+            UIColor(white: 0, alpha: 0).cgColor,
+            UIColor(white: 0, alpha: 0.10).cgColor,
+            UIColor(white: 0, alpha: 0.45).cgColor,
+        ] as CFArray
+        guard let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: colors,
+            locations: [0, 0.6, 1]
+        ) else { return }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        cg.drawRadialGradient(
+            gradient,
+            startCenter: center,
+            startRadius: rect.width * 0.35,
+            endCenter: center,
+            endRadius: rect.width * 0.85,
+            options: []
+        )
+    }
 }
 
 // MARK: - Stub Cloud service

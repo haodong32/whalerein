@@ -15,9 +15,10 @@
 // `Fixtures_02Onboarding.swift`); the remaining surfaces use the frozen
 // `SnapshotHarness` renderer.
 //
-// The pairing root is rendered through the same view the app uses, with an
-// injected camera seam that reports the Simulator's missing-camera state, so the
-// manual-paste fallback is deterministic and independent of hardware.
+// The pairing root is rendered through the same view the app uses, with injected
+// camera seams: the Simulator's missing-camera state for the fallback, and
+// deterministic stand-in captures for the authorized / requesting / denied
+// scanner states, so no snapshot depends on camera hardware.
 
 import SwiftUI
 import XCTest
@@ -221,6 +222,72 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
             kind: .screen,
             component: "standalone-pairing",
             state: "camera-unavailable"
+        )
+    }
+
+    /// A healthy authorized camera: the viewfinder hosts a deterministic
+    /// runtime-drawn preview frame standing in for the Simulator's missing
+    /// camera, with the reticle, hint and bottom action bar over it.
+    func test_scannerAuthorized() throws {
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(
+                try OnboardingBucketFixtures.standalonePairingModel(),
+                capture: OnboardingAuthorizedQRCodeScanner()
+            ),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "scanner-authorized"
+        )
+    }
+
+    /// The authorized scanner with a pairing link on the pasteboard: the
+    /// clipboard quick-use pill floats under the viewfinder.
+    func test_scannerAuthorizedClipboard() throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        // The flow's own `.task` probe runs during rendering; setting the state
+        // here as well keeps the snapshot independent of that timing.
+        model.viewAppeared(hasClipboardStrings: true)
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(
+                model,
+                capture: OnboardingAuthorizedQRCodeScanner(),
+                hasClipboardStrings: true
+            ),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "scanner-authorized-clipboard"
+        )
+    }
+
+    /// The pre-request state: the scanner renders its spinner until the
+    /// permission is resolved, with the bottom action bar still available.
+    func test_scannerRequesting() throws {
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(
+                try OnboardingBucketFixtures.standalonePairingModel(),
+                capture: OnboardingRequestingQRCodeScanner()
+            ),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "scanner-requesting"
+        )
+    }
+
+    /// AC-09 evidence: a denied camera degrades in place to "Open Settings" plus
+    /// the paste fallback, so pairing never dead-ends on the permission.
+    func test_scannerDenied() throws {
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(
+                try OnboardingBucketFixtures.standalonePairingModel(),
+                capture: OnboardingDeniedQRCodeScanner()
+            ),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "scanner-denied"
         )
     }
 
