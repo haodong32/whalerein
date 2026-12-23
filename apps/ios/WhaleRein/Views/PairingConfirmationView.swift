@@ -10,11 +10,10 @@ import WhaleReinMobile
 
 struct PairingConfirmationView: View {
     @Bindable var pairing: PairingModel
-    /// Side-effect-free invitation facts from Core. `nil` for the legacy
-    /// invitation sheet, which only has the post-handshake prompt.
+    /// Side-effect-free invitation facts from Core. `nil` when the caller has
+    /// only the post-handshake prompt and no preflight result.
     var preflight: InvitationPreflight? = nil
-    /// Flow overrides. When `nil` the page drives the pairing model directly
-    /// (the legacy invitation sheet behavior).
+    /// Flow overrides. When `nil` the page drives the pairing model directly.
     var onConfirm: (() -> Void)? = nil
     var onDecline: (() -> Void)? = nil
     var onCancel: (() -> Void)? = nil

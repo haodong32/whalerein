@@ -8,6 +8,12 @@ import UniformTypeIdentifiers
 
 struct StandalonePairingFlowView: View {
     let model: StandalonePairingFlowModel
+    /// Camera seam. The Simulator has no camera, so injecting the capture keeps
+    /// the fallback surface deterministic in snapshots and previews.
+    var capture: (any QRCodeCapturing)? = nil
+    /// Clipboard probe. Checking whether the pasteboard holds anything is
+    /// side-effect free; reading the contents stays behind an explicit tap.
+    var hasClipboardStrings: () -> Bool = { PlatformPasteboard.hasStrings }
     var onCancel: () -> Void
 
     @State private var isImportingCA = false
@@ -20,11 +26,15 @@ struct StandalonePairingFlowView: View {
                 .navigationTitle(L10n.standalonePairingTitle.string)
                 .inlineNavigationTitle()
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(action: onCancel) {
-                            Label(L10n.standalonePairingBack.key, systemImage: "chevron.left")
+                    // The fingerprint page renders its own Cancel; the scanner and
+                    // its drawers use this Back control.
+                    if model.prompt == nil {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(action: onCancel) {
+                                Label(L10n.standalonePairingBack.key, systemImage: "chevron.left")
+                            }
+                            .accessibilityIdentifier("standalone.back")
                         }
-                        .accessibilityIdentifier("standalone.back")
                     }
                 }
                 .fileImporter(
@@ -35,7 +45,7 @@ struct StandalonePairingFlowView: View {
                     importSelectedCA(result)
                 }
                 .task {
-                    model.viewAppeared(hasClipboardStrings: PlatformPasteboard.hasStrings)
+                    model.viewAppeared(hasClipboardStrings: hasClipboardStrings())
                 }
         }
     }
@@ -63,6 +73,7 @@ struct StandalonePairingFlowView: View {
         ScrollView {
             VStack(spacing: 14) {
                 QRCodeScannerView(
+                    capture: capture,
                     onPairingLink: { url in Task { await model.handleOpenURL(url) } },
                     onRequestManualEntry: { model.showDrawer(.link) }
                 )
@@ -194,7 +205,12 @@ struct StandalonePairingFlowView: View {
 
     private var completed: some View {
         VStack(spacing: 14) {
-            ProgressView()
+            // A static symbol (not a spinner) keeps the completed page stable in
+            // golden snapshots and still reads as "done".
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
             Text(L10n.standalonePairingCompleted.key)
                 .font(.headline)
             Text(L10n.standalonePairingCompletedBody.key)

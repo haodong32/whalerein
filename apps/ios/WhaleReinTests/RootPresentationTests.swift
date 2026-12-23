@@ -42,6 +42,8 @@ struct RootPresentationTests {
             sessionId: "session-a",
             message: "fork failed"
         )
+        runtime.presentation.showsStandalonePairing = true
+        runtime.presentation.standalonePairingIsRoot = true
         return (runtime, directory)
     }
 
@@ -53,6 +55,8 @@ struct RootPresentationTests {
         #expect(runtime.presentation.createHostId == nil)
         #expect(runtime.presentation.forkingSessionId == nil)
         #expect(runtime.presentation.forkFailure == nil)
+        #expect(!runtime.presentation.showsStandalonePairing)
+        #expect(!runtime.presentation.standalonePairingIsRoot)
     }
 
     @Test("revocation dismisses sheets owned by the previous identity")

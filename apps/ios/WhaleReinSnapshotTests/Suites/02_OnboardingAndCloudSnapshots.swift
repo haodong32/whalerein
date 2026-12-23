@@ -1,25 +1,23 @@
 // Bucket `02-onboarding`: Cloud welcome / sign-in, Cloud sign-in progress,
-// auto-connecting, the Cloud computer directory, invitation entry, pairing
-// confirmation, the client-service selector and the directory host row.
+// auto-connecting, the Cloud computer directory, the scan-first Standalone
+// pairing container (unpaired root), pairing confirmation, the client-service
+// selector and the directory host row.
 //
 // Every state is pushed directly into the presentation models
-// (`CloudSignInModel`, `PairingModel`) or into the bridge shell overlay from
-// `Support/Fixtures_02Onboarding.swift`; no test drives a live Cloud account,
-// system auth sheet or Host. One snapshot per test method, grouped into one
-// class per surface. All classes share the `Onboarding` prefix so
-// `--only Onboarding` records/verifies the whole bucket in one run.
+// (`CloudSignInModel`, `PairingModel`, `StandalonePairingFlowModel`) or into the
+// bridge shell overlay from `Support/Fixtures_02Onboarding.swift`; no test drives
+// a live Cloud account, system auth sheet, camera or Host. One snapshot per test
+// method, grouped into one class per surface. All classes share the `Onboarding`
+// prefix so `--only Onboarding` records/verifies the whole bucket in one run.
 //
 // Surfaces that contain the iOS 26+ Liquid Glass button material are rendered
 // through `assertOnboardingGlassSnapshot` (see the renderer note in
 // `Fixtures_02Onboarding.swift`); the remaining surfaces use the frozen
 // `SnapshotHarness` renderer.
 //
-// States that cannot be constructed without an app change are listed as gaps in
-// the bucket report: the service-switch confirmation `Alert` (its presentation
-// is driven by private `@State`), and the `PairingConfirmationView` failure
-// state (a confirmation failure moves `prompt` to nil, which dismisses the
-// sheet, so failure is only ever visible on the invitation root page, covered
-// by `OnboardingInvitationSnapshots/test_failedSubmission`).
+// The pairing root is rendered through the same view the app uses, with an
+// injected camera seam that reports the Simulator's missing-camera state, so the
+// manual-paste fallback is deterministic and independent of hardware.
 
 import SwiftUI
 import XCTest
@@ -208,73 +206,110 @@ final class OnboardingCloudDirectorySnapshots: XCTestCase {
     }
 }
 
-// MARK: - Invitation entry
+// MARK: - Standalone pairing root (scan-first container)
 
 @MainActor
-final class OnboardingInvitationSnapshots: XCTestCase {
-    func test_emptyInput() {
+final class OnboardingStandalonePairingSnapshots: XCTestCase {
+    /// The unpaired Standalone root on the Simulator: no camera, so the scanner
+    /// degrades in place to the manual-paste fallback with the bottom action bar.
+    func test_rootCameraUnavailable() throws {
         assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.invitationRootView(
-                pairing: OnboardingBucketFixtures.pairingModel()
+            OnboardingBucketFixtures.standalonePairingFlowView(
+                try OnboardingBucketFixtures.standalonePairingModel()
             ),
             bucket: .onboarding,
             kind: .screen,
-            component: "invitation",
-            state: "empty-input"
+            component: "standalone-pairing",
+            state: "camera-unavailable"
         )
     }
 
-    func test_validLinkEntered() {
-        let pairing = OnboardingBucketFixtures.pairingModel()
-        pairing.updateInvitation(OnboardingBucketFixtures.validLink)
+    /// A pairing link on the pasteboard floats the "use it" pill under the
+    /// viewfinder. The snapshot fixes the probe so the state never depends on the
+    /// Simulator pasteboard.
+    func test_clipboardQuickUsePill() throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        // The flow's own `.task` probe runs during rendering; setting the state
+        // here as well keeps the snapshot independent of that timing.
+        model.viewAppeared(hasClipboardStrings: true)
         assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.invitationRootView(pairing: pairing),
-            bucket: .onboarding,
-            kind: .screen,
-            component: "invitation",
-            state: "valid-link"
-        )
-    }
-
-    func test_parseError() async {
-        let pairing = OnboardingBucketFixtures.pairingModel()
-        pairing.updateInvitation(OnboardingBucketFixtures.malformedLink)
-        await pairing.submit()
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.invitationRootView(pairing: pairing),
-            bucket: .onboarding,
-            kind: .screen,
-            component: "invitation",
-            state: "parse-error"
-        )
-    }
-
-    /// The invitation root renders the terminal pairing failure (the
-    /// confirmation sheet dismisses itself in this state).
-    func test_failedSubmission() async {
-        let pairing = OnboardingBucketFixtures.pairingModel()
-        pairing.pairOverride = { _ in throw SessionServiceError(.unavailable) }
-        pairing.updateInvitation(OnboardingBucketFixtures.validLink)
-        await pairing.submit()
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.invitationRootView(pairing: pairing),
-            bucket: .onboarding,
-            kind: .screen,
-            component: "invitation",
-            state: "pairing-failed"
-        )
-    }
-
-    func test_sheetForm() {
-        assertOnboardingGlassSnapshot(
-            OnboardingBucketFixtures.invitationRootView(
-                pairing: OnboardingBucketFixtures.pairingModel(),
-                isModal: true
+            OnboardingBucketFixtures.standalonePairingFlowView(
+                model,
+                hasClipboardStrings: true
             ),
             bucket: .onboarding,
-            kind: .sheet,
-            component: "invitation",
-            state: "sheet-form"
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "clipboard-pill"
+        )
+    }
+
+    func test_manualLinkDrawer() throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        model.showDrawer(.link)
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(model),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "manual-link-drawer"
+        )
+    }
+
+    func test_caDrawer() throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        model.showDrawer(.ca)
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(model),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "ca-drawer"
+        )
+    }
+
+    /// Fingerprint page fed by Core's preflight. The plaintext HTTP origin raises
+    /// the yellow warning next to the server address and fingerprint.
+    func test_confirmationPlaintextWarning() async throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel(
+            preflight: OnboardingBucketFixtures.plaintextPreflight
+        )
+        #if DEBUG
+        let prompt = OnboardingBucketFixtures.pairingPrompt
+        model.pairing.pairOverride = { _ in prompt }
+        #endif
+        await model.submitLink(OnboardingBucketFixtures.insecureLink)
+        XCTAssertNotNil(model.prompt, "the fingerprint page needs the confirmed prompt")
+
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(model),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "confirmation-plaintext"
+        )
+    }
+
+    /// Only a completed Core pairing advances the flow. The runtime commit is
+    /// stubbed here, so this renders the flow's own completed page.
+    func test_completed() async throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        #if DEBUG
+        let prompt = OnboardingBucketFixtures.pairingPrompt
+        model.pairing.pairOverride = { _ in prompt }
+        model.pairing.decideOverride = { _, _ in }
+        #endif
+        await model.submitLink(OnboardingBucketFixtures.validLink)
+        XCTAssertNotNil(model.prompt)
+        await model.confirm()
+        XCTAssertTrue(model.isCompleted)
+
+        assertOnboardingGlassSnapshot(
+            OnboardingBucketFixtures.standalonePairingFlowView(model),
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "completed"
         )
     }
 }

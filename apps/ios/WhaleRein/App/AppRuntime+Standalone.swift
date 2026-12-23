@@ -16,6 +16,9 @@ import WhaleReinMobile
 final class StandalonePairingFlowSession {
     let instanceId: String
     let isTemporary: Bool
+    /// Where the container is mounted; kept here so an activation replacement
+    /// (CA reload) can restore the same root/sheet mode.
+    var mode: StandalonePairingPresentation
     /// Lifecycle fence captured when the session opened. A CA-triggered activation
     /// reload bumps the runtime fence, so the reload refreshes this value.
     var epoch: UInt64
@@ -25,12 +28,14 @@ final class StandalonePairingFlowSession {
     init(
         instanceId: String,
         isTemporary: Bool,
+        mode: StandalonePairingPresentation,
         epoch: UInt64,
         bridge: AppStateBridge,
         model: StandalonePairingFlowModel
     ) {
         self.instanceId = instanceId
         self.isTemporary = isTemporary
+        self.mode = mode
         self.epoch = epoch
         self.bridge = bridge
         self.model = model
@@ -52,6 +57,14 @@ final class StandalonePairingFlowSession {
     }
 }
 
+/// Where the pairing container is mounted. The unpaired Standalone root renders
+/// it inline; the Cloud welcome, a paired Standalone and Cloud deep links present
+/// it as a sheet. The two modes are mutually exclusive.
+enum StandalonePairingPresentation: Equatable, Sendable {
+    case root
+    case sheet
+}
+
 extension AppRuntime {
     var isStandalonePairingFlowOpen: Bool { standaloneFlowSession != nil }
 
@@ -59,17 +72,22 @@ extension AppRuntime {
     /// "add computer" entries. `initialURL` carries a deep link into the same
     /// container.
     func openStandalonePairingFlow(url: URL? = nil) {
-        Task { _ = await beginStandalonePairingFlow(initialURL: url) }
+        Task { _ = await beginStandalonePairingFlow(initialURL: url, presentation: .sheet) }
     }
 
     /// Open (or re-activate) the pairing container. On Cloud this materializes
     /// the Standalone instance config and opens an in-memory bridge without
     /// touching `active_instance`; on Standalone it reuses the active bridge.
     @discardableResult
-    func beginStandalonePairingFlow(initialURL: URL? = nil) async -> AppErrorCode? {
+    func beginStandalonePairingFlow(
+        initialURL: URL? = nil,
+        presentation mode: StandalonePairingPresentation = .sheet
+    ) async -> AppErrorCode? {
         guard !isRevoked, !isSwitchingInstance else { return .unavailable }
         if let existing = standaloneFlowSession {
+            existing.mode = mode
             presentation.showsStandalonePairing = true
+            presentation.standalonePairingIsRoot = mode == .root
             if let initialURL { await existing.model.handleOpenURL(initialURL) }
             return nil
         }
@@ -108,12 +126,14 @@ extension AppRuntime {
         let session = StandalonePairingFlowSession(
             instanceId: instanceId,
             isTemporary: isTemporary,
+            mode: mode,
             epoch: lifecycleEpoch,
             bridge: bridge,
             model: model
         )
         standaloneFlowSession = session
         presentation.showsStandalonePairing = true
+        presentation.standalonePairingIsRoot = mode == .root
         appLog.log(
             .notice,
             .pairing,
@@ -126,27 +146,67 @@ extension AppRuntime {
         return nil
     }
 
+    /// The unpaired Standalone root opens the same container inline. A failure
+    /// is reported to the root instead of leaving it on a spinner.
+    func openStandalonePairingRoot() async {
+        standalonePairingRootError = nil
+        if let code = await beginStandalonePairingFlow(presentation: .root) {
+            standalonePairingRootError = code
+            appLog.log(
+                .error,
+                .pairing,
+                "standalone.pairing.rootOpenFailed",
+                fields: ["code": code.rawValue]
+            )
+        }
+    }
+
     /// Back / cancel / identity loss: cancel any in-flight attempt and destroy the
     /// temporary bridge. The persisted active instance is never changed.
     func cancelStandalonePairingFlow() async {
         guard let session = standaloneFlowSession else {
-            presentation.showsStandalonePairing = false
+            presentation.dismissStandalonePairing()
             return
         }
         standaloneFlowSession = nil
-        presentation.showsStandalonePairing = false
+        presentation.dismissStandalonePairing()
         await session.teardown()
         appLog.log(.notice, .pairing, "standalone.pairing.cancelled")
+    }
+
+    /// Back from the unpaired Standalone root. The pairing container is torn down
+    /// first, then the shell switches to the Cloud instance. No Standalone instance
+    /// data is removed, and no Standalone activation is persisted: only the
+    /// explicit user-initiated switch to Cloud is written.
+    func cancelStandalonePairingRoot() async {
+        await cancelStandalonePairingFlow()
+        guard activeInstance?.isStandalone == true,
+              let config = environment.configuration,
+              let cloud = config.instances.first(where: { !$0.isStandalone }) else {
+            return
+        }
+        if let code = await switchInstance(id: cloud.id) {
+            standaloneSwitchError = code
+            appLog.log(
+                .error,
+                .pairing,
+                "standalone.pairing.rootCancelFailed",
+                fields: ["code": code.rawValue]
+            )
+            // Not locked in: reopen the pairing surface so the user can retry or
+            // keep pairing instead of landing on an empty root.
+            await openStandalonePairingRoot()
+        }
     }
 
     /// Synchronous cleanup used by identity-loss transitions that cannot await.
     func discardStandalonePairingSession() {
         guard let session = standaloneFlowSession else {
-            presentation.showsStandalonePairing = false
+            presentation.dismissStandalonePairing()
             return
         }
         standaloneFlowSession = nil
-        presentation.showsStandalonePairing = false
+        presentation.dismissStandalonePairing()
         Task { await session.teardown() }
     }
 
@@ -213,6 +273,7 @@ extension AppRuntime {
         session.replaceBridge(active, hasCA: hasCA)
         session.epoch = lifecycleEpoch
         presentation.showsStandalonePairing = true
+        presentation.standalonePairingIsRoot = session.mode == .root
         return nil
     }
 
@@ -222,7 +283,7 @@ extension AppRuntime {
         guard session.isTemporary else {
             // Already on Standalone: no activation change is needed.
             standaloneFlowSession = nil
-            presentation.showsStandalonePairing = false
+            presentation.dismissStandalonePairing()
             finishPairing(hostId: hostId)
             return
         }
@@ -240,7 +301,7 @@ extension AppRuntime {
         // Destroy the temporary controller before the committed bridge opens the
         // same instance data directory.
         standaloneFlowSession = nil
-        presentation.showsStandalonePairing = false
+        presentation.dismissStandalonePairing()
         await session.teardown()
         // The only place the flow persists the activation: Core already reported
         // PairingOutcome::Completed, and `switchInstance` persists after it has a

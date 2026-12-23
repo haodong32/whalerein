@@ -6,7 +6,7 @@ import Foundation
 
 enum ScenarioEntry: String, Equatable, Sendable, CaseIterable {
     case conversation
-    case invitation
+    case standalonePairing
     case cloudSignIn
     case serviceSelection
     case settings
@@ -16,7 +16,7 @@ enum ScenarioEntry: String, Equatable, Sendable, CaseIterable {
     var title: String {
         switch self {
         case .conversation: "Conversation"
-        case .invitation: "Invitation"
+        case .standalonePairing: "Standalone pairing"
         case .cloudSignIn: "Cloud sign-in"
         case .serviceSelection: "Service selection"
         case .settings: "Settings"

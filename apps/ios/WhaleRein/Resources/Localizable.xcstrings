@@ -953,6 +953,23 @@
         }
       }
     },
+    "standalone.pairing.useCloud" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use WhaleRein Cloud"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "改用云端"
+          }
+        }
+      }
+    },
     "standalone.pairing.title" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5378,23 +5395,6 @@
         }
       }
     },
-    "invitation.continue" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Continue"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "继续"
-          }
-        }
-      }
-    },
     "invitation.empty" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5425,40 +5425,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此邀请已过期。请向 Host 索取新的邀请。"
-          }
-        }
-      }
-    },
-    "invitation.fieldPlaceholder" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Invitation link"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "邀请链接"
-          }
-        }
-      }
-    },
-    "invitation.hint" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Invitations are single-use and expire shortly after they are created."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "邀请仅可使用一次，并会在创建后不久过期。"
           }
         }
       }
@@ -5548,40 +5514,6 @@
         }
       }
     },
-    "invitation.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open an invitation link or paste one to connect this iPhone to a Host."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "打开邀请链接或粘贴邀请，将此 iPhone 连接到 Host。"
-          }
-        }
-      }
-    },
-    "invitation.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pair your iPhone"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "配对你的 iPhone"
-          }
-        }
-      }
-    },
     "invitation.unsupportedScheme" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5595,23 +5527,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "仅支持 WhaleRein 邀请链接。"
-          }
-        }
-      }
-    },
-    "invitation.validating" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Checking invitation"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在检查邀请"
           }
         }
       }

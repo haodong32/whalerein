@@ -51,6 +51,11 @@ final class StandalonePairingFlowModel {
 
     private var bridge: AppStateBridge
     private let actions: StandalonePairingFlowActions
+    #if DEBUG
+    /// Deterministic preflight seam for previews and golden snapshots; the
+    /// production path always asks Core.
+    var preflightOverride: ((String) async throws -> InvitationPreflight)?
+    #endif
 
     init(
         bridge: AppStateBridge,
@@ -240,7 +245,7 @@ final class StandalonePairingFlowModel {
         // Core preflight is side-effect free: it canonicalizes the origin and
         // reports a server conflict before any pairing traffic starts.
         do {
-            let preflight = try await bridge.pairingPreflight(uri: raw)
+            let preflight = try await performPreflight(raw)
             if let bound = preflight.conflictsWithBoundOrigin, !bound.isEmpty {
                 serverMismatchOrigin = bound
                 flowErrorKey = .standalonePairingServerMismatchTitle
@@ -255,6 +260,15 @@ final class StandalonePairingFlowModel {
         pairing.updateInvitation(raw)
         await pairing.submit()
         settleAfterPairingCall()
+    }
+
+    private func performPreflight(_ raw: String) async throws -> InvitationPreflight {
+        #if DEBUG
+        if let preflightOverride {
+            return try await preflightOverride(raw)
+        }
+        #endif
+        return try await bridge.pairingPreflight(uri: raw)
     }
 
     private func settleAfterPairingCall() {

@@ -1309,7 +1309,7 @@ struct AppRuntimeTests {
 
         #expect(!runtime.isPaired)
         #expect(runtime.rootState != .upgradeRequired(.protocolVersionIncompatible))
-        #expect(runtime.rootContent == .invitation)
+        #expect(runtime.rootContent == .standalonePairing)
     }
 
     @Test("cold start issues one Bootstrap and no separate shell or session load")
@@ -1486,8 +1486,8 @@ struct AppRuntimeTests {
         #expect(runtime.pendingDeepLink == nil)
     }
 
-    @Test("a pairing link presented during launch hands off to the inline invitation")
-    func startupPairingLinkDismissesModalInvitation() async throws {
+    @Test("a pairing link during launch opens the root container and survives the restore")
+    func startupPairingLinkOpensRootContainer() async throws {
         let (runtime, dir) = try await makeUnpairedStandaloneRuntime()
         defer { try? FileManager.default.removeItem(at: dir) }
         #expect(!runtime.isPaired)
@@ -1496,14 +1496,30 @@ struct AppRuntimeTests {
         let restore = Task { await runtime.launchRestore() }
         #expect(await waitUntil { gate.isWaiting })
 
+        // The unpaired root already owns the container; the link is forwarded into
+        // it and no modal route is stacked under the root.
+        #expect(await runtime.beginStandalonePairingFlow(presentation: .root) == nil)
+        let session = try #require(runtime.standaloneFlowSession)
         let prompt = pairingPrompt
-        runtime.pairing.pairOverride = { _ in prompt }
-        await runtime.handleOpenURL(URL(string: pairingInvitation)!)
-        #expect(runtime.router.presented == .invitation)
-        #expect(runtime.pairing.prompt != nil)
+        session.model.pairing.pairOverride = { _ in prompt }
+        // Core's preflight parses the versioned link format; the pairing-only
+        // constant above is never sent through preflight.
+        let versioned = "whalerein://pair?v=1&access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
+        await runtime.handleOpenURL(URL(string: versioned)!)
+        #expect(!session.isTemporary)
+        #expect(runtime.presentation.standalonePairingIsRoot)
+        #expect(runtime.router.presented == nil)
+        #expect(session.model.invitationText == versioned)
+        #expect(
+            session.model.flowErrorKey == nil,
+            "the forwarded link must not stop at a preflight error"
+        )
+        #expect(session.model.prompt != nil, "the forwarded link reached the fingerprint step")
 
         gate.release()
         await restore.value
+        #expect(runtime.rootContent == .standalonePairing)
+        #expect(runtime.standaloneFlowSession === session, "the restore keeps the same container")
         #expect(runtime.router.presented == nil)
     }
 }

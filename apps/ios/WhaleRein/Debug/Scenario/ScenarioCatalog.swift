@@ -44,10 +44,10 @@ enum ScenarioCatalog {
         Scenario(
             id: "onboarding.unpaired",
             category: .onboarding,
-            title: "Unpaired Invitation",
-            notes: "Unpaired onboarding surface.",
+            title: "Unpaired Standalone Pairing",
+            notes: "Unpaired onboarding surface: the scan-first pairing root.",
             fixture: FixtureScenario(initiallyPaired: false),
-            entry: .invitation
+            entry: .standalonePairing
         ),
         Scenario(
             id: "settings.baseline",

@@ -290,4 +290,74 @@ struct StandalonePairingFlowTests {
         #expect(runtime.activeInstance?.id == "cloud-production")
         #expect(runtime.isRevoked)
     }
+
+    // MARK: - Manual-link drawer
+
+    private func makeFlowModel() throws -> StandalonePairingFlowModel {
+        StandalonePairingFlowModel(
+            bridge: try AppStateBridge.scenario("conversation.idle-ready"),
+            hasCA: false,
+            actions: StandalonePairingFlowActions(
+                importCA: { _ in nil },
+                removeCA: { nil },
+                onCompleted: { _ in },
+                onAccessLoss: { _ in }
+            )
+        )
+    }
+
+    @Test("typing in the manual-link drawer clears the previous validation error")
+    func typingClearsFlowValidationError() async throws {
+        let model = try makeFlowModel()
+        model.updateInvitation(Self.malformedInvitation)
+        await model.submit()
+        #expect(model.flowErrorKey != nil)
+
+        model.updateInvitation("")
+
+        #expect(model.flowErrorKey == nil)
+    }
+
+    @Test("an invalid pasted clipboard value reports the clipboard hint and typing clears it")
+    func invalidClipboardValueReportsHint() async throws {
+        let model = try makeFlowModel()
+
+        await model.useClipboard("this is not a pairing link")
+
+        #expect(model.flowErrorKey == .standalonePairingClipboardInvalid)
+        model.updateInvitation("")
+        #expect(model.flowErrorKey == nil)
+    }
+
+    @Test("the manual-link drawer delegates paste and validation to the flow model")
+    func drawerPasteDelegatesToFlowModel() throws {
+        let flow = try source("Views/StandalonePairingFlowView.swift")
+        #expect(
+            !flow.contains("pasteboardError"),
+            "the view must not keep local pasteboard error state that can shadow model errors"
+        )
+        #expect(flow.contains("model.updateInvitation(PlatformPasteboard.string ?? \"\")"))
+        #expect(flow.contains("StandalonePairingLinkDrawer("))
+
+        let chrome = try source("Views/StandalonePairingChrome.swift")
+        #expect(!chrome.contains("pasteboardError"))
+        #expect(chrome.contains("standalone.paste"))
+    }
+
+    private static func appSourceRoot() -> URL? {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        for _ in 0..<4 {
+            let candidate = directory.appendingPathComponent("WhaleRein", isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            directory.deleteLastPathComponent()
+        }
+        return nil
+    }
+
+    private func source(_ relativePath: String) throws -> String {
+        let root = try #require(Self.appSourceRoot(), "app source root not found from #filePath")
+        return try String(contentsOf: root.appendingPathComponent(relativePath), encoding: .utf8)
+    }
 }

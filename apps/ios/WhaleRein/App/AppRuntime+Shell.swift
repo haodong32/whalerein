@@ -28,7 +28,8 @@ extension AppRuntime {
         switch environment.scenario.entry {
         case .settings: router.present(.settings)
         case .diagnostics: router.present(.diagnostics)
-        case .sessionSwitcher, .conversation, .invitation, .cloudSignIn, .serviceSelection: break
+        case .sessionSwitcher, .conversation, .standalonePairing, .cloudSignIn, .serviceSelection:
+            break
         }
     }
 
@@ -85,7 +86,6 @@ extension AppRuntime {
         defer {
             if generation == activationGeneration {
                 didFinishLaunchRestore = true
-                dismissInvitationSheetIfInlineRootIsVisible()
             }
         }
         #if DEBUG
@@ -185,6 +185,7 @@ extension AppRuntime {
                 break
             }
         }
+        if isAccessBlocked { return }
         refreshPairedState()
         clearUnownedIdentityFilesIfNeeded()
         applySelectedHost(
@@ -840,8 +841,9 @@ extension AppRuntime {
         isOfflineCached = false
         refreshPairedState(overriding: false)
         revocationForgetError = nil
-        // A reset can only route into invitation pairing from Standalone. A
-        // Cloud instance returns to the account welcome/directory root.
+        // A reset can only route into the Standalone pairing root from
+        // Standalone. A Cloud instance returns to the account welcome/directory
+        // root.
         prefersInvitationAfterDeviceReset = activeInstance?.isStandalone == true
         didBootstrap = false
         bootstrapEpoch &+= 1
@@ -1145,43 +1147,14 @@ extension AppRuntime {
             appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
             return
         }
-        // An unpaired Standalone instance already renders the inline invitation;
-        // a paired one adds another computer through the pairing container.
+        // An unpaired Standalone instance renders the scanning container as its
+        // root; a paired one adds another computer through the same container
+        // presented as a sheet.
         if !isPaired {
-            router.present(.invitation)
+            Task { await openStandalonePairingRoot() }
             return
         }
         openStandalonePairingFlow()
-    }
-
-    /// An unpaired Standalone instance renders `InvitationView` inline once the
-    /// launch restore completes, so presenting the route as well would stack a
-    /// second invitation surface. Before the restore finishes the root is still
-    /// a spinner, so a link delivered during startup must still present the
-    /// sheet or it would be dropped silently.
-    private var showsInlineInvitation: Bool {
-        didFinishLaunchRestore && !isPaired && cloudSignIn == nil
-    }
-
-    private func presentInvitationIfNeeded() {
-        guard !showsInlineInvitation else { return }
-        router.present(.invitation)
-    }
-
-    /// A link delivered during launch opens the modal invitation sheet because
-    /// the inline surface is not available yet. Once recovery renders the
-    /// inline invitation, drop that modal route so only one pairing surface
-    /// remains.
-    private func dismissInvitationSheetIfInlineRootIsVisible() {
-        guard showsInlineInvitation, bridge != nil, router.presented == .invitation else { return }
-        router.dismiss()
-    }
-
-    func dismissInvitationSheet() {
-        if pairing.isBusy || pairing.prompt != nil {
-            Task { await pairing.cancel() }
-        }
-        router.dismiss()
     }
 
     func dismissSheet() {
@@ -1519,10 +1492,10 @@ extension AppRuntime {
             await session.model.handleOpenURL(url)
             return
         }
-        // An unpaired Standalone instance owns the inline invitation surface.
+        // An unpaired Standalone instance renders the container as its root; the
+        // link goes to that same flow without opening a modal surface.
         if activeInstance?.isStandalone == true, !isPaired {
-            presentInvitationIfNeeded()
-            await pairing.handleOpenURL(url)
+            _ = await beginStandalonePairingFlow(initialURL: url, presentation: .root)
             return
         }
         // Every other case enters the pairing container. On Cloud the persisted
@@ -1622,6 +1595,7 @@ extension AppRuntime {
         // Root-owned sheets carry identity-scoped data and disappear with the
         // activation that opened them.
         presentation.dismissOwnedSheets()
+        standalonePairingRootError = nil
         standaloneSwitchError = nil
         pendingDeepLink = nil
     }

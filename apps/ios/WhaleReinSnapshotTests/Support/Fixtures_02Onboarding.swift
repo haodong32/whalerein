@@ -1,10 +1,11 @@
 // Deterministic fixtures for the `02-onboarding` golden-snapshot bucket.
 //
-// The onboarding surfaces are driven by two presentation models
-// (`CloudSignInModel` and `PairingModel`) plus one bridge-derived component
-// (`CloudDirectoryHostRow`). The fixtures here build those models directly and
-// push them into a state with their public reduce/event API, so a snapshot
-// never depends on a live Cloud account, a live system auth sheet or a Host.
+// The onboarding surfaces are driven by three presentation models
+// (`CloudSignInModel`, `PairingModel` and `StandalonePairingFlowModel`) plus one
+// bridge-derived component (`CloudDirectoryHostRow`). The fixtures here build
+// those models directly and push them into a state with their public reduce/event
+// API, so a snapshot never depends on a live Cloud account, a live system auth
+// sheet, camera hardware or a Host.
 //
 // The directory host-row matrix needs `AppStateBridge` host snapshots because
 // the row treats a Host connection snapshot as authoritative over Cloud
@@ -16,6 +17,7 @@
 // All identity, time and text values are fixed; nothing here reads the wall
 // clock or the system random generator.
 
+import AVFoundation
 import CoreGraphics
 import Foundation
 import QuartzCore
@@ -217,10 +219,72 @@ enum OnboardingBucketFixtures {
         )
     }
 
+    /// Plaintext HTTP invitation used by the confirmation snapshot: Core's
+    /// preflight reports `is_insecure_http`, which renders the yellow warning.
+    static let insecureLink = InvitationParser.makeLink(
+        accessURL: URL(string: "http://192.168.1.20:8080")!,
+        token: "fixture-pairing-token-0001",
+        hostId: "host-travel-laptop"
+    )
+
     /// Pairing model with no bridge. The DEBUG override seams replace the Host
     /// round-trip, so state transitions stay synchronous and deterministic.
     static func pairingModel() -> PairingModel {
         PairingModel(bridge: nil)
+    }
+
+    /// Fixed preflight facts for the secure fixture origin.
+    static let securePreflight = InvitationPreflight(
+        accessOrigin: "https://hub.example.com/",
+        hostId: "host-travel-laptop",
+        isInsecureHttp: false,
+        isLocalNetwork: false,
+        conflictsWithBoundOrigin: nil
+    )
+
+    /// Fixed preflight facts for the plaintext fixture origin: this is what raises
+    /// the yellow warning on the fingerprint page.
+    static let plaintextPreflight = InvitationPreflight(
+        accessOrigin: "http://192.168.1.20:8080/",
+        hostId: "host-travel-laptop",
+        isInsecureHttp: true,
+        isLocalNetwork: true,
+        conflictsWithBoundOrigin: nil
+    )
+
+    /// The scan-first flow over a deterministic Core scenario. The camera fallback
+    /// and preflight facts are injected so no snapshot depends on camera hardware
+    /// or a Core round trip.
+    static func standalonePairingModel(
+        preflight: InvitationPreflight = securePreflight
+    ) throws -> StandalonePairingFlowModel {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let model = StandalonePairingFlowModel(
+            bridge: bridge,
+            hasCA: false,
+            actions: StandalonePairingFlowActions(
+                importCA: { _ in nil },
+                removeCA: { nil },
+                onCompleted: { _ in },
+                onAccessLoss: { _ in }
+            )
+        )
+        #if DEBUG
+        model.preflightOverride = { _ in preflight }
+        #endif
+        return model
+    }
+
+    static func standalonePairingFlowView(
+        _ model: StandalonePairingFlowModel,
+        hasClipboardStrings: Bool = false
+    ) -> some View {
+        StandalonePairingFlowView(
+            model: model,
+            capture: OnboardingUnavailableQRCodeScanner(),
+            hasClipboardStrings: { hasClipboardStrings },
+            onCancel: {}
+        )
     }
 
     // MARK: - Host-row bridge
@@ -402,12 +466,6 @@ enum OnboardingBucketFixtures {
             .background(Color(uiColor: .secondarySystemBackground))
     }
 
-    static func invitationRootView(pairing: PairingModel, isModal: Bool = false) -> some View {
-        NavigationStack {
-            InvitationView(pairing: pairing, isModal: isModal)
-        }
-    }
-
     static func pairingConfirmationSheet(pairing: PairingModel) -> some View {
         NavigationStack {
             PairingConfirmationView(pairing: pairing)
@@ -461,6 +519,19 @@ enum OnboardingBucketFixtures {
 
     static let componentCanvas = CGSize(width: 393, height: 84)
     static let largeFontRowCanvas = CGSize(width: 393, height: 120)
+}
+
+// MARK: - Deterministic camera seam
+
+/// Camera capture that reports the missing-camera state the Simulator hits, so
+/// the pairing root always renders the manual-paste fallback in snapshots.
+@MainActor
+final class OnboardingUnavailableQRCodeScanner: QRCodeCapturing {
+    var authorization: QRCameraAuthorization { .unavailable }
+    var previewLayer: AVCaptureVideoPreviewLayer? { nil }
+    func requestAuthorization() async -> QRCameraAuthorization { .unavailable }
+    func begin(onPayload: @escaping @MainActor (String) -> Void) {}
+    func end() {}
 }
 
 // MARK: - Stub Cloud service

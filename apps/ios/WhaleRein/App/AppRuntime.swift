@@ -32,12 +32,13 @@ enum RootContent: Equatable, Sendable {
     case cloudSignIn
     case keychainLocked
     case unavailable(AppErrorCode)
-    case invitation
+    /// The unpaired Standalone root: the scan-first pairing container itself.
+    case standalonePairing
 }
 
 /// One-shot notice that outlives the surface which produced it: a Host mutation
-/// whose confirmed result arrived after its sheet was dismissed, or an
-/// invitation link that was queued while another pairing step was in progress.
+/// whose confirmed result arrived after its sheet was dismissed, or a pairing
+/// link that was queued while another pairing step was in progress.
 enum AppNotice: Equatable, Identifiable {
     case pairingLinkDiscarded
     case sessionCreated(hostId: String, sessionId: String, title: String?)
@@ -99,6 +100,10 @@ final class AppRuntime {
     /// Open Standalone pairing container (temporary bridge on Cloud, the active
     /// bridge on Standalone). Owned here so identity transitions can destroy it.
     var standaloneFlowSession: StandalonePairingFlowSession?
+    /// Surfaced when the root pairing container cannot open (for example a
+    /// materialize or bridge failure), so the root never shows an endless
+    /// spinner. Retrying the root entry clears it.
+    var standalonePairingRootError: AppErrorCode?
     /// Surfaced when the activation switch after a completed pairing fails. The
     /// flow has already been dismissed at that point, so the root shows the one
     /// failure alert.
@@ -492,6 +497,6 @@ extension AppRuntime {
         if bridge == nil, !prefersInvitationAfterDeviceReset {
             return .unavailable(bootstrapError ?? .configuration)
         }
-        return .invitation
+        return .standalonePairing
     }
 }

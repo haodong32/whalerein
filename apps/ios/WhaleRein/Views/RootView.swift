@@ -120,16 +120,6 @@ struct RootView: View {
             DiagnosticsView(model: app.diagnostics)
                 .modifier(runtimeContextMarker)
         }
-        .sheet(isPresented: sheet(.invitation), onDismiss: handleModalDismissal) {
-            NavigationStack {
-                InvitationView(
-                    pairing: app.pairing,
-                    isModal: true,
-                    onDismiss: { app.dismissInvitationSheet() }
-                )
-            }
-            .modifier(runtimeContextMarker)
-        }
         #if ENABLE_DEV_TOOLS
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
             DeveloperToolsView(
@@ -192,11 +182,8 @@ struct RootView: View {
                 .accessibilityIdentifier("cloud.retry")
             }
             .accessibilityIdentifier("cloud.unavailable")
-        case .invitation:
-            InvitationView(
-                pairing: app.pairing,
-                onDismiss: { app.dismissInvitationSheet() }
-            )
+        case .standalonePairing:
+            StandalonePairingRootView(runtime: runtime)
         }
     }
 

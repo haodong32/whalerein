@@ -71,11 +71,6 @@ extension RootView {
     }
 
     func canPresentRootSheet(_ route: AppRoute) -> Bool {
-        // Invitation pairing is a Standalone-only surface. This second guard
-        // keeps any future route mutation from leaking it into Cloud mode.
-        if route == .invitation, runtime.activeInstance?.isStandalone != true {
-            return false
-        }
         #if ENABLE_DEV_TOOLS
         guard !runtime.router.bootstrapToolsPresented else { return false }
         #endif
@@ -87,11 +82,7 @@ extension RootView {
         guard !runtime.router.bootstrapToolsPresented else { return }
         #endif
         if !presented, runtime.router.presented == route {
-            if route == .invitation {
-                runtime.dismissInvitationSheet()
-            } else {
-                runtime.router.dismiss()
-            }
+            runtime.router.dismiss()
         }
     }
 
@@ -108,17 +99,21 @@ extension RootView {
 
 /// Standalone pairing container plus the one failure alert.
 ///
-/// The Cloud-mode "switch first, then pair" confirmation prompt is superseded by
-/// the container itself, which holds a temporary Standalone bridge and never
-/// changes the persisted active instance before a completed pairing. That leaves
-/// exactly one alert on this branch (an activation switch that fails after
-/// Core already committed the pairing), instead of two stacked `.alert`
-/// modifiers competing for the same presentation slot.
+/// The container is only presented as a sheet here; the unpaired Standalone root
+/// renders the same flow inline (`StandalonePairingRootView`), so this modifier
+/// stays out of that mode. The Cloud-mode "switch first, then pair" confirmation
+/// prompt is superseded by the container itself, which holds a temporary
+/// Standalone bridge and never changes the persisted active instance before a
+/// completed pairing. That leaves exactly one alert on this branch (an
+/// activation switch that fails after Core already committed the pairing),
+/// instead of two stacked `.alert` modifiers competing for the same
+/// presentation slot.
 struct StandalonePairingSheetModifier: ViewModifier {
     let runtime: AppRuntime
 
     func body(content: Content) -> some View {
         let isPresented = runtime.presentation.showsStandalonePairing
+            && !runtime.presentation.standalonePairingIsRoot
             && runtime.standaloneFlowSession != nil
         let switchError = runtime.standaloneSwitchError
         content

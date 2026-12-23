@@ -111,6 +111,7 @@ struct CloudStandaloneIsolationTests {
 
         #expect(await waitUntil { runtime.presentation.showsStandalonePairing })
         #expect(runtime.standaloneFlowSession?.isTemporary == false, "the active bridge is reused")
+        #expect(!runtime.presentation.standalonePairingIsRoot, "a paired Standalone presents the sheet")
         #expect(runtime.router.presented == nil)
     }
 
@@ -212,8 +213,8 @@ struct CloudStandaloneIsolationTests {
         #expect(runtime.activeInstance?.id == "cloud-production")
     }
 
-    @Test("a Standalone instance forwards a link to the inline invitation")
-    func unpairedStandaloneDeepLinkForwardsWithoutSheet() async throws {
+    @Test("a Standalone link enters the root pairing container without a modal route")
+    func unpairedStandaloneDeepLinkOpensRootContainer() async throws {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
         defer { try? FileManager.default.removeItem(at: directory) }
         runtime.isPaired = false
@@ -221,13 +222,16 @@ struct CloudStandaloneIsolationTests {
 
         await runtime.handleOpenURL(invitationURL)
 
+        let session = try #require(runtime.standaloneFlowSession)
+        #expect(session.isTemporary == false, "the active Standalone bridge is reused")
+        #expect(runtime.presentation.showsStandalonePairing)
+        #expect(runtime.presentation.standalonePairingIsRoot, "the root owns the container")
         #expect(runtime.router.presented == nil)
-        #expect(runtime.pairing.invitationText == invitationURL.absoluteString)
-        #expect(runtime.standaloneFlowSession == nil)
+        #expect(session.model.invitationText == invitationURL.absoluteString)
     }
 
-    @Test("a Standalone deep link delivered before restore still presents pairing")
-    func coldStartStandaloneDeepLinkStillPresents() async throws {
+    @Test("a Standalone deep link delivered before restore opens the root container")
+    func coldStartStandaloneDeepLinkOpensRootContainer() async throws {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
         defer { try? FileManager.default.removeItem(at: directory) }
         runtime.isPaired = false
@@ -235,8 +239,11 @@ struct CloudStandaloneIsolationTests {
 
         await runtime.handleOpenURL(invitationURL)
 
-        #expect(runtime.router.presented == .invitation)
-        #expect(runtime.pairing.invitationText == invitationURL.absoluteString)
+        let session = try #require(runtime.standaloneFlowSession)
+        #expect(session.isTemporary == false)
+        #expect(runtime.presentation.standalonePairingIsRoot)
+        #expect(runtime.router.presented == nil)
+        #expect(session.model.invitationText == invitationURL.absoluteString)
     }
 
     @Test("a paired Standalone deep link opens the container")
@@ -372,29 +379,54 @@ struct CloudStandaloneIsolationTests {
         #expect(runtime.prefersInvitationAfterDeviceReset)
     }
 
-    @Test("an unpaired Standalone instance keeps the inline invitation")
-    func unpairedStandaloneKeepsInlineInvitation() throws {
+    @Test("the unpaired Standalone root is the scan-first pairing container")
+    func unpairedStandaloneRootUsesContainer() async throws {
         let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
         defer { try? FileManager.default.removeItem(at: directory) }
         runtime.isPaired = false
         runtime.didFinishLaunchRestore = true
 
+        #expect(runtime.rootContent == .standalonePairing)
         runtime.openManualPairing()
 
-        #expect(runtime.router.presented == .invitation)
+        #expect(await waitUntil { runtime.standaloneFlowSession != nil })
+        #expect(runtime.standaloneFlowSession?.isTemporary == false)
+        #expect(runtime.presentation.standalonePairingIsRoot)
+        #expect(runtime.router.presented == nil)
     }
 
-    @Test("the invitation route cannot be presented while Cloud is active")
-    func invitationRouteGuardedInCloud() throws {
-        let (cloudRuntime, cloudDirectory) = try makeRuntime()
-        defer { try? FileManager.default.removeItem(at: cloudDirectory) }
-        cloudRuntime.router.present(.invitation)
-        #expect(!RootView(runtime: cloudRuntime).canPresentRootSheet(.invitation))
+    @Test("back from the unpaired Standalone root returns to the Cloud side")
+    func unpairedStandaloneRootCancelReturnsToCloud() async throws {
+        let (runtime, directory) = try makeRuntime(activeInstance: .standalone)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        runtime.isPaired = false
+        runtime.didFinishLaunchRestore = true
+        #expect(await runtime.beginStandalonePairingFlow(presentation: .root) == nil)
+        #expect(runtime.presentation.standalonePairingIsRoot)
 
-        let (standaloneRuntime, standaloneDirectory) = try makeRuntime(activeInstance: .standalone)
-        defer { try? FileManager.default.removeItem(at: standaloneDirectory) }
-        standaloneRuntime.router.present(.invitation)
-        #expect(RootView(runtime: standaloneRuntime).canPresentRootSheet(.invitation))
+        await runtime.cancelStandalonePairingRoot()
+
+        #expect(runtime.standaloneFlowSession == nil)
+        #expect(!runtime.presentation.showsStandalonePairing)
+        #expect(!runtime.presentation.standalonePairingIsRoot)
+        #expect(
+            await waitUntil { runtime.activeInstance?.id == "cloud-production" },
+            "Back must land on the Cloud side, not trap the user on the pairing root"
+        )
+        // The Standalone instance stays configured for a later switch back.
+        #expect(runtime.environment.configuration?.instances.contains { $0.isStandalone } == true)
+    }
+
+    @Test("the legacy invitation surface is gone from the root and the route table")
+    func legacyInvitationSurfaceRemoved() throws {
+        let router = try source("App/AppRouter.swift")
+        #expect(!router.contains("case invitation"), "the invitation route must be removed")
+        let root = try source("Views/RootView.swift")
+        #expect(!root.contains("InvitationView"))
+        #expect(!root.contains("sheet(.invitation)"))
+        #expect(root.contains("case .standalonePairing"))
+        #expect(root.contains("StandalonePairingRootView(runtime: runtime)"))
+        #expect(!(try appFileExists("Views/InvitationView.swift")))
     }
 
     // MARK: - Source guards
@@ -443,6 +475,20 @@ struct CloudStandaloneIsolationTests {
         #expect(model.contains("pairingPreflight(uri:"))
         #expect(model.contains("if code == .tlsUntrusted"))
         #expect(model.contains("drawer = .ca"))
+
+        // The unpaired Standalone root renders the container inline and Back
+        // returns to the Cloud side; the sheet keeps a separate mode.
+        let root = try source("Views/StandalonePairingRootView.swift")
+        #expect(root.contains("StandalonePairingFlowView("))
+        #expect(root.contains("cancelStandalonePairingRoot()"))
+        let standalone = try source("App/AppRuntime+Standalone.swift")
+        #expect(standalone.contains("func openStandalonePairingRoot()"))
+        #expect(standalone.contains("func cancelStandalonePairingRoot()"))
+        #expect(standalone.contains("standalonePairingIsRoot = mode == .root"))
+        #expect(
+            !standalone.contains("config.activate("),
+            "only switchInstance may persist the activation, after Core completed the pairing"
+        )
 
         let confirmation = try source("Views/PairingConfirmationView.swift")
         #expect(confirmation.contains("preflight.isInsecureHttp"))
@@ -538,6 +584,7 @@ struct CloudStandaloneIsolationTests {
             .standalonePairingInsecureHttpTitle,
             .standalonePairingServerMismatchTitle,
             .standalonePairingCompleted,
+            .standalonePairingUseCloud,
             .standalonePairingClipboardPill,
             .settingsStandaloneHostsTitle,
             .settingsStandaloneHostsRemove,

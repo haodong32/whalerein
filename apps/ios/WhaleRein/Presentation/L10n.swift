@@ -12,12 +12,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case commonLoading = "common.loading"
     case commonError = "common.error"
     case commonUnknown = "common.unknown"
-    case invitationTitle = "invitation.title"
-    case invitationSubtitle = "invitation.subtitle"
-    case invitationFieldPlaceholder = "invitation.fieldPlaceholder"
     case invitationPaste = "invitation.paste"
-    case invitationContinue = "invitation.continue"
-    case invitationHint = "invitation.hint"
     case invitationEmpty = "invitation.empty"
     case invitationMalformed = "invitation.malformed"
     case invitationUnsupportedScheme = "invitation.unsupportedScheme"
@@ -25,7 +20,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case invitationInvalidAccessURL = "invitation.invalidAccessURL"
     case invitationExpired = "invitation.expired"
     case invitationPastedNothing = "invitation.pastedNothing"
-    case invitationValidating = "invitation.validating"
     case pairingTitle = "pairing.title"
     case pairingSubtitle = "pairing.subtitle"
     case pairingHostLabel = "pairing.hostLabel"
@@ -543,6 +537,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case standalonePairingCompletedBody = "standalone.pairing.completedBody"
     case standalonePairingServerOriginLabel = "standalone.pairing.serverOriginLabel"
     case standalonePairingBack = "standalone.pairing.back"
+    case standalonePairingUseCloud = "standalone.pairing.useCloud"
     case standalonePairingTlsUntrustedTitle = "standalone.pairing.tlsUntrustedTitle"
 
     // MARK: - Settings: self-hosted computers
@@ -587,6 +582,7 @@ extension L10nKey {
 // extension so the generated key table above stays readable.
 extension L10n {
     static let standalonePairingTitle = L10nKey.standalonePairingTitle
+    static let standalonePairingUseCloud = L10nKey.standalonePairingUseCloud
     static let standalonePairingScanTitle = L10nKey.standalonePairingScanTitle
     static let standalonePairingScanHint = L10nKey.standalonePairingScanHint
     static let standalonePairingCameraDeniedTitle = L10nKey.standalonePairingCameraDeniedTitle
@@ -658,12 +654,7 @@ enum L10n {
     static let commonLoading = L10nKey.commonLoading
     static let commonError = L10nKey.commonError
     static let commonUnknown = L10nKey.commonUnknown
-    static let invitationTitle = L10nKey.invitationTitle
-    static let invitationSubtitle = L10nKey.invitationSubtitle
-    static let invitationFieldPlaceholder = L10nKey.invitationFieldPlaceholder
     static let invitationPaste = L10nKey.invitationPaste
-    static let invitationContinue = L10nKey.invitationContinue
-    static let invitationHint = L10nKey.invitationHint
     static let invitationEmpty = L10nKey.invitationEmpty
     static let invitationMalformed = L10nKey.invitationMalformed
     static let invitationUnsupportedScheme = L10nKey.invitationUnsupportedScheme
@@ -671,7 +662,6 @@ enum L10n {
     static let invitationInvalidAccessURL = L10nKey.invitationInvalidAccessURL
     static let invitationExpired = L10nKey.invitationExpired
     static let invitationPastedNothing = L10nKey.invitationPastedNothing
-    static let invitationValidating = L10nKey.invitationValidating
     static let pairingTitle = L10nKey.pairingTitle
     static let pairingSubtitle = L10nKey.pairingSubtitle
     static let pairingHostLabel = L10nKey.pairingHostLabel
