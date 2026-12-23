@@ -116,3 +116,38 @@ struct SettingsServiceView: View {
         isSwitching = false
     }
 }
+
+struct SettingsSignOutSection: View {
+    let cloud: CloudSignInModel?
+    let isBusy: Bool
+    @Binding var confirmSignOut: Bool
+
+    var body: some View {
+        if cloud?.account != nil {
+            Section {
+                Button(role: .destructive) {
+                    confirmSignOut = true
+                } label: {
+                    Text(L10n.cloudSignOut.key)
+                }
+                .disabled(isBusy || cloud?.isSigningOut == true)
+                .accessibilityIdentifier("settings.cloudSignOut")
+                if cloud?.isSigningOut == true {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(L10n.settingsSignOutWorking.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("settings.cloudSignOut.progress")
+                }
+                if let errorKey = cloud?.signOutErrorKey {
+                    Text(errorKey.key)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("settings.cloudSignOutError")
+                }
+            }
+        }
+    }
+}

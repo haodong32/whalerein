@@ -407,7 +407,9 @@ mod tests {
         let profile = crate::test_support::standalone_profile("ws://[::1]:8443/v1/ws");
         let start = fixture.start(None, Some(&profile), "install");
         assert!(start.error.is_none(), "{:?}", start.error);
-        let config = start.config.expect("IPv6 standalone profile composes a transport");
+        let config = start
+            .config
+            .expect("IPv6 standalone profile composes a transport");
         let endpoint = config.endpoint_url();
         assert_eq!(endpoint, "ws://[::1]:8443/v1/ws");
         assert!(

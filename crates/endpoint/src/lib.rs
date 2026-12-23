@@ -161,7 +161,10 @@ pub fn is_local_network_host(host: &str) -> bool {
         if let Some(mapped) = address.to_ipv4_mapped() {
             let octets = mapped.octets();
             let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
-            return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local() || is_cgnat;
+            return mapped.is_loopback()
+                || mapped.is_private()
+                || mapped.is_link_local()
+                || is_cgnat;
         }
         return address.is_loopback()
             || address.is_unique_local()

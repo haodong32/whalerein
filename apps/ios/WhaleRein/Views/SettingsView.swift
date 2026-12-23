@@ -40,7 +40,11 @@ struct SettingsView: View {
                 computersSection
                 preferencesSection
                 supportSection
-                signOutSection
+                SettingsSignOutSection(
+                    cloud: cloud,
+                    isBusy: settings.isBusy,
+                    confirmSignOut: $confirmSignOut
+                )
             }
             .navigationTitle(L10n.settingsTitle.key)
             .inlineNavigationTitle()
@@ -279,38 +283,6 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings.developer")
             #endif
-        }
-    }
-
-    // MARK: - Sign out
-
-    @ViewBuilder
-    private var signOutSection: some View {
-        if cloud?.account != nil {
-            Section {
-                Button(role: .destructive) {
-                    confirmSignOut = true
-                } label: {
-                    Text(L10n.cloudSignOut.key)
-                }
-                .disabled(settings.isBusy || cloud?.isSigningOut == true)
-                .accessibilityIdentifier("settings.cloudSignOut")
-                if cloud?.isSigningOut == true {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text(L10n.settingsSignOutWorking.key)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityIdentifier("settings.cloudSignOut.progress")
-                }
-                if let errorKey = cloud?.signOutErrorKey {
-                    Text(errorKey.key)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("settings.cloudSignOutError")
-                }
-            }
         }
     }
 }

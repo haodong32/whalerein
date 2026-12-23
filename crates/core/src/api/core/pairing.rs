@@ -265,7 +265,10 @@ impl Core {
             if let Some(ws_raw) = parsed.ws_url.as_deref() {
                 let policy = self.transport_policy();
                 if let (Ok(bound), Ok(attempted_ws)) = (
-                    crate::api::config::persisted_access_url_with_policy(&config.access_url, policy),
+                    crate::api::config::persisted_access_url_with_policy(
+                        &config.access_url,
+                        policy,
+                    ),
                     whalerein_endpoint::parse_websocket_url_with_policy(ws_raw, policy),
                 ) {
                     let bound_ws = config

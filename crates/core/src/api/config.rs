@@ -393,12 +393,20 @@ impl ConfigStore {
         }
         let prev_ws_raw = previous.ws_url.clone().or_else(|| {
             let mut derived = bound.clone();
-            let _ = derived.set_scheme(if bound.scheme() == "https" { "wss" } else { "ws" });
+            let _ = derived.set_scheme(if bound.scheme() == "https" {
+                "wss"
+            } else {
+                "ws"
+            });
             Some(derived.to_string())
         });
         let next_ws_raw = next.ws_url.clone().or_else(|| {
             let mut derived = attempted.clone();
-            let _ = derived.set_scheme(if attempted.scheme() == "https" { "wss" } else { "ws" });
+            let _ = derived.set_scheme(if attempted.scheme() == "https" {
+                "wss"
+            } else {
+                "ws"
+            });
             Some(derived.to_string())
         });
         if let (Some(prev_ws), Some(next_ws)) = (prev_ws_raw, next_ws_raw) {
