@@ -76,6 +76,8 @@ final class AppRuntime {
     var pairing: PairingModel
     var diagnostics: DiagnosticsModel
     var settings: SettingsModel
+    /// Settings self-hosted computer list/detail model for the active instance.
+    var standaloneHosts: StandaloneHostsModel
     var cloudSignIn: CloudSignInModel?
     var accountSettings: AccountSettingsModel?
 
@@ -94,12 +96,12 @@ final class AppRuntime {
     /// Monotonic count of deep links handed to the runtime. An in-flight
     /// bootstrap uses it to detect a link that arrived after its start snapshot.
     @ObservationIgnored var deepLinkSequence: UInt64 = 0
-    /// Standalone invitation link received while a Cloud instance is active.
-    /// Held until the user confirms the switch prompt or cancels it.
-    var pendingStandalonePairingURL: URL?
-    var isStandalonePairingPromptVisible = false
-    /// Surfaced when switching to Standalone from the Cloud welcome action or
-    /// a confirmed pairing deep link fails.
+    /// Open Standalone pairing container (temporary bridge on Cloud, the active
+    /// bridge on Standalone). Owned here so identity transitions can destroy it.
+    var standaloneFlowSession: StandalonePairingFlowSession?
+    /// Surfaced when the activation switch after a completed pairing fails. The
+    /// flow has already been dismissed at that point, so the root shows the one
+    /// failure alert.
     var standaloneSwitchError: AppErrorCode?
     var conversation: ActiveConversation?
     var rootState: RootState = .restoring
@@ -236,6 +238,10 @@ final class AppRuntime {
             onDeviceReset: {},
             appLog: appLog
         )
+        self.standaloneHosts = StandaloneHostsModel(
+            bridge: bridge,
+            hasCA: environment.activeInstance?.hasStandaloneCA ?? false
+        )
         self.accountSettings = bridge != nil ? AccountSettingsModel(bridge: bridge) : nil
         self.cloudSignIn = nil
         self.launchInterval = AppSignposts.beginLaunch()
@@ -289,6 +295,33 @@ final class AppRuntime {
             guard let self, self.activationGeneration == generation else { return }
             self.applyUnobservedAccessFailure(code)
         }
+        standaloneHosts.configure(
+            importCA: { [weak self] pem in
+                await self?.applySettingsCredentialChange(pem: pem) ?? .unavailable
+            },
+            removeCA: { [weak self] in
+                await self?.applySettingsCredentialChange(pem: nil) ?? .unavailable
+            }
+        )
+    }
+
+    /// Settings CA management for the active Standalone instance. Core reads the
+    /// trust root when the controller opens, so the activation is rebuilt after
+    /// the instance config changes.
+    private func applySettingsCredentialChange(pem: String?) async -> AppErrorCode? {
+        guard let config = environment.configuration,
+              let instance = activeInstance,
+              instance.isStandalone else { return .configuration }
+        do {
+            if let pem {
+                _ = try config.importCA(instanceID: instance.id, pem: pem)
+            } else {
+                _ = try config.removeCA(instanceID: instance.id)
+            }
+        } catch {
+            return error.appErrorCode
+        }
+        return await switchInstance(id: instance.id)
     }
 
     deinit {

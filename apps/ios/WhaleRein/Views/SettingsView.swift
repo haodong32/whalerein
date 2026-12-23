@@ -11,6 +11,8 @@ struct SettingsView: View {
     let cloud: CloudSignInModel?
     let serviceSelection: ServiceSelectionContext
     let appState: AppStateBridge?
+    /// Self-hosted computer list/detail model for the active Standalone instance.
+    let standaloneHosts: StandaloneHostsModel
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
     let setReasoningVisible: (Bool) -> AppErrorCode?
@@ -150,15 +152,20 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.computers.empty")
             }
-            if let onAddHost {
-                Button {
-                    dismiss()
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(300))
-                        onAddHost()
-                    }
+            if isStandalone {
+                NavigationLink {
+                    SettingsStandaloneHostsView(
+                        model: standaloneHosts,
+                        onAddComputer: {
+                            dismiss()
+                            Task {
+                                try? await Task.sleep(for: .milliseconds(300))
+                                onAddHost?()
+                            }
+                        }
+                    )
                 } label: {
-                    Label(L10n.settingsAddHost.key, systemImage: "plus.circle")
+                    Label(L10n.settingsStandaloneHostsTitle.key, systemImage: "server.rack")
                 }
                 .accessibilityIdentifier("settings.addHost")
             }

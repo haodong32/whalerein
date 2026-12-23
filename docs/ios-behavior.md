@@ -117,27 +117,54 @@ active instance's materialized `config_path`. If Core cannot initialize, the
 app shows the localized unavailable state instead of crashing.
 
 A Cloud instance shows the official hosted sign-in as the primary welcome
-action. Cloud mode never exposes Standalone invitation pairing: the host
-switcher, Settings, the no-Host empty state and the computer directory offer no
-"Add Host" or self-hosted pairing entry. The welcome page keeps a secondary
-self-hosted action, but it first switches the active instance to Standalone and
-opens the invitation sheet only after the switch succeeds; a failed switch
-leaves the Cloud instance active and presents no pairing. Landing on an unpaired
-Standalone instance shows the inline invitation entry, and no second invitation
-sheet is presented; a link that arrives while the launch restore is still
-running still presents the sheet, so startup does not drop it. A
-`whalerein://pair` link opened while a Cloud instance is active stores the URL
-and raises a switch
-confirmation instead of presenting pairing; confirming switches to Standalone
-and then forwards the link, while cancelling stays in Cloud. A second
-invitation link that was queued while another pairing step was running is
-dropped by a successful confirmation and surfaced as a one-time "invitation not
-processed" notice to reopen it; a failure, decline or cancel drains it back
-instead. The active
+action. Cloud mode never exposes Standalone invitation pairing as a route: the
+host switcher, Settings, the no-Host empty state and the computer directory offer
+no "Add Host" or self-hosted pairing entry. Instead the welcome page secondary
+self-hosted action and the paired-state "add computer" entries open one
+`StandalonePairingFlowView` container: camera-first QR scanning, a clipboard quick
+action when the pasteboard holds a `whalerein://pair` link, and manual-link and
+self-signed-CA drawers as secondary entries. On Cloud the container materializes
+`instances/standalone/instance.toml` through Core's `appConfigPrepareInstance` and
+holds an in-memory Standalone bridge, but it never writes `app.active_instance`:
+back, cancel, a process kill or a revocation destroys the temporary bridge and
+leaves Cloud selected. Importing or removing a CA in the drawer rewrites only the
+Standalone instance config and reloads only that temporary bridge; when the
+active instance is already Standalone the same intent reloads the activation
+instead, so Core re-reads the trust root. Only a completed Core pairing persists
+`activate(id: "standalone")` and replaces the AppRuntime activation; a failed
+activation switch after the pairing leaves the document unchanged and surfaces
+the single switch-failure alert. A `whalerein://pair` link opened from another app
+enters the same container (queued on its pairing model when the container is
+already open); a link delivered while an unpaired Standalone instance is active
+still goes to the inline invitation entry. The clipboard quick action is shown
+from `UIPasteboard.hasStrings` only, because reading the contents on appearance
+raises the iOS paste prompt; the contents are read and validated on the explicit
+tap before use. A `tls_untrusted` pairing failure opens
+the CA drawer in place with a retry, and an insecure `http://` invitation shows a
+text and icon warning on the fingerprint page before it can be confirmed. The
+fingerprint page is driven by Core's side-effect-free `pairing_preflight` facts
+(canonical server origin, plaintext and local-network flags, bound-server
+conflict) plus the confirmed Host fingerprint. A conflict with a different bound
+self-hosted server is rejected before any pairing traffic starts. The active
 instance's `isStandalone` flag is the only mode test; Cloud mode is never
 inferred from a missing Cloud model. Cloud Settings hides the device-management
 forget/revoke page, and a device reset can never route a Cloud instance into
-invitation pairing. Swift opens the URL returned by Core in
+invitation pairing.
+
+Camera and local-network access are declared in both Info.plist channels
+(`NSCameraUsageDescription`, `NSLocalNetworkUsageDescription`) and localized
+through `Resources/InfoPlist.xcstrings`. A denied or unavailable camera degrades
+in place to guidance, an "open Settings" action and the manual-paste entry; the
+scanner never dead-ends. ATS is unchanged on purpose: Core performs HTTP/WebSocket
+I/O with its own rustls client instead of URLSession, so App Transport Security
+does not gate a self-hosted `http://` server, and the app still refuses silent
+`https -> http` downgrades in Core's `StandaloneFlexible` policy. Settings lists
+the paired self-hosted computers from Core's `HostRow` projection with each
+Host's fingerprint and Access origin; "remove this computer only" dispatches
+Core's `RemoveStandaloneHost`, which keeps the instance paired and promotes or
+clears the remaining Host selection, while the page also manages the self-signed
+CA and states that self-hosted mode has no official push channel.
+Swift opens the URL returned by Core in
 `ASWebAuthenticationSession` with callback
 scheme `whalerein`; it never renders credential fields, and Passkey/email are
 handled by the hosted page. Core owns the attempt ID, PKCE S256 verifier,

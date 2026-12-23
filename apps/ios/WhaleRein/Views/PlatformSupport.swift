@@ -80,6 +80,19 @@ extension View {
 /// Clipboard access used by invitation paste and code-block copy. Catalyst and
 /// iOS use UIKit; a future plain-macOS target falls back to AppKit.
 enum PlatformPasteboard {
+    /// Whether the pasteboard holds anything. Checking the count does not
+    /// display the iOS paste prompt; reading `string` does, so callers show a
+    /// quick action from this flag and read the contents only on an explicit tap.
+    static var hasStrings: Bool {
+        #if canImport(UIKit)
+        UIPasteboard.general.hasStrings
+        #elseif canImport(AppKit)
+        NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
+        #else
+        false
+        #endif
+    }
+
     static var string: String? {
         #if canImport(UIKit)
         return UIPasteboard.general.string

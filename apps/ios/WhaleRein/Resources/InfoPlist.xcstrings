@@ -1,0 +1,40 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSCameraUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WhaleRein uses the camera to scan the pairing QR code shown in WhaleRein Hub on your computer."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WhaleRein 使用相机扫描电脑上 WhaleRein Hub 显示的配对二维码。"
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WhaleRein connects to your self-hosted server on the local network to sync your AI coding sessions."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WhaleRein 需要访问本地网络，以连接你的自建服务器并同步 AI 编程会话。"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

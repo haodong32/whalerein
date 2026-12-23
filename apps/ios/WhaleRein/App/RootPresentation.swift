@@ -23,6 +23,10 @@ final class RootPresentation {
     /// they must disappear with the identity/activation that started the fork.
     var forkingSessionId: String?
     var forkFailure: ForkFailure?
+    /// Standalone pairing container (scanner, drawers, fingerprint page). It owns
+    /// an in-memory bridge when the app is on Cloud, so it must disappear with
+    /// the identity that opened it.
+    var showsStandalonePairing = false
 
     /// Drop every root-owned surface that belongs to the identity being torn
     /// down, including sheets, the fork banner and the fork failure alert.
@@ -32,5 +36,6 @@ final class RootPresentation {
         createHostId = nil
         forkingSessionId = nil
         forkFailure = nil
+        showsStandalonePairing = false
     }
 }

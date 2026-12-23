@@ -106,33 +106,40 @@ extension RootView {
     }
 }
 
-/// Confirmation raised when a Standalone invitation link arrives while a Cloud
-/// instance is active. The sheet is never presented before the user confirms
-/// the switch.
-struct StandalonePairingPromptModifier: ViewModifier {
+/// Standalone pairing container plus the one failure alert.
+///
+/// The Cloud-mode "switch first, then pair" confirmation prompt is superseded by
+/// the container itself, which holds a temporary Standalone bridge and never
+/// changes the persisted active instance before a completed pairing. That leaves
+/// exactly one alert on this branch (an activation switch that fails after
+/// Core already committed the pairing), instead of two stacked `.alert`
+/// modifiers competing for the same presentation slot.
+struct StandalonePairingSheetModifier: ViewModifier {
     let runtime: AppRuntime
 
     func body(content: Content) -> some View {
-        // Read the observable flags in the modifier body so alerts appear and
-        // disappear with them; the setters own pending-URL and error cleanup.
-        let isPromptVisible = runtime.isStandalonePairingPromptVisible
+        let isPresented = runtime.presentation.showsStandalonePairing
+            && runtime.standaloneFlowSession != nil
         let switchError = runtime.standaloneSwitchError
         content
-            .alert(
-                L10nKey.cloudPairingLinkTitle.string,
+            .sheet(
                 isPresented: Binding(
-                    get: { isPromptVisible },
-                    set: { runtime.setStandalonePairingPromptVisible($0) }
+                    get: { isPresented },
+                    set: { presented in
+                        if !presented { Task { await runtime.cancelStandalonePairingFlow() } }
+                    }
                 )
             ) {
-                Button(L10n.commonCancel.key, role: .cancel) {
-                    runtime.cancelStandalonePairingLink()
+                if let session = runtime.standaloneFlowSession {
+                    StandalonePairingFlowView(model: session.model) {
+                        Task { await runtime.cancelStandalonePairingFlow() }
+                    }
+                    .modifier(RuntimeContextMarker(
+                        environment: runtime.activeInstance?.environment,
+                        isFixture: runtime.environment.usesFixtures
+                    ))
+                    .privacyShieldFromEnvironment()
                 }
-                Button(L10n.cloudSwitchAndPair.key) {
-                    runtime.confirmStandalonePairingLink()
-                }
-            } message: {
-                Text(L10n.cloudPairingLinkMessage.key)
             }
             .alert(
                 L10nKey.serviceSwitchFailedTitle.string,

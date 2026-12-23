@@ -554,6 +554,7 @@ extension AppRuntime {
         }
         isSwitchingInstance = true
         defer { isSwitchingInstance = false }
+        discardStandalonePairingSession()
         let rootDir = environment.dataDirectory
         let config: AppConfigurationStore
         do {
@@ -640,6 +641,10 @@ extension AppRuntime {
             isFixtureBacked: false,
             onDeviceReset: {},
             appLog: appLog
+        )
+        standaloneHosts = StandaloneHostsModel(
+            bridge: newBridge,
+            hasCA: active.hasStandaloneCA
         )
         accountSettings = newBridge != nil ? AccountSettingsModel(bridge: newBridge) : nil
         cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: active)
@@ -823,6 +828,7 @@ extension AppRuntime {
     func deviceDidReset() {
         clearIdentityScopedFiles()
         lifecycleEpoch &+= 1
+        discardStandalonePairingSession()
         notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
@@ -850,6 +856,7 @@ extension AppRuntime {
         clearIdentityScopedFiles()
         guard !isRevoked else { return }
         lifecycleEpoch &+= 1
+        discardStandalonePairingSession()
         notice = nil
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
@@ -880,8 +887,7 @@ extension AppRuntime {
         bridge?.stopHostMonitor()
         conversation = nil
         pendingDeepLink = nil
-        pendingStandalonePairingURL = nil
-        isStandalonePairingPromptVisible = false
+        discardStandalonePairingSession()
         pairing.reset()
         applySelectedHost(nil)
         isOfflineCached = false
@@ -1131,111 +1137,21 @@ extension AppRuntime {
     /// Invitation pairing exists only in Standalone mode. Cloud computers are
     /// authorized by signing in with the same account on the desktop Hub.
     func openManualPairing() {
-        guard !isRevoked, activeInstance?.isStandalone == true else {
+        guard !isRevoked else {
             appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
             return
         }
-        router.present(.invitation)
-    }
-
-    private var currentPairingLifecycle: PairingLifecycle {
-        PairingLifecycle(epoch: lifecycleEpoch, generation: activationGeneration)
-    }
-
-    /// The pairing flow may either stay on the same activation or perform the
-    /// one Standalone switch it requested. Any other lifecycle transition
-    /// invalidates the captured work.
-    private func pairingLifecycleIsCurrent(
-        from start: PairingLifecycle,
-        to end: PairingLifecycle
-    ) -> Bool {
-        guard !isRevoked, end == currentPairingLifecycle else { return false }
-        if end.generation == start.generation {
-            return end.epoch == start.epoch
+        guard activeInstance?.isStandalone == true else {
+            appLog.log(.notice, .pairing, "pairing.manualPairingIgnored")
+            return
         }
-        return end.generation == start.generation &+ 1
-            && end.epoch == start.epoch &+ 1
-            && activeInstance?.isStandalone == true
-    }
-
-    /// Switch to the Standalone instance when needed, then open invitation
-    /// pairing. The Cloud welcome page's secondary action uses this so the
-    /// invitation sheet is never presented while a Cloud instance is active.
-    @discardableResult
-    func openStandalonePairing() async -> Bool {
-        guard !isRevoked else { return false }
-        let start = currentPairingLifecycle
-        guard let end = await ensureStandaloneForPairing(),
-              pairingLifecycleIsCurrent(from: start, to: end)
-        else { return false }
-        presentInvitationIfNeeded()
-        return true
-    }
-
-    /// Confirm the prompt raised for a Standalone invitation link that arrived
-    /// in Cloud mode. The URL is consumed synchronously so the alert dismissal
-    /// cannot race the switch; pairing is presented only after the switch
-    /// succeeds.
-    @discardableResult
-    func confirmStandalonePairingLink() -> Task<Void, Never>? {
-        guard !isRevoked, let url = pendingStandalonePairingURL else { return nil }
-        pendingStandalonePairingURL = nil
-        isStandalonePairingPromptVisible = false
-        return Task { [weak self] in
-            guard let self, !self.isRevoked else { return }
-            let start = self.currentPairingLifecycle
-            guard let end = await self.ensureStandaloneForPairing(),
-                  self.pairingLifecycleIsCurrent(from: start, to: end)
-            else { return }
-            self.presentInvitationIfNeeded()
-            await self.pairing.handleOpenURL(url)
+        // An unpaired Standalone instance already renders the inline invitation;
+        // a paired one adds another computer through the pairing container.
+        if !isPaired {
+            router.present(.invitation)
+            return
         }
-    }
-
-    private func ensureStandaloneForPairing() async -> PairingLifecycle? {
-        guard !isRevoked, !isSwitchingInstance else { return nil }
-        standaloneSwitchError = nil
-        if activeInstance?.isStandalone == true {
-            return currentPairingLifecycle
-        }
-        guard let standalone = standaloneServiceOption() else {
-            standaloneSwitchError = .configuration
-            appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
-            return nil
-        }
-        if let error = await switchToService(standalone) {
-            if !isRevoked {
-                standaloneSwitchError = error
-                appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
-            }
-            return nil
-        }
-        guard !isRevoked, activeInstance?.isStandalone == true else {
-            if !isRevoked {
-                standaloneSwitchError = .configuration
-                appLog.log(.error, .pairing, "pairing.standaloneSwitchFailed")
-            }
-            return nil
-        }
-        return currentPairingLifecycle
-    }
-
-    /// Dismiss the Cloud-mode switch prompt and discard the pending link.
-    func cancelStandalonePairingLink() {
-        setStandalonePairingPromptVisible(false)
-    }
-
-    /// Single setter for the switch prompt so any dismissal path, including a
-    /// system dismissal that never runs Cancel, discards the stored link.
-    func setStandalonePairingPromptVisible(_ visible: Bool) {
-        isStandalonePairingPromptVisible = visible
-        if !visible {
-            pendingStandalonePairingURL = nil
-        }
-    }
-
-    private func standaloneServiceOption() -> AppServiceOption? {
-        serviceSelectionContext.options.first { $0.service == .standalone }
+        openStandalonePairingFlow()
     }
 
     /// An unpaired Standalone instance renders `InvitationView` inline once the
@@ -1595,14 +1511,24 @@ extension AppRuntime {
             appLog.log(.notice, .pairing, "pairing.nonPairingLinkIgnored")
             return
         }
-        guard activeInstance?.isStandalone == true else {
-            pendingStandalonePairingURL = url
-            isStandalonePairingPromptVisible = true
+        guard generation == activationGeneration else { return }
+        // An open container receives the link on its own pairing model, which
+        // queues it while another pairing step is in flight.
+        if let session = standaloneFlowSession {
+            presentation.showsStandalonePairing = true
+            await session.model.handleOpenURL(url)
             return
         }
-        guard generation == activationGeneration else { return }
-        presentInvitationIfNeeded()
-        await pairing.handleOpenURL(url)
+        // An unpaired Standalone instance owns the inline invitation surface.
+        if activeInstance?.isStandalone == true, !isPaired {
+            presentInvitationIfNeeded()
+            await pairing.handleOpenURL(url)
+            return
+        }
+        // Every other case enters the pairing container. On Cloud the persisted
+        // active instance is untouched and the container holds a temporary
+        // in-memory Standalone bridge.
+        _ = await beginStandalonePairingFlow(initialURL: url)
     }
 
     // MARK: - Instance CA & Local configuration
@@ -1693,76 +1619,103 @@ extension AppRuntime {
 
     private func clearActivationScopedPresentation() {
         notice = nil
+        // Root-owned sheets carry identity-scoped data and disappear with the
+        // activation that opened them.
         presentation.dismissOwnedSheets()
-        // A pairing link is app-level intent: switching to the target
-        // Standalone instance is how the user confirms it, so the pending URL
-        // and prompt survive the switch. Only presentation from the previous
-        // activation is dropped.
         standaloneSwitchError = nil
         pendingDeepLink = nil
     }
 
-    func switchInstance(id: String) async -> AppErrorCode? {
+    /// Switch the active instance. Core's `prepare` materializes the target
+    /// instance config without changing `app.active_instance`, so a failed bridge
+    /// open leaves the persisted selection and the running activation untouched.
+    /// The selection is persisted only after a usable bridge exists.
+    func switchInstance(
+        id: String,
+        preservingStandaloneFlow: Bool = false
+    ) async -> AppErrorCode? {
         guard !isSwitchingInstance,
               let config = environment.configuration,
-              let target = config.instances.first(where: { $0.id == id }) else {
+              config.instances.contains(where: { $0.id == id }) else {
             return .unavailable
         }
         isSwitchingInstance = true
         defer { isSwitchingInstance = false }
+        let lifecycle = lifecycleEpoch
+        let target: AppInstance
         do {
-            let lifecycle = lifecycleEpoch
-            let newBridge = try await environment.makeBridge(for: target)
-            guard lifecycle == lifecycleEpoch else { return .cancelled }
-            _ = try config.activate(id: id)
-            bridge?.closeConversation()
-            bridge?.stopHostMonitor()
-            activationGeneration &+= 1
-            lifecycleEpoch &+= 1
-            let generation = activationGeneration
-            clearActivationScopedPresentation()
-            bridge = newBridge
-            bootstrapError = nil
-            activeInstance = target
-            dataDirectory = target.dataDirectory
-            didFinishLaunchRestore = false
-            rootState = .restoring
-            conversation = nil
-            didBootstrap = false
-            refreshPairedState()
-            prefersInvitationAfterDeviceReset = false
-            applySelectedHost(
-                newBridge.shell?.lastSession?.hostId
-                    ?? newBridge.shell?.defaultHost
-            )
-            defaultRunningDelivery = config.defaultRunningDelivery
-            pairing = PairingModel(bridge: newBridge)
-            diagnostics = DiagnosticsModel(
-                bridge: newBridge,
-                appVersion: environment.appVersion,
-                stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
-                    in: environment.dataDirectory,
-                    instanceId: target.id
-                )
-            )
-            settings = SettingsModel(
-                bridge: newBridge,
-                appVersion: environment.appVersion,
-                dataDirectory: target.dataDirectory,
-                isStaging: options.staging || target.environment == .staging,
-                isFixtureBacked: environment.usesFixtures,
-                onDeviceReset: {},
-                appLog: appLog
-            )
-            accountSettings = AccountSettingsModel(bridge: newBridge)
-            cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: target)
-            installCallbacks()
-            await launchRestore()
-            reconcileSceneAfterRuntimeReplacement(generation: generation)
-            return nil
+            target = try config.prepare(instanceID: id)
         } catch {
             return error.appErrorCode
         }
+        let newBridge: AppStateBridge
+        do {
+            newBridge = try await environment.makeBridge(for: target)
+        } catch {
+            // No write happened: the previous active instance is still selected.
+            return error.appErrorCode
+        }
+        guard lifecycle == lifecycleEpoch else { return .cancelled }
+        do {
+            _ = try config.activate(id: id)
+        } catch {
+            // Core's atomic write leaves the previous selection in place.
+            return error.appErrorCode
+        }
+        if !preservingStandaloneFlow {
+            // A user-initiated activation replacement drops the pairing container
+            // with the identity it belonged to. The CA-reload path preserves it.
+            discardStandalonePairingSession()
+        }
+        bridge?.closeConversation()
+        bridge?.stopHostMonitor()
+        activationGeneration &+= 1
+        lifecycleEpoch &+= 1
+        let generation = activationGeneration
+        clearActivationScopedPresentation()
+        bridge = newBridge
+        bootstrapError = nil
+        activeInstance = target
+        dataDirectory = target.dataDirectory
+        didFinishLaunchRestore = false
+        rootState = .restoring
+        conversation = nil
+        didBootstrap = false
+        refreshPairedState()
+        prefersInvitationAfterDeviceReset = false
+        applySelectedHost(
+            newBridge.shell?.lastSession?.hostId
+                ?? newBridge.shell?.defaultHost
+        )
+        defaultRunningDelivery = config.defaultRunningDelivery
+        pairing = PairingModel(bridge: newBridge)
+        diagnostics = DiagnosticsModel(
+            bridge: newBridge,
+            appVersion: environment.appVersion,
+            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                in: environment.dataDirectory,
+                instanceId: target.id
+            )
+        )
+        settings = SettingsModel(
+            bridge: newBridge,
+            appVersion: environment.appVersion,
+            dataDirectory: target.dataDirectory,
+            isStaging: options.staging || target.environment == .staging,
+            isFixtureBacked: environment.usesFixtures,
+            onDeviceReset: {},
+            appLog: appLog
+        )
+            standaloneHosts = StandaloneHostsModel(
+                bridge: newBridge,
+                hasCA: target.hasStandaloneCA
+            )
+        accountSettings = AccountSettingsModel(bridge: newBridge)
+        cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: target)
+        installCallbacks()
+        await launchRestore()
+        reconcileSceneAfterRuntimeReplacement(generation: generation)
+        return nil
     }
 
     func makeCloudSignIn(
@@ -1826,6 +1779,10 @@ extension AppRuntime {
             isFixtureBacked: environment.usesFixtures,
             onDeviceReset: {},
             appLog: appLog
+        )
+        standaloneHosts = StandaloneHostsModel(
+            bridge: newBridge,
+            hasCA: activeInstance?.hasStandaloneCA ?? false
         )
         accountSettings = AccountSettingsModel(bridge: newBridge)
         cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: activeInstance)

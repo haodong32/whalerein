@@ -8,7 +8,7 @@
 // branches (`.restoring` and `.unavailable`) are private inline views, so those
 // two snapshots render the production `RootView` itself.
 //
-// Alerts (`ForkFailureAlert`, `AppNoticeAlert`, `StandalonePairingPromptModifier`)
+// Alerts (`ForkFailureAlert`, `AppNoticeAlert`, `StandalonePairingSheetModifier`)
 // are SwiftUI `.alert` presentations: the modifier body contains only the
 // presentation request, so the harness cannot render their content from a view
 // tree. They are reported as gaps instead of snapshotting an empty host view.

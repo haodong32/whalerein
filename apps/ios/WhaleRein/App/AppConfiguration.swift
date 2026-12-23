@@ -111,6 +111,7 @@ protocol AppConfigurationBinding {
     func validate(path: String, input: AppInstanceInput) throws -> AppConfiguration
     func save(path: String, input: AppInstanceInput) throws -> AppConfiguration
     func activate(path: String, id: String) throws -> AppConfiguration
+    func prepare(path: String, id: String) throws -> AppConfiguration
     func remove(path: String, id: String) throws -> AppConfiguration
     func setReasoningVisible(path: String, visible: Bool) throws -> AppConfiguration
     func setDefaultRunningDelivery(path: String, mode: String) throws -> AppConfiguration
@@ -138,6 +139,10 @@ final class BindingAppConfigurationBinding: AppConfigurationBinding {
 
     func activate(path: String, id: String) throws -> AppConfiguration {
         try map { try WhaleReinMobile.appConfigSetActive(path: path, id: id) }
+    }
+
+    func prepare(path: String, id: String) throws -> AppConfiguration {
+        try map { try WhaleReinMobile.appConfigPrepareInstance(path: path, id: id) }
     }
 
     func remove(path: String, id: String) throws -> AppConfiguration {
@@ -261,6 +266,27 @@ final class AppConfigurationStore {
             return configuration
         }
         return try apply { try $0.activate(path: documentPath, id: id) }
+    }
+
+    /// Materialize one instance's `instance.toml` without changing the active
+    /// selection. A shell uses this before opening a non-active instance (a
+    /// service switch or the temporary Standalone pairing bridge); `MobileAppController`
+    /// cannot open a config that was never materialized, and `active_instance`
+    /// must not be touched until the caller commits the switch.
+    @discardableResult
+    func prepare(instanceID: String) throws -> AppInstance {
+        guard binding != nil else {
+            // Fixture documents live in memory and already own their paths.
+            guard let instance = configuration.instance(id: instanceID) else {
+                throw SessionServiceError(.configuration)
+            }
+            return instance
+        }
+        let next = try apply { try $0.prepare(path: documentPath, id: instanceID) }
+        guard let instance = next.instance(id: instanceID) else {
+            throw SessionServiceError(.configuration)
+        }
+        return instance
     }
 
     @discardableResult

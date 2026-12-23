@@ -1436,8 +1436,8 @@ struct AppRuntimeTests {
         #expect(runtime.rootState == .empty(.noSessions))
     }
 
-    @Test("switching instances keeps app-level pairing intent")
-    func switchInstanceKeepsAppLevelPairingIntent() async throws {
+    @Test("switching instances discards an open standalone pairing container")
+    func switchInstanceDiscardsStandaloneFlow() async throws {
         let json = """
         {
           "host_id": "studio-mac",
@@ -1447,16 +1447,17 @@ struct AppRuntimeTests {
         """
         let (runtime, dir) = try makeFixtureRuntime(json: json)
         defer { try? FileManager.default.removeItem(at: dir) }
-        runtime.pendingStandalonePairingURL = URL(string: pairingInvitation)
-        runtime.isStandalonePairingPromptVisible = true
+        #expect(await runtime.beginStandalonePairingFlow() == nil)
+        #expect(runtime.standaloneFlowSession != nil)
+        #expect(runtime.presentation.showsStandalonePairing)
 
         #expect(await runtime.switchInstance(id: "cloud-production") == nil)
 
-        // A pairing link is app-level intent: switching to the target
-        // Standalone instance is how it is confirmed, so it survives the
-        // replacement even though identity-scoped presentation is dropped.
-        #expect(runtime.pendingStandalonePairingURL != nil)
-        #expect(runtime.isStandalonePairingPromptVisible)
+        // The container belongs to the activation that opened it: a service
+        // switch destroys the temporary bridge along with the presentation.
+        #expect(runtime.standaloneFlowSession == nil)
+        #expect(!runtime.presentation.showsStandalonePairing)
+        #expect(runtime.activeInstance?.id == "cloud-production")
     }
 
     @Test("retryConfiguration clears activation-scoped state when the reloaded document replaces the runtime")
@@ -1474,8 +1475,6 @@ struct AppRuntimeTests {
         #expect(runtime.activeInstance == nil)
 
         runtime.presentNotice(.pairingLinkDiscarded)
-        runtime.pendingStandalonePairingURL = URL(string: pairingInvitation)
-        runtime.isStandalonePairingPromptVisible = true
         runtime.standaloneSwitchError = .unavailable
         runtime.pendingDeepLink = .openSession(hostId: "old-host", sessionId: "old-session")
 
@@ -1483,8 +1482,6 @@ struct AppRuntimeTests {
         #expect(await runtime.retryConfiguration())
         #expect(runtime.activeInstance?.id == "cloud-production")
         #expect(runtime.notice == nil)
-        #expect(runtime.pendingStandalonePairingURL != nil)
-        #expect(runtime.isStandalonePairingPromptVisible)
         #expect(runtime.standaloneSwitchError == nil)
         #expect(runtime.pendingDeepLink == nil)
     }

@@ -81,6 +81,14 @@ extension L10nKey {
             return .errorInvalidInput
         case .notOpen:
             return .errorNotOpen
+        case .tlsUntrusted:
+            return .errorTlsUntrusted
+        case .localNetworkDenied:
+            return .errorLocalNetworkDenied
+        case .serverMismatch:
+            return .errorServerMismatch
+        case .insecureDowngrade:
+            return .errorInsecureDowngrade
         }
     }
 
