@@ -1,29 +1,7 @@
-// Root-level blocking surfaces: the privacy shield, the revoked device screen
-// and the placeholder shown while a conversation root is resolving.
+// Root-level blocking surfaces: the revoked device screen and the placeholder
+// shown while a conversation root is resolving.
 
 import SwiftUI
-
-struct PrivacyShieldView: View {
-    var body: some View {
-        ZStack {
-            Color(.systemBackground)
-                .ignoresSafeArea()
-            VStack(spacing: 12) {
-                WhaleReinMarkView(size: 44)
-                Text(L10n.privacyShieldTitle.key)
-                    .font(.title3.weight(.semibold))
-                    .accessibilityIdentifier("privacy.shield.title")
-                Text(L10n.privacyShieldBody.key)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(32)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("privacy.shield")
-    }
-}
 
 /// Blocking state after a remote revocation. Pairing and forgetting both leave
 /// this screen and clear navigation; neither requires finding Settings first.
@@ -237,10 +215,25 @@ struct ConversationRootPlaceholderView: View {
                     .accessibilityIdentifier("conversation.upgradeRetry")
                 }
             case .ready:
-                ContentUnavailableView {
-                    Label(L10n.switcherTitle.key, systemImage: "bubble.left.and.bubble.right")
+                if app.bridge?.shell?.loading == true {
+                    // The cached projection is on screen and the authoritative
+                    // shell is still landing: a lightweight indicator replaces
+                    // the blocking workbench placeholder instead of a full-screen
+                    // restore.
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text(L10n.conversationConnectionConnecting.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("conversation.connecting")
+                } else {
+                    ContentUnavailableView {
+                        Label(L10n.switcherTitle.key, systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .accessibilityIdentifier("conversation.placeholder")
                 }
-                .accessibilityIdentifier("conversation.placeholder")
             }
         }
         .navigationTitle(L10nKey.appName.key)
@@ -260,59 +253,6 @@ extension AppScenePhase {
         @unknown default:
             self = .active
         }
-    }
-}
-
-// MARK: - Sheet privacy shield
-
-/// One shell-owned flag shared with every presented surface. The root ZStack
-/// cannot cover a sheet because a sheet is presented in its own window, so each
-/// sheet content reads this value and renders the same opaque shield.
-private struct PrivacyShieldVisibleKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var privacyShieldVisible: Bool {
-        get { self[PrivacyShieldVisibleKey.self] }
-        set { self[PrivacyShieldVisibleKey.self] = newValue }
-    }
-}
-
-/// Covers one presented surface with the root privacy shield while the scene is
-/// inactive, backgrounded or waiting for an authorized resume.
-struct PrivacyShieldOverlay: ViewModifier {
-    let isVisible: Bool
-
-    func body(content: Content) -> some View {
-        content.overlay {
-            if isVisible {
-                PrivacyShieldView()
-                    .transition(.opacity)
-            }
-        }
-    }
-}
-
-/// Environment-driven variant for nested sheets presented from a surface that
-/// does not own the shell model (the session switcher, Settings and pairing).
-private struct EnvironmentPrivacyShieldOverlay: ViewModifier {
-    @Environment(\.privacyShieldVisible) private var isVisible
-
-    func body(content: Content) -> some View {
-        content.privacyShield(isVisible)
-    }
-}
-
-extension View {
-    /// Shields an individual presentation with the shell's current flag.
-    func privacyShield(_ isVisible: Bool) -> some View {
-        modifier(PrivacyShieldOverlay(isVisible: isVisible))
-    }
-
-    /// Shields a nested sheet from the shell flag carried in the environment.
-    func privacyShieldFromEnvironment() -> some View {
-        modifier(EnvironmentPrivacyShieldOverlay())
     }
 }
 

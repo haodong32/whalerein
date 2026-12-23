@@ -193,6 +193,22 @@ final class CloudSignInModel {
         await restore(allowAutoRoute: false)
     }
 
+    /// Reset the transient state a shell-seeded cold-start restore owns.
+    ///
+    /// Returns false when the model already owns a phase (an explicit sign-in or
+    /// restore is in flight); the shell projection must never overwrite it.
+    func prepareForShellRestore() -> Bool {
+        guard phase == .signedOut, !isSigningOut else { return false }
+        signOutErrorCode = nil
+        autoOpenedHostId = nil
+        hasAttemptedAutoRoute = false
+        activeCallbackState = nil
+        isAuthenticationActive = false
+        state.errorCode = nil
+        beginConnectionEpoch()
+        return true
+    }
+
     /// Explicit refresh of the directory. Never changes the signed-in account.
     func refreshDirectory() async {
         await loadDirectory()

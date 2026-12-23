@@ -72,7 +72,6 @@ struct LocalizationDepthTests {
             .approvalUnavailableBody,
             .approvalOffline,
             .approvalBusy,
-            .privacyShieldTitle,
         ]
         for key in keys {
             let english = value(key, in: en)
@@ -97,8 +96,6 @@ struct LocalizationDepthTests {
             return
         }
         let keys: [L10nKey] = [
-            .privacyShieldTitle,
-            .privacyShieldBody,
             .hostsAdd,
             .settingsAddHost,
             .revokedTitle,

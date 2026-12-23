@@ -27,7 +27,6 @@ struct SettingsSupportView: View {
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView(model: diagnostics)
                 .modifier(runtimeMarker)
-                .privacyShieldFromEnvironment()
         }
         .sheet(item: Binding<LogShareFile?>(
             get: {

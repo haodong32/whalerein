@@ -264,22 +264,17 @@ struct ProjectSessionsView: View {
         .accessibilityIdentifier("project.failed")
     }
 
-    /// Apply this project's Core scope. Popping the screen cancels the task, so
-    /// the scope must never be dispatched after the drill-down is gone — the
-    /// root list would stay filtered with no project screen to explain it.
+    /// Apply this project's Core scope. One `LoadSessionsFor` sets the workspace
+    /// filter and requests page one in the same transition, so the drill-down no
+    /// longer loads an unfiltered page and immediately reloads filtered. Popping
+    /// the screen cancels the task, so the scope must never be dispatched after
+    /// the drill-down is gone — the root list would stay filtered with no project
+    /// screen to explain it.
     private func activate() async {
         guard !hostId.isEmpty else { return }
         activeProjectScopeCwd = project.cwd
-        if bridge.sessionHostId != hostId {
-            await bridge.loadSessions(hostId: hostId)
-            guard !Task.isCancelled, bridge.sessionHostId == hostId else { return }
-        }
-        // Cancellation can arrive while the load above was in flight, or
-        // between activation and this dispatch when the Host was already
-        // current. Check immediately before mutating Core's root filter.
         guard !Task.isCancelled else { return }
-        // The Core action reloads page 1 when the filter actually changes.
-        await bridge.setSessionWorkspaceFilter(project.cwd)
+        await bridge.loadSessionsFor(hostId: hostId, cwd: project.cwd)
     }
 
     /// Hand the root list back to the unfiltered view when this drill-down is
@@ -291,7 +286,7 @@ struct ProjectSessionsView: View {
 
     private func reload() async {
         if bridge.cwdFilter == project.cwd {
-            await bridge.loadSessions(hostId: hostId)
+            await bridge.loadSessionsFor(hostId: hostId, cwd: project.cwd)
         } else {
             await activate()
         }

@@ -80,9 +80,9 @@ struct BackgroundPersistenceTests {
         #expect(bridge.conversation?.availability == .reconnecting)
 
         let resume = runtime.scenePhaseDidChange(.active)
-        #expect(runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.observationSuspended)
         await resume.value
-        #expect(!runtime.isPrivacyShieldVisible)
+        #expect(runtime.scene.isActiveAndResumed)
         let resumed = await waitUntil { bridge.conversation?.availability == .live }
         #expect(resumed, "the watch must reconnect from Core's retained cursor after the pause")
     }
@@ -100,18 +100,25 @@ struct BackgroundPersistenceTests {
             bridge.openHostId == hostId
                 && bridge.openSessionId == sessionId
                 && bridge.conversation?.availability == .live
-                && bridge.isHostMonitorActive
         }
         #expect(ready)
 
         bridge.draftText = "ordered background draft"
+        var actions: [String] = []
+        bridge.actionObserver = { action in
+            switch action {
+            case .stopHostMonitor: actions.append("stopHostMonitor")
+            case .pauseConversation: actions.append("pauseConversation")
+            default: break
+            }
+        }
         var draftAtEnd: String?
         var pausedAtEnd = false
-        var monitorActiveAtEnd = true
+        var monitorStopDispatchedAtEnd = false
         provider.onEnd = { _ in
             draftAtEnd = try? bridge.readDraft(hostId: hostId, sessionId: sessionId)
             pausedAtEnd = bridge.conversation?.availability == .reconnecting
-            monitorActiveAtEnd = bridge.isHostMonitorActive
+            monitorStopDispatchedAtEnd = actions.contains("stopHostMonitor")
         }
 
         let transition = runtime.scenePhaseDidChange(.background)
@@ -122,7 +129,6 @@ struct BackgroundPersistenceTests {
         #expect(provider.activeCount == 1)
         #expect(try bridge.readDraft(hostId: hostId, sessionId: sessionId) == nil)
         #expect(bridge.conversation?.availability == .live)
-        #expect(bridge.isHostMonitorActive)
 
         await transition.value
 
@@ -142,7 +148,10 @@ struct BackgroundPersistenceTests {
         #expect(provider.endAttempts == 1)
         #expect(draftAtEnd == "ordered background draft")
         #expect(pausedAtEnd, "the watch must be paused before the background assertion ends")
-        #expect(!monitorActiveAtEnd, "the Host monitor must be stopped before the background assertion ends")
+        #expect(
+            monitorStopDispatchedAtEnd,
+            "the Host-monitor stop must be dispatched before the background assertion ends"
+        )
     }
 
     @Test("a background assertion ends even when a runtime replacement fences the transition")
@@ -186,7 +195,6 @@ struct BackgroundPersistenceTests {
             bridge.openHostId == hostId
                 && bridge.openSessionId == sessionId
                 && bridge.conversation?.availability == .live
-                && bridge.isHostMonitorActive
         }
         #expect(ready)
         bridge.draftText = "draft across expiration"
@@ -260,7 +268,6 @@ struct BackgroundPersistenceTests {
             bridge.openHostId == hostId
                 && bridge.openSessionId == sessionId
                 && bridge.conversation?.availability == .live
-                && bridge.isHostMonitorActive
         }
         #expect(ready)
         bridge.draftText = "draft without an assertion window"

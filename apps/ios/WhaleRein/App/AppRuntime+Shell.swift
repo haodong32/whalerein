@@ -71,6 +71,15 @@ extension AppRuntime {
         }
     }
 
+    /// One cold-start entry point.
+    ///
+    /// Core's `Bootstrap` publishes the local cache projection (Hosts, auth and
+    /// the last/default Host's cached sessions) before the dispatch returns, then
+    /// refreshes the authoritative shell, the Cloud directory and the Host's
+    /// sessions on fenced background branches. The shell therefore leaves the
+    /// blocking `.restoring` state as soon as that first projection is available
+    /// and keeps it only when there is no local projection at all; the remaining
+    /// reconciliation arrives through the pushed snapshots.
     private func performLaunchRestore(generation: UInt64) async {
         guard generation == activationGeneration else { return }
         defer {
@@ -85,65 +94,222 @@ extension AppRuntime {
             guard generation == activationGeneration else { return }
         }
         #endif
+        guard let bridge else { return }
+        let shellRevision = bridge.shell?.revision ?? 0
+        let sessionRevision = bridge.sessionList?.revision ?? 0
+
+        // One entry point owns the cold start: the shell issues no separate
+        // shell refresh, Host load or session load alongside it.
+        do {
+            try await bridge.dispatch(.bootstrap)
+        } catch {
+            guard generation == activationGeneration else { return }
+            if let access = bridge.shell?.access { applyCoreAccess(access) }
+            if !isAccessBlocked {
+                rootState = .failed(error.appErrorCode)
+            }
+            return
+        }
+        guard generation == activationGeneration else { return }
+        bridge.refresh(.shell)
+
+        // Fixtures need the deterministic cache/authoritative publish before the
+        // root is routed. A live launch never waits here: the cache-first
+        // projection is already published when `Bootstrap` returns, and the
+        // background branches reconcile through the pushed snapshots.
+        if environment.usesFixtures {
+            _ = await bridge.awaitProjectionSettlement(
+                shellRevision: shellRevision,
+                sessionRevision: sessionRevision
+            )
+            guard generation == activationGeneration else { return }
+            bridge.refresh(.shell)
+        }
+
+        if let access = bridge.shell?.access {
+            applyCoreAccess(access)
+        }
+        switch bridge.shell?.access {
+        case .revoked?, .upgradeRequired?:
+            return
+        case .none?, nil:
+            break
+        }
+        // A successful authoritative projection that reports no retained access
+        // block confirms the Host is usable again. Clear a blocking root left by
+        // an earlier pairing or launch attempt so the unpaired path can fall
+        // through to the welcome/invitation root.
+        switch rootState {
+        case .failed, .upgradeRequired:
+            rootState = .restoring
+        default:
+            break
+        }
+        guard !isRevoked, !isAccessBlocked else { return }
+        refreshPairedState()
+        clearUnownedIdentityFilesIfNeeded()
+
+        if bridge.hasLocalShellProjection {
+            applySelectedHost(
+                AppRuntime.launchHostSelection(
+                    autoOpenedHostId: nil,
+                    lastSessionHostId: bridge.shell?.lastSession?.hostId,
+                    defaultHostId: bridge.shell?.defaultHost,
+                    onlineHostIds: bridge.shell?.hosts.filter(\.online).map(\.hostId) ?? [],
+                    firstHostId: bridge.shell?.hosts.first?.hostId
+                )
+            )
+            // The cache-first publish already carries the retained Cloud account;
+            // seeding it here keeps Settings and the switcher correct without a
+            // second Cloud/account read.
+            await seedCloudFromShell(bridge)
+            guard generation == activationGeneration else { return }
+            await settlePairedRootFromProjection(generation: generation)
+            return
+        }
+
+        // No local projection (first launch or a signed-out Cloud install): keep
+        // the full-screen restoring state until the authoritative account read
+        // lands.
         var autoOpenedHostId: String?
         if let cloud = cloudSignIn {
             await cloud.restore()
             autoOpenedHostId = cloud.autoOpenedHostId
             guard generation == activationGeneration else { return }
-        }
-        if let bridge {
-            var shellRefreshFailed = false
-            do {
-                try await bridge.dispatch(.refreshShell)
-            } catch {
-                shellRefreshFailed = true
-                guard generation == activationGeneration else { return }
-            }
-            guard generation == activationGeneration else { return }
             bridge.refresh(.shell)
-            let access = bridge.shell?.access
-            if let access {
-                applyCoreAccess(access)
-            }
-            switch access {
+            if let access = bridge.shell?.access { applyCoreAccess(access) }
+            switch bridge.shell?.access {
             case .revoked?, .upgradeRequired?:
                 return
             case .none?, nil:
                 break
             }
-            // A successful authoritative refresh that reports no retained
-            // access block confirms the Host is usable again. Clear a blocking
-            // root left by an earlier pairing or launch attempt here so the
-            // unpaired path can fall through to the welcome/invitation root.
-            if !shellRefreshFailed {
-                switch rootState {
-                case .failed, .upgradeRequired:
-                    rootState = .restoring
-                default:
-                    break
-                }
-            }
-            if isAccessBlocked { return }
-            refreshPairedState()
-            clearUnownedIdentityFilesIfNeeded()
-            let shell = bridge.shell
-            applySelectedHost(
-                AppRuntime.launchHostSelection(
-                    autoOpenedHostId: autoOpenedHostId,
-                    lastSessionHostId: shell?.lastSession?.hostId,
-                    defaultHostId: shell?.defaultHost,
-                    onlineHostIds: shell?.hosts.filter(\.online).map(\.hostId) ?? [],
-                    firstHostId: shell?.hosts.first?.hostId
-                )
+        }
+        refreshPairedState()
+        clearUnownedIdentityFilesIfNeeded()
+        applySelectedHost(
+            AppRuntime.launchHostSelection(
+                autoOpenedHostId: autoOpenedHostId,
+                lastSessionHostId: bridge.shell?.lastSession?.hostId,
+                defaultHostId: bridge.shell?.defaultHost,
+                onlineHostIds: bridge.shell?.hosts.filter(\.online).map(\.hostId) ?? [],
+                firstHostId: bridge.shell?.hosts.first?.hostId
             )
-        }
-        if isPaired {
-            if generation == activationGeneration {
-                didFinishLaunchRestore = true
-            }
-            await bootstrapConversation()
+        )
+        guard isPaired else { return }
+        // The cache-less branch has no cached session page, so it loads the
+        // selected Host's first page once before routing.
+        if let hostId = selectedHostId {
+            await loadSessionsForRuntime(hostId: hostId)
             guard generation == activationGeneration else { return }
+            bridge.refresh(.shell)
+            if let access = bridge.shell?.access { applyCoreAccess(access) }
+            guard !isAccessBlocked else { return }
         }
+        await settlePairedRootFromProjection(generation: generation)
+    }
+
+    /// Seed the Cloud presentation from Core's cache-first projection. The
+    /// account and directory come from the publish Bootstrap already made, so
+    /// this performs no network read.
+    private func seedCloudFromShell(_ bridge: AppStateBridge) async {
+        guard let cloud = cloudSignIn, cloud.phase == .signedOut else {
+            cloudSignIn?.applyShellDirectory(bridge.shellCloudHosts)
+            return
+        }
+        guard let account = bridge.shellCloudAccount else { return }
+        await cloud.applyShellRestore(
+            account: account,
+            logoutPending: bridge.shell?.cloud.logoutPending ?? false,
+            directory: bridge.shellCloudHosts,
+            allowAutoRoute: false
+        )
+    }
+
+    /// Route the paired root from the projection that is already published,
+    /// without issuing any network read. The cache-first page and the ordered
+    /// bootstrap branches keep this projection current afterwards.
+    private func settlePairedRootFromProjection(generation: UInt64) async {
+        guard generation == activationGeneration, let bridge else { return }
+        guard !isRevoked, !isAccessBlocked, isPaired else { return }
+        if let access = bridge.shell?.access {
+            applyCoreAccess(access)
+        }
+        guard !isAccessBlocked else { return }
+        let hosts = bridge.hosts
+        guard !hosts.isEmpty else {
+            rootState = .empty(.noHosts)
+            return
+        }
+        if let code = bridge.hostsLoadError, bridge.hostsLoadStatus == .failed {
+            rootState = .failed(code)
+            return
+        }
+        if let error = bridge.sessionList?.error,
+           bridge.sessionList?.displayState == .failed {
+            rootState = .failed(AppStateBridge.appErrorCode(error.code))
+            return
+        }
+        // A session inherited from Core's projection can be hidden from the
+        // visible list; one details read detects a revoked hidden session at
+        // cold start without a blocking shell-level session load.
+        await bridge.refreshHiddenOpenSessionDetails()
+        if let access = bridge.shell?.access {
+            applyCoreAccess(access)
+        }
+        guard !isAccessBlocked else { return }
+        // A conversation opened while the projection was settling (a deep link
+        // or a user selection) owns the root.
+        if conversation != nil {
+            didBootstrap = true
+            return
+        }
+        resolvePendingDeepLink()
+        if conversation != nil {
+            didBootstrap = true
+            return
+        }
+        let host: HostRow
+        if case let .openSession(targetHostId, _, _) = pendingDeepLink,
+           let matched = hosts.first(where: { $0.hostId == targetHostId }) {
+            host = matched
+        } else {
+            host = hosts.first(where: { $0.hostId == selectedHostId })
+                ?? hosts.first(where: { $0.hostId == bridge.shell?.defaultHost })
+                ?? hosts.first(where: \.online)
+                ?? hosts[0]
+        }
+        applySelectedHost(host.hostId)
+        let sessions = bridge.sessionRows
+        guard !sessions.isEmpty else {
+            pendingDeepLink = nil
+            rootState = .empty(.noSessions)
+            return
+        }
+        didBootstrap = true
+        if environment.scenario.entry == .sessionSwitcher {
+            rootState = .ready
+            return
+        }
+        if environment.usesFixtures {
+            let restored = bridge.shell?.lastSession
+            let session = sessions.first(where: {
+                restored?.hostId == host.hostId && $0.sessionId == restored?.sessionId
+            }) ?? sessions[0]
+            openConversation(hostId: host.hostId, session: session)
+            return
+        }
+        // Smart cold-start restore (Policy A): resume the last conversation
+        // directly only when it is still actively running or waiting for user
+        // confirmation; otherwise land cleanly on the Main Workbench.
+        if let restored = bridge.shell?.lastSession,
+           restored.hostId == host.hostId,
+           let session = sessions.first(where: { $0.sessionId == restored.sessionId }),
+           session.status == .running || session.status == .needsConfirmation {
+            openConversation(hostId: host.hostId, session: session)
+            return
+        }
+        rootState = .ready
     }
 
     /// Bootstrap owns the activation's first Host and session load. The paired
@@ -334,7 +500,11 @@ extension AppRuntime {
         else { return }
         guard bridge.hostsLoadStatus != .loading else { return }
         guard bridge.hosts.contains(where: { $0.hostId == hostId }) else {
-            if bridge.hostsLoadStatus == .ready || bridge.hostsLoadStatus == .failed {
+            // The published Host projection is the evidence that the target is
+            // absent: a cache-first or authoritative list that has arrived and
+            // does not contain the Host discards the link. An explicit load that
+            // failed with no rows also settles it.
+            if !bridge.hosts.isEmpty || bridge.hostsLoadStatus == .failed {
                 pendingDeepLink = nil
             }
             return
@@ -771,6 +941,44 @@ extension AppRuntime {
             && !isSwitchingInstance
     }
 
+    /// Reconcile the live root and the Cloud presentation with Core's latest
+    /// pushed snapshot. The cold start no longer polls or re-reads after leaving
+    /// the restoring state: the authoritative shell, the Cloud directory and the
+    /// session page arrive through this hook.
+    func projectionDidChange() {
+        guard let bridge else { return }
+        if let cloud = cloudSignIn {
+            if cloud.phase == .signedOut,
+               didFinishLaunchRestore,
+               let account = bridge.shellCloudAccount {
+                let generation = activationGeneration
+                Task { @MainActor [weak self] in
+                    guard let self, self.activationGeneration == generation else { return }
+                    await cloud.applyShellRestore(
+                        account: account,
+                        logoutPending: bridge.shell?.cloud.logoutPending ?? false,
+                        directory: bridge.shellCloudHosts,
+                        allowAutoRoute: false
+                    )
+                }
+            } else {
+                cloud.applyShellDirectory(bridge.shellCloudHosts)
+            }
+        }
+        guard didFinishLaunchRestore, !isRevoked, !isAccessBlocked else { return }
+        resolvePendingDeepLink()
+        // The cached projection can report an empty root before the ordered
+        // bootstrap branch lands its rows; upgrade that placeholder in place.
+        guard conversation == nil else { return }
+        switch rootState {
+        case .empty(.noHosts) where !bridge.hosts.isEmpty,
+             .empty(.noSessions) where !bridge.sessionRows.isEmpty:
+            rootState = .ready
+        default:
+            break
+        }
+    }
+
     func shellAuthDidChange(_ auth: AuthState) {
         guard canReconcileShellChange, !settings.isBusy else { return }
         if let cloud = cloudSignIn {
@@ -1077,9 +1285,7 @@ extension AppRuntime {
         scenePhase = phase
         guard let transition = scene.accept(phase) else {
             // A duplicate notification must not run any side effect twice.
-            // Re-apply the current presentation only; a pending resume keeps
-            // the shield up.
-            reapplyCurrentScenePresentation()
+            // The pending transition keeps owning its work.
             return sceneTransitionTask ?? Task {}
         }
         let activation = activationGeneration
@@ -1113,7 +1319,6 @@ extension AppRuntime {
         } else {
             assertion = nil
         }
-        applyScenePresentation(for: transition)
         let previous = sceneTransitionTask
         let task = Task { [weak self] in
             defer {
@@ -1144,47 +1349,6 @@ extension AppRuntime {
         )
     }
 
-    /// Applies the immediate, non-async part of one accepted phase. The shield
-    /// is set here so a sensitive surface is covered before any actual work
-    /// starts and before the system takes its app-switcher snapshot.
-    private func applyScenePresentation(for transition: AppSceneLifecycle.Transition) {
-        switch transition.phase {
-        case .inactive:
-            isPrivacyShieldVisible = true
-        case .background:
-            isPrivacyShieldVisible = true
-        case .active:
-            if isRevoked {
-                // The revoked screen carries no conversation content.
-                isPrivacyShieldVisible = false
-            } else if transition.resumesObservation {
-                // Keep the last authorized frame covered until the ordered
-                // resume has reconciled it from Core's retained cursor.
-                isPrivacyShieldVisible = true
-            } else {
-                isPrivacyShieldVisible = false
-            }
-        }
-    }
-
-    /// Idempotent presentation for a repeated notification for the current
-    /// phase. Unlike a real transition it never starts or completes a resume,
-    /// and it never reveals content while a background resume is pending.
-    private func reapplyCurrentScenePresentation() {
-        switch scene.phase {
-        case .inactive, .background:
-            isPrivacyShieldVisible = true
-        case .active:
-            if isRevoked {
-                isPrivacyShieldVisible = false
-            } else if scene.observationSuspended {
-                isPrivacyShieldVisible = true
-            } else {
-                isPrivacyShieldVisible = false
-            }
-        }
-    }
-
     /// Async half of one accepted transition. Background suspension always
     /// runs inside the bounded background assertion, even when a newer
     /// notification superseded it, because losing the draft flush or leaving
@@ -1205,77 +1369,79 @@ extension AppRuntime {
             await bridge?.stopHostMonitorAndWait()
         case .active:
             if transition.resumesObservation {
-                await resumeObservationAfterBackground(transition)
+                resumeAfterBackground(transition)
             }
             // A path change received while inactive or while the resume
             // reconnect was in flight was recorded, not consumed. Replay it
-            // once the active resume has revealed the scene (or immediately for
+            // once the active resume has settled (or immediately for
             // an inactive -> active transition, which has no resume step).
             guard scene.isCurrent(transition) else { return }
             await reconcileDeferredNetworkPathChange()
         }
     }
 
-    /// One ordered foreground resume for the currently selected, authorized
-    /// session. The shield stays up until the watch has reconnected from Core's
-    /// retained cursor; every step after an await is fenced against a newer
-    /// transition and a replaced runtime.
-    private func resumeObservationAfterBackground(_ transition: AppSceneLifecycle.Transition) async {
+    /// One foreground resume. It is a silent background reconnect: the scene is
+    /// marked resumed immediately, Core's `Resume` action restarts the Host
+    /// monitor and reloads the current Host's sessions without a blocking read,
+    /// and the open conversation's watch is reattached by its own background
+    /// task. `Resume` deliberately does not own the conversation observation, so
+    /// the shell still reattaches exactly the open session.
+    private func resumeAfterBackground(_ transition: AppSceneLifecycle.Transition) {
         guard scene.isCurrent(transition) else { return }
-        let activation = activationGeneration
-        if isRevoked {
-            // The revoked screen carries no conversation content and needs no
-            // watch or host probe.
-            revealAfterSceneTransition(transition)
+        guard isPaired, !isRevoked else {
+            completeBackgroundResume(transition)
             return
         }
-        guard isPaired else {
-            revealAfterSceneTransition(transition)
-            return
+        completeBackgroundResume(transition)
+        guard scene.isCurrent(transition) else { return }
+        #if DEBUG
+        if let probe = sceneResumeProbe {
+            Task { await probe() }
         }
-        if let bridge {
-            let hostIds = bridge.hosts.map(\.hostId)
-            if !hostIds.isEmpty {
-                bridge.startHostMonitor(hostIds: hostIds)
-            }
-            if let active = conversation,
-               bridge.openHostId == active.hostId,
+        #endif
+        bridge?.dispatchIgnoringFailure(.resume)
+        restartOpenConversationAfterBackground()
+    }
+
+    /// Reattach the open conversation's Core observation after a background
+    /// pause. Runs off the scene transition so the resumed frame is never held
+    /// behind a reconnect, and every step is fenced against a replaced runtime.
+    private func restartOpenConversationAfterBackground() {
+        guard let bridge, let active = conversation else { return }
+        let generation = activationGeneration
+        Task { @MainActor [weak self] in
+            guard let self, self.activationGeneration == generation else { return }
+            if bridge.openHostId == active.hostId,
                bridge.openSessionId == active.sessionId,
                bridge.conversation?.status != .failed {
                 await bridge.reconnectConversation()
-            } else if let active = conversation, bridge.host(active.hostId) != nil {
-                await bridge.openConversation(
-                    hostId: active.hostId,
-                    sessionId: active.sessionId,
-                    title: active.title
-                )
-            } else if let hostId = selectedHostId ?? bridge.hosts.first?.hostId {
-                await bridge.loadSessions(hostId: hostId)
+                return
             }
+            guard bridge.host(active.hostId) != nil else { return }
+            await bridge.openConversation(
+                hostId: active.hostId,
+                sessionId: active.sessionId,
+                title: active.title
+            )
         }
-        guard scene.isCurrent(transition), activationGeneration == activation else { return }
-        revealAfterSceneTransition(transition)
     }
 
-    /// Ends one background suspension and reveals the current content, but only
-    /// while this transition is still the newest. A newer background or
-    /// inactive notification keeps the shield up.
-    private func revealAfterSceneTransition(_ transition: AppSceneLifecycle.Transition) {
+    /// Ends one background suspension, but only while this transition is still
+    /// the newest. A newer background or inactive notification keeps the
+    /// observation suspended for its own resume.
+    private func completeBackgroundResume(_ transition: AppSceneLifecycle.Transition) {
         guard scene.isCurrent(transition) else { return }
         scene.observationDidResume()
-        isPrivacyShieldVisible = false
     }
 
     /// A replacement has already run launch restore against its new bridge,
     /// which is the resume for that generation. Resolve a foreground resume
-    /// queued for the old runtime so the privacy shield cannot stay up until
+    /// queued for the old runtime so the scene does not stay suspended until
     /// another background-to-active cycle. A newer replacement owns its own
     /// reconciliation.
     private func reconcileSceneAfterRuntimeReplacement(generation: UInt64) {
-        guard activationGeneration == generation,
-              scene.reconcileAfterRuntimeReplacement()
-        else { return }
-        isPrivacyShieldVisible = false
+        guard activationGeneration == generation else { return }
+        _ = scene.reconcileAfterRuntimeReplacement()
     }
 
     func handleScenePhase(_ phase: AppScenePhase) async {
@@ -1387,6 +1553,11 @@ extension AppRuntime {
                 lastNetworkPathSignature = desired
                 continue
             }
+            // A satisfied path is a real transition (the first observation is
+            // recorded as the baseline above and never reaches here). Tell Core
+            // so a reconnect sleeping on its backoff starts now; the dispatch is
+            // idempotent and performs no network I/O.
+            bridge.dispatchIgnoringFailure(.networkRestored)
             let hostIds = bridge.hosts.map(\.hostId)
             if !hostIds.isEmpty {
                 bridge.startHostMonitor(hostIds: hostIds)

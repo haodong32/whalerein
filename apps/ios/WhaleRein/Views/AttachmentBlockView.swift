@@ -156,7 +156,6 @@ struct AttachmentBlockView: View {
                         mediaType: mediaType
                     )
                 )
-                .privacyShieldFromEnvironment()
             }
         }
         .accessibilityElement(children: .contain)

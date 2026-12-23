@@ -1,5 +1,5 @@
 // Thin iOS runtime root. Owns the active AppStateBridge, per-instance
-// configuration, scene privacy shield, and the small native sheet models.
+// configuration, scene lifecycle, and the small native sheet models.
 // All cross-platform business state lives in Core's `app_state` via AppStateBridge.
 
 import Foundation
@@ -118,6 +118,12 @@ final class AppRuntime {
     /// Single writer for the cached paired projection. Explicit overrides cover
     /// revocation/sign-out/reset repairs that intentionally outrun a stale shell.
     func refreshPairedState(overriding: Bool? = nil) {
+        // A revocation is terminal for the activation: a stale paired shell
+        // projection that lands after `enterRevoked` must not resurrect it.
+        guard !isRevoked else {
+            isPaired = false
+            return
+        }
         isPaired = overriding ?? (bridge?.shell?.auth == .paired)
     }
     var isAccessBlocked: Bool {
@@ -129,7 +135,6 @@ final class AppRuntime {
     var revocationForgetError: AppErrorCode?
     /// A result the user still needs to see after the originating surface left.
     var notice: AppNotice?
-    var isPrivacyShieldVisible: Bool = false
     var isOfflineCached: Bool = false
     var prefersInvitationAfterDeviceReset: Bool = false
     var reasoningVisible: Bool = false
@@ -188,6 +193,8 @@ final class AppRuntime {
     /// Test seam for gating/observing the network-path reconnect worker before
     /// it dispatches `.reconnectConversation`.
     @ObservationIgnored var networkPathReconnectProbe: (() async -> Void)?
+    /// Test seam for observing one foreground `.resume` dispatch.
+    @ObservationIgnored var sceneResumeProbe: (() async -> Void)?
     #endif
 
     init(
@@ -270,6 +277,10 @@ final class AppRuntime {
         bridge?.onHostAuthorityLost = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
             self.hostAuthorityDidEnd()
+        }
+        bridge?.onProjectionChanged = { [weak self] in
+            guard let self, self.activationGeneration == generation else { return }
+            self.projectionDidChange()
         }
         if let access = bridge?.shell?.access {
             applyCoreAccess(access)

@@ -5258,40 +5258,6 @@
         }
       }
     },
-    "privacy.shield.body" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WhaleRein hides this conversation while the app is in the background."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App 进入后台时会隐藏此对话。"
-          }
-        }
-      }
-    },
-    "privacy.shield.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Conversation hidden"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对话已隐藏"
-          }
-        }
-      }
-    },
     "questions.customPlaceholder" : {
       "extractionState" : "manual",
       "localizations" : {

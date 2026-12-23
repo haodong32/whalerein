@@ -287,18 +287,16 @@ and `CommandReceipt`.
 
 `AppSceneLifecycle` is the one ordered owner of `active`/`inactive`/`background`
 notifications. `RootView` hands each `scenePhase` change to
-`AppRuntime.scenePhaseDidChange` synchronously, so the opaque privacy shield and
-the rendering pause are in place before the system takes its app-switcher
-snapshot and before any asynchronous work starts. For an accepted `background`
-transition the runtime also requests a UIKit background task assertion
-synchronously, before the first await, through the injected
+`AppRuntime.scenePhaseDidChange` synchronously, so the phase is recorded and the
+ordered work is serialized before any asynchronous work starts. For an accepted
+`background` transition the runtime also requests a UIKit background task
+assertion synchronously, before the first await, through the injected
 `BackgroundExecutionProviding` seam (`UIKitBackgroundExecutionProvider` in
 production, a deterministic fake in unit tests).
 
-- `inactive` shields the root and every presented sheet, pauses the approval
-  clock and scroll animation, and keeps the healthy watch, its sequence cursor,
-  the Host probe and the event subscription. It performs no network call and
-  never shows an artificial offline state.
+- `inactive` pauses the approval clock and scroll animation, and keeps the
+  healthy watch, its sequence cursor, the Host probe and the event subscription.
+  It performs no network call and never shows an artificial offline state.
 - `background` additionally persists the draft, stops the Core watch exactly
   once and stops the Host monitor before the ordered work returns. The app-level
   event consumer stays alive so no second subscription is created. The assertion
@@ -310,14 +308,22 @@ production, a deterministic fake in unit tests).
   dispatch can still outlive the window; if expiration fires, the process may
   suspend before a wedged call settles. The runtime does not claim draft or
   watch durability beyond the assertion window.
-- `active` after a brief interruption reveals the current authorized view
-  without a resubscription. After a real background entry it keeps the shield
-  up, restarts exactly one watch from Core's retained cursor, refreshes the
-  authoritative facets and only then reveals the reconciled view.
+- `active` after a brief interruption keeps the current authorized view without
+  a resubscription. After a real background entry the scene is marked resumed
+  immediately and Core's `Resume` action restarts Host monitoring and reloads the
+  current Host's sessions in the background; the open conversation's watch is
+  reattached by its own fenced task. This is a silent background reconnect: the
+  last authorized frame stays on screen, there is no blocking surface and no
+  transition waits for a network read.
 - Notifications are coalesced per phase and carry a monotonic generation. A
-  completion from an older transition cannot reveal content, start a second
-  watch or refresh a surface after a newer phase arrived. Real transport loss
-  and grant revocation still surface through their existing paths.
+  completion from an older transition cannot resume a watch, settle the
+  suspended observation or refresh a surface after a newer phase arrived. Real
+  transport loss and grant revocation still surface through their existing
+  paths.
+- The shell's `NWPathMonitor` observer dispatches Core's `NetworkRestored` action
+  on a real connectivity change (never on the initial baseline) so a reconnect
+  sleeping on its backoff starts immediately. The monitor is created once per
+  runtime and cancelled on deinit.
 
 ### Launch arguments
 
@@ -363,11 +369,18 @@ temporary directory.
    conversation. Service selection lives in Settings (Cloud production or
    Standalone) and, in Debug and Preview builds, Developer Tools (Staging and
    Local) with explicit switch confirmation.
-2. Conversation root: launch restore sets the initial root. For live profiles it
-   restores Cloud sign-in (a Cloud auto-opened Host wins), refreshes the shell,
-   loads authorized Hosts, and selects the remembered last-session Host when it
-   is still authorized, otherwise the default Host, first online Host or first
-   Host. Cold-start **Policy A** resumes the remembered `lastSessionId` only
+2. Conversation root: launch restore sets the initial root with **one** Core
+   `Bootstrap` dispatch. Core publishes the local cache projection (paired auth,
+   authorized Hosts and the last/default Host's cached sessions) before that
+   dispatch returns, so the shell leaves the full-screen restoring state on that
+   projection and lets the fenced background branches refresh the authoritative
+   shell, Cloud directory and session page in place. The full-screen restoring
+   state remains only when there is no local projection at all (first launch or
+   a signed-out Cloud install); a paired workbench instead shows a lightweight
+   connecting indicator while the authoritative shell lands. The shell selects
+   the remembered last-session Host when it is still authorized, otherwise the
+   default Host, first online Host or first Host. Cold-start **Policy A**
+   resumes the remembered `lastSessionId` only
    when that Host and session are still present and the session is running or
    waiting for confirmation; otherwise it lands on the Main Workbench instead
    of opening a session. Fixture scenarios open the remembered session or the
@@ -426,7 +439,7 @@ service for tests.
 ### Localization and accessibility
 
 - `WhaleRein/Resources/Localizable.xcstrings` is a String Catalog with `en` and
-  `zh-Hans` entries for all 461 `L10nKey` cases (476 catalog entries; the other
+  `zh-Hans` entries for all 480 `L10nKey` cases (495 catalog entries; the other
   15 are format strings or legacy entries outside `L10nKey`). Views use `L10nKey` /
   `Text(LocalizedStringKey)`; no user-facing English is hardcoded in views.
   `LocalizationTests` and `LocalizationSourceScanTests` fail when a catalog
@@ -454,7 +467,8 @@ service for tests.
     `sessions.hostSwitcher` and `sessions.settings`; there are no
     `switcher.close`, `session.sidebar` or `host.row.<hostId>` identifiers.
   - Conversation, composer and pending input: `conversation.jumpToBottom`,
-    `conversation.restoring`, `conversation.placeholder`, `conversation.empty`,
+    `conversation.restoring`, `conversation.placeholder`, `conversation.connecting`,
+    `conversation.empty`,
     `conversation.error`, `conversation.retry`,
     `conversation.history.loadOlder`, `conversation.history.retry`,
     `conversation.history.windowCapped`, `conversation.upgradeRequired`,
@@ -483,7 +497,7 @@ service for tests.
     `settings.deviceManagement`, `settings.forget`, `settings.revoke`,
     `settings.cloudSignOut`, `settings.cloudAccount`, `settings.appVersion`,
     `developer.tools.exitFixture`, `developer.resetFixture`,
-    `gallery.scenario.<scenarioId>`, `showcase.done`, `privacy.shield`.
+    `gallery.scenario.<scenarioId>`, `showcase.done`.
   - Retired names that are **not** identifiers: `conversation.switcher`,
     `conversation.settings`, `composer.field`, `conversation.jumpToLatest`,
     `conversation.connectionStatus`, `sessions.retry`,
@@ -518,8 +532,8 @@ view.
 
 ## Tests
 
-- Unit (`WhaleReinTests`, XCTest + Swift Testing): **529 cases in the full
-  `ios-unit` plan** (523 passed; 6 gated StreamMarkdown benchmarks skip unless
+- Unit (`WhaleReinTests`, XCTest + Swift Testing): **645 cases in the full
+  `ios-unit` plan** (639 passed; 6 gated StreamMarkdown benchmarks skip unless
   `WHALEREIN_STREAM_MARKDOWN_BENCHMARKS=1`) covering
   invitation parsing, pairing state machine and queued deep links,
   conversation-first launch

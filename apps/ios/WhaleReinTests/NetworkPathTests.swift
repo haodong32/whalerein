@@ -146,8 +146,8 @@ struct NetworkPathTests {
         #expect(runtime.pendingNetworkPathSignature == nil)
     }
 
-    @Test("a path change during a foreground resume is replayed after the resume")
-    func pathChangeDuringForegroundResumeReplays() async throws {
+    @Test("a path change during a foreground resume reconciles without waiting for the reattach")
+    func pathChangeDuringForegroundResumeReconciles() async throws {
         let (runtime, bridge, directory) = try await makeReadyRuntime()
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -155,36 +155,39 @@ struct NetworkPathTests {
         #expect(runtime.lastNetworkPathSignature == "wifi")
         await runtime.handleScenePhase(.background)
 
-        // Hold the resume reconnect behind a lifecycle blocker.
+        // Hold the background conversation reattach behind a lifecycle blocker.
+        // The foreground resume itself settles immediately and does not wait for
+        // it, so path reconciliation is no longer gated behind the reconnect.
         let resumeGate = LifecycleGate()
         let resumeBlocker = Task { await resumeGate.wait() }
         bridge.conversationLifecycleTask = resumeBlocker
         #expect(await waitUntil { resumeGate.isWaiting })
 
-        // The deferred path reconnect runs through the path worker probe.
         let deferredGate = LifecycleGate()
         runtime.networkPathReconnectProbe = { await deferredGate.wait() }
         let active = Task { await runtime.handleScenePhase(.active) }
         #expect(await waitUntil {
-            runtime.scene.phase == .active && runtime.scene.observationSuspended
+            runtime.scene.phase == .active && runtime.scene.isActiveAndResumed
         })
 
-        // The resume reconnect is still awaiting `blocker`, so the scene is
-        // active but observation is not resumed yet.
-        await runtime.handleNetworkPathChange(
-            isSatisfied: true,
-            interfaceSignature: "cellular"
-        )
-        #expect(runtime.pendingNetworkPathSignature == "cellular")
+        let pathChange = Task {
+            await runtime.handleNetworkPathChange(
+                isSatisfied: true,
+                interfaceSignature: "cellular"
+            )
+        }
+        // The path worker is already running even though the open conversation's
+        // reattach is still awaiting the blocker.
+        #expect(await waitUntil { deferredGate.isWaiting })
+        #expect(runtime.pendingNetworkPathSignature == nil)
         #expect(runtime.lastNetworkPathSignature == "wifi")
 
         resumeGate.release()
-        #expect(await waitUntil { deferredGate.isWaiting })
-        #expect(runtime.lastNetworkPathSignature == "wifi")
         deferredGate.release()
+        await pathChange.value
         await active.value
 
-        #expect(runtime.lastNetworkPathSignature == "cellular")
+        #expect(await waitUntil { runtime.lastNetworkPathSignature == "cellular" })
         #expect(runtime.pendingNetworkPathSignature == nil)
     }
 }

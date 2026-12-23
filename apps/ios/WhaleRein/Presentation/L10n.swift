@@ -253,8 +253,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case errorKeychainUnavailable = "error.keychainUnavailable"
     case keychainLockedTitle = "keychain.locked.title"
     case keychainLockedBody = "keychain.locked.body"
-    case privacyShieldTitle = "privacy.shield.title"
-    case privacyShieldBody = "privacy.shield.body"
     case hostsAdd = "hosts.add"
     case settingsAddHost = "settings.addHost"
     case serviceSelectionTitle = "service.selectionTitle"
@@ -742,8 +740,6 @@ enum L10n {
     static let errorKeychainUnavailable = L10nKey.errorKeychainUnavailable
     static let keychainLockedTitle = L10nKey.keychainLockedTitle
     static let keychainLockedBody = L10nKey.keychainLockedBody
-    static let privacyShieldTitle = L10nKey.privacyShieldTitle
-    static let privacyShieldBody = L10nKey.privacyShieldBody
     static let hostsAdd = L10nKey.hostsAdd
     static let settingsAddHost = L10nKey.settingsAddHost
     static let serviceSelectionTitle = L10nKey.serviceSelectionTitle
