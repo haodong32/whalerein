@@ -287,6 +287,42 @@ pub fn tls_with_ca(ca: Vec<u8>) -> Arc<ClientConfig> {
     tls_with_ca_alpn(ca, None)
 }
 
+/// Root store combining the platform trust anchors with an optional
+/// deployment-provided CA bundle.
+///
+/// A self-hosted Access node is commonly reached with a certificate from a
+/// private CA. Adding that bundle to the platform roots keeps public
+/// certificates trusted while the deployment CA is honoured everywhere the
+/// same client is reused (enrollment probe, pairing invitation, WebSocket
+/// handshake and WebSocket self-check).
+pub(crate) fn roots_with_custom_ca(ca: Option<&[u8]>) -> rustls::RootCertStore {
+    let mut roots = native_tls_roots();
+    if let Some(ca) = ca {
+        roots.add_parsable_certificates(rustls_pemfile::certs(&mut &ca[..]).flatten());
+    }
+    roots
+}
+
+/// Count the parsable certificates in one PEM bundle.
+///
+/// Zero means the bundle is unusable as a TLS root store, so callers that accept
+/// an owner-supplied CA reject it before persisting anything.
+pub fn parsable_ca_certificates(ca: &[u8]) -> usize {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add_parsable_certificates(rustls_pemfile::certs(&mut &ca[..]).flatten())
+        .0
+}
+
+/// TLS client configuration for one caller-supplied CA bundle over HTTP/1.1.
+///
+/// Unlike [`tls_with_ca_alpn`] this keeps the platform trust anchors, so the
+/// same client accepts a public certificate or the deployment CA. `ca` is
+/// `None` for a deployment that relies on public certificates only.
+pub fn tls_client_config(ca: Option<&[u8]>, alpn: Vec<Vec<u8>>) -> Arc<ClientConfig> {
+    Arc::new(hybrid_tls(roots_with_custom_ca(ca), alpn))
+}
+
 /// TLS with an explicit ALPN list. WebSocket runs over HTTP/1.1 here.
 pub fn tls_with_ca_alpn(ca: Vec<u8>, alpn: Option<Vec<Vec<u8>>>) -> Arc<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
@@ -869,6 +905,7 @@ fn summary_due(elapsed: Duration, changed: bool) -> bool {
 }
 
 fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) -> HostReady {
+    let (display_name, os_family) = router.host_directory();
     let mut ready = HostReady {
         host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
@@ -888,8 +925,8 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
         }),
         relay_version: outgoing_epoch(),
         route_closing: closing,
-        display_name: std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
-        os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
+        display_name,
+        os_family,
         ..Default::default()
     };
     router.sign_readiness(&mut ready);
@@ -1208,6 +1245,44 @@ mod config_tests {
             config.endpoint_url(),
             format!("ws://relay.example:443{DEFAULT_PATH}")
         );
+    }
+
+    #[test]
+    fn the_host_directory_uses_the_explicit_profile_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path())).unwrap();
+        let router = HostRouter::new(
+            hub,
+            "host-1",
+            crate::transport::crypto::HostIdentity::generate(),
+        );
+        router.set_host_directory("Studio", "macos");
+        assert_eq!(
+            router.host_directory(),
+            ("Studio".to_string(), "macos".to_string())
+        );
+        // A later rename replaces the value reported in the next HostReady.
+        router.set_host_directory("Lab Mac", "linux");
+        assert_eq!(
+            router.host_directory(),
+            ("Lab Mac".to_string(), "linux".to_string())
+        );
+    }
+
+    #[test]
+    fn custom_ca_tls_configuration_keeps_the_http11_alpn() {
+        // No CA bundle means platform roots only; the ALPN list is what makes
+        // the WebSocket handshake run over HTTP/1.1 and must survive the
+        // deployment-CA path.
+        let config = tls_client_config(None, vec![b"http/1.1".to_vec()]);
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        // An unparsable bundle is ignored by the root store instead of
+        // panicking; the handshake then fails against the platform roots.
+        let with_ca = tls_client_config(
+            Some(b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n"),
+            Vec::new(),
+        );
+        assert!(with_ca.alpn_protocols.is_empty());
     }
 
     #[test]

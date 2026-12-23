@@ -41,18 +41,37 @@ mock fixtures. Useful query parameters: `?debug=1` (environment switch),
 `?scenario=ready|codex-setup|dsh-app-server-conflict|...`, `?owner=devices` and
 `?pairing=expired|paired|error`.
 
-## Standalone pairing
+## Self-hosted (Standalone) enrollment
 
-Standalone pairing needs both halves of the Access provisioning:
+A self-hosted server is connected from Settings with a one-time enrollment code:
 
-- `WHALEREIN_HUB_ACCESS` must name the Access base URL (`http://` is allowed
-  only for loopback) when the Hub starts.
-- A relay address must be configured in the Advanced window.
+1. On the server, run `whalerein-access enroll-host`. It prints exactly one
+   `whalerein://enroll?v=1&access=...&token=...` line.
+2. In Hub Settings, choose **Connect self-hosted server**, paste the code and a
+   display name. For a self-signed HTTPS deployment, expand the certificate
+   field and import the server CA (PEM, 256 KiB limit).
+3. The window shows the three diagnostics: reachability and TLS of the server
+   origin, redemption of the enrollment token with the signed Host proof, and a
+   real WebSocket handshake on the relay.
 
-`begin_standalone_pairing` refuses to mint an invitation when either is
-missing; the retired local `whalerein://pair?invitation=…` invitation is never
-produced, so the Pairing window cannot display a QR code that current devices
-cannot redeem.
+Only a full pass persists the profile: `service.json` then holds the Access
+origin, the advertised `/v1/ws` endpoint, the Host id, the display name, the
+opaque authority id, the one-time relay credential and the CA path. The file is
+owner-only (`0600`) and the relay credential never appears in a projection, log
+or diagnostic export. The enrollment code itself is single-use and never
+persisted; if the WebSocket step fails, mint a new code after fixing the proxy
+or certificate.
+
+A `service.json` from an older build (a `host:port` relay, possibly fed by
+`WHALEREIN_HUB_ACCESS`) is shown as a re-enrollment hint. No environment variable
+configures the standalone relay any more.
+
+`begin_standalone_pairing` mints an Access-issued invitation from the persisted
+server profile and its CA. It refuses while no server is bound or the relay has
+not connected, instead of displaying a QR code that current devices cannot
+redeem. Switching to Cloud keeps the enrollment dormant (the code is a one-time
+server-issued secret); switching back reuses it. Disconnecting clears the
+binding, stops the relay and removes the imported CA.
 
 The window renders the Rust `pairing_status` state machine
 (`idle|waiting|paired|expired`) and polls the owner snapshot only for the

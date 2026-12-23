@@ -1,23 +1,163 @@
 //! Run the Host relay against a real Access WebSocket server for local end-to-end checks.
+//!
+//! A Standalone Access node authorizes only enrolled Hosts, so mint a one-time
+//! enrollment code and hand it over once:
+//!
+//! ```text
+//! WHALEREIN_HUB_STATE_DIR=/tmp/wr-relay \
+//! WHALEREIN_HUB_HOST_ID=host-local \
+//! WHALEREIN_HUB_ENROLL_URI="$(whalerein-access enroll-host)" \
+//! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
+//! cargo run -p whalerein-hub --example relay
+//! ```
+//!
+//! With `WHALEREIN_HUB_ENROLL_URI` set the example signs the documented
+//! `standalone-host-enroll-v1` transcript with its Host identity, redeems the
+//! code at `POST {access_origin}/v1/standalone/hosts/enroll`, and then presents
+//! `host:<hostId>` plus the returned `relayCredential` to `/v1/ws`. The raw
+//! token and the credential are never printed.
+//!
+//! When `WHALEREIN_HUB_ENROLL_URI` is unset the example falls back to the legacy
+//! `WHALEREIN_HUB_WS_PASSWORD` credential with a warning: a fail-closed
+//! Standalone node rejects an unenrolled/legacy Host credential, so only a node
+//! that still has an explicit Host enrollment accepts that path.
+//!
+//! Optional environment: `WHALEREIN_HUB_WS_URL` (defaults to the enrolled
+//! `wsUrl`), `WHALEREIN_HUB_WS_CA` (PEM bundle trusted for enrollment),
+//! `WHALEREIN_HUB_HOST_KEY_HEX` (stable 32-byte Host key), and
+//! `WHALEREIN_HUB_DISPLAY_NAME` / `WHALEREIN_HUB_OS` for the enrollment
+//! directory metadata.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::standalone::{
+    StandaloneClient, StandaloneEnrollOutcome, StandaloneEnrollRequest,
+};
 use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::{
     AuthorityId, Hub, HubConfig, ServiceMode, StoreKind, SyntheticAdapter, SyntheticInstanceSpec,
 };
 
+/// Read one optional environment variable, treating empty as unset.
+fn optional(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Parse `whalerein://enroll?v=1&access=<origin>&token=<base64url 32 bytes>`.
+///
+/// Rejects an unknown version, a non-`http(s)` non-origin access value and a
+/// token that is not 32 bytes. The token is returned raw and never logged.
+fn parse_enroll_uri(raw: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let uri = reqwest::Url::parse(raw.trim())
+        .map_err(|_| "WHALEREIN_HUB_ENROLL_URI is not a valid URI")?;
+    if uri.scheme() != "whalerein" || uri.host_str() != Some("enroll") {
+        return Err("WHALEREIN_HUB_ENROLL_URI is not a whalerein://enroll URI".into());
+    }
+    let mut version = None;
+    let mut access = None;
+    let mut token = None;
+    for (key, value) in uri.query_pairs() {
+        match key.as_ref() {
+            "v" => version = Some(value.into_owned()),
+            "access" => access = Some(value.into_owned()),
+            "token" => token = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    if version.as_deref() != Some("1") {
+        return Err("WHALEREIN_HUB_ENROLL_URI version is not supported".into());
+    }
+    let access = access.ok_or("WHALEREIN_HUB_ENROLL_URI has no access origin")?;
+    let parsed = reqwest::Url::parse(&access)
+        .map_err(|_| "WHALEREIN_HUB_ENROLL_URI access is not an absolute http(s) origin")?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https")
+        || parsed.host_str().is_none()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.username() != ""
+        || parsed.password().is_some()
+    {
+        return Err("WHALEREIN_HUB_ENROLL_URI access is not an absolute http(s) origin".into());
+    }
+    let token = token.ok_or("WHALEREIN_HUB_ENROLL_URI has no token")?;
+    let raw_token = URL_SAFE_NO_PAD
+        .decode(token.as_bytes())
+        .map_err(|_| "WHALEREIN_HUB_ENROLL_URI token is not valid")?;
+    if raw_token.len() != 32 {
+        return Err("WHALEREIN_HUB_ENROLL_URI token is not valid".into());
+    }
+    Ok((parsed.origin().ascii_serialization(), token))
+}
+
+/// Parse a WebSocket endpoint. Both an absolute `ws(s)://host:port/v1/ws` URL
+/// (the enrolled shape) and the legacy `host:port` form are accepted.
+fn ws_endpoint(value: &str) -> Result<(String, u16), Box<dyn std::error::Error>> {
+    let value = value.trim();
+    if value.contains("://") {
+        let parsed = whalerein_endpoint::parse_websocket_url_with_policy(
+            value,
+            whalerein_endpoint::TransportSecurityPolicy::StandaloneFlexible,
+        )
+        .map_err(|_| "WHALEREIN_HUB_WS_URL must be an absolute ws:// or wss:// URL")?;
+        let host = parsed
+            .host_str()
+            .ok_or("WHALEREIN_HUB_WS_URL host is empty")?
+            .to_string();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or("WHALEREIN_HUB_WS_URL has no port")?;
+        return Ok((host, port));
+    }
+    let (host, port) = value
+        .rsplit_once(':')
+        .ok_or("WHALEREIN_HUB_WS_URL must be host:port or an absolute ws(s):// URL")?;
+    Ok((host.to_string(), port.parse()?))
+}
+
+/// Redeem `WHALEREIN_HUB_ENROLL_URI` for this Host and return the one-time
+/// relay credential. Failures surface only typed, display-safe text.
+async fn enroll_host(
+    raw_uri: &str,
+    host_id: &str,
+    identity: &HostIdentity,
+) -> Result<StandaloneEnrollOutcome, Box<dyn std::error::Error>> {
+    let (access_origin, token) = parse_enroll_uri(raw_uri)?;
+    let ca_pem = optional("WHALEREIN_HUB_WS_CA")
+        .map(std::fs::read)
+        .transpose()?;
+    let client = StandaloneClient::new(access_origin, ca_pem)?;
+    let request = StandaloneEnrollRequest {
+        token,
+        host_id: host_id.to_string(),
+        display_name: optional("WHALEREIN_HUB_DISPLAY_NAME")
+            .unwrap_or_else(|| format!("WhaleRein Host {host_id}")),
+        os_family: optional("WHALEREIN_HUB_OS").unwrap_or_else(|| std::env::consts::OS.to_string()),
+    };
+    let outcome = client.enroll(&request, identity).await?;
+    if outcome.host_id != host_id {
+        return Err(format!(
+            "enrollment registered Host {} instead of {host_id}",
+            outcome.host_id
+        )
+        .into());
+    }
+    // One redacted success line: no token and no credential is printable.
+    eprintln!("enroll: ok host_id={host_id}");
+    Ok(outcome)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR").unwrap_or_else(|_| "/tmp/wr-relay".into());
     let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")?;
-    let relay = std::env::var("WHALEREIN_HUB_WS_URL")?;
-    let (relay_host, relay_port) = relay.rsplit_once(':').expect("host:port");
     let hub = Hub::open(HubConfig::new(std::path::Path::new(&state).join("host")))?;
     if hub.authority().is_none() {
         hub.set_authority(
@@ -132,13 +272,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     eprintln!("host_id={host_id}");
     eprintln!("fingerprint={}", identity.fingerprint());
+    // Standalone self-enrollment is optional. A fail-closed Standalone node
+    // only admits a Host whose enrollment row exists and whose bearer hashes to
+    // the credential issued at enrollment, so a legacy shared password is kept
+    // only as an explicit fallback.
+    let enrollment = match optional("WHALEREIN_HUB_ENROLL_URI") {
+        Some(uri) => Some(enroll_host(&uri, &host_id, &identity).await?),
+        None => {
+            eprintln!(
+                "WHALEREIN_HUB_ENROLL_URI is unset; using the legacy WHALEREIN_HUB_WS_PASSWORD credential, which a fail-closed Standalone node rejects unless the Host is already enrolled"
+            );
+            None
+        }
+    };
+    let relay = optional("WHALEREIN_HUB_WS_URL")
+        .or_else(|| enrollment.as_ref().map(|outcome| outcome.ws_url.clone()))
+        .ok_or("WHALEREIN_HUB_WS_URL is required when WHALEREIN_HUB_ENROLL_URI is unset")?;
+    let (relay_host, relay_port) = ws_endpoint(&relay)?;
+    let access_url = optional("WHALEREIN_HUB_ACCESS").or_else(|| {
+        enrollment
+            .as_ref()
+            .map(|outcome| outcome.access_origin.clone())
+    });
+    let access = access_url.as_deref().map(AccessClient::new);
+    let password = match &enrollment {
+        Some(outcome) => outcome.relay_credential.clone(),
+        None => std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
+    };
     let router = Arc::new(HostRouter::new(
         Arc::clone(&hub),
         &host_id,
         identity.clone(),
     ));
-    if let Ok(url) = std::env::var("WHALEREIN_HUB_ACCESS") {
-        router.set_access(AccessClient::new(url));
+    if let Some(access) = &access {
+        router.set_access(access.clone());
     }
     // The example is the Host runtime here, so it owns the loopback listener.
     // Unset WHALEREIN_HUB_METRICS_ADDR leaves it off; an invalid or public
@@ -147,21 +314,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _metrics_server = router.start_metrics_server(metrics).await?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let config = WsConfig {
-        host: relay_host.to_string(),
-        port: relay_port.parse()?,
+        host: relay_host,
+        port: relay_port,
         path: String::new(),
         username: format!("host:{host_id}"),
-        password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
+        password,
         tls: None,
     };
     tokio::spawn(ws::run(router, config, receiver));
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    if let Ok(access) = std::env::var("WHALEREIN_HUB_ACCESS") {
-        match AccessClient::new(access)
-            .create_pairing_invitation(&host_id, &identity)
-            .await
-        {
+    if let Some(access) = &access {
+        match access.create_pairing_invitation(&host_id, &identity).await {
             Ok(invitation) => {
                 println!("PAIRING_URI={}", invitation.pairing_uri);
                 println!("EXPIRES_AT={}", invitation.expires_at_unix_ms);

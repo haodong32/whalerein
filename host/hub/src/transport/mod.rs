@@ -11,4 +11,5 @@ pub mod crypto;
 #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
 mod preview_trace;
 pub mod router;
+pub mod standalone;
 pub mod ws;

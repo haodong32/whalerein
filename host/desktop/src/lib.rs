@@ -70,6 +70,10 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::retry_cloud,
             commands::switch_service_mode,
             commands::set_standalone_relay,
+            commands::parse_standalone_enroll_uri,
+            commands::enroll_standalone_server,
+            commands::update_standalone_display_name,
+            commands::disconnect_standalone_server,
             commands::open_advanced_window,
             commands::confirm_native,
         ])

@@ -352,6 +352,14 @@ async fn rejected_and_malformed_invitation_responses_are_typed() {
     let _ = captured.await;
 }
 
+#[test]
+fn a_custom_ca_client_keeps_the_trimmed_access_origin() {
+    let client = AccessClient::with_ca("https://access.example.test/", None);
+    assert_eq!(client.base_url, "https://access.example.test");
+    // The CA-aware constructor keeps the documented request budgets.
+    assert_eq!(client.request_timeout, super::ACCESS_REQUEST_TIMEOUT);
+}
+
 #[tokio::test]
 async fn an_unreachable_access_is_a_transport_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

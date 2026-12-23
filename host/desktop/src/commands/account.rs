@@ -18,14 +18,19 @@ pub async fn switch_service_mode<R: tauri::Runtime>(
         .map_err(CommandError::from)
 }
 
+/// Deprecated: a `host:port` relay address is no longer a supported way to
+/// connect a self-hosted server.
+///
+/// The command stays registered so an older bridge bundle fails with an
+/// actionable message instead of a missing-command error. The window no longer
+/// renders an editable relay field; the enrollment code is the only entry point.
 #[tauri::command]
-pub async fn set_standalone_relay<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    state: State<'_, AppState>,
-    address: String,
-) -> Result<service::ServiceSettings, CommandError> {
-    state.set_standalone_relay(app, &address).await?;
-    Ok(state.service_settings())
+pub fn set_standalone_relay(address: String) -> Result<service::ServiceSettings, CommandError> {
+    let _ = address;
+    Err(CommandError {
+        code: "unsupported",
+        message: "Relay addresses are no longer supported. Re-enroll this Hub with a new enrollment code from your self-hosted server.".into(),
+    })
 }
 
 #[tauri::command]

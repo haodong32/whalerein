@@ -103,7 +103,17 @@ fn json_i64(value: &serde_json::Value) -> Option<i64> {
 
 impl AccessClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        let roots = super::ws::native_tls_roots();
+        Self::with_ca(base_url, None)
+    }
+
+    /// Build a client that also trusts a deployment-provided CA bundle.
+    ///
+    /// A self-hosted Access node commonly serves a certificate from a private
+    /// CA. The bundle is added to the platform trust anchors, so pairing
+    /// invitations, revocations and attachment calls all accept exactly the
+    /// same server the standalone enrollment accepted.
+    pub fn with_ca(base_url: impl Into<String>, ca_pem: Option<Vec<u8>>) -> Self {
+        let roots = super::ws::roots_with_custom_ca(ca_pem.as_deref());
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()

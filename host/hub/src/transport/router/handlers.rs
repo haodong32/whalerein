@@ -73,6 +73,7 @@ impl HostRouter {
             #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
             preview_trace: std::sync::OnceLock::new(),
             access: Arc::new(Mutex::new(None)),
+            host_directory: Mutex::new(None),
             attachment_flights: Mutex::new(HashMap::new()),
             spool_dir,
             attachment_ttl_ms,
@@ -808,6 +809,42 @@ impl HostRouter {
     }
 
     /// Attach the Access client used to resolve referenced request bodies.
+    /// Set the Host-owned directory metadata reported to Access.
+    ///
+    /// The value is bounded and control-character-free on the Access side; the
+    /// caller passes the same display name a Standalone profile persists, so a
+    /// rename reaches both the local windows and the server directory.
+    pub fn set_host_directory(
+        &self,
+        display_name: impl Into<String>,
+        os_family: impl Into<String>,
+    ) {
+        *self
+            .host_directory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((display_name.into(), os_family.into()));
+    }
+
+    /// The directory metadata reported in `HostReady`.
+    ///
+    /// An explicit value always wins. Without one, the legacy environment
+    /// fallback keeps an existing Cloud deployment's directory entry unchanged.
+    pub fn host_directory(&self) -> (String, String) {
+        if let Some(directory) = self
+            .host_directory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return directory;
+        }
+        (
+            std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
+            std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
+        )
+    }
+
     pub fn set_access(&self, access: crate::transport::access::AccessClient) {
         *self
             .access

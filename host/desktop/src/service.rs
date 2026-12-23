@@ -1,8 +1,18 @@
-//! Non-secret service settings and environment-scoped relay provisioning.
+//! Non-secret service settings, the exclusive service profile, and the private
+//! self-hosted server binding.
+//!
+//! The persisted `service.json` holds exactly one profile: Cloud (a signed-in
+//! account plus a Cloud relay credential) or Standalone (one self-hosted Access
+//! origin, its WebSocket endpoint, the Host identity Access issued and the
+//! one-time relay credential). The Standalone relay credential is a bearer
+//! secret, so the file stays owner-only (`0600`) and every `Debug` render
+//! redacts it. An enrollment code is never persisted: it is redeemed once and
+//! discarded.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use whalerein_endpoint::TransportSecurityPolicy;
 use whalerein_hub::cloud::{CloudEnrollment, CloudEnrollmentConfig, RelayCredential};
 use whalerein_hub::http_url::{validate_http_endpoint, HttpUrlError, LoopbackHttp};
 use whalerein_hub::transport::crypto::HostIdentity;
@@ -13,6 +23,15 @@ pub use crate::auth::SignInView;
 pub const CA_ENV: &str = "WHALEREIN_CLOUD_CA";
 /// Persisted selection file inside the app data directory.
 pub const SERVICE_FILE: &str = "service.json";
+/// Owner-only PEM file holding the self-hosted Access CA bundle.
+pub const STANDALONE_CA_FILE: &str = "standalone-ca.pem";
+/// Upper bound on the self-hosted CA bundle, matching the Core validation.
+pub const STANDALONE_CA_LIMIT: usize = 256 * 1024;
+/// Upper bound on the Hub display name the owner may type.
+pub const DISPLAY_NAME_LIMIT: usize = 120;
+/// Access caps the enrollment `displayName` at 64 bytes. The wire value is
+/// clamped so a name the UI accepted never fails enrollment.
+pub const ENROLL_DISPLAY_NAME_LIMIT: usize = 64;
 
 /// Standalone (local-only) or Cloud service mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,14 +60,86 @@ impl Mode {
 
 pub use whalerein_cloud_account::CloudEnvironment;
 
+/// The Cloud half of an exclusive service profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudProfileConfig {
+    #[serde(default)]
+    pub environment: CloudEnvironment,
+}
+
+/// The self-hosted half of an exclusive service profile.
+///
+/// `relay_credential` is issued once by Access enrollment and presented as the
+/// WebSocket bearer password. It is only ever written to the owner-only
+/// `service.json`; it is redacted from every log, projection and diagnostic.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneServerConfig {
+    /// Absolute `http(s)` origin of the self-hosted Access node.
+    pub access_origin: String,
+    /// WebSocket endpoint advertised by Access (`ws(s)://…/v1/ws`).
+    pub ws_url: String,
+    /// Host id Access registered for this Hub.
+    pub host_id: String,
+    /// Owner-visible name of this Hub.
+    pub display_name: String,
+    /// Opaque authority id Access derives from the deployment origin.
+    pub authority_id: String,
+    /// One-time Host WebSocket credential. Redacted everywhere.
+    pub relay_credential: String,
+    /// Owner-only CA bundle path for a self-signed deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for StandaloneServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneServerConfig")
+            .field("access_origin", &self.access_origin)
+            .field("ws_url", &self.ws_url)
+            .field("host_id", &self.host_id)
+            .field("display_name", &self.display_name)
+            .field("authority_id", &self.authority_id)
+            .field("relay_credential", &"<redacted>")
+            .field("ca_pem_path", &self.ca_pem_path)
+            .finish()
+    }
+}
+
+impl StandaloneServerConfig {
+    /// Whether a CA bundle is configured *and* still readable on disk.
+    pub fn ca_configured(&self) -> bool {
+        self.ca_pem_path.as_ref().is_some_and(|path| path.is_file())
+    }
+}
+
+/// The exclusive service profile: exactly one of Cloud or Standalone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceProfile {
+    Cloud(CloudProfileConfig),
+    Standalone(StandaloneServerConfig),
+}
+
 /// Persisted, non-secret service selection.
+///
+/// `mode` stays the serialized selector consumed by the tray and windows. The
+/// old mixed `standalone_relay` field is only read (under its legacy key) so a
+/// pre-redesign installation surfaces a re-enrollment hint instead of a dead
+/// relay form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub mode: Mode,
     #[serde(default)]
     pub environment: CloudEnvironment,
-    #[serde(default)]
-    pub standalone_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone: Option<StandaloneServerConfig>,
+    /// Deprecated `host:port` relay from a pre-redesign `service.json`.
+    #[serde(
+        default,
+        alias = "standalone_relay",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_standalone_relay: Option<String>,
 }
 
 impl Default for ServiceConfig {
@@ -56,18 +147,41 @@ impl Default for ServiceConfig {
         Self {
             mode: Mode::Cloud,
             environment: CloudEnvironment::Production,
-            standalone_relay: None,
+            standalone: None,
+            legacy_standalone_relay: None,
         }
     }
 }
 
 impl ServiceConfig {
-    pub fn relay(&self) -> Option<String> {
-        self.standalone_relay.clone().or_else(|| {
-            std::env::var("WHALEREIN_HUB_WS_URL")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
+    /// The bound service profile.
+    ///
+    /// The selected mode is authoritative: switching to Cloud keeps a Standalone
+    /// enrollment dormant (it is a one-time server-issued secret that an admin
+    /// must mint again), and switching back reuses it. `None` means Standalone is
+    /// selected but this Hub is not enrolled with any server yet.
+    pub fn profile(&self) -> Option<ServiceProfile> {
+        match self.mode {
+            Mode::Cloud => Some(ServiceProfile::Cloud(CloudProfileConfig {
+                environment: self.environment,
+            })),
+            Mode::Standalone => self.standalone.clone().map(ServiceProfile::Standalone),
+        }
+    }
+
+    /// The persisted self-hosted server, when this Hub is enrolled.
+    pub fn standalone(&self) -> Option<&StandaloneServerConfig> {
+        self.standalone.as_ref()
+    }
+
+    /// A pre-redesign relay address with no new profile: the UI asks the owner
+    /// to re-enroll instead of exposing an editable relay field.
+    pub fn legacy_standalone_relay(&self) -> Option<&str> {
+        (self.mode == Mode::Standalone)
+            .then_some(self.legacy_standalone_relay.as_deref())
+            .flatten()
+            .filter(|_| self.standalone.is_none())
+            .filter(|relay| !relay.trim().is_empty())
     }
 }
 
@@ -92,31 +206,6 @@ pub fn save_config(data_dir: &Path, config: &ServiceConfig) -> Result<(), String
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|error| format!("service settings could not be encoded: {error}"))?;
     write_private_atomic(&data_dir.join(SERVICE_FILE), &bytes)
-}
-
-pub fn split_relay(value: &str) -> Result<(&str, u16), String> {
-    let error = || "Enter a relay address as hostname:port.".to_string();
-    let (host, port) = value.trim().rsplit_once(':').ok_or_else(error)?;
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(error)?;
-    if let Some(ipv6) = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-    {
-        ipv6.parse::<std::net::Ipv6Addr>().map_err(|_| error())?;
-        return Ok((ipv6, port));
-    }
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|part| part.is_ascii_alphanumeric() || matches!(part, b'.' | b'-'))
-    {
-        return Err(error());
-    }
-    Ok((host, port))
 }
 
 fn credential_path(data_dir: &Path, environment: CloudEnvironment) -> PathBuf {
@@ -205,8 +294,136 @@ pub fn host_name() -> String {
         .and_then(std::ffi::OsStr::to_str)
         .map(str::trim)
         .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-        .map(|name| name.chars().take(120).collect())
+        .map(|name| name.chars().take(DISPLAY_NAME_LIMIT).collect())
         .unwrap_or_else(|| "WhaleRein Hub".to_string())
+}
+
+/// The OS family Access records for a Host (`osFamily` field).
+pub fn os_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+/// Validate and normalize one self-hosted Access origin.
+///
+/// Standalone accepts plain HTTP on any host, but the value must be one
+/// absolute `http(s)` origin with no credentials, path, query or fragment: the
+/// enrollment response is matched against exactly this string.
+pub fn validate_access_origin(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("The server address is empty.".to_string());
+    }
+    let url = whalerein_endpoint::parse_http_endpoint_with_policy(
+        value,
+        TransportSecurityPolicy::StandaloneFlexible,
+    )
+    .map_err(access_origin_error)?;
+    if url.path() != "/" {
+        return Err("The server address must not include a path.".to_string());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn access_origin_error(error: whalerein_endpoint::EndpointError) -> String {
+    use whalerein_endpoint::EndpointError;
+    match error {
+        EndpointError::MissingHost | EndpointError::MissingAuthority => {
+            "The server address has no host.".to_string()
+        }
+        EndpointError::Credentials => {
+            "The server address must not include a user name or password.".to_string()
+        }
+        EndpointError::ZeroPort | EndpointError::InvalidPort => {
+            "The server address has an invalid port.".to_string()
+        }
+        EndpointError::UnsupportedScheme | EndpointError::Insecure => {
+            "The server address must start with http:// or https://.".to_string()
+        }
+        _ => "The server address is not a valid URL.".to_string(),
+    }
+}
+
+/// Normalize one owner-typed display name.
+pub fn normalize_display_name(value: &str) -> Result<String, String> {
+    let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("Enter a display name.".to_string());
+    }
+    if name.chars().count() > DISPLAY_NAME_LIMIT {
+        return Err(format!(
+            "The display name must be at most {DISPLAY_NAME_LIMIT} characters."
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("The display name contains unsupported characters.".to_string());
+    }
+    Ok(name)
+}
+
+/// Clamp the enrollment display name to the byte budget Access enforces.
+pub fn enroll_display_name(name: &str) -> String {
+    let mut clamped = String::new();
+    for character in name.chars() {
+        if clamped.len() + character.len_utf8() > ENROLL_DISPLAY_NAME_LIMIT {
+            break;
+        }
+        clamped.push(character);
+    }
+    clamped
+}
+
+/// Validate one CA PEM bundle before it is written to disk.
+pub fn validate_ca_pem(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("The CA certificate is empty.".to_string());
+    }
+    if value.len() > STANDALONE_CA_LIMIT {
+        return Err("The CA certificate is larger than 256 KiB.".to_string());
+    }
+    if !value.contains("-----BEGIN CERTIFICATE-----")
+        || !value.contains("-----END CERTIFICATE-----")
+    {
+        return Err("The CA certificate is not a PEM certificate bundle.".to_string());
+    }
+    if whalerein_hub::transport::ws::parsable_ca_certificates(value.as_bytes()) == 0 {
+        return Err("The CA certificate could not be parsed.".to_string());
+    }
+    Ok(())
+}
+
+/// Persist the validated CA bundle into the owner-only state directory.
+pub fn save_standalone_ca(data_dir: &Path, value: &str) -> Result<PathBuf, String> {
+    validate_ca_pem(value)?;
+    let path = data_dir.join(STANDALONE_CA_FILE);
+    write_private_atomic(&path, value.as_bytes())?;
+    Ok(path)
+}
+
+/// Read the persisted CA bundle of one self-hosted profile.
+pub fn read_standalone_ca(server: &StandaloneServerConfig) -> Result<Option<Vec<u8>>, String> {
+    let Some(path) = &server.ca_pem_path else {
+        return Ok(None);
+    };
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| "Could not read the configured self-hosted CA.".to_string())?;
+    if metadata.len() > STANDALONE_CA_LIMIT as u64 {
+        return Err("The CA certificate is larger than 256 KiB.".to_string());
+    }
+    std::fs::read(path)
+        .map(Some)
+        .map_err(|_| "Could not read the configured self-hosted CA.".to_string())
+}
+
+pub fn remove_standalone_ca(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -216,12 +433,29 @@ pub struct ServiceSettings {
     pub cloud_environment: String,
     pub allow_environment_selection: bool,
     pub account_email: Option<String>,
+    /// Deprecated relay address, kept only for downgrade compatibility.
     pub standalone_relay: Option<String>,
+    /// `service.json` still holds an old relay and no self-hosted profile.
+    pub legacy_standalone_relay: bool,
+    /// The self-hosted server this Hub is enrolled with.
+    pub standalone: Option<StandaloneServerInfo>,
     pub host_name: Option<String>,
     pub host_id: Option<String>,
     pub fingerprint: Option<String>,
     pub enrolled: bool,
     pub error: Option<String>,
+}
+
+/// Projection of the persisted [`StandaloneServerConfig`]. It never carries the
+/// relay credential or an enrollment code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneServerInfo {
+    pub access_origin: String,
+    pub display_name: String,
+    pub host_id: String,
+    pub authority_id: Option<String>,
+    pub ca_configured: bool,
 }
 
 #[derive(Default)]
@@ -238,23 +472,32 @@ pub struct ServiceRuntime {
 
 impl ServiceRuntime {
     pub fn settings(&self) -> ServiceSettings {
+        let standalone = (self.configured.mode == Mode::Standalone)
+            .then(|| self.configured.standalone())
+            .flatten();
         ServiceSettings {
             mode: self.configured.mode.as_str().to_string(),
             cloud_environment: self.configured.environment.as_str().to_string(),
             allow_environment_selection: allow_environment_selection(),
             account_email: self.account.as_ref().map(|value| value.email().to_string()),
-            standalone_relay: self.configured.relay(),
-            host_name: self.host_name.clone(),
-            host_id: (!self.installation_id.is_empty()).then(|| {
-                if self.configured.mode == Mode::Standalone {
-                    if let Ok(host_id) = std::env::var("WHALEREIN_HUB_HOST_ID") {
-                        let host_id = host_id.trim();
-                        if !host_id.is_empty() {
-                            return host_id.to_string();
-                        }
-                    }
-                }
-                self.installation_id.clone()
+            standalone_relay: self
+                .configured
+                .legacy_standalone_relay()
+                .map(str::to_string),
+            legacy_standalone_relay: self.configured.legacy_standalone_relay().is_some(),
+            standalone: standalone.map(|server| StandaloneServerInfo {
+                access_origin: server.access_origin.clone(),
+                display_name: server.display_name.clone(),
+                host_id: server.host_id.clone(),
+                authority_id: (!server.authority_id.is_empty())
+                    .then(|| server.authority_id.clone()),
+                ca_configured: server.ca_configured(),
+            }),
+            host_name: standalone
+                .map(|server| server.display_name.clone())
+                .or_else(|| self.host_name.clone()),
+            host_id: standalone.map(|server| server.host_id.clone()).or_else(|| {
+                (!self.installation_id.is_empty()).then(|| self.installation_id.clone())
             }),
             fingerprint: self.fingerprint.clone(),
             enrolled: self.enrolled,
@@ -361,6 +604,27 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
 mod tests {
     use super::*;
 
+    /// Public self-signed test certificate; no private key is stored here.
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIC+DCCAeCgAwIBAgIUVMN6tW7JM72dYWXmTs1g7G3omGMwDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRV2hhbGVSZWluIFRlc3QgQ0EwHhcNMjYxMjIzMDI0NzUx
+WhcNMzYxMjIwMDI0NzUxWjAcMRowGAYDVQQDDBFXaGFsZVJlaW4gVGVzdCBDQTCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANfTmwh+SlSVYWG1Vd9OGW3G
+6CCK4IsfJfZltM5Nu146oClL/+r/IA4ozedH4IYi6+1PYdftM8byfDhvOEtr5G6I
+CQ6OFPb8Wpaan+D9dvz/qW2hXOH8a6CLu2TUISVVI6WqXUYkho67BqP3wc7nwjJS
+OBq5WrS4BO5T7WRx3KWLSWpiUuGm1i8TemTvsPF4wa1ehWer8gK0tsbVHyT8jTSi
+YYMdnteo96yB2mQbr10ctHI4UK44u2VRgwsWYRvqUIH/+MRAl/kM2FJT3Jmkr8Bn
+bGxpwQiXM69Gwa4xK4Gs/GK3pGpiMgVEe0Vt1MkmXHj2oQMQ3dM4RSv9Wn+JuCEC
+AwEAAaMyMDAwHQYDVR0OBBYEFP383oxuPuSwbammJ1qaKSxs0nZ4MA8GA1UdEwEB
+/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBABcDc2WaoOuXPPMK0uILJ/vxa75q
+O/gz4zZk9NgFLjt1FA2nRq0YZH8jIalNk6l2bcMzmQyhk68vZigv1Vh6GG2Tq6xQ
+01cLFMykUM+MoI5POvjWIdH2rF522GxDOivkg/a+0Igxkb8pTUtSaAD1M+Txnxop
+4KEaSzb4MVxcV38zaTIDDH0WilRve/YIvvbaUUaOyjIyoStyIUCV4e3e47Asym10
++rObgaSFEap7nQp8X6JCq0p+IztDEM1KrjUAbOQyw4mSjSGodi/PQVYU6xeBPjpl
+OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
+-----END CERTIFICATE-----
+";
+
     fn credential(environment: CloudEnvironment, workspace: &str) -> RelayCredential {
         RelayCredential {
             ws_url: "wss://relay.example.test:443".to_string(),
@@ -377,6 +641,18 @@ mod tests {
             environment: environment.as_str().to_string(),
             enrollment_revision: "1".to_string(),
             operation_id: "operation".to_string(),
+        }
+    }
+
+    fn server() -> StandaloneServerConfig {
+        StandaloneServerConfig {
+            access_origin: "http://192.168.1.20:8080".to_string(),
+            ws_url: "ws://192.168.1.20:8080/v1/ws".to_string(),
+            host_id: "host-1".to_string(),
+            display_name: "Studio".to_string(),
+            authority_id: "authority-1".to_string(),
+            relay_credential: "relay-secret".to_string(),
+            ca_pem_path: None,
         }
     }
 
@@ -429,22 +705,351 @@ mod tests {
     }
 
     #[test]
-    fn relay_uses_the_persisted_value_before_the_environment() {
-        let _guard = crate::test_support::env_lock();
-        // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_WS_URL", " relay.example:8443 ");
-        let config = ServiceConfig {
-            standalone_relay: Some("chosen.example:8443".to_string()),
+    fn the_service_profile_is_exclusive_and_unenrolled_standalone_has_none() {
+        let cloud = ServiceConfig::default();
+        assert_eq!(
+            cloud.profile(),
+            Some(ServiceProfile::Cloud(CloudProfileConfig {
+                environment: CloudEnvironment::Production
+            }))
+        );
+        let unenrolled = ServiceConfig {
+            mode: Mode::Standalone,
             ..ServiceConfig::default()
         };
-        assert_eq!(config.relay().as_deref(), Some("chosen.example:8443"));
-        let empty = ServiceConfig::default();
-        assert_eq!(empty.relay().as_deref(), Some(" relay.example:8443 "));
-        // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_WS_URL", "   ");
-        assert_eq!(ServiceConfig::default().relay(), None);
-        std::env::remove_var("WHALEREIN_HUB_WS_URL");
-        assert_eq!(ServiceConfig::default().relay(), None);
+        assert_eq!(unenrolled.profile(), None);
+
+        let standalone = ServiceConfig {
+            mode: Mode::Standalone,
+            standalone: Some(server()),
+            ..ServiceConfig::default()
+        };
+        assert_eq!(
+            standalone.profile(),
+            Some(ServiceProfile::Standalone(server()))
+        );
+        // The selected mode is authoritative; a Standalone enrollment stays
+        // dormant while Cloud is selected and is reused on the way back.
+        let dormant = ServiceConfig {
+            mode: Mode::Cloud,
+            standalone: Some(server()),
+            ..ServiceConfig::default()
+        };
+        assert_eq!(
+            dormant.profile(),
+            Some(ServiceProfile::Cloud(CloudProfileConfig {
+                environment: CloudEnvironment::Production
+            }))
+        );
+        assert_eq!(dormant.standalone(), Some(&server()));
+    }
+
+    #[test]
+    fn the_relay_credential_is_redacted_from_every_debug_render() {
+        let config = ServiceConfig {
+            mode: Mode::Standalone,
+            standalone: Some(server()),
+            ..ServiceConfig::default()
+        };
+        for rendered in [
+            format!("{:?}", config),
+            format!("{:?}", config.standalone().unwrap()),
+            format!(
+                "{:?}",
+                ServiceSettings {
+                    mode: "standalone".to_string(),
+                    cloud_environment: "production".to_string(),
+                    allow_environment_selection: false,
+                    account_email: None,
+                    standalone_relay: None,
+                    legacy_standalone_relay: false,
+                    standalone: None,
+                    host_name: None,
+                    host_id: None,
+                    fingerprint: None,
+                    enrolled: false,
+                    error: None,
+                }
+            ),
+        ] {
+            assert!(!rendered.contains("relay-secret"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn legacy_service_json_loads_and_surfaces_a_re_enrollment_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SERVICE_FILE),
+            br#"{"mode":"standalone","environment":"production","standalone_relay":"relay.example:8443"}"#,
+        )
+        .unwrap();
+        let config = load_config(dir.path()).unwrap().unwrap();
+        assert_eq!(config.mode, Mode::Standalone);
+        assert_eq!(
+            config.legacy_standalone_relay(),
+            Some("relay.example:8443"),
+            "the old relay is only a hint, never a profile"
+        );
+        assert_eq!(config.profile(), None);
+        let runtime = ServiceRuntime {
+            configured: config,
+            installation_id: "installation-1".to_string(),
+            ..ServiceRuntime::default()
+        };
+        let settings = runtime.settings();
+        assert!(settings.legacy_standalone_relay);
+        assert_eq!(
+            settings.standalone_relay.as_deref(),
+            Some("relay.example:8443")
+        );
+        assert_eq!(settings.standalone, None);
+        assert_eq!(settings.mode, "standalone");
+        // The hint is only meaningful while Standalone is selected.
+        let cloud = ServiceRuntime {
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                legacy_standalone_relay: Some("relay.example:8443".to_string()),
+                ..ServiceConfig::default()
+            },
+            ..ServiceRuntime::default()
+        };
+        assert!(!cloud.settings().legacy_standalone_relay);
+        assert_eq!(cloud.settings().standalone_relay, None);
+        // A blank legacy relay is not a hint.
+        let blank = ServiceConfig {
+            mode: Mode::Standalone,
+            legacy_standalone_relay: Some("   ".to_string()),
+            ..ServiceConfig::default()
+        };
+        assert_eq!(blank.legacy_standalone_relay(), None);
+    }
+
+    #[test]
+    fn a_standalone_profile_round_trips_through_private_json() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_config(dir.path()).unwrap(), None);
+        let config = ServiceConfig {
+            mode: Mode::Standalone,
+            standalone: Some(StandaloneServerConfig {
+                ca_pem_path: Some(dir.path().join(STANDALONE_CA_FILE)),
+                ..server()
+            }),
+            ..ServiceConfig::default()
+        };
+        save_config(dir.path(), &config).unwrap();
+        let loaded = load_config(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.mode, Mode::Standalone);
+        // The old relay field is not revived by a profile save.
+        assert_eq!(loaded.legacy_standalone_relay(), None);
+    }
+
+    #[test]
+    fn service_settings_project_the_runtime_selection() {
+        let _guard = crate::test_support::env_lock();
+        let runtime = ServiceRuntime {
+            data_dir: PathBuf::from("/tmp/hub"),
+            installation_id: "installation-1".to_string(),
+            host_name: Some("Studio".to_string()),
+            fingerprint: Some("fingerprint-1".to_string()),
+            configured: ServiceConfig {
+                mode: Mode::Standalone,
+                environment: CloudEnvironment::Staging,
+                standalone: Some(StandaloneServerConfig {
+                    display_name: "Lab Mac".to_string(),
+                    ..server()
+                }),
+                legacy_standalone_relay: None,
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: true,
+            error: Some("reconnecting".to_string()),
+        };
+        let settings = runtime.settings();
+        assert_eq!(settings.mode, "standalone");
+        assert_eq!(settings.cloud_environment, "staging");
+        assert_eq!(
+            settings.account_email.as_deref(),
+            Some("owner@example.test")
+        );
+        assert_eq!(settings.standalone_relay, None);
+        assert!(!settings.legacy_standalone_relay);
+        let standalone = settings.standalone.expect("projected server");
+        assert_eq!(standalone.access_origin, "http://192.168.1.20:8080");
+        assert_eq!(standalone.display_name, "Lab Mac");
+        assert_eq!(standalone.host_id, "host-1");
+        assert_eq!(standalone.authority_id.as_deref(), Some("authority-1"));
+        assert!(!standalone.ca_configured);
+        assert_eq!(settings.host_name.as_deref(), Some("Lab Mac"));
+        assert_eq!(settings.host_id.as_deref(), Some("host-1"));
+        assert_eq!(settings.fingerprint.as_deref(), Some("fingerprint-1"));
+        assert!(settings.enrolled);
+        assert_eq!(settings.error.as_deref(), Some("reconnecting"));
+        assert_eq!(
+            settings.allow_environment_selection,
+            allow_environment_selection()
+        );
+
+        let empty = ServiceRuntime::default().settings();
+        assert_eq!(empty.mode, "cloud");
+        assert_eq!(empty.host_id, None);
+        assert_eq!(empty.account_email, None);
+        assert_eq!(empty.standalone, None);
+    }
+
+    #[test]
+    fn standalone_settings_use_the_persisted_server_identity() {
+        let _guard = crate::test_support::env_lock();
+        let runtime = ServiceRuntime {
+            installation_id: "installation-1".to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Standalone,
+                standalone: Some(server()),
+                ..ServiceConfig::default()
+            },
+            ..ServiceRuntime::default()
+        };
+        let settings = runtime.settings();
+        assert_eq!(settings.host_id.as_deref(), Some("host-1"));
+        assert_eq!(settings.mode, "standalone");
+        // An un-enrolled Standalone selection still reports the installation id.
+        let unenrolled = ServiceRuntime {
+            installation_id: "installation-1".to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Standalone,
+                ..ServiceConfig::default()
+            },
+            ..ServiceRuntime::default()
+        };
+        assert_eq!(
+            unenrolled.settings().host_id.as_deref(),
+            Some("installation-1")
+        );
+        assert_eq!(unenrolled.settings().standalone, None);
+    }
+
+    #[test]
+    fn access_origins_accept_lan_http_and_reject_non_origin_shapes() {
+        assert_eq!(
+            validate_access_origin(" http://192.168.1.20:8080 ").unwrap(),
+            "http://192.168.1.20:8080"
+        );
+        assert_eq!(
+            validate_access_origin("https://access.example.test").unwrap(),
+            "https://access.example.test"
+        );
+        assert_eq!(
+            validate_access_origin("https://access.example.test/").unwrap(),
+            "https://access.example.test"
+        );
+        for (value, expected) in [
+            ("", "The server address is empty."),
+            (
+                "ftp://access.example.test",
+                "The server address must start with http:// or https://.",
+            ),
+            (
+                "https://access.example.test/path",
+                "The server address must not include a path.",
+            ),
+            (
+                "https://user:pass@access.example.test",
+                "The server address must not include a user name or password.",
+            ),
+            (
+                "https://access.example.test:0",
+                "The server address has an invalid port.",
+            ),
+            ("not a url", "The server address is not a valid URL."),
+            ("https:///path", "The server address has no host."),
+        ] {
+            assert_eq!(
+                validate_access_origin(value).unwrap_err(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_names_normalize_and_clamp_to_the_access_byte_budget() {
+        assert_eq!(normalize_display_name("  Lab   Mac ").unwrap(), "Lab Mac");
+        assert_eq!(
+            normalize_display_name("   ").unwrap_err(),
+            "Enter a display name."
+        );
+        assert_eq!(
+            normalize_display_name(&"a".repeat(DISPLAY_NAME_LIMIT + 1)).unwrap_err(),
+            format!("The display name must be at most {DISPLAY_NAME_LIMIT} characters.")
+        );
+        assert!(normalize_display_name("bad\u{0007}name").is_err());
+        assert_eq!(enroll_display_name("Lab Mac"), "Lab Mac");
+        // A multi-byte name is clamped on a character boundary, never split.
+        let wide = "自".repeat(60);
+        let clamped = enroll_display_name(&wide);
+        assert!(clamped.len() <= ENROLL_DISPLAY_NAME_LIMIT);
+        assert!(wide.starts_with(&clamped));
+        assert_eq!(os_family(), os_family());
+        assert!(!os_family().is_empty());
+    }
+
+    #[test]
+    fn ca_bundles_are_validated_persisted_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save_standalone_ca(dir.path(), TEST_CA_PEM).unwrap();
+        assert_eq!(path, dir.path().join(STANDALONE_CA_FILE));
+        assert_eq!(std::fs::read(&path).unwrap(), TEST_CA_PEM.as_bytes());
+        assert!(validate_ca_pem(TEST_CA_PEM).is_ok());
+        for (value, expected) in [
+            ("   ", "The CA certificate is empty."),
+            (
+                "not a pem",
+                "The CA certificate is not a PEM certificate bundle.",
+            ),
+            (
+                "-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+                "The CA certificate could not be parsed.",
+            ),
+        ] {
+            assert_eq!(validate_ca_pem(value).unwrap_err(), expected);
+        }
+        let oversized = format!("{}{}", TEST_CA_PEM, "A".repeat(STANDALONE_CA_LIMIT));
+        assert_eq!(
+            validate_ca_pem(&oversized).unwrap_err(),
+            "The CA certificate is larger than 256 KiB."
+        );
+        let mut profile = server();
+        profile.ca_pem_path = Some(path.clone());
+        assert!(profile.ca_configured());
+        assert_eq!(
+            read_standalone_ca(&profile).unwrap().as_deref(),
+            Some(TEST_CA_PEM.as_bytes())
+        );
+        assert_eq!(read_standalone_ca(&server()).unwrap(), None);
+        // An oversized file is rejected instead of being loaded into memory.
+        let oversized = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut oversized.as_file().try_clone().unwrap(),
+            &vec![b'A'; STANDALONE_CA_LIMIT + 1],
+        )
+        .unwrap();
+        let mut oversized_server = server();
+        oversized_server.ca_pem_path = Some(oversized.path().to_path_buf());
+        assert_eq!(
+            read_standalone_ca(&oversized_server).unwrap_err(),
+            "The CA certificate is larger than 256 KiB."
+        );
+        remove_standalone_ca(&path);
+        assert!(!profile.ca_configured());
+        assert_eq!(
+            read_standalone_ca(&profile).unwrap_err(),
+            "Could not read the configured self-hosted CA."
+        );
+        // An unreadable destination reports a display-safe error.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(blocked.path().join(STANDALONE_CA_FILE)).unwrap();
+        assert!(save_standalone_ca(blocked.path(), TEST_CA_PEM).is_err());
     }
 
     #[test]
@@ -454,23 +1059,6 @@ mod tests {
         std::fs::write(&file, b"occupied").unwrap();
         let error = save_config(&file, &ServiceConfig::default()).unwrap_err();
         assert!(!error.is_empty());
-    }
-
-    #[test]
-    fn relay_parser_rejects_malformed_ipv6_and_ports() {
-        for invalid in [
-            "host:port",
-            "[::1:8443",
-            "host:-1",
-            "host: 1",
-            "2001:db8::1:8443",
-        ] {
-            assert!(split_relay(invalid).is_err(), "{invalid}");
-        }
-        assert_eq!(
-            split_relay("[2001:db8::1]:8443").unwrap(),
-            ("2001:db8::1", 8443)
-        );
     }
 
     #[test]
@@ -602,89 +1190,8 @@ mod tests {
     fn host_name_is_a_display_safe_non_empty_string() {
         let name = host_name();
         assert!(!name.is_empty());
-        assert!(name.chars().count() <= 120);
+        assert!(name.chars().count() <= DISPLAY_NAME_LIMIT);
         assert!(!name.chars().any(char::is_control));
-    }
-
-    #[test]
-    fn service_settings_project_the_runtime_selection() {
-        let _guard = crate::test_support::env_lock();
-        let runtime = ServiceRuntime {
-            data_dir: PathBuf::from("/tmp/hub"),
-            installation_id: "installation-1".to_string(),
-            host_name: Some("Studio".to_string()),
-            fingerprint: Some("fingerprint-1".to_string()),
-            configured: ServiceConfig {
-                mode: Mode::Standalone,
-                environment: CloudEnvironment::Staging,
-                standalone_relay: Some("relay.example:8443".to_string()),
-            },
-            account: Some(crate::auth::test_account("owner@example.test")),
-            enrolled: true,
-            error: Some("reconnecting".to_string()),
-        };
-        let settings = runtime.settings();
-        assert_eq!(settings.mode, "standalone");
-        assert_eq!(settings.cloud_environment, "staging");
-        assert_eq!(
-            settings.account_email.as_deref(),
-            Some("owner@example.test")
-        );
-        assert_eq!(
-            settings.standalone_relay.as_deref(),
-            Some("relay.example:8443")
-        );
-        assert_eq!(settings.host_name.as_deref(), Some("Studio"));
-        assert_eq!(settings.host_id.as_deref(), Some("installation-1"));
-        assert_eq!(settings.fingerprint.as_deref(), Some("fingerprint-1"));
-        assert!(settings.enrolled);
-        assert_eq!(settings.error.as_deref(), Some("reconnecting"));
-        assert_eq!(
-            settings.allow_environment_selection,
-            allow_environment_selection()
-        );
-
-        let empty = ServiceRuntime::default().settings();
-        assert_eq!(empty.mode, "cloud");
-        assert_eq!(empty.host_id, None);
-        assert_eq!(empty.account_email, None);
-    }
-
-    #[test]
-    fn standalone_settings_prefer_the_access_host_id_override() {
-        let _guard = crate::test_support::env_lock();
-        let runtime = ServiceRuntime {
-            installation_id: "installation-1".to_string(),
-            configured: ServiceConfig {
-                mode: Mode::Standalone,
-                ..ServiceConfig::default()
-            },
-            ..ServiceRuntime::default()
-        };
-        // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_HOST_ID", "  access-host  ");
-        assert_eq!(
-            runtime.settings().host_id.as_deref(),
-            Some("access-host"),
-            "the trimmed Access host id wins in Standalone mode"
-        );
-        // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_HOST_ID", "   ");
-        assert_eq!(
-            runtime.settings().host_id.as_deref(),
-            Some("installation-1")
-        );
-        // Serialized by the test-only environment lock.
-        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
-        let cloud = ServiceRuntime {
-            installation_id: "installation-1".to_string(),
-            ..ServiceRuntime::default()
-        };
-        // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_HOST_ID", "ignored-host");
-        assert_eq!(cloud.settings().host_id.as_deref(), Some("installation-1"));
-        // Serialized by the test-only environment lock.
-        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
     }
 
     #[test]
@@ -732,7 +1239,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn credential_files_are_private_to_the_current_user() {
+    fn credential_and_ca_files_are_private_to_the_current_user() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -755,39 +1262,11 @@ mod tests {
                 & 0o777,
             0o600
         );
-    }
-
-    #[test]
-    fn fresh_install_uses_cloud_and_persists_standalone_relay() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load_config(dir.path()).unwrap(), None);
-        assert_eq!(ServiceConfig::default().mode, Mode::Cloud);
-        let config = ServiceConfig {
-            mode: Mode::Standalone,
-            standalone_relay: Some("relay.example:8443".to_string()),
-            ..ServiceConfig::default()
-        };
-        save_config(dir.path(), &config).unwrap();
-        assert_eq!(load_config(dir.path()).unwrap(), Some(config));
-    }
-
-    #[test]
-    fn relay_address_requires_a_host_and_valid_port() {
+        let ca = save_standalone_ca(&nested, TEST_CA_PEM).unwrap();
         assert_eq!(
-            split_relay(" localhost:8443 ").unwrap(),
-            ("localhost", 8443)
+            std::fs::metadata(ca).unwrap().permissions().mode() & 0o777,
+            0o600
         );
-        assert_eq!(split_relay("[::1]:8443").unwrap(), ("::1", 8443));
-        for invalid in [
-            "",
-            "ws://host:8443",
-            "host:0",
-            ":8443",
-            "host:66000",
-            "a b:80",
-        ] {
-            assert!(split_relay(invalid).is_err(), "{invalid}");
-        }
     }
 
     #[test]
@@ -847,7 +1326,8 @@ mod tests {
             &ServiceConfig {
                 mode: Mode::Cloud,
                 environment: CloudEnvironment::Staging,
-                standalone_relay: None,
+                standalone: None,
+                legacy_standalone_relay: None,
             },
         )
         .unwrap();
